@@ -125,6 +125,19 @@ firewall() {
 	/etc/init.d/firewall reload > /dev/null 2>&1 || true
 }
 
+# opkg_file installs a package file with opkg. Where opkg's package lists
+# name the same package, it fetches that one instead of taking the file,
+# which a router without the internet cannot do: the file is installed
+# with no lists to look in.
+opkg_file() {
+	lists=$(mktemp -d /tmp/novra-lists.XXXXXX)
+	sed '/^lists_dir /d' /etc/opkg.conf > "$lists.conf"
+	echo "lists_dir ext $lists" >> "$lists.conf"
+	if opkg -f "$lists.conf" install "$1"; then installed=0; else installed=1; fi
+	rm -rf "$lists" "$lists.conf"
+	return "$installed"
+}
+
 uninstall() {
 	if [ -x "$SERVICE" ]; then
 		"$SERVICE" stop > /dev/null 2>&1 || true
@@ -301,7 +314,7 @@ $2"
 			if command -v apk > /dev/null 2>&1; then
 				apk add --allow-untrusted "$kmod" || true
 			else
-				opkg install "$kmod" || true
+				opkg_file "$kmod" || true
 			fi
 		else
 			say "The kernel's TUN driver is missing; installing kmod-tun from OpenWrt's packages."
