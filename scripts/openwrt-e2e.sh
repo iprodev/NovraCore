@@ -11,10 +11,13 @@
 # The WAN side refuses whatever comes from the router itself, as a
 # censored network would: what reaches the destination there came through
 # the tunnel. It checks that the installer fetches and checks a release,
-# that the LAN device and the router reach the destination by address and
-# by name, that the end of a request goes through, that the service comes
-# back after a reboot, that the program can be kept compressed, and that
-# removing it leaves the router as it was.
+# gets the kernel's TUN driver from OpenWrt's packages (the router reaches
+# the internet through the WAN side for that), that the LAN device and the
+# router reach the destination by address and by name, that the end of a
+# request goes through, that the service comes back after a reboot, that
+# the program can be kept compressed, that removing it leaves the router as
+# it was, and that a router with no driver and no internet takes one from
+# a file.
 set -euo pipefail
 
 VERSION=${1:?which OpenWrt release, as 25.12.6}
@@ -44,7 +47,11 @@ finish() {
 	sleep 1
 	ip netns del client 2> /dev/null || true
 	ip netns del inet 2> /dev/null || true
-	for dev in brl brw tap-lan tap-wan vl0 vw0; do ip link del "$dev" 2> /dev/null || true; done
+	for dev in brl brw tap-lan tap-wan vl0 vw0 vu0; do ip link del "$dev" 2> /dev/null || true; done
+	iptables -t nat -D POSTROUTING -s 10.98.0.0/30 -j MASQUERADE 2> /dev/null || true
+	iptables -t nat -D POSTROUTING -s 10.99.0.0/24 -j MASQUERADE 2> /dev/null || true
+	iptables -D FORWARD -i vu0 -j ACCEPT 2> /dev/null || true
+	iptables -D FORWARD -o vu0 -j ACCEPT 2> /dev/null || true
 	exit "$status"
 }
 trap finish EXIT
@@ -101,6 +108,21 @@ ip netns exec inet ip addr add "$ORIGIN/32" dev lo
 # What the router sends to the destination itself is dropped: only what
 # came through the tunnel, from the server here, reaches it.
 ip netns exec inet iptables -A INPUT -s 10.99.0.2 -d "$ORIGIN" -j DROP
+# The internet, through this machine, for OpenWrt's packages; taken away
+# later, for a router that cannot reach them.
+ip link add vu0 type veth peer name vu1
+ip link set vu1 netns inet
+ip addr add 10.98.0.1/30 dev vu0
+ip link set vu0 up
+ip netns exec inet ip addr add 10.98.0.2/30 dev vu1
+ip netns exec inet ip link set vu1 up
+ip netns exec inet ip route add default via 10.98.0.1
+ip netns exec inet sysctl -qw net.ipv4.ip_forward=1
+sysctl -qw net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -s 10.98.0.0/30 -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.99.0.0/24 -j MASQUERADE
+iptables -I FORWARD -i vu0 -j ACCEPT
+iptables -I FORWARD -o vu0 -j ACCEPT
 
 say "the WAN side: the tunnel's server, the destination, a resolver, a release"
 "$WORK/tunnelserver" -key "$WORK/key" -keygen
@@ -191,7 +213,8 @@ up() {
 up
 r "cat /etc/openwrt_release | grep DISTRIB_DESCRIPTION; uname -r"
 r "uci set network.wan.proto=static; uci set network.wan.ipaddr=10.99.0.2; uci set network.wan.netmask=255.255.255.0;
-	uci set network.wan.gateway=10.99.0.1; uci -q delete network.wan.dns; uci add_list network.wan.dns=10.99.0.1;
+	uci set network.wan.gateway=10.99.0.1; uci -q delete network.wan.dns;
+	uci add_list network.wan.dns=1.1.1.1; uci add_list network.wan.dns=8.8.8.8;
 	uci -q delete network.wan6; uci commit network; /etc/init.d/network reload"
 for _ in $(seq 1 30); do
 	r "ping -c 1 -W 1 10.99.0.1" > /dev/null 2>&1 && break
@@ -206,6 +229,7 @@ say "before: the destination is out of reach, as behind a censor"
 say "installing, the release fetched by the router"
 r "wget -q -O /tmp/install-openwrt.sh http://10.99.0.1:8000/install-openwrt.sh"
 [ -n "$link" ] || fail "no link was made"
+r "nslookup downloads.openwrt.org > /dev/null" || fail "the router does not reach the internet, for its packages"
 # What the installer did is traced, to show where it stopped if it did.
 out=$(r "sh -x /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.targets=$ORIGIN:8080 \
 	-set tun.dns=tcp://10.99.0.1:5300 '$link' 2> /tmp/install.trace" 2>&1) || {
@@ -216,6 +240,7 @@ out=$(r "sh -x /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.t
 }
 echo "$out"
 grep -q "^Fetching http://10.99.0.1:8000/novra-linux-amd64" <<< "$out" || fail "the installer did not fetch the release"
+grep -q "installing kmod-tun from OpenWrt's packages" <<< "$out" && echo "(the TUN driver came from OpenWrt's packages)"
 grep -q "^connected: " <<< "$out" || fail "the installer did not see the service connected"
 r "ls -l /usr/bin/novra; df -h /overlay | tail -n 1"
 
@@ -283,6 +308,29 @@ r "sh /tmp/install-openwrt.sh -uninstall"
 r "test ! -e /usr/bin/novra && test ! -e /etc/init.d/novra && test -d /etc/novra" || fail "removed, files are left, or the profiles are gone"
 got=$(lan curl -s -m 10 -o /dev/null -w '%{http_code}' http://10.99.0.1:8000/sha256sums.txt || true)
 [ "$got" = 200 ] || fail "removed, the LAN device does not reach the WAN as before: $got"
+
+say "a router without the TUN driver, and without the internet"
+# The driver's package, fetched while the router still can; then the
+# driver taken away, and the internet.
+if r "command -v apk" > /dev/null; then
+	r "cd /tmp && apk fetch kmod-tun > /dev/null && apk del kmod-tun > /dev/null"
+else
+	r "cd /tmp && opkg download kmod-tun > /dev/null && opkg remove kmod-tun > /dev/null"
+fi
+r "rmmod tun 2> /dev/null; ls /tmp/kmod-tun*"
+kmod=$(r "ls /tmp/kmod-tun*" | head -n 1)
+ip netns exec inet ip route del default
+if r "test -c /dev/net/tun"; then
+	echo "(the driver's device is still there after its package went: the file is not needed here)"
+fi
+out=$(r "sh /tmp/install-openwrt.sh -binary /tmp/novra-given -kmod $kmod" 2>&1) || {
+	echo "$out"
+	fail "installing with the driver from a file failed"
+}
+echo "$out" | tail -n 12
+got=$(page "$ORIGIN")
+[ "$got" = "novra-openwrt-page" ] || fail "with the driver from a file, the LAN device got '$got'"
+echo "with the driver from a file, offline: $got"
 r "sh /tmp/install-openwrt.sh -uninstall -purge"
 r "test ! -e /etc/novra" || fail "purged, the profiles are still there"
 

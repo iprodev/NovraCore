@@ -48,6 +48,9 @@ program to the newest release and keeps the profiles and settings.
   -compressed       keep the program compressed on flash, and unpack it
                     into memory at each start (done anyway where flash is
                     short)
+  -kmod FILE        the kernel's TUN driver, kmod-tun, as a package file of
+                    this firmware, for a router that does not have it and
+                    cannot reach OpenWrt's packages to get it
 
   -uninstall        remove the service, the program and the firewall zone;
                     the profiles and settings stay
@@ -203,6 +206,7 @@ main() {
 	version=
 	from=
 	binary=
+	kmod=
 	compressed=
 	removing=
 	purging=
@@ -210,7 +214,7 @@ main() {
 
 	while [ $# -gt 0 ]; do
 		case "$1" in
-		-set | -version | -from | -binary)
+		-set | -version | -from | -binary | -kmod)
 			[ $# -ge 2 ] || fail "$1 needs a value"
 			case "$1" in
 			-set)
@@ -224,6 +228,7 @@ $2"
 			-version) version=$2 ;;
 			-from) from=${2%/} ;;
 			-binary) binary=$2 ;;
+			-kmod) kmod=$2 ;;
 			esac
 			shift 2
 			;;
@@ -278,19 +283,34 @@ $2"
 		link=$(cat "$link")
 	fi
 
-	# The tunnel device needs the kernel's TUN driver.
+	# The tunnel device needs the kernel's TUN driver, which not every
+	# firmware has: from the file given, or from OpenWrt's packages.
+	[ -z "$kmod" ] || [ -f "$kmod" ] || fail "there is no file $kmod"
 	if [ ! -c /dev/net/tun ]; then
 		modprobe tun > /dev/null 2>&1 || insmod tun > /dev/null 2>&1 || true
 	fi
 	if [ ! -c /dev/net/tun ]; then
-		say "The kernel's TUN driver is missing; installing kmod-tun."
-		if command -v apk > /dev/null 2>&1; then
-			if apk update > /dev/null 2>&1; then apk add kmod-tun > /dev/null 2>&1 || true; fi
-		elif command -v opkg > /dev/null 2>&1; then
-			if opkg update > /dev/null 2>&1; then opkg install kmod-tun > /dev/null 2>&1 || true; fi
+		if [ -n "$kmod" ]; then
+			say "The kernel's TUN driver is missing; installing it from $kmod."
+			if command -v apk > /dev/null 2>&1; then
+				apk add --allow-untrusted "$kmod" || true
+			else
+				opkg install "$kmod" || true
+			fi
+		else
+			say "The kernel's TUN driver is missing; installing kmod-tun from OpenWrt's packages."
+			if command -v apk > /dev/null 2>&1; then
+				if apk update > /dev/null 2>&1; then apk add kmod-tun > /dev/null 2>&1 || true; fi
+			elif command -v opkg > /dev/null 2>&1; then
+				if opkg update > /dev/null 2>&1; then opkg install kmod-tun > /dev/null 2>&1 || true; fi
+			fi
 		fi
 		modprobe tun > /dev/null 2>&1 || true
-		[ -c /dev/net/tun ] || fail "the kernel's TUN driver (kmod-tun) is not on this router and could not be installed; install it (apk add kmod-tun, or opkg install kmod-tun) and run this again"
+		if [ ! -c /dev/net/tun ]; then
+			firmware=$(sed -n "s/^DISTRIB_DESCRIPTION='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" /etc/openwrt_release)
+			target=$(sed -n "s/^DISTRIB_TARGET='\{0,1\}\([^']*\)'\{0,1\}$/\1/p" /etc/openwrt_release)
+			fail "the kernel's TUN driver (kmod-tun) is not on this router and could not be installed. Get the kmod-tun package of this firmware ($firmware, $target) where OpenWrt's packages can be reached, and give it with -kmod FILE; or choose kmod-tun in the OpenWrt Firmware Selector when making the firmware"
+		fi
 	fi
 
 	work=$(mktemp -d /tmp/novra-install.XXXXXX)
