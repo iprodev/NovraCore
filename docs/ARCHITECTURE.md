@@ -576,7 +576,12 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
       end has finished was broken off: the connection behind it failed, or
       the tunnel did. That is passed on as a failure, a TCP reset where the
       connection is TCP, so that a download cut short is not taken for a
-      whole one. This is what the client asks for (since v0.18.0).
+      whole one. This is what the client asks for (since v0.18.0). A
+      destination now sees the end of a request as it would without the
+      tunnel: one that answers nothing to a request whose sender ended its
+      side at once (example.com's servers, seen from a build machine with no
+      tunnel at all) answers nothing through it either, where before the
+      tunnel kept the end from it.
     - Command 1 makes the stream a TCP connection carried as it is. A server
       older than command 3 answers command 3 with "command not supported";
       the client then asks that server with command 1 from then on, and
