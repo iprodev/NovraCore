@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# The router installer, run on OpenWrt itself: the x86-64 image of a
-# release, booted in QEMU, with a device on its LAN and the tunnel's
-# server on its WAN, each in a network of its own. Root is needed, for the
-# networks.
+# The router installer, run on OpenWrt itself: an image of a release,
+# booted in QEMU, with a device on its LAN and the tunnel's server on its
+# WAN, each in a network of its own. Root is needed, for the networks.
 #
-#   sudo scripts/openwrt-e2e.sh 25.12.6
+#   sudo scripts/openwrt-e2e.sh 25.12.6            # x86-64
+#   sudo scripts/openwrt-e2e.sh 24.10.8 malta-be   # MIPS, big-endian
+#
+# Most routers OpenWrt runs on have a big-endian MIPS processor, as the
+# Malta board in QEMU has; there the program is run under emulation of
+# the whole machine, which is slow, and everything waits longer.
 #
 # The WAN side refuses whatever comes from the router itself, as a
 # censored network would: what reaches the destination there came through
@@ -21,6 +25,15 @@
 set -euo pipefail
 
 VERSION=${1:?which OpenWrt release, as 25.12.6}
+TARGET=${2:-x86-64}
+case "$TARGET" in
+	x86-64) ARCH=amd64 SLOW=1 ;;
+	malta-be) ARCH=mips SLOW=4 ;;
+	*)
+		echo "no such router here: $TARGET (x86-64 or malta-be)" >&2
+		exit 2
+		;;
+esac
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /tmp/openwrt-e2e.XXXXXX)
 ZONE=t.example
@@ -52,8 +65,8 @@ finish() {
 	ip netns del client 2> /dev/null || true
 	ip netns del inet 2> /dev/null || true
 	for dev in brl brw tap-lan tap-wan vl0 vw0 vu0; do ip link del "$dev" 2> /dev/null || true; done
-	iptables -t nat -D POSTROUTING -s 10.98.0.0/30 -j MASQUERADE 2> /dev/null || true
-	iptables -t nat -D POSTROUTING -s 10.99.0.0/24 -j MASQUERADE 2> /dev/null || true
+	iptables -t nat -D POSTROUTING -s 10.98.0.0/30 ! -d 10.98.0.0/30 -j MASQUERADE 2> /dev/null || true
+	iptables -t nat -D POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE 2> /dev/null || true
 	iptables -D FORWARD -i vu0 -j ACCEPT 2> /dev/null || true
 	iptables -D FORWARD -o vu0 -j ACCEPT 2> /dev/null || true
 	exit "$status"
@@ -72,18 +85,39 @@ lan() { ip netns exec client "$@"; }
 say "the programs"
 cd "$HERE"
 # Static, as a release is: OpenWrt's C library is not this machine's.
-CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$WORK/novra" ./cmd/novra
+# MIPS without a floating-point unit, as the release's.
+CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH GOMIPS=softfloat go build -trimpath -ldflags '-s -w' -o "$WORK/novra" ./cmd/novra
 go build -o "$WORK/tunnelserver" ./internal/e2e/tunnelserver
-"$WORK/novra" version
+file "$WORK/novra" 2> /dev/null || true
 
-say "OpenWrt $VERSION"
-base=https://downloads.openwrt.org/releases/$VERSION/targets/x86/64
-image=openwrt-$VERSION-x86-64-generic-squashfs-combined.img.gz
-curl -fsSL --retry 3 -o "$WORK/$image" "$base/$image"
-curl -fsSL --retry 3 -o "$WORK/sha256sums" "$base/sha256sums"
-(cd "$WORK" && grep " \*$image\$" sha256sums | sha256sum -c -)
-# The image has padding after its end, which gunzip says (status 2).
-gunzip -c "$WORK/$image" > "$WORK/openwrt.img" || [ $? = 2 ]
+say "OpenWrt $VERSION, $TARGET"
+fetch() {
+	curl -fsSL --retry 3 -o "$WORK/$1" "$base/$1"
+	(cd "$WORK" && grep " \*$1\$" sha256sums | sha256sum -c -)
+}
+case "$TARGET" in
+	x86-64)
+		base=https://downloads.openwrt.org/releases/$VERSION/targets/x86/64
+		curl -fsSL --retry 3 -o "$WORK/sha256sums" "$base/sha256sums"
+		image=openwrt-$VERSION-x86-64-generic-squashfs-combined.img.gz
+		fetch "$image"
+		# The image has padding after its end, which gunzip says
+		# (status 2).
+		gunzip -c "$WORK/$image" > "$WORK/openwrt.img" || [ $? = 2 ]
+		;;
+	malta-be)
+		base=https://downloads.openwrt.org/releases/$VERSION/targets/malta/be
+		curl -fsSL --retry 3 -o "$WORK/sha256sums" "$base/sha256sums"
+		kernel=openwrt-$VERSION-malta-be-vmlinux.elf
+		image=openwrt-$VERSION-malta-be-rootfs-squashfs.img.gz
+		fetch "$kernel"
+		fetch "$image"
+		gunzip -c "$WORK/$image" > "$WORK/openwrt.img" || [ $? = 2 ]
+		# Room after the root file system, which OpenWrt makes the
+		# writable overlay of, as on a router's flash.
+		truncate -s 160M "$WORK/openwrt.img"
+		;;
+esac
 
 say "the networks: a LAN with a device, and a WAN with the tunnel's server"
 ip netns add client
@@ -125,8 +159,11 @@ ip netns exec inet ip link set vu1 up
 ip netns exec inet ip route add default via 10.98.0.1
 ip netns exec inet sysctl -qw net.ipv4.ip_forward=1
 sysctl -qw net.ipv4.ip_forward=1
-iptables -t nat -A POSTROUTING -s 10.98.0.0/30 -j MASQUERADE
-iptables -t nat -A POSTROUTING -s 10.99.0.0/24 -j MASQUERADE
+# Only what leaves for the internet: where bridged frames pass through
+# this machine's firewall (br_netfilter), those between the router and
+# the WAN side would be rewritten too.
+iptables -t nat -A POSTROUTING -s 10.98.0.0/30 ! -d 10.98.0.0/30 -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.99.0.0/24 ! -d 10.99.0.0/24 -j MASQUERADE
 iptables -I FORWARD -i vu0 -j ACCEPT
 iptables -I FORWARD -o vu0 -j ACCEPT
 
@@ -139,9 +176,9 @@ mkdir "$WORK/www" "$WORK/release"
 echo "novra-openwrt-page" > "$WORK/www/index.html"
 (cd "$WORK/www" && exec ip netns exec inet python3 -m http.server 8080 --bind "$ORIGIN") > /dev/null 2>&1 &
 pids+=($!)
-cp "$WORK/novra" "$WORK/release/novra-linux-amd64"
+cp "$WORK/novra" "$WORK/release/novra-linux-$ARCH"
 cp "$HERE/install-openwrt.sh" "$WORK/release/"
-(cd "$WORK/release" && sha256sum novra-linux-amd64 install-openwrt.sh > sha256sums.txt)
+(cd "$WORK/release" && sha256sum "novra-linux-$ARCH" install-openwrt.sh > sha256sums.txt)
 (cd "$WORK/release" && exec ip netns exec inet python3 -m http.server 8000 --bind 10.99.0.1) > /dev/null 2>&1 &
 pids+=($!)
 cat > "$WORK/servers.py" << 'EOF'
@@ -203,15 +240,30 @@ ip netns exec inet python3 "$WORK/servers.py" "$ORIGIN" "$NAME" > "$WORK/servers
 pids+=($!)
 
 say "the router"
-accel=tcg
-[ -w /dev/kvm ] && accel=kvm
-qemu-system-x86_64 -machine "accel=$accel" -m 256 -smp 2 -display none -monitor none \
-	-serial "file:$WORK/serial.log" -drive "file=$WORK/openwrt.img,format=raw,if=virtio" \
-	-netdev tap,id=lan,ifname=tap-lan,script=no,downscript=no -device virtio-net-pci,netdev=lan,mac=52:54:00:00:01:01 \
-	-netdev tap,id=wan,ifname=tap-wan,script=no,downscript=no -device virtio-net-pci,netdev=wan,mac=52:54:00:00:01:02 &
+taps=(-netdev "tap,id=lan,ifname=tap-lan,script=no,downscript=no" -netdev "tap,id=wan,ifname=tap-wan,script=no,downscript=no")
+case "$TARGET" in
+	x86-64)
+		accel=tcg
+		[ -w /dev/kvm ] && accel=kvm
+		qemu-system-x86_64 -machine "accel=$accel" -m 256 -smp 2 -display none -monitor none \
+			-serial "file:$WORK/serial.log" -drive "file=$WORK/openwrt.img,format=raw,if=virtio" "${taps[@]}" \
+			-device virtio-net-pci,netdev=lan,mac=52:54:00:00:01:01 \
+			-device virtio-net-pci,netdev=wan,mac=52:54:00:00:01:02 &
+		;;
+	malta-be)
+		# The LAN card first, eth0, and the WAN card second, eth1,
+		# as OpenWrt names them on this board; in the board's PCI
+		# slots 1 and 2 (0x12, 0x13), whose interrupts are wired.
+		qemu-system-mips -machine malta -m 256 -display none -vga none -monitor none -nic none \
+			-serial "file:$WORK/serial.log" -kernel "$WORK/$kernel" -append "root=/dev/sda console=ttyS0" \
+			-drive "file=$WORK/openwrt.img,format=raw" "${taps[@]}" \
+			-device pcnet,netdev=lan,mac=52:54:00:00:01:01,addr=0x12 \
+			-device pcnet,netdev=wan,mac=52:54:00:00:01:02,addr=0x13 &
+		;;
+esac
 pids+=($!)
 up() {
-	for _ in $(seq 1 90); do
+	for _ in $(seq 1 $((90 * SLOW))); do
 		r true 2> /dev/null && return 0
 		sleep 2
 	done
@@ -219,7 +271,10 @@ up() {
 }
 up
 r "cat /etc/openwrt_release | grep DISTRIB_DESCRIPTION; uname -r"
-r "uci set network.wan.proto=static; uci set network.wan.ipaddr=10.99.0.2; uci set network.wan.netmask=255.255.255.0;
+# The Malta board names no WAN when its second card has not come up by
+# the first boot; it is named here.
+r "uci set network.wan=interface; uci set network.wan.device=eth1;
+	uci set network.wan.proto=static; uci set network.wan.ipaddr=10.99.0.2; uci set network.wan.netmask=255.255.255.0;
 	uci set network.wan.gateway=10.99.0.1; uci -q delete network.wan.dns;
 	uci add_list network.wan.dns=1.1.1.1; uci add_list network.wan.dns=8.8.8.8;
 	uci -q delete network.wan6; uci commit network; /etc/init.d/network reload"
@@ -227,9 +282,12 @@ for _ in $(seq 1 30); do
 	r "ping -c 1 -W 1 10.99.0.1" > /dev/null 2>&1 && break
 	sleep 1
 done
-r "ping -c 1 -W 2 10.99.0.1" > /dev/null || fail "the router does not reach its WAN"
+if ! r "ping -c 1 -W 2 10.99.0.1" > /dev/null; then
+	r "ip addr; ip route; uci show network.wan; logread | grep -v dropbear | tail -n 20" || true
+	fail "the router does not reach its WAN"
+fi
 
-page() { lan curl -s -m "${2:-10}" "http://$1:8080/" || true; }
+page() { lan curl -s -m "${2:-$((10 * SLOW))}" "http://$1:8080/" || true; }
 say "before: the destination is out of reach, as behind a censor"
 [ -z "$(page "$ORIGIN" 5)" ] || fail "the LAN device reaches the destination without the tunnel"
 
@@ -246,7 +304,7 @@ out=$(r "sh -x /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.t
 	fail "the installer failed"
 }
 echo "$out"
-grep -q "^Fetching http://10.99.0.1:8000/novra-linux-amd64" <<< "$out" || fail "the installer did not fetch the release"
+grep -q "^Fetching http://10.99.0.1:8000/novra-linux-$ARCH" <<< "$out" || fail "the installer did not fetch the release"
 grep -q "installing kmod-tun from OpenWrt's packages" <<< "$out" && echo "(the TUN driver came from OpenWrt's packages)"
 grep -q "^connected: " <<< "$out" || fail "the installer did not see the service connected"
 r "ls -l /usr/bin/novra; df -h /overlay | tail -n 1"
@@ -260,7 +318,7 @@ got=$(page "$ORIGIN")
 echo "by address: $got"
 # The name is asked of the router, as a LAN device does; this machine's
 # own way of resolving names is not the LAN device's.
-addr=$(lan dig +short +time=5 +tries=2 @192.168.1.1 "$NAME" A || true)
+addr=$(lan dig +short +time=$((5 * SLOW)) +tries=2 @192.168.1.1 "$NAME" A || true)
 if [ "$addr" != "$ORIGIN" ]; then
 	lan dig +time=5 +tries=1 @192.168.1.1 "$NAME" A || true
 	r "logread -e dnsmasq | tail -n 15; logread -e novra | tail -n 15" || true
@@ -268,7 +326,7 @@ if [ "$addr" != "$ORIGIN" ]; then
 	cat "$WORK/servers.log" || true
 	fail "the router's resolver answered '$addr' for $NAME"
 fi
-got=$(lan curl -s -m 10 --resolve "$NAME:8080:$addr" "http://$NAME:8080/" || true)
+got=$(lan curl -s -m $((10 * SLOW)) --resolve "$NAME:8080:$addr" "http://$NAME:8080/" || true)
 [ "$got" = "novra-openwrt-page" ] || fail "the LAN device got '$got' from the destination by name"
 echo "by name, the router's resolver asked through the tunnel: $got"
 got=$(r "wget -q -O- http://$ORIGIN:8080/" || true)
@@ -276,7 +334,7 @@ got=$(r "wget -q -O- http://$ORIGIN:8080/" || true)
 echo "the router's own traffic: $got"
 got=$(lan python3 -c '
 import socket, sys
-s = socket.create_connection((sys.argv[1], 8081), timeout=20)
+s = socket.create_connection((sys.argv[1], 8081), timeout=20 * int(sys.argv[2]))
 s.sendall(b"r" * 1000)
 s.shutdown(socket.SHUT_WR)
 data = b""
@@ -286,7 +344,7 @@ while True:
         break
     data += chunk
 print(data.decode())
-' "$ORIGIN" || true)
+' "$ORIGIN" "$SLOW" || true)
 [ "$got" = "1000 bytes, to the end" ] || fail "a request whose end is waited for: '$got'"
 echo "the end of a request: $got"
 # shellcheck disable=SC2016 # it is the router's shell that expands it
@@ -299,7 +357,7 @@ for _ in $(seq 1 60); do
 	sleep 1
 done
 up
-for _ in $(seq 1 60); do
+for _ in $(seq 1 $((60 * SLOW))); do
 	r "NOVRA_DIR=/etc/novra novra status" 2> /dev/null | grep -q '^connected' && break
 	sleep 2
 done
@@ -357,4 +415,4 @@ echo "with the driver from a file, offline: $got"
 r "sh /tmp/install-openwrt.sh -uninstall -purge"
 r "test ! -e /etc/novra" || fail "purged, the profiles are still there"
 
-say "all well on OpenWrt $VERSION"
+say "all well on OpenWrt $VERSION, $TARGET"
