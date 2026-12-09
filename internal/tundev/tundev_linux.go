@@ -53,7 +53,10 @@ func Open(cfg Config) (*Device, error) {
 	dev, err := tun.CreateTUN(cfg.Name, cfg.MTU)
 	if err != nil {
 		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
-			return nil, fmt.Errorf("tundev: opening a tunnel device needs root: %w", err)
+			// Root, or what root has here: the right to administer the
+			// network and the use of /dev/net/tun, which a service's
+			// sandbox may take away even from root.
+			return nil, fmt.Errorf("tundev: opening a tunnel device needs root, with CAP_NET_ADMIN and the use of /dev/net/tun: %w", err)
 		}
 		return nil, fmt.Errorf("tundev: %w", err)
 	}
