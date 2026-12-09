@@ -37,6 +37,8 @@ const (
 	MethodCheck          = "engine.check"
 	MethodProfilesLink   = "profiles.link"
 	MethodWARPRegister   = "warp.register"
+	MethodScanStart      = "scan.start"
+	MethodScanCancel     = "scan.cancel"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -177,6 +179,18 @@ type LinkResult struct {
 }
 
 // WARPParams are the parameters of warp.register.
+// ScanParams are the parameters of scan.start.
+type ScanParams struct {
+	// Profile is the ID of the profile to search resolvers for.
+	Profile string `json:"profile"`
+	// Chain is the index of its chain to search for; absent, the first
+	// that runs over DNS.
+	Chain *int `json:"chain,omitempty"`
+	// Keep puts what is found into the profile, before its own
+	// resolvers, once the search is over.
+	Keep bool `json:"keep,omitempty"`
+}
+
 type WARPParams struct {
 	// MASQUEFirst puts MASQUE before WireGuard in what the profile
 	// tries.

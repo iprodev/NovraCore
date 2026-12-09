@@ -13,11 +13,14 @@ import (
 // Update is one thing the engine tells its subscribers: a change of state,
 // or a line of its log.
 type Update struct {
-	// Status is set for a change of state.
+	// Status is set for a change of state, and while the engine connects
+	// for a change of the chains being tried.
 	Status *Status `json:"status,omitempty"`
 	// Log is set for a log record: an object with time, level and msg,
 	// and whatever else the record carries.
 	Log json.RawMessage `json:"log,omitempty"`
+	// Scan is set for how a search for resolvers goes (Engine.Scan).
+	Scan *ScanUpdate `json:"scan,omitempty"`
 }
 
 // maxBacklog is how many updates wait for a subscriber that is slow. Log

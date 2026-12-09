@@ -6,16 +6,19 @@ package mobile
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
+	"net"
 	"net/netip"
 	"os"
 	"testing"
 
-	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/testpeer"
-	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/server"
 )
 
 var update = flag.Bool("update", false, "write down what the engine answers")
@@ -39,11 +42,11 @@ func TestWhatTheAppReads(t *testing.T) {
 	}
 	defer apps.Close()
 	exits := testpeer.NewExits()
-	registry := transport.NewRegistry()
-	for _, spec := range []transport.Spec{carrier.DirectSpec, exits.Spec()} {
-		if err := registry.Register(spec); err != nil {
-			t.Fatal(err)
-		}
+	// The stages Novra is built with, and a stand-in for the exits of the
+	// profile that connects.
+	registry := builtin.Registry()
+	if err := registry.Register(exits.Spec()); err != nil {
+		t.Fatal(err)
 	}
 	host := &phone{t: t, apps: apps}
 	s, err := start(t.TempDir(), host, registry)
@@ -118,7 +121,8 @@ func TestWhatTheAppReads(t *testing.T) {
 	for _, event := range events {
 		var e struct {
 			Status *struct {
-				State string `json:"state"`
+				State  string   `json:"state"`
+				Trying []string `json:"trying"`
 			} `json:"status"`
 			Log *struct {
 				Message string `json:"msg"`
@@ -130,17 +134,63 @@ func TestWhatTheAppReads(t *testing.T) {
 		switch {
 		case e.Status != nil && e.Status.State == "connected":
 			answers["event, connected"] = steady(t, event)
+		case e.Status != nil && e.Status.State == "connecting" && len(e.Status.Trying) > 0 && answers["event, trying"] == nil:
+			answers["event, trying"] = steady(t, event)
 		case e.Log != nil && e.Log.Message == "connected":
 			answers["event, log"] = steady(t, event)
 		}
 	}
-	for _, name := range []string{"event, connected", "event, log"} {
+	for _, name := range []string{"event, connected", "event, log", "event, trying"} {
 		if answers[name] == nil {
 			t.Fatalf("the phone was not sent %q; it was sent %q", name, events)
 		}
 	}
 	ask("engine.disconnect", "engine.disconnect", nil)
+
+	// A search for resolvers is for a profile that runs over DNS.
+	_, err = s.Call("scan.start", `{"profile":"home"}`)
+	if err == nil {
+		t.Fatal("a search began for a profile with no DNS tunnel")
+	}
+	answers["error, scan of a profile with no DNS tunnel"] = steady(t, err.Error())
 	ask("profiles.delete", "profiles.delete", map[string]any{"id": "home"})
+
+	// One that does: of its two resolvers one is the tunnel's server and
+	// the other does not answer, and the network's own is not there.
+	// Only the network's own list, so that no resolver on the internet
+	// is asked.
+	changed.Discovery.Lists = []string{"system"}
+	if _, err := s.Call("settings.put", string(must(json.Marshal(map[string]any{"settings": changed})))); err != nil {
+		t.Fatal(err)
+	}
+	host.mu.Lock()
+	host.resolver, host.events = "127.0.0.1", nil
+	host.mu.Unlock()
+	if _, err := s.Call("profiles.import", string(must(json.Marshal(map[string]any{"link": tunnelLink(t)})))); err != nil {
+		t.Fatal(err)
+	}
+	ask("scan.start", "scan.start", map[string]any{"profile": "tunnel", "keep": true})
+	host.awaitEvent(`"state":"done"`)
+	host.mu.Lock()
+	events = append([]string(nil), host.events...)
+	host.mu.Unlock()
+	for _, event := range events {
+		var e struct {
+			Scan *struct {
+				State string `json:"state"`
+			} `json:"scan"`
+		}
+		if json.Unmarshal([]byte(event), &e) == nil && e.Scan != nil && (e.Scan.State == "done" || answers["event, scan begins"] == nil) {
+			answers["event, scan "+map[string]string{"done": "done", "searching": "begins"}[e.Scan.State]] = steady(t, event)
+		}
+	}
+	for _, name := range []string{"event, scan begins", "event, scan done"} {
+		if answers[name] == nil {
+			t.Fatalf("the phone was not sent %q; it was sent %q", name, events)
+		}
+	}
+	ask("scan.cancel", "scan.cancel", nil)
+	ask("profiles.delete, searched", "profiles.delete", map[string]any{"id": "tunnel"})
 
 	got, err := json.MarshalIndent(answers, "", "  ")
 	if err != nil {
@@ -183,6 +233,8 @@ func steady(t *testing.T, text string) any {
 		"streams_failed": 0,
 		"bytes_sent":     1536,
 		"bytes_received": 5242880,
+		"resolver":       "192.0.2.53:53",
+		"rtt_ms":         12,
 	}
 	var walk func(any)
 	walk = func(v any) {
@@ -202,5 +254,55 @@ func steady(t *testing.T, text string) any {
 		}
 	}
 	walk(v)
+	return v
+}
+
+// tunnelLink starts a tunnel server for the test and returns the link of a
+// profile, called tunnel, with two resolvers: one that does not answer,
+// and the server itself.
+func tunnelLink(t *testing.T) string {
+	t.Helper()
+	priv, pub, err := noise.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		server.Serve(ctx, server.Config{Zone: "t.example.com", PrivateKey: priv}, conn, ln)
+		close(served)
+	}()
+	t.Cleanup(func() { cancel(); <-served; silent.Close() })
+	p, err := server.ClientProfile(server.LinkOptions{
+		Zone: "t.example.com", PublicKey: pub,
+		Resolvers: []string{silent.LocalAddr().String(), conn.LocalAddr().String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.ID, p.Name = "tunnel", "tunnel"
+	link, err := config.EncodeLink(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
 	return v
 }

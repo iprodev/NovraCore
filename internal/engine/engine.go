@@ -32,6 +32,13 @@ const (
 	// A check that fails is made once more after recheckAfter before the
 	// path counts as lost: one lost packet is not a lost path.
 	recheckAfter = 3 * time.Second
+
+	// A chain lost within shortLived of connecting is tried after the
+	// others for lastFor: a tunnel a censor lets come up and then stops,
+	// as WireGuard where it is filtered, would otherwise be tried first
+	// every time, and be lost again every time.
+	shortLived = 5 * time.Minute
+	lastFor    = 30 * time.Minute
 )
 
 // Memory is where the engine keeps which chain of a profile connected on
@@ -89,6 +96,10 @@ type Status struct {
 	Name    string `json:"name,omitempty"`
 	// Chain lists the stages of the active chain, from the top down.
 	Chain string `json:"chain,omitempty"`
+	// Trying lists the chains being tried while the engine connects or
+	// reconnects, each as Chain does, in the profile's order: chains
+	// that do not get in each other's way are tried side by side.
+	Trying []string `json:"trying,omitempty"`
 	// Error is why the engine failed, or why it is reconnecting.
 	Error string `json:"error,omitempty"`
 	// SOCKS5 is the address the proxy listens on.
@@ -124,11 +135,13 @@ type Engine struct {
 	// stopped is closed when Run returns.
 	stopped chan struct{}
 
-	// status is the published copy of the state, for readers.
-	mu     sync.Mutex
-	status Status
-	out    *outbound
-	routes routeCounters
+	// status is the published copy of the state, for readers, and
+	// current the session it is about.
+	mu      sync.Mutex
+	status  Status
+	current uint64
+	out     *outbound
+	routes  routeCounters
 
 	// raceMu keeps raced, which is closed when every attempt of the last
 	// race of chains has ended. A race starts only then: the attempts of
@@ -137,9 +150,15 @@ type Engine struct {
 	raceMu sync.Mutex
 	raced  chan struct{}
 
+	// searches keeps when chains were last searched resolvers for, and
+	// scan the search asked for through Scan.
+	searches searches
+	scan     scanning
+
 	// For tests: shorter waits than a person is given.
 	retryFirst, recheckAfter, probeTimeout time.Duration
 	healthInterval, raceAfter              time.Duration
+	searchTimeout, searchEvery             time.Duration
 }
 
 type command struct {
@@ -161,6 +180,7 @@ type event struct {
 	gen   uint64
 	kind  Event
 	chain *chain.Chain // with EventValidated
+	index int          // with EventValidated: which of the profile's chains
 	err   error        // with EventFailed and EventPathLost
 	net   string       // with EventValidated: the network it was built on
 }
@@ -182,6 +202,9 @@ func New(cfg Config) *Engine {
 		recheckAfter: recheckAfter,
 		probeTimeout: probeTimeout,
 		raceAfter:    chain.RaceAfter,
+
+		searchTimeout: searchTimeout,
+		searchEvery:   searchEvery,
 	}
 	e.log = slog.New(tee{cfg.Logger.Handler(), e.hub.handler()})
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
@@ -261,6 +284,32 @@ func (e *Engine) Status() Status {
 	return s
 }
 
+// attempting notes that an attempt at chain i of session s began (by 1)
+// or ended (by -1), and, while s is the session the status is about and
+// the engine connects, publishes the chains being tried.
+func (e *Engine) attempting(s *session, i int, by int) {
+	e.mu.Lock()
+	if s.trying == nil {
+		s.trying = map[int]int{}
+	}
+	if s.trying[i] += by; s.trying[i] <= 0 {
+		delete(s.trying, i)
+	}
+	if s.gen != e.current || (e.status.State != StateConnecting && e.status.State != StateReconnecting) {
+		e.mu.Unlock()
+		return
+	}
+	var trying []string
+	for k := range s.profile.Chains {
+		if s.trying[k] > 0 {
+			trying = append(trying, s.profile.Chains[k].Stages())
+		}
+	}
+	e.status.Trying = trying
+	e.mu.Unlock()
+	e.hub.publishState(e.Status())
+}
+
 // Subscribe returns the engine's updates from now on: every change of
 // state, and its log. Cancel ends the subscription.
 func (e *Engine) Subscribe() *Subscription {
@@ -281,6 +330,14 @@ type session struct {
 	work sync.WaitGroup
 	// phase cancels the connector or monitor that is running.
 	phase context.CancelFunc
+
+	// trying counts the attempts under way, by chain; e.mu guards it.
+	trying map[int]int
+	// index is the chain in use and since when, and lost when chains
+	// were lost soon after they connected, by index; e.mu guards lost.
+	index int
+	since time.Time
+	lost  map[int]time.Time
 
 	listener net.Listener
 	chain    *chain.Chain
@@ -310,6 +367,9 @@ func (e *Engine) Run(ctx context.Context) {
 		state = next
 		e.mu.Lock()
 		e.status.State, e.status.StateName, e.status.Since = next, next.String(), time.Now()
+		if next != StateConnecting && next != StateReconnecting {
+			e.status.Trying = nil
+		}
 		if change != nil {
 			change(&e.status)
 		}
@@ -363,7 +423,7 @@ func (e *Engine) Run(ctx context.Context) {
 			case c.connect != nil:
 				if err := apply(EventConnect, func(st *Status) {
 					st.Profile, st.Name = c.connect.profile.ID, c.connect.profile.Name
-					st.Chain, st.Error, st.SOCKS5, st.Network = "", "", "", ""
+					st.Chain, st.Error, st.SOCKS5, st.Network, st.Trying = "", "", "", "", nil
 				}); err != nil {
 					c.reply <- err
 					continue
@@ -372,6 +432,9 @@ func (e *Engine) Run(ctx context.Context) {
 				e.out.reset()
 				e.routes.reset()
 				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router}
+				e.mu.Lock()
+				e.current, e.status.Trying = gen, nil
+				e.mu.Unlock()
 				s.ctx, s.cancel = context.WithCancel(ctx)
 				if err := e.listen(s); err != nil {
 					s.cancel()
@@ -427,7 +490,7 @@ func (e *Engine) Run(ctx context.Context) {
 					ev.chain.Close()
 					continue
 				}
-				s.chain = ev.chain
+				s.chain, s.index, s.since = ev.chain, ev.index, time.Now()
 				if old := e.out.set(ev.chain); old != nil {
 					old.Close()
 				}
@@ -449,6 +512,17 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				e.log.Warn("the connection was lost; connecting again", "err", ev.err)
+				if time.Since(s.since) < shortLived && len(s.profile.Chains) > 1 {
+					// As where a censor lets a tunnel come up and
+					// stops it soon after: the others go first.
+					e.log.Info("the chain was lost soon after it connected: the others are tried first for a while", "chain", s.index)
+					e.mu.Lock()
+					if s.lost == nil {
+						s.lost = map[int]time.Time{}
+					}
+					s.lost[s.index] = time.Now()
+					e.mu.Unlock()
+				}
 				lost := e.out.set(nil)
 				s.chain = nil
 				apply(EventPathLost, func(st *Status) { st.Chain, st.Error = "", ev.err.Error() })
@@ -595,10 +669,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
 	}
+	// The network of the round being made, for what was found on it.
+	network := ""
 	try := func(ctx context.Context, i int) (*chain.Chain, error) {
 		e.log.Debug("trying a chain", "chain", i)
+		e.attempting(s, i, 1)
+		defer e.attempting(s, i, -1)
+		c := e.resolversFor(ctx, s, i, network)
 		bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-		ch, err := chain.Build(bctx, e.cfg.Registry, env, s.profile.Chains[i])
+		ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
 		cancel()
 		if err == nil {
 			if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
@@ -622,7 +701,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	started := time.Now()
 	wait := e.retryFirst
 	for round := 1; ; round++ {
-		network := ""
+		network = ""
 		if e.cfg.Network != nil {
 			network = e.cfg.Network()
 		}
@@ -630,7 +709,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
 		}
-		r, ok := e.race(ctx, s, order(s.profile.Chains, remembered), holds, try)
+		r, ok := e.race(ctx, s, e.lastTheLost(s, order(s.profile.Chains, remembered)), holds, try)
 		if !ok {
 			return event{kind: EventStopped}
 		}
@@ -640,7 +719,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 					e.log.Debug("which chain connected could not be noted", "err", err)
 				}
 			}
-			return event{kind: EventValidated, chain: r.Chain, net: network}
+			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
 		}
 		errs := make([]error, len(r.Failures))
 		for k, f := range r.Failures {
@@ -708,6 +787,22 @@ var closed = func() chan struct{} {
 	close(c)
 	return c
 }()
+
+// lastTheLost moves the chains of tries that were lost soon after they
+// connected, within lastFor, to the end, as they were.
+func (e *Engine) lastTheLost(s *session, tries []int) []int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var first, last []int
+	for _, i := range tries {
+		if at, ok := s.lost[i]; ok && time.Since(at) < lastFor {
+			last = append(last, i)
+		} else {
+			first = append(first, i)
+		}
+	}
+	return append(first, last...)
+}
 
 // order returns the indexes of chains in the order to try them: the one
 // with the remembered digest first, the rest as the profile has them.

@@ -114,6 +114,26 @@ func (p *phone) await(state string) {
 	}
 }
 
+// awaitEvent waits until the phone was sent an event that holds text.
+func (p *phone) awaitEvent(text string) {
+	p.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		p.mu.Lock()
+		events := append([]string(nil), p.events...)
+		p.mu.Unlock()
+		for _, e := range events {
+			if strings.Contains(e, text) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			p.t.Fatalf("the phone was not sent %q; it was sent %q", text, events)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // The engine as an app has it: the control API through Call, the events
 // through the host, and the phone's traffic through a device the host
 // hands over.

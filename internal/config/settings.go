@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -39,7 +40,25 @@ type Settings struct {
 	Routing router.Config `json:"routing"`
 	// TUN is the tunnel device, which takes the whole system's traffic.
 	TUN TUNSettings `json:"tun"`
+	// Discovery is the search for resolvers that carry a chain's DNS
+	// tunnel when none of its own reaches the tunnel's server.
+	Discovery DiscoverySettings `json:"discovery"`
 }
+
+// DiscoverySettings shape the search for resolvers (internal/discover).
+type DiscoverySettings struct {
+	// Enabled searches when none of a DNS chain's own resolvers reaches
+	// the tunnel's server. The search sends the tunnel's queries to the
+	// resolvers of the lists, so that each of them sees the tunnel's zone.
+	Enabled bool `json:"enabled"`
+	// Lists are where the candidates come from, in order: "system" (the
+	// resolvers of the network the device is on), "iran" and "global"
+	// (lists that come with Novra).
+	Lists []string `json:"lists"`
+}
+
+// DiscoveryLists are the lists a search can take its candidates from.
+var DiscoveryLists = []string{"system", "iran", "global"}
 
 // TUNSettings describe the tunnel device. Opening one needs root, and is
 // so far done on Linux only.
@@ -102,6 +121,9 @@ func DefaultSettings() Settings {
 		},
 		// DNS over HTTPS: port 443 is the one every exit lets through.
 		TUN: TUNSettings{DNS: []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}},
+		// The network's own resolvers first: in a shutdown they are what
+		// still reaches the outside.
+		Discovery: DiscoverySettings{Enabled: true, Lists: append([]string(nil), DiscoveryLists...)},
 	}
 }
 
@@ -180,6 +202,19 @@ func (s *Settings) Validate() error {
 	}
 	if len(s.TUN.DNS) > 8 {
 		return bad("tun.dns: more than 8")
+	}
+	seen := map[string]bool{}
+	for _, name := range s.Discovery.Lists {
+		if !slices.Contains(DiscoveryLists, name) {
+			return bad("discovery.lists: there is no list %q; there are %s", name, strings.Join(DiscoveryLists, ", "))
+		}
+		if seen[name] {
+			return bad("discovery.lists: %q twice", name)
+		}
+		seen[name] = true
+	}
+	if s.Discovery.Enabled && len(s.Discovery.Lists) == 0 {
+		return bad("discovery.lists: a search needs a list to take resolvers from")
 	}
 	for i, text := range s.TUN.DNS {
 		resolver, err := carrier.ParseResolver(text)

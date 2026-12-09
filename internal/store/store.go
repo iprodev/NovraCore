@@ -305,9 +305,26 @@ type profileMemory struct {
 }
 
 type recall struct {
+	// Chain is the chain that connected last on the network, if one has.
 	Chain string    `json:"chain"`
 	At    time.Time `json:"at"`
+	// Found are the resolvers a search found on the network, by chain.
+	Found map[string]*found `json:"found,omitempty"`
 }
+
+// found is what a search found for a chain over DNS on a network.
+type found struct {
+	Resolvers []string  `json:"resolvers"`
+	At        time.Time `json:"at"`
+}
+
+const (
+	// maxFound is how many resolvers are kept for a chain, and
+	// maxFoundChains how many chains of a profile are kept them for on
+	// one network.
+	maxFound       = 8
+	maxFoundChains = 16
+)
 
 func (s *Store) readMemory() *memory {
 	m := &memory{Schema: 1, Profiles: map[string]*profileMemory{}}
@@ -341,10 +358,65 @@ func (s *Store) Recall(profile, network string) string {
 	if p == nil {
 		return ""
 	}
-	if r := p.Networks[network]; r != nil && network != "" {
+	if r := p.Networks[network]; r != nil && network != "" && r.Chain != "" {
 		return r.Chain
 	}
 	return p.Last
+}
+
+// RecallResolvers returns the resolvers a search found for a chain of a
+// profile on a network, or nothing.
+func (s *Store) RecallResolvers(profile, network, chain string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.readMemory().Profiles[profile]
+	if p == nil || network == "" {
+		return nil
+	}
+	r := p.Networks[network]
+	if r == nil || r.Found[chain] == nil {
+		return nil
+	}
+	return append([]string(nil), r.Found[chain].Resolvers...)
+}
+
+// RememberResolvers notes the resolvers a search found for a chain of a
+// profile on a network, in place of what was found there before.
+func (s *Store) RememberResolvers(profile, network, chain string, resolvers []string) error {
+	if network == "" || len(resolvers) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	p := m.Profiles[profile]
+	if p == nil {
+		p = &profileMemory{}
+		m.Profiles[profile] = p
+	}
+	if p.Networks == nil {
+		p.Networks = map[string]*recall{}
+	}
+	r := p.Networks[network]
+	if r == nil {
+		r = &recall{At: time.Now().UTC()}
+		p.Networks[network] = r
+	}
+	if r.Found == nil {
+		r.Found = map[string]*found{}
+	}
+	r.Found[chain] = &found{Resolvers: append([]string(nil), resolvers[:min(len(resolvers), maxFound)]...), At: time.Now().UTC()}
+	for len(r.Found) > maxFoundChains {
+		oldest := ""
+		for name, f := range r.Found {
+			if name != chain && (oldest == "" || f.At.Before(r.Found[oldest].At)) {
+				oldest = name
+			}
+		}
+		delete(r.Found, oldest)
+	}
+	s.pruneNetworks(p, network)
+	return s.writeMemory(m)
 }
 
 // Remember notes that a chain of a profile connected on a network.
@@ -362,21 +434,31 @@ func (s *Store) Remember(profile, network, chain string) error {
 		if p.Networks == nil {
 			p.Networks = map[string]*recall{}
 		}
-		p.Networks[network] = &recall{Chain: chain, At: time.Now().UTC()}
-		for len(p.Networks) > maxNetworks {
-			// The one not seen for longest goes, and never the one
-			// just seen.
-			oldest := ""
-			for name, r := range p.Networks {
-				if name == network {
-					continue
-				}
-				if oldest == "" || r.At.Before(p.Networks[oldest].At) || (r.At.Equal(p.Networks[oldest].At) && name < oldest) {
-					oldest = name
-				}
-			}
-			delete(p.Networks, oldest)
+		r := p.Networks[network]
+		if r == nil {
+			r = &recall{}
+			p.Networks[network] = r
 		}
+		// What was found there stays.
+		r.Chain, r.At = chain, time.Now().UTC()
+		s.pruneNetworks(p, network)
 	}
 	return s.writeMemory(m)
+}
+
+// pruneNetworks keeps the memory of a profile to maxNetworks networks:
+// the one not seen for longest goes, and never the one just seen.
+func (s *Store) pruneNetworks(p *profileMemory, network string) {
+	for len(p.Networks) > maxNetworks {
+		oldest := ""
+		for name, r := range p.Networks {
+			if name == network {
+				continue
+			}
+			if oldest == "" || r.At.Before(p.Networks[oldest].At) || (r.At.Equal(p.Networks[oldest].At) && name < oldest) {
+				oldest = name
+			}
+		}
+		delete(p.Networks, oldest)
+	}
 }

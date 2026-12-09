@@ -57,6 +57,9 @@ type Options struct {
 	// Record is the type of record the tunnel's answers come in; zero
 	// means TXT.
 	Record dnswire.Record
+	// ReachOnly stops after the first probe: whether the resolver
+	// reaches the tunnel's server at all.
+	ReachOnly bool
 }
 
 // Result is what a scan learned about one resolver.
@@ -156,6 +159,9 @@ func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 		return res
 	}
 	res.Reachable, res.RTT = true, rtt
+	if opts.ReachOnly {
+		return res
+	}
 
 	// 2. Full-length names.
 	long, err := dnswire.LongestQueryName(opts.Zone, opts.Stealth)

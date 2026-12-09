@@ -54,8 +54,8 @@ an engine for the methods that only need the store.
 | `warp.register` | `masque_first` (optional), `name` (optional) | `{id, name}` of a new profile: a WARP device is registered with Cloudflare and the profile that reaches the internet through it is stored. Registering accepts Cloudflare's terms of service for WARP; whoever calls this has told the user so |
 | `settings.get` | none | the settings |
 | `settings.put` | `settings` | `{}`; they take effect with the next connection |
-
-Not there yet: `scan.start` and `scan.cancel`.
+| `scan.start` | `profile`, `chain` (optional), `keep` (optional) | `{}` once the search has begun; how it goes is told to subscribers (`scan`, below). It looks for resolvers that carry the DNS tunnel of the profile's chain `chain`, or of its first chain over DNS: among the chain's own resolvers, then those of the lists `discovery.lists` names. What it finds is remembered for the network the device is on, so that the chain starts from it there; with `keep`, it is also written into the profile, before the chain's own. Code 4 for a profile or chain with no DNS tunnel, code 3 while another search runs |
+| `scan.cancel` | none | `{}`; the search under way, if there is one, ends as `cancelled` |
 
 ## Status
 
@@ -79,7 +79,10 @@ Not there yet: `scan.start` and `scan.cancel`.
 
 `state` is one of `idle`, `connecting`, `connected`, `reconnecting`,
 `disconnecting`, `failed`. `error` says why the engine failed, or why it is
-reconnecting. Fields that have nothing to say are left out. The counters are
+reconnecting. While it connects or reconnects, `trying` lists the chains
+being tried, in the form of `chain` and the profile's order, for instance
+`["warp-masque > direct"]` once WireGuard has failed: chains that do not
+get in each other's way are tried side by side. Fields that have nothing to say are left out. The counters are
 of what applications sent through the tunnel since the engine left `idle`;
 `direct` and `blocked` count the destinations the routing rules had reached
 directly, or refused. `tun` is the name of the tunnel device, when the
@@ -100,12 +103,19 @@ After `events.subscribe` the connection receives, in order:
 ```
 ← {"jsonrpc":"2.0","method":"event","params":{"status":{ …a status… }}}
 ← {"jsonrpc":"2.0","method":"event","params":{"log":{"time":"…","level":"WARN","msg":"chain failed","chain":0,"err":"…"}}}
+← {"jsonrpc":"2.0","method":"event","params":{"scan":{"profile":"home","chain":0,"state":"searching","done":40,"total":96,"found":[{"resolver":"tls://9.9.9.9:853","rtt_ms":84}]}}}
 ```
 
-`status` for every change of state; `log` for every log record of level
-INFO and above, of the engine and of the stages it builds. A subscriber
-that reads slowly loses log records before it loses changes of state. The
-subscription ends with the connection.
+`status` for every change of state, and while the engine connects for
+every change of the chains being tried; `log` for every log record of level
+INFO and above, of the engine and of the stages it builds; `scan` for how a
+search asked for with `scan.start` goes: `searching` when it begins and at
+most every 300 ms after, then once `done`, `cancelled` or `failed` (with
+`error`). `done` of `total` candidates have been tried; `found` are the
+resolvers found so far, fastest first at the end, as a chain writes them,
+with the round trip of the first probe. A subscriber that reads slowly
+loses log records before it loses anything else. The subscription ends
+with the connection.
 
 ## Errors
 

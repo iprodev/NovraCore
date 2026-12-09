@@ -1,0 +1,35 @@
+# Public resolvers inside Iran, as their operators and the Iranian press
+# publish them (December 2026). They are candidates and nothing more: a
+# search keeps only those that carry the tunnel from where it is made.
+# During a shutdown the resolvers inside the country are often the only
+# ones that still reach the outside.
+
+# Telecommunication Infrastructure Company and Iran Telecommunication
+# Company (TCI)
+2.189.44.44             # anycast.ticdns.ir
+217.218.127.127         # recursive1.dci.ir
+217.218.155.155         # recursive2.dci.ir
+5.200.200.200
+
+# Shecan
+178.22.122.100          # free.shecan.ir
+185.51.200.2            # dns.shecan.ir
+
+# Begzar
+185.55.224.24           # dns1.begzar.ir
+185.55.226.26           # dns2.begzar.ir
+185.55.225.25           # dns3.begzar.ir
+
+# Electro
+78.157.42.100
+78.157.42.101
+
+# DNSPro
+87.107.110.109          # recursive1.dnspro.ir
+87.107.110.110          # recursive2.dnspro.ir
+
+# Radar Game and 403.online: private addresses that Iranian networks route
+10.202.10.10
+10.202.10.11
+10.202.10.102
+10.202.10.202

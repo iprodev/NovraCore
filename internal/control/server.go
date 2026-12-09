@@ -13,11 +13,11 @@ import (
 	"maps"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/store"
@@ -274,7 +274,7 @@ func decode(raw json.RawMessage, v any) error {
 func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
-		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck:
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel:
 			return nil, errNoEngine
 		}
 	}
@@ -403,6 +403,40 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		}
 		return ImportResult{ID: profile.ID, Name: profile.Name}, nil
 
+	case MethodScanStart:
+		var p ScanParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		profile, err := s.Store.Profile(p.Profile)
+		if err != nil {
+			return nil, err
+		}
+		settings, err := s.Store.Settings()
+		if err != nil {
+			return nil, err
+		}
+		o := engine.ScanOptions{Chain: -1}
+		if p.Chain != nil {
+			o.Chain = *p.Chain
+		}
+		if p.Keep {
+			o.Done = func(chain int, found []string) { s.keepFound(profile, chain, found) }
+		}
+		switch err := s.Engine.Scan(profile, settings, o); {
+		case errors.Is(err, engine.ErrNoDNS):
+			return nil, &Error{Code: CodeInvalid, Message: err.Error()}
+		case errors.Is(err, engine.ErrScanning):
+			return nil, &Error{Code: CodeInvalidState, Message: err.Error()}
+		case err != nil:
+			return nil, err
+		}
+		return nil, nil
+
+	case MethodScanCancel:
+		s.Engine.CancelScan()
+		return nil, nil
+
 	case MethodSettingsGet:
 		return s.Store.Settings()
 
@@ -428,21 +462,36 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 	return nil, &Error{Code: CodeNoMethod, Message: fmt.Sprintf("there is no method %q", method)}
 }
 
+// keepFound puts the resolvers a search found into a chain of a stored
+// profile, before the chain's own. A profile whose chain was changed since
+// the search began, or that was removed, is left as it is.
+func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
+	id := searched.ID
+	p, err := s.Store.Profile(id)
+	if err != nil || chain >= len(p.Chains) || p.Chains[chain].Digest() != searched.Chains[chain].Digest() {
+		return
+	}
+	t, err := discover.TunnelOf(p.Chains[chain])
+	if err != nil {
+		return
+	}
+	c, err := discover.WithResolvers(p.Chains[chain], discover.Merge(found, t.Resolvers))
+	if err != nil {
+		return
+	}
+	p.Chains[chain] = c
+	if err := s.Store.PutProfile(p, true); err != nil {
+		s.logger().Warn("the resolvers found could not be put into the profile", "profile", id, "err", err)
+		return
+	}
+	s.logger().Info("the resolvers found were put into the profile", "profile", id, "chain", chain, "found", len(found))
+}
+
 // Summary returns what a profile is called and made of.
 func Summary(p config.Profile) ProfileSummary {
 	out := ProfileSummary{ID: p.ID, Name: p.Name}
 	for _, c := range p.Chains {
-		names := []string{c.Exit.Type}
-		for _, via := range c.Via {
-			names = append(names, via.Type)
-		}
-		if c.Session != nil {
-			names = append(names, c.Session.Type)
-		}
-		if c.Wire != nil {
-			names = append(names, c.Wire.Type)
-		}
-		out.Chains = append(out.Chains, strings.Join(append(names, c.Carrier.Type), " > "))
+		out.Chains = append(out.Chains, c.Stages())
 	}
 	return out
 }

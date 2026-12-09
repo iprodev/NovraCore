@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -459,29 +458,14 @@ func (m *warpMASQUE) Warm(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, masqueProbeTimeout)
 	defer cancel()
-	conn, err := m.net.DialContext(ctx, "udp", netip.AddrPortFrom(resolver, 53).String())
+	dst := netip.AddrPortFrom(resolver, 53)
+	conn, err := m.net.DialContext(ctx, "udp", dst.String())
 	if err != nil {
 		return fmt.Errorf("exit %s: %w", m.name, err)
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	defer stop()
-
-	// cloudflare.com, type A, recursion desired; the ID is random.
-	query := []byte{0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
-		10, 'c', 'l', 'o', 'u', 'd', 'f', 'l', 'a', 'r', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
-	rand.Read(query[:2])
-	answer := make([]byte, 512)
-	for ctx.Err() == nil {
-		if _, err := conn.Write(query); err != nil {
-			break
-		}
-		conn.SetReadDeadline(time.Now().Add(masqueProbeInterval))
-		if _, err := conn.Read(answer); err == nil {
-			return nil
-		} else if !errors.Is(err, context.DeadlineExceeded) && !isTimeout(err) {
-			break
-		}
+	if askThrough(ctx, transport.ConnectedPacketConn(conn), dst) {
+		return nil
 	}
 	return fmt.Errorf("exit %s: %s accepted the tunnel, but nothing came back through it: no answer from %s inside it in %s",
 		m.name, m.endpoint, resolver, masqueProbeTimeout)

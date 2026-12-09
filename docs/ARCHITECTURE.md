@@ -117,7 +117,7 @@ stage below it.
 | **Carrier** | How do bytes physically leave the device?   | `dns` (UDP, TCP, TLS, HTTPS), `direct` |                        |
 | **Wire**    | How are datagrams encoded on that carrier?  | `dns` (`native`, `compat`, stealth names, TXT or AAAA answers) | further record types |
 | **Session** | Reliability, encryption, multiplexing       | `noise-kcp`        | (`quic` was measured and set aside, §8.2)  |
-| **Exit**    | Who finally talks to the internet?          | `relay`, `socks5`, `warp-wg`, `warp-masque` (HTTP/3) | `warp-masque` over HTTP/2 |
+| **Exit**    | Who finally talks to the internet?          | `relay`, `socks5`, `warp-wg`, `warp-masque` (HTTP/3), `warp-masque-h2` (HTTP/2) |  |
 
 Not every chain needs every stage. Valid shapes:
 
@@ -296,7 +296,7 @@ by name. Looking the name up from here would tell the local network every
 name that is asked for, and where names are answered falsely would decide by
 a false answer. So a client that sends names (`socks5h`) is routed by the
 names in the rules and lists, and one that sends addresses by the addresses.
-An ingress that only ever sees addresses (TUN, planned) reads the name from
+An ingress that only ever sees addresses (the tunnel device) reads the name from
 what the application sends first — the server name of a TLS ClientHello or
 the `Host` of an HTTP request (`router.Name`, implemented) — and a rule fits
 if it fits the address or that name. With Encrypted ClientHello the name
@@ -726,8 +726,38 @@ ranges, which may have `tcp://` or `tls://` in front (up to 65 536 addresses
 per scan), probed 64 at a time. With `-link` and `-top N`, the scan prints the link again with the N
 fastest working resolvers.
 
-Planned: bundled per-country lists, and results remembered per network so a
-reconnect starts from what worked.
+**Finding resolvers** (implemented, `internal/discover`). Where none of a
+chain's own resolvers reaches its server, from where the device is, the
+engine looks for others before it gives the chain up:
+
+- Each attempt at a chain over DNS starts from the resolvers found for it
+  on this network before, then its own. A quick look first (the reach probe
+  alone, 3 s, all at once, done at the first answer) says whether any of
+  them reaches the server.
+- If none does and `discovery.enabled` (the default), candidates are taken
+  from the lists `discovery.lists` names, in that order, and graded with
+  the scan's four probes, 32 at a time, 4 s each, until four carry the
+  tunnel or 45 s have passed. The lists: `system`, the network's own
+  resolvers (on Android, those the phone was given); `iran`, public
+  resolvers inside Iran (`internal/discover/lists/iran.txt`); `global`,
+  those of the large operators over UDP, TCP, TLS and HTTPS
+  (`lists/global.txt`). They come with the program and are never fetched.
+- What is found goes first in the chain, and is remembered for the
+  profile, the network and the chain (by its digest; at most eight, for
+  sixteen chains), so that the next attempt there starts from it and does
+  not search. Nothing found is said once in the log; one chain is not
+  searched for again on one network within ten minutes.
+- `scan.start` makes the same search on demand, with the chain's own
+  resolvers as candidates too, and tells how it goes as it goes (§11);
+  with `keep`, what it finds is written into the profile, before the
+  chain's own. `novra scan -lists system,iran,global` searches the lists
+  from the command line.
+
+The lists ask about the tunnel's zone of resolvers that may log it. That is
+no more than the chain's own resolvers see, and the zone is no secret from
+a resolver that carries the tunnel; `discovery.enabled false` keeps the
+engine to the resolvers the profile names. The Iranian list is of
+operators' published addresses and has not been tried from inside Iran.
 
 ### 9.2 WARP edge scanner
 
@@ -748,9 +778,12 @@ again with the fastest endpoint. Details and what is not known are in
   would.
 
 A handshake that is answered is not proof that data passes: a censor may let
-handshakes through and drop what follows. The scan for MASQUE checks that
-for the endpoint it puts into a link; the same for WireGuard, and for every
-endpoint reported, is planned.
+handshakes through and drop what follows. So before `-set` writes an
+endpoint into a link, a trial opens the tunnel through it, as connecting
+would, and asks a question inside the tunnel (`exit.Carries`; the MASQUE
+exit asks one as it connects anyway); the three fastest are tried. With
+`-check`, every endpoint that answered gets a trial, one at a time, and is
+reported as `data` or `dead`, and `-set` takes the fastest that carried.
 
 ### 9.3 Ladder
 
@@ -788,6 +821,16 @@ one session. So the chains of one WARP link are tried one at a time as
 before, and a chain of another kind is started beside them in the place of
 the one that waits. A round starts only when every attempt of the round
 before has ended, those that lost included.
+
+While the engine connects, its status names the chains being tried
+(`trying`), which is what an app shows in place of the first chain.
+
+**What was lost soon** (implemented). A chain lost within five minutes of
+connecting is tried after the others for the next thirty minutes of the
+connection, wherever the memory or the profile puts it. Where a censor lets
+a tunnel come up and stops it soon after, as WireGuard is stopped in Iran,
+the chain would otherwise be tried first every time and be lost again
+every time.
 
 A typical ladder:
 
@@ -865,7 +908,7 @@ dials through it meanwhile is told there is no connection.
 
 | Method                         | Purpose                                     | |
 |--------------------------------|---------------------------------------------|-|
-| `engine.status`                | state, active chain, counters               | implemented |
+| `engine.status`                | state, active chain or those being tried, counters | implemented |
 | `engine.connect`               | connect with a profile ID                   | implemented |
 | `engine.disconnect`            |                                             | implemented |
 | `engine.check`                 | look at the connection now: the network changed | implemented |
@@ -875,7 +918,7 @@ dials through it meanwhile is told there is no connection.
 | `warp.register`                | register a WARP device and store its profile | implemented |
 | `events.subscribe`             | stream of state changes and logs            | implemented |
 | `settings.get` / `settings.put`|                                             | implemented |
-| `scan.start` / `scan.cancel`   | resolver and edge scans                     | planned |
+| `scan.start` / `scan.cancel`   | search for resolvers that carry a chain's DNS tunnel (§9.1) | implemented |
 
 Parameters, results and error codes are in
 [`docs/control-api.md`](control-api.md). Closing the UI never stops the
@@ -926,15 +969,17 @@ in a second versioned schema (`config.Settings`):
   "health": { "targets": ["1.1.1.1:443", "8.8.8.8:443"], "interval_s": 60 },
   "reconnect": { "give_up_after_s": 0 },
   "routing": { "direct": ["iran"] },
-  "tun": { "enabled": false, "dns": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"] }
+  "tun": { "enabled": false, "dns": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"] },
+  "discovery": { "enabled": true, "lists": ["system", "iran", "global"] }
 }
 ```
 
 `socks5.listen` may be `"off"`; an address other devices can reach needs
 `username` and `password`. `routing` is described in §5.3; empty, everything
 goes through the tunnel. `tun` is the tunnel device (§5.1, §5.2), with a
-`name` (`novra0`) and an `mtu` (1500) that can be set. They take effect with
-the next connection.
+`name` (`novra0`) and an `mtu` (1500) that can be set. `discovery` is the
+search for resolvers when a chain's own do not reach its server (§9.1).
+They take effect with the next connection.
 
 **The store** (`internal/store`) is one directory, `novra` in the user's
 configuration directory unless another is named: a file for each profile,
@@ -1246,7 +1291,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4b**   | Router: rules by name, address, list, port and network, with actions `tunnel`, `direct` and `block`; the lists `iran` (domestic bypass) and `private`, and lists of the user's own; `novra route`; the name in a TLS ClientHello or an HTTP request, for the TUN ingress to come. | done |
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
-| **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. The `quic` session was measured and set aside (§8.2). | in progress |
+| **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---

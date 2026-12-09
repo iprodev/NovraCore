@@ -66,17 +66,26 @@ const usage = `usage:
   novra settings set <name> <value> change one: socks5.listen 127.0.0.1:1081,
                                     connect_on_start warp, routing.direct
                                     iran, tun.enabled true (the whole
-                                    system's traffic; Linux, as root). They
-                                    take effect with the next connection.
+                                    system's traffic; Linux, as root),
+                                    discovery.enabled false (no search for
+                                    resolvers when a chain's own do not
+                                    reach its server), discovery.lists
+                                    system,iran. They take effect with the
+                                    next connection.
   novra route [-udp] <host[:port]>...
                                     what the routing rules of the settings
                                     make of destinations: tunnel, direct or
                                     block, and which rule said so
   novra scan (-link LINK | -zone ZONE [-protocol novra|dnstt])
              [-c 64] [-timeout 4s] [-fingerprint NAME] [-stealth]
-             [-record txt|aaaa] [-all] [-top N] <file|->
+             [-record txt|aaaa] [-all] [-top N]
+             [-lists system,iran,global] [file|-]
                                     find resolvers that carry the tunnel; the
                                     file lists resolvers and CIDR ranges.
+                                    -lists adds those of the lists Novra
+                                    comes with: system is this network's
+                                    own, iran public resolvers in Iran,
+                                    global those of the large operators.
                                     With -link and -top N, print the link
                                     with the N fastest of them.
   novra link decode <link>          print the profile inside a novra:// link

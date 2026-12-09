@@ -190,6 +190,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	timeout := fs.Duration("timeout", 2*time.Second, "")
 	all := fs.Bool("all", false, "")
 	set := fs.Bool("set", false, "")
+	check := fs.Bool("check", false, "")
 	forMASQUE := fs.Bool("masque", false, "")
 	forWireGuard := fs.Bool("wireguard", false, "")
 	if err := cli.Parse(fs, args, 1, 2, "the link"); err != nil {
@@ -241,6 +242,9 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		prober     warp.EndpointProber
 		candidates []netip.AddrPort
 		ports      []uint16
+		// resolver is what a trial of a WireGuard endpoint asks through
+		// the tunnel; the MASQUE exit asks one of its own.
+		resolver netip.Addr
 	)
 	if c.Exit.Type == exit.WarpMASQUEName {
 		var options struct {
@@ -258,9 +262,10 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		candidates, ports = warp.MASQUECandidates(*count), warp.MASQUEPorts
 	} else {
 		var device struct {
-			PrivateKey    string `json:"private_key"`
-			PeerPublicKey string `json:"peer_public_key"`
-			Reserved      []int  `json:"reserved"`
+			PrivateKey    string   `json:"private_key"`
+			PeerPublicKey string   `json:"peer_public_key"`
+			Reserved      []int    `json:"reserved"`
+			DNS           []string `json:"dns"`
 			Device        *struct {
 				ID    string `json:"id"`
 				Token string `json:"token"`
@@ -290,6 +295,15 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 		prober = wg
 		candidates, ports = warp.Candidates(*count), warp.EndpointPorts
+		// What a trial asks inside the tunnel: the first resolver of
+		// the link's of a family every WARP device has an address in.
+		resolver = netip.MustParseAddr("1.1.1.1")
+		for _, text := range device.DNS {
+			if a, err := netip.ParseAddr(text); err == nil && a.Is4() {
+				resolver = a
+				break
+			}
+		}
 	}
 	tunnel := tunnelName(c.Exit.Type)
 
@@ -321,18 +335,20 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return ctx.Err()
 	}
 	fmt.Fprintf(stderr, "%d of %d endpoints answered the handshake\n", len(answered), len(candidates))
-	if !*set {
+	if !*set && !*check {
 		return nil
 	}
 	if len(answered) == 0 {
+		if !*set {
+			return nil
+		}
 		return errors.New("no endpoint answered; the link is unchanged")
 	}
 	sort.SliceStable(answered, func(i, j int) bool { return answered[i].RTT < answered[j].RTT })
 
-	// The link again, with the fastest endpoint. For MASQUE the
-	// handshake that was answered says nothing of the device, so the
-	// fastest is the fastest that gives the device a tunnel and carries
-	// something through it.
+	// A handshake that is answered is no proof that anything passes
+	// after it: a trial opens the tunnel through an endpoint, as
+	// connecting would, and asks a question through it.
 	withEndpoint := func(endpoint netip.AddrPort) (json.RawMessage, error) {
 		fields := map[string]json.RawMessage{}
 		if err := json.Unmarshal(c.Exit.Options, &fields); err != nil {
@@ -344,14 +360,38 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 		return json.Marshal(fields)
 	}
-	options, err := withEndpoint(answered[0].Endpoint)
+	t := trial{spec: exit.WarpMASQUESpec, resolver: resolver, withEndpoint: withEndpoint, stderr: stderr}
+	if c.Exit.Type == exit.WarpWGName {
+		t.spec = exit.WarpWGSpec
+	}
+	if *check {
+		// Every one that answered, fastest first, and with -set the
+		// fastest that carried goes into the link.
+		var carried []warp.ScanResult
+		for _, r := range answered {
+			err := t.try(ctx, r.Endpoint)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				fmt.Fprintf(stdout, "dead  %-22s %v\n", r.Endpoint, err)
+				continue
+			}
+			carried = append(carried, r)
+			fmt.Fprintf(stdout, "data  %-22s %5dms\n", r.Endpoint, r.RTT.Milliseconds())
+		}
+		fmt.Fprintf(stderr, "through %d of the %d that answered, a tunnel carried data\n", len(carried), len(answered))
+		if !*set {
+			return nil
+		}
+		if len(carried) == 0 {
+			return errors.New("no tunnel through any of them carried anything; the link is unchanged")
+		}
+		answered = carried[:1]
+	}
+	options, err := t.first(ctx, answered)
 	if err != nil {
 		return err
-	}
-	if c.Exit.Type == exit.WarpMASQUEName {
-		if options, err = masqueThatCarries(ctx, answered, withEndpoint, stderr); err != nil {
-			return err
-		}
 	}
 	profile.Chains[at].Exit = config.Stage{Type: c.Exit.Type, Options: options}
 	link, err := config.EncodeLink(profile)
@@ -363,43 +403,65 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 }
 
 const (
-	// masqueTrials is how many of the fastest endpoints a scan for MASQUE
-	// tries a tunnel through before it gives up, and masqueTrialTimeout
-	// how long each is given.
-	masqueTrials       = 3
-	masqueTrialTimeout = 45 * time.Second
+	// trials is how many of the fastest endpoints -set tries a tunnel
+	// through before it gives up, and trialTimeout how long each is
+	// given: for MASQUE, moving the device to it as well.
+	trials       = 3
+	trialTimeout = 45 * time.Second
 )
 
-// masqueThatCarries returns the options of the MASQUE exit with the first
-// of the endpoints, fastest first, that gives the link's device a tunnel
-// and answers a question through it: what novra connect would find.
-func masqueThatCarries(ctx context.Context, answered []warp.ScanResult, withEndpoint func(netip.AddrPort) (json.RawMessage, error), stderr io.Writer) (json.RawMessage, error) {
-	env := transport.Env{Logger: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))}
+// trial opens the tunnel of a WARP exit through an endpoint and asks a
+// question through it: what novra connect would find.
+type trial struct {
+	spec transport.Spec
+	// resolver is asked inside a WireGuard tunnel; the MASQUE exit asks
+	// a resolver of its own as it connects.
+	resolver     netip.Addr
+	withEndpoint func(netip.AddrPort) (json.RawMessage, error)
+	stderr       io.Writer
+}
+
+// try opens a tunnel through the endpoint and reports why nothing came
+// through it, or nil.
+func (t trial) try(ctx context.Context, endpoint netip.AddrPort) error {
+	options, err := t.withEndpoint(endpoint)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(t.stderr, "trying a tunnel through %s\n", endpoint)
+	env := transport.Env{Logger: slog.New(slog.NewTextHandler(t.stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))}
+	ctx, cancel := context.WithTimeout(ctx, trialTimeout)
+	defer cancel()
+	st, err := t.spec.New(ctx, env, carrier.Direct{}, options)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.(transport.Warmer).Warm(ctx); err != nil {
+		return err
+	}
+	if t.spec.Name == exit.WarpWGName {
+		return exit.Carries(ctx, st, t.resolver)
+	}
+	return nil
+}
+
+// first returns the exit's options with the first of the endpoints,
+// fastest first, through which a tunnel carries something.
+func (t trial) first(ctx context.Context, answered []warp.ScanResult) (json.RawMessage, error) {
 	var last error
-	for i := 0; i < len(answered) && i < masqueTrials; i++ {
-		endpoint := answered[i].Endpoint
-		options, err := withEndpoint(endpoint)
-		if err != nil {
-			return nil, err
-		}
-		fmt.Fprintf(stderr, "trying a tunnel through %s\n", endpoint)
-		tctx, cancel := context.WithTimeout(ctx, masqueTrialTimeout)
-		st, err := exit.WarpMASQUESpec.New(tctx, env, carrier.Direct{}, options)
-		if err == nil {
-			err = st.(transport.Warmer).Warm(tctx)
-			st.Close()
-		}
-		cancel()
+	for i := 0; i < len(answered) && i < trials; i++ {
+		err := t.try(ctx, answered[i].Endpoint)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if err == nil {
-			return options, nil
+			return t.withEndpoint(answered[i].Endpoint)
 		}
-		fmt.Fprintf(stderr, "no tunnel through %s: %v\n", endpoint, err)
+		fmt.Fprintf(t.stderr, "no tunnel through %s: %v\n", answered[i].Endpoint, err)
 		last = err
 	}
-	return nil, fmt.Errorf("endpoints answered the handshake, but none of the fastest gave the device a tunnel that carries anything (%w); the link is unchanged", last)
+	return nil, fmt.Errorf("endpoints answered the handshake, but through none of the fastest did a tunnel carry anything (%w); the link is unchanged", last)
 }
 
 // scanCallTimeout bounds what a scan asks of the API before it starts.

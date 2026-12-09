@@ -71,6 +71,8 @@ func TestABlockedChainDoesNotHoldUpTheNext(t *testing.T) {
 	settings := config.DefaultSettings()
 	settings.SOCKS5.Listen = "127.0.0.1:0"
 	settings.Health.Targets = []string{strings.TrimPrefix(origin.URL, "http://")}
+	// This is of racing: the blocked chain is not to search for others.
+	settings.Discovery.Enabled = false
 	began := time.Now()
 	if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
 		t.Fatal(err)

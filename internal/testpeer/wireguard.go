@@ -37,7 +37,14 @@ type reservedBind struct {
 	conn.Bind
 	want  [3]byte
 	wrong atomic.Int64 // messages that came with other bytes
+	// silent drops what comes after the handshake, as a censor that lets
+	// handshakes through may.
+	silent atomic.Bool
 }
+
+// wgData is the type of WireGuard's messages that carry the tunnel's
+// packets.
+const wgData = 4
 
 func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	fns, actual, err := b.Bind.Open(port)
@@ -52,6 +59,9 @@ func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 					b.wrong.Add(1)
 				}
 				packets[j][1], packets[j][2], packets[j][3] = 0, 0, 0
+				if packets[j][0] == wgData && b.silent.Load() {
+					sizes[j] = 0 // too short to be anything: dropped
+				}
 			}
 			return n, err
 		}
@@ -100,6 +110,10 @@ func (p *WireGuard) Admit(t testing.TB, key []byte) {
 	}
 	p.client = key
 }
+
+// Silence makes the peer go on answering handshakes and drop everything
+// that comes through the tunnel, or ends that.
+func (p *WireGuard) Silence(on bool) { p.bind.silent.Store(on) }
 
 // WrongReserved counts the messages that reached the peer without the
 // reserved bytes it expects.

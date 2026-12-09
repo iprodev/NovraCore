@@ -576,6 +576,9 @@ func statusLine(s engine.Status) string {
 		if what != "" {
 			line += ": " + what
 		}
+		if len(s.Trying) > 0 {
+			line += ", trying " + strings.Join(s.Trying, " and ")
+		}
 		if s.Error != "" {
 			line += " (" + s.Error + ")"
 		}

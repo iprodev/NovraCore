@@ -140,6 +140,25 @@ func TestScanWritesTheBestResolversIntoTheLink(t *testing.T) {
 	if status, _, _ := execute("", "scan", "-zone", "t.example.com", "-top", "1", "-"); status != 2 {
 		t.Errorf("-top without -link: status %d, want 2", status)
 	}
+
+	// The network's own resolvers, with or without a file; those in both
+	// are scanned once.
+	defer func(was func() []string) { systemResolvers = was }(systemResolvers)
+	systemResolvers = func() []string { return []string{conn.LocalAddr().String(), silent.LocalAddr().String()} }
+	status, out, stderr = execute("", "scan", "-link", link, "-lists", "system", "-top", "1", "-timeout", "3s")
+	if status != 0 || !strings.Contains(stderr, "1 of 2 resolvers can carry the tunnel") {
+		t.Fatalf("scan -lists system: %d %s", status, stderr)
+	}
+	if got, err := config.DecodeLink(strings.TrimSpace(out[strings.LastIndex(strings.TrimSpace(out), "\n")+1:])); err != nil ||
+		!strings.Contains(string(got.Chains[0].Carrier.Options), `["`+conn.LocalAddr().String()+`"]`) {
+		t.Errorf("the link after scan -lists system: %v\n%s", err, out)
+	}
+	if status, _, stderr = execute(list, "scan", "-zone", "t.example.com", "-lists", "system", "-timeout", "3s", "-"); status != 0 || !strings.Contains(stderr, "2 of 3 resolvers can carry the tunnel") {
+		t.Errorf("scan -lists system with a file: %d %s", status, stderr)
+	}
+	if status, _, stderr = execute("", "scan", "-zone", "t.example.com", "-lists", "system,nowhere"); status != 2 || !strings.Contains(stderr, `there is no list "nowhere"`) {
+		t.Errorf("scan -lists nowhere: %d %s", status, stderr)
+	}
 }
 
 func TestSlipsAtTheCommandLineAreNamed(t *testing.T) {
@@ -559,8 +578,13 @@ func TestWarpOneDevice(t *testing.T) {
 		!strings.Contains(stderr, "1 of 1 endpoints answered") {
 		t.Fatalf("warp scan with the device on MASQUE: %d %s", status, stderr)
 	}
-	if got := asked(5); got != "get wireguard" || w.Tunnel() != "wireguard" {
+	if got := asked(5); !strings.HasPrefix(got, "get wireguard") || w.Tunnel() != "wireguard" {
 		t.Errorf("the scan asked the API %q and the device is on %s", got, w.Tunnel())
+	}
+	// The endpoint went into the link once a tunnel through it had
+	// carried a question and its answer.
+	if !strings.Contains(stderr, "trying a tunnel through "+w.WireGuard.Endpoint) || strings.Contains(stderr, "no tunnel through") {
+		t.Errorf("the trial of the endpoint: %s", stderr)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	scanned, err := config.DecodeLink(lines[len(lines)-1])
@@ -569,6 +593,23 @@ func TestWarpOneDevice(t *testing.T) {
 		string(scanned.Chains[2].Exit.Options) != string(turned.Chains[2].Exit.Options) ||
 		endpointOf(scanned, "warp-wg") != w.WireGuard.Endpoint {
 		t.Errorf("the link after the scan: %v, %+v", err, scanned)
+	}
+	// An endpoint that answers the handshake and drops what follows, as
+	// a censor may: -check says so, and -set does not take it.
+	w.WireGuard.Silence(true)
+	status, out, stderr = execute(w.WireGuard.Endpoint, "warp", "scan", "-wireguard", "-check", "-timeout", "2s", link, "-")
+	if status != 0 || !strings.Contains(out, "dead  "+w.WireGuard.Endpoint) || !strings.Contains(out, "nothing came back through the tunnel") ||
+		!strings.Contains(stderr, "through 0 of the 1 that answered, a tunnel carried data") {
+		t.Errorf("warp scan -check with an endpoint that carries nothing: %d\n%s\n%s", status, out, stderr)
+	}
+	status, out, stderr = execute(w.WireGuard.Endpoint, "warp", "scan", "-wireguard", "-set", "-timeout", "2s", link, "-")
+	if status != 1 || !strings.Contains(stderr, "the link is unchanged") || strings.Contains(out, "novra://") {
+		t.Errorf("warp scan -set with an endpoint that carries nothing: %d\n%s\n%s", status, out, stderr)
+	}
+	w.WireGuard.Silence(false)
+	status, out, stderr = execute(w.WireGuard.Endpoint, "warp", "scan", "-wireguard", "-check", "-timeout", "2s", link, "-")
+	if status != 0 || !strings.Contains(out, "data  "+w.WireGuard.Endpoint) || !strings.Contains(stderr, "through 1 of the 1 that answered") {
+		t.Errorf("warp scan -check: %d\n%s\n%s", status, out, stderr)
 	}
 
 	// A scan for MASQUE endpoints is what a link with MASQUE in front

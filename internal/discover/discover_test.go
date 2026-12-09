@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package discover
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/scan"
+	"github.com/iprodev/novracore/server"
+)
+
+const zone = "t.example.com"
+
+// tunnelServer runs the DNS side of a tunnel server on UDP and returns it
+// as a resolver: what a recursive resolver that reaches the server is to
+// a client.
+func tunnelServer(t *testing.T) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, _ := dnswire.ParseZone(zone)
+	// A tunnel poll is answered at once, not held for data to come.
+	srv, err := dnswire.NewServer(conn, dnswire.ServerConfig{Zone: z, Profile: dnswire.Native, ResponseDelay: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { srv.Serve(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return conn.LocalAddr().String()
+}
+
+// silent returns a UDP address that never answers.
+func silent(t *testing.T) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn.LocalAddr().String()
+}
+
+func profileOver(t *testing.T, resolvers ...string) (Tunnel, []byte) {
+	t.Helper()
+	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: make([]byte, 32), Resolvers: resolvers, Stealth: true, Record: "aaaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun, err := TunnelOf(p.Chains[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(p.Chains[0])
+	return tun, raw
+}
+
+func TestTheTunnelOfAChain(t *testing.T) {
+	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: make([]byte, 32), Resolvers: []string{"192.0.2.1", "tls://dns.example#192.0.2.2"}, Stealth: true, Record: "aaaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Chains[0]
+	tun, err := TunnelOf(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tun.Zone.String() != zone || !tun.Stealth || tun.Record != dnswire.RecordAAAA || len(tun.Resolvers) != 2 {
+		t.Errorf("the tunnel: %+v", tun)
+	}
+	// Its resolvers are replaced, and nothing else of the carrier.
+	withRate := c
+	withRate.Carrier.Options = json.RawMessage(`{"resolvers":["192.0.2.1"],"rate_limit":7}`)
+	changed, err := WithResolvers(withRate, []string{"192.0.2.9", "192.0.2.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(changed.Carrier.Options); got != `{"rate_limit":7,"resolvers":["192.0.2.9","192.0.2.1"]}` {
+		t.Errorf("the carrier's options became %s", got)
+	}
+	if changed.Digest() == withRate.Digest() || withRate.Carrier.Options == nil {
+		t.Error("the chain given was changed, or the one returned was not")
+	}
+	// A chain over anything else has none.
+	c.Carrier.Type = carrier.DirectName
+	if _, err := TunnelOf(c); err != ErrNoTunnel {
+		t.Errorf("a chain over the network itself: %v", err)
+	}
+}
+
+func TestMerge(t *testing.T) {
+	got := Merge([]string{"192.0.2.9", "192.0.2.1:53"}, []string{"192.0.2.1", "tcp://192.0.2.1", "192.0.2.9:53", "not one"})
+	want := []string{"192.0.2.9", "192.0.2.1:53", "tcp://192.0.2.1", "not one"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("merged into %q, want %q", got, want)
+	}
+}
+
+func TestCandidates(t *testing.T) {
+	system := func() []string { return []string{"192.0.2.53:53", "8.8.8.8:53"} }
+	got, err := Candidates([]string{ListOwn, ListSystem, ListIran, ListGlobal}, system, []string{"1.1.1.1"}, "192.0.2.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, e := range got {
+		texts = append(texts, e.String())
+	}
+	all := strings.Join(texts, " ")
+	// Own, then the network's, then the lists, each once; what is
+	// skipped not at all.
+	if !strings.HasPrefix(all, "192.0.2.7:53 192.0.2.53:53 8.8.8.8:53 ") {
+		t.Errorf("the order: %s", all)
+	}
+	for _, want := range []string{"2.189.44.44:53", "178.22.122.100:53", "10.202.10.10:53", "tls://dns.google#8.8.8.8", "https://cloudflare-dns.com/dns-query#1.1.1.1"} {
+		if !strings.Contains(" "+all+" ", " "+want+" ") {
+			t.Errorf("%s is not among the candidates", want)
+		}
+	}
+	if strings.Count(" "+all+" ", " 8.8.8.8:53 ") != 1 || strings.Contains(" "+all+" ", " 1.1.1.1:53 ") {
+		t.Errorf("a candidate twice, or one that was to be skipped: %s", all)
+	}
+	if _, err := Candidates([]string{"atlantis"}, nil, nil); err == nil {
+		t.Error("a list that is not there")
+	}
+}
+
+// A search finds the resolvers that reach the tunnel's server, and only
+// those, the fastest first; a quick look tells the chain's own apart.
+func TestFindAndReaches(t *testing.T) {
+	server1, server2 := tunnelServer(t), tunnelServer(t)
+	dead1, dead2 := silent(t), silent(t)
+	tun, _ := profileOver(t, dead1)
+	var candidates []carrier.Endpoint
+	for _, r := range []string{dead1, server1, dead2, server2} {
+		e, err := carrier.ParseResolver(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates = append(candidates, e)
+	}
+	var progress []int
+	found := Find(context.Background(), tun, candidates, Options{Timeout: 500 * time.Millisecond, Progress: func(done, total int, _ []scan.Result) {
+		if total != 4 {
+			t.Errorf("progress of %d candidates", total)
+		}
+		progress = append(progress, done)
+	}})
+	got := Strings(found)
+	if len(got) != 2 || !((got[0] == server1 && got[1] == server2) || (got[0] == server2 && got[1] == server1)) {
+		t.Fatalf("found %v, want the two servers", got)
+	}
+	if len(progress) != 4 || progress[3] != 4 {
+		t.Errorf("progress told %v", progress)
+	}
+	// Enough is enough: the search stops once it has what it wants.
+	if found := Find(context.Background(), tun, candidates, Options{Want: 1, Timeout: 500 * time.Millisecond}); len(found) != 1 {
+		t.Errorf("with one wanted, %d were found", len(found))
+	}
+	began := time.Now()
+	if !Reaches(context.Background(), tun, []string{dead1, server1}, 2*time.Second) {
+		t.Error("the server is not reached")
+	}
+	if waited := time.Since(began); waited > time.Second {
+		t.Errorf("waited %v for the resolver that does not answer", waited)
+	}
+	if Reaches(context.Background(), tun, []string{dead1}, 300*time.Millisecond) {
+		t.Error("a resolver that does not answer reaches")
+	}
+	if Reaches(context.Background(), tun, nil, time.Second) {
+		t.Error("none reach")
+	}
+}

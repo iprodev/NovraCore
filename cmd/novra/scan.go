@@ -10,19 +10,27 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/iprodev/novracore/cli"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/scan"
 	"github.com/iprodev/novracore/internal/session"
 )
 
-// scanCmd probes resolvers for a tunnel zone and can write the best of
-// them into a link.
+// systemResolvers returns the resolvers of the network the device is on;
+// tests replace it.
+var systemResolvers = hostdns.Upstreams
+
+// scanCmd probes resolvers for a tunnel zone, from a file or the lists
+// Novra comes with, and can write the best of them into a link.
 func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -36,11 +44,25 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	recordArg := fs.String("record", "", "")
 	all := fs.Bool("all", false, "")
 	top := fs.Int("top", 0, "")
-	if err := cli.Parse(fs, args, 1, 1, "the file of resolvers"); err != nil {
+	listsArg := fs.String("lists", "", "")
+	if err := cli.Parse(fs, args, 0, 1, "the file of resolvers"); err != nil {
 		return err
 	}
 	if *top < 0 {
 		return cli.Bad("-top: want 0 or more")
+	}
+	var lists []string
+	for _, name := range strings.Split(*listsArg, ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		if !slices.Contains(config.DiscoveryLists, name) {
+			return cli.Bad("-lists: there is no list %q; there are %s", name, strings.Join(config.DiscoveryLists, ", "))
+		}
+		lists = append(lists, name)
+	}
+	if fs.NArg() == 0 && len(lists) == 0 {
+		return cli.Bad("the file of resolvers is missing")
 	}
 
 	var (
@@ -94,13 +116,27 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 
-	raw, err := readInput(fs.Arg(0), stdin)
-	if err != nil {
-		return err
+	var targets []carrier.Endpoint
+	if fs.NArg() > 0 {
+		raw, err := readInput(fs.Arg(0), stdin)
+		if err != nil {
+			return err
+		}
+		if targets, err = scan.ParseTargets(bytes.NewReader(raw), scan.DefaultLimit); err != nil {
+			return err
+		}
 	}
-	targets, err := scan.ParseTargets(bytes.NewReader(raw), scan.DefaultLimit)
-	if err != nil {
-		return err
+	if len(lists) > 0 {
+		// Those of the lists that Novra comes with, after the file's.
+		var skip []string
+		for _, t := range targets {
+			skip = append(skip, t.String())
+		}
+		listed, err := discover.Candidates(lists, systemResolvers, skip)
+		if err != nil {
+			return err
+		}
+		targets = append(targets, listed...)
 	}
 	if len(targets) == 0 {
 		return errors.New("no resolvers to scan")

@@ -32,6 +32,10 @@
     "code": 1,
     "message": "store: no such profile: \"missing\""
   },
+  "error, scan of a profile with no DNS tunnel": {
+    "code": 4,
+    "message": "engine: no chain of the profile runs over DNS"
+  },
   "event, connected": {
     "status": {
       "blocked": 0,
@@ -59,7 +63,51 @@
       "tun": "novra0"
     }
   },
+  "event, scan begins": {
+    "scan": {
+      "chain": 0,
+      "done": 0,
+      "found": [],
+      "profile": "tunnel",
+      "state": "searching",
+      "total": 3
+    }
+  },
+  "event, scan done": {
+    "scan": {
+      "chain": 0,
+      "done": 3,
+      "found": [
+        {
+          "resolver": "192.0.2.53:53",
+          "rtt_ms": 12
+        }
+      ],
+      "profile": "tunnel",
+      "state": "done",
+      "total": 3
+    }
+  },
+  "event, trying": {
+    "status": {
+      "blocked": 0,
+      "bytes_received": 5242880,
+      "bytes_sent": 1536,
+      "direct": 0,
+      "name": "Home",
+      "profile": "home",
+      "since": "2026-01-02T03:04:05Z",
+      "state": "connecting",
+      "streams_failed": 0,
+      "streams_opened": 3,
+      "trying": [
+        "fake \u003e direct"
+      ],
+      "tun": "novra0"
+    }
+  },
   "profiles.delete": null,
+  "profiles.delete, searched": null,
   "profiles.import": {
     "id": "home",
     "name": "Home"
@@ -78,8 +126,18 @@
     }
   ],
   "profiles.list, none": [],
+  "scan.cancel": null,
+  "scan.start": null,
   "settings.get": {
     "connect_on_start": "home",
+    "discovery": {
+      "enabled": true,
+      "lists": [
+        "system",
+        "iran",
+        "global"
+      ]
+    },
     "health": {
       "interval_s": 60,
       "targets": [
@@ -106,6 +164,14 @@
     }
   },
   "settings.get, new": {
+    "discovery": {
+      "enabled": true,
+      "lists": [
+        "system",
+        "iran",
+        "global"
+      ]
+    },
     "health": {
       "interval_s": 60,
       "targets": [

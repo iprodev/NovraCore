@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // SchemaVersion is the profile schema this build reads and writes.
@@ -145,6 +146,22 @@ func (c *Chain) validate() error {
 		}
 	}
 	return nil
+}
+
+// Stages names the chain's stages from the top down, as "warp-wg >
+// direct": what a built chain is called in the log and the status.
+func (c Chain) Stages() string {
+	names := []string{c.Exit.Type}
+	for _, via := range c.Via {
+		names = append(names, via.Type)
+	}
+	if c.Session != nil {
+		names = append(names, c.Session.Type)
+	}
+	if c.Wire != nil {
+		names = append(names, c.Wire.Type)
+	}
+	return strings.Join(append(names, c.Carrier.Type), " > ")
 }
 
 // Digest returns a short name for a chain that depends on nothing but its

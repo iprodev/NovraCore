@@ -139,7 +139,10 @@ novra warp prefer masque 'novra://…your WARP link…'      # or wireguard, or 
 ```
 
 Where the endpoint in a link is blocked, `novra warp scan` finds ones that
-answer, and with `-set` prints the link again with the fastest. It looks for
+answer, and with `-set` prints the link again with the fastest through
+which a real tunnel carried a question and its answer: a censor may let a
+handshake through and stop what follows. `-check` tries a tunnel through
+every endpoint that answered and says which carried data. It looks for
 the tunnel the link tries first; `-wireguard` or `-masque` names the other:
 
 ```sh
@@ -154,6 +157,19 @@ ones:
 ```sh
 novra scan -link 'novra://…' -top 10 resolvers.txt
 ```
+
+Without a file of your own, `-lists` takes the resolvers that come with
+Novra: `system` (this network's own), `iran` (public resolvers in Iran) and
+`global` (those of the large operators, also over TLS and HTTPS):
+
+```sh
+novra scan -link 'novra://…' -lists system,iran,global -top 5
+```
+
+The engine does the same on its own: when none of a chain's resolvers
+reaches its server from where you are, it searches those lists, connects
+over what it finds, and remembers it for that network
+(`novra settings set discovery.enabled false` turns that off).
 
 A resolver can be reached in four ways:
 

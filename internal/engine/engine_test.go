@@ -455,6 +455,57 @@ func TestChainsThatHoldTheSameAreNotRaced(t *testing.T) {
 	}
 }
 
+// While it connects, the status says which chains are being tried, which
+// is what an app shows; once connected, only the one in use.
+func TestTheStatusSaysWhatIsTried(t *testing.T) {
+	ctx := context.Background()
+	w := testpeer.NewExits()
+	e := running(t, w, nil)
+	e.raceAfter = 30 * time.Millisecond
+	sub := e.Subscribe()
+	defer sub.Cancel()
+
+	// a and b hold the same, as the ways to one WARP device do: b is
+	// tried once a has failed; c, of another kind, beside a.
+	w.Silence("a", true)
+	w.Silence("c", true)
+	p := profileHolding(map[string][]string{"a": {"device"}, "b": {"device"}}, "a", "b", "c")
+	if err := e.Connect(ctx, p, settingsFor(), ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// The fake exits are all of one type, so the chains read alike; how
+	// many are tried says which: a, then a and c, then c alone when a
+	// failed, then c and b.
+	var seen []int
+	for {
+		u := <-sub.C
+		if u.Status == nil {
+			continue
+		}
+		if u.Status.State == StateConnected {
+			if u.Status.Chain != "fake-b > direct" || u.Status.Trying != nil {
+				t.Errorf("connected: %+v", u.Status)
+			}
+			break
+		}
+		for _, text := range u.Status.Trying {
+			if text != "fake > direct" {
+				t.Errorf("trying %q", text)
+			}
+		}
+		if n := len(u.Status.Trying); len(seen) == 0 || seen[len(seen)-1] != n {
+			seen = append(seen, n)
+		}
+	}
+	if want := []int{0, 1, 2, 1, 2}; !reflect.DeepEqual(seen[:min(len(seen), len(want))], want) {
+		t.Errorf("how many were tried, as the status said: %v", seen)
+	}
+	if s := e.Status(); s.Trying != nil {
+		t.Errorf("connected, and still trying %v", s.Trying)
+	}
+	openAfterAWhile(t, w, 1)
+}
+
 // A race waits for every attempt of the race before it to end, those that
 // lost included, so that what they hold is free.
 func TestARaceWaitsForTheOneBefore(t *testing.T) {
@@ -691,21 +742,26 @@ func TestALostConnectionIsMadeAgain(t *testing.T) {
 	} else {
 		conn.Close()
 	}
-	if got := w.Builds(); got != "a b" {
+	// a was lost soon after it connected, so b is tried first.
+	if got := w.Builds(); got != "b" {
 		t.Errorf("built %q", got)
 	}
 	if n := w.Open(); n != 1 { // b; a was closed when it was lost
 		t.Errorf("%d stages are open", n)
 	}
 
-	// The states it went through, as a subscriber saw them, and why.
+	// The states it went through, as a subscriber saw them, and why. A
+	// status comes with each change of state, and again when the chains
+	// being tried change.
 	var states []string
 	why := ""
 	for len(states) < 4 {
 		select {
 		case u := <-sub.C:
 			if u.Status != nil {
-				states = append(states, u.Status.StateName)
+				if len(states) == 0 || states[len(states)-1] != u.Status.StateName {
+					states = append(states, u.Status.StateName)
+				}
 				if u.Status.State == StateReconnecting {
 					why = u.Status.Error
 				}
@@ -831,7 +887,7 @@ func TestWithoutAHealthCheck(t *testing.T) {
 }
 
 // Subscribers get every change of state and the log, and a slow one holds
-// nothing up.
+// nothing up. (A status also comes when the chains being tried change.)
 func TestSubscribers(t *testing.T) {
 	ctx := context.Background()
 	w := testpeer.NewExits()
@@ -856,7 +912,9 @@ func TestSubscribers(t *testing.T) {
 		case u := <-sub.C:
 			switch {
 			case u.Status != nil:
-				states = append(states, u.Status.StateName)
+				if len(states) == 0 || states[len(states)-1] != u.Status.StateName {
+					states = append(states, u.Status.StateName)
+				}
 			case u.Log != nil:
 				var record struct {
 					Level, Msg string

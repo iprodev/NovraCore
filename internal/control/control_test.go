@@ -244,7 +244,11 @@ func TestConnectOverTheAPI(t *testing.T) {
 				t.Fatal("the subscription ended")
 			}
 			if u.Status != nil {
-				states = append(states, u.Status.State.String())
+				// A status also comes when the chains being tried
+				// change; the states are what is checked.
+				if len(states) == 0 || states[len(states)-1] != u.Status.State.String() {
+					states = append(states, u.Status.State.String())
+				}
 				status.Status = *u.Status
 			}
 			if u.Log != nil {
