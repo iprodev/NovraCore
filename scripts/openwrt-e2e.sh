@@ -114,6 +114,7 @@ ip link add vu0 type veth peer name vu1
 ip link set vu1 netns inet
 ip addr add 10.98.0.1/30 dev vu0
 ip link set vu0 up
+ip route add 10.99.0.0/24 via 10.98.0.2
 ip netns exec inet ip addr add 10.98.0.2/30 dev vu1
 ip netns exec inet ip link set vu1 up
 ip netns exec inet ip route add default via 10.98.0.1
