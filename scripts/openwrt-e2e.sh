@@ -330,11 +330,12 @@ got=$(lan curl -s -m 10 -o /dev/null -w '%{http_code}' http://10.99.0.1:8000/sha
 
 say "a router without the TUN driver, and without the internet"
 # The driver's package, fetched while the router still can; then the
-# driver taken away, and the internet.
+# driver taken away, and the internet. The package lists went with the
+# reboot, as they live in /tmp.
 if r "command -v apk" > /dev/null; then
-	r "cd /tmp && apk fetch kmod-tun > /dev/null && apk del kmod-tun > /dev/null"
+	r "cd /tmp && apk update > /dev/null && apk fetch kmod-tun > /dev/null && apk del kmod-tun > /dev/null"
 else
-	r "cd /tmp && opkg download kmod-tun > /dev/null && opkg remove kmod-tun > /dev/null"
+	r "cd /tmp && opkg update > /dev/null && opkg download kmod-tun > /dev/null && opkg remove kmod-tun > /dev/null"
 fi
 r "rmmod tun 2> /dev/null; ls /tmp/kmod-tun*"
 kmod=$(r "ls /tmp/kmod-tun*" | head -n 1)

@@ -66,6 +66,9 @@ device takes the whole system's traffic, DNS included.
 
 **Milestone M5 — the Android app.** The same engine with a screen, built on
 package `mobile` of this repository. It lives in [Novra](https://github.com/iprodev/Novra).
+
+**Milestone M6, under way — routers.** On OpenWrt one command installs the
+client as a service for the router and every device behind it (see below).
 See the [roadmap](docs/ARCHITECTURE.md#19-roadmap).
 
 ## Download
@@ -230,6 +233,34 @@ proxy, and stopping puts the system's routing back. Names are looked up
 through the tunnel (`tun.dns`), except those the rules send directly. On
 Android this needs [the app](https://github.com/iprodev/Novra): a program started from Termux may not open
 a device.
+
+**A router** (OpenWrt 23.05 or later). One command on the router, as root,
+puts the router and every device behind it through the tunnel; the devices
+need nothing installed and nothing set:
+
+```sh
+wget -O- https://github.com/iprodev/NovraCore/releases/latest/download/install-openwrt.sh | sh -s -- 'novra://…'
+```
+
+It fetches the program for the router's processor and checks it, adds the
+TUN driver (`kmod-tun`) from OpenWrt's packages if the firmware lacks it,
+and installs a service that starts with the router, with a firewall zone for
+the tunnel that the LAN forwards to. Profiles and settings are kept in
+`/etc/novra`, which a firmware upgrade keeps. Settings can be given at once,
+`-set routing.direct=iran` to reach Iran directly for example; `novra status`
+and `logread -e novra` tell how it is going. Run again with another link, it
+changes the profile; `-uninstall` takes it all away (`-purge` the profiles
+too).
+
+Where the router cannot reach GitHub, copy over the installer and the
+program for its processor (`novra-linux-arm64`, `-arm`, `-mipsle`, `-mips` or
+`-amd64`) and, if needed, the `kmod-tun` package of its exact firmware, and
+run `sh install-openwrt.sh -binary FILE -kmod FILE 'novra://…'`. The program
+takes about 17 MB of flash; where there is less, it is kept compressed
+(about 6 MB) and unpacked into memory at each start. Running, it uses about
+16 MB of memory. ARMv5 and ARMv6 routers are not supported. Connections
+from the internet to the router or the LAN (port forwards, a VPN server on
+the router) do not work while connected: their replies go into the tunnel.
 
 ## Documentation
 

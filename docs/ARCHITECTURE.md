@@ -981,6 +981,33 @@ A client connects with `novra connect 'novra://…'` and gets a SOCKS5 proxy on
 Release targets for the static binaries include `linux/{amd64,arm64,arm,mips,mipsle}`
 (MIPS with `GOMIPS=softfloat`), `windows/{amd64,arm64}`, `darwin/{amd64,arm64}`.
 
+On OpenWrt (23.05 and later) the client is one program: procd runs
+`novra service`, the engine `novrad` runs, with its profiles and settings in
+`/etc/novra` (`NOVRA_DIR`), which firmware upgrades keep. `install-openwrt.sh`,
+published with each release and naming it, installs it: it picks the
+program by `DISTRIB_ARCH` and checks it against the release's checksums and
+by running it; loads `tun`, or installs `kmod-tun` from OpenWrt's packages
+(`apk` or `opkg`) or from a file; keeps the program compressed when the
+overlay is short of room, unpacking it into `/tmp` at each start; sets
+`GOMEMLIMIT` to a quarter of the memory; and adds a firewall zone for the
+device that the LAN forwards to. The routing rules of the device
+(`internal/tundev`) take forwarded traffic as well as the router's own, so
+every device behind the router goes through, and the queries dnsmasq sends
+to its upstream servers are caught by the port-53 rule and answered by the
+engine's resolver (§5.2); the network's own resolvers, for names sent
+directly, are those OpenWrt keeps in `/tmp/resolv.conf.d/resolv.conf.auto`.
+
+Tested in CI and before every release: the x86-64 image of OpenWrt 25.12,
+24.10 and 23.05 booted in QEMU, with a device on its LAN and the tunnel's
+server on its WAN (`scripts/openwrt-e2e.sh`), through installing from a
+release, names, the router's own traffic, the end of a request, a reboot,
+the compressed program, removal, and a router without the TUN driver or the
+internet; the programs for ARM and MIPS are started under user-mode
+emulation. Not yet run on a physical router. ARMv5 and ARMv6 are not
+supported (`GOARM=7`). Connections from the internet to the router or its
+LAN (port forwards) do not work while connected: their replies are routed
+into the device.
+
 Android shell (Kotlin) responsibilities, and nothing more: obtain VPN
 permission, run the foreground `VpnService`, hand the TUN fd to the engine,
 quick-settings tile, and be startable by the system for an always-on VPN
@@ -1207,7 +1234,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4b**   | Router: rules by name, address, list, port and network, with actions `tunnel`, `direct` and `block`; the lists `iran` (domestic bypass) and `private`, and lists of the user's own; `novra route`; the name in a TLS ClientHello or an HTTP request, for the TUN ingress to come. | done |
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
-| **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1). The `quic` session was measured and set aside (§8.2). | in progress |
+| **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14). The `quic` session was measured and set aside (§8.2). | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---
