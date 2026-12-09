@@ -205,9 +205,13 @@ say "before: the destination is out of reach, as behind a censor"
 
 say "installing, the release fetched by the router"
 r "wget -q -O /tmp/install-openwrt.sh http://10.99.0.1:8000/install-openwrt.sh"
-out=$(r "sh /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.targets=$ORIGIN:8080 \
-	-set tun.dns=tcp://10.99.0.1:5300 '$link'" 2>&1) || {
+[ -n "$link" ] || fail "no link was made"
+# What the installer did is traced, to show where it stopped if it did.
+out=$(r "sh -x /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.targets=$ORIGIN:8080 \
+	-set tun.dns=tcp://10.99.0.1:5300 '$link' 2> /tmp/install.trace" 2>&1) || {
 	echo "$out"
+	echo "--- what it did, last lines ---"
+	r "tail -n 40 /tmp/install.trace" || true
 	fail "the installer failed"
 }
 echo "$out"
