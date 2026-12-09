@@ -116,7 +116,7 @@ stage below it.
 |-------------|---------------------------------------------|--------------------|--------------------------------------------|
 | **Carrier** | How do bytes physically leave the device?   | `dns` (UDP, TCP, TLS, HTTPS), `direct` |                        |
 | **Wire**    | How are datagrams encoded on that carrier?  | `dns` (`native`, `compat`, stealth names, TXT or AAAA answers) | further record types |
-| **Session** | Reliability, encryption, multiplexing       | `noise-kcp`        | `quic`                                     |
+| **Session** | Reliability, encryption, multiplexing       | `noise-kcp`        | (`quic` was measured and set aside, §8.2)  |
 | **Exit**    | Who finally talks to the internet?          | `relay`, `socks5`, `warp-wg`, `warp-masque` (HTTP/3) | `warp-masque` over HTTP/2 |
 
 Not every chain needs every stage. Valid shapes:
@@ -418,8 +418,7 @@ Planned:
 - A private certificate authority or a pinned key for self-hosted TLS and
   HTTPS fronts.
 
-Spreading load here, below the session, replaces multipath QUIC and works the
-same for both session types.
+Spreading load here, below the session, replaces multipath QUIC.
 
 ---
 
@@ -546,8 +545,7 @@ grows with the download rate.
 Slipstream gets its speed from multipath QUIC inside a patched picoquic (C).
 Neither quic-go nor any pure-Go stack offers that, so Novra does not promise
 interoperability with Slipstream servers. Instead the DNS carrier spreads
-packets across resolvers itself (§6.2) and the `quic` session runs single-path
-over that virtual connection.
+packets across resolvers itself (§6.2), under the `noise-kcp` session.
 
 ---
 
@@ -567,32 +565,68 @@ over that virtual connection.
   means is up to the exit above it:
   - **`relay`** starts each stream with a request (version, command, address)
     and waits for a one-byte reply code; the codes are SOCKS5's, so a local
-    SOCKS5 client sees the server's real error. Command 1 makes the stream a
-    TCP connection to the address. Command 2 makes it carry datagrams to and
-    from the address, each with a two-byte length in front: the server opens
-    a UDP socket connected to that one destination, under the same policy as
-    TCP, and closes it after two minutes of silence. So the exit offers
-    datagrams (`CapDatagram`) as well as streams.
+    SOCKS5 client sees the server's real error.
+    - Command 3 makes the stream a TCP connection to the address, carried in
+      frames (two-byte length, then that many bytes) both ways. A frame of
+      length zero says that its sender has finished sending, as TCP's FIN
+      does: the other side is told (the server half-closes its connection
+      to the destination, the client its connection to the application),
+      may go on sending, and is still heard. The stream is closed once both
+      sides have finished. A stream that ends before the side at its far
+      end has finished was broken off: the connection behind it failed, or
+      the tunnel did. That is passed on as a failure, a TCP reset where the
+      connection is TCP, so that a download cut short is not taken for a
+      whole one. This is what the client asks for (since v0.18.0).
+    - Command 1 makes the stream a TCP connection carried as it is. A server
+      older than command 3 answers command 3 with "command not supported";
+      the client then asks that server with command 1 from then on, and
+      says so once in its log.
+    - Command 2 makes the stream carry datagrams to and from the address,
+      each with a two-byte length in front: the server opens a UDP socket
+      connected to that one destination, under the same policy as TCP, and
+      closes it after two minutes of silence. So the exit offers datagrams
+      (`CapDatagram`) as well as streams.
   - **`socks5`** speaks SOCKS5 over the stream, for servers that forward to a
     SOCKS5 proxy, as dnstt deployments usually do.
-- A stream cannot say "nothing more from here" and stay open for the answer:
-  smux ends a stream in both directions at once. So when an application has
-  finished sending and waits for its answer, as one does that sends a request
-  and ends its side at once, the client leaves the stream as it is and waits
-  for the answer, for as long as it keeps coming and through two minutes of
-  silence. The destination is not told that the application finished; one that
-  answers only after seeing that gets no such sign through a stream. When the
-  destination finishes, the server ends the stream, which is how the client
-  learns that the answer is complete. Exits with a network stack of their own
-  (the WARP exits) carry the end of sending as TCP does.
+- A raw stream cannot say "nothing more from here" and stay open for the
+  answer: smux ends a stream in both directions at once. Where a connection
+  is carried raw (command 1, or the `socks5` exit) and the application has
+  finished sending and waits for its answer, the client leaves the stream as
+  it is and waits for the answer, for as long as it keeps coming and through
+  two minutes of silence. The destination is not told that the application
+  finished; when the destination finishes, the server ends the stream,
+  which is how the client learns that the answer is complete. Exits with a
+  network stack of their own (the WARP exits) carry the end of sending as
+  TCP does.
 
-### 8.2 `quic` session
+### 8.2 `quic` session: measured, and set aside
 
-- QUIC v1 (quic-go) running over the carrier's `PacketConn`.
-- TLS 1.3, server certificate pinned by SHA-256 of its SubjectPublicKeyInfo,
-  ALPN `novra/1`.
-- TCP uses QUIC streams; UDP uses QUIC datagrams (RFC 9221).
-- Congestion control and pacing are tuned for DNS carriers.
+A session of QUIC (quic-go) over the DNS link was planned, for streams that
+do not hold each other up after a loss, an end of sending per stream, and
+datagrams. It was measured before it was built (2026-12-09), and is not
+built:
+
+- QUIC sends packets of at least 1200 bytes; quic-go refuses anything less.
+  A DNS query carries 140 bytes upstream (57 with stealth names) and an
+  answer 932 (458 in AAAA records). So every packet has to be cut into 9 to
+  23 pieces upstream and 2 or 3 downstream, and the loss of one piece is the
+  loss of the packet.
+- quic-go's congestion control cannot be changed, and it takes every loss
+  for congestion, while losses on a DNS path are mostly not.
+
+Measured on one machine, QUIC over the real DNS wire and carrier, its
+packets cut into pieces that fit, against `noise-kcp` on the same path (30 ms
+delay, 5 % loss, two runs):
+
+| | `noise-kcp` | `quic` |
+|---|---|---|
+| download 256 KiB | 1.7–2.1 s | 4.4–5.8 s |
+| 8 downloads of 32 KiB at once | 1.1–1.8 s | 5.6–6.8 s |
+| upload 32 KiB, stealth names | 1.8 s | 19–85 s |
+
+Without loss the two were close, `noise-kcp` a little ahead. The end of
+sending was the one thing QUIC had that the relay did not; the relay now
+carries it (command 3, §8.1).
 
 ### 8.3 Server modes: `relay` and `pipe`
 
@@ -755,9 +789,8 @@ A typical ladder:
 1. WARP over WireGuard
 2. WARP over MASQUE / HTTP/3
 3. WARP over MASQUE / HTTP/2
-4. `quic` session over DNS
-5. `noise-kcp` session over DNS
-6. WARP over MASQUE / HTTP/2 over a DNS tunnel in pipe mode
+4. `noise-kcp` session over DNS
+5. WARP over MASQUE / HTTP/2 over a DNS tunnel in pipe mode
 
 ---
 
@@ -908,11 +941,12 @@ private keys).
   described in §7.3.
 - `-protocol novra` (native wire, Novra prologue) or `-protocol dnstt`
   (compat wire, dnstt prologue). One process serves one protocol.
-- Terminates `noise-kcp` sessions (`quic` planned).
+- Terminates `noise-kcp` sessions.
 - Runs in `relay` or `pipe` mode (§8.3).
 - `keygen` writes a private key (mode 0600, never overwritten) and prints the
   public key; `link` prints a ready-to-share client link.
-- A systemd unit and a one-command installer script are planned.
+- One command sets it up as a systemd service, with its key, and says which
+  DNS records to make: `install.sh` in NovraServer.
 
 Operator setup: point an `NS` record for the tunnel zone (for example
 `t.example.com`) at a name that resolves to the server, open port 53 for UDP
@@ -996,7 +1030,7 @@ internal/
   scan/             resolver scanner
   dnswire/          DNS wire profiles, tunnel client and server, wire stage
   noise/            Noise NK channel and keys
-  session/          noise-kcp; quic
+  session/          noise-kcp
   exit/             relay, socks5; warp (masque, wg), direct
   relay/            relay protocol and its server side (relay and pipe)
   socks5/           SOCKS5 server and client handshake
@@ -1168,7 +1202,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4b**   | Router: rules by name, address, list, port and network, with actions `tunnel`, `direct` and `block`; the lists `iran` (domestic bypass) and `private`, and lists of the user's own; `novra route`; the name in a TLS ClientHello or an HTTP request, for the TUN ingress to come. | done |
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
-| **M6**    | `quic` session; connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer. | in progress |
+| **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1). The `quic` session was measured and set aside (§8.2). | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---
@@ -1176,6 +1210,5 @@ Novra is licensed under **AGPL-3.0-or-later**.
 ## 20. Open decisions
 
 - Distribution channels (GitHub releases, Telegram, F-Droid, direct APK sharing).
-- Whether the relay protocol should carry "the application has finished
-  sending" to the destination (§8.1). It needs a further message both sides
-  understand, and old servers have to keep working.
+- Settled: the relay carries "the application has finished sending" to
+  the destination (command 3, §8.1); old servers keep working.

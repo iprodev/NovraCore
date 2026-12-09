@@ -19,6 +19,31 @@ const Quiet = 2 * time.Minute
 // halfCloser is a connection of which one direction can be ended.
 type halfCloser interface{ CloseWrite() error }
 
+// aborter is a connection that can be ended as failed, so that its far
+// side learns that what it got may be cut short.
+type aborter interface{ Abort() error }
+
+// abort ends c as failed: with Abort, where it has it, with a reset for a
+// TCP connection, and otherwise by closing it.
+func abort(c net.Conn) {
+	switch c := c.(type) {
+	case aborter:
+		c.Abort()
+	case *net.TCPConn:
+		c.SetLinger(0)
+		c.Close()
+	default:
+		c.Close()
+	}
+}
+
+// broken reports whether err is a connection failing, not one ending
+// (io.Copy passes on the io.EOF of a WriterTo such as a smux stream) or
+// being closed here.
+func broken(err error) bool {
+	return err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe)
+}
+
 // Join copies data in both directions between a and b until both
 // directions finish or ctx is cancelled, then closes both connections. a
 // is the side that asked for the connection and b the side that answers.
@@ -36,6 +61,10 @@ type halfCloser interface{ CloseWrite() error }
 //   - if it is the answering side that finished, a is closed, which ends
 //     both directions: it is how the asking side learns that the answer
 //     is complete.
+//
+// When a side fails rather than finishes (a read or a write comes back
+// with an error), both are ended as failed (abort), so that neither takes
+// what it got for all there was.
 func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet) }
 
 func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
@@ -45,7 +74,7 @@ func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
 		err  error
 	)
 	record := func(e error) {
-		if e != nil && !errors.Is(e, net.ErrClosed) && !errors.Is(e, io.ErrClosedPipe) {
+		if broken(e) {
 			once.Do(func() { err = e })
 		}
 	}
@@ -73,6 +102,11 @@ func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
 		defer close(answered)
 		_, e := io.Copy(toA, b)
 		record(e)
+		if broken(e) {
+			abort(a)
+			abort(b)
+			return
+		}
 		if hc, ok := a.(halfCloser); ok {
 			record(hc.CloseWrite())
 		} else {
@@ -83,6 +117,11 @@ func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
 		defer wg.Done()
 		_, e := io.Copy(b, a)
 		record(e)
+		if broken(e) {
+			abort(a)
+			abort(b)
+			return
+		}
 		if hc, ok := b.(halfCloser); ok {
 			record(hc.CloseWrite())
 			return

@@ -168,6 +168,43 @@ func TestJoinEndsAStreamWhenItsAnswerIsComplete(t *testing.T) {
 	serverApp.Close()
 }
 
+// A side that fails, rather than finishes, is passed on as a failure:
+// the other side is reset, and does not take what it got for all there
+// was. A reset going the other way is passed on as well.
+func TestJoinPassesAFailureOn(t *testing.T) {
+	for _, from := range []string{"the answering side", "the asking side"} {
+		t.Run(from, func(t *testing.T) {
+			clientApp, clientSide := tcpPair(t)
+			serverSide, serverApp := tcpPair(t)
+			done := make(chan error, 1)
+			go func() { done <- Join(context.Background(), clientSide, serverSide) }()
+
+			failing, other := serverApp, clientApp
+			if from == "the asking side" {
+				failing, other = clientApp, serverApp
+			}
+			failing.Write([]byte("part of it"))
+			time.Sleep(100 * time.Millisecond) // what was sent is in
+			failing.(*net.TCPConn).SetLinger(0)
+			failing.Close()
+
+			other.SetDeadline(time.Now().Add(5 * time.Second))
+			got, err := io.ReadAll(other)
+			if string(got) != "part of it" || err == nil {
+				t.Errorf("the other side read %q, %v: a failure taken for an end", got, err)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("Join says nothing failed")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Join did not return")
+			}
+		})
+	}
+}
+
 func TestJoinStopsOnCancel(t *testing.T) {
 	a, _ := net.Pipe()
 	b, _ := net.Pipe()

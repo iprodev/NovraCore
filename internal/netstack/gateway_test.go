@@ -100,6 +100,74 @@ func behindGateway(t *testing.T, handler Handler) (*Stack, *Gateway) {
 	return host, gateway
 }
 
+// A connection of the gateway can be ended as failed, and the application
+// is told: a reset, not an end. And it can be half closed, as TCP can.
+func TestGatewayStreamsCanBeResetAndHalfClosed(t *testing.T) {
+	handler := &ends{heard: make(chan string, 1)}
+	host, _ := behindGateway(t, handler)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	conn, err := host.DialContext(ctx, "tcp", "198.51.100.7:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	conn.Write([]byte("fail"))
+	got, err := io.ReadAll(conn)
+	if string(got) != "part of it" || err == nil {
+		t.Errorf("a connection aborted at the gateway came to the application as %q, %v", got, err)
+	}
+	conn.Close()
+
+	conn, err = host.DialContext(ctx, "tcp", "198.51.100.7:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	conn.Write([]byte("finish"))
+	got, err = io.ReadAll(conn)
+	if string(got) != "finished first" || err != nil {
+		t.Errorf("a connection the gateway's side finished: %q, %v", got, err)
+	}
+	conn.Write([]byte("and more"))
+	conn.(interface{ CloseWrite() error }).CloseWrite()
+	select {
+	case heard := <-handler.heard:
+		if heard != "and more" {
+			t.Errorf("after finishing, the gateway's side heard %q", heard)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("after finishing, the gateway's side heard nothing")
+	}
+}
+
+// ends is a handler that fails a connection when it is asked to, and
+// otherwise finishes its side first and listens on.
+type ends struct{ heard chan string }
+
+func (e *ends) Stream(_ Flow, accept func() (net.Conn, error), _ func()) {
+	conn, err := accept()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	asked := make([]byte, 6)
+	n, _ := conn.Read(asked)
+	if string(asked[:n]) == "fail" {
+		conn.Write([]byte("part of it"))
+		time.Sleep(100 * time.Millisecond) // what was sent is in
+		conn.(interface{ Abort() error }).Abort()
+		return
+	}
+	conn.Write([]byte("finished first"))
+	conn.(interface{ CloseWrite() error }).CloseWrite()
+	rest, _ := io.ReadAll(conn)
+	e.heard <- string(rest)
+}
+
+func (e *ends) Datagrams(Flow, net.Conn) {}
+
 // A gateway answers for every destination: what an application sends to
 // any address comes to the handler, with where it was going.
 func TestGatewayStreams(t *testing.T) {

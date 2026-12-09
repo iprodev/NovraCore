@@ -116,7 +116,7 @@ func NewGateway(mtu int, handler Handler) (*Gateway, error) {
 				idle, every := tcpip.KeepaliveIdleOption(keepaliveIdle), tcpip.KeepaliveIntervalOption(keepaliveEvery)
 				endpoint.SetSockOpt(&idle)
 				endpoint.SetSockOpt(&every)
-				conn, err = gonet.NewTCPConn(&queue, endpoint), nil
+				conn, err = resettable{gonet.NewTCPConn(&queue, endpoint), endpoint}, nil
 			})
 			return conn, err
 		}
@@ -200,4 +200,18 @@ func (g *Gateway) Close() error {
 		g.link.Close()
 	})
 	return nil
+}
+
+// resettable is a connection of the gateway that can be ended with a
+// reset, so that the application learns that what it got may be cut
+// short (transport.Join ends a failed connection with Abort).
+type resettable struct {
+	*gonet.TCPConn
+	endpoint tcpip.Endpoint
+}
+
+// Abort resets the connection and lets it go.
+func (c resettable) Abort() error {
+	c.endpoint.Abort()
+	return c.TCPConn.Close()
 }

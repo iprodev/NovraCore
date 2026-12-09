@@ -245,10 +245,14 @@ func TestEndToEnd(t *testing.T) {
 			t.Logf("%d KiB in %v", len(got)>>10, time.Since(start).Round(time.Millisecond))
 
 			// A program that sends its request and says at once that
-			// it has no more to send still gets its answer, though a
-			// stream in the tunnel cannot carry "no more".
+			// it has no more to send gets its answer.
 			if got := askAndFinish(t, ctx, proxy, terse); got != "answer" {
 				t.Fatalf("after finishing its request the client got %q", got)
+			}
+			// Through the relay, each end is passed on as it is. A
+			// SOCKS5 proxy behind the tunnel has no way to.
+			if tc.exit == "relay" {
+				endsGoThrough(t, ctx, proxy)
 			}
 		})
 	}

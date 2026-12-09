@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/relay"
@@ -24,13 +26,22 @@ const (
 )
 
 // RelaySpec registers the relay exit: the Novra server connects, and
-// exchanges datagrams, on the client's behalf.
+// exchanges datagrams, on the client's behalf. Its connections can be half
+// closed, as TCP's can, where the server is new enough (relay.CmdFramed).
 var RelaySpec = transport.Spec{
 	Kind:     transport.KindExit,
 	Name:     RelayName,
 	Requires: transport.CapTunnel,
 	Provides: transport.CapStream | transport.CapDatagram,
-	New:      newTunnelExit(RelayName, relay.Connect, relay.Packet),
+	New: func(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
+		st, err := newTunnelExit(RelayName, relay.Connect, relay.Packet)(ctx, env, below, raw)
+		if err != nil {
+			return nil, err
+		}
+		e := st.(*tunnelExit)
+		e.framed = relay.ConnectFramed
+		return e, nil
+	},
 }
 
 // SOCKS5Spec registers the SOCKS5 exit: the far end of the tunnel is a
@@ -56,10 +67,16 @@ type tunnelExit struct {
 	// packet is the handshake that turns a stream into a carrier of
 	// datagrams, for exits that have one.
 	packet func(io.ReadWriter, transport.Address) error
+	// framed, for exits that have one, is the handshake for a connection
+	// carried in frames, which can be half closed; plain says that the
+	// far end does not know it, and handshake is used instead.
+	framed func(io.ReadWriter, transport.Address) error
+	plain  atomic.Bool
+	log    *slog.Logger
 }
 
 func newTunnelExit(name string, handshake, packet func(io.ReadWriter, transport.Address) error) transport.Factory {
-	return func(_ context.Context, _ transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
+	return func(_ context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 		tunneler, ok := below.(transport.Tunneler)
 		if !ok {
 			return nil, fmt.Errorf("exit %s: stage below (%T) offers no tunnel", name, below)
@@ -68,7 +85,11 @@ func newTunnelExit(name string, handshake, packet func(io.ReadWriter, transport.
 		if err := transport.DecodeOptions(raw, &none); err != nil {
 			return nil, err
 		}
-		return &tunnelExit{name: name, below: tunneler, handshake: handshake, packet: packet}, nil
+		log := env.Logger
+		if log == nil {
+			log = slog.New(slog.DiscardHandler)
+		}
+		return &tunnelExit{name: name, below: tunneler, handshake: handshake, packet: packet, log: log.With("component", name)}, nil
 	}
 }
 
@@ -82,8 +103,23 @@ func (e *tunnelExit) Capabilities() transport.Capability {
 	return transport.CapStream
 }
 
-// DialStream opens a tunnel stream and asks the far end to connect it to dst.
+// DialStream opens a tunnel stream and asks the far end to connect it to
+// dst: in frames, where the exit has them and the far end knows them, so
+// that the connection can be half closed. A far end that does not know
+// them says so once, and is asked the old way from then on.
 func (e *tunnelExit) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	if e.framed != nil && !e.plain.Load() {
+		stream, err := e.open(ctx, dst, e.framed)
+		if err == nil {
+			return relay.NewFramedConn(stream), nil
+		}
+		if transport.CodeOf(err) != transport.DialCommandNotSupported {
+			return nil, err
+		}
+		if !e.plain.Swap(true) {
+			e.log.Info("the server is of an older version: it cannot be told when a connection has finished sending")
+		}
+	}
 	return e.open(ctx, dst, e.handshake)
 }
 

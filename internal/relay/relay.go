@@ -5,13 +5,22 @@
 //
 // Each tunnel stream starts with one request and one reply:
 //
-//	request: version(1)=1 | command(1)=1 (TCP connect) | address
+//	request: version(1)=1 | command(1) | address
 //	reply:   version(1)=1 | code(1)
 //
 // The address uses transport.AppendAddress's encoding and the code is a
 // transport.DialCode, both shared with SOCKS5, so a SOCKS5 front end can
 // pass replies through unchanged. After a successful reply the stream
-// carries the connection's bytes.
+// carries what the command asked for:
+//
+//   - CmdConnect (1): a TCP connection's bytes as they are;
+//   - CmdPacket (2): datagrams, each with its length in front;
+//   - CmdFramed (3): a TCP connection's bytes in frames, so that each side
+//     can say it has finished sending and still hear the other, and a
+//     connection that failed is not taken for one that ended (FramedConn).
+//
+// A server older than CmdFramed answers it with "command not supported",
+// and the client asks again with CmdConnect.
 package relay
 
 import (
@@ -32,9 +41,11 @@ const (
 	// Version is the relay protocol version.
 	Version = 1
 	// CmdConnect asks for a TCP connection to the address; CmdPacket for
-	// datagrams to be exchanged with it.
+	// datagrams to be exchanged with it; CmdFramed for a TCP connection
+	// carried in frames.
 	CmdConnect = 1
 	CmdPacket  = 2
+	CmdFramed  = 3
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -61,7 +72,7 @@ func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
 	if hdr[0] != Version {
 		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
 	}
-	if hdr[1] != CmdConnect && hdr[1] != CmdPacket {
+	if hdr[1] != CmdConnect && hdr[1] != CmdPacket && hdr[1] != CmdFramed {
 		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
 	}
 	dst, err = transport.ReadAddress(r)
@@ -97,6 +108,16 @@ func ReadReply(r io.Reader) error {
 // for a TCP connection to dst. After it the stream is that connection.
 func Connect(stream io.ReadWriter, dst transport.Address) error {
 	if err := WriteRequest(stream, CmdConnect, dst); err != nil {
+		return err
+	}
+	return ReadReply(stream)
+}
+
+// ConnectFramed runs the client side of the protocol on a fresh stream,
+// asking for a TCP connection to dst carried in frames. After it the
+// stream is that connection, as NewFramedConn reads and writes it.
+func ConnectFramed(stream io.ReadWriter, dst transport.Address) error {
+	if err := WriteRequest(stream, CmdFramed, dst); err != nil {
 		return err
 	}
 	return ReadReply(stream)
@@ -153,7 +174,8 @@ type Server struct {
 }
 
 // Handle serves one stream: it reads the request, checks the policy,
-// connects, replies, and then copies bytes until either side closes.
+// connects, replies, and then copies bytes until both sides have finished
+// or the connection fails.
 func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 	log := s.Logger
 	if log == nil {
@@ -190,6 +212,10 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 			conn.Close()
 		}
 		log.Debug("relay failed", "dst", dst, "err", err)
+		return
+	}
+	if command == CmdFramed {
+		transport.Join(ctx, NewFramedConn(stream), conn)
 		return
 	}
 	transport.Join(ctx, stream, conn)

@@ -23,7 +23,7 @@ the engine's command line. Novra is three repositories:
 your apps
   └─ Novra engine
        └─ exit      WARP (MASQUE / WireGuard), own relay, or direct
-          └─ session   Noise + KCP, or QUIC
+          └─ session   Noise + KCP
              └─ wire      DNS queries and answers
                 └─ carrier   many resolvers at once, UDP / TCP / DoT / DoH
 ```
