@@ -24,7 +24,11 @@ VERSION=${1:?which OpenWrt release, as 25.12.6}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d /tmp/openwrt-e2e.XXXXXX)
 ZONE=t.example
-ORIGIN=203.0.113.80
+# The destination. Its address is not one of those OpenWrt's resolver
+# refuses in answers (private, shared, documentation: rebind protection),
+# and its name is not under one it keeps to itself (.test, .local, .lan).
+ORIGIN=198.19.80.80
+NAME=origin.novra.example
 pids=()
 
 say() { echo "== $*"; }
@@ -163,7 +167,7 @@ def answer(query):
     question = query[12:end + 5]
     qtype = struct.unpack(">H", query[end + 1:end + 3])[0]
     name = query[12:end + 1].lower()
-    known = qtype == 1 and name == b"\x06origin\x04test\x00"
+    known = qtype == 1 and name == wanted
     head = ident + b"\x81\x80" + struct.pack(">HHHH", 1, 1 if known else 0, 0, 0)
     body = question
     if known:
@@ -191,10 +195,11 @@ def serve(address, port, handler):
         conn, _ = s.accept()
         threading.Thread(target=handler, args=(conn,), daemon=True).start()
 
+wanted = b"".join(bytes([len(p)]) + p for p in sys.argv[2].lower().encode().split(b".")) + b"\x00"
 threading.Thread(target=serve, args=(sys.argv[1], 8081, to_the_end), daemon=True).start()
 serve("10.99.0.1", 5300, resolver)
 EOF
-ip netns exec inet python3 "$WORK/servers.py" "$ORIGIN" > "$WORK/servers.log" 2>&1 &
+ip netns exec inet python3 "$WORK/servers.py" "$ORIGIN" "$NAME" > "$WORK/servers.log" 2>&1 &
 pids+=($!)
 
 say "the router"
@@ -250,7 +255,17 @@ say "the LAN device and the router, through the tunnel"
 got=$(page "$ORIGIN")
 [ "$got" = "novra-openwrt-page" ] || fail "the LAN device got '$got' from the destination"
 echo "by address: $got"
-got=$(page origin.test)
+# The name is asked of the router, as a LAN device does; this machine's
+# own way of resolving names is not the LAN device's.
+addr=$(lan dig +short +time=5 +tries=2 @192.168.1.1 "$NAME" A || true)
+if [ "$addr" != "$ORIGIN" ]; then
+	lan dig +time=5 +tries=1 @192.168.1.1 "$NAME" A || true
+	r "logread -e dnsmasq | tail -n 15; logread -e novra | tail -n 15" || true
+	echo "--- the resolver on the WAN side ---"
+	cat "$WORK/servers.log" || true
+	fail "the router's resolver answered '$addr' for $NAME"
+fi
+got=$(lan curl -s -m 10 --resolve "$NAME:8080:$addr" "http://$NAME:8080/" || true)
 [ "$got" = "novra-openwrt-page" ] || fail "the LAN device got '$got' from the destination by name"
 echo "by name, the router's resolver asked through the tunnel: $got"
 got=$(r "wget -q -O- http://$ORIGIN:8080/" || true)
