@@ -335,7 +335,7 @@ $2"
 		[ "$want" = "$got" ] || fail "what was fetched is not what the checksums of the release name: $got, not $want"
 	fi
 	chmod 0755 "$work/novra"
-	is=$("$work/novra" version 2>&1) || fail "the program does not run on this router: $is"
+	is=$("$work/novra" version 2>&1) || fail "the program does not run on this router ($is): is it novra-linux-$arch of a release?"
 	case "$is" in
 	novra\ *) ;;
 	*) fail "what was given is not the novra program: $is" ;;

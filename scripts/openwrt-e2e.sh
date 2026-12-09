@@ -67,7 +67,8 @@ lan() { ip netns exec client "$@"; }
 
 say "the programs"
 cd "$HERE"
-go build -o "$WORK/novra" ./cmd/novra
+# Static, as a release is: OpenWrt's C library is not this machine's.
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$WORK/novra" ./cmd/novra
 go build -o "$WORK/tunnelserver" ./internal/e2e/tunnelserver
 "$WORK/novra" version
 
