@@ -399,11 +399,25 @@ say "a router without the TUN driver, and without the internet"
 # The driver's package, fetched while the router still can; then the
 # driver taken away, and the internet. The package lists went with the
 # reboot, as they live in /tmp.
+# OpenWrt's server is sometimes busy for a while: it is asked again.
 if r "command -v apk" > /dev/null; then
-	r "cd /tmp && apk update > /dev/null && apk fetch kmod-tun > /dev/null && apk del kmod-tun > /dev/null"
+	fetch_kmod="cd /tmp && apk update > /dev/null && apk fetch kmod-tun > /dev/null"
+	remove_kmod="apk del kmod-tun > /dev/null"
 else
-	r "cd /tmp && opkg update > /dev/null && opkg download kmod-tun > /dev/null && opkg remove kmod-tun > /dev/null"
+	fetch_kmod="cd /tmp && opkg update > /dev/null && opkg download kmod-tun > /dev/null"
+	remove_kmod="opkg remove kmod-tun > /dev/null"
 fi
+fetched=""
+for attempt in 1 2 3 4 5 6 7 8; do
+	if r "$fetch_kmod"; then
+		fetched=1
+		break
+	fi
+	echo "(OpenWrt's server did not give the package lists, attempt $attempt; again in 20 s)"
+	sleep 20
+done
+[ -n "$fetched" ] || fail "kmod-tun could not be fetched from OpenWrt's server"
+r "$remove_kmod"
 r "rmmod tun 2> /dev/null; ls /tmp/kmod-tun*"
 kmod=$(r "ls /tmp/kmod-tun*" | head -n 1)
 ip netns exec inet ip route del default
