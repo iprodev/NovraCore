@@ -234,6 +234,14 @@ through the tunnel (`tun.dns`), except those the rules send directly. On
 Android this needs [the app](https://github.com/iprodev/Novra): a program started from Termux may not open
 a device.
 
+**The system's service** (Linux, systemd). `novrad` can run as the
+system's service while its users drive it from their own programs: with
+`-socket-group novra` it answers root and the members of that group, whom
+it asks the system about, and `novra` turns to it when its user has no
+engine of their own. [packaging/linux](packaging/linux/README.md) has the
+unit and the group; [the app's packages for Linux](https://github.com/iprodev/Novra/blob/main/docs/linux.md)
+install them with the app.
+
 **A router** (OpenWrt 23.05 or later). One command on the router, as root,
 puts the router and every device behind it through the tunnel; the devices
 need nothing installed and nothing set:
