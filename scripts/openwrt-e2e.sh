@@ -294,6 +294,11 @@ say "before: the destination is out of reach, as behind a censor"
 say "installing, the release fetched by the router"
 r "wget -q -O /tmp/install-openwrt.sh http://10.99.0.1:8000/install-openwrt.sh"
 [ -n "$link" ] || fail "no link was made"
+# The resolver may still be starting again after the WAN changed.
+for _ in $(seq 1 $((15 * SLOW))); do
+	r "nslookup downloads.openwrt.org > /dev/null 2>&1" && break
+	sleep 2
+done
 r "nslookup downloads.openwrt.org > /dev/null" || fail "the router does not reach the internet, for its packages"
 # What the installer did is traced, to show where it stopped if it did.
 out=$(r "sh -x /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.targets=$ORIGIN:8080 \
