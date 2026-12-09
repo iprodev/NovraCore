@@ -89,14 +89,13 @@ jobs:
     with:
       version: ${{ needs.version.outputs.tag }}
 
-  # The router installer, run on OpenWrt in QEMU, and the program for
-  # each router processor.
-  openwrt:
-    needs: version
-    uses: ./.github/workflows/openwrt.yml
+  # Since 2026-12-10 a release carries the programs for Android (Termux)
+  # alone, and the router and desktop tests (openwrt.yml, linux.yml) are
+  # run by hand: the owner's choice, so that the app can move faster. The
+  # last release with every program and the router installer is v0.23.0.
 
   publish:
-    needs: [version, check, build, openwrt]
+    needs: [version, check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -115,29 +114,16 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          count() { find . -maxdepth 1 -type f -name "$1" | wc -l; }
-          clients=$(count 'novra-*')
-          services=$(count 'novrad-*')
-          all=$(count '*')
-          echo "novra: $clients, novrad: $services, files: $all"
-          if [ "$clients" != 10 ] || [ "$services" != 10 ] || [ "$all" != 20 ]; then
-            ls -l
-            echo "a release has 10 of each program" >&2
+          ls -l
+          all=$(find . -maxdepth 1 -type f | wc -l)
+          [ "$all" = 2 ] && [ -f novra-android-arm64 ] && [ -f novrad-android-arm64 ] || {
+            echo "a release has novra and novrad for Android, and nothing else" >&2
             exit 1
-          fi
-          # The router installer fetches the program for the router's
-          # processor from the release it is in.
-          for arch in amd64 arm64 arm mipsle mips; do
-            [ -f "novra-linux-$arch" ] || { echo "no novra-linux-$arch, which the router installer may ask for" >&2; exit 1; }
+          }
+          # They cannot run here; they name their version.
+          for c in novra novrad; do
+            grep -q -a -F "$TAG" "$c-android-arm64" || { echo "$c-android-arm64 does not name $TAG" >&2; exit 1; }
           done
-          # It installs the release it came with.
-          sed "s/^RELEASE=\$/RELEASE=$TAG/" ../install-openwrt.sh > install-openwrt.sh
-          grep -q "^RELEASE=$TAG\$" install-openwrt.sh || { echo "the router installer does not name $TAG" >&2; exit 1; }
-          # The programs came through an artifact, which keeps no modes.
-          chmod +x novra-* novrad-*
-          ./novra-linux-amd64 version
-          ./novrad-linux-amd64 version
-          ./novra-linux-amd64 version | grep -q "^novra $TAG " || { echo "the programs do not say they are $TAG" >&2; exit 1; }
       - name: checksums
         run: |
           set -euo pipefail
@@ -148,13 +134,9 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "The command line client \`novra\` and its service \`novrad\`, for each kind of machine. The Go module \`github.com/iprodev/novracore\` at this version is what [NovraServer](https://github.com/iprodev/NovraServer) and [the app](https://github.com/iprodev/Novra) are built on."
+            echo "The command line client \`novra\` and its service \`novrad\` for Android (Termux). The Go module \`github.com/iprodev/novracore\` at this version is what [the app](https://github.com/iprodev/Novra) is built on."
             echo
-            echo "On an OpenWrt router (23.05 or later), as root, with a link from the server:"
-            echo
-            echo '```sh'
-            echo "wget -O- https://github.com/iprodev/NovraCore/releases/download/$TAG/install-openwrt.sh | sh -s -- 'novra://...'"
-            echo '```'
+            echo "For now a release carries the Android programs alone. The programs for Linux, Windows, macOS and routers, and the router installer, are in [v0.23.0](https://github.com/iprodev/NovraCore/releases/tag/v0.23.0)."
           } > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md"
       - name: publish

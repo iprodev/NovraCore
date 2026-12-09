@@ -4,10 +4,10 @@ name: openwrt
 # x86-64 image of each supported release booted in QEMU, with a device on
 # its LAN and the tunnel's server on its WAN (scripts/openwrt-e2e.sh); and
 # the program for each router processor started under emulation.
+#
+# Run by hand: since 2026-12-10 only what Android needs is tested and
+# released on every change (the owner's choice); routers wait.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
   workflow_call:
 

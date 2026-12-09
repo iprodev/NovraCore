@@ -73,11 +73,14 @@ See the [roadmap](docs/ARCHITECTURE.md#19-roadmap).
 
 ## Download
 
-Every release on the
-[Releases page](https://github.com/iprodev/NovraCore/releases)
-has static binaries of `novra` and `novrad` for Linux (including MIPS routers), Windows, macOS and
-Android, with SHA-256 checksums in `sha256sums.txt`. On a phone, the Android
-binary runs in [Termux](https://termux.dev):
+Releases on the
+[Releases page](https://github.com/iprodev/NovraCore/releases) have static
+binaries of `novra` and `novrad` for Android, with SHA-256 checksums in
+`sha256sums.txt`. For now only Android is built, tested and released, so
+that the app moves faster; the binaries for Linux (including MIPS routers),
+Windows and macOS, and the router installer, are in
+[v0.23.0](https://github.com/iprodev/NovraCore/releases/tag/v0.23.0). On a
+phone, the Android binary runs in [Termux](https://termux.dev):
 
 ```sh
 curl -LO https://github.com/iprodev/NovraCore/releases/latest/download/novra-android-arm64
@@ -271,8 +274,11 @@ puts the router and every device behind it through the tunnel; the devices
 need nothing installed and nothing set:
 
 ```sh
-wget -O- https://github.com/iprodev/NovraCore/releases/latest/download/install-openwrt.sh | sh -s -- 'novra://…'
+wget -O- https://github.com/iprodev/NovraCore/releases/download/v0.23.0/install-openwrt.sh | sh -s -- 'novra://…'
 ```
+
+(Routers are on v0.23.0 for now: later releases carry the Android programs
+alone until the router packages are taken up again.)
 
 It fetches the program for the router's processor and checks it, adds the
 TUN driver (`kmod-tun`) from OpenWrt's packages if the firmware lacks it,

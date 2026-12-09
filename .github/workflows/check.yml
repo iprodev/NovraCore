@@ -1,8 +1,9 @@
 name: check
 
-# Every Go package of the core, checked and tested; the engine as the
-# system's service under a real systemd; and package mobile bound for
-# Android to see that it still can be.
+# Every Go package of the core, checked and tested; and package mobile
+# bound for Android to see that it still can be. (The engine as Linux's
+# system service is tested by linux.yml, run by hand while only Android is
+# released.)
 on:
   push:
     branches: [main]
@@ -33,24 +34,6 @@ jobs:
         # With the modules the steps before fetched: left to itself root
         # keeps its own and fetches every one of them again.
         run: sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" make test-root
-
-  system-service:
-    # The engine as the system's service (packaging/linux), under the
-    # runner's systemd, driven by the runner's user.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-22.04]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: shellcheck
-        run: shellcheck scripts/system-service-e2e.sh
-      - name: installed, started, connected and stopped
-        run: scripts/system-service-e2e.sh
 
   bind:
     runs-on: ubuntu-latest

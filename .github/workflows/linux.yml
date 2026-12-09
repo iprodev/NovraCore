@@ -1,0 +1,32 @@
+name: linux
+
+# The engine as the system's service (packaging/linux) under a real
+# systemd, driven by the runner's user. Run by hand: since 2026-12-10 only
+# what Android needs is tested and released on every change (the owner's
+# choice); the desktop and router packages wait.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  system-service:
+    # The engine as the system's service (packaging/linux), under the
+    # runner's systemd, driven by the runner's user.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: shellcheck
+        run: shellcheck scripts/system-service-e2e.sh
+      - name: installed, started, connected and stopped
+        run: scripts/system-service-e2e.sh
+

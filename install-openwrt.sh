@@ -5,7 +5,7 @@
 # the traffic of the router and of every device behind it through the
 # tunnel of a link. The devices need nothing installed and nothing set.
 #
-#   wget -O- https://github.com/iprodev/NovraCore/releases/latest/download/install-openwrt.sh |
+#   wget -O- https://github.com/iprodev/NovraCore/releases/download/v0.23.0/install-openwrt.sh |
 #     sh -s -- 'novra://...'
 #
 # Run again with another link, it changes the profile; with none, fetched
@@ -22,8 +22,10 @@ set -euf
 REPO=https://github.com/iprodev/NovraCore
 # The release this script came with, written in when the release is made,
 # so that the script and the program it installs are of one version. Empty
-# here: the latest release.
+# here: ROUTERS, the last release that has the programs for routers (since
+# v0.24.0 releases carry the Android programs alone, for now).
 RELEASE=
+ROUTERS=v0.23.0
 BIN=/usr/bin/novra
 PACKED=/usr/lib/novra/novra.gz
 UNPACKED=/tmp/novra
@@ -342,7 +344,7 @@ $2"
 		cp "$binary" "$work/novra"
 	else
 		if [ -z "$from" ]; then
-			if [ -n "$version" ]; then from=$REPO/releases/download/$version; else from=$REPO/releases/latest/download; fi
+			from=$REPO/releases/download/${version:-$ROUTERS}
 		fi
 		file=novra-linux-$arch
 		say "Fetching $from/$file"

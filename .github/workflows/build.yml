@@ -1,18 +1,28 @@
 name: build
 
-# The command line client: novra and its service novrad, for every kind of
-# machine a release carries.
+# The command line client: novra and its service novrad. Since 2026-12-10
+# only for Android (Termux), which is all a release carries for now (the
+# owner's choice); with "all", for every kind of machine.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      all:
+        description: Every kind of machine, not only Android
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       version:
         description: The version the programs say they are, as v1.2.3
         type: string
         default: ""
+      all:
+        description: Every kind of machine, not only Android
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,17 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - linux/amd64
-          - linux/arm64
-          - linux/arm
-          - linux/mips/softfloat
-          - linux/mipsle/softfloat
-          - windows/amd64
-          - windows/arm64
-          - darwin/amd64
-          - darwin/arm64
-          - android/arm64
+        target: ${{ fromJSON(inputs.all && '["linux/amd64","linux/arm64","linux/arm","linux/mips/softfloat","linux/mipsle/softfloat","windows/amd64","windows/arm64","darwin/amd64","darwin/arm64","android/arm64"]' || '["android/arm64"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -55,6 +55,15 @@ jobs:
       - name: what was built says what it is
         if: matrix.target == 'linux/amd64'
         run: dist/novra-linux-amd64 version && dist/novrad-linux-amd64 version
+      - name: what was built for Android names its version
+        if: matrix.target == 'android/arm64' && inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for c in novra novrad; do
+            grep -q -a -F "$VERSION" "dist/$c-android-arm64" || { echo "dist/$c-android-arm64 does not name $VERSION" >&2; exit 1; }
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: novra-${{ steps.build.outputs.name }}
