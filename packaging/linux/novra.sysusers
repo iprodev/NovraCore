@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The users who may drive the system's engine are this group's members.
+g novra -

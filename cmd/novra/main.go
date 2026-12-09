@@ -56,7 +56,7 @@ const usage = `usage:
                                     With -keep-trying it does not fail: it
                                     tries until it connects.
   novra down                        have novrad take the connection down
-  novra service [-dir DIR] [-socket PATH] [-v]
+  novra service [-dir DIR] [-socket PATH] [-socket-group GROUP] [-v]
                                     be novrad: run the engine until stopped,
                                     for novra up, status and the rest. For
                                     where there is room for one program.

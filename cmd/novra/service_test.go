@@ -376,6 +376,55 @@ func TestServiceCommand(t *testing.T) {
 	}
 }
 
+// Where the user has no engine of their own, the commands turn to the
+// system's, as the app installs it; never when a directory is named.
+func TestTheSystemsEngine(t *testing.T) {
+	system := shortDir(t)
+	socket := filepath.Join(system, "s.sock")
+	defer func(was string) { service.SystemSocket = was }(service.SystemSocket)
+	service.SystemSocket = socket
+
+	if status, _, stderr := execute("", "status"); status == 0 || !strings.Contains(stderr, "nor at "+socket) {
+		t.Errorf("status with no engine anywhere: %d %s", status, stderr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	logged := &syncBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"service", "-dir", filepath.Join(system, "data"), "-socket", socket}, strings.NewReader(""), io.Discard, logged)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if status, out, _ := execute("", "status"); status == 0 && out == "idle: nothing is connected\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the system's engine is not reached:\n%s", logged.String())
+		}
+	}
+	link, err := config.EncodeLink(testpeer.ExitsProfile("warp", "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, out, stderr := execute("", "profile", "add", link); status != 0 || out != "warp\n" {
+		t.Fatalf("profile add: %d %q %s", status, out, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(system, "data", "profiles", "warp.json")); err != nil {
+		t.Errorf("the profile is not in the system's engine's store: %v", err)
+	}
+	// A directory named is that directory's, engine or not.
+	if status, out, _ := execute("", "profile", "list", "-dir", shortDir(t)); status != 0 || out != "" {
+		t.Errorf("profile list -dir: %d %q", status, out)
+	}
+	t.Setenv(store.DirVariable, shortDir(t))
+	if status, _, _ := execute("", "status"); status == 0 {
+		t.Error("status with NOVRA_DIR reached the system's engine")
+	}
+}
+
 // syncBuffer is a buffer two goroutines may use.
 type syncBuffer struct {
 	mu sync.Mutex

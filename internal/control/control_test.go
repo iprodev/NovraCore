@@ -47,6 +47,13 @@ func socketDir(t *testing.T) string {
 
 func start(t *testing.T) *service {
 	t.Helper()
+	return startWith(t, nil)
+}
+
+// startWith starts a service whose server asks admit about every
+// connection.
+func startWith(t *testing.T, admit func(net.Conn) (Access, error)) *service {
+	t.Helper()
 	exits := testpeer.NewExits()
 	reg := transport.NewRegistry()
 	for _, spec := range []transport.Spec{carrier.DirectSpec, exits.Spec()} {
@@ -74,7 +81,7 @@ func start(t *testing.T) *service {
 	done := make(chan struct{}, 2)
 	go func() { eng.Run(ctx); done <- struct{}{} }()
 	go func() {
-		(&Server{Engine: eng, Store: st, Version: "novrad test"}).Serve(ctx, ln)
+		(&Server{Engine: eng, Store: st, Version: "novrad test", Admit: admit}).Serve(ctx, ln)
 		done <- struct{}{}
 	}()
 	t.Cleanup(func() {

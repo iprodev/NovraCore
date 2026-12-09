@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"strings"
@@ -39,7 +40,23 @@ type Server struct {
 	// WARP is the API warp.register registers devices with; nil means
 	// Cloudflare's.
 	WARP *warp.Client
+	// Admit, if set, is asked about every connection whether it may use
+	// the API, and what it may do there; an error refuses it, and is what
+	// it is told. Without it every connection may do everything, and the
+	// socket's permissions decide who connects.
+	Admit func(net.Conn) (Access, error)
 }
+
+// Access is what a connection may do.
+type Access int
+
+const (
+	// AccessAll is everything: the engine's own user's, or root's.
+	AccessAll Access = iota
+	// AccessUser is everything but naming files for the engine to read,
+	// which an engine that runs as root would read with root's rights.
+	AccessUser
+)
 
 func (s *Server) logger() *slog.Logger {
 	if s.Logger == nil {
@@ -130,6 +147,12 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 	defer stop()
 	p := &peer{conn: conn}
 	subscribed := false
+	access, refused := AccessAll, error(nil)
+	if s.Admit != nil {
+		if access, refused = s.Admit(conn); refused != nil {
+			s.logger().Warn("a connection to the control socket was refused", "err", refused)
+		}
+	}
 
 	lines := bufio.NewScanner(conn)
 	lines.Buffer(make([]byte, 0, 64<<10), maxMessage)
@@ -143,11 +166,17 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 			p.write(response{Version: "2.0", ID: json.RawMessage("null"), Error: &Error{Code: CodeParse, Message: "not JSON: " + err.Error()}})
 			continue
 		}
+		id := req.ID
+		if id == nil {
+			id = json.RawMessage("null")
+		}
+		if refused != nil {
+			// The first thing it asks is answered with why not, and
+			// that is all.
+			p.write(response{Version: "2.0", ID: id, Error: &Error{Code: CodeNotAllowed, Message: refused.Error()}})
+			return
+		}
 		if req.Version != "2.0" || req.Method == "" {
-			id := req.ID
-			if id == nil {
-				id = json.RawMessage("null")
-			}
 			p.write(response{Version: "2.0", ID: id, Error: &Error{Code: CodeInvalidRequest, Message: "not a JSON-RPC 2.0 request"}})
 			continue
 		}
@@ -169,7 +198,7 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 			}
 			result = s.status()
 		} else {
-			result, err = s.call(ctx, req.Method, req.Params)
+			result, err = s.call(ctx, access, req.Method, req.Params)
 		}
 		if req.ID == nil {
 			continue // a notification: no answer is wanted
@@ -221,7 +250,7 @@ var errNoEngine = &Error{Code: CodeStopped, Message: "no engine is running"}
 // returns its result. It is the API without the socket, for a program
 // that has the engine or the store in its own process.
 func (s *Server) Call(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	result, err := s.call(ctx, method, params)
+	result, err := s.call(ctx, AccessAll, method, params)
 	if err != nil {
 		return nil, errorOf(err)
 	}
@@ -241,8 +270,8 @@ func decode(raw json.RawMessage, v any) error {
 	return nil
 }
 
-// call runs one method.
-func (s *Server) call(ctx context.Context, method string, params json.RawMessage) (any, error) {
+// call runs one method, for a peer with this access.
+func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
 		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck:
@@ -381,6 +410,18 @@ func (s *Server) call(ctx context.Context, method string, params json.RawMessage
 		var p SettingsParams
 		if err := decode(params, &p); err != nil {
 			return nil, err
+		}
+		if access != AccessAll {
+			// The files of the user's lists are read by the engine,
+			// which may be root: whoever names them has to be root too.
+			// Sending back the lists there are is no naming.
+			current, err := s.Store.Settings()
+			if err != nil {
+				return nil, err
+			}
+			if !maps.Equal(current.Routing.Lists, p.Settings.Routing.Lists) {
+				return nil, &Error{Code: CodeNotAllowed, Message: "routing.lists: the engine reads these files with its own rights, so only its own user or root may name them"}
+			}
 		}
 		return nil, s.Store.PutSettings(p.Settings)
 	}

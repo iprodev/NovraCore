@@ -14,7 +14,7 @@ import (
 )
 
 // Command runs the service from a command line, [-dir DIR] [-socket PATH]
-// [-v], until ctx is done: what novrad does, and novra service, so that
+// [-socket-group GROUP] [-v], until ctx is done: what novrad does, and novra service, so that
 // one program can be both where there is room for one, as on a router.
 // Its log goes to log, and version is what it says it is.
 func Command(ctx context.Context, args []string, log io.Writer, version string) error {
@@ -22,6 +22,7 @@ func Command(ctx context.Context, args []string, log io.Writer, version string) 
 	fs.SetOutput(io.Discard)
 	dir := fs.String("dir", "", "")
 	socket := fs.String("socket", "", "")
+	group := fs.String("socket-group", "", "")
 	verbose := fs.Bool("v", false, "")
 	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
 		return err
@@ -37,7 +38,7 @@ func Command(ctx context.Context, args []string, log io.Writer, version string) 
 		level = slog.LevelDebug
 	}
 	return Run(ctx, Options{
-		Dir: *dir, Socket: *socket,
+		Dir: *dir, Socket: *socket, Group: *group,
 		Registry: builtin.Registry(),
 		Version:  version,
 		Logger:   slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: level})),

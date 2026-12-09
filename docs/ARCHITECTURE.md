@@ -851,7 +851,17 @@ dials through it meanwhile is told there is no connection.
   profiles and settings when no engine is running. So there is exactly one
   API.
 - **Access:** the socket is a file in a directory of its owner's, readable
-  by its owner alone. No network listener.
+  by its owner alone. No network listener. An engine that is the system's
+  service (`novrad -socket-group GROUP`; `packaging/linux` holds the
+  systemd unit, `/run/novra/novrad.sock`) is the exception: its socket is
+  open to everyone to knock on, and the engine asks the system who is at
+  the other end (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS). Root
+  and its own user may do everything, the members of the group (by their
+  program's groups or the user database, so that someone just added is in
+  at once) everything but change `routing.lists`, whose files the engine
+  reads with its own rights; anyone else is told the command that would
+  let them in (code 6). This is how the desktop app, its user's, drives an
+  engine that runs as root.
 
 | Method                         | Purpose                                     | |
 |--------------------------------|---------------------------------------------|-|
@@ -975,7 +985,7 @@ A client connects with `novra connect 'novra://…'` and gets a SOCKS5 proxy on
 | Android   | `VpnService` TUN fd     | in-process (gomobile AAR)        | Flutter     |
 | Windows   | Wintun                  | Windows service                  | Flutter     |
 | macOS     | `utun`                  | launchd daemon                   | Flutter     |
-| Linux     | `/dev/net/tun`          | systemd service                  | Flutter/CLI |
+| Linux     | `/dev/net/tun`          | systemd service (`packaging/linux`) | Flutter/CLI |
 | OpenWrt   | `/dev/net/tun`          | procd service, static binary     | CLI         |
 
 Release targets for the static binaries include `linux/{amd64,arm64,arm,mips,mipsle}`

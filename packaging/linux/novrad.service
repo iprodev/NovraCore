@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The engine as the system's service, for the app and the command line of
+# the users in the group novra (packaging/linux/README.md).
+[Unit]
+Description=Novra engine
+Documentation=https://github.com/iprodev/NovraCore
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/novrad -dir /var/lib/novra -socket /run/novra/novrad.sock -socket-group novra
+# /run/novra holds the socket, open to everyone to knock on: the engine
+# answers root and the group's members alone. /var/lib/novra holds the
+# profiles and settings, root's alone.
+RuntimeDirectory=novra
+RuntimeDirectoryMode=0755
+StateDirectory=novra
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+
+# What it needs: the tunnel device, routes, rules and marks on its own
+# sockets (CAP_NET_ADMIN); a proxy on a low port, if one is set
+# (CAP_NET_BIND_SERVICE). Nothing else of root's.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

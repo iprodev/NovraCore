@@ -21,7 +21,7 @@ import (
 )
 
 const usage = `usage:
-  novrad [-dir DIR] [-socket PATH] [-v]
+  novrad [-dir DIR] [-socket PATH] [-socket-group GROUP] [-v]
                                     run the engine until it is stopped. It
                                     keeps profiles, settings and what it has
                                     learnt in DIR (novra in your settings
@@ -31,7 +31,11 @@ const usage = `usage:
                                     settings name a profile to connect at
                                     the start, it is connected, and tried
                                     until it is. DIR may also be named in
-                                    NOVRA_DIR. novra service does the same.
+                                    NOVRA_DIR. With -socket-group, the
+                                    members of GROUP may use the socket too,
+                                    as when novrad is the system's service
+                                    and the app is theirs. novra service
+                                    does the same.
   novrad version
 `
 

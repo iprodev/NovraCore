@@ -14,6 +14,17 @@ another). One JSON object to a line, in both directions; a line is at most
 The socket is readable by its owner alone, and so is the directory it is
 in. There is no listener on the network and no other authentication.
 
+An engine that is the system's service (`novrad -socket-group GROUP`,
+[packaging/linux](../packaging/linux/README.md)) has its socket open to
+everyone to knock on, and asks the system who is at the other end of each
+connection: root and the engine's own user may do everything; the members
+of `GROUP`, by the groups of their program or by the user database, may do
+everything but change `routing.lists` (the engine reads those files with
+its own rights); anyone else has the first thing they ask answered with
+code 6 and the command that would let them in, and the connection closed.
+On Linux the command line turns to that engine, at `/run/novra/novrad.sock`,
+when its user has none of their own.
+
 A request without an `id` is a notification and gets no answer. Parameters
 are an object; a field the method does not have is an error.
 
@@ -106,5 +117,6 @@ subscription ends with the connection.
 | 3 | the engine is in no state for this (connecting what is connected) |
 | 4 | not a valid profile, link or settings |
 | 5 | the engine is stopping, or there is none |
+| 6 | not allowed: the peer may not use this engine, or may not do this |
 
 The `message` says what happened in words.

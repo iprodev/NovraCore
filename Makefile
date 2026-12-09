@@ -54,9 +54,10 @@ deps-check:
 FUZZTIME ?= 30s
 
 # What needs root: the tunnel device, on a real kernel, in networks of its
-# own. Run as root; without it the tests skip themselves.
+# own; and the system's users at the socket of an engine that serves them.
+# Run as root; without it the tests skip themselves.
 test-root:
-	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel' ./internal/sockmark ./internal/tundev ./internal/e2e
+	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service
 
 # Package mobile is what an Android app is built on: gomobile binds it for
 # Kotlin, which needs the Android NDK (ANDROID_NDK_HOME). The app has a

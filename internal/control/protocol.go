@@ -5,8 +5,10 @@
 // the engine's process drives the engine: the command line today, a user
 // interface tomorrow. docs/ARCHITECTURE.md, section 11, has the methods.
 //
-// Who may use it is decided by who may open the socket: it is a file in a
-// directory of its owner's. There is no listener on the network.
+// Who may use it is decided by who may open the socket, a file in a
+// directory of its owner's; or, for an engine that serves the users of a
+// system, by the server's Admit, which is told who is at the other end.
+// There is no listener on the network.
 package control
 
 import (
@@ -55,6 +57,7 @@ const (
 	CodeInvalidState = 3 // the engine is in no state for this
 	CodeInvalid      = 4 // not a profile, a link or settings
 	CodeStopped      = 5 // the engine is stopping
+	CodeNotAllowed   = 6 // the peer may not do this, or may not use the API
 )
 
 // Error is an error the API answered with.

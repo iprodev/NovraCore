@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +64,13 @@ func openAPI(ctx context.Context, dir string) (*api, error) {
 	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	client, err := control.Dial(dctx, service.SocketIn(st.Dir()))
+	if errors.Is(err, control.ErrNoEngine) && dir == "" && os.Getenv(store.DirVariable) == "" && service.SystemSocket != "" {
+		// No engine of this user's: the system's, if it runs, as when
+		// the app installed it.
+		if system, serr := control.Dial(dctx, service.SystemSocket); serr == nil {
+			client, err = system, nil
+		}
+	}
 	if err == nil {
 		a.client = client
 	} else if !errors.Is(err, control.ErrNoEngine) {
@@ -80,8 +88,12 @@ func (a *api) close() {
 // errNotRunning is what a command that needs the engine says when there
 // is none.
 func (a *api) errNotRunning() error {
+	where := a.dir
+	if service.SystemSocket != "" {
+		where += ", nor at " + service.SystemSocket
+	}
 	return fmt.Errorf("novrad is not running (nothing answers in %s). Start it with: novrad\n"+
-		"or connect in this terminal instead: novra connect <profile>", a.dir)
+		"or connect in this terminal instead: novra connect <profile>", where)
 }
 
 // call calls a method, on the engine if one runs.
