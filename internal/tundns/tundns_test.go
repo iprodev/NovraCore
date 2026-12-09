@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package tundns
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// query builds a query for an A record of name, with an OPT record that
+// says the application takes size bytes if size is not zero.
+func query(t testing.TB, id uint16, name string, typ dnsmessage.Type, size int) []byte {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
+	b.StartQuestions()
+	if err := b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name + "."), Type: typ, Class: dnsmessage.ClassINET}); err != nil {
+		t.Fatal(err)
+	}
+	if size > 0 {
+		b.StartAdditionals()
+		var rh dnsmessage.ResourceHeader
+		rh.SetEDNS0(size, dnsmessage.RCodeSuccess, false)
+		b.OPTResource(rh, dnsmessage.OPTResource{})
+	}
+	msg, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+// server is a resolver that answers every A question with its address,
+// repeated count times, unless it is told to fail.
+type server struct {
+	addr  netip.Addr
+	count int
+	ttl   uint32
+	rcode dnsmessage.RCode
+	err   error
+	wait  time.Duration
+	asked atomic.Int32
+	mu    sync.Mutex
+	names []string
+}
+
+func (s *server) Exchange(ctx context.Context, q []byte) ([]byte, time.Duration, error) {
+	s.asked.Add(1)
+	if s.wait > 0 {
+		select {
+		case <-time.After(s.wait):
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+	if s.err != nil {
+		return nil, 0, s.err
+	}
+	var p dnsmessage.Parser
+	h, _ := p.Start(q)
+	asked, _ := p.Question()
+	s.mu.Lock()
+	s.names = append(s.names, asked.Name.String())
+	s.mu.Unlock()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true, RCode: s.rcode})
+	b.EnableCompression()
+	b.StartQuestions()
+	b.Question(asked)
+	b.StartAnswers()
+	if s.rcode == dnsmessage.RCodeSuccess && asked.Type == dnsmessage.TypeA {
+		for i := 0; i < max(s.count, 1); i++ {
+			b.AResource(dnsmessage.ResourceHeader{Name: asked.Name, Class: dnsmessage.ClassINET, TTL: s.ttl}, dnsmessage.AResource{A: s.addr.As4()})
+		}
+	}
+	msg, _ := b.Finish()
+	return msg, time.Millisecond, nil
+}
+
+// read returns the header of a response, the name in its question and the
+// addresses in its answers.
+func read(t testing.TB, response []byte) (dnsmessage.Header, string, []netip.Addr) {
+	t.Helper()
+	var p dnsmessage.Parser
+	h, err := p.Start(response)
+	if err != nil {
+		t.Fatalf("a response that cannot be read: %v", err)
+	}
+	name := ""
+	if q, err := p.Question(); err == nil {
+		name = q.Name.String()
+	}
+	p.SkipAllQuestions()
+	var addrs []netip.Addr
+	for {
+		rh, err := p.AnswerHeader()
+		if err != nil {
+			break
+		}
+		if rh.Type == dnsmessage.TypeA {
+			a, _ := p.AResource()
+			addrs = append(addrs, netip.AddrFrom4(a.A))
+		} else {
+			p.SkipAnswer()
+		}
+	}
+	return h, name, addrs
+}
+
+func TestAnswersAndRemembers(t *testing.T) {
+	ctx := context.Background()
+	tunnel := &server{addr: netip.MustParseAddr("192.0.2.1"), ttl: 60}
+	r := New(Config{Tunnel: []Exchanger{tunnel}})
+
+	h, name, addrs := read(t, r.Exchange(ctx, query(t, 7, "Example.COM", dnsmessage.TypeA, 0), true))
+	if h.ID != 7 || !h.Response || h.RCode != dnsmessage.RCodeSuccess || name != "Example.COM." || len(addrs) != 1 || addrs[0] != tunnel.addr {
+		t.Fatalf("the answer: %+v %q %v", h, name, addrs)
+	}
+	// Asked again, with another ID and other capitals: answered from
+	// memory, as this query asked it.
+	h, name, addrs = read(t, r.Exchange(ctx, query(t, 8, "eXAMPLE.com", dnsmessage.TypeA, 0), true))
+	if h.ID != 8 || name != "eXAMPLE.com." || len(addrs) != 1 || tunnel.asked.Load() != 1 {
+		t.Errorf("the answer from memory: %+v %q %v, the resolver asked %d times", h, name, addrs, tunnel.asked.Load())
+	}
+	// Another type is another question.
+	if h, _, addrs = read(t, r.Exchange(ctx, query(t, 9, "example.com", dnsmessage.TypeAAAA, 0), true)); h.RCode != dnsmessage.RCodeSuccess || len(addrs) != 0 || tunnel.asked.Load() != 2 {
+		t.Errorf("another type: %+v %v, asked %d times", h, addrs, tunnel.asked.Load())
+	}
+
+	// What is remembered is forgotten when it says so.
+	r.mu.Lock()
+	for k, e := range r.cache {
+		e.until = time.Now().Add(-time.Second)
+		r.cache[k] = e
+	}
+	r.mu.Unlock()
+	r.Exchange(ctx, query(t, 10, "example.com", dnsmessage.TypeA, 0), true)
+	if tunnel.asked.Load() != 3 {
+		t.Errorf("after the answer was out of date the resolver was asked %d times", tunnel.asked.Load())
+	}
+
+	// Many asking the same at once ask the resolver once.
+	slow := &server{addr: netip.MustParseAddr("192.0.2.2"), ttl: 60, wait: 200 * time.Millisecond}
+	r = New(Config{Tunnel: []Exchanger{slow}})
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(id uint16) {
+			defer wg.Done()
+			if h, _, addrs := read(t, r.Exchange(ctx, query(t, id, "busy.example", dnsmessage.TypeA, 0), true)); h.ID != id || len(addrs) != 1 {
+				t.Errorf("one of many: %+v %v", h, addrs)
+			}
+		}(uint16(100 + i))
+	}
+	wg.Wait()
+	if slow.asked.Load() != 1 {
+		t.Errorf("twenty asking the same asked the resolver %d times", slow.asked.Load())
+	}
+}
+
+func TestKeepFor(t *testing.T) {
+	for ttl, want := range map[uint32]time.Duration{0: minKeep, 3: minKeep, 60: time.Minute, 86400: maxKeep} {
+		s := &server{addr: netip.MustParseAddr("192.0.2.1"), ttl: ttl}
+		response, _, _ := s.Exchange(context.Background(), query(t, 1, "example.com", dnsmessage.TypeA, 0))
+		if got := keepFor(response); got != want {
+			t.Errorf("a record of %d s is kept %v, want %v", ttl, got, want)
+		}
+	}
+	none := &server{rcode: dnsmessage.RCodeNameError}
+	response, _, _ := none.Exchange(context.Background(), query(t, 1, "missing.example", dnsmessage.TypeA, 0))
+	if got := keepFor(response); got != negativeTime {
+		t.Errorf("an answer without records is kept %v", got)
+	}
+	if keepFor([]byte{1, 2, 3}) != 0 {
+		t.Error("what is no response is kept")
+	}
+}
+
+// The next resolver is asked when one fails, says it failed, or is slow;
+// when none answers the application is told so, and that is not kept.
+func TestFailover(t *testing.T) {
+	ctx := context.Background()
+	good := &server{addr: netip.MustParseAddr("192.0.2.3"), ttl: 60}
+	for what, first := range map[string]*server{
+		"an error":  {err: errors.New("down")},
+		"a failure": {rcode: dnsmessage.RCodeServerFailure},
+		"a refusal": {rcode: dnsmessage.RCodeRefused},
+	} {
+		r := New(Config{Tunnel: []Exchanger{first, good}})
+		if h, _, addrs := read(t, r.Exchange(ctx, query(t, 1, "example.com", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeSuccess || len(addrs) != 1 || addrs[0] != good.addr {
+			t.Errorf("after %s: %+v %v", what, h, addrs)
+		}
+	}
+	// A name that does not exist is an answer, not a failure.
+	missing := &server{rcode: dnsmessage.RCodeNameError}
+	before := good.asked.Load()
+	r := New(Config{Tunnel: []Exchanger{missing, good}})
+	if h, _, _ := read(t, r.Exchange(ctx, query(t, 1, "missing.example", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeNameError || good.asked.Load() != before {
+		t.Errorf("a name that does not exist: %+v, the second resolver asked %d times", h, good.asked.Load()-before)
+	}
+
+	down := &server{err: errors.New("down")}
+	r = New(Config{Tunnel: []Exchanger{down}})
+	for i := 0; i < 2; i++ {
+		h, name, _ := read(t, r.Exchange(ctx, query(t, 5, "example.com", dnsmessage.TypeA, 0), true))
+		if h.RCode != dnsmessage.RCodeServerFailure || h.ID != 5 || name != "example.com." {
+			t.Errorf("with no resolver answering: %+v %q", h, name)
+		}
+	}
+	if down.asked.Load() != 2 {
+		t.Errorf("a failure was kept: asked %d times", down.asked.Load())
+	}
+	if h, _, _ := read(t, New(Config{}).Exchange(ctx, query(t, 5, "example.com", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeServerFailure {
+		t.Errorf("with no resolvers: %+v", h)
+	}
+	// A caller that gives up is answered at once, with a failure.
+	slow := &server{addr: netip.MustParseAddr("192.0.2.4"), wait: 2 * time.Second}
+	r = New(Config{Tunnel: []Exchanger{slow}})
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if h, _, _ := read(t, r.Exchange(short, query(t, 5, "slow.example", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeServerFailure || time.Since(start) > time.Second {
+		t.Errorf("a caller that gave up: %+v after %v", h, time.Since(start))
+	}
+}
+
+// The routing rules decide where a name is asked.
+func TestRouted(t *testing.T) {
+	ctx := context.Background()
+	tunnel := &server{addr: netip.MustParseAddr("192.0.2.1"), ttl: 60}
+	local := &server{addr: netip.MustParseAddr("10.0.0.1"), ttl: 60}
+	route := func(name string) Action {
+		switch {
+		case name == "ir" || strings.HasSuffix(name, ".ir"):
+			return Direct
+		case strings.HasSuffix(name, "blocked.example"):
+			return Block
+		}
+		return Tunnel
+	}
+	r := New(Config{Tunnel: []Exchanger{tunnel}, Local: []Exchanger{local}, Route: route})
+	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 1, "Bank.IR", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != local.addr {
+		t.Errorf("a name the rules send directly: %v", addrs)
+	}
+	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 2, "example.com", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != tunnel.addr {
+		t.Errorf("a name for the tunnel: %v", addrs)
+	}
+	h, name, addrs := read(t, r.Exchange(ctx, query(t, 3, "www.blocked.example", dnsmessage.TypeA, 0), true))
+	if h.RCode != dnsmessage.RCodeNameError || h.ID != 3 || name != "www.blocked.example." || len(addrs) != 0 {
+		t.Errorf("a name the rules refuse: %+v %q %v", h, name, addrs)
+	}
+	if tunnel.asked.Load() != 1 || local.asked.Load() != 1 {
+		t.Errorf("asked: tunnel %d, local %d", tunnel.asked.Load(), local.asked.Load())
+	}
+	// Without resolvers of the network's own, such names go through the
+	// tunnel like the rest.
+	r = New(Config{Tunnel: []Exchanger{tunnel}, Route: route})
+	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 4, "bank.ir", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != tunnel.addr {
+		t.Errorf("a direct name without local resolvers: %v", addrs)
+	}
+}
+
+// Over UDP an answer larger than the application takes is cut and marked;
+// over TCP it is whole.
+func TestTruncation(t *testing.T) {
+	ctx := context.Background()
+	big := &server{addr: netip.MustParseAddr("192.0.2.1"), ttl: 60, count: 100} // about 1.6 kB
+	r := New(Config{Tunnel: []Exchanger{big}})
+	for size, wantCut := range map[int]bool{0: true, 512: true, 1232: true, 4096: true} {
+		h, name, addrs := read(t, r.Exchange(ctx, query(t, 1, "big.example", dnsmessage.TypeA, size), true))
+		if h.Truncated != wantCut || name != "big.example." || (wantCut && len(addrs) != 0) {
+			t.Errorf("an application that takes %d: %+v %q, %d records", size, h, name, len(addrs))
+		}
+	}
+	if h, _, addrs := read(t, r.Exchange(ctx, query(t, 1, "big.example", dnsmessage.TypeA, 0), false)); h.Truncated || len(addrs) != 100 {
+		t.Errorf("over TCP: %+v, %d records", h, len(addrs))
+	}
+	medium := &server{addr: netip.MustParseAddr("192.0.2.1"), ttl: 60, count: 50} // about 850 bytes
+	r = New(Config{Tunnel: []Exchanger{medium}})
+	if h, _, addrs := read(t, r.Exchange(ctx, query(t, 1, "medium.example", dnsmessage.TypeA, 0), true)); !h.Truncated || len(addrs) != 0 {
+		t.Errorf("850 bytes for an application that takes 512: %+v, %d records", h, len(addrs))
+	}
+	if h, _, addrs := read(t, r.Exchange(ctx, query(t, 1, "medium.example", dnsmessage.TypeA, 1232), true)); h.Truncated || len(addrs) != 50 {
+		t.Errorf("850 bytes for an application that takes 1232: %+v, %d records", h, len(addrs))
+	}
+}
+
+func TestNotQueries(t *testing.T) {
+	ctx := context.Background()
+	r := New(Config{Tunnel: []Exchanger{&server{addr: netip.MustParseAddr("192.0.2.1")}}})
+	for what, msg := range map[string][]byte{
+		"nothing":    nil,
+		"too short":  {1, 2, 3},
+		"a response": New(Config{}).Exchange(ctx, query(t, 1, "example.com", dnsmessage.TypeA, 0), true),
+	} {
+		if got := r.Exchange(ctx, msg, true); got != nil {
+			t.Errorf("%s was answered: %v", what, got)
+		}
+	}
+	// A header that asks nothing, or for something else than a lookup.
+	none := []byte{0, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	if h, _, _ := read(t, r.Exchange(ctx, none, true)); h.ID != 9 || h.RCode != dnsmessage.RCodeFormatError || !h.Response {
+		t.Errorf("a query without a question: %+v", h)
+	}
+	update := query(t, 3, "example.com", dnsmessage.TypeA, 0)
+	update[2] |= 5 << 3
+	if h, _, _ := read(t, r.Exchange(ctx, update, true)); h.RCode != dnsmessage.RCodeNotImplemented {
+		t.Errorf("an update: %+v", h)
+	}
+}
+
+func FuzzExchange(f *testing.F) {
+	f.Add(query(f, 1, "example.com", dnsmessage.TypeA, 0))
+	f.Add(query(f, 2, "example.ir", dnsmessage.TypeAAAA, 4096))
+	f.Add([]byte{0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'w', 'w', 'w'})
+	r := New(Config{Tunnel: []Exchanger{&server{addr: netip.MustParseAddr("192.0.2.1"), ttl: 60, count: 3}}})
+	f.Fuzz(func(t *testing.T, msg []byte) {
+		for _, udp := range []bool{true, false} {
+			response := r.Exchange(context.Background(), msg, udp)
+			if response == nil {
+				continue
+			}
+			var p dnsmessage.Parser
+			h, err := p.Start(response)
+			if err != nil || !h.Response || h.ID != uint16(msg[0])<<8|uint16(msg[1]) {
+				t.Fatalf("the answer to %x: %x: %v", msg, response, err)
+			}
+			if udp && len(response) > MaxUDP {
+				t.Fatalf("%d bytes over UDP", len(response))
+			}
+		}
+	})
+}

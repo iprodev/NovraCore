@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package store keeps what outlives a run of the engine, as files under one
+// directory: profiles, settings, and what the engine has learnt about which
+// chain of a profile connects on which network.
+//
+// Profiles hold keys, so the directory and everything in it is for its
+// owner alone. A file is replaced in one step, by writing a new one beside
+// it and renaming that: a run that is cut short leaves the old file or the
+// new one, never half of one.
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/config"
+)
+
+// Errors of the store.
+var (
+	// ErrNotFound is returned for a profile that is not in the store.
+	ErrNotFound = errors.New("store: no such profile")
+	// ErrExists is returned by PutProfile for an ID that is taken, when
+	// it was not told to replace.
+	ErrExists = errors.New("store: a profile with this ID is there already")
+)
+
+const (
+	profilesDir  = "profiles"
+	settingsFile = "settings.json"
+	memoryFile   = "memory.json"
+
+	dirMode = 0o700
+
+	// maxNetworks is how many networks are remembered for one profile;
+	// the ones not seen for longest are forgotten first.
+	maxNetworks = 32
+)
+
+// Store is a directory of profiles, settings and memory. Its methods may be
+// called from any goroutine. Two processes may share a directory: each
+// write replaces a whole file, and the last one stands.
+type Store struct {
+	dir string
+	mu  sync.Mutex
+}
+
+// DefaultDir returns the directory used when none is named: novra, under
+// the user's configuration directory.
+func DefaultDir() (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("store: no place for settings is known (%v); name a directory", err)
+	}
+	return filepath.Join(base, "novra"), nil
+}
+
+// Open returns the store in dir, creating the directory if it is not there.
+func Open(dir string) (*Store, error) {
+	if dir == "" {
+		return nil, errors.New("store: no directory")
+	}
+	if err := os.MkdirAll(filepath.Join(dir, profilesDir), dirMode); err != nil {
+		return nil, fmt.Errorf("store: %w", err)
+	}
+	return &Store{dir: dir}, nil
+}
+
+// Dir returns the store's directory.
+func (s *Store) Dir() string { return s.dir }
+
+func (s *Store) profilePath(id string) string {
+	return filepath.Join(s.dir, profilesDir, id+".json")
+}
+
+// Profiles returns every profile, ordered by ID. A file that is not a
+// valid profile is passed over: the others are still there to use.
+func (s *Store) Profiles() ([]config.Profile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := os.ReadDir(filepath.Join(s.dir, profilesDir))
+	if err != nil {
+		return nil, fmt.Errorf("store: %w", err)
+	}
+	var out []config.Profile
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || e.IsDir() {
+			continue
+		}
+		if p, err := s.readProfile(id); err == nil {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// Profile returns the profile with an ID.
+func (s *Store) Profile(id string) (config.Profile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readProfile(id)
+}
+
+func (s *Store) readProfile(id string) (config.Profile, error) {
+	// The ID becomes a file name; one that is not an ID is not looked
+	// for at all.
+	if !validID(id) {
+		return config.Profile{}, fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	raw, err := os.ReadFile(s.profilePath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return config.Profile{}, fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	if err != nil {
+		return config.Profile{}, fmt.Errorf("store: %w", err)
+	}
+	var p config.Profile
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return config.Profile{}, fmt.Errorf("store: profile %q: %w", id, err)
+	}
+	if err := p.Validate(); err != nil {
+		return config.Profile{}, fmt.Errorf("store: profile %q: %w", id, err)
+	}
+	if p.ID != id {
+		return config.Profile{}, fmt.Errorf("store: the file of profile %q holds profile %q", id, p.ID)
+	}
+	return p, nil
+}
+
+// validID reports whether id can be a profile's ID.
+func validID(id string) bool {
+	p := config.Profile{Schema: config.SchemaVersion, ID: id, Name: "x", Chains: []config.Chain{{
+		Exit: config.Stage{Type: "x"}, Carrier: config.Stage{Type: "x"},
+	}}}
+	return p.Validate() == nil
+}
+
+// PutProfile stores a profile under its ID. An ID that is taken is an
+// error unless replace is set.
+func (s *Store) PutProfile(p config.Profile, replace bool) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !replace {
+		if _, err := os.Stat(s.profilePath(p.ID)); err == nil {
+			return fmt.Errorf("%w: %q", ErrExists, p.ID)
+		}
+	}
+	return s.write(s.profilePath(p.ID), raw)
+}
+
+// FreeID returns id if no profile has it, and otherwise id with the first
+// number after it that is free: warp, warp-2, warp-3.
+func (s *Store) FreeID(id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for n := 1; n < 1000; n++ {
+		candidate := id
+		if n > 1 {
+			suffix := fmt.Sprintf("-%d", n)
+			candidate = id
+			if len(candidate)+len(suffix) > 64 {
+				candidate = strings.TrimRight(candidate[:64-len(suffix)], "-")
+			}
+			candidate += suffix
+		}
+		if !validID(candidate) {
+			return "", fmt.Errorf("%w: %q is not an ID", config.ErrInvalid, candidate)
+		}
+		if _, err := os.Stat(s.profilePath(candidate)); errors.Is(err, fs.ErrNotExist) {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("store: no free ID like %q", id)
+}
+
+// DeleteProfile removes a profile, and what was remembered about it.
+func (s *Store) DeleteProfile(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validID(id) {
+		return fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	err := os.Remove(s.profilePath(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	m := s.readMemory()
+	if _, ok := m.Profiles[id]; ok {
+		delete(m.Profiles, id)
+		return s.writeMemory(m)
+	}
+	return nil
+}
+
+// HasSettings reports whether settings were ever stored. A program whose
+// defaults are not the usual ones stores its own where there are none.
+func (s *Store) HasSettings() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := os.Stat(filepath.Join(s.dir, settingsFile))
+	return err == nil
+}
+
+// Settings returns the settings, the defaults where there are none yet.
+func (s *Store) Settings() (config.Settings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, err := os.ReadFile(filepath.Join(s.dir, settingsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return config.DefaultSettings(), nil
+	}
+	if err != nil {
+		return config.Settings{}, fmt.Errorf("store: %w", err)
+	}
+	return config.DecodeSettings(raw)
+}
+
+// PutSettings stores the settings.
+func (s *Store) PutSettings(settings config.Settings) error {
+	if err := settings.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.write(filepath.Join(s.dir, settingsFile), raw)
+}
+
+// write replaces the file at path with data, in one step. The new file is
+// made readable by its owner alone, as temporary files are.
+func (s *Store) write(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-*")
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	name := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(name)
+		}
+	}()
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	ok = true
+	return nil
+}
+
+// memory is what the engine has learnt, by profile.
+type memory struct {
+	Schema   int                       `json:"schema"`
+	Profiles map[string]*profileMemory `json:"profiles"`
+}
+
+// profileMemory is which chain of a profile connected last, anywhere and
+// on each network. A chain is named by a digest of its configuration, so
+// that the memory survives the chains being put in another order and does
+// not outlive a chain that was changed.
+type profileMemory struct {
+	Last     string             `json:"last,omitempty"`
+	Networks map[string]*recall `json:"networks,omitempty"`
+}
+
+type recall struct {
+	Chain string    `json:"chain"`
+	At    time.Time `json:"at"`
+}
+
+func (s *Store) readMemory() *memory {
+	m := &memory{Schema: 1, Profiles: map[string]*profileMemory{}}
+	raw, err := os.ReadFile(filepath.Join(s.dir, memoryFile))
+	if err != nil {
+		return m
+	}
+	// A memory that cannot be read is no memory: it is only ever a hint.
+	var read memory
+	if json.Unmarshal(raw, &read) == nil && read.Schema == 1 && read.Profiles != nil {
+		return &read
+	}
+	return m
+}
+
+func (s *Store) writeMemory(m *memory) error {
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return s.write(filepath.Join(s.dir, memoryFile), raw)
+}
+
+// Recall returns the chain of a profile that connected last on a network,
+// or, if nothing is known of that network, the one that connected last
+// anywhere. It returns "" when nothing is remembered.
+func (s *Store) Recall(profile, network string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.readMemory().Profiles[profile]
+	if p == nil {
+		return ""
+	}
+	if r := p.Networks[network]; r != nil && network != "" {
+		return r.Chain
+	}
+	return p.Last
+}
+
+// Remember notes that a chain of a profile connected on a network.
+func (s *Store) Remember(profile, network, chain string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	p := m.Profiles[profile]
+	if p == nil {
+		p = &profileMemory{}
+		m.Profiles[profile] = p
+	}
+	p.Last = chain
+	if network != "" {
+		if p.Networks == nil {
+			p.Networks = map[string]*recall{}
+		}
+		p.Networks[network] = &recall{Chain: chain, At: time.Now().UTC()}
+		for len(p.Networks) > maxNetworks {
+			// The one not seen for longest goes, and never the one
+			// just seen.
+			oldest := ""
+			for name, r := range p.Networks {
+				if name == network {
+					continue
+				}
+				if oldest == "" || r.At.Before(p.Networks[oldest].At) || (r.At.Equal(p.Networks[oldest].At) && name < oldest) {
+					oldest = name
+				}
+			}
+			delete(p.Networks, oldest)
+		}
+	}
+	return s.writeMemory(m)
+}

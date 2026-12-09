@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package hostdns gives the process a way to look host names up on Android.
+//
+// A Go program finds its resolvers in /etc/resolv.conf. Android has no such
+// file: its programs ask the system through a library a static binary does
+// not have. Go then asks a resolver on this device, which is not there, and
+// every lookup fails. That matters wherever Novra dials a name itself: the
+// WARP registration API, or an endpoint a link gives by name.
+//
+// The tunnel's own resolvers are not looked up this way, or at all: a link
+// gives them by address.
+package hostdns
+
+import (
+	"bufio"
+	"context"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/iprodev/novracore/internal/sockmark"
+)
+
+// public are the resolvers asked when nothing says which to ask.
+var public = []string{"1.1.1.1:53", "8.8.8.8:53"}
+
+// Install makes lookups work on Android, and changes nothing elsewhere. It
+// is called once, before anything is dialled.
+func Install() {
+	if runtime.GOOS != "android" {
+		return
+	}
+	if _, err := os.Stat("/etc/resolv.conf"); err == nil {
+		return // Go finds its resolvers itself
+	}
+	// Termux keeps the file its own programs read under its prefix.
+	servers := fromFile(filepath.Join(os.Getenv("PREFIX"), "etc", "resolv.conf"))
+	if len(servers) == 0 {
+		servers = public
+	}
+	net.DefaultResolver = resolver(servers)
+}
+
+// Upstreams returns the resolvers of the network this device is on, as
+// host:port: the ones the system was told to ask, without any on this
+// device itself. A resolver on this device is a go-between that asks
+// others in its turn, and with a tunnel device up it would ask through
+// the tunnel. Where nothing says which resolvers the network has, the
+// public ones are returned.
+func Upstreams() []string {
+	for _, path := range []string{
+		"/run/systemd/resolve/resolv.conf", // what systemd's go-between asks
+		"/etc/resolv.conf",
+		filepath.Join(os.Getenv("PREFIX"), "etc", "resolv.conf"), // Termux
+	} {
+		var servers []string
+		for _, server := range fromFile(path) {
+			if addr, err := netip.ParseAddrPort(server); err == nil && !addr.Addr().IsLoopback() && !addr.Addr().IsUnspecified() {
+				servers = append(servers, server)
+			}
+		}
+		if len(servers) > 0 {
+			return servers
+		}
+	}
+	return append([]string(nil), public...)
+}
+
+// Use makes the process look names up at servers, given as host:port,
+// until the function it returns is called. An engine with a tunnel device
+// up uses it so that its own lookups, of an endpoint or an API it needs in
+// order to connect, do not wait for the tunnel they are for.
+func Use(servers []string) (restore func()) {
+	before := net.DefaultResolver
+	net.DefaultResolver = resolver(servers)
+	return func() { net.DefaultResolver = before }
+}
+
+// fromFile returns the resolvers a resolv.conf names, as host:port.
+func fromFile(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var servers []string
+	for scan := bufio.NewScanner(f); scan.Scan(); {
+		fields := strings.Fields(scan.Text())
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(fields[1]); err == nil {
+			servers = append(servers, netip.AddrPortFrom(addr, 53).String())
+		}
+	}
+	return servers
+}
+
+// resolver returns a resolver that asks servers. Go's own resolver does
+// the asking, and believes it is talking to its default; what it is given
+// to talk to asks all of servers at once, and the first answer is the
+// answer.
+func resolver(servers []string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dial(ctx, network, servers)
+		},
+	}
+}
+
+// dial connects a resolver to servers: over UDP to all of them, over TCP,
+// which Go turns to for answers too long for UDP, to the first that takes
+// the connection.
+func dial(ctx context.Context, network string, servers []string) (net.Conn, error) {
+	if !strings.HasPrefix(network, "udp") {
+		dialer := sockmark.Dialer()
+		dialer.Timeout = 5 * time.Second
+		var last error
+		for _, server := range servers {
+			conn, err := dialer.DialContext(ctx, network, server)
+			if err == nil {
+				return conn, nil
+			}
+			last = err
+		}
+		return nil, last
+	}
+	conn, err := sockmark.ListenUDP(ctx, "udp")
+	if err != nil {
+		return nil, err
+	}
+	all := &allOf{UDPConn: conn}
+	for _, server := range servers {
+		if addr, err := netip.ParseAddrPort(server); err == nil {
+			all.servers = append(all.servers, addr)
+		}
+	}
+	return all, nil
+}
+
+// allOf is a UDP socket that looks, to a resolver, like a connection to one
+// server: what is written goes to every server, and what is read is what
+// any of them sent.
+type allOf struct {
+	*net.UDPConn
+	servers []netip.AddrPort
+}
+
+func (a *allOf) Write(p []byte) (int, error) {
+	var sent bool
+	var last error
+	for _, server := range a.servers {
+		if _, err := a.UDPConn.WriteToUDPAddrPort(p, server); err != nil {
+			last = err // a server of a family this device has no route for
+		} else {
+			sent = true
+		}
+	}
+	if !sent {
+		return 0, last
+	}
+	return len(p), nil
+}
+
+func (a *allOf) Read(p []byte) (int, error) {
+	for {
+		n, from, err := a.UDPConn.ReadFromUDPAddrPort(p)
+		if err != nil {
+			return 0, err
+		}
+		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+		for _, server := range a.servers {
+			if from == server {
+				return n, nil
+			}
+		}
+	}
+}
+
+func (a *allOf) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(a.servers[0]) }

@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package router
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/binary"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// clientHello returns what a TLS client sends first when it asks for name.
+func clientHello(t testing.TB, name string, protos ...string) []byte {
+	t.Helper()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		conn := tls.Client(client, &tls.Config{ServerName: name, NextProtos: protos, InsecureSkipVerify: name == ""})
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		conn.Handshake() // fails when the other end is closed, which is fine
+	}()
+	server.SetDeadline(time.Now().Add(5 * time.Second))
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(server, header); err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, binary.BigEndian.Uint16(header[3:]))
+	if _, err := io.ReadFull(server, body); err != nil {
+		t.Fatal(err)
+	}
+	return append(header, body...)
+}
+
+// inRecords splits the handshake message of one record over records of at
+// most size bytes.
+func inRecords(hello []byte, size int) []byte {
+	var out []byte
+	for body := hello[5:]; len(body) > 0; {
+		n := min(size, len(body))
+		out = append(out, 22, 3, 1, byte(n>>8), byte(n))
+		out = append(out, body[:n]...)
+		body = body[n:]
+	}
+	return out
+}
+
+func TestNameOfTLS(t *testing.T) {
+	hello := clientHello(t, "www.example.ir", "h2", "http/1.1")
+	if name, more := Name(hello); name != "www.example.ir" || more {
+		t.Fatalf("Name = %q, %v", name, more)
+	}
+	// What follows the ClientHello does not matter.
+	if name, more := Name(append(bytes.Clone(hello), 20, 3, 3, 0, 1, 1)); name != "www.example.ir" || more {
+		t.Errorf("with more after it: %q, %v", name, more)
+	}
+	// As the bytes arrive: no name before it is there, never a wrong
+	// one, and more is asked for until then.
+	found := false
+	for n := 0; n <= len(hello); n++ {
+		name, more := Name(hello[:n])
+		switch {
+		case name == "www.example.ir" && !more:
+			found = true
+		case name == "" && more && !found:
+		default:
+			t.Fatalf("after %d of %d bytes: %q, %v (found before: %v)", n, len(hello), name, more, found)
+		}
+	}
+	// A ClientHello spread over several records, whole and as it arrives.
+	for _, size := range []int{1, 3, 4, 5, 50, 300, len(hello)} {
+		spread := inRecords(hello, size)
+		if name, more := Name(spread); name != "www.example.ir" || more {
+			t.Errorf("in records of %d bytes: %q, %v", size, name, more)
+		}
+		found = false
+		for n := 0; n <= len(spread); n += 7 {
+			name, more := Name(spread[:n])
+			if name == "www.example.ir" && !more {
+				found = true
+			} else if name != "" || !more || found {
+				t.Fatalf("in records of %d bytes, after %d: %q, %v", size, n, name, more)
+			}
+		}
+	}
+
+	// A client that names no server.
+	if name, more := Name(clientHello(t, "")); name != "" || more {
+		t.Errorf("no server name: %q, %v", name, more)
+	}
+	// The name is brought into the form names are compared in.
+	if name, _ := Name(clientHello(t, "Example.COM")); name != "example.com" {
+		t.Errorf("a name in capitals: %q", name)
+	}
+}
+
+func TestNameOfHTTP(t *testing.T) {
+	for request, want := range map[string]string{
+		"GET / HTTP/1.1\r\nHost: example.ir\r\n\r\n":                                       "example.ir",
+		"GET / HTTP/1.1\r\nUser-Agent: x\r\nhost:Example.IR:8080\r\nAccept: */*\r\n\r\n":   "example.ir",
+		"POST /form HTTP/1.1\r\nHOST:   www.example.com  \r\nContent-Length: 3\r\n\r\nabc": "www.example.com",
+		"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n":                "example.com",
+		"HEAD / HTTP/1.0\r\n\r\n":                                                "",
+		"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n":                              "",
+		"GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n":                     "",
+		"GET / HTTP/1.1\r\nHost: bad host\r\n\r\n":                               "",
+		"GET / HTTP/1.1\r\nX-Host: wrong.example\r\nHost: right.example\r\n\r\n": "right.example",
+	} {
+		name, more := Name([]byte(request))
+		if name != want || more {
+			t.Errorf("%q: %q, %v", request, name, more)
+		}
+		// As it arrives: never another name, and until the name is
+		// there, more is asked for.
+		found := false
+		for n := 0; n < len(request); n++ {
+			name, more := Name([]byte(request[:n]))
+			switch {
+			case want != "" && name == want && !more:
+				found = true
+			case name != "":
+				t.Fatalf("%q after %d bytes: %q", request, n, name)
+			case want != "" && !found && !more:
+				t.Fatalf("%q after %d bytes: no more is asked for", request, n)
+			}
+		}
+		if want != "" && !found {
+			t.Errorf("%q: the name is not found before the request ends", request)
+		}
+	}
+}
+
+func TestNameOfNeither(t *testing.T) {
+	for what, first := range map[string][]byte{
+		"ssh":             []byte("SSH-2.0-OpenSSH_9.6\r\n"),
+		"smtp client":     []byte("EHLO mail.example.com\r\n"),
+		"random":          {0x00, 0x01, 0x02, 0x03, 0xff},
+		"tls alert":       {21, 3, 3, 0, 2, 2, 40},
+		"tls application": {23, 3, 3, 0, 5, 1, 2, 3, 4, 5},
+		"server hello":    {22, 3, 3, 0, 5, 2, 0, 0, 1, 0},
+		"sslv2":           {0x80, 0x2e, 1, 0, 2},
+		"empty record":    {22, 3, 1, 0, 0},
+		"huge record":     {22, 3, 1, 0xff, 0xff, 1},
+		"almost http":     []byte("GETX / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+		"lower case":      []byte("get / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+	} {
+		if name, more := Name(first); name != "" || more {
+			t.Errorf("%s: %q, %v", what, name, more)
+		}
+	}
+	if name, more := Name(nil); name != "" || !more {
+		t.Errorf("nothing yet: %q, %v", name, more)
+	}
+	// Headers without end stop being waited for.
+	long := []byte("GET / HTTP/1.1\r\n" + strings.Repeat("X-Padding: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n", 400))
+	if name, more := Name(long); name != "" || more {
+		t.Errorf("headers without end: %q, %v", name, more)
+	}
+	// So does a ClientHello that claims to be longer than any is.
+	endless := inRecords(append([]byte{22, 3, 1, 0, 0, 1, 0xff, 0xff, 0xff}, make([]byte, 20000)...), 4000)
+	if name, more := Name(endless); name != "" || more {
+		t.Errorf("a ClientHello without end: %q, %v", name, more)
+	}
+}
+
+func FuzzName(f *testing.F) {
+	hello := clientHello(f, "www.example.ir", "h2")
+	f.Add(hello)
+	f.Add(hello[:len(hello)/2])
+	f.Add(inRecords(hello, 100))
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: example.ir\r\n\r\n"))
+	f.Add([]byte("GET / HTTP/1.1\r\nHost"))
+	f.Add([]byte{22, 3, 1, 0, 5, 1, 0, 0, 1, 0})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		name, more := Name(b)
+		if name != "" && more {
+			t.Fatalf("a name %q, and more asked for", name)
+		}
+		if name != "" {
+			if clean, err := cleanName(name); err != nil || clean != name {
+				t.Fatalf("%q is not a name in the form names are compared in: %v", name, err)
+			}
+		}
+		if more && len(b) > SniffLimit+16384+512 {
+			t.Fatalf("more asked for after %d bytes", len(b))
+		}
+	})
+}

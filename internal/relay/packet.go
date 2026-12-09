@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package relay
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+const (
+	// MaxDatagram is the largest datagram carried: the most UDP holds.
+	MaxDatagram = 65507
+	// packetIdleTimeout ends an exchange of datagrams nothing went through
+	// for this long; UDP has no other way to say it is over.
+	packetIdleTimeout = 2 * time.Minute
+)
+
+// ErrDatagramTooLarge is returned for datagrams over MaxDatagram.
+var ErrDatagramTooLarge = errors.New("relay: datagram too large")
+
+// writeDatagram writes p with its two-byte length in front, in one write.
+func writeDatagram(w io.Writer, p []byte) error {
+	if len(p) > MaxDatagram {
+		return ErrDatagramTooLarge
+	}
+	frame := make([]byte, 2, 2+len(p))
+	binary.BigEndian.PutUint16(frame, uint16(len(p)))
+	_, err := w.Write(append(frame, p...))
+	return err
+}
+
+// readDatagram reads the next datagram into p and returns its length. Like
+// a UDP socket, it cuts a datagram that does not fit short.
+func readDatagram(r io.Reader, p []byte) (int, error) {
+	var size [2]byte
+	if _, err := io.ReadFull(r, size[:]); err != nil {
+		return 0, err
+	}
+	n := int(binary.BigEndian.Uint16(size[:]))
+	if _, err := io.ReadFull(r, p[:min(n, len(p))]); err != nil {
+		return 0, err
+	}
+	if n > len(p) {
+		if _, err := io.CopyN(io.Discard, r, int64(n-len(p))); err != nil {
+			return 0, err
+		}
+		n = len(p)
+	}
+	return n, nil
+}
+
+// packetConn is the client's end of a stream after Packet: a datagram
+// socket connected to the destination that was asked for.
+type packetConn struct {
+	stream  net.Conn
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+}
+
+// NewPacketConn returns stream, on which Packet has succeeded, as a
+// datagram socket. The address given to WriteTo is ignored, because the
+// far end is connected to one destination, and ReadFrom reports
+// transport.PeerAddr.
+func NewPacketConn(stream net.Conn) net.PacketConn {
+	return &packetConn{stream: stream}
+}
+
+func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	n, err := readDatagram(c.stream, p)
+	return n, transport.PeerAddr{}, err
+}
+
+func (c *packetConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := writeDatagram(c.stream, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *packetConn) Close() error                       { return c.stream.Close() }
+func (c *packetConn) LocalAddr() net.Addr                { return transport.PeerAddr{} }
+func (c *packetConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
+func (c *packetConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
+func (c *packetConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
+
+// relayPackets carries datagrams between the stream and the UDP socket
+// until either fails, ctx is cancelled, or nothing has passed for
+// packetIdleTimeout. It closes both.
+func relayPackets(ctx context.Context, stream net.Conn, conn *net.UDPConn) {
+	stop := context.AfterFunc(ctx, func() {
+		conn.Close()
+		stream.Close()
+	})
+	defer stop()
+
+	// From the client to the destination. Every datagram pushes the idle
+	// deadline of the other direction out.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer conn.Close()
+		buf := make([]byte, MaxDatagram)
+		for {
+			n, err := readDatagram(stream, buf)
+			if err != nil {
+				return
+			}
+			conn.SetReadDeadline(time.Now().Add(packetIdleTimeout))
+			conn.Write(buf[:n]) // an unreachable destination is no reason to stop
+		}
+	}()
+
+	// From the destination to the client.
+	buf := make([]byte, MaxDatagram)
+	conn.SetReadDeadline(time.Now().Add(packetIdleTimeout))
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				continue // nothing listening there right now; that may change
+			}
+			break
+		}
+		if err := writeDatagram(stream, buf[:n]); err != nil {
+			break
+		}
+	}
+	conn.Close()
+	stream.Close()
+	<-done
+}

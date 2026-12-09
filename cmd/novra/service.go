@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/iprodev/novracore/cli"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/control"
+	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/router"
+	"github.com/iprodev/novracore/internal/service"
+	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/version"
+)
+
+// api is how the commands reach the control API: over the socket of an
+// engine that is running, or, for the store alone, in this process.
+// Profiles and settings can be looked after either way; connecting needs
+// the engine.
+type api struct {
+	dir    string
+	client *control.Client // nil when no engine is running
+	local  *control.Server
+}
+
+// dirFlag adds the option every command of the service has.
+func dirFlag(fs *flag.FlagSet) *string {
+	return fs.String("dir", "", "")
+}
+
+// openStore opens the store in dir, or where it is when dir is empty.
+func openStore(dir string) (*store.Store, error) {
+	if dir == "" {
+		var err error
+		if dir, err = store.DefaultDir(); err != nil {
+			return nil, err
+		}
+	}
+	return store.Open(dir)
+}
+
+// openAPI reaches the engine whose store is in dir if one is running, and
+// the store itself if not.
+func openAPI(ctx context.Context, dir string) (*api, error) {
+	st, err := openStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	a := &api{dir: st.Dir(), local: &control.Server{Store: st, Version: version.String("novra")}}
+	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	client, err := control.Dial(dctx, service.SocketIn(st.Dir()))
+	if err == nil {
+		a.client = client
+	} else if !errors.Is(err, control.ErrNoEngine) {
+		return nil, err
+	}
+	return a, nil
+}
+
+func (a *api) close() {
+	if a.client != nil {
+		a.client.Close()
+	}
+}
+
+// errNotRunning is what a command that needs the engine says when there
+// is none.
+func (a *api) errNotRunning() error {
+	return fmt.Errorf("novrad is not running (nothing answers in %s). Start it with: novrad\n"+
+		"or connect in this terminal instead: novra connect <profile>", a.dir)
+}
+
+// call calls a method, on the engine if one runs.
+func (a *api) call(ctx context.Context, method string, params, result any) error {
+	if a.client != nil {
+		return a.client.Call(ctx, method, params, result)
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	if params == nil {
+		raw = nil
+	}
+	got, err := a.local.Call(ctx, method, raw)
+	if err != nil {
+		var apiErr *control.Error
+		if errors.As(err, &apiErr) && apiErr.Code == control.CodeStopped {
+			return a.errNotRunning()
+		}
+		return err
+	}
+	if result == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(encoded, result)
+}
+
+// profileCmd looks after the stored profiles.
+func profileCmd(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	if len(args) == 0 {
+		return cli.Bad("say add, list, show or remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("profile add", flag.ContinueOnError)
+		dir := dirFlag(fs)
+		id := fs.String("id", "", "")
+		replace := fs.Bool("replace", false, "")
+		if err := cli.Parse(fs, args[1:], 1, 1, "the link"); err != nil {
+			return err
+		}
+		// A profile in a file goes the way a link goes: as a link.
+		p, err := loadProfile(fs.Arg(0), stdin)
+		if err != nil {
+			return err
+		}
+		link, err := config.EncodeLink(p)
+		if err != nil {
+			return err
+		}
+		a, err := openAPI(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		defer a.close()
+		var added control.ImportResult
+		if err := a.call(ctx, control.MethodProfilesImport, control.ImportParams{Link: link, ID: *id, Replace: *replace}, &added); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "%s\n", added.ID)
+		return err
+
+	case "list":
+		fs := flag.NewFlagSet("profile list", flag.ContinueOnError)
+		dir := dirFlag(fs)
+		if err := cli.Parse(fs, args[1:], 0, 0, ""); err != nil {
+			return err
+		}
+		a, err := openAPI(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		defer a.close()
+		var list []control.ProfileSummary
+		if err := a.call(ctx, control.MethodProfilesList, nil, &list); err != nil {
+			return err
+		}
+		for _, p := range list {
+			fmt.Fprintf(stdout, "%s\t%s\n", p.ID, p.Name)
+			for _, chain := range p.Chains {
+				fmt.Fprintf(stdout, "\t%s\n", chain)
+			}
+		}
+		return nil
+
+	case "show":
+		fs := flag.NewFlagSet("profile show", flag.ContinueOnError)
+		dir := dirFlag(fs)
+		asLink := fs.Bool("link", false, "")
+		if err := cli.Parse(fs, args[1:], 1, 1, "the profile's ID"); err != nil {
+			return err
+		}
+		a, err := openAPI(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		defer a.close()
+		var p config.Profile
+		if err := a.call(ctx, control.MethodProfilesGet, control.IDParams{ID: fs.Arg(0)}, &p); err != nil {
+			return err
+		}
+		if *asLink {
+			link, err := config.EncodeLink(p)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, link)
+			return err
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(p)
+
+	case "remove":
+		fs := flag.NewFlagSet("profile remove", flag.ContinueOnError)
+		dir := dirFlag(fs)
+		if err := cli.Parse(fs, args[1:], 1, 1, "the profile's ID"); err != nil {
+			return err
+		}
+		a, err := openAPI(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		defer a.close()
+		return a.call(ctx, control.MethodProfilesDelete, control.IDParams{ID: fs.Arg(0)}, nil)
+	}
+	return cli.Bad("there is no command %q", "profile "+args[0])
+}
+
+// upCmd has the engine connect a profile, and follows it until it is
+// connected or has failed.
+func upCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	keepTrying := fs.Bool("keep-trying", false, "")
+	if err := cli.Parse(fs, args, 1, 1, "the profile's ID"); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	if a.client == nil {
+		return a.errNotRunning()
+	}
+	// Watching from before the request, so that nothing is missed.
+	status, err := a.client.Subscribe(ctx)
+	if err != nil {
+		return err
+	}
+	if status.State == engine.StateConnected && status.Profile == fs.Arg(0) {
+		_, err := fmt.Fprintln(stdout, statusLine(status.Status))
+		return err
+	}
+	if status.State != engine.StateIdle {
+		// Something else is up, or was being brought up: it goes
+		// down first.
+		if err := a.client.Call(ctx, control.MethodDisconnect, nil, nil); err != nil {
+			return err
+		}
+	}
+	if err := a.client.Call(ctx, control.MethodConnect, control.ConnectParams{Profile: fs.Arg(0), KeepTrying: *keepTrying}, nil); err != nil {
+		return err
+	}
+	asked := false
+	for {
+		select {
+		case u, ok := <-a.client.Events():
+			if !ok {
+				return errors.New("novrad went away")
+			}
+			if u.Log != nil {
+				// The engine's last word on a failure is the
+				// failure itself, which this command ends with.
+				if line := logLine(u.Log); !strings.HasPrefix(line, "ERROR not connected ") {
+					fmt.Fprintln(stderr, line)
+				}
+				continue
+			}
+			if u.Status == nil {
+				continue
+			}
+			// The states that came before the request are not
+			// about it.
+			if u.Status.State == engine.StateConnecting {
+				asked = true
+			}
+			if !asked {
+				continue
+			}
+			switch u.Status.State {
+			case engine.StateConnected:
+				_, err := fmt.Fprintln(stdout, statusLine(*u.Status))
+				return err
+			case engine.StateFailed:
+				return errors.New(u.Status.Error)
+			case engine.StateIdle:
+				return errors.New("it was taken down again")
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// downCmd has the engine take the connection down.
+func downCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	return a.call(ctx, control.MethodDisconnect, nil, nil)
+}
+
+// statusCmd prints the engine's status.
+func statusCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	asJSON := fs.Bool("json", false, "")
+	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	var status control.StatusResult
+	if err := a.call(ctx, control.MethodStatus, nil, &status); err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(status)
+	}
+	fmt.Fprintln(stdout, statusLine(status.Status))
+	if status.StateName != engine.StateIdle.String() && status.StateName != engine.StateFailed.String() {
+		fmt.Fprintf(stdout, "streams: %d opened, %d failed; %s sent, %s received\n",
+			status.StreamsOpened, status.StreamsFailed, bytesText(status.BytesSent), bytesText(status.BytesReceived))
+		if status.Direct+status.Blocked > 0 {
+			fmt.Fprintf(stdout, "routing: %d reached directly, %d refused\n", status.Direct, status.Blocked)
+		}
+	}
+	return nil
+}
+
+// routeCmd says what the routing rules of the settings make of
+// destinations, without connecting anything.
+func routeCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("route", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	udp := fs.Bool("udp", false, "")
+	if err := cli.Parse(fs, args, 1, 64, ""); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	var settings config.Settings
+	if err := a.call(ctx, control.MethodSettingsGet, nil, &settings); err != nil {
+		return err
+	}
+	rules, err := router.New(settings.Routing)
+	if err != nil {
+		return fmt.Errorf("routing.%w", err)
+	}
+	network := "tcp"
+	if *udp {
+		network = "udp"
+	}
+	for _, arg := range fs.Args() {
+		var dst transport.Address
+		var err error
+		// The port matters to few rules; where none is given, 443 is
+		// what most destinations are asked on.
+		if ip, ipErr := netip.ParseAddr(arg); ipErr == nil {
+			dst = transport.AddressFromAddrPort(netip.AddrPortFrom(ip, 443))
+		} else if dst, err = transport.ParseAddress(arg); errors.Is(err, transport.ErrMissingPort) {
+			dst, err = transport.ParseAddress(arg + ":443")
+		}
+		if err != nil {
+			return cli.Bad("%s: %v", arg, err)
+		}
+		d := rules.Route(network, dst)
+		fmt.Fprintf(stdout, "%s %s: %s (%s)\n", network, dst, d.Action, d.Why)
+	}
+	return nil
+}
+
+// logCmd follows the engine: its changes of state and its log.
+func logCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("log", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	if a.client == nil {
+		return a.errNotRunning()
+	}
+	status, err := a.client.Subscribe(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, statusLine(status.Status))
+	for {
+		select {
+		case u, ok := <-a.client.Events():
+			switch {
+			case !ok:
+				return errors.New("novrad went away")
+			case u.Log != nil:
+				fmt.Fprintln(stdout, logLine(u.Log))
+			case u.Status != nil:
+				fmt.Fprintln(stdout, statusLine(*u.Status))
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// settingsCmd prints the settings, or changes one of them.
+func settingsCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	set := len(args) > 0 && args[0] == "set"
+	if set {
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("settings", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	if !set {
+		if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
+			return err
+		}
+	} else {
+		if err := cli.Parse(fs, args, 0, 2, ""); err != nil {
+			return err
+		}
+		switch fs.NArg() {
+		case 0:
+			return cli.Bad("the setting's name is missing")
+		case 1:
+			return cli.Bad("the setting's value is missing")
+		}
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	var settings config.Settings
+	if err := a.call(ctx, control.MethodSettingsGet, nil, &settings); err != nil {
+		return err
+	}
+	if !set {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(settings)
+	}
+	changed, err := withSetting(settings, fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	return a.call(ctx, control.MethodSettingsPut, control.SettingsParams{Settings: changed}, nil)
+}
+
+// withSetting returns settings with the one named by a path of field
+// names, such as socks5.listen, set to value. The value is read as JSON
+// where that fits the setting, and as the text itself where it does not,
+// so that text needs no quotation marks, also when it is a number: a
+// profile may be called 7. Where the setting is a list of texts, the
+// value may name them with commas between, and nothing for none:
+// routing.direct iran,private. Names are the ones novra settings prints.
+func withSetting(settings config.Settings, path, value string) (config.Settings, error) {
+	var parsed any
+	if json.Unmarshal([]byte(value), &parsed) != nil {
+		parsed = value
+	}
+	changed, err := setIn(settings, path, parsed)
+	if err == nil {
+		return changed, nil
+	}
+	if _, isText := parsed.(string); !isText {
+		if as, textErr := setIn(settings, path, value); textErr == nil {
+			return as, nil
+		}
+	}
+	// As a list. What is wrong with the list is said when the setting
+	// takes lists; otherwise the first complaint stands.
+	list := []any{}
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			list = append(list, item)
+		}
+	}
+	as, listErr := setIn(settings, path, list)
+	if listErr == nil {
+		return as, nil
+	}
+	if !strings.Contains(listErr.Error(), "cannot unmarshal") && !strings.Contains(listErr.Error(), "there is no setting") {
+		return changed, listErr
+	}
+	return changed, err
+}
+
+// setIn sets one field of the settings, by its path, and returns the
+// settings if they are still valid.
+func setIn(settings config.Settings, path string, value any) (config.Settings, error) {
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return settings, err
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return settings, err
+	}
+	names := strings.Split(path, ".")
+	at := tree
+	for _, name := range names[:len(names)-1] {
+		next, ok := at[name].(map[string]any)
+		if !ok {
+			return settings, fmt.Errorf("there is no setting %q", path)
+		}
+		at = next
+	}
+	at[names[len(names)-1]] = value
+	if raw, err = json.Marshal(tree); err != nil {
+		return settings, err
+	}
+	changed, err := config.DecodeSettings(raw)
+	if err != nil {
+		if strings.Contains(err.Error(), "unknown field") {
+			return settings, fmt.Errorf("there is no setting %q", path)
+		}
+		return settings, err
+	}
+	return changed, nil
+}
+
+// statusLine says a status in a line.
+func statusLine(s engine.Status) string {
+	what := s.Name
+	if what != "" && s.Profile != "" {
+		what += " (" + s.Profile + ")"
+	}
+	line := s.StateName
+	switch s.StateName {
+	case engine.StateIdle.String():
+		return "idle: nothing is connected"
+	case engine.StateConnected.String():
+		line += ": " + what + " over " + s.Chain
+		if s.SOCKS5 != "" {
+			line += ", socks5 " + s.SOCKS5
+		}
+		if s.TUN != "" {
+			line += ", tun " + s.TUN
+		}
+	case engine.StateFailed.String():
+		line += ": " + what + ": " + s.Error
+	default:
+		if what != "" {
+			line += ": " + what
+		}
+		if s.Error != "" {
+			line += " (" + s.Error + ")"
+		}
+	}
+	return line
+}
+
+// logLine says a log record, as the engine publishes it, in a line.
+func logLine(raw json.RawMessage) string {
+	var record map[string]any
+	if json.Unmarshal(raw, &record) != nil {
+		return string(raw)
+	}
+	level, _ := record["level"].(string)
+	msg, _ := record["msg"].(string)
+	delete(record, "time")
+	delete(record, "level")
+	delete(record, "msg")
+	keys := make([]string, 0, len(record))
+	for k := range record {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s", level, msg)
+	for _, k := range keys {
+		text := fmt.Sprint(record[k])
+		if strings.ContainsAny(text, " \t\"=") {
+			text = strconv.Quote(text)
+		}
+		fmt.Fprintf(&b, " %s=%s", k, text)
+	}
+	return b.String()
+}
+
+// bytesText says a number of bytes the way people do.
+func bytesText(n uint64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f kB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}

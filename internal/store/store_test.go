@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package store
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/iprodev/novracore/internal/config"
+)
+
+func profile(id string) config.Profile {
+	return config.Profile{Schema: config.SchemaVersion, ID: id, Name: "Profile " + id, Chains: []config.Chain{{
+		Exit:    config.Stage{Type: "relay", Options: []byte(`{"type":"relay"}`)},
+		Carrier: config.Stage{Type: "direct", Options: []byte(`{"type":"direct"}`)},
+	}}}
+}
+
+func TestProfiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "novra")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Profiles(); err != nil || len(got) != 0 {
+		t.Fatalf("a new store has %v, %v", got, err)
+	}
+	for _, id := range []string{"warp", "home-dns", "a"} {
+		if err := s.PutProfile(profile(id), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Profiles()
+	if err != nil || len(got) != 3 || got[0].ID != "a" || got[1].ID != "home-dns" || got[2].ID != "warp" {
+		t.Fatalf("profiles %+v, %v", got, err)
+	}
+	p, err := s.Profile("warp")
+	if err != nil || !reflect.DeepEqual(p, got[2]) || p.Name != "Profile warp" || p.Chains[0].Exit.Type != "relay" {
+		t.Errorf("profile %+v, %v", p, err)
+	}
+
+	// An ID that is taken is kept unless the caller says otherwise.
+	changed := profile("warp")
+	changed.Name = "Changed"
+	if err := s.PutProfile(changed, false); !errors.Is(err, ErrExists) {
+		t.Errorf("putting a profile again: %v", err)
+	}
+	if err := s.PutProfile(changed, true); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.Profile("warp"); p.Name != "Changed" {
+		t.Errorf("after replacing: %+v", p)
+	}
+	// A free ID for one more of the same.
+	for _, c := range []struct{ id, want string }{{"warp", "warp-2"}, {"new", "new"}} {
+		if got, err := s.FreeID(c.id); err != nil || got != c.want {
+			t.Errorf("FreeID(%q) = %q, %v", c.id, got, err)
+		}
+	}
+	s.PutProfile(profile("warp-2"), false)
+	if got, _ := s.FreeID("warp"); got != "warp-3" {
+		t.Errorf("FreeID with two taken: %q", got)
+	}
+	long := strings.Repeat("x", 64)
+	s.PutProfile(profile(long), false)
+	if got, err := s.FreeID(long); err != nil || got != strings.Repeat("x", 62)+"-2" {
+		t.Errorf("FreeID of the longest ID: %q, %v", got, err)
+	}
+
+	// What is not a profile is not stored, and what is not an ID is not
+	// looked for: an ID becomes a file name.
+	if err := s.PutProfile(config.Profile{ID: "x"}, false); !errors.Is(err, config.ErrInvalid) {
+		t.Errorf("a profile that is none: %v", err)
+	}
+	for _, id := range []string{"", "nope", "../settings", "..", "a/b", "Warp", `a\b`} {
+		if _, err := s.Profile(id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Profile(%q): %v", id, err)
+		}
+		if err := s.DeleteProfile(id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("DeleteProfile(%q): %v", id, err)
+		}
+	}
+
+	// Files that are not profiles do not hide the ones that are.
+	os.WriteFile(filepath.Join(dir, "profiles", "broken.json"), []byte("{"), 0o600)
+	os.WriteFile(filepath.Join(dir, "profiles", "other.json"), []byte(`{"schema":1,"id":"warp","name":"x","chains":[{"exit":{"type":"relay"},"carrier":{"type":"direct"}}]}`), 0o600)
+	os.WriteFile(filepath.Join(dir, "profiles", "notes.txt"), []byte("hello"), 0o600)
+	if got, err := s.Profiles(); err != nil || len(got) != 5 {
+		t.Errorf("with stray files: %d profiles, %v", len(got), err)
+	}
+	if _, err := s.Profile("broken"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("a broken file: %v", err)
+	}
+	if _, err := s.Profile("other"); err == nil {
+		t.Error("a file that holds another profile was taken")
+	}
+
+	if err := s.DeleteProfile("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Profile("a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a deleted profile: %v", err)
+	}
+
+	// Everything is for its owner alone, and nothing is left half
+	// written.
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{dir, filepath.Join(dir, "profiles"), filepath.Join(dir, "profiles", "warp.json")} {
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm()&0o077 != 0 {
+				t.Errorf("%s has mode %v, %v", path, info.Mode(), err)
+			}
+		}
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, "profiles"))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".new-") {
+			t.Errorf("left behind: %s", e.Name())
+		}
+	}
+
+	// Another store on the same directory sees the same.
+	again, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := again.Profile("warp"); err != nil || p.Name != "Changed" {
+		t.Errorf("opened again: %+v, %v", p, err)
+	}
+	if _, err := Open(""); err == nil {
+		t.Error("a store with no directory")
+	}
+}
+
+func TestSettings(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Settings()
+	if err != nil || !reflect.DeepEqual(got, config.DefaultSettings()) {
+		t.Fatalf("settings of a new store: %+v, %v", got, err)
+	}
+	got.SOCKS5.Listen = "127.0.0.1:1085"
+	got.ConnectOnStart = "warp"
+	if err := s.PutSettings(got); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.Settings(); err != nil || !reflect.DeepEqual(again, got) {
+		t.Errorf("settings came back as %+v, %v", again, err)
+	}
+	got.Health.IntervalS = 0
+	if err := s.PutSettings(got); !errors.Is(err, config.ErrInvalid) {
+		t.Errorf("settings that are not valid: %v", err)
+	}
+	// A file somebody broke is reported, not papered over with defaults.
+	os.WriteFile(filepath.Join(s.Dir(), "settings.json"), []byte(`{"sock5": {}}`), 0o600)
+	if _, err := s.Settings(); !errors.Is(err, config.ErrInvalid) {
+		t.Errorf("a settings file with a field nobody knows: %v", err)
+	}
+}
+
+func TestMemory(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Recall("warp", "wifi"); got != "" {
+		t.Errorf("a new store remembers %q", got)
+	}
+	s.PutProfile(profile("warp"), false)
+	for _, r := range [][3]string{{"warp", "wifi", "aaa"}, {"warp", "mobile", "bbb"}, {"other", "wifi", "ccc"}} {
+		if err := s.Remember(r[0], r[1], r[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ profile, network, want string }{
+		{"warp", "wifi", "aaa"},
+		{"warp", "mobile", "bbb"},
+		// A network nothing is known of, and no network at all: what
+		// connected last anywhere.
+		{"warp", "hotel", "bbb"},
+		{"warp", "", "bbb"},
+		{"other", "mobile", "ccc"},
+		{"nobody", "wifi", ""},
+	} {
+		if got := s.Recall(c.profile, c.network); got != c.want {
+			t.Errorf("Recall(%q, %q) = %q, want %q", c.profile, c.network, got, c.want)
+		}
+	}
+	// With no network to name, only the last is noted.
+	s.Remember("warp", "", "ddd")
+	if got := s.Recall("warp", "wifi"); got != "aaa" {
+		t.Errorf("after a connection on no network, wifi is %q", got)
+	}
+	if got := s.Recall("warp", "hotel"); got != "ddd" {
+		t.Errorf("after a connection on no network, the last is %q", got)
+	}
+
+	// Only so many networks are kept, the ones seen last.
+	for i := range maxNetworks + 5 {
+		s.Remember("warp", fmt.Sprintf("net-%02d", i), "eee")
+	}
+	raw, _ := os.ReadFile(filepath.Join(s.Dir(), "memory.json"))
+	if n := strings.Count(string(raw), `"net-`); n > maxNetworks {
+		t.Errorf("%d networks are remembered", n)
+	}
+	if got := s.Recall("warp", fmt.Sprintf("net-%02d", maxNetworks+4)); got != "eee" {
+		t.Errorf("the network seen last: %q", got)
+	}
+
+	// A profile takes its memory with it, and leaves the others'.
+	if err := s.DeleteProfile("warp"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Recall("warp", "wifi"); got != "" {
+		t.Errorf("a deleted profile is remembered: %q", got)
+	}
+	if got := s.Recall("other", "wifi"); got != "ccc" {
+		t.Errorf("another profile's memory: %q", got)
+	}
+	// A memory that cannot be read is no memory, and can be written anew.
+	os.WriteFile(filepath.Join(s.Dir(), "memory.json"), []byte("not json"), 0o600)
+	if got := s.Recall("other", "wifi"); got != "" {
+		t.Errorf("a broken memory says %q", got)
+	}
+	if err := s.Remember("other", "wifi", "fff"); err != nil || s.Recall("other", "wifi") != "fff" {
+		t.Errorf("after a broken memory: %v", err)
+	}
+}

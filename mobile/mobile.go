@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package mobile is the engine as an app has it: in the app's own
+// process, behind a few calls that gomobile can carry over to Kotlin.
+//
+// There is one API, the control API (docs/control-api.md). The app calls
+// its methods through Service.Call, with parameters and results as JSON,
+// and is told the engine's events through Host.Event. What only the app
+// can do, it does for the engine through Host: the system gives a tunnel
+// device to a VpnService and to nobody else.
+//
+// Only types gomobile can carry appear here: strings, numbers, and
+// interfaces made of them.
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/control"
+	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/platform"
+	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/tundev"
+	"github.com/iprodev/novracore/internal/version"
+)
+
+// Host is what the app does for the engine.
+type Host interface {
+	// OpenTun asks for a tunnel device that takes the system's traffic,
+	// with these addresses of its own (as prefixes), this resolver for
+	// applications to ask, and packets of at most mtu bytes. It returns
+	// the device's file descriptor, which is the engine's from then on:
+	// the engine closes it, and closing it takes the device away. The
+	// app keeps its own traffic out of the device.
+	OpenTun(name string, mtu int, address4, address6, dns string) (int, error)
+	// Resolvers returns the DNS servers of the network the phone is on,
+	// as addresses with commas between; empty if it cannot tell.
+	Resolvers() string
+	// Event is told each event of the engine, as the JSON object the
+	// control API's events.subscribe sends: {"status": ...} for a change
+	// of state, {"log": ...} for a line of the log. It must not block.
+	Event(event string)
+}
+
+// The device the app is asked for. The addresses are from blocks nothing
+// else should be using; the resolver is an address inside the device's
+// own network, and every DNS query that comes into the device is answered
+// by the engine whomever it was for.
+const (
+	tunAddress4 = "198.18.110.1/30"
+	tunAddress6 = "fd6e:6f76:7261::1/126"
+	tunResolver = "198.18.110.2"
+)
+
+// Service is a running engine with its store.
+type Service struct {
+	server *control.Server
+	engine *engine.Engine
+	cancel context.CancelFunc
+	done   sync.WaitGroup
+}
+
+// Version returns the version of the engine.
+func Version() string { return version.String("novra") }
+
+// Start runs an engine whose profiles, settings and memory are kept in
+// dir, a directory of the app's own.
+func Start(dir string, host Host) (*Service, error) {
+	return start(dir, host, builtin.Registry())
+}
+
+func start(dir string, host Host, registry *transport.Registry) (*Service, error) {
+	if host == nil {
+		return nil, errors.New("mobile: no host")
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	// An app's defaults are not a command line's: the whole phone goes
+	// through the tunnel device, and no proxy listens unless asked for.
+	if !st.HasSettings() {
+		settings := config.DefaultSettings()
+		settings.TUN.Enabled = true
+		settings.SOCKS5.Listen = config.SOCKS5Off
+		if err := st.PutSettings(settings); err != nil {
+			return nil, err
+		}
+	}
+	// What the engine logs goes to the app's own log as well, where a
+	// developer's tools show it.
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	eng := engine.New(engine.Config{
+		Registry: registry, Logger: log, Memory: st, Network: platform.NetworkID,
+		OpenTUN: func(o engine.TUNOptions) (engine.TUNDevice, error) {
+			mtu := o.MTU
+			if mtu == 0 {
+				mtu = tundev.DefaultMTU
+			}
+			name := o.Name
+			if name == "" {
+				name = tundev.DefaultName
+			}
+			fd, err := host.OpenTun(name, mtu, tunAddress4, tunAddress6, tunResolver)
+			if err != nil {
+				return nil, err
+			}
+			return tundev.FromFD(fd, mtu, name)
+		},
+		// No mark: the app keeps itself out of its own device.
+		Resolvers: func() []string {
+			var out []string
+			for _, text := range strings.Split(host.Resolvers(), ",") {
+				// An address that is only good on one link cannot be
+				// asked without saying which.
+				if addr, err := netip.ParseAddr(strings.TrimSpace(text)); err == nil && !addr.IsLinkLocalUnicast() {
+					out = append(out, netip.AddrPortFrom(addr.WithZone(""), 53).String())
+				}
+			}
+			if len(out) == 0 {
+				// Where the system does not say, the public ones.
+				out = []string{"1.1.1.1:53", "8.8.8.8:53"}
+			}
+			return out
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Service{
+		server: &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log},
+		engine: eng, cancel: cancel,
+	}
+	events := eng.Subscribe()
+	s.done.Add(2)
+	go func() {
+		defer s.done.Done()
+		eng.Run(ctx)
+	}()
+	go func() {
+		defer s.done.Done()
+		defer events.Cancel()
+		for {
+			select {
+			case update, ok := <-events.C:
+				if !ok {
+					return
+				}
+				if raw, err := json.Marshal(update); err == nil {
+					host.Event(string(raw))
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return s, nil
+}
+
+// callTime is how long a call may take. Connecting returns once the
+// attempt is under way, so that the longest call is registering a WARP
+// device over a slow network.
+const callTime = 3 * time.Minute
+
+// Call runs one method of the control API. The parameters are a JSON
+// object, or empty where the method takes none; the result is JSON, "null"
+// where the method returns nothing. An error's text is a JSON object with
+// the API's code and message, {"code": 1, "message": "..."}.
+//
+// events.subscribe is not called this way: the events come to Host.Event.
+func (s *Service) Call(method, params string) (string, error) {
+	if method == control.MethodSubscribe {
+		return "", failure(&control.Error{Code: control.CodeNoMethod, Message: "the events of an app come to its host"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callTime)
+	defer cancel()
+	result, err := s.server.Call(ctx, method, json.RawMessage(params))
+	if err != nil {
+		return "", failure(err)
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return "", failure(err)
+	}
+	return string(raw), nil
+}
+
+// failure returns err as the error Call promises.
+func failure(err error) error {
+	var api *control.Error
+	if !errors.As(err, &api) {
+		api = &control.Error{Code: control.CodeInternal, Message: err.Error()}
+	}
+	raw, _ := json.Marshal(api)
+	return errors.New(string(raw))
+}
+
+// NetworkChanged tells the engine that the phone's network changed: the
+// connection is looked at now instead of when it is next due.
+func (s *Service) NetworkChanged() { s.engine.Check() }
+
+// Close takes the connection down and stops the engine.
+func (s *Service) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	s.engine.Disconnect(ctx)
+	cancel()
+	s.cancel()
+	s.done.Wait()
+}

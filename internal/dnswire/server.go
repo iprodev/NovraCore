@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package dnswire
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/iprodev/novracore/internal/deadline"
+)
+
+const (
+	// defaultResponseDelay is how long a query may wait for downstream
+	// data before it is answered empty. It stays under the ~2 s query
+	// timeout of common public resolvers.
+	defaultResponseDelay = time.Second
+	// defaultIdleTimeout drops the queues of clients that stopped querying.
+	defaultIdleTimeout = 2 * time.Minute
+	// incomingQueueSize bounds upstream packets waiting for the session
+	// layer, across all clients.
+	incomingQueueSize = 1024
+	// pendingQueueSize bounds queries waiting for an answer.
+	pendingQueueSize = 256
+
+	// maxStreams is the most TCP connections served at once; further ones
+	// are closed as they arrive.
+	maxStreams = 256
+	// streamIdleTimeout closes a TCP connection that sent no query for
+	// this long (RFC 7766 section 6.2.3).
+	streamIdleTimeout = 30 * time.Second
+	// streamWriteTimeout bounds writing one response to a TCP connection.
+	streamWriteTimeout = 10 * time.Second
+	// streamQueueSize bounds responses waiting to be written to one TCP
+	// connection; beyond it they are dropped.
+	streamQueueSize = 64
+	// acceptBackoff is the pause after a failed accept.
+	acceptBackoff = 50 * time.Millisecond
+)
+
+// ServerConfig configures a Server.
+type ServerConfig struct {
+	Zone    Zone
+	Profile Profile
+	// ResponseDelay bounds how long a query waits for data. Zero means
+	// one second.
+	ResponseDelay time.Duration
+	// IdleTimeout forgets clients that sent nothing for this long. Zero
+	// means two minutes.
+	IdleTimeout time.Duration
+	// Listener, if set, also takes queries over TCP (RFC 7766). The
+	// server owns it from the moment Serve is called.
+	Listener net.Listener
+	Logger   *slog.Logger
+}
+
+// ClientAddr is the net.Addr of one tunnel client on the server side.
+type ClientAddr ClientID
+
+func (a ClientAddr) Network() string { return "dnswire" }
+func (a ClientAddr) String() string  { return ClientID(a).String() }
+
+// Server answers DNS queries for one zone and carries tunnel data in them.
+// Sessions exposes the tunnelled datagrams of every client.
+type Server struct {
+	cfg ServerConfig
+	dns net.PacketConn
+	// mtu is the largest downstream packet for each record type.
+	mtu      map[Record]int
+	sessions *sessionConn
+	pending  chan pendingResponse
+}
+
+// pendingResponse is a tunnel query waiting for its answer. reply sends the
+// answer back the way the query came and never blocks.
+type pendingResponse struct {
+	q     query
+	reply func([]byte)
+	id    ClientID
+}
+
+// NewServer prepares a server that will answer queries arriving on dns.
+// The server owns dns from the moment Serve is called.
+func NewServer(dns net.PacketConn, cfg ServerConfig) (*Server, error) {
+	if cfg.Profile == nil || cfg.Zone.name == "" {
+		return nil, errors.New("dnswire: server needs a zone and a profile")
+	}
+	if cfg.ResponseDelay <= 0 {
+		cfg.ResponseDelay = defaultResponseDelay
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	mtu := make(map[Record]int)
+	for _, rec := range []Record{RecordTXT, RecordAAAA} {
+		n, err := downstreamMTU(cfg.Profile, rec)
+		if err != nil {
+			return nil, err
+		}
+		mtu[rec] = n
+	}
+	return &Server{
+		cfg:      cfg,
+		dns:      dns,
+		mtu:      mtu,
+		sessions: newSessionConn(),
+		pending:  make(chan pendingResponse, pendingQueueSize),
+	}, nil
+}
+
+// Sessions is a net.PacketConn carrying the tunnelled datagrams of all
+// clients. ReadFrom returns a ClientAddr; WriteTo takes one.
+func (s *Server) Sessions() net.PacketConn { return s.sessions }
+
+// MaxPacketSize is the largest downstream packet that fits in a response
+// of the roomiest record type.
+func (s *Server) MaxPacketSize() int { return s.mtu[RecordTXT] }
+
+// MaxPacketSizeFor is the largest downstream packet that fits in a response
+// to the client at addr, given the record type it last asked for.
+func (s *Server) MaxPacketSizeFor(addr net.Addr) int {
+	if id, ok := addr.(ClientAddr); ok {
+		return s.mtu[s.sessions.record(ClientID(id))]
+	}
+	return s.mtu[RecordTXT]
+}
+
+// Serve answers queries until ctx is cancelled or the DNS connection fails.
+// It closes the DNS connection, the listener and Sessions before returning.
+func (s *Server) Serve(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	closeAll := func() {
+		s.dns.Close()
+		if s.cfg.Listener != nil {
+			s.cfg.Listener.Close()
+		}
+	}
+	stop := context.AfterFunc(ctx, closeAll)
+	defer stop()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); s.respondLoop(ctx) }()
+	go func() { defer wg.Done(); s.expireLoop(ctx) }()
+	if s.cfg.Listener != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.acceptLoop(ctx, &wg) }()
+	}
+
+	err := s.receiveLoop(ctx)
+	cancel()
+	closeAll()
+	s.sessions.Close()
+	wg.Wait()
+	if ctx.Err() != nil && errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) receiveLoop(ctx context.Context) error {
+	buf := make([]byte, maxMessageSize)
+	for {
+		n, from, err := s.dns.ReadFrom(buf)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return err
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return err
+		}
+		s.handleQuery(buf[:n], func(resp []byte) { s.dns.WriteTo(resp, from) }, false)
+	}
+}
+
+// acceptLoop serves TCP connections until the listener is closed. Each
+// connection is registered in wg.
+func (s *Server) acceptLoop(ctx context.Context, wg *sync.WaitGroup) {
+	slots := make(chan struct{}, maxStreams)
+	for {
+		conn, err := s.cfg.Listener.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return
+			}
+			s.cfg.Logger.Debug("accepting a connection failed", "err", err)
+			select {
+			case <-time.After(acceptBackoff):
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			conn.Close()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			s.serveStream(ctx, conn)
+		}()
+	}
+}
+
+// serveStream answers the queries of one TCP connection: each message has
+// a two-byte length in front, and answers go back as they become ready, in
+// any order (RFC 7766 section 6.2.1.1). A separate writer keeps a requester
+// that does not read its answers from holding up anyone else.
+func (s *Server) serveStream(ctx context.Context, conn net.Conn) {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
+	out := make(chan []byte, streamQueueSize)
+	done := make(chan struct{})
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		for {
+			select {
+			case frame := <-out:
+				conn.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
+				if _, err := conn.Write(frame); err != nil {
+					conn.Close() // stops the reader too
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	reply := func(resp []byte) {
+		frame := make([]byte, 2, 2+len(resp))
+		binary.BigEndian.PutUint16(frame, uint16(len(resp)))
+		select {
+		case out <- append(frame, resp...):
+		default:
+		}
+	}
+
+	r := bufio.NewReader(conn)
+	buf := make([]byte, maxMessageSize)
+	var size [2]byte
+	for {
+		conn.SetReadDeadline(time.Now().Add(streamIdleTimeout))
+		if _, err := io.ReadFull(r, size[:]); err != nil {
+			break
+		}
+		n := int(binary.BigEndian.Uint16(size[:]))
+		if n > len(buf) {
+			break // no query is that long
+		}
+		if _, err := io.ReadFull(r, buf[:n]); err != nil {
+			break
+		}
+		s.handleQuery(buf[:n], reply, true)
+	}
+	close(done)
+	conn.Close()
+	writer.Wait()
+}
+
+// handleQuery answers anything that is not tunnel data at once, like an
+// ordinary authoritative server would, and hands tunnel queries to the
+// responder. stream tells that the query came over TCP, where the size of
+// the answer is not limited by what the requester advertises.
+func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
+	q, err := parseQuery(msg)
+	if err != nil {
+		return // not worth answering
+	}
+	answer := func(rcode dnsmessage.RCode, aa bool) {
+		if resp, err := buildResponse(q, rcode, aa, nil); err == nil {
+			reply(resp)
+		}
+	}
+
+	if q.header.OpCode != 0 {
+		answer(dnsmessage.RCodeNotImplemented, false)
+		return
+	}
+	if q.question.Name.Length == 0 || q.optCount > 1 {
+		answer(dnsmessage.RCodeFormatError, false)
+		return
+	}
+	prefix, inZone := splitName(q.question.Name.String(), s.cfg.Zone)
+	if !inZone {
+		answer(dnsmessage.RCodeRefused, false)
+		return
+	}
+	if q.optCount == 1 && q.ednsVersion != 0 {
+		answer(rcodeBadVers, true)
+		return
+	}
+	// Names inside the zone exist; types that carry no tunnel simply
+	// have no data. Answering NODATA rather than NXDOMAIN keeps resolvers
+	// that minimise query names (RFC 9156) walking down to the full name.
+	rec, tunnel := recordOf(q.question.Type)
+	if !tunnel || prefix == "" {
+		answer(dnsmessage.RCodeSuccess, true)
+		return
+	}
+	// A name that does not decode does not exist for TXT. For address
+	// types it has no data instead: those are the types resolvers use
+	// when they minimise, and what they then ask for is only the end of
+	// a name.
+	undecodable := func() {
+		if rec == RecordTXT {
+			answer(dnsmessage.RCodeNameError, true)
+		} else {
+			answer(dnsmessage.RCodeSuccess, true)
+		}
+	}
+	payload, err := decodePrefix(prefix)
+	if err != nil {
+		undecodable()
+		return
+	}
+	id, packets, err := s.cfg.Profile.ParseUpstream(payload)
+	if err != nil {
+		undecodable()
+		return
+	}
+	if !stream && q.ednsSize < ednsPayloadSize {
+		// The answer may be larger than the requester takes over UDP.
+		// Where TCP is served, a truncated answer makes it ask again
+		// there (RFC 7766 section 5); the query is not used until then.
+		// Otherwise the requester must use EDNS(0).
+		if s.cfg.Listener == nil {
+			answer(dnsmessage.RCodeFormatError, true)
+		} else if resp, err := buildTruncated(q); err == nil {
+			reply(resp)
+		}
+		return
+	}
+
+	s.sessions.touch(id, rec)
+	for _, p := range packets {
+		s.sessions.deliver(p, ClientAddr(id))
+	}
+
+	select {
+	case s.pending <- pendingResponse{q: q, reply: reply, id: id}:
+	default:
+		// Too many queries waiting: answer this one empty right away.
+		if resp, err := buildResponse(q, dnsmessage.RCodeSuccess, true, []byte{}); err == nil {
+			reply(resp)
+		}
+	}
+}
+
+// respondLoop answers tunnel queries, one at a time, filling each answer
+// with as many downstream packets for that client as fit. A query waits up
+// to ResponseDelay for its first packet, but a newer query cuts the wait
+// short, so the server always keeps answering.
+func (s *Server) respondLoop(ctx context.Context) {
+	var next *pendingResponse
+	for {
+		rec := next
+		next = nil
+		if rec == nil {
+			select {
+			case r := <-s.pending:
+				rec = &r
+			case <-ctx.Done():
+				return
+			}
+		}
+
+		payload, newer := s.collect(ctx, *rec)
+		next = newer
+		resp, err := buildResponse(rec.q, dnsmessage.RCodeSuccess, true, payload)
+		if err != nil {
+			s.cfg.Logger.Debug("building response failed", "err", err)
+			continue
+		}
+		rec.reply(resp)
+	}
+}
+
+// collect gathers downstream data for rec. It returns the payload and,
+// if one arrived while waiting, the next query to answer.
+func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pendingResponse) {
+	room, err := responseRoom(rec.q)
+	if err != nil {
+		return []byte{}, nil
+	}
+	cq := s.sessions.queue(rec.id)
+	payload := []byte{}
+	timer := time.NewTimer(s.cfg.ResponseDelay)
+	defer timer.Stop()
+
+	for {
+		p := cq.takeStash()
+		if p == nil {
+			select {
+			case p = <-cq.out:
+			default:
+				if len(payload) > 0 {
+					return payload, nil // only the first packet is waited for
+				}
+				select {
+				case p = <-cq.out:
+				case <-timer.C:
+					return payload, nil
+				case r := <-s.pending:
+					return payload, &r
+				case <-ctx.Done():
+					return payload, nil
+				}
+			}
+		}
+		size := s.cfg.Profile.FrameSize(len(p))
+		if len(payload)+size > room {
+			if len(payload) == 0 {
+				continue // can never fit; drop it
+			}
+			cq.stash = p
+			return payload, nil
+		}
+		payload = s.cfg.Profile.AppendFrame(payload, p)
+	}
+}
+
+func (s *Server) expireLoop(ctx context.Context) {
+	t := time.NewTicker(s.cfg.IdleTimeout / 4)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			s.sessions.expire(time.Now().Add(-s.cfg.IdleTimeout))
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// responseRoom is the payload capacity of a response to q, in records of
+// the type q asks for.
+func responseRoom(q query) (int, error) {
+	empty, err := buildResponse(q, dnsmessage.RCodeSuccess, true, nil)
+	if err != nil {
+		return 0, err
+	}
+	return Record(q.question.Type).capacity(ednsPayloadSize - len(empty)), nil
+}
+
+// downstreamMTU is the largest packet that fits in a response, in records
+// of type rec, to a query with the longest possible name.
+func downstreamMTU(p Profile, rec Record) (int, error) {
+	long := strings.Repeat("a", maxLabelLen)
+	name, err := dnsmessage.NewName(long + "." + long + "." + long + "." + long[:61] + ".")
+	if err != nil {
+		return 0, err
+	}
+	room, err := responseRoom(query{
+		question: dnsmessage.Question{Name: name, Type: dnsmessage.Type(rec), Class: dnsmessage.ClassINET},
+		optCount: 1,
+		ednsSize: ednsPayloadSize,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return room - (p.FrameSize(room) - room), nil
+}
+
+// ---------------------------------------------------------------------------
+
+// sessionConn is the server's net.PacketConn towards the session layer.
+type sessionConn struct {
+	in chan inbound
+
+	mu      sync.Mutex
+	clients map[ClientID]*clientQueue
+
+	readDeadline *deadline.Deadline
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+type inbound struct {
+	p    []byte
+	from ClientAddr
+}
+
+// clientQueue holds downstream packets for one client. stash is only
+// touched by the responder goroutine.
+type clientQueue struct {
+	out      chan []byte
+	stash    []byte
+	lastSeen time.Time
+	// record is the type of the client's latest query.
+	record Record
+}
+
+func (q *clientQueue) takeStash() []byte {
+	p := q.stash
+	q.stash = nil
+	return p
+}
+
+func newSessionConn() *sessionConn {
+	return &sessionConn{
+		in:           make(chan inbound, incomingQueueSize),
+		clients:      make(map[ClientID]*clientQueue),
+		readDeadline: deadline.New(),
+		closed:       make(chan struct{}),
+	}
+}
+
+func (c *sessionConn) queue(id ClientID) *clientQueue {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, ok := c.clients[id]
+	if !ok {
+		q = &clientQueue{out: make(chan []byte, queueSize), lastSeen: time.Now()}
+		c.clients[id] = q
+	}
+	return q
+}
+
+// touch notes that the client just sent a query asking for rec records.
+func (c *sessionConn) touch(id ClientID, rec Record) {
+	q := c.queue(id)
+	c.mu.Lock()
+	q.lastSeen = time.Now()
+	q.record = rec
+	c.mu.Unlock()
+}
+
+// record is the record type the client last asked for; TXT if it is not
+// known.
+func (c *sessionConn) record(id ClientID) Record {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if q, ok := c.clients[id]; ok && q.record != 0 {
+		return q.record
+	}
+	return RecordTXT
+}
+
+func (c *sessionConn) expire(before time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, q := range c.clients {
+		if q.lastSeen.Before(before) {
+			delete(c.clients, id)
+		}
+	}
+}
+
+func (c *sessionConn) deliver(p []byte, from ClientAddr) {
+	select {
+	case c.in <- inbound{p: append([]byte(nil), p...), from: from}:
+	default:
+	}
+}
+
+func (c *sessionConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case m := <-c.in:
+		return copy(p, m.p), m.from, nil
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	case <-c.readDeadline.Done():
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+}
+
+func (c *sessionConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	to, ok := addr.(ClientAddr)
+	if !ok {
+		return 0, errors.New("dnswire: address is not a ClientAddr")
+	}
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+	select {
+	case c.queue(ClientID(to)).out <- append([]byte(nil), p...):
+	default:
+	}
+	return len(p), nil
+}
+
+func (c *sessionConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *sessionConn) LocalAddr() net.Addr { return ClientAddr{} }
+
+func (c *sessionConn) SetDeadline(t time.Time) error {
+	c.readDeadline.Set(t)
+	return nil
+}
+
+func (c *sessionConn) SetReadDeadline(t time.Time) error {
+	c.readDeadline.Set(t)
+	return nil
+}
+
+func (c *sessionConn) SetWriteDeadline(time.Time) error { return nil }

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Command tunnelserver is the server side of a tunnel for the tests that
+// need one as a program of its own, in a network of its own. It is the
+// core's server package with a main and nothing more. The server people
+// run is novra-server, which has a repository of its own
+// (github.com/iprodev/novraserver).
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/iprodev/novracore/server"
+)
+
+func main() {
+	zone := flag.String("zone", "", "the tunnel's zone")
+	key := flag.String("key", "", "the file that holds the private key")
+	listen := flag.String("listen", ":53", "the address to answer DNS on")
+	flag.Parse()
+
+	text, err := os.ReadFile(*key)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+		os.Exit(1)
+	}
+	private, err := server.ParseKey(strings.TrimSpace(string(text)))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err = server.Run(ctx, server.Config{
+		Zone:       *zone,
+		Listen:     *listen,
+		PrivateKey: private,
+		// The tests' destinations are on private addresses.
+		Policy: server.Policy{AllowPrivate: true},
+		Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	})
+	if err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+		os.Exit(1)
+	}
+}

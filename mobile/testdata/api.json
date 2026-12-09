@@ -1,0 +1,133 @@
+{
+  "engine.connect": null,
+  "engine.disconnect": null,
+  "engine.status, connected": {
+    "blocked": 0,
+    "bytes_received": 5242880,
+    "bytes_sent": 1536,
+    "chain": "fake-a \u003e direct",
+    "direct": 0,
+    "name": "Home",
+    "network": "192.0.2.0/24",
+    "profile": "home",
+    "since": "2026-01-02T03:04:05Z",
+    "state": "connected",
+    "streams_failed": 0,
+    "streams_opened": 3,
+    "tun": "novra0",
+    "version": "novra v0.0.0"
+  },
+  "engine.status, new": {
+    "blocked": 0,
+    "bytes_received": 5242880,
+    "bytes_sent": 1536,
+    "direct": 0,
+    "since": "2026-01-02T03:04:05Z",
+    "state": "idle",
+    "streams_failed": 0,
+    "streams_opened": 3,
+    "version": "novra v0.0.0"
+  },
+  "error, no such profile": {
+    "code": 1,
+    "message": "store: no such profile: \"missing\""
+  },
+  "event, connected": {
+    "status": {
+      "blocked": 0,
+      "bytes_received": 5242880,
+      "bytes_sent": 1536,
+      "chain": "fake-a \u003e direct",
+      "direct": 0,
+      "name": "Home",
+      "network": "192.0.2.0/24",
+      "profile": "home",
+      "since": "2026-01-02T03:04:05Z",
+      "state": "connected",
+      "streams_failed": 0,
+      "streams_opened": 3,
+      "tun": "novra0"
+    }
+  },
+  "event, log": {
+    "log": {
+      "chain": "fake-a \u003e direct",
+      "level": "INFO",
+      "msg": "connected",
+      "profile": "Home",
+      "time": "2026-01-02T03:04:05.678Z",
+      "tun": "novra0"
+    }
+  },
+  "profiles.delete": null,
+  "profiles.import": {
+    "id": "home",
+    "name": "Home"
+  },
+  "profiles.link": {
+    "link": "novra://a-link"
+  },
+  "profiles.list": [
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home",
+      "name": "Home"
+    }
+  ],
+  "profiles.list, none": [],
+  "settings.get": {
+    "connect_on_start": "home",
+    "health": {
+      "interval_s": 60,
+      "targets": [
+        "health.test:443"
+      ]
+    },
+    "reconnect": {
+      "give_up_after_s": 0
+    },
+    "routing": {
+      "direct": [
+        "iran"
+      ]
+    },
+    "schema": 1,
+    "socks5": {
+      "listen": "off"
+    },
+    "tun": {
+      "dns": [
+        "tcp://198.51.100.99"
+      ],
+      "enabled": true
+    }
+  },
+  "settings.get, new": {
+    "health": {
+      "interval_s": 60,
+      "targets": [
+        "1.1.1.1:443",
+        "8.8.8.8:443"
+      ]
+    },
+    "reconnect": {
+      "give_up_after_s": 0
+    },
+    "routing": {},
+    "schema": 1,
+    "socks5": {
+      "listen": "off"
+    },
+    "tun": {
+      "dns": [
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query"
+      ],
+      "enabled": true
+    }
+  },
+  "settings.put": null
+}

@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package transport
+
+import (
+	"context"
+	"io"
+	"net"
+	"testing"
+	"time"
+)
+
+// tcpPair returns the two ends of a loopback TCP connection, which supports
+// half-close.
+func tcpPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, <-accepted
+}
+
+func TestJoinCopiesBothWaysAndHalfCloses(t *testing.T) {
+	clientApp, clientSide := tcpPair(t)
+	serverSide, serverApp := tcpPair(t)
+
+	done := make(chan error, 1)
+	go func() { done <- Join(context.Background(), clientSide, serverSide) }()
+
+	if _, err := clientApp.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	clientApp.(*net.TCPConn).CloseWrite()
+
+	got, err := io.ReadAll(serverApp)
+	if err != nil || string(got) != "request" {
+		t.Fatalf("server read %q, %v", got, err)
+	}
+	// The client half-closed; the server can still answer.
+	if _, err := serverApp.Write([]byte("response")); err != nil {
+		t.Fatal(err)
+	}
+	serverApp.Close()
+
+	got, err = io.ReadAll(clientApp)
+	if err != nil || string(got) != "response" {
+		t.Fatalf("client read %q, %v", got, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+}
+
+// stream is a connection that cannot be half closed, as a stream inside a
+// tunnel is.
+type stream struct{ net.Conn }
+
+// A program that sends its request and says at once that it has no more
+// to send still gets its answer, when the answering side is a stream that
+// cannot be told so.
+func TestJoinKeepsTheAnswerWhenTheAskingSideFinishesFirst(t *testing.T) {
+	clientApp, clientSide := tcpPair(t)
+	serverSide, serverApp := tcpPair(t)
+
+	done := make(chan error, 1)
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute) }()
+
+	if _, err := clientApp.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	clientApp.(*net.TCPConn).CloseWrite()
+
+	got := make([]byte, len("request"))
+	if _, err := io.ReadFull(serverApp, got); err != nil || string(got) != "request" {
+		t.Fatalf("server read %q, %v", got, err)
+	}
+	// Long enough for the client's end of sending to have been seen.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := serverApp.Write([]byte("response")); err != nil {
+		t.Fatal(err)
+	}
+	serverApp.Close()
+
+	answer, err := io.ReadAll(clientApp)
+	if err != nil || string(answer) != "response" {
+		t.Fatalf("client read %q, %v", answer, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+}
+
+// An answer that keeps coming is waited for, however long it takes; one
+// that has stopped is given up on.
+func TestJoinGivesUpOnAnAnswerThatWentSilent(t *testing.T) {
+	clientApp, clientSide := tcpPair(t)
+	serverSide, serverApp := tcpPair(t)
+	defer serverApp.Close()
+
+	const quiet = 300 * time.Millisecond
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet) }()
+
+	clientApp.Write([]byte("request"))
+	clientApp.(*net.TCPConn).CloseWrite()
+
+	// Six parts, each within the time allowed, together twice as long.
+	go func() {
+		for range 6 {
+			time.Sleep(quiet / 3)
+			serverApp.Write([]byte("part "))
+		}
+	}()
+	answer, err := io.ReadAll(clientApp)
+	if err != nil || string(answer) != "part part part part part part " {
+		t.Fatalf("client read %q, %v", answer, err)
+	}
+	if took := time.Since(start); took < 3*quiet || took > 10*quiet {
+		t.Fatalf("given up on after %v, with %v of silence allowed", took, quiet)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Join did not return")
+	}
+}
+
+// When the answering side has finished and the asking side is a stream
+// that cannot be told so, the stream is ended: it is how the far end
+// learns that the answer is complete.
+func TestJoinEndsAStreamWhenItsAnswerIsComplete(t *testing.T) {
+	clientApp, clientSide := tcpPair(t)
+	serverSide, serverApp := tcpPair(t)
+
+	done := make(chan error, 1)
+	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute) }()
+
+	serverApp.Write([]byte("response"))
+	serverApp.(*net.TCPConn).CloseWrite()
+
+	answer, err := io.ReadAll(clientApp)
+	if err != nil || string(answer) != "response" {
+		t.Fatalf("client read %q, %v", answer, err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Join: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Join did not return")
+	}
+	serverApp.Close()
+}
+
+func TestJoinStopsOnCancel(t *testing.T) {
+	a, _ := net.Pipe()
+	b, _ := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Join(ctx, a, b) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Join did not return after cancel")
+	}
+}

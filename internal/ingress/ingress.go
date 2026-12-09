@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package ingress takes IP packets from a tunnel device and turns them
+// into what the rest of the engine carries: streams and datagrams, each
+// with the destination the application asked for.
+//
+// A user-space TCP/IP stack stands behind the device and answers for
+// every destination. A connection an application opens is completed here
+// and joined to a stream the engine dials; a flow of datagrams is joined
+// to a socket the engine opens; and a DNS query, whomever it was sent to,
+// is answered by the engine's resolver, so that no name is asked of the
+// network the tunnel is there to keep them from.
+package ingress
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/router"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// A Device is where the packets come from and go to: a TUN device of the
+// system's, or whatever stands in for one.
+type Device interface {
+	// ReadPacket waits for the next IP packet an application sent and
+	// copies it into p, which has room for the MTU.
+	ReadPacket(p []byte) (int, error)
+	// WritePacket sends an IP packet to the application it is for.
+	WritePacket(p []byte) error
+	// MTU returns the size of the largest packet the device carries.
+	MTU() int
+	// Close makes ReadPacket return.
+	Close() error
+}
+
+// A Dialer reaches the destinations applications ask for.
+type Dialer interface {
+	// Names reports whether the name an application wants could change
+	// what happens to a connection that is known by its address. Where
+	// it could, the name is looked for in what the application sends
+	// first.
+	Names() bool
+	// DialStream opens a stream to dst, which the application may have
+	// named: name is empty where it did not, or was not asked.
+	DialStream(ctx context.Context, dst transport.Address, name string) (net.Conn, error)
+	// DialPacket opens a datagram socket towards dst.
+	DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error)
+}
+
+// A Resolver answers DNS queries. It returns nil for what gets no answer.
+type Resolver interface {
+	Exchange(ctx context.Context, query []byte, udp bool) []byte
+}
+
+const (
+	// dialTime is how long reaching a destination may take.
+	dialTime = 20 * time.Second
+	// sniffTime is how long an application has to say whom it wants
+	// before it is taken to be waiting for the other side to speak
+	// first. A browser sends its first bytes with the connection made.
+	sniffTime = 300 * time.Millisecond
+	// flowIdle is how long a flow of datagrams lives without one, and
+	// dnsIdle how long a DNS connection or flow does.
+	flowIdle = 2 * time.Minute
+	dnsIdle  = 30 * time.Second
+	// dnsTime is how long one query may take.
+	dnsTime = 12 * time.Second
+	// maxFlows is how many flows of datagrams there may be at once.
+	maxFlows = 2048
+	// maxDatagram is the largest datagram carried.
+	maxDatagram = 65535
+)
+
+// serverFirst are the ports on which the side that was called speaks
+// first: mail, file transfer and remote shells. An application there sends
+// nothing to find a name in, and is not made to wait.
+var serverFirst = map[uint16]bool{21: true, 22: true, 25: true, 110: true, 143: true, 587: true}
+
+// Ingress carries what applications send into a device.
+type Ingress struct {
+	dev      Device
+	dial     Dialer
+	resolver Resolver
+	log      *slog.Logger
+	gateway  *netstack.Gateway
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	once   sync.Once
+	flows  atomic.Int32
+}
+
+// Start begins carrying what arrives on dev. A nil resolver leaves DNS
+// queries to go where they were sent, like other datagrams.
+func Start(dev Device, dial Dialer, resolver Resolver, log *slog.Logger) (*Ingress, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log}
+	in.ctx, in.cancel = context.WithCancel(context.Background())
+	gateway, err := netstack.NewGateway(dev.MTU(), in)
+	if err != nil {
+		in.cancel()
+		return nil, err
+	}
+	in.gateway = gateway
+	go func() {
+		buf := make([]byte, dev.MTU())
+		for {
+			n, err := dev.ReadPacket(buf)
+			if err != nil {
+				if in.ctx.Err() == nil {
+					log.Warn("the tunnel device stopped", "err", err)
+				}
+				return
+			}
+			gateway.WritePacket(buf[:n])
+		}
+	}()
+	go func() {
+		buf := make([]byte, dev.MTU())
+		for {
+			n, err := gateway.ReadPacket(buf)
+			if err != nil {
+				return
+			}
+			if err := dev.WritePacket(buf[:n]); err != nil && in.ctx.Err() == nil && !errors.Is(err, os.ErrClosed) {
+				log.Debug("a packet was not written to the tunnel device", "err", err)
+			}
+		}
+	}()
+	return in, nil
+}
+
+// Close stops the ingress and closes its device. Everything in flight
+// ends.
+func (in *Ingress) Close() error {
+	var err error
+	in.once.Do(func() {
+		in.cancel()
+		err = in.dev.Close()
+		in.gateway.Close()
+	})
+	return err
+}
+
+// Stream implements netstack.Handler: a connection an application opened.
+func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), refuse func()) {
+	if in.resolver != nil && flow.Dst.Port() == 53 {
+		conn, err := accept()
+		if err != nil {
+			return
+		}
+		in.dnsStream(conn)
+		return
+	}
+	dst := transport.AddressFromAddrPort(flow.Dst)
+	ctx, cancel := context.WithTimeout(in.ctx, dialTime)
+	// The time is for reaching the destination; what is carried after
+	// takes as long as it takes.
+	defer cancel()
+
+	if !in.dial.Names() || serverFirst[flow.Dst.Port()] {
+		// Nothing to wait for: the destination is reached first, and
+		// the application is told what came of it, as by the
+		// destination itself.
+		upstream, err := in.dial.DialStream(ctx, dst, "")
+		if err != nil {
+			in.log.Debug("a destination was not reached", "dst", dst.String(), "err", err)
+			refuse()
+			return
+		}
+		conn, err := accept()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		cancel()
+		transport.Join(in.ctx, conn, upstream)
+		return
+	}
+
+	// The connection is taken, and what the application sends first is
+	// read for the name it wants.
+	conn, err := accept()
+	if err != nil {
+		return
+	}
+	first, name := sniff(conn)
+	upstream, err := in.dial.DialStream(ctx, dst, name)
+	if err != nil {
+		in.log.Debug("a destination was not reached", "dst", dst.String(), "name", name, "err", err)
+		conn.Close()
+		return
+	}
+	if len(first) > 0 {
+		if _, err := upstream.Write(first); err != nil {
+			conn.Close()
+			upstream.Close()
+			return
+		}
+	}
+	cancel()
+	transport.Join(in.ctx, conn, upstream)
+}
+
+// sniff reads what an application sends first, until the name it wants is
+// found, no name can be in it, or the application has sent nothing more
+// for a while. It returns what was read, which has to be sent on.
+func sniff(conn net.Conn) (first []byte, name string) {
+	buf := make([]byte, 0, 2048)
+	deadline := time.Now().Add(sniffTime)
+	defer conn.SetReadDeadline(time.Time{})
+	for {
+		conn.SetReadDeadline(deadline)
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, err := conn.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if n > 0 {
+			var more bool
+			if name, more = router.Name(buf); !more {
+				return buf, name
+			}
+		}
+		if err != nil || len(buf) >= router.SniffLimit+16384 {
+			return buf, ""
+		}
+	}
+}
+
+// dnsStream answers the queries of a DNS connection: each with two bytes
+// of length before it, as are the answers.
+func (in *Ingress) dnsStream(conn net.Conn) {
+	defer conn.Close()
+	var write sync.Mutex
+	for {
+		conn.SetReadDeadline(time.Now().Add(dnsIdle))
+		var size [2]byte
+		if _, err := io.ReadFull(conn, size[:]); err != nil {
+			return
+		}
+		query := make([]byte, binary.BigEndian.Uint16(size[:]))
+		if _, err := io.ReadFull(conn, query); err != nil {
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(in.ctx, dnsTime)
+			defer cancel()
+			response := in.resolver.Exchange(ctx, query, false)
+			if response == nil || len(response) > maxDatagram {
+				return
+			}
+			framed := make([]byte, 2+len(response))
+			binary.BigEndian.PutUint16(framed, uint16(len(response)))
+			copy(framed[2:], response)
+			write.Lock()
+			defer write.Unlock()
+			conn.SetWriteDeadline(time.Now().Add(dnsIdle))
+			conn.Write(framed)
+		}()
+	}
+}
+
+// Datagrams implements netstack.Handler: the first datagram of a flow.
+func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
+	defer conn.Close()
+	if in.flows.Add(1) > maxFlows {
+		in.flows.Add(-1)
+		return
+	}
+	defer in.flows.Add(-1)
+
+	if in.resolver != nil && flow.Dst.Port() == 53 {
+		in.dnsFlow(conn)
+		return
+	}
+	dst := transport.AddressFromAddrPort(flow.Dst)
+	ctx, cancel := context.WithTimeout(in.ctx, dialTime)
+	upstream, err := in.dial.DialPacket(ctx, dst)
+	cancel()
+	if err != nil {
+		in.log.Debug("a destination was not reached", "network", "udp", "dst", dst.String(), "err", err)
+		return
+	}
+	defer upstream.Close()
+	stop := context.AfterFunc(in.ctx, func() {
+		conn.Close()
+		upstream.Close()
+	})
+	defer stop()
+
+	// A flow lives while datagrams pass, either way. Each direction
+	// pushes the other's deadline along with its own.
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	alive := func() bool { return time.Since(time.Unix(0, last.Load())) < flowIdle }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, maxDatagram)
+		for {
+			upstream.SetReadDeadline(time.Now().Add(flowIdle))
+			n, _, err := upstream.ReadFrom(buf)
+			if err != nil {
+				if isTimeout(err) && alive() {
+					continue
+				}
+				conn.Close()
+				return
+			}
+			last.Store(time.Now().UnixNano())
+			if _, err := conn.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+	}()
+	buf := make([]byte, maxDatagram)
+	for {
+		conn.SetReadDeadline(time.Now().Add(flowIdle))
+		n, err := conn.Read(buf)
+		if err != nil {
+			if isTimeout(err) && alive() {
+				continue
+			}
+			break
+		}
+		last.Store(time.Now().UnixNano())
+		if _, err := upstream.WriteTo(buf[:n], nil); err != nil {
+			break
+		}
+	}
+	upstream.Close()
+	<-done
+}
+
+// dnsFlow answers the queries of a flow of DNS datagrams.
+func (in *Ingress) dnsFlow(conn net.Conn) {
+	buf := make([]byte, maxDatagram)
+	for {
+		conn.SetReadDeadline(time.Now().Add(dnsIdle))
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		query := append([]byte(nil), buf[:n]...)
+		go func() {
+			ctx, cancel := context.WithTimeout(in.ctx, dnsTime)
+			defer cancel()
+			if response := in.resolver.Exchange(ctx, query, true); response != nil {
+				conn.Write(response)
+			}
+		}()
+	}
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
+}

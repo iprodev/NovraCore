@@ -1,0 +1,161 @@
+name: release
+
+# A release is cut from the Actions tab or the REST API (workflow_dispatch).
+# The core is checked and its programs are built by their own workflows,
+# called from here with the release's version. Only when both have succeeded
+# is the tag made and the release published, so a run that fails leaves
+# nothing behind. Pushing a tag by hand also works.
+#
+# The tag is also the version of the Go module the server and the apps are
+# built on, and a module's version cannot be changed once it has been
+# fetched: a version is released once.
+#
+# With dry_run everything is built and nothing is tagged or published.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to increase when no exact version is given
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Exact version, e.g. v0.2.0 (empty = bump the latest)
+        default: ""
+      dry_run:
+        description: Build everything, tag and publish nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump }}
+          EXACT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ -n "$EXACT" ]; then
+            tag="$EXACT"
+            [[ "$tag" == v* ]] || tag="v$tag"
+          else
+            last=$(git tag -l 'v*.*.*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+            IFS=. read -r major minor patch <<<"${last:-v0.0.0}"
+            major=${major#v}
+            case "$BUMP" in
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              *)     patch=$((patch + 1)) ;;
+            esac
+            tag="v$major.$minor.$patch"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "not a semantic version: $tag" >&2
+            exit 1
+          fi
+          if [ "$EVENT" != push ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "tag $tag already exists" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "the version: $tag"
+
+  check:
+    needs: version
+    uses: ./.github/workflows/check.yml
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.tag }}
+
+  publish:
+    needs: [version, check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: what the workflows built
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: all of it is there
+        run: |
+          set -euo pipefail
+          cd dist
+          count() { find . -maxdepth 1 -type f -name "$1" | wc -l; }
+          clients=$(count 'novra-*')
+          services=$(count 'novrad-*')
+          all=$(count '*')
+          echo "novra: $clients, novrad: $services, files: $all"
+          if [ "$clients" != 10 ] || [ "$services" != 10 ] || [ "$all" != 20 ]; then
+            ls -l
+            echo "a release has 10 of each program" >&2
+            exit 1
+          fi
+          # The programs came through an artifact, which keeps no modes.
+          chmod +x novra-* novrad-*
+          ./novra-linux-amd64 version
+          ./novrad-linux-amd64 version
+          ./novra-linux-amd64 version | grep -q "^novra $TAG " || { echo "the programs do not say they are $TAG" >&2; exit 1; }
+      - name: checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > sha256sums.txt
+          cat sha256sums.txt
+      - name: notes
+        run: |
+          set -euo pipefail
+          {
+            echo "The command line client \`novra\` and its service \`novrad\`, for each kind of machine. The Go module \`github.com/iprodev/novracore\` at this version is what [NovraServer](https://github.com/iprodev/NovraServer) and [the app](https://github.com/iprodev/Novra) are built on."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # The tag is made now, when everything it names exists.
+          if [ "$EVENT" != push ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "$TAG"
+            git push origin "$TAG"
+          fi
+          flags=(--verify-tag --generate-notes --notes-file "$RUNNER_TEMP/notes.md" --title "Novra Core $TAG")
+          # Tags like v0.2.0-rc1 are pre-releases; plain versions become
+          # "latest", so releases/latest/download/<file> links keep working.
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" dist/* "${flags[@]}"
+      - name: nothing was published
+        if: ${{ inputs.dry_run }}
+        run: echo "A dry run - $TAG was built and checked, and nothing was tagged or published."

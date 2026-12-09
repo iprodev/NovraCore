@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package router
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net/netip"
+	"strings"
+)
+
+// SniffLimit is how much of what an application sends first is worth
+// looking at for a name. A TLS ClientHello with post-quantum key shares
+// has under two thousand bytes; the headers of an HTTP request seldom have
+// more than a few thousand.
+const SniffLimit = 8192
+
+// Name looks in the first bytes an application sent for the name of the
+// host it wants: the server name of a TLS ClientHello, or the Host of an
+// HTTP request. more reports that no name was found yet and that the bytes
+// could still hold one once more of them are there; it is false once a
+// name was found, or once the bytes are neither.
+//
+// The name found is the one the application says in the clear. With
+// Encrypted ClientHello that is the name of the service that hides the
+// real one, not the real one.
+func Name(first []byte) (name string, more bool) {
+	if len(first) == 0 {
+		return "", true
+	}
+	if first[0] == 22 {
+		return tlsName(first)
+	}
+	return httpName(first)
+}
+
+// tlsName reads the server name from a ClientHello, which may be spread
+// over several records.
+func tlsName(b []byte) (string, bool) {
+	var hello []byte
+	want := -1 // the length of the ClientHello with its header, once that was read
+	// short is what is said when the bytes end before the ClientHello
+	// does: the name may be in the part that is there already.
+	short := func() (string, bool) {
+		if len(hello) > 4 {
+			if name := helloName(hello[4:]); name != "" {
+				return name, false
+			}
+		}
+		return "", len(hello)+len(b) < SniffLimit
+	}
+	for {
+		if len(b) < 5 {
+			return short()
+		}
+		if b[0] != 22 || b[1] != 3 {
+			return "", false
+		}
+		size := int(binary.BigEndian.Uint16(b[3:5]))
+		if size == 0 || size > 16384+256 {
+			return "", false
+		}
+		record := b[5:]
+		whole := len(record) >= size
+		if whole {
+			record = record[:size]
+		}
+		hello = append(hello, record...)
+		if want < 0 && len(hello) >= 4 {
+			if hello[0] != 1 {
+				return "", false // a handshake message, but not a ClientHello
+			}
+			want = 4 + (int(hello[1])<<16 | int(hello[2])<<8 | int(hello[3]))
+		}
+		if want >= 0 && len(hello) >= want {
+			return helloName(hello[4:want]), false
+		}
+		if !whole {
+			b = nil
+			return short()
+		}
+		b = b[5+size:]
+	}
+}
+
+// helloName reads the server name from the body of a ClientHello, or from
+// as much of one as is there.
+func helloName(b []byte) string {
+	// Version and random.
+	if len(b) < 34 {
+		return ""
+	}
+	b = b[34:]
+	// Session ID, cipher suites, compression methods.
+	for _, width := range []int{1, 2, 1} {
+		if len(b) < width {
+			return ""
+		}
+		size := int(b[0])
+		if width == 2 {
+			size = int(binary.BigEndian.Uint16(b))
+		}
+		if len(b) < width+size {
+			return ""
+		}
+		b = b[width+size:]
+	}
+	if len(b) < 2 {
+		return ""
+	}
+	// The extensions; their total length is not needed, and the last
+	// may be cut short.
+	b = b[2:]
+	for len(b) >= 4 {
+		kind := binary.BigEndian.Uint16(b)
+		size := int(binary.BigEndian.Uint16(b[2:]))
+		b = b[4:]
+		if len(b) < size {
+			return ""
+		}
+		if kind != 0 {
+			b = b[size:]
+			continue
+		}
+		// server_name: a list, of which only host names are defined.
+		ext := b[:size]
+		if len(ext) < 2 {
+			return ""
+		}
+		ext = ext[2:]
+		for len(ext) >= 3 {
+			nameType := ext[0]
+			n := int(binary.BigEndian.Uint16(ext[1:]))
+			ext = ext[3:]
+			if len(ext) < n {
+				return ""
+			}
+			if nameType == 0 {
+				return hostName(string(ext[:n]))
+			}
+			ext = ext[n:]
+		}
+		return ""
+	}
+	return ""
+}
+
+// methods are the requests an HTTP/1 client begins with.
+var methods = [][]byte{
+	[]byte("GET "), []byte("POST "), []byte("HEAD "), []byte("PUT "), []byte("DELETE "),
+	[]byte("OPTIONS "), []byte("PATCH "), []byte("CONNECT "), []byte("TRACE "),
+}
+
+// httpName reads the Host header of an HTTP/1 request.
+func httpName(b []byte) (string, bool) {
+	isRequest := false
+	for _, method := range methods {
+		if bytes.HasPrefix(b, method) {
+			isRequest = true
+			break
+		}
+		if len(b) < len(method) && bytes.HasPrefix(method, b) {
+			return "", true // the beginning of a method so far
+		}
+	}
+	if !isRequest {
+		return "", false
+	}
+	head, _, complete := bytes.Cut(b, []byte("\r\n\r\n"))
+	lines := bytes.Split(head, []byte("\r\n"))
+	if !complete {
+		// The last line may be cut short.
+		lines = lines[:len(lines)-1]
+	}
+	for _, line := range lines[min(1, len(lines)):] {
+		key, value, ok := bytes.Cut(line, []byte(":"))
+		if ok && strings.EqualFold(string(bytes.TrimSpace(key)), "host") {
+			return hostName(string(bytes.TrimSpace(value))), false
+		}
+	}
+	return "", !complete && len(b) < SniffLimit
+}
+
+// hostName brings what an application named into the form names are
+// compared in, and returns nothing for what is not a name: an address, or
+// bytes no name is made of.
+func hostName(s string) string {
+	if strings.HasPrefix(s, "[") {
+		return "" // an IPv6 address
+	}
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		s = s[:i] // a port
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return ""
+	}
+	if strings.HasPrefix(s, ".") || strings.HasPrefix(s, "*") {
+		return ""
+	}
+	name, err := cleanName(s)
+	if err != nil {
+		return ""
+	}
+	return name
+}

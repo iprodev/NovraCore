@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package tundns answers the DNS queries applications send into a tunnel
+// device.
+//
+// With a tunnel device up, a name must not be asked of the network the
+// device is hiding from: the network would see every name, and may answer
+// falsely. The ingress therefore takes every DNS query, whomever it was
+// sent to, and brings it here. A name is asked through the tunnel, at
+// resolvers reached like any other destination; unless the routing rules
+// send the name directly, in which case it is asked where a direct
+// connection would have asked, at the network's own resolvers, so that a
+// service inside the country gives the answer it gives inside the country
+// and is found even while there is no tunnel. A name the rules refuse does
+// not exist.
+//
+// Answers are remembered for as long as they say they may be, within
+// bounds, so that the tunnel is not asked twice.
+package tundns
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// An Action is what the routing rules make of a name.
+type Action int
+
+const (
+	// Tunnel asks through the tunnel.
+	Tunnel Action = iota
+	// Direct asks the network's own resolvers.
+	Direct
+	// Block answers that there is no such name.
+	Block
+)
+
+// An Exchanger asks one resolver. The clients of the carrier package are
+// exchangers.
+type Exchanger interface {
+	Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error)
+}
+
+// Config is what a Resolver is made of.
+type Config struct {
+	// Tunnel are the resolvers reached through the tunnel, asked in
+	// order until one answers.
+	Tunnel []Exchanger
+	// Local are the network's own resolvers, for names the rules send
+	// directly. With none, such names are asked through the tunnel.
+	Local []Exchanger
+	// Route says what the routing rules make of a name, given in lower
+	// case without a dot at its end. Nil, every name goes through the
+	// tunnel.
+	Route func(name string) Action
+	// Logger gets a line at debug level for each query that failed.
+	Logger *slog.Logger
+}
+
+const (
+	// attemptTime is how long one resolver has to answer before the
+	// next is asked, and queryTime how long a query may take in all.
+	attemptTime = 4 * time.Second
+	queryTime   = 10 * time.Second
+	// Answers are kept for as long as their records allow, within
+	// these bounds; an answer without records, for negativeTime.
+	minKeep      = 5 * time.Second
+	maxKeep      = 5 * time.Minute
+	negativeTime = 30 * time.Second
+	// cacheSize is how many answers are kept.
+	cacheSize = 4096
+	// MaxUDP is the largest answer sent in one datagram, whatever the
+	// application says it can take: larger ones are fragmented on some
+	// paths and lost.
+	MaxUDP = 1232
+)
+
+// Resolver answers queries. It may be asked from many goroutines.
+type Resolver struct {
+	cfg Config
+	log *slog.Logger
+
+	mu       sync.Mutex
+	cache    map[key]entry
+	inflight map[key]*call
+}
+
+type key struct {
+	name  string
+	typ   dnsmessage.Type
+	class dnsmessage.Class
+	// do is the DNSSEC OK bit of the query: answers with and without
+	// signatures are different answers.
+	do bool
+}
+
+type entry struct {
+	response []byte
+	until    time.Time
+}
+
+// call is a question being asked, which others with the same question wait
+// for.
+type call struct {
+	done     chan struct{}
+	response []byte
+}
+
+// New returns a resolver.
+func New(cfg Config) *Resolver {
+	r := &Resolver{cfg: cfg, log: cfg.Logger, cache: make(map[key]entry), inflight: make(map[key]*call)}
+	if r.log == nil {
+		r.log = slog.New(slog.DiscardHandler)
+	}
+	return r
+}
+
+// question is what a query asks, and what the answer may be.
+type question struct {
+	id    uint16
+	key   key
+	rd    bool
+	limit int // the largest answer the application takes over UDP
+	head  []byte
+}
+
+// parse reads a query. It returns false for what cannot be answered at
+// all: something that is not a query, or too short to answer to.
+func parse(query []byte) (question, dnsmessage.RCode, bool) {
+	var p dnsmessage.Parser
+	h, err := p.Start(query)
+	if err != nil || h.Response {
+		return question{}, 0, false
+	}
+	q := question{id: h.ID, rd: h.RecursionDesired, limit: 512}
+	if h.OpCode != 0 {
+		return q, dnsmessage.RCodeNotImplemented, true
+	}
+	asked, err := p.Question()
+	if err != nil {
+		return q, dnsmessage.RCodeFormatError, true
+	}
+	if _, err := p.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return q, dnsmessage.RCodeFormatError, true // more than one question
+	}
+	q.key = key{name: strings.TrimSuffix(strings.ToLower(asked.Name.String()), "."), typ: asked.Type, class: asked.Class}
+	// The question as it was asked, to answer with.
+	if b := dnsmessage.NewBuilder(nil, dnsmessage.Header{}); true {
+		b.EnableCompression()
+		if b.StartQuestions() == nil && b.Question(asked) == nil {
+			if msg, err := b.Finish(); err == nil {
+				q.head = msg[12:]
+			}
+		}
+	}
+	// The size the application takes, and whether it wants signatures,
+	// are in the OPT record of the additional section.
+	if p.SkipAllAnswers() == nil && p.SkipAllAuthorities() == nil {
+		for {
+			rh, err := p.AdditionalHeader()
+			if err != nil {
+				break
+			}
+			if rh.Type == dnsmessage.TypeOPT {
+				if size := int(rh.Class); size > q.limit {
+					q.limit = size
+				}
+				q.key.do = rh.TTL&0x8000 != 0
+			}
+			if p.SkipAdditional() != nil {
+				break
+			}
+		}
+	}
+	if q.limit > MaxUDP {
+		q.limit = MaxUDP
+	}
+	return q, dnsmessage.RCodeSuccess, true
+}
+
+// Exchange answers a query. Over UDP the answer is cut to what one
+// datagram may hold, and says that it was cut; the application then asks
+// again over TCP. It returns nil for what is not a query: nothing is
+// answered to that.
+func (r *Resolver) Exchange(ctx context.Context, query []byte, udp bool) []byte {
+	q, rcode, ok := parse(query)
+	if !ok {
+		return nil
+	}
+	if rcode != dnsmessage.RCodeSuccess {
+		return q.empty(rcode)
+	}
+	action := Tunnel
+	if r.cfg.Route != nil {
+		action = r.cfg.Route(q.key.name)
+	}
+	if action == Block {
+		return q.empty(dnsmessage.RCodeNameError)
+	}
+	response := r.answer(ctx, q, query, action)
+	if response == nil {
+		return q.empty(dnsmessage.RCodeServerFailure)
+	}
+	response = q.own(response)
+	if udp && len(response) > q.limit {
+		return q.truncated(response)
+	}
+	return response
+}
+
+// answer returns the response to q from memory, from another caller who is
+// asking the same just now, or from the resolvers.
+func (r *Resolver) answer(ctx context.Context, q question, query []byte, action Action) []byte {
+	now := time.Now()
+	r.mu.Lock()
+	if e, ok := r.cache[q.key]; ok && now.Before(e.until) {
+		r.mu.Unlock()
+		return e.response
+	}
+	if c, ok := r.inflight[q.key]; ok {
+		r.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.response
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	c := &call{done: make(chan struct{})}
+	r.inflight[q.key] = c
+	r.mu.Unlock()
+
+	// The asking goes on when this caller gives up: others may be
+	// waiting for it, and the answer is worth keeping.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), queryTime)
+		defer cancel()
+		response := r.ask(ctx, q, query, action)
+		r.mu.Lock()
+		delete(r.inflight, q.key)
+		if keep := keepFor(response); response != nil && keep > 0 {
+			if len(r.cache) >= cacheSize {
+				r.evict(time.Now())
+			}
+			r.cache[q.key] = entry{response: response, until: time.Now().Add(keep)}
+		}
+		c.response = response
+		r.mu.Unlock()
+		close(c.done)
+	}()
+	select {
+	case <-c.done:
+		return c.response
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// evict makes room: what is out of date goes, and if that is not enough,
+// an arbitrary quarter. Called with the lock held.
+func (r *Resolver) evict(now time.Time) {
+	for k, e := range r.cache {
+		if !now.Before(e.until) {
+			delete(r.cache, k)
+		}
+	}
+	if len(r.cache) < cacheSize {
+		return
+	}
+	n := 0
+	for k := range r.cache {
+		delete(r.cache, k)
+		if n++; n >= cacheSize/4 {
+			return
+		}
+	}
+}
+
+// ask asks the resolvers the action names, in order, until one answers.
+func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Action) []byte {
+	resolvers, where := r.cfg.Tunnel, "tunnel"
+	if action == Direct && len(r.cfg.Local) > 0 {
+		resolvers, where = r.cfg.Local, "local"
+	}
+	var last error = errors.New("no resolvers")
+	for _, resolver := range resolvers {
+		if ctx.Err() != nil {
+			break
+		}
+		attempt, cancel := context.WithTimeout(ctx, attemptTime)
+		response, _, err := resolver.Exchange(attempt, query)
+		cancel()
+		if err == nil && usable(response) {
+			return response
+		}
+		if err == nil {
+			err = errors.New("the resolver could not answer")
+		}
+		last = err
+	}
+	r.log.Debug("a name was not resolved", "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", last)
+	return nil
+}
+
+// usable reports whether a response is an answer: the name exists or it
+// does not. A resolver that failed or refused is not one, and the next is
+// asked.
+func usable(response []byte) bool {
+	var p dnsmessage.Parser
+	h, err := p.Start(response)
+	return err == nil && h.Response && (h.RCode == dnsmessage.RCodeSuccess || h.RCode == dnsmessage.RCodeNameError)
+}
+
+// keepFor returns how long a response may be remembered: as long as the
+// record that expires first, within bounds.
+func keepFor(response []byte) time.Duration {
+	var p dnsmessage.Parser
+	h, err := p.Start(response)
+	if err != nil || h.Truncated || p.SkipAllQuestions() != nil {
+		return 0
+	}
+	least, found := uint32(0), false
+	for {
+		rh, err := p.AnswerHeader()
+		if err != nil {
+			break
+		}
+		if !found || rh.TTL < least {
+			least, found = rh.TTL, true
+		}
+		if p.SkipAnswer() != nil {
+			return 0
+		}
+	}
+	if !found {
+		return negativeTime
+	}
+	keep := time.Duration(least) * time.Second
+	return min(max(keep, minKeep), maxKeep)
+}
+
+// own returns the response as the answer to this query: with its ID, and
+// with the question spelled as this query spelled it. A response may come
+// from memory or from someone else's asking, and some applications mix
+// capitals into a name and take only the answer that has them the same.
+// The name is the same but for its capitals, so its bytes take the same
+// room.
+func (q question) own(response []byte) []byte {
+	out := append([]byte(nil), response...)
+	out[0], out[1] = byte(q.id>>8), byte(q.id)
+	if len(out) >= 12+len(q.head) && out[4] == 0 && out[5] == 1 {
+		copy(out[12:], q.head)
+	}
+	return out
+}
+
+// empty returns a response without records: the header, with rcode, and
+// the question if it could be read.
+func (q question) empty(rcode dnsmessage.RCode) []byte {
+	out := make([]byte, 12, 12+len(q.head))
+	out[0], out[1] = byte(q.id>>8), byte(q.id)
+	out[2] = 0x80 // a response
+	if q.rd {
+		out[2] |= 0x01
+	}
+	out[3] = 0x80 | byte(rcode)&0x0f // recursion is available
+	if len(q.head) > 0 {
+		out[5] = 1
+		out = append(out, q.head...)
+	}
+	return out
+}
+
+// truncated returns the response cut down to its header and question, and
+// marked as cut.
+func (q question) truncated(response []byte) []byte {
+	out := q.empty(dnsmessage.RCode(response[3] & 0x0f))
+	out[2] |= 0x02
+	return out
+}

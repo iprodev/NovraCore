@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package control
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/provision"
+	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/warp"
+)
+
+// maxMessage is the longest line a peer may send: profiles are small, and
+// a peer that sends more is not one of ours.
+const maxMessage = 1 << 20
+
+// Server answers the control API for one engine and one store. Without an
+// engine it answers for the store alone: profiles and settings can be
+// looked after while no engine runs.
+type Server struct {
+	Engine *engine.Engine
+	Store  *store.Store
+	// Version is the program's, for engine.status.
+	Version string
+	Logger  *slog.Logger
+	// WARP is the API warp.register registers devices with; nil means
+	// Cloudflare's.
+	WARP *warp.Client
+}
+
+func (s *Server) logger() *slog.Logger {
+	if s.Logger == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return s.Logger
+}
+
+// Listen opens the control socket at path. A socket file that nobody
+// answers on is one a run that ended badly left behind, and is replaced;
+// one that is answered belongs to an engine that is running.
+func Listen(path string) (net.Listener, error) {
+	if len(path) > 100 {
+		return nil, fmt.Errorf("control: the socket's path has %d characters, more than a system takes (about 100): %s", len(path), path)
+	}
+	if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		conn.Close()
+		return nil, fmt.Errorf("control: an engine is already running on %s", path)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("control: %w", err)
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("control: %w", err)
+	}
+	// The directory is the owner's already; this is for one that is not.
+	if err := os.Chmod(path, 0o600); err != nil {
+		ln.Close()
+		return nil, fmt.Errorf("control: %w", err)
+	}
+	return ln, nil
+}
+
+// Serve answers connections until ctx is done or the listener fails, then
+// closes the listener and waits for the connections to end.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	if s.Logger == nil {
+		s.Logger = slog.New(slog.DiscardHandler)
+	}
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stop()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.serve(ctx, conn)
+		}()
+	}
+}
+
+// peer is one connection.
+type peer struct {
+	conn net.Conn
+	mu   sync.Mutex // serialises writes
+}
+
+func (p *peer) write(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err = p.conn.Write(append(raw, '\n'))
+	return err
+}
+
+func (s *Server) serve(ctx context.Context, conn net.Conn) {
+	// When this returns, in this order: the connection is closed, which
+	// ends a forwarder that is writing; the context is cancelled, which
+	// ends one that is waiting; and then the forwarder is waited for.
+	ctx, cancel := context.WithCancel(ctx)
+	var subscription sync.WaitGroup
+	defer subscription.Wait()
+	defer cancel()
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	p := &peer{conn: conn}
+	subscribed := false
+
+	lines := bufio.NewScanner(conn)
+	lines.Buffer(make([]byte, 0, 64<<10), maxMessage)
+	for lines.Scan() {
+		line := bytes.TrimSpace(lines.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var req request
+		if err := json.Unmarshal(line, &req); err != nil {
+			p.write(response{Version: "2.0", ID: json.RawMessage("null"), Error: &Error{Code: CodeParse, Message: "not JSON: " + err.Error()}})
+			continue
+		}
+		if req.Version != "2.0" || req.Method == "" {
+			id := req.ID
+			if id == nil {
+				id = json.RawMessage("null")
+			}
+			p.write(response{Version: "2.0", ID: id, Error: &Error{Code: CodeInvalidRequest, Message: "not a JSON-RPC 2.0 request"}})
+			continue
+		}
+		var result any
+		var err error
+		if req.Method == MethodSubscribe {
+			if !subscribed {
+				subscribed = true
+				// Subscribed before the answer goes out, so that
+				// nothing falls between the two; the answer is the
+				// state at that moment.
+				sub := s.Engine.Subscribe()
+				subscription.Add(1)
+				go func() {
+					defer subscription.Done()
+					defer sub.Cancel()
+					s.forward(ctx, p, sub)
+				}()
+			}
+			result = s.status()
+		} else {
+			result, err = s.call(ctx, req.Method, req.Params)
+		}
+		if req.ID == nil {
+			continue // a notification: no answer is wanted
+		}
+		resp := response{Version: "2.0", ID: req.ID, Result: result}
+		if err != nil {
+			resp.Result, resp.Error = nil, errorOf(err)
+		} else if result == nil {
+			resp.Result = struct{}{}
+		}
+		if p.write(resp) != nil {
+			return
+		}
+	}
+	if errors.Is(lines.Err(), bufio.ErrTooLong) {
+		p.write(response{Version: "2.0", ID: json.RawMessage("null"), Error: &Error{Code: CodeInvalidRequest, Message: "the message is too long"}})
+	}
+}
+
+// forward sends a subscription's updates to a peer as notifications.
+func (s *Server) forward(ctx context.Context, p *peer, sub *engine.Subscription) {
+	for {
+		select {
+		case u, ok := <-sub.C:
+			if !ok {
+				return
+			}
+			if p.write(struct {
+				Version string        `json:"jsonrpc"`
+				Method  string        `json:"method"`
+				Params  engine.Update `json:"params"`
+			}{"2.0", NotificationEvent, u}) != nil {
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Server) status() StatusResult {
+	return StatusResult{Status: s.Engine.Status(), Version: s.Version}
+}
+
+// errNoEngine is the answer to what needs an engine where there is none.
+var errNoEngine = &Error{Code: CodeStopped, Message: "no engine is running"}
+
+// Call runs one method in this process, with its parameters as JSON, and
+// returns its result. It is the API without the socket, for a program
+// that has the engine or the store in its own process.
+func (s *Server) Call(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	result, err := s.call(ctx, method, params)
+	if err != nil {
+		return nil, errorOf(err)
+	}
+	return result, nil
+}
+
+// decode reads a method's parameters, refusing fields it does not have.
+func decode(raw json.RawMessage, v any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return invalidParams("the parameters: %v", err)
+	}
+	return nil
+}
+
+// call runs one method.
+func (s *Server) call(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if s.Engine == nil {
+		switch method {
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck:
+			return nil, errNoEngine
+		}
+	}
+	switch method {
+	case MethodStatus:
+		return s.status(), nil
+
+	case MethodConnect:
+		var p ConnectParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		profile, err := s.Store.Profile(p.Profile)
+		if err != nil {
+			return nil, err
+		}
+		settings, err := s.Store.Settings()
+		if err != nil {
+			return nil, err
+		}
+		return nil, s.Engine.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: p.KeepTrying})
+
+	case MethodCheck:
+		s.Engine.Check()
+		return nil, nil
+
+	case MethodDisconnect:
+		err := s.Engine.Disconnect(ctx)
+		if errors.Is(err, engine.ErrInvalidTransition) && s.Engine.Status().State == engine.StateIdle {
+			// Asked to be down, and down: that is no failure.
+			err = nil
+		}
+		return nil, err
+
+	case MethodProfilesList:
+		profiles, err := s.Store.Profiles()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ProfileSummary, 0, len(profiles))
+		for _, p := range profiles {
+			out = append(out, Summary(p))
+		}
+		return out, nil
+
+	case MethodProfilesGet:
+		var p IDParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.Store.Profile(p.ID)
+
+	case MethodProfilesPut:
+		var p PutParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if err := s.Store.PutProfile(p.Profile, p.Replace); err != nil {
+			return nil, err
+		}
+		return ImportResult{ID: p.Profile.ID, Name: p.Profile.Name}, nil
+
+	case MethodProfilesDelete:
+		var p IDParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return nil, s.Store.DeleteProfile(p.ID)
+
+	case MethodProfilesImport:
+		var p ImportParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		profile, err := config.DecodeLink(p.Link)
+		if err != nil {
+			return nil, &Error{Code: CodeInvalid, Message: err.Error()}
+		}
+		if p.ID != "" {
+			profile.ID = p.ID
+		}
+		if !p.Replace {
+			if profile.ID, err = s.Store.FreeID(profile.ID); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.Store.PutProfile(profile, p.Replace); err != nil {
+			return nil, err
+		}
+		return ImportResult{ID: profile.ID, Name: profile.Name}, nil
+
+	case MethodProfilesLink:
+		var p IDParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		profile, err := s.Store.Profile(p.ID)
+		if err != nil {
+			return nil, err
+		}
+		link, err := config.EncodeLink(profile)
+		if err != nil {
+			return nil, err
+		}
+		return LinkResult{Link: link}, nil
+
+	case MethodWARPRegister:
+		// Registering accepts Cloudflare's terms of service for WARP:
+		// whoever calls this has said so to whoever asked.
+		var p WARPParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		profile, err := provision.WARP(ctx, provision.WARPOptions{
+			Client: s.WARP, Name: p.Name, MASQUEFirst: p.MASQUEFirst,
+			Note: func(text string) { s.logger().Warn(text) },
+		})
+		if err != nil {
+			return nil, err
+		}
+		if profile.ID, err = s.Store.FreeID(profile.ID); err != nil {
+			return nil, err
+		}
+		if err := s.Store.PutProfile(profile, false); err != nil {
+			return nil, err
+		}
+		return ImportResult{ID: profile.ID, Name: profile.Name}, nil
+
+	case MethodSettingsGet:
+		return s.Store.Settings()
+
+	case MethodSettingsPut:
+		var p SettingsParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return nil, s.Store.PutSettings(p.Settings)
+	}
+	return nil, &Error{Code: CodeNoMethod, Message: fmt.Sprintf("there is no method %q", method)}
+}
+
+// Summary returns what a profile is called and made of.
+func Summary(p config.Profile) ProfileSummary {
+	out := ProfileSummary{ID: p.ID, Name: p.Name}
+	for _, c := range p.Chains {
+		names := []string{c.Exit.Type}
+		for _, via := range c.Via {
+			names = append(names, via.Type)
+		}
+		if c.Session != nil {
+			names = append(names, c.Session.Type)
+		}
+		if c.Wire != nil {
+			names = append(names, c.Wire.Type)
+		}
+		out.Chains = append(out.Chains, strings.Join(append(names, c.Carrier.Type), " > "))
+	}
+	return out
+}

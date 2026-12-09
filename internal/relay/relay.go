@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package relay is the protocol a client uses to ask a Novra server to open
+// a connection on its behalf, and the server side that answers it.
+//
+// Each tunnel stream starts with one request and one reply:
+//
+//	request: version(1)=1 | command(1)=1 (TCP connect) | address
+//	reply:   version(1)=1 | code(1)
+//
+// The address uses transport.AppendAddress's encoding and the code is a
+// transport.DialCode, both shared with SOCKS5, so a SOCKS5 front end can
+// pass replies through unchanged. After a successful reply the stream
+// carries the connection's bytes.
+package relay
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+const (
+	// Version is the relay protocol version.
+	Version = 1
+	// CmdConnect asks for a TCP connection to the address; CmdPacket for
+	// datagrams to be exchanged with it.
+	CmdConnect = 1
+	CmdPacket  = 2
+
+	defaultDialTimeout    = 15 * time.Second
+	requestTimeout        = 30 * time.Second
+	maxResolvedCandidates = 4
+)
+
+// ErrVersion is returned for a request or reply of another version.
+var ErrVersion = errors.New("relay: unsupported version")
+
+// WriteRequest asks for what command says to be done with dst.
+func WriteRequest(w io.Writer, command byte, dst transport.Address) error {
+	b := transport.AppendAddress([]byte{Version, command}, dst)
+	_, err := w.Write(b)
+	return err
+}
+
+// ReadRequest reads a request. An unknown command or address type comes
+// back as a *transport.DialError carrying the reply code to send.
+func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, transport.Address{}, err
+	}
+	if hdr[0] != Version {
+		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
+	}
+	if hdr[1] != CmdConnect && hdr[1] != CmdPacket {
+		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
+	}
+	dst, err = transport.ReadAddress(r)
+	if errors.Is(err, transport.ErrAddrType) {
+		return hdr[1], dst, &transport.DialError{Code: transport.DialAddrTypeUnsupported, Err: err}
+	}
+	return hdr[1], dst, err
+}
+
+// WriteReply sends the outcome of a request.
+func WriteReply(w io.Writer, code transport.DialCode) error {
+	_, err := w.Write([]byte{Version, byte(code)})
+	return err
+}
+
+// ReadReply reads the outcome of a request; a failure is a
+// *transport.DialError.
+func ReadReply(r io.Reader) error {
+	var b [2]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return err
+	}
+	if b[0] != Version {
+		return fmt.Errorf("%w: %d", ErrVersion, b[0])
+	}
+	if code := transport.DialCode(b[1]); code != transport.DialOK {
+		return &transport.DialError{Code: code}
+	}
+	return nil
+}
+
+// Connect runs the client side of the protocol on a fresh stream, asking
+// for a TCP connection to dst. After it the stream is that connection.
+func Connect(stream io.ReadWriter, dst transport.Address) error {
+	if err := WriteRequest(stream, CmdConnect, dst); err != nil {
+		return err
+	}
+	return ReadReply(stream)
+}
+
+// Packet runs the client side of the protocol on a fresh stream, asking
+// for datagrams to be exchanged with dst. After it the stream carries
+// them, each with its length in front; NewPacketConn speaks that.
+func Packet(stream io.ReadWriter, dst transport.Address) error {
+	if err := WriteRequest(stream, CmdPacket, dst); err != nil {
+		return err
+	}
+	return ReadReply(stream)
+}
+
+// Policy limits where a relay connects.
+type Policy struct {
+	// AllowPrivate permits loopback, private, link-local and similar
+	// addresses. Off by default, so clients cannot reach the server's
+	// own network.
+	AllowPrivate bool
+	// Ports, when not empty, is the only set of ports allowed.
+	Ports []uint16
+}
+
+var (
+	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+	sharedCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+// AllowsIP reports whether the policy permits connecting to ip.
+func (p Policy) AllowsIP(ip netip.Addr) bool {
+	if p.AllowPrivate {
+		return ip.IsValid()
+	}
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() &&
+		!thisNetwork.Contains(ip) && !sharedCGNAT.Contains(ip)
+}
+
+// AllowsPort reports whether the policy permits connecting to port.
+func (p Policy) AllowsPort(port uint16) bool {
+	return len(p.Ports) == 0 || slices.Contains(p.Ports, port)
+}
+
+// Server answers relay requests.
+type Server struct {
+	Policy Policy
+	// Resolver resolves domain names; nil means net.DefaultResolver.
+	Resolver *net.Resolver
+	// DialTimeout bounds each outgoing connection attempt.
+	DialTimeout time.Duration
+	Logger      *slog.Logger
+}
+
+// Handle serves one stream: it reads the request, checks the policy,
+// connects, replies, and then copies bytes until either side closes.
+func (s *Server) Handle(ctx context.Context, stream net.Conn) {
+	log := s.Logger
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+
+	stream.SetReadDeadline(time.Now().Add(requestTimeout))
+	command, dst, err := ReadRequest(stream)
+	stream.SetReadDeadline(time.Time{})
+	if err != nil {
+		var de *transport.DialError
+		if errors.As(err, &de) {
+			WriteReply(stream, de.Code)
+		}
+		log.Debug("bad request", "err", err)
+		return
+	}
+
+	if command == CmdPacket {
+		conn, err := s.dialPacket(ctx, dst)
+		if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {
+			if conn != nil {
+				conn.Close()
+			}
+			log.Debug("relay failed", "dst", dst, "err", err)
+			return
+		}
+		relayPackets(ctx, stream, conn)
+		return
+	}
+	conn, err := s.dial(ctx, dst)
+	if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {
+		if conn != nil {
+			conn.Close()
+		}
+		log.Debug("relay failed", "dst", dst, "err", err)
+		return
+	}
+	transport.Join(ctx, stream, conn)
+}
+
+// dialPacket opens a UDP socket connected to the first permitted address
+// of dst, so that only dst can answer on it.
+func (s *Server) dialPacket(ctx context.Context, dst transport.Address) (*net.UDPConn, error) {
+	if !s.Policy.AllowsPort(dst.Port()) {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	candidates, err := s.resolve(ctx, dst)
+	if err != nil {
+		return nil, err
+	}
+	return net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(candidates[0], dst.Port())))
+}
+
+func (s *Server) dial(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	if !s.Policy.AllowsPort(dst.Port()) {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	candidates, err := s.resolve(ctx, dst)
+	if err != nil {
+		return nil, err
+	}
+	timeout := s.DialTimeout
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
+	d := net.Dialer{Timeout: timeout}
+	var lastErr error
+	for _, ip := range candidates {
+		conn, err := d.DialContext(ctx, "tcp", netip.AddrPortFrom(ip, dst.Port()).String())
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// resolve returns up to a few permitted addresses for dst.
+func (s *Server) resolve(ctx context.Context, dst transport.Address) ([]netip.Addr, error) {
+	if ip, ok := dst.IP(); ok {
+		if !s.Policy.AllowsIP(ip) {
+			return nil, &transport.DialError{Code: transport.DialNotAllowed}
+		}
+		return []netip.Addr{ip}, nil
+	}
+	resolver := s.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupNetIP(ctx, "ip", dst.Host())
+	if err != nil {
+		return nil, err
+	}
+	var allowed []netip.Addr
+	for _, ip := range ips {
+		if s.Policy.AllowsIP(ip) {
+			allowed = append(allowed, ip.Unmap())
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	return allowed[:min(len(allowed), maxResolvedCandidates)], nil
+}
+
+// Pipe connects every stream to one fixed upstream address, without a
+// request or reply. Pointed at a Cloudflare MASQUE edge, it makes the
+// server a pipe that carries only TLS it cannot read.
+type Pipe struct {
+	Upstream    string
+	DialTimeout time.Duration
+	Logger      *slog.Logger
+}
+
+// Handle serves one stream.
+func (p *Pipe) Handle(ctx context.Context, stream net.Conn) {
+	timeout := p.DialTimeout
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", p.Upstream)
+	if err != nil {
+		if p.Logger != nil {
+			p.Logger.Debug("pipe upstream", "err", err)
+		}
+		return
+	}
+	transport.Join(ctx, stream, conn)
+}

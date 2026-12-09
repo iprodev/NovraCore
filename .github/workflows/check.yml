@@ -1,0 +1,44 @@
+name: check
+
+# Every Go package of the core, checked and tested, and package mobile bound
+# for Android to see that it still can be.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: make fmt-check
+      - name: licences (headers and dependencies)
+        run: make license-check
+      - name: vet
+        run: make vet
+      - name: test
+        run: make race
+      - name: test as root (the tunnel device, on this runner's kernel)
+        # With the modules the steps before fetched: left to itself root
+        # keeps its own and fetches every one of them again.
+        run: sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" make test-root
+
+  bind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: the engine as an Android app has it
+        run: make bind && unzip -l dist/novra.aar

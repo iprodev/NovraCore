@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package dnswire
+
+import (
+	"encoding/base32"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+const (
+	// maxNameLen is the longest textual name without its trailing dot.
+	maxNameLen = 253
+	// maxLabelLen is the longest DNS label.
+	maxLabelLen = 63
+	// minUpstreamPayload is the smallest per-query capacity worth running
+	// a tunnel over; zones that leave less are rejected.
+	minUpstreamPayload = 50
+	// minUpstreamPacket is the smallest upstream packet size the session
+	// layer can work with (KCP's minimum MTU).
+	minUpstreamPacket = 50
+	// stealthPayload is what a query carries at most in the stealth
+	// shape: just enough for packets of minUpstreamPacket in every
+	// profile, which keeps names at about half the length they may have.
+	stealthPayload = 64
+)
+
+// shape is how the data of a query is laid out in its name: how much one
+// name carries, and how long its labels are. The server joins the labels
+// before decoding, so the shape is the client's choice alone.
+type shape struct {
+	// payload caps the bytes per query; zero means as many as fit.
+	payload int
+	// Data labels are between minLabel and maxLabel characters long,
+	// chosen at random for each label when the two differ.
+	minLabel, maxLabel int
+}
+
+var (
+	// fullShape fills names to the limit, in labels of the full 63
+	// characters: the most data per query, and the look of a tunnel.
+	fullShape = shape{minLabel: maxLabelLen, maxLabel: maxLabelLen}
+	// stealthShape gives up most of that room to look less like one:
+	// names about half as long, and labels of no fixed length, like the
+	// hashes and identifiers many ordinary services put in names.
+	stealthShape = shape{payload: stealthPayload, minLabel: 10, maxLabel: 30}
+)
+
+func shapeFor(stealth bool) shape {
+	if stealth {
+		return stealthShape
+	}
+	return fullShape
+}
+
+// base32Encoding is RFC 4648 base32 without padding. Names are written in
+// lower case and decoded case-insensitively, because resolvers may change
+// the case of query names.
+var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+// ErrBadZone is returned by ParseZone.
+var ErrBadZone = errors.New("dnswire: invalid zone")
+
+// Zone is a validated tunnel zone: lowercase, without a trailing dot.
+type Zone struct {
+	name string
+}
+
+// ParseZone validates a zone name such as "t.example.com".
+func ParseZone(s string) (Zone, error) {
+	name := strings.TrimSuffix(strings.ToLower(s), ".")
+	if name == "" {
+		return Zone{}, fmt.Errorf("%w: empty", ErrBadZone)
+	}
+	for _, label := range strings.Split(name, ".") {
+		if !validLabel(label) {
+			return Zone{}, fmt.Errorf("%w: %q", ErrBadZone, s)
+		}
+	}
+	z := Zone{name: name}
+	if fullShape.capacity(z) < minUpstreamPayload {
+		return Zone{}, fmt.Errorf("%w: %q is too long to leave room for data", ErrBadZone, s)
+	}
+	return z, nil
+}
+
+// String returns the zone without a trailing dot.
+func (z Zone) String() string { return z.name }
+
+func validLabel(l string) bool {
+	if len(l) == 0 || len(l) > maxLabelLen || l[0] == '-' || l[len(l)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(l); i++ {
+		c := l[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// nameLen returns the longest a name carrying n payload bytes under z can
+// get in this shape, without the trailing dot: that is with every label as
+// short as the shape allows.
+func (s shape) nameLen(n int, z Zone) int {
+	chars := base32Encoding.EncodedLen(n)
+	labels := (chars + s.minLabel - 1) / s.minLabel
+	return chars + labels + len(z.name) // one dot after each data label
+}
+
+// capacity is the largest payload, in bytes, that one query name under z
+// carries in this shape.
+func (s shape) capacity(z Zone) int {
+	n := 0
+	for (s.payload == 0 || n < s.payload) && s.nameLen(n+1, z) <= maxNameLen {
+		n++
+	}
+	return n
+}
+
+// errNameTooLong is returned when a payload does not fit in a query name.
+var errNameTooLong = errors.New("dnswire: payload does not fit in a query name")
+
+// encode returns the fully qualified query name carrying payload.
+func (s shape) encode(payload []byte, z Zone) (dnsmessage.Name, error) {
+	if len(payload) > s.capacity(z) {
+		return dnsmessage.Name{}, errNameTooLong
+	}
+	enc := strings.ToLower(base32Encoding.EncodeToString(payload))
+	var b strings.Builder
+	b.Grow(s.nameLen(len(payload), z) + 1)
+	for len(enc) > 0 {
+		n := s.minLabel
+		if s.maxLabel > s.minLabel {
+			n += rand.IntN(s.maxLabel - s.minLabel + 1)
+		}
+		n = min(n, len(enc))
+		b.WriteString(enc[:n])
+		b.WriteByte('.')
+		enc = enc[n:]
+	}
+	b.WriteString(z.name)
+	b.WriteByte('.')
+	return dnsmessage.NewName(b.String())
+}
+
+// splitName reports whether name is z or inside it, and returns the labels
+// before the zone with their dots, in the original case.
+func splitName(name string, z Zone) (prefix string, inZone bool) {
+	name = strings.TrimSuffix(name, ".")
+	if len(name) < len(z.name) || !strings.EqualFold(name[len(name)-len(z.name):], z.name) {
+		return "", false
+	}
+	if len(name) == len(z.name) {
+		return "", true
+	}
+	if name[len(name)-len(z.name)-1] != '.' {
+		return "", false // e.g. "xt.example.com" is not inside "t.example.com"
+	}
+	return name[:len(name)-len(z.name)-1], true
+}
+
+// decodePrefix decodes the data labels of a query name.
+func decodePrefix(prefix string) ([]byte, error) {
+	enc := strings.ToUpper(strings.ReplaceAll(prefix, ".", ""))
+	return base32Encoding.DecodeString(enc)
+}

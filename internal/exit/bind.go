@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package exit
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"golang.zx2c4.com/wireguard/conn"
+)
+
+const (
+	// linkDialTimeout bounds opening the path to the peer; it may lead
+	// through a slow tunnel.
+	linkDialTimeout = 30 * time.Second
+	// linkRetryDelay is the pause before the path is opened again after
+	// it failed.
+	linkRetryDelay = time.Second
+)
+
+// linkBind carries WireGuard's messages over a datagram socket obtained
+// from the stage below, instead of a UDP socket of its own. There is one
+// peer, and whatever arrives comes from it.
+//
+// It also keeps WARP's reserved bytes: bytes 1 to 3 of every message, zero
+// in WireGuard itself, are set on the way out and cleared on the way in.
+type linkBind struct {
+	dial     func(context.Context) (net.PacketConn, error)
+	endpoint linkEndpoint
+	reserved [3]byte
+	log      *slog.Logger
+
+	mu     sync.Mutex
+	link   net.PacketConn
+	ctx    context.Context // of the current Open
+	cancel context.CancelFunc
+}
+
+func newLinkBind(dial func(context.Context) (net.PacketConn, error), peer string, reserved [3]byte, log *slog.Logger) *linkBind {
+	return &linkBind{dial: dial, endpoint: linkEndpoint(peer), reserved: reserved, log: log}
+}
+
+// Open opens the path to the peer. It fails if the path cannot be opened,
+// so that a tunnel that cannot work is reported when it is set up.
+func (b *linkBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ctx != nil && b.ctx.Err() == nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	dctx, stop := context.WithTimeout(ctx, linkDialTimeout)
+	link, err := b.dial(dctx)
+	stop()
+	if err != nil {
+		cancel()
+		return nil, 0, err
+	}
+	b.link, b.ctx, b.cancel = link, ctx, cancel
+	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		return b.receive(ctx, packets, sizes, eps)
+	}
+	return []conn.ReceiveFunc{receive}, 0, nil
+}
+
+func (b *linkBind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
+		b.cancel()
+	}
+	if b.link != nil {
+		b.link.Close()
+		b.link = nil
+	}
+	return nil
+}
+
+// current returns the path to the peer, opening it again if it was lost,
+// for as long as ctx lasts.
+func (b *linkBind) current(ctx context.Context) (net.PacketConn, error) {
+	for {
+		b.mu.Lock()
+		link := b.link
+		b.mu.Unlock()
+		if link != nil {
+			return link, nil
+		}
+		select {
+		case <-time.After(linkRetryDelay):
+		case <-ctx.Done():
+			return nil, net.ErrClosed
+		}
+		dctx, stop := context.WithTimeout(ctx, linkDialTimeout)
+		link, err := b.dial(dctx)
+		stop()
+		if err != nil {
+			b.log.Debug("opening the path to the peer failed", "peer", string(b.endpoint), "err", err)
+			continue
+		}
+		b.mu.Lock()
+		if ctx.Err() != nil {
+			b.mu.Unlock()
+			link.Close()
+			return nil, net.ErrClosed
+		}
+		b.link = link
+		b.mu.Unlock()
+		return link, nil
+	}
+}
+
+// drop forgets a path that failed.
+func (b *linkBind) drop(link net.PacketConn) {
+	b.mu.Lock()
+	if b.link == link {
+		b.link = nil
+	}
+	b.mu.Unlock()
+	link.Close()
+}
+
+// receive returns the next message from the peer. It only fails when the
+// bind is closed; a lost path is opened again.
+func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	for {
+		link, err := b.current(ctx)
+		if err != nil {
+			return 0, err
+		}
+		n, _, err := link.ReadFrom(packets[0])
+		if err != nil {
+			b.drop(link)
+			if ctx.Err() != nil {
+				return 0, net.ErrClosed
+			}
+			continue
+		}
+		if n >= 4 {
+			packets[0][1], packets[0][2], packets[0][3] = 0, 0, 0
+		}
+		sizes[0], eps[0] = n, b.endpoint
+		return 1, nil
+	}
+}
+
+// Send sends messages to the peer. Without a path they are lost, like any
+// datagram; WireGuard sends again.
+func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
+	b.mu.Lock()
+	link := b.link
+	b.mu.Unlock()
+	if link == nil {
+		return nil
+	}
+	for _, buf := range bufs {
+		if len(buf) >= 4 {
+			buf[1], buf[2], buf[3] = b.reserved[0], b.reserved[1], b.reserved[2]
+		}
+		if _, err := link.WriteTo(buf, nil); err != nil {
+			b.drop(link)
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *linkBind) ParseEndpoint(string) (conn.Endpoint, error) { return b.endpoint, nil }
+func (b *linkBind) SetMark(uint32) error                        { return nil }
+func (b *linkBind) BatchSize() int                              { return 1 }
+
+// linkEndpoint is the one peer of a linkBind, by its host:port.
+type linkEndpoint string
+
+func (linkEndpoint) ClearSrc()             {}
+func (linkEndpoint) SrcToString() string   { return "" }
+func (e linkEndpoint) DstToString() string { return string(e) }
+func (e linkEndpoint) DstToBytes() []byte  { return []byte(e) }
+func (linkEndpoint) DstIP() netip.Addr     { return netip.Addr{} }
+func (linkEndpoint) SrcIP() netip.Addr     { return netip.Addr{} }

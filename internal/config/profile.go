@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package config defines the profile schema shared by every frontend, the
+// engine and share links. See docs/ARCHITECTURE.md, section 12.
+package config
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+)
+
+// SchemaVersion is the profile schema this build reads and writes.
+const SchemaVersion = 1
+
+// ErrInvalid is wrapped by every validation error.
+var ErrInvalid = errors.New("config: invalid profile")
+
+// idPattern restricts profile IDs to short, URL- and file-safe slugs.
+var idPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
+
+// Profile is one named way of reaching the internet. Chains are tried in
+// order of preference.
+type Profile struct {
+	Schema int     `json:"schema"`
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Chains []Chain `json:"chains"`
+}
+
+// Chain names the stages of one outbound chain, from the top down.
+// Session and Wire are optional; Wire requires Session. Via lists further
+// exits that Exit runs through, from the top down: a WireGuard exit via
+// the relay exit sends its packets through the relay.
+type Chain struct {
+	Exit    Stage   `json:"exit"`
+	Via     []Stage `json:"via,omitempty"`
+	Session *Stage  `json:"session,omitempty"`
+	Wire    *Stage  `json:"wire,omitempty"`
+	Carrier Stage   `json:"carrier"`
+}
+
+// Stage is one stage's configuration: its registered type name plus the
+// options that type understands. The options are kept as raw JSON and are
+// decoded by the stage implementation, so this package never needs to know
+// every protocol.
+type Stage struct {
+	Type    string
+	Options json.RawMessage
+}
+
+// UnmarshalJSON reads a stage object such as {"type":"dns","zone":"t.x"}.
+// The whole object, including "type", is kept as Options. A JSON null
+// leaves the zero Stage.
+func (s *Stage) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*s = Stage{}
+		return nil
+	}
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	s.Type = head.Type
+	s.Options = append(json.RawMessage(nil), data...)
+	return nil
+}
+
+// MarshalJSON writes the stage object back out. If Options is empty, only
+// the type is written; otherwise Options is written as-is with its "type"
+// field forced to match Type.
+func (s Stage) MarshalJSON() ([]byte, error) {
+	if len(bytes.TrimSpace(s.Options)) == 0 {
+		return json.Marshal(struct {
+			Type string `json:"type"`
+		}{s.Type})
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(s.Options, &fields); err != nil {
+		return nil, fmt.Errorf("config: stage %q options: %w", s.Type, err)
+	}
+	if fields == nil {
+		fields = make(map[string]json.RawMessage, 1)
+	}
+	typ, err := json.Marshal(s.Type)
+	if err != nil {
+		return nil, err
+	}
+	fields["type"] = typ
+	return json.Marshal(fields)
+}
+
+// Validate checks the parts of a profile that do not depend on which stage
+// implementations exist. Whether the named stages exist and fit together is
+// checked by the engine against its registry.
+func (p *Profile) Validate() error {
+	if p.Schema != SchemaVersion {
+		return fmt.Errorf("%w: schema %d, this build supports %d", ErrInvalid, p.Schema, SchemaVersion)
+	}
+	if !idPattern.MatchString(p.ID) {
+		return fmt.Errorf("%w: id %q must be 1–64 lowercase letters, digits or inner hyphens", ErrInvalid, p.ID)
+	}
+	if p.Name == "" {
+		return fmt.Errorf("%w: name is empty", ErrInvalid)
+	}
+	if len(p.Chains) == 0 {
+		return fmt.Errorf("%w: no chains", ErrInvalid)
+	}
+	for i, c := range p.Chains {
+		if err := c.validate(); err != nil {
+			return fmt.Errorf("%w: chain %d: %v", ErrInvalid, i, err)
+		}
+	}
+	return nil
+}
+
+func (c *Chain) validate() error {
+	if c.Exit.Type == "" {
+		return errors.New("exit type is empty")
+	}
+	for i, v := range c.Via {
+		if v.Type == "" {
+			return fmt.Errorf("type of via %d is empty", i)
+		}
+	}
+	if c.Carrier.Type == "" {
+		return errors.New("carrier type is empty")
+	}
+	if c.Session != nil && c.Session.Type == "" {
+		return errors.New("session type is empty")
+	}
+	if c.Wire != nil {
+		if c.Wire.Type == "" {
+			return errors.New("wire type is empty")
+		}
+		if c.Session == nil {
+			return errors.New("a wire needs a session above it")
+		}
+	}
+	return nil
+}
+
+// Digest returns a short name for a chain that depends on nothing but its
+// configuration: the same chain has the same digest wherever it stands in
+// a profile, and a chain that was changed has another. It is what the
+// engine files its memory of a chain under.
+func (c Chain) Digest() string {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}

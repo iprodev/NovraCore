@@ -1,0 +1,763 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/router"
+	"github.com/iprodev/novracore/internal/socks5"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+const (
+	// buildTimeout bounds connecting one chain, and probeTimeout opening
+	// one stream through it to see that it carries traffic.
+	buildTimeout = 60 * time.Second
+	probeTimeout = 15 * time.Second
+
+	// When every chain has failed, the next round waits: retryFirst at
+	// first, twice as long each time, retryMax at most.
+	retryFirst = 2 * time.Second
+	retryMax   = time.Minute
+
+	// A check that fails is made once more after recheckAfter before the
+	// path counts as lost: one lost packet is not a lost path.
+	recheckAfter = 3 * time.Second
+)
+
+// Memory is where the engine keeps which chain of a profile connected on
+// which network. The store implements it.
+type Memory interface {
+	// Recall returns the digest of the chain to try first, or "".
+	Recall(profile, network string) string
+	// Remember notes the chain that connected.
+	Remember(profile, network, chain string) error
+}
+
+// Config is what an engine is made of.
+type Config struct {
+	// Registry holds the stages chains are built from.
+	Registry *transport.Registry
+	// Logger receives the engine's log, and that of the stages it
+	// builds. Subscribers receive it as well.
+	Logger *slog.Logger
+	// Memory, if set, is asked which chain to try first, and told which
+	// connected.
+	Memory Memory
+	// Network, if set, names the network the device is on, for Memory.
+	Network func() string
+	// OpenTUN opens the system's tunnel device for a session whose
+	// settings ask for one. Nil, such a session fails with ErrNoTUN.
+	OpenTUN func(TUNOptions) (TUNDevice, error)
+	// Mark is the mark the engine's own sockets carry while a tunnel
+	// device is up, so that the routing into the device can leave them
+	// alone; zero where the device needs none.
+	Mark uint32
+	// Resolvers, if set, returns the resolvers of the network the device
+	// is on, as host:port, for the names the routing rules send directly.
+	// Nil means what the system's files say.
+	Resolvers func() []string
+}
+
+// ConnectOptions say how a connection is made.
+type ConnectOptions struct {
+	// KeepTrying has the chains tried again, round after round, until
+	// one connects. Without it one round is made, and the engine fails
+	// with the reasons if no chain connects in it.
+	KeepTrying bool
+}
+
+// Status is the engine's state and what goes with it.
+type Status struct {
+	State State `json:"-"`
+	// StateName is State as the control API names it.
+	StateName string `json:"state"`
+	// Since is when the state was entered.
+	Since time.Time `json:"since"`
+	// Profile and Name are the profile that is connected, being
+	// connected, or failed to connect.
+	Profile string `json:"profile,omitempty"`
+	Name    string `json:"name,omitempty"`
+	// Chain lists the stages of the active chain, from the top down.
+	Chain string `json:"chain,omitempty"`
+	// Error is why the engine failed, or why it is reconnecting.
+	Error string `json:"error,omitempty"`
+	// SOCKS5 is the address the proxy listens on.
+	SOCKS5 string `json:"socks5,omitempty"`
+	// TUN is the name of the tunnel device, if there is one.
+	TUN string `json:"tun,omitempty"`
+	// Network is the network the device was on when the chain was
+	// built, as far as that is known.
+	Network string `json:"network,omitempty"`
+	// Counters since the engine left idle: of what went through the
+	// tunnel,
+	StreamsOpened uint64 `json:"streams_opened"`
+	StreamsFailed uint64 `json:"streams_failed"`
+	BytesSent     uint64 `json:"bytes_sent"`
+	BytesReceived uint64 `json:"bytes_received"`
+	// and of the destinations the routing rules had reached directly,
+	// or refused.
+	Direct  uint64 `json:"direct"`
+	Blocked uint64 `json:"blocked"`
+}
+
+// Engine connects a profile and keeps it connected. It is an actor: the
+// goroutine in Run owns its state, and everything else, the methods
+// included, sends it messages. The states and what moves between them are
+// the table in state.go.
+type Engine struct {
+	cfg Config
+	log *slog.Logger
+	hub *hub
+
+	commands chan command
+	events   chan event
+	// stopped is closed when Run returns.
+	stopped chan struct{}
+
+	// status is the published copy of the state, for readers.
+	mu     sync.Mutex
+	status Status
+	out    *outbound
+	routes routeCounters
+
+	// For tests: shorter waits than a person is given.
+	retryFirst, recheckAfter, probeTimeout time.Duration
+	healthInterval                         time.Duration
+}
+
+type command struct {
+	connect    *connectCommand
+	disconnect bool
+	reply      chan error
+}
+
+type connectCommand struct {
+	profile  config.Profile
+	settings config.Settings
+	options  ConnectOptions
+	router   *router.Router
+}
+
+// event is what the engine's workers tell it. gen names the connection
+// they work for: what a worker of an earlier one says is of no interest.
+type event struct {
+	gen   uint64
+	kind  Event
+	chain *chain.Chain // with EventValidated
+	err   error        // with EventFailed and EventPathLost
+	net   string       // with EventValidated: the network it was built on
+}
+
+// New returns an engine. It does nothing until Run is called.
+func New(cfg Config) *Engine {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	e := &Engine{
+		cfg:      cfg,
+		hub:      newHub(),
+		commands: make(chan command),
+		events:   make(chan event),
+		stopped:  make(chan struct{}),
+		out:      newOutbound(),
+
+		retryFirst:   retryFirst,
+		recheckAfter: recheckAfter,
+		probeTimeout: probeTimeout,
+	}
+	e.log = slog.New(tee{cfg.Logger.Handler(), e.hub.handler()})
+	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
+	return e
+}
+
+// ErrStopped is returned by the engine's methods once Run has returned, or
+// before it was called.
+var ErrStopped = errors.New("engine: not running")
+
+// Connect starts connecting a profile, with the settings to run it with.
+// It returns once the engine has taken the request: an error if it could
+// not, for instance because it is connected already. How connecting went
+// is told by Status and to subscribers.
+func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Settings, o ConnectOptions) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	// The rules are read now, with the lists they name: a list that
+	// cannot be read is said before anything is taken up.
+	var rules *router.Router
+	if !s.Routing.Empty() {
+		var err error
+		if rules, err = router.New(s.Routing); err != nil {
+			return config.InvalidSettings("routing.%v", err)
+		}
+	}
+	return e.send(ctx, command{connect: &connectCommand{profile: p, settings: s, options: o, router: rules}})
+}
+
+// Disconnect takes the connection down and returns when the engine is
+// idle. It is an error only where there is nothing to take down.
+func (e *Engine) Disconnect(ctx context.Context) error {
+	return e.send(ctx, command{disconnect: true})
+}
+
+func (e *Engine) send(ctx context.Context, c command) error {
+	c.reply = make(chan error, 1)
+	select {
+	case e.commands <- c:
+	case <-e.stopped:
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-c.reply:
+		return err
+	case <-e.stopped:
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Check has the connection looked at now instead of when it is next due:
+// for when something says the network changed. It does nothing unless the
+// engine is connected.
+func (e *Engine) Check() {
+	select {
+	case e.out.suspect <- struct{}{}:
+	default: // a look is due already
+	}
+}
+
+// Status returns the engine's state.
+func (e *Engine) Status() Status {
+	e.mu.Lock()
+	s := e.status
+	e.mu.Unlock()
+	s.StreamsOpened, s.StreamsFailed = e.out.opened.Load(), e.out.failed.Load()
+	s.BytesSent, s.BytesReceived = e.out.sent.Load(), e.out.received.Load()
+	s.Direct, s.Blocked = e.routes.direct.Load(), e.routes.blocked.Load()
+	return s
+}
+
+// Subscribe returns the engine's updates from now on: every change of
+// state, and its log. Cancel ends the subscription.
+func (e *Engine) Subscribe() *Subscription {
+	return e.hub.subscribe()
+}
+
+// session is what belongs to one connection, from connect to idle.
+type session struct {
+	gen      uint64
+	profile  config.Profile
+	settings config.Settings
+	options  ConnectOptions
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	// work counts the goroutines of the session: the proxy, and whichever
+	// of connector and monitor is running.
+	work sync.WaitGroup
+	// phase cancels the connector or monitor that is running.
+	phase context.CancelFunc
+
+	listener net.Listener
+	chain    *chain.Chain
+	// router decides what goes through the tunnel; nil when everything
+	// does.
+	router *router.Router
+	// tun is the tunnel device, if the settings ask for one.
+	tun *tunnelDevice
+}
+
+// Run runs the engine until ctx is done, then takes down whatever is up
+// and returns. It is called once.
+func (e *Engine) Run(ctx context.Context) {
+	defer close(e.stopped)
+	var (
+		state   = StateIdle
+		gen     uint64
+		s       *session
+		waiting []chan error // disconnects waiting for idle
+	)
+	// apply moves the state machine and publishes the result.
+	apply := func(ev Event, change func(*Status)) error {
+		next, err := Next(state, ev)
+		if err != nil {
+			return err
+		}
+		state = next
+		e.mu.Lock()
+		e.status.State, e.status.StateName, e.status.Since = next, next.String(), time.Now()
+		if change != nil {
+			change(&e.status)
+		}
+		e.mu.Unlock()
+		e.hub.publishState(e.Status())
+		return nil
+	}
+	// teardown ends a session's work and reports when it has all ended.
+	teardown := func(s *session, then Event) {
+		s.cancel()
+		old := e.out.set(nil)
+		go func() {
+			s.work.Wait()
+			if old != nil {
+				old.Close()
+			}
+			if s.chain != nil && s.chain != old {
+				s.chain.Close()
+			}
+			select {
+			case e.events <- event{gen: s.gen, kind: then}:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			// Take down what is up, wait for it, and go. This is the
+			// one way out of a state that is not in the table: the
+			// engine is no more.
+			if s != nil {
+				s.cancel()
+				s.work.Wait()
+				if old := e.out.set(nil); old != nil {
+					old.Close()
+				}
+			}
+			e.mu.Lock()
+			e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
+			e.mu.Unlock()
+			e.hub.publishState(e.Status())
+			for _, w := range waiting {
+				w <- nil
+			}
+			return
+
+		case c := <-e.commands:
+			switch {
+			case c.connect != nil:
+				if err := apply(EventConnect, func(st *Status) {
+					st.Profile, st.Name = c.connect.profile.ID, c.connect.profile.Name
+					st.Chain, st.Error, st.SOCKS5, st.Network = "", "", "", ""
+				}); err != nil {
+					c.reply <- err
+					continue
+				}
+				gen++
+				e.out.reset()
+				e.routes.reset()
+				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router}
+				s.ctx, s.cancel = context.WithCancel(ctx)
+				if err := e.listen(s); err != nil {
+					s.cancel()
+					s = nil
+					apply(EventFailed, func(st *Status) { st.Error = err.Error() })
+					c.reply <- err
+					continue
+				}
+				e.mu.Lock()
+				if s.listener != nil {
+					e.status.SOCKS5 = s.listener.Addr().String()
+				}
+				if s.tun != nil {
+					e.status.TUN = s.tun.name
+				}
+				e.mu.Unlock()
+				e.connectorFor(s, s.options.KeepTrying, 0)
+				c.reply <- nil
+
+			case c.disconnect:
+				if state == StateDisconnecting {
+					waiting = append(waiting, c.reply)
+					continue
+				}
+				if err := apply(EventDisconnect, nil); err != nil {
+					c.reply <- err
+					continue
+				}
+				waiting = append(waiting, c.reply)
+				if s == nil {
+					// Failed: there is nothing left to take down.
+					go func(gen uint64) {
+						select {
+						case e.events <- event{gen: gen, kind: EventStopped}:
+						case <-ctx.Done():
+						}
+					}(gen)
+					continue
+				}
+				teardown(s, EventStopped)
+			}
+
+		case ev := <-e.events:
+			if ev.gen != gen {
+				if ev.chain != nil {
+					ev.chain.Close()
+				}
+				continue
+			}
+			switch ev.kind {
+			case EventValidated:
+				if state != StateConnecting && state != StateReconnecting {
+					ev.chain.Close()
+					continue
+				}
+				s.chain = ev.chain
+				if old := e.out.set(ev.chain); old != nil {
+					old.Close()
+				}
+				apply(EventValidated, func(st *Status) {
+					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
+				})
+				attrs := []any{"profile", s.profile.Name, "chain", ev.chain.String()}
+				if now := e.Status(); now.SOCKS5 != "" {
+					attrs = append(attrs, "socks5", now.SOCKS5)
+				}
+				if s.tun != nil {
+					attrs = append(attrs, "tun", s.tun.name)
+				}
+				e.log.Info("connected", attrs...)
+				e.monitorFor(s)
+
+			case EventPathLost:
+				if state != StateConnected {
+					continue
+				}
+				e.log.Warn("the connection was lost; connecting again", "err", ev.err)
+				lost := e.out.set(nil)
+				s.chain = nil
+				apply(EventPathLost, func(st *Status) { st.Chain, st.Error = "", ev.err.Error() })
+				e.connectorFor(s, true, time.Duration(s.settings.Reconnect.GiveUpAfterS)*time.Second, lost)
+
+			case EventFailed:
+				if state != StateConnecting && state != StateReconnecting {
+					continue
+				}
+				// Everything is taken down; what is left of the
+				// session is its name and why it failed. The
+				// listener is closed here and now, so that the
+				// next connection finds its address free.
+				failed := s
+				s = nil
+				failed.cancel()
+				if failed.listener != nil {
+					failed.listener.Close()
+				}
+				if failed.tun != nil {
+					failed.tun.close()
+				}
+				old := e.out.set(nil)
+				go func() {
+					failed.work.Wait()
+					if old != nil {
+						old.Close()
+					}
+				}()
+				e.log.Error("not connected", "err", ev.err)
+				apply(EventFailed, func(st *Status) { st.Chain, st.SOCKS5, st.TUN, st.Error = "", "", "", ev.err.Error() })
+
+			case EventStopped:
+				if state != StateDisconnecting {
+					continue
+				}
+				s = nil
+				apply(EventStopped, func(st *Status) {
+					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.TUN, st.Network = "", "", "", "", "", "", ""
+				})
+				for _, w := range waiting {
+					w <- nil
+				}
+				waiting = nil
+			}
+		}
+	}
+}
+
+// listen opens the session's ingress and starts serving it. Nothing can
+// be dialled through it until a chain is up.
+func (e *Engine) listen(s *session) error {
+	if err := e.serveSOCKS5(s); err != nil {
+		return err
+	}
+	if !s.settings.TUN.Enabled {
+		return nil
+	}
+	tun, err := e.openTUN(s)
+	if err != nil {
+		if s.listener != nil {
+			s.listener.Close()
+		}
+		return err
+	}
+	s.tun = tun
+	// The device goes when the session does.
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		<-s.ctx.Done()
+		tun.close()
+	}()
+	return nil
+}
+
+// serveSOCKS5 opens the session's proxy, if the settings ask for one.
+func (e *Engine) serveSOCKS5(s *session) error {
+	settings := s.settings.SOCKS5
+	if settings.Listen == config.SOCKS5Off {
+		return nil
+	}
+	ln, err := net.Listen("tcp", settings.Listen)
+	if err != nil {
+		return fmt.Errorf("the SOCKS5 proxy cannot listen: %w", err)
+	}
+	s.listener = ln
+	dial := &routed{router: s.router, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}
+	proxy := &socks5.Server{
+		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
+		Username: settings.Username, Password: settings.Password,
+		Logger: e.log.With("component", "socks5"),
+	}
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		if err := proxy.Serve(s.ctx, ln); err != nil {
+			e.log.Error("the SOCKS5 proxy stopped", "err", err)
+		}
+	}()
+	return nil
+}
+
+// connectorFor starts the goroutine that connects the session's profile.
+// What is in stale is closed first: the chain that was lost.
+func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Duration, stale ...*chain.Chain) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	if s.phase != nil {
+		s.phase()
+	}
+	s.phase = cancel
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		for _, c := range stale {
+			if c != nil {
+				c.Close()
+			}
+		}
+		ev := e.connect(ctx, s, keepTrying, giveUpAfter)
+		if ev.kind == EventStopped {
+			return // cancelled: whoever cancelled knows
+		}
+		ev.gen = s.gen
+		select {
+		case e.events <- ev:
+		case <-ctx.Done():
+			if ev.chain != nil {
+				ev.chain.Close()
+			}
+		}
+	}()
+}
+
+// connect tries the profile's chains, the one that connected last on this
+// network first, and returns the event that ends the attempt: validated
+// with a chain, failed with the reasons, or stopped when ctx ended.
+func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveUpAfter time.Duration) event {
+	env := transport.Env{Logger: e.log}
+	started := time.Now()
+	wait := e.retryFirst
+	for round := 1; ; round++ {
+		network := ""
+		if e.cfg.Network != nil {
+			network = e.cfg.Network()
+		}
+		remembered := ""
+		if e.cfg.Memory != nil {
+			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
+		}
+		var errs []error
+		for _, i := range order(s.profile.Chains, remembered) {
+			c := s.profile.Chains[i]
+			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+			ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
+			cancel()
+			if err == nil {
+				if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
+					err = fmt.Errorf("%s is up and carries nothing: %w", ch.String(), err)
+					ch.Close()
+				}
+			}
+			if ctx.Err() != nil {
+				if err == nil {
+					ch.Close()
+				}
+				return event{kind: EventStopped}
+			}
+			if err == nil {
+				if e.cfg.Memory != nil {
+					if err := e.cfg.Memory.Remember(s.profile.ID, network, c.Digest()); err != nil {
+						e.log.Debug("which chain connected could not be noted", "err", err)
+					}
+				}
+				return event{kind: EventValidated, chain: ch, net: network}
+			}
+			e.log.Warn("chain failed", "chain", i, "err", err)
+			errs = append(errs, fmt.Errorf("chain %d: %w", i, err))
+		}
+		failure := fmt.Errorf("no chain could connect: %w", errors.Join(errs...))
+		if !keepTrying || (giveUpAfter > 0 && time.Since(started) >= giveUpAfter) {
+			return event{kind: EventFailed, err: failure}
+		}
+		e.log.Info("trying again", "in", wait.String(), "round", round)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return event{kind: EventStopped}
+		}
+		if wait *= 2; wait > retryMax {
+			wait = retryMax
+		}
+	}
+}
+
+// order returns the indexes of chains in the order to try them: the one
+// with the remembered digest first, the rest as the profile has them.
+func order(chains []config.Chain, remembered string) []int {
+	out := make([]int, 0, len(chains))
+	first := -1
+	if remembered != "" {
+		for i, c := range chains {
+			if c.Digest() == remembered {
+				first = i
+				out = append(out, i)
+				break
+			}
+		}
+	}
+	for i := range chains {
+		if i != first {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// probe checks that a chain carries traffic to the internet, by opening a
+// stream through it to the first of targets that answers. A stream that
+// opens was answered from the far end, and so was one that was refused;
+// nothing is sent on it.
+func (e *Engine) probe(ctx context.Context, ch *chain.Chain, targets []string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	dialer, err := ch.Dialer()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, target := range targets {
+		dst, err := transport.ParseAddress(target)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		pctx, cancel := context.WithTimeout(ctx, e.probeTimeout)
+		conn, err := dialer.DialStream(pctx, dst)
+		cancel()
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		if transport.CodeOf(err) == transport.DialConnectionRefused {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		errs = append(errs, fmt.Errorf("no stream to %s: %w", target, err))
+	}
+	return errors.Join(errs...)
+}
+
+// monitorFor starts the goroutine that watches the session's chain.
+func (e *Engine) monitorFor(s *session) {
+	targets := s.settings.Health.Targets
+	if len(targets) == 0 {
+		return
+	}
+	interval := time.Duration(s.settings.Health.IntervalS) * time.Second
+	if e.healthInterval > 0 {
+		interval = e.healthInterval
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	if s.phase != nil {
+		s.phase()
+	}
+	s.phase = cancel
+	ch := s.chain
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		err := e.monitor(ctx, ch, targets, interval)
+		if err == nil {
+			return
+		}
+		select {
+		case e.events <- event{gen: s.gen, kind: EventPathLost, err: err}:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// monitor watches a chain until ctx is done, and returns an error when the
+// chain no longer carries traffic. Every stream that opens through the
+// tunnel is news of it, so the tunnel is only asked when there has been no
+// news for interval, or bad news several times running.
+func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration) error {
+	tick := time.NewTicker(max(interval/4, 10*time.Millisecond))
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-e.out.suspect:
+		case <-tick.C:
+			if e.out.since() < interval {
+				continue
+			}
+		}
+		err := e.probe(ctx, ch, targets)
+		if err != nil && ctx.Err() == nil {
+			e.log.Debug("the connection did not answer; asking once more", "err", err)
+			select {
+			case <-time.After(e.recheckAfter):
+			case <-ctx.Done():
+				return nil
+			}
+			err = e.probe(ctx, ch, targets)
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		e.out.good()
+	}
+}

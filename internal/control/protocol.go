@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package control is the engine's control API: JSON-RPC 2.0 over a local
+// socket, one JSON object to a line. It is the one way anything outside
+// the engine's process drives the engine: the command line today, a user
+// interface tomorrow. docs/ARCHITECTURE.md, section 11, has the methods.
+//
+// Who may use it is decided by who may open the socket: it is a file in a
+// directory of its owner's. There is no listener on the network.
+package control
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/store"
+)
+
+// The methods.
+const (
+	MethodStatus         = "engine.status"
+	MethodConnect        = "engine.connect"
+	MethodDisconnect     = "engine.disconnect"
+	MethodProfilesList   = "profiles.list"
+	MethodProfilesGet    = "profiles.get"
+	MethodProfilesPut    = "profiles.put"
+	MethodProfilesDelete = "profiles.delete"
+	MethodProfilesImport = "profiles.import"
+	MethodSettingsGet    = "settings.get"
+	MethodSettingsPut    = "settings.put"
+	MethodSubscribe      = "events.subscribe"
+	MethodCheck          = "engine.check"
+	MethodProfilesLink   = "profiles.link"
+	MethodWARPRegister   = "warp.register"
+
+	// NotificationEvent is the method of the notifications a
+	// subscriber is sent.
+	NotificationEvent = "event"
+)
+
+// Error codes: those of JSON-RPC 2.0, and Novra's own, which are small
+// and positive.
+const (
+	CodeParse          = -32700
+	CodeInvalidRequest = -32600
+	CodeNoMethod       = -32601
+	CodeInvalidParams  = -32602
+	CodeInternal       = -32603
+
+	CodeNotFound     = 1 // no such profile
+	CodeExists       = 2 // a profile with this ID is there already
+	CodeInvalidState = 3 // the engine is in no state for this
+	CodeInvalid      = 4 // not a profile, a link or settings
+	CodeStopped      = 5 // the engine is stopping
+)
+
+// Error is an error the API answered with.
+type Error struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *Error) Error() string { return e.Message }
+
+// errorOf turns an error of the engine or the store into the API's.
+func errorOf(err error) *Error {
+	var api *Error
+	code := CodeInternal
+	switch {
+	case errors.As(err, &api):
+		return api
+	case errors.Is(err, store.ErrNotFound):
+		code = CodeNotFound
+	case errors.Is(err, store.ErrExists):
+		code = CodeExists
+	case errors.Is(err, engine.ErrInvalidTransition):
+		code = CodeInvalidState
+	case errors.Is(err, config.ErrInvalid):
+		code = CodeInvalid
+	case errors.Is(err, engine.ErrStopped):
+		code = CodeStopped
+	}
+	return &Error{Code: code, Message: err.Error()}
+}
+
+func invalidParams(format string, args ...any) *Error {
+	return &Error{Code: CodeInvalidParams, Message: fmt.Sprintf(format, args...)}
+}
+
+// request and response are the two messages of JSON-RPC 2.0. A request
+// without an ID is a notification and gets no response.
+type request struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type response struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *Error          `json:"error,omitempty"`
+}
+
+// StatusResult is the answer to engine.status: the engine's status, and
+// the version of the program it runs in.
+type StatusResult struct {
+	engine.Status
+	Version string `json:"version"`
+}
+
+// ConnectParams are the parameters of engine.connect.
+type ConnectParams struct {
+	// Profile is the ID of the profile to connect.
+	Profile string `json:"profile"`
+	// KeepTrying has the chains tried round after round until one
+	// connects, instead of failing after one round.
+	KeepTrying bool `json:"keep_trying,omitempty"`
+}
+
+// ProfileSummary is a profile as profiles.list gives it: what it is called
+// and what it is made of, without its keys.
+type ProfileSummary struct {
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Chains []string `json:"chains"`
+}
+
+// IDParams name a profile.
+type IDParams struct {
+	ID string `json:"id"`
+}
+
+// PutParams are the parameters of profiles.put.
+type PutParams struct {
+	Profile config.Profile `json:"profile"`
+	// Replace lets the profile take the place of one with its ID.
+	Replace bool `json:"replace,omitempty"`
+}
+
+// ImportParams are the parameters of profiles.import.
+type ImportParams struct {
+	// Link is a novra:// link.
+	Link string `json:"link"`
+	// ID, if set, is the ID to store the profile under, in place of the
+	// one in the link.
+	ID string `json:"id,omitempty"`
+	// Replace lets the profile take the place of one with its ID.
+	// Without it a profile whose ID is taken is stored under the next
+	// free one: warp-2 for warp.
+	Replace bool `json:"replace,omitempty"`
+}
+
+// ImportResult says what a link was stored as.
+type ImportResult struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// SettingsParams are the parameters of settings.put.
+type SettingsParams struct {
+	Settings config.Settings `json:"settings"`
+}
+
+// LinkResult is the result of profiles.link.
+type LinkResult struct {
+	// Link is the profile as a novra:// link. It holds the profile's
+	// keys.
+	Link string `json:"link"`
+}
+
+// WARPParams are the parameters of warp.register.
+type WARPParams struct {
+	// MASQUEFirst puts MASQUE before WireGuard in what the profile
+	// tries.
+	MASQUEFirst bool `json:"masque_first,omitempty"`
+	// Name is the profile's; empty means "WARP".
+	Name string `json:"name,omitempty"`
+}

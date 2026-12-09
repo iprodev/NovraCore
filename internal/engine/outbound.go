@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// errNotConnected is what dialling gets while there is no chain.
+var errNotConnected = &transport.DialError{Code: transport.DialNetworkUnreachable, Err: errors.New("not connected")}
+
+// suspicionThreshold is how many dials in a row may fail in a way that
+// says nothing of their destination before the tunnel itself is checked.
+const suspicionThreshold = 3
+
+// outbound is where the engine's ingress dials: the chain that is active,
+// whichever that is at the moment. Ingress is set up once and outlives the
+// chains, so a chain that is replaced takes no listener down with it.
+//
+// It also keeps count, and keeps watch: every dial through the tunnel says
+// something about the tunnel, and the monitor only has to ask when the
+// dials have said nothing for a while, or nothing good.
+type outbound struct {
+	mu      sync.RWMutex
+	chain   *chain.Chain
+	streams transport.StreamDialer
+	packets transport.PacketDialer
+
+	// lastGood is when the tunnel last carried an answer from the far
+	// end, in nanoseconds since the epoch.
+	lastGood atomic.Int64
+	// doubts counts dials in a row that failed in a way the tunnel may
+	// be to blame for. suspect is told when there are enough.
+	doubts  atomic.Int32
+	suspect chan struct{}
+
+	counters
+}
+
+// counters are the numbers a status reports.
+type counters struct {
+	opened, failed atomic.Uint64 // streams
+	sent, received atomic.Uint64 // bytes, of streams and datagrams
+}
+
+func newOutbound() *outbound {
+	return &outbound{suspect: make(chan struct{}, 1)}
+}
+
+// set makes ch the chain that is dialled through; nil for none. It returns
+// the chain that was.
+func (o *outbound) set(ch *chain.Chain) *chain.Chain {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	old := o.chain
+	o.chain, o.streams, o.packets = ch, nil, nil
+	if ch != nil {
+		o.streams, _ = ch.Dialer()
+		o.packets, _ = ch.PacketDialer()
+		o.lastGood.Store(time.Now().UnixNano())
+	}
+	o.doubts.Store(0)
+	return old
+}
+
+// reset starts the counters again.
+func (o *outbound) reset() {
+	o.opened.Store(0)
+	o.failed.Store(0)
+	o.sent.Store(0)
+	o.received.Store(0)
+}
+
+func (o *outbound) current() (transport.StreamDialer, transport.PacketDialer) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.streams, o.packets
+}
+
+// good notes that the far end answered through the tunnel.
+func (o *outbound) good() {
+	o.lastGood.Store(time.Now().UnixNano())
+	o.doubts.Store(0)
+}
+
+// since returns how long ago the far end last answered.
+func (o *outbound) since() time.Duration {
+	return time.Since(time.Unix(0, o.lastGood.Load()))
+}
+
+// judge takes what a dial through the tunnel ended with for what it says
+// about the tunnel.
+func (o *outbound) judge(ctx context.Context, err error) {
+	switch transport.CodeOf(err) {
+	case transport.DialOK, transport.DialConnectionRefused:
+		// A refusal came from the far end too.
+		o.good()
+	case transport.DialTimeout, transport.DialGeneralFailure, transport.DialNetworkUnreachable:
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// The caller went away; that says nothing.
+			return
+		}
+		if o.doubts.Add(1) >= suspicionThreshold {
+			select {
+			case o.suspect <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// DialStream opens a stream through the active chain.
+func (o *outbound) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	streams, _ := o.current()
+	if streams == nil {
+		o.failed.Add(1)
+		return nil, errNotConnected
+	}
+	conn, err := streams.DialStream(ctx, dst)
+	o.judge(ctx, err)
+	if err != nil {
+		o.failed.Add(1)
+		return nil, err
+	}
+	o.opened.Add(1)
+	counted := &countedConn{Conn: conn, c: &o.counters}
+	if half, ok := conn.(halfCloser); ok {
+		return &countedHalfConn{countedConn: counted, half: half}, nil
+	}
+	return counted, nil
+}
+
+// carriesDatagrams reports whether the active chain carries datagrams.
+func (o *outbound) carriesDatagrams() bool {
+	_, packets := o.current()
+	return packets != nil
+}
+
+// DialPacket opens a datagram socket through the active chain, if it
+// carries datagrams.
+func (o *outbound) DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error) {
+	streams, packets := o.current()
+	switch {
+	case streams == nil:
+		return nil, errNotConnected
+	case packets == nil:
+		return nil, &transport.DialError{Code: transport.DialCommandNotSupported, Err: errors.New("the connection carries no datagrams")}
+	}
+	conn, err := packets.DialPacket(ctx, dst)
+	if err != nil {
+		return nil, err
+	}
+	return &countedPacketConn{PacketConn: conn, c: &o.counters}, nil
+}
+
+// countedConn counts the bytes of a stream.
+type countedConn struct {
+	net.Conn
+	c *counters
+}
+
+func (c *countedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.c.received.Add(uint64(n))
+	return n, err
+}
+
+func (c *countedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.c.sent.Add(uint64(n))
+	return n, err
+}
+
+// halfCloser is a stream of which one direction can be ended.
+type halfCloser interface{ CloseWrite() error }
+
+// countedHalfConn is a countedConn over a stream that can be half closed.
+// It is a type of its own because whether a stream can is told by whether
+// it has the method.
+type countedHalfConn struct {
+	*countedConn
+	half halfCloser
+}
+
+func (c *countedHalfConn) CloseWrite() error { return c.half.CloseWrite() }
+
+// countedPacketConn counts the bytes of a datagram socket.
+type countedPacketConn struct {
+	net.PacketConn
+	c *counters
+}
+
+func (c *countedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	c.c.received.Add(uint64(n))
+	return n, addr, err
+}
+
+func (c *countedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	c.c.sent.Add(uint64(n))
+	return n, err
+}

@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package exit
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/masque"
+	"github.com/iprodev/novracore/internal/testpeer"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// overH2 are the options that point the exit at the stand-in's HTTP/2 side.
+func overH2(peer *testpeer.MASQUE, extra map[string]any) map[string]any {
+	out := map[string]any{"endpoint": peer.EndpointH2}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func TestMASQUEH2Exit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	key, encoded := masqueKey(t)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+
+	logged := &lockedBuffer{}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("%d tunnels; the stage's log:\n%s", peer.Tunnels(), logged.String())
+		}
+	})
+	env := transport.Env{Logger: slog.New(slog.NewTextHandler(logged, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	st, err := WarpMASQUEH2Spec.New(ctx, env, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if st.Name() != "warp-masque-h2" || st.Capabilities() != transport.CapStream|transport.CapDatagram {
+		t.Errorf("stage %s with capabilities %v", st.Name(), st.Capabilities())
+	}
+	if err := st.(transport.Warmer).Warm(ctx); err != nil {
+		t.Fatalf("warming a tunnel that works: %v", err)
+	}
+
+	// Streams through the tunnel, both ways, and datagrams; with packets
+	// from the endpoint framed either of the two ways.
+	for _, prefixed := range []bool{false, true} {
+		peer.Prefixed(prefixed)
+		fetchInside(t, ctx, st)
+		uploadInside(t, ctx, st)
+		dst, _ := transport.ParseAddress("10.9.0.1:7")
+		pc, err := st.(transport.PacketDialer).DialPacket(ctx, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc.SetDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 2048)
+		for _, msg := range []string{"ping", strings.Repeat("x", 1200)} {
+			if _, err := pc.WriteTo([]byte(msg), nil); err != nil {
+				t.Fatal(err)
+			}
+			n, _, err := pc.ReadFrom(buf)
+			if err != nil || string(buf[:n]) != strings.ToUpper(msg) {
+				t.Errorf("echo of %d bytes: %d bytes, %v", len(msg), n, err)
+			}
+		}
+		pc.Close()
+	}
+	peer.Prefixed(false)
+
+	// The request was what such an endpoint expects, under the name
+	// WARP's client sends, and the addresses it assigns are noted.
+	if wrong := peer.Wrong(); len(wrong) != 0 {
+		t.Errorf("the endpoint objected: %v", wrong)
+	}
+	if names := peer.ServerNames(); len(names) != 1 || names[0] != masque.ServerName {
+		t.Errorf("server names %v", names)
+	}
+	for _, want := range []string{`msg="the endpoint assigned addresses"`, "assigned=[10.9.0.2/32]", "component=warp-masque-h2"} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("the log lacks %s:\n%s", want, logged.String())
+		}
+	}
+
+	// The endpoint drops the connection; the tunnel comes back on its own.
+	peer.DropConnections()
+	deadline := time.Now().Add(15 * time.Second)
+	for peer.Tunnels() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the tunnel was not opened again:\n%s", logged.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fetchInside(t, ctx, st)
+	uploadInside(t, ctx, st)
+}
+
+func TestMASQUEH2ExitRefusals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	key, encoded := masqueKey(t)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+
+	// An endpoint whose key is not pinned is not WARP.
+	st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, map[string]any{"pins": nil})))
+	if err == nil {
+		st.Close()
+		t.Error("connected to an endpoint whose key is not pinned")
+	} else if !errors.Is(err, masque.ErrUntrusted) || !strings.Contains(err.Error(), peer.Pin) || !strings.Contains(err.Error(), "exit warp-masque-h2: "+peer.EndpointH2) {
+		t.Error(err)
+	}
+	if n := peer.Tunnels(); n != 0 || len(peer.Wrong()) != 0 {
+		t.Errorf("after a refused handshake: %d tunnels, objections %v", n, peer.Wrong())
+	}
+
+	// A device the endpoint does not know is told so, once.
+	_, stranger := masqueKey(t)
+	st, err = WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, stranger, overH2(peer, nil)))
+	var status masque.StatusError
+	if err == nil {
+		st.Close()
+		t.Error("a device the endpoint does not know got a tunnel")
+	} else if !errors.As(err, &status) || status != 403 {
+		t.Errorf("error for an unknown device: %v", err)
+	}
+	if wrong := peer.Wrong(); len(wrong) != 1 {
+		t.Errorf("the endpoint was asked %d times", len(wrong))
+	}
+
+	// Another server name, for networks that block the usual one.
+	st, err = WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, map[string]any{"sni": "www.example.org"})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if names := peer.ServerNames(); names[len(names)-1] != "www.example.org" {
+		t.Errorf("server names %v", names)
+	}
+
+	// The HTTP/3 side of the endpoint is no place for this exit, nor
+	// this side for the other: one wants a stream, the other datagrams.
+	short, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if st, err := WarpMASQUESpec.New(short, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, nil))); err == nil {
+		st.Close()
+		t.Error("HTTP/3 to the HTTP/2 side connected")
+	}
+
+	// It needs a stream from the stage below, and nothing else.
+	if _, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, datagramsOnly{}, masqueOptionsFor(peer, encoded, overH2(peer, nil))); err == nil || !strings.Contains(err.Error(), "carries no streams") {
+		t.Errorf("built over a stage without streams: %v", err)
+	}
+	if spec := WarpMASQUEH2Spec; spec.Requires != transport.CapStream || spec.Provides != transport.CapStream|transport.CapDatagram || spec.Kind != transport.KindExit {
+		t.Errorf("spec %+v", spec)
+	}
+}
+
+// datagramsOnly is a stage that carries datagrams and nothing else.
+type datagramsOnly struct{ carrier.Direct }
+
+func (datagramsOnly) Capabilities() transport.Capability { return transport.CapDatagram }
+
+func TestMASQUEH2ExitTriesAgain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	key, encoded := masqueKey(t)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+
+	// An endpoint that resets the first requests for no reason gets
+	// another.
+	peer.CutShort(masqueAttempts - 1)
+	st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, nil)))
+	if err != nil {
+		t.Fatalf("after %d attempts cut short: %v", masqueAttempts-1, err)
+	}
+	fetchInside(t, ctx, st)
+	st.Close()
+
+	// One that keeps doing it is given up on.
+	peer.CutShort(masqueAttempts)
+	if st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, nil))); err == nil {
+		st.Close()
+		t.Errorf("a tunnel after %d attempts cut short", masqueAttempts)
+	} else if !masque.TransientH2(err) {
+		t.Errorf("gave up with %v", err)
+	}
+}
+
+// One device serves all three exits: the one over HTTP/2 moves it like the
+// one over HTTP/3 does.
+func TestOneDeviceOverH2(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	w := testpeer.StartWARP(t)
+	wg, mq := oneDevice(t, ctx, w)
+	h2 := without(mq, "endpoint")
+	h2["endpoint"] = w.MASQUE.EndpointH2
+
+	// The device is on WireGuard: without its name the exit is turned
+	// away, with it the exit has its key enrolled.
+	before := len(w.Requests())
+	var status masque.StatusError
+	if err := through(t, ctx, WarpMASQUEH2Spec, without(h2, "device")); !errors.As(err, &status) {
+		t.Errorf("HTTP/2 with the device on WireGuard, and no way to move it: %v", err)
+	}
+	if err := through(t, ctx, WarpMASQUEH2Spec, h2); err != nil {
+		t.Fatalf("HTTP/2 with the device on WireGuard: %v", err)
+	}
+	if got := strings.Join(w.Requests()[before:], " "); got != "masque" || w.Tunnel() != "masque" {
+		t.Errorf("the API was asked %q and the device is on %s", got, w.Tunnel())
+	}
+	// Both MASQUE exits have the one key, so the other needs nothing.
+	if err := through(t, ctx, WarpMASQUESpec, mq); err != nil {
+		t.Errorf("HTTP/3 after HTTP/2: %v", err)
+	}
+	if err := through(t, ctx, WarpMASQUEH2Spec, h2); err != nil {
+		t.Errorf("HTTP/2 again: %v", err)
+	}
+	if got := strings.Join(w.Requests()[before:], " "); got != "masque" {
+		t.Errorf("the API was asked %q", got)
+	}
+	// And WireGuard takes the device back.
+	if err := through(t, ctx, WarpWGSpec, wg); err != nil || w.Tunnel() != "wireguard" {
+		t.Errorf("WireGuard after HTTP/2: %v, with the device on %s", err, w.Tunnel())
+	}
+
+	// A stream that ends under the attempt is not the endpoint's word:
+	// the API is not asked on the strength of it.
+	before = len(w.Requests())
+	gone := without(h2, "endpoint")
+	gone["endpoint"] = closedPort(t)
+	if err := through(t, ctx, WarpMASQUEH2Spec, gone); err == nil {
+		t.Error("connected to a port nobody listens on")
+	}
+	if got := w.Requests()[before:]; len(got) != 0 {
+		t.Errorf("the API was asked %v", got)
+	}
+}
+
+// closedPort returns a TCP address on this host that nobody listens on.
+func closedPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}

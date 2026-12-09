@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package dnswire
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/deadline"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+const (
+	// queueSize bounds the packets waiting in each direction. Packets
+	// beyond it are dropped, as a congested UDP socket would; the session
+	// layer retransmits.
+	queueSize = 128
+
+	// Idle polling: after initPollDelay without sending, poll; double the
+	// delay after each idle poll, up to maxPollDelay. Any real send resets
+	// the delay.
+	initPollDelay = 500 * time.Millisecond
+	maxPollDelay  = 10 * time.Second
+
+	// pollBurst caps the immediate polls owed after receiving data.
+	pollBurst = 16
+
+	// maxMessageSize is the largest DNS message read from the link.
+	maxMessageSize = 4096
+)
+
+// ClientConfig configures a ClientConn.
+type ClientConfig struct {
+	Zone    Zone
+	Profile Profile
+	// Stealth trades most of the upstream capacity for query names that
+	// look less like a tunnel's: about half as long, in labels of no
+	// fixed length. The server needs no setting for it.
+	Stealth bool
+	// Record is the type of record answers come in; zero means TXT.
+	Record Record
+	Logger *slog.Logger
+}
+
+// ClientConn is a net.PacketConn whose packets travel to the tunnel server
+// inside DNS queries and responses sent over link. The address passed to
+// WriteTo is ignored; ReadFrom reports transport.PeerAddr.
+type ClientConn struct {
+	cfg   ClientConfig
+	link  net.PacketConn
+	id    ClientID
+	shape shape
+	mtu   int
+
+	out  chan []byte
+	in   chan []byte
+	poll chan struct{}
+
+	readDeadline *deadline.Deadline
+	closed       chan struct{}
+	closeOnce    sync.Once
+	linkOnce     sync.Once
+	wg           sync.WaitGroup
+}
+
+// NewClientConn starts a tunnel client over link. The ClientConn owns link
+// and closes it when closed.
+func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
+	if cfg.Profile == nil {
+		return nil, errors.New("dnswire: no profile")
+	}
+	if cfg.Zone.name == "" {
+		return nil, errors.New("dnswire: no zone")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	if cfg.Record == 0 {
+		cfg.Record = RecordTXT
+	}
+	names := shapeFor(cfg.Stealth)
+	mtu := upstreamMTU(cfg.Profile, names, cfg.Zone)
+	if mtu < minUpstreamPacket {
+		return nil, fmt.Errorf("dnswire: zone %s leaves room for packets of only %d bytes, less than the %d needed",
+			cfg.Zone, mtu, minUpstreamPacket)
+	}
+	c := &ClientConn{
+		cfg:          cfg,
+		link:         link,
+		id:           NewClientID(),
+		shape:        names,
+		mtu:          mtu,
+		out:          make(chan []byte, queueSize),
+		in:           make(chan []byte, queueSize),
+		poll:         make(chan struct{}, pollBurst),
+		readDeadline: deadline.New(),
+		closed:       make(chan struct{}),
+	}
+	c.wg.Add(2)
+	go c.sendLoop()
+	go c.recvLoop()
+	return c, nil
+}
+
+// MaxPacketSize implements transport.PacketSizer: the largest packet that
+// fits in one query under the zone.
+func (c *ClientConn) MaxPacketSize() int { return c.mtu }
+
+// ClientID returns the random ID routing this connection on the server.
+func (c *ClientConn) ClientID() ClientID { return c.id }
+
+// WriteTo queues p for sending. It never blocks: when the queue is full the
+// packet is dropped, like an overloaded UDP socket would.
+func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if len(p) > c.mtu {
+		return 0, errors.New("dnswire: packet larger than MaxPacketSize")
+	}
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+	select {
+	case c.out <- append([]byte(nil), p...):
+	default:
+	}
+	return len(p), nil
+}
+
+// ReadFrom returns the next packet from the server.
+func (c *ClientConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case pkt := <-c.in:
+		return copy(p, pkt), transport.PeerAddr{}, nil
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	case <-c.readDeadline.Done():
+		return 0, nil, os.ErrDeadlineExceeded
+	}
+}
+
+// Close stops the connection and closes its link.
+func (c *ClientConn) Close() error {
+	c.shutdown()
+	var err error
+	c.linkOnce.Do(func() { err = c.link.Close() })
+	c.wg.Wait()
+	return err
+}
+
+// shutdown marks the connection closed; it is safe to call more than once.
+func (c *ClientConn) shutdown() {
+	c.closeOnce.Do(func() { close(c.closed) })
+}
+
+func (c *ClientConn) LocalAddr() net.Addr { return transport.PeerAddr{} }
+
+func (c *ClientConn) SetDeadline(t time.Time) error {
+	c.readDeadline.Set(t)
+	return nil
+}
+
+func (c *ClientConn) SetReadDeadline(t time.Time) error {
+	c.readDeadline.Set(t)
+	return nil
+}
+
+// SetWriteDeadline is a no-op: writes never block.
+func (c *ClientConn) SetWriteDeadline(time.Time) error { return nil }
+
+// sendLoop turns queued packets and polls into queries.
+func (c *ClientConn) sendLoop() {
+	defer c.wg.Done()
+
+	capacity := c.shape.capacity(c.cfg.Zone)
+	pollDelay := initPollDelay
+	timer := time.NewTimer(pollDelay)
+	defer timer.Stop()
+	var pending []byte // a packet that did not fit in the previous query
+
+	for {
+		var packets [][]byte
+		timedOut := false
+
+		first := pending
+		pending = nil
+		if first == nil {
+			// Real data first; consider polling only when idle.
+			select {
+			case first = <-c.out:
+			default:
+				select {
+				case first = <-c.out:
+				case <-c.poll:
+				case <-timer.C:
+					timedOut = true
+				case <-c.closed:
+					return
+				}
+			}
+		}
+
+		if first != nil {
+			packets = append(packets, first)
+			// A data query also serves as one owed poll.
+			select {
+			case <-c.poll:
+			default:
+			}
+			// Pack whatever else is already waiting and fits.
+		fill:
+			for {
+				select {
+				case p := <-c.out:
+					if c.cfg.Profile.UpstreamSize(append(packets, p)) > capacity {
+						pending = p
+						break fill
+					}
+					packets = append(packets, p)
+				default:
+					break fill
+				}
+			}
+		}
+
+		if timedOut {
+			pollDelay = min(pollDelay*2, maxPollDelay)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			pollDelay = initPollDelay
+		}
+		timer.Reset(pollDelay)
+
+		if err := c.send(packets); err != nil {
+			select {
+			case <-c.closed:
+				return
+			default:
+			}
+			c.cfg.Logger.Debug("dns query send failed", "err", err)
+		}
+	}
+}
+
+func (c *ClientConn) send(packets [][]byte) error {
+	payload := c.cfg.Profile.AppendUpstream(nil, c.id, packets)
+	name, err := c.shape.encode(payload, c.cfg.Zone)
+	if err != nil {
+		return err
+	}
+	msg, err := buildQuery(name, c.cfg.Record)
+	if err != nil {
+		return err
+	}
+	_, err = c.link.WriteTo(msg, transport.PeerAddr{})
+	return err
+}
+
+// recvLoop unpacks responses into the incoming queue. Each response that
+// carried data earns an immediate poll, so the number of queries in flight
+// grows with the rate the server is sending at.
+func (c *ClientConn) recvLoop() {
+	defer c.wg.Done()
+	buf := make([]byte, maxMessageSize)
+	for {
+		n, _, err := c.link.ReadFrom(buf)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				c.shutdown()
+				return
+			}
+			select {
+			case <-c.closed:
+				return
+			case <-time.After(10 * time.Millisecond): // no hot loop on a failing link
+			}
+			c.cfg.Logger.Debug("dns link read failed", "err", err)
+			continue
+		}
+
+		payload, err := parseResponse(buf[:n], c.cfg.Zone, c.cfg.Record)
+		if err != nil {
+			continue
+		}
+		packets, err := c.cfg.Profile.ParseDownstream(payload)
+		if err != nil || len(packets) == 0 {
+			continue
+		}
+		for _, p := range packets {
+			select {
+			case c.in <- append([]byte(nil), p...):
+			default:
+			}
+		}
+		select {
+		case c.poll <- struct{}{}:
+		default:
+		}
+	}
+}

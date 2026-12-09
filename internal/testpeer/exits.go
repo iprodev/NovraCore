@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package testpeer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/transport"
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// Exits are stand-in exits for tests of what sits above the chains: an
+// exit stage, "fake", of which a profile can have several by name, and
+// each of which the test can break, so that it cannot be built, or
+// silence, so that it is built and carries nothing. A stream through one
+// that works is echoed by its far end; a stream to refused.test is
+// refused there.
+type Exits struct {
+	mu      sync.Mutex
+	broken  map[string]bool
+	silent  map[string]bool
+	built   []string
+	open    int
+	dials   int
+	reached []string // where streams were dialled to
+}
+
+// NewExits returns a set of exits that all work.
+func NewExits() *Exits {
+	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}}
+}
+
+// Break makes the exit of a name impossible to build, or mends it.
+func (x *Exits) Break(name string, on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.broken[name] = on
+}
+
+// Silence makes the exit of a name carry nothing, or ends that: its dials
+// are not answered for as long as the caller waits.
+func (x *Exits) Silence(name string, on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.silent[name] = on
+}
+
+// Builds returns the names of the exits built since it was last asked, in
+// order, whether the build succeeded or not.
+func (x *Exits) Builds() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	out := strings.Join(x.built, " ")
+	x.built = nil
+	return out
+}
+
+// Open returns how many exits are built and not closed.
+func (x *Exits) Open() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.open
+}
+
+// Dials returns how many streams were asked of the exits.
+func (x *Exits) Dials() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.dials
+}
+
+// Reached returns where streams were dialled to since it was last asked.
+func (x *Exits) Reached() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	out := x.reached
+	x.reached = nil
+	return out
+}
+
+// Spec returns the exit to register. It runs on any carrier that carries
+// streams. Its options are name, and packets for whether it says it
+// carries datagrams (it carries none).
+func (x *Exits) Spec() transport.Spec {
+	return transport.Spec{
+		Kind: transport.KindExit, Name: "fake",
+		Requires: transport.CapStream, Provides: transport.CapStream | transport.CapDatagram,
+		New: func(_ context.Context, _ transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
+			var options struct {
+				Name    string `json:"name"`
+				Packets bool   `json:"packets"`
+			}
+			if err := transport.DecodeOptions(raw, &options); err != nil {
+				return nil, err
+			}
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			x.built = append(x.built, options.Name)
+			if x.broken[options.Name] {
+				return nil, fmt.Errorf("%s is broken", options.Name)
+			}
+			x.open++
+			return &fakeExit{exits: x, name: options.Name, packets: options.Packets}, nil
+		},
+	}
+}
+
+// ExitsProfile returns a profile with a chain for each name, each a fake
+// exit on the direct carrier.
+func ExitsProfile(id string, names ...string) config.Profile {
+	p := config.Profile{Schema: config.SchemaVersion, ID: id, Name: strings.ToUpper(id[:1]) + id[1:]}
+	for _, name := range names {
+		options, _ := json.Marshal(map[string]any{"type": "fake", "name": name})
+		p.Chains = append(p.Chains, config.Chain{
+			Exit:    config.Stage{Type: "fake", Options: options},
+			Carrier: config.Stage{Type: "direct"},
+		})
+	}
+	return p
+}
+
+type fakeExit struct {
+	exits   *Exits
+	name    string
+	packets bool
+	once    sync.Once
+}
+
+func (f *fakeExit) Name() string { return "fake-" + f.name }
+
+func (f *fakeExit) Capabilities() transport.Capability {
+	if f.packets {
+		return transport.CapStream | transport.CapDatagram
+	}
+	return transport.CapStream
+}
+
+func (f *fakeExit) Close() error {
+	f.once.Do(func() {
+		f.exits.mu.Lock()
+		f.exits.open--
+		f.exits.mu.Unlock()
+	})
+	return nil
+}
+
+func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	f.exits.mu.Lock()
+	f.exits.dials++
+	silent := f.exits.silent[f.name]
+	f.exits.reached = append(f.exits.reached, dst.String())
+	f.exits.mu.Unlock()
+	switch {
+	case silent:
+		<-ctx.Done()
+		return nil, &transport.DialError{Code: transport.DialTimeout, Err: ctx.Err()}
+	case dst.Host() == "refused.test":
+		return nil, &transport.DialError{Code: transport.DialConnectionRefused, Err: syscall.ECONNREFUSED}
+	}
+	near, far := net.Pipe()
+	go func() {
+		defer far.Close()
+		if dst.Port() == 53 {
+			answerDNS(far)
+			return
+		}
+		io.Copy(far, far)
+	}()
+	return near, nil
+}
+
+// ExitsAddress is the address every name has, as far as the resolvers
+// reached through the stand-in exits know.
+var ExitsAddress = netip.MustParseAddr("192.0.2.80")
+
+// answerDNS is a resolver on a stream: queries with two bytes of length
+// before them, each answered with ExitsAddress if it asks for an IPv4
+// address and with no records otherwise.
+func answerDNS(conn net.Conn) {
+	for {
+		var size [2]byte
+		if _, err := io.ReadFull(conn, size[:]); err != nil {
+			return
+		}
+		query := make([]byte, int(size[0])<<8|int(size[1]))
+		if _, err := io.ReadFull(conn, query); err != nil {
+			return
+		}
+		var p dnsmessage.Parser
+		h, err := p.Start(query)
+		if err != nil {
+			return
+		}
+		q, err := p.Question()
+		if err != nil {
+			return
+		}
+		b := dnsmessage.NewBuilder(make([]byte, 2, 514), dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true})
+		b.StartQuestions()
+		b.Question(q)
+		b.StartAnswers()
+		if q.Type == dnsmessage.TypeA {
+			b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: ExitsAddress.As4()})
+		}
+		msg, err := b.Finish()
+		if err != nil {
+			return
+		}
+		msg[0], msg[1] = byte((len(msg)-2)>>8), byte(len(msg)-2)
+		if _, err := conn.Write(msg); err != nil {
+			return
+		}
+	}
+}
+
+func (f *fakeExit) DialPacket(context.Context, transport.Address) (net.PacketConn, error) {
+	return nil, errors.New("the stand-in exits carry no datagrams")
+}

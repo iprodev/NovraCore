@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package netstack
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+)
+
+// recorder is a handler that echoes what it is sent, except to the
+// destinations it was told to refuse, and remembers the flows it saw.
+type recorder struct {
+	mu      sync.Mutex
+	streams []Flow
+	flows   []Flow
+	refused map[netip.AddrPort]bool
+	ignored map[netip.AddrPort]bool
+}
+
+func (r *recorder) Stream(flow Flow, accept func() (net.Conn, error), refuse func()) {
+	r.mu.Lock()
+	r.streams = append(r.streams, flow)
+	refused, ignored := r.refused[flow.Dst], r.ignored[flow.Dst]
+	r.mu.Unlock()
+	if ignored {
+		return // deciding nothing refuses
+	}
+	if refused {
+		refuse()
+		return
+	}
+	conn, err := accept()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	io.Copy(conn, conn)
+}
+
+func (r *recorder) Datagrams(flow Flow, conn net.Conn) {
+	r.mu.Lock()
+	r.flows = append(r.flows, flow)
+	r.mu.Unlock()
+	defer conn.Close()
+	buf := make([]byte, 2000)
+	for {
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		conn.Write(append([]byte("re:"), buf[:n]...))
+	}
+}
+
+// behindGateway returns a host whose packets all go to a gateway with the
+// handler given, as an application's go to a TUN device.
+func behindGateway(t *testing.T, handler Handler) (*Stack, *Gateway) {
+	t.Helper()
+	const mtu = 1400
+	host, err := New([]netip.Addr{netip.MustParseAddr("10.9.0.2"), netip.MustParseAddr("fd00:9::2")}, nil, mtu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway, err := NewGateway(mtu, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, mtu)
+		for {
+			n, err := host.ReadPacket(buf)
+			if err != nil {
+				return
+			}
+			gateway.WritePacket(buf[:n])
+		}
+	}()
+	go func() {
+		buf := make([]byte, mtu)
+		for {
+			n, err := gateway.ReadPacket(buf)
+			if err != nil {
+				return
+			}
+			host.WritePacket(buf[:n])
+		}
+	}()
+	t.Cleanup(func() {
+		host.Close()
+		gateway.Close()
+	})
+	return host, gateway
+}
+
+// A gateway answers for every destination: what an application sends to
+// any address comes to the handler, with where it was going.
+func TestGatewayStreams(t *testing.T) {
+	handler := &recorder{refused: map[netip.AddrPort]bool{netip.MustParseAddrPort("203.0.113.9:25"): true}, ignored: map[netip.AddrPort]bool{netip.MustParseAddrPort("203.0.113.9:26"): true}}
+	host, gateway := behindGateway(t, handler)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	for _, dst := range []string{"198.51.100.7:443", "[2001:db8::7]:8443", "10.9.0.1:80"} {
+		conn, err := host.DialContext(ctx, "tcp", dst)
+		if err != nil {
+			t.Fatalf("%s: %v", dst, err)
+		}
+		// More than the windows hold, both ways at once.
+		sent := make([]byte, 300<<10)
+		rand.Read(sent)
+		go func() {
+			conn.Write(sent)
+		}()
+		got := make([]byte, len(sent))
+		conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, sent) {
+			t.Fatalf("%s: the echo: %v", dst, err)
+		}
+		conn.Close()
+	}
+	handler.mu.Lock()
+	if len(handler.streams) != 3 {
+		t.Fatalf("streams seen: %v", handler.streams)
+	}
+	for i, want := range []string{"198.51.100.7:443", "[2001:db8::7]:8443", "10.9.0.1:80"} {
+		flow := handler.streams[i]
+		wantSrc := "10.9.0.2"
+		if flow.Dst.Addr().Is6() {
+			wantSrc = "fd00:9::2"
+		}
+		if flow.Dst.String() != want || flow.Src.Addr().String() != wantSrc || flow.Src.Port() == 0 {
+			t.Errorf("stream %d: %+v, want one to %s from %s", i, flow, want, wantSrc)
+		}
+	}
+	handler.mu.Unlock()
+
+	// A connection the handler refuses, or does not decide, is reset:
+	// the application is told at once, as by a host with nothing on
+	// that port.
+	for _, dst := range []string{"203.0.113.9:25", "203.0.113.9:26"} {
+		start := time.Now()
+		conn, err := host.DialContext(ctx, "tcp", dst)
+		if err == nil {
+			conn.Close()
+			t.Fatalf("%s: connected", dst)
+		}
+		if time.Since(start) > 3*time.Second {
+			t.Errorf("%s: refused only after %v: %v", dst, time.Since(start), err)
+		}
+	}
+
+	// After Close nothing is carried, and reading packets ends.
+	gateway.Close()
+	if _, err := gateway.ReadPacket(make([]byte, 1400)); err == nil {
+		t.Error("a packet was read from a closed gateway")
+	}
+	gateway.WritePacket([]byte{0x45, 0, 0, 20})
+	gateway.Close()
+}
+
+func TestGatewayDatagrams(t *testing.T) {
+	handler := &recorder{}
+	host, _ := behindGateway(t, handler)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	for _, dst := range []string{"198.51.100.7:53", "[2001:db8::7]:443"} {
+		conn, err := host.DialContext(ctx, "udp", dst)
+		if err != nil {
+			t.Fatalf("%s: %v", dst, err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		for _, text := range []string{"one", "two", "three"} {
+			if _, err := conn.Write([]byte(text)); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 100)
+			n, err := conn.Read(buf)
+			if err != nil || string(buf[:n]) != "re:"+text {
+				t.Fatalf("%s: %q came back as %q: %v", dst, text, buf[:n], err)
+			}
+		}
+		conn.Close()
+	}
+	// One flow for each socket, however many datagrams it sent.
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	if len(handler.flows) != 2 || handler.flows[0].Dst.String() != "198.51.100.7:53" || handler.flows[1].Dst.String() != "[2001:db8::7]:443" {
+		t.Errorf("flows seen: %v", handler.flows)
+	}
+}

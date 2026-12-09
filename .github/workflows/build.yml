@@ -1,0 +1,63 @@
+name: build
+
+# The command line client: novra and its service novrad, for every kind of
+# machine a release carries.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: The version the programs say they are, as v1.2.3
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - linux/amd64
+          - linux/arm64
+          - linux/arm
+          - linux/mips/softfloat
+          - linux/mipsle/softfloat
+          - windows/amd64
+          - windows/arm64
+          - darwin/amd64
+          - darwin/arm64
+          - android/arm64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: build ${{ matrix.target }}
+        id: build
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          args=(TARGETS="$TARGET" DATE="$(git log -1 --format=%cI)")
+          if [ -n "$VERSION" ]; then args+=(VERSION="$VERSION"); fi
+          make cross "${args[@]}"
+          ls -l dist
+          # An artifact's name cannot have a slash in it.
+          echo "name=$(echo "$TARGET" | cut -d/ -f1,2 | tr / -)" >> "$GITHUB_OUTPUT"
+      - name: what was built says what it is
+        if: matrix.target == 'linux/amd64'
+        run: dist/novra-linux-amd64 version && dist/novrad-linux-amd64 version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: novra-${{ steps.build.outputs.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
