@@ -83,19 +83,14 @@ jobs:
     needs: version
     uses: ./.github/workflows/check.yml
 
-  build:
-    needs: version
-    uses: ./.github/workflows/build.yml
-    with:
-      version: ${{ needs.version.outputs.tag }}
-
-  # Since 2026-12-10 a release carries the programs for Android (Termux)
-  # alone, and the router and desktop tests (openwrt.yml, linux.yml) are
-  # run by hand: the owner's choice, so that the app can move faster. The
-  # last release with every program and the router installer is v0.23.0.
+  # Since 2026-12-10 a release is the version of the module the app is
+  # built on, and carries no programs; the programs, and the router and
+  # desktop tests (build.yml, openwrt.yml, linux.yml), are run by hand:
+  # the owner's choice, so that the app can move faster. The last release
+  # with every program and the router installer is v0.23.0.
 
   publish:
-    needs: [version, check, build]
+    needs: [version, check]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -105,38 +100,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: what the workflows built
-        uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - name: all of it is there
-        run: |
-          set -euo pipefail
-          cd dist
-          ls -l
-          all=$(find . -maxdepth 1 -type f | wc -l)
-          [ "$all" = 2 ] && [ -f novra-android-arm64 ] && [ -f novrad-android-arm64 ] || {
-            echo "a release has novra and novrad for Android, and nothing else" >&2
-            exit 1
-          }
-          # They cannot run here; they name their version.
-          for c in novra novrad; do
-            grep -q -a -F "$TAG" "$c-android-arm64" || { echo "$c-android-arm64 does not name $TAG" >&2; exit 1; }
-          done
-      - name: checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          sha256sum * > sha256sums.txt
-          cat sha256sums.txt
       - name: notes
         run: |
           set -euo pipefail
           {
-            echo "The command line client \`novra\` and its service \`novrad\` for Android (Termux). The Go module \`github.com/iprodev/novracore\` at this version is what [the app](https://github.com/iprodev/Novra) is built on."
+            echo "The Go module \`github.com/iprodev/novracore\` at this version is the engine [the app](https://github.com/iprodev/Novra) is built on."
             echo
-            echo "For now a release carries the Android programs alone. The programs for Linux, Windows, macOS and routers, and the router installer, are in [v0.23.0](https://github.com/iprodev/NovraCore/releases/tag/v0.23.0)."
+            echo "For now a release carries no programs. \`novra\` and \`novrad\` for every kind of machine, Android (Termux) included, and the router installer, are in [v0.23.0](https://github.com/iprodev/NovraCore/releases/tag/v0.23.0)."
           } > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md"
       - name: publish
@@ -153,11 +123,12 @@ jobs:
             git tag -a "$TAG" -m "$TAG"
             git push origin "$TAG"
           fi
-          flags=(--verify-tag --generate-notes --notes-file "$RUNNER_TEMP/notes.md" --title "Novra Core $TAG")
-          # Tags like v0.2.0-rc1 are pre-releases; plain versions become
-          # "latest", so releases/latest/download/<file> links keep working.
+          # A release with no programs is not made "latest": the last one
+          # with programs (v0.23.0) stays it, so that links to
+          # releases/latest/download/<file> keep working.
+          flags=(--verify-tag --generate-notes --notes-file "$RUNNER_TEMP/notes.md" --title "Novra Core $TAG" --latest=false)
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" dist/* "${flags[@]}"
+          gh release create "$TAG" "${flags[@]}"
       - name: nothing was published
         if: ${{ inputs.dry_run }}
-        run: echo "A dry run - $TAG was built and checked, and nothing was tagged or published."
+        run: echo "A dry run - $TAG was checked, and nothing was tagged or published."

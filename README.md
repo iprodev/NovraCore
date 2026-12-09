@@ -73,17 +73,16 @@ See the [roadmap](docs/ARCHITECTURE.md#19-roadmap).
 
 ## Download
 
-Releases on the
-[Releases page](https://github.com/iprodev/NovraCore/releases) have static
-binaries of `novra` and `novrad` for Android, with SHA-256 checksums in
-`sha256sums.txt`. For now only Android is built, tested and released, so
-that the app moves faster; the binaries for Linux (including MIPS routers),
-Windows and macOS, and the router installer, are in
+For now only the Android app is built, tested and released, so that it
+moves faster; the core's releases are the versions the app is built on and
+carry no programs. Static binaries of `novra` and `novrad` for Android,
+Linux (including MIPS routers), Windows and macOS, with SHA-256 checksums
+in `sha256sums.txt`, and the router installer, are in
 [v0.23.0](https://github.com/iprodev/NovraCore/releases/tag/v0.23.0). On a
 phone, the Android binary runs in [Termux](https://termux.dev):
 
 ```sh
-curl -LO https://github.com/iprodev/NovraCore/releases/latest/download/novra-android-arm64
+curl -LO https://github.com/iprodev/NovraCore/releases/download/v0.23.0/novra-android-arm64
 chmod +x novra-android-arm64
 ./novra-android-arm64 connect 'novra://…'
 ```

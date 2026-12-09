@@ -1,12 +1,11 @@
 name: build
 
-# The command line client: novra and its service novrad. Since 2026-12-10
-# only for Android (Termux), which is all a release carries for now (the
-# owner's choice); with "all", for every kind of machine.
+# The command line client: novra and its service novrad, for Android
+# (Termux), or with "all" for every kind of machine.
+#
+# Run by hand: since 2026-12-10 the core's releases carry no programs, only
+# the version of the module the app is built on (the owner's choice).
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       all:
