@@ -997,12 +997,14 @@ to its upstream servers are caught by the port-53 rule and answered by the
 engine's resolver (§5.2); the network's own resolvers, for names sent
 directly, are those OpenWrt keeps in `/tmp/resolv.conf.d/resolv.conf.auto`.
 
-Tested in CI and before every release: the x86-64 image of OpenWrt 25.12,
-24.10 and 23.05 booted in QEMU, with a device on its LAN and the tunnel's
-server on its WAN (`scripts/openwrt-e2e.sh`), through installing from a
-release, names, the router's own traffic, the end of a request, a reboot,
-the compressed program, removal, and a router without the TUN driver or the
-internet; the programs for ARM and MIPS are started under user-mode
+Tested in CI and before every release: OpenWrt booted in QEMU with a
+device on its LAN and the tunnel's server on its WAN
+(`scripts/openwrt-e2e.sh`) — the x86-64 image of 25.12, 24.10 and 23.05,
+and the big-endian MIPS image (Malta) of 25.12 and 24.10, the processor
+most routers have — through installing from a release, names, the
+router's own traffic, the end of a request, a reboot, the compressed
+program, removal, and a router without the TUN driver or the internet; the
+programs for ARM and little-endian MIPS are started under user-mode
 emulation. Not yet run on a physical router. ARMv5 and ARMv6 are not
 supported (`GOARM=7`). Connections from the internet to the router or its
 LAN (port forwards) do not work while connected: their replies are routed

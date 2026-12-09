@@ -91,14 +91,15 @@ go build -o "$WORK/tunnelserver" ./internal/e2e/tunnelserver
 file "$WORK/novra" 2> /dev/null || true
 
 say "OpenWrt $VERSION, $TARGET"
+# OpenWrt's server is sometimes busy (503) for a while.
 fetch() {
-	curl -fsSL --retry 3 -o "$WORK/$1" "$base/$1"
+	curl -fsSL --retry 8 --retry-delay 15 -o "$WORK/$1" "$base/$1"
 	(cd "$WORK" && grep " \*$1\$" sha256sums | sha256sum -c -)
 }
 case "$TARGET" in
 	x86-64)
 		base=https://downloads.openwrt.org/releases/$VERSION/targets/x86/64
-		curl -fsSL --retry 3 -o "$WORK/sha256sums" "$base/sha256sums"
+		curl -fsSL --retry 8 --retry-delay 15 -o "$WORK/sha256sums" "$base/sha256sums"
 		image=openwrt-$VERSION-x86-64-generic-squashfs-combined.img.gz
 		fetch "$image"
 		# The image has padding after its end, which gunzip says
@@ -107,7 +108,7 @@ case "$TARGET" in
 		;;
 	malta-be)
 		base=https://downloads.openwrt.org/releases/$VERSION/targets/malta/be
-		curl -fsSL --retry 3 -o "$WORK/sha256sums" "$base/sha256sums"
+		curl -fsSL --retry 8 --retry-delay 15 -o "$WORK/sha256sums" "$base/sha256sums"
 		kernel=openwrt-$VERSION-malta-be-vmlinux.elf
 		image=openwrt-$VERSION-malta-be-rootfs-squashfs.img.gz
 		fetch "$kernel"
