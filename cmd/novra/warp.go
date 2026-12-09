@@ -285,6 +285,11 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		for i := 0; i < len(device.Reserved) && i < len(wg.Reserved); i++ {
 			wg.Reserved[i] = byte(device.Reserved[i])
 		}
+		// The noise the tunnel sends before its handshake goes before
+		// the probe's too.
+		if wg.Noise, err = exit.WireGuardNoise(c.Exit.Options); err != nil {
+			return fmt.Errorf("the link's noise: %v", err)
+		}
 		// Endpoints answer the handshake of a key they know, and a
 		// device that was last used over MASQUE has its MASQUE key
 		// there: it is brought back first, as the WireGuard exit would.

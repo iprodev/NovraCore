@@ -6,6 +6,7 @@
 package testpeer
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"fmt"
@@ -40,6 +41,25 @@ type reservedBind struct {
 	// silent drops what comes after the handshake, as a censor that lets
 	// handshakes through may.
 	silent atomic.Bool
+	// noise counts the datagrams that are no WireGuard message, and
+	// beforeInitiation the initiations that some came before.
+	noise, beforeInitiation atomic.Int64
+	// quiet, when set, drops initiations that no noise came before, as a
+	// censor that knows WireGuard's first message may.
+	quiet atomic.Bool
+	// require, when set, drops initiations whose noise did not begin
+	// with a datagram it accepts.
+	require atomic.Pointer[func([]byte) bool]
+	// flows are what came since the last initiation, by where it came
+	// from, as a censor sees each flow on its own.
+	mu    sync.Mutex
+	flows map[string]*flow
+}
+
+// flow is the noise that came on one flow since its last initiation.
+type flow struct {
+	count int
+	first []byte
 }
 
 // wgData is the type of WireGuard's messages that carry the tunnel's
@@ -52,8 +72,42 @@ func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		fns[i] = func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 			n, err := fn(packets, sizes, eps)
 			for j := 0; j < n; j++ {
-				if sizes[j] < 4 {
+				from := ""
+				if eps[j] != nil {
+					from = eps[j].DstToString()
+				}
+				if sizes[j] < 4 || packets[j][0] < 1 || packets[j][0] > 4 {
+					// Not WireGuard: noise, which WireGuard drops.
+					b.noise.Add(1)
+					b.mu.Lock()
+					if b.flows == nil {
+						b.flows = map[string]*flow{}
+					}
+					f := b.flows[from]
+					if f == nil {
+						f = &flow{first: bytes.Clone(packets[j][:sizes[j]])}
+						b.flows[from] = f
+					}
+					f.count++
+					b.mu.Unlock()
+					sizes[j] = 0
 					continue
+				}
+				if packets[j][0] == 1 {
+					b.mu.Lock()
+					f := b.flows[from]
+					delete(b.flows, from)
+					b.mu.Unlock()
+					if f != nil {
+						b.beforeInitiation.Add(1)
+					} else if b.quiet.Load() {
+						sizes[j] = 0 // an initiation in the clear: dropped
+						continue
+					}
+					if require := b.require.Load(); require != nil && (f == nil || !(*require)(f.first)) {
+						sizes[j] = 0 // not what the censor lets by
+						continue
+					}
 				}
 				if [3]byte(packets[j][1:4]) != b.want {
 					b.wrong.Add(1)
@@ -114,6 +168,29 @@ func (p *WireGuard) Admit(t testing.TB, key []byte) {
 // Silence makes the peer go on answering handshakes and drop everything
 // that comes through the tunnel, or ends that.
 func (p *WireGuard) Silence(on bool) { p.bind.silent.Store(on) }
+
+// Noise counts the datagrams that came that are no WireGuard message, and
+// the handshake initiations that some came before.
+func (p *WireGuard) Noise() (datagrams, initiations int64) {
+	return p.bind.noise.Load(), p.bind.beforeInitiation.Load()
+}
+
+// RequireFirst makes the peer drop handshake initiations unless the noise
+// before them began with a datagram that accept accepts, as a censor that
+// lets a flow by for what its first datagram looks like would; nil ends
+// that.
+func (p *WireGuard) RequireFirst(accept func(first []byte) bool) {
+	if accept == nil {
+		p.bind.require.Store(nil)
+		return
+	}
+	p.bind.require.Store(&accept)
+}
+
+// DropBare makes the peer drop handshake initiations that no noise came
+// before, as a censor that recognises WireGuard's first message would, or
+// ends that.
+func (p *WireGuard) DropBare(on bool) { p.bind.quiet.Store(on) }
 
 // WrongReserved counts the messages that reached the peer without the
 // reserved bytes it expects.

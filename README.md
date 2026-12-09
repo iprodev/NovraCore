@@ -149,6 +149,12 @@ the tunnel the link tries first; `-wireguard` or `-masque` names the other:
 novra warp scan -set 'novra://…your WARP link…'
 ```
 
+Over WireGuard, a few datagrams of random bytes go before each handshake,
+so that a censor that judges a flow by its first datagrams sees no
+WireGuard first. When the endpoint does not answer from where you are, the
+engine tries it with other noise and then other WARP endpoints, and keeps
+what answers for that network.
+
 **Finding resolvers that work.** Put candidate resolvers in a file, one or
 more per line (any of the forms below, or CIDR ranges such as `192.0.2.0/24`
 and `tcp://192.0.2.0/24`), and let `novra scan` test them against your server. With `-top`, it prints your link again with the fastest

@@ -364,9 +364,9 @@ func (s *Store) Recall(profile, network string) string {
 	return p.Last
 }
 
-// RecallResolvers returns the resolvers a search found for a chain of a
-// profile on a network, or nothing.
-func (s *Store) RecallResolvers(profile, network, chain string) []string {
+// RecallFound returns what a search found for a chain of a profile on a
+// network, or nothing: resolvers, or what else the engine keeps there.
+func (s *Store) RecallFound(profile, network, chain string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.readMemory().Profiles[profile]
@@ -380,9 +380,9 @@ func (s *Store) RecallResolvers(profile, network, chain string) []string {
 	return append([]string(nil), r.Found[chain].Resolvers...)
 }
 
-// RememberResolvers notes the resolvers a search found for a chain of a
-// profile on a network, in place of what was found there before.
-func (s *Store) RememberResolvers(profile, network, chain string, resolvers []string) error {
+// RememberFound notes what a search found for a chain of a profile on a
+// network, in place of what was found there before; at most eight things.
+func (s *Store) RememberFound(profile, network, chain string, resolvers []string) error {
 	if network == "" || len(resolvers) == 0 {
 		return nil
 	}

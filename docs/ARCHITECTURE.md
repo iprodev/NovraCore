@@ -687,8 +687,18 @@ carries it (command 3, §8.1).
   the `direct` carrier, or a stream through the relay exit, which makes WARP
   reachable where only DNS gets out. WireGuard's messages go through a bind
   of Novra's own, which opens the path when the tunnel is set up, reopens it
-  when it is lost, and keeps WARP's three reserved bytes. Handshake
-  obfuscation is planned.
+  when it is lost, and keeps WARP's three reserved bytes.
+  **Noise** (implemented, `warp.Noise`): over the network itself, a few
+  datagrams of random bytes go before every handshake initiation (five of
+  16 to 64 bytes, 5 to 20 ms apart, by default), and the first may instead
+  look like a DNS question or a STUN request (`"noise": {"first": "dns"}`).
+  WireGuard's first message has a fixed size and first byte; datagrams in
+  front of it change what a censor that judges a flow by its first
+  datagrams sees, and the endpoint drops them, since none begins with a
+  WireGuard message type. `{"count": 0}` sends none; through a tunnel none
+  is sent. This is what AmneziaWG's junk packets and imitated first packet
+  do for WARP; whether it gets through where WireGuard is filtered has not
+  been tried from inside Iran.
 - A user-space netstack (gVisor, set up in `internal/netstack`) inside
   either exit turns the tunnel's packets back into the streams and datagrams
   asked for; names are looked up inside the tunnel. Its TCP finds loss by
@@ -769,8 +779,8 @@ again with the fastest endpoint. Details and what is not known are in
 [`docs/protocols/warp.md`](protocols/warp.md).
 
 - **WireGuard.** It brings the device to WireGuard if it is on MASQUE, then
-  starts one WireGuard handshake with each candidate and counts an endpoint
-  only if its response verifies.
+  starts one WireGuard handshake with each candidate, after the link's
+  noise, and counts an endpoint only if its response verifies.
 - **MASQUE** (over HTTP/3). It starts the QUIC handshake with a key made for
   the purpose and counts an endpoint that presents a pinned key; the device
   is not involved. Before `-set` writes an endpoint into the link, it opens
@@ -784,6 +794,21 @@ would, and asks a question inside the tunnel (`exit.Carries`; the MASQUE
 exit asks one as it connects anyway); the three fastest are tried. With
 `-check`, every endpoint that answered gets a trial, one at a time, and is
 reported as `data` or `dead`, and `-set` takes the fastest that carried.
+
+**In the engine** (implemented, `discover.WireGuardOf`). Before a chain of
+WARP over WireGuard straight over the network is built, the device's
+handshake is tried at its endpoint with its noise (2 s). If it is not
+answered, the device is brought back to WireGuard if the API says it is on
+MASQUE, and, with `discovery.enabled`, a search begins: the chain's own
+endpoint with the other kinds of noise (a DNS question first, a STUN
+request first, random bytes alone, none), then 48 of WARP's documented
+addresses and ports with the chain's noise and then each of the others,
+all paced 30 ms apart and given 2 s each, for at most 30 s; the first
+answer ends it. The chain is built with what answered, and that is
+remembered for the network once the chain has carried traffic. A search
+that finds nothing says so, and the chain is not built (it would wait for
+a handshake no endpoint gives, holding the device from the MASQUE chains);
+one chain is searched for at most once in ten minutes on a network.
 
 ### 9.3 Ladder
 

@@ -11,7 +11,12 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
+
+	"github.com/iprodev/novracore/internal/warp"
 )
+
+// wgInitiation is the type of WireGuard's first handshake message.
+const wgInitiation = 1
 
 const (
 	// linkDialTimeout bounds opening the path to the peer; it may lead
@@ -32,7 +37,9 @@ type linkBind struct {
 	dial     func(context.Context) (net.PacketConn, error)
 	endpoint linkEndpoint
 	reserved [3]byte
-	log      *slog.Logger
+	// noise goes before every handshake initiation (warp.Noise).
+	noise warp.Noise
+	log   *slog.Logger
 
 	mu     sync.Mutex
 	link   net.PacketConn
@@ -40,8 +47,8 @@ type linkBind struct {
 	cancel context.CancelFunc
 }
 
-func newLinkBind(dial func(context.Context) (net.PacketConn, error), peer string, reserved [3]byte, log *slog.Logger) *linkBind {
-	return &linkBind{dial: dial, endpoint: linkEndpoint(peer), reserved: reserved, log: log}
+func newLinkBind(dial func(context.Context) (net.PacketConn, error), peer string, reserved [3]byte, noise warp.Noise, log *slog.Logger) *linkBind {
+	return &linkBind{dial: dial, endpoint: linkEndpoint(peer), reserved: reserved, noise: noise, log: log}
 }
 
 // Open opens the path to the peer. It fails if the path cannot be opened,
@@ -149,15 +156,21 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 }
 
 // Send sends messages to the peer. Without a path they are lost, like any
-// datagram; WireGuard sends again.
+// datagram; WireGuard sends again. The noise goes before an initiation.
 func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 	b.mu.Lock()
-	link := b.link
+	link, ctx := b.link, b.ctx
 	b.mu.Unlock()
 	if link == nil {
 		return nil
 	}
 	for _, buf := range bufs {
+		if len(buf) > 0 && buf[0] == wgInitiation && b.noise.Count > 0 && ctx != nil {
+			if err := b.noise.Send(ctx, func(p []byte) error { _, err := link.WriteTo(p, nil); return err }); err != nil && ctx.Err() == nil {
+				b.drop(link)
+				return err
+			}
+		}
 		if len(buf) >= 4 {
 			buf[1], buf[2], buf[3] = b.reserved[0], b.reserved[1], b.reserved[2]
 		}

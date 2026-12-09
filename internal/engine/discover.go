@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -13,15 +14,17 @@ import (
 	"github.com/iprodev/novracore/internal/scan"
 )
 
-// ResolverMemory is where the engine keeps the resolvers a search found
-// for a chain on a network, so that the chain starts from them there the
-// next time. The store implements it; a Memory that does not, keeps none.
-type ResolverMemory interface {
-	// RecallResolvers returns what was found for the chain (by its
+// FoundMemory is where the engine keeps what a search found for a chain on
+// a network, so that the chain starts from it there the next time: the
+// resolvers of a chain over DNS, or the endpoint and noise of WARP over
+// WireGuard (under the chain's digest with "wg " in front). The store
+// implements it; a Memory that does not, keeps none.
+type FoundMemory interface {
+	// RecallFound returns what was found for the chain (by its
 	// digest) of a profile on a network, or nothing.
-	RecallResolvers(profile, network, chain string) []string
-	// RememberResolvers notes what was found.
-	RememberResolvers(profile, network, chain string, resolvers []string) error
+	RecallFound(profile, network, chain string) []string
+	// RememberFound notes what was found.
+	RememberFound(profile, network, chain string, found []string) error
 }
 
 const (
@@ -58,8 +61,8 @@ func (s *searches) may(key string, every time.Duration) bool {
 	return true
 }
 
-func (e *Engine) resolverMemory() ResolverMemory {
-	m, _ := e.cfg.Memory.(ResolverMemory)
+func (e *Engine) foundMemory() FoundMemory {
+	m, _ := e.cfg.Memory.(FoundMemory)
 	return m
 }
 
@@ -84,8 +87,8 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 	}
 	digest := c.Digest()
 	var remembered []string
-	if m := e.resolverMemory(); m != nil {
-		remembered = m.RecallResolvers(s.profile.ID, network, digest)
+	if m := e.foundMemory(); m != nil {
+		remembered = m.RecallFound(s.profile.ID, network, digest)
 	}
 	resolvers := discover.Merge(remembered, t.Resolvers)
 	if s.settings.Discovery.Enabled && !discover.Reaches(ctx, t, resolvers, reachTimeout) && ctx.Err() == nil {
@@ -129,10 +132,90 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 	}
 	resolvers := discover.Strings(found)
 	e.log.Info("found resolvers that carry the tunnel", "chain", i, "found", len(resolvers), "tried", looked)
-	if m := e.resolverMemory(); m != nil {
-		if err := m.RememberResolvers(s.profile.ID, network, digest, resolvers); err != nil {
+	if m := e.foundMemory(); m != nil {
+		if err := m.RememberFound(s.profile.ID, network, digest, resolvers); err != nil {
 			e.log.Debug("the resolvers found could not be noted", "err", err)
 		}
 	}
 	return resolvers
 }
+
+const (
+	// wireGuardSearchTimeout bounds a search for a WireGuard endpoint,
+	// and wireGuardCandidates is how many of WARP's addresses and ports
+	// it tries with each kind of noise.
+	wireGuardSearchTimeout = 30 * time.Second
+	wireGuardCandidates    = 48
+	// wireGuardProbeTimeout is how long one handshake is waited for.
+	wireGuardProbeTimeout = 2 * time.Second
+)
+
+// wireGuardFor returns chain i of a session as it is to be tried when it
+// is WARP over WireGuard straight over the network, and what was found for
+// it if a search found something. It starts from the endpoint and noise
+// found for it on this network. When the endpoint does not answer the
+// device's handshake, the device is brought back to WireGuard if it is on
+// MASQUE, and, if the settings allow it, the chain's endpoint with other
+// noise and then other endpoints of WARP's are tried until one answers.
+// What answers is remembered once the chain has connected through it (a
+// handshake that is answered is not yet data that passes). When a search
+// found nothing, the chain is not built: it would wait for a handshake that
+// no endpoint gives, and keep what it holds from the next chain meanwhile.
+// Any other chain is returned as it is.
+func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.Chain, network string) (config.Chain, []string, error) {
+	w, err := discover.WireGuardOf(c)
+	if err != nil {
+		return c, nil, nil
+	}
+	key := "wg " + s.profile.Chains[i].Digest()
+	if m := e.foundMemory(); m != nil {
+		if found := m.RecallFound(s.profile.ID, network, key); len(found) > 0 {
+			if out, err := discover.WithWireGuard(c, found); err == nil {
+				c = out
+				w, _ = discover.WireGuardOf(c)
+			}
+		}
+	}
+	if !s.settings.Discovery.Enabled || w.Answers(ctx, wireGuardProbeTimeout) || ctx.Err() != nil {
+		return c, nil, nil
+	}
+	if moved, err := w.ToWireGuard(ctx); err != nil {
+		e.log.Debug("whether the device is on WireGuard could not be asked", "chain", i, "err", err)
+	} else if moved {
+		e.log.Info("the device was on MASQUE and was brought back to WireGuard", "chain", i)
+		if w.Answers(ctx, wireGuardProbeTimeout) {
+			return c, nil, nil
+		}
+	}
+	if ctx.Err() != nil || !e.searches.may(s.profile.ID+"\x00"+network+"\x00"+key, e.searchEvery) {
+		return c, nil, nil
+	}
+	e.log.Info("WARP's WireGuard endpoint does not answer from here: looking for one that does", "chain", i, "endpoint", w.Endpoint.String())
+	sctx, cancel := context.WithTimeout(ctx, e.wireGuardSearchTimeout)
+	defer cancel()
+	found, ok := w.FindWireGuard(sctx, e.wireGuardCandidates(), wireGuardProbeTimeout)
+	if ctx.Err() != nil {
+		return c, nil, nil
+	}
+	if !ok {
+		e.log.Warn("no WARP endpoint answered the handshake: WireGuard may be blocked here", "chain", i)
+		return c, nil, errNoWireGuard
+	}
+	noise := "none"
+	switch {
+	case found.Noise.First != "":
+		noise = "a " + found.Noise.First + " packet and random bytes"
+	case found.Noise.Count > 0:
+		noise = "random bytes"
+	}
+	e.log.Info("found a WARP endpoint that answers the handshake", "chain", i, "endpoint", found.Endpoint.String(), "noise", noise, "rtt", found.RTT.Round(time.Millisecond).String())
+	out, err := discover.WithWireGuard(c, found.Strings())
+	if err != nil {
+		return c, nil, nil
+	}
+	return out, found.Strings(), nil
+}
+
+// errNoWireGuard is why a WARP chain over WireGuard is not built when a
+// search found no endpoint that answers.
+var errNoWireGuard = errors.New("no WARP endpoint answers the WireGuard handshake from here, with or without noise")

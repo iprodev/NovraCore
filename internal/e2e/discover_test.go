@@ -110,7 +110,7 @@ func TestTheEngineFindsResolvers(t *testing.T) {
 	if got := fetchThroughSOCKS5(t, ctx, status.SOCKS5, origin.URL); !bytes.Equal(got, body) {
 		t.Errorf("through the resolver found: %q", got)
 	}
-	if got := st.RecallResolvers(p.ID, "192.0.2.0/24", p.Chains[0].Digest()); len(got) != 1 || got[0] != working {
+	if got := st.RecallFound(p.ID, "192.0.2.0/24", p.Chains[0].Digest()); len(got) != 1 || got[0] != working {
 		t.Errorf("remembered for the network: %v", got)
 	}
 	for _, line := range []string{"looking for others", "found resolvers that carry the tunnel"} {

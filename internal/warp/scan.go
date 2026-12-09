@@ -53,7 +53,7 @@ const (
 	// each other within 20 ms, and WARP's endpoints may well share what
 	// they remember of a device, so probes sent in a burst would mostly
 	// look dead.
-	probeInterval = 30 * time.Millisecond
+	probeInterval = ProbeInterval
 	// maxEndpoints bounds how many endpoints one list may expand to.
 	maxEndpoints = 1 << 16
 )
@@ -171,6 +171,11 @@ type ScanResult struct {
 type EndpointProber interface {
 	Probe(ctx context.Context, endpoint netip.AddrPort) (time.Duration, error)
 }
+
+// ProbeInterval is the time between the starts of two probes of one
+// device: more than the grain of a handshake's time, so that each is newer
+// than the last, which a responder insists on.
+const ProbeInterval = 30 * time.Millisecond
 
 // Scan probes the endpoints one after another, probeInterval apart, each
 // with timeout to answer (two seconds if zero), and calls report once for

@@ -92,6 +92,63 @@ func TestWireGuardExit(t *testing.T) {
 	}
 }
 
+// Noise goes before every handshake over the network itself, so that a
+// censor that drops WireGuard's first message when it comes first does not
+// see it first; {"count": 0} sends none, and then such a censor stops it.
+func TestWireGuardNoise(t *testing.T) {
+	private, public := testpeer.WireGuardKeys(t)
+	peer := testpeer.StartWireGuard(t, public, [3]byte{})
+	peer.DropBare(true)
+	warm := func(options json.RawMessage) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		st, err := WarpWGSpec.New(ctx, transport.Env{}, carrier.Direct{}, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		return st.(transport.Warmer).Warm(ctx)
+	}
+	if err := warm(wireGuardOptionsFor(peer, private, [3]byte{})); err != nil {
+		t.Fatalf("with the default noise: %v", err)
+	}
+	datagrams, initiations := peer.Noise()
+	if initiations < 1 || datagrams < 5*initiations || datagrams > 5*initiations+5 {
+		t.Errorf("%d datagrams of noise before %d initiations", datagrams, initiations)
+	}
+
+	without := withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", map[string]any{"count": 0})
+	if err := warm(without); err == nil || !strings.Contains(err.Error(), "no handshake") {
+		t.Errorf("without noise, past a censor of handshakes: %v", err)
+	}
+	shaped := withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", map[string]any{"count": 2, "size": []int{100, 100}, "delay_ms": []int{0, 0}})
+	before, _ := peer.Noise()
+	if err := warm(shaped); err != nil {
+		t.Fatalf("with noise of its own: %v", err)
+	}
+	if after, _ := peer.Noise(); after-before < 2 {
+		t.Errorf("%d datagrams of noise", after-before)
+	}
+	for _, bad := range []map[string]any{
+		{"count": 33}, {"count": 2, "size": []int{10}}, {"count": 2, "size": []int{50, 10}},
+		{"count": 2, "size": []int{10, 2000}}, {"count": 2, "delay_ms": []int{0, 900}},
+	} {
+		if _, err := WarpWGSpec.New(context.Background(), transport.Env{}, carrier.Direct{}, withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", bad)); err == nil {
+			t.Errorf("noise %v was taken", bad)
+		}
+	}
+}
+
+// withOption returns options with one more field.
+func withOption(options json.RawMessage, name string, value any) json.RawMessage {
+	var fields map[string]any
+	json.Unmarshal(options, &fields)
+	fields[name] = value
+	raw, _ := json.Marshal(fields)
+	return raw
+}
+
 // Warm reports a tunnel that cannot work: here the peer does not know the
 // client's key.
 func TestWireGuardExitWithoutHandshake(t *testing.T) {

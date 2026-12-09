@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/warp"
 )
 
 const (
@@ -159,6 +161,8 @@ type Engine struct {
 	retryFirst, recheckAfter, probeTimeout time.Duration
 	healthInterval, raceAfter              time.Duration
 	searchTimeout, searchEvery             time.Duration
+	wireGuardSearchTimeout                 time.Duration
+	wireGuardCandidates                    func() []netip.AddrPort
 }
 
 type command struct {
@@ -205,6 +209,9 @@ func New(cfg Config) *Engine {
 
 		searchTimeout: searchTimeout,
 		searchEvery:   searchEvery,
+
+		wireGuardSearchTimeout: wireGuardSearchTimeout,
+		wireGuardCandidates:    func() []netip.AddrPort { return warp.Candidates(wireGuardCandidates) },
 	}
 	e.log = slog.New(tee{cfg.Logger.Handler(), e.hub.handler()})
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
@@ -333,6 +340,10 @@ type session struct {
 
 	// trying counts the attempts under way, by chain; e.mu guards it.
 	trying map[int]int
+	// found is what searches found for chains that connected in the
+	// round under way, by chain, to be remembered for the one kept; e.mu
+	// guards it.
+	found map[int][]string
 	// index is the chain in use and since when, and lost when chains
 	// were lost soon after they connected, by index; e.mu guards lost.
 	index int
@@ -676,9 +687,13 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		e.attempting(s, i, 1)
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
-		bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-		ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
-		cancel()
+		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
+		var ch *chain.Chain
+		if err == nil {
+			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
+			cancel()
+		}
 		if err == nil {
 			if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
 				err = fmt.Errorf("%s is up and carries nothing: %w", ch.String(), err)
@@ -688,6 +703,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		switch {
 		case err == nil:
+			if found != nil {
+				// Remembered if this chain is the one kept.
+				e.mu.Lock()
+				if s.found == nil {
+					s.found = map[int][]string{}
+				}
+				s.found[i] = found
+				e.mu.Unlock()
+			}
 		case ctx.Err() != nil:
 			// Another chain connected first, or connecting was called
 			// off: this one did not fail.
@@ -717,6 +741,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if e.cfg.Memory != nil {
 				if err := e.cfg.Memory.Remember(s.profile.ID, network, s.profile.Chains[r.Index].Digest()); err != nil {
 					e.log.Debug("which chain connected could not be noted", "err", err)
+				}
+			}
+			e.mu.Lock()
+			found := s.found[r.Index]
+			s.found = nil
+			e.mu.Unlock()
+			if m := e.foundMemory(); m != nil && found != nil {
+				if err := m.RememberFound(s.profile.ID, network, "wg "+s.profile.Chains[r.Index].Digest(), found); err != nil {
+					e.log.Debug("the endpoint found could not be noted", "err", err)
 				}
 			}
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}

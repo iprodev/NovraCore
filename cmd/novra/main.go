@@ -108,18 +108,19 @@ const usage = `usage:
                                     print a WARP link with that tunnel tried
                                     first: for a network where the one the
                                     link tries first does not connect.
-  novra warp scan [-masque|-wireguard] [-n 256] [-timeout 2s] [-all] [-set]
-                  <link|file> [endpoints]
+  novra warp scan [-masque|-wireguard] [-n 256] [-timeout 2s] [-all]
+                  [-check] [-set] <link|file> [endpoints]
                                     find WARP endpoints that answer, for the
                                     tunnel the link tries first or the one
                                     named, by starting a handshake with each:
                                     N of WARP's known addresses and ranges,
                                     or those in a file (IP:port, IP or CIDR).
+                                    -check opens a tunnel through each that
+                                    answered and says which carried data.
                                     With -set, print the link with the
-                                    fastest; for MASQUE, the fastest that
-                                    also carries a tunnel. For WireGuard, a
-                                    device that is on MASQUE is brought to
-                                    WireGuard first.
+                                    fastest through which a tunnel carried
+                                    data. For WireGuard, a device that is on
+                                    MASQUE is brought to WireGuard first.
 
 resolvers:
   192.0.2.1  192.0.2.1:5353         DNS over UDP

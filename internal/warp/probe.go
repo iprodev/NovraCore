@@ -60,6 +60,8 @@ type Prober struct {
 	// Reserved goes in the reserved field of the handshake, as in every
 	// message of a WARP tunnel.
 	Reserved [3]byte
+	// Noise goes before the handshake, as the tunnel sends it.
+	Noise Noise
 }
 
 // Probe starts a handshake with the endpoint and returns how long the
@@ -118,6 +120,12 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Now()) })
 	defer stop()
+	if err := p.Noise.Send(ctx, func(b []byte) error { _, err := conn.Write(b); return err }); err != nil {
+		if ctx.Err() != nil {
+			return 0, ErrNoHandshake
+		}
+		return 0, err
+	}
 	start := time.Now()
 	if _, err := conn.Write(msg); err != nil {
 		return 0, err

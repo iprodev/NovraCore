@@ -149,6 +149,17 @@ Ordinary WireGuard to the peer above, with these particulars:
 - **Allowed IPs** are everything. Names are looked up inside the tunnel, at
   1.1.1.1.
 - A keepalive every 25 seconds.
+- **Noise before the handshake** (over the network itself, not through a
+  tunnel). Before each handshake initiation, five datagrams of 16 to 64
+  random bytes, 5 to 20 ms apart; with `"first": "dns"` or `"stun"` the
+  first datagram is a DNS question for a common name or a STUN binding
+  request instead. None begins with a byte from 1 to 4, WireGuard's
+  message types, so the endpoint drops them. It is meant for censors that
+  judge a UDP flow by its first datagrams, and is what AmneziaWG's junk
+  packets and imitated first packet do for WARP. A third-party scanner's
+  notes say junk alone rarely unblocks anything and the imitated first
+  packet does most of the work. Not tried from inside Iran;
+  `"noise": {"count": 0}` turns it off.
 
 In a profile:
 
@@ -157,9 +168,13 @@ In a profile:
             "private_key": "<base64>", "peer_public_key": "<base64>",
             "endpoint": "162.159.192.5:2408",
             "addresses": ["172.16.0.2", "2606:4700:110:…"],
-            "reserved": [1, 2, 3] },
+            "reserved": [1, 2, 3],
+            "noise": { "first": "dns", "count": 5, "size": [16, 64], "delay_ms": [5, 20] } },
   "carrier": { "type": "direct" } }
 ```
+
+`noise` may be left out (then the default above, without `first`) or
+given in part.
 
 ## WARP where only DNS gets out
 
@@ -194,9 +209,9 @@ endpoints that answer the device of a WARP link:
   not known; the scan tells.
 - **How it asks.** One WireGuard handshake initiation per endpoint, built by
   hand (Noise IKpsk2, WireGuard's prologue, message layout and MAC1) with
-  the link's reserved bytes. An endpoint counts only if its response
-  verifies, which takes the peer's private key and an endpoint that knows
-  the device. No tunnel is set up.
+  the link's reserved bytes, after the link's noise. An endpoint counts only
+  if its response verifies, which takes the peer's private key and an
+  endpoint that knows the device. No tunnel is set up.
 - **Pacing.** Probes start 30 ms apart: a WireGuard responder ignores
   handshakes from one peer within 20 ms of the last, and endpoints may share
   what they remember of a device.
@@ -205,8 +220,19 @@ endpoints that answer the device of a WARP link:
 
 This is verified against a real WireGuard implementation, not against
 Cloudflare. And a handshake that verifies is not proof that data passes: a
-censor may let handshakes through and drop what follows. The scan does not
-yet send data through a tunnel to each endpoint it reports.
+censor may let handshakes through and drop what follows. So `-set` writes
+an endpoint into the link only after a tunnel through it answered a DNS
+question (the three fastest are tried), and `-check` does that for every
+endpoint that answered.
+
+**The engine searches on its own** when a chain's endpoint does not answer
+the device's handshake from where it is: the same endpoint with other noise
+(DNS first, STUN first, random bytes, none), then 48 of the addresses and
+ports above with each kind of noise, paced as the scan is, for at most 30
+s. What answers is used, and remembered for the network once the chain has
+carried traffic. Where nothing answers the chain is given up at once
+instead of waiting for a handshake, so that the MASQUE chains, which need
+the same device, are tried sooner.
 
 **For MASQUE** (`novra warp scan -masque <link>`, or no option with a link
 that tries MASQUE first) the scan finds endpoints of the tunnel over HTTP/3:
@@ -401,5 +427,6 @@ network blocks.
 - **Making the handshakes harder to tell.** The TLS handshake of the MASQUE
   exits is Go's, with the server name WARP's client sends unless `sni` says
   otherwise; a ClientHello cut into pieces, ECH and a browser's handshake
-  are not there.
+  are not there. WireGuard's noise does not yet imitate a QUIC Initial
+  packet, which a third-party scanner suggests trying first.
 - **WARP+ licences and Zero Trust** teams.

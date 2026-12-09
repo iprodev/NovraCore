@@ -18,8 +18,10 @@ import (
 
 	"golang.zx2c4.com/wireguard/device"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/netstack"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/warp"
 )
 
 // WarpWGName is the name of the WireGuard exit in profiles.
@@ -86,6 +88,64 @@ type wireGuardOptions struct {
 	// handshake comes because the device is on MASQUE, the exit asks the
 	// API to bring it back to WireGuard.
 	Device *deviceOptions `json:"device"`
+	// Noise shapes the datagrams of random bytes sent before each
+	// handshake (warp.Noise). Without it, warp.DefaultNoise is sent when
+	// the stage below is the network itself; {"count": 0} sends none.
+	// Through a tunnel nothing is sent: no censor sees the handshake.
+	Noise *noiseOptions `json:"noise"`
+}
+
+// noiseOptions are those of warp.Noise; what is left out is the default's.
+type noiseOptions struct {
+	// First is what the first datagram imitates: "dns" or "stun".
+	First *string `json:"first"`
+	Count *int    `json:"count"`
+	// Size and DelayMS are each the least and the most.
+	Size    []int `json:"size"`
+	DelayMS []int `json:"delay_ms"`
+}
+
+// WireGuardNoise returns the noise the options of a WireGuard exit say for
+// a tunnel over the network itself: what a probe of its endpoints sends
+// too, so as to be seen as the tunnel is.
+func WireGuardNoise(options json.RawMessage) (warp.Noise, error) {
+	var opts struct {
+		Noise *noiseOptions `json:"noise"`
+	}
+	if err := json.Unmarshal(options, &opts); err != nil {
+		return warp.Noise{}, err
+	}
+	return noiseOf(opts.Noise, carrier.DirectName)
+}
+
+// noiseOf returns the noise options say, over the stage named below.
+func noiseOf(o *noiseOptions, below string) (warp.Noise, error) {
+	n := warp.DefaultNoise
+	if o == nil {
+		if below != carrier.DirectName {
+			n.Count = 0
+		}
+		return n, nil
+	}
+	if o.First != nil {
+		n.First = *o.First
+	}
+	if o.Count != nil {
+		n.Count = *o.Count
+	}
+	if o.Size != nil {
+		if len(o.Size) != 2 {
+			return n, errors.New("size: want the least and the most, in bytes")
+		}
+		n.MinSize, n.MaxSize = o.Size[0], o.Size[1]
+	}
+	if o.DelayMS != nil {
+		if len(o.DelayMS) != 2 {
+			return n, errors.New("delay_ms: want the least and the most")
+		}
+		n.MinDelay, n.MaxDelay = time.Duration(o.DelayMS[0])*time.Millisecond, time.Duration(o.DelayMS[1])*time.Millisecond
+	}
+	return n, n.Validate()
 }
 
 // wireGuard is the WireGuard exit stage.
@@ -154,6 +214,10 @@ func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, r
 	default:
 		return nil, bad("reserved: want three bytes")
 	}
+	noise, err := noiseOf(opts.Noise, below.Name())
+	if err != nil {
+		return nil, bad("noise: %v", err)
+	}
 	mtu := opts.MTU
 	if mtu == 0 {
 		mtu = defaultWireGuardMTU
@@ -183,7 +247,7 @@ func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, r
 	}
 	bind := newLinkBind(func(ctx context.Context) (net.PacketConn, error) {
 		return dialer.DialPacket(ctx, endpoint)
-	}, endpoint.String(), reserved, log)
+	}, endpoint.String(), reserved, noise, log)
 	dev := device.NewDevice(stack.TUN(), bind, &device.Logger{
 		Verbosef: func(format string, args ...any) { log.Debug(fmt.Sprintf(format, args...)) },
 		Errorf:   func(format string, args ...any) { log.Warn(fmt.Sprintf(format, args...)) },

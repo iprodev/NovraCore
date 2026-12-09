@@ -136,8 +136,8 @@ func (e *Engine) Scan(p config.Profile, s config.Settings, o ScanOptions) error 
 			if e.cfg.Network != nil {
 				network = e.cfg.Network()
 			}
-			if m := e.resolverMemory(); m != nil {
-				if err := m.RememberResolvers(p.ID, network, p.Chains[index].Digest(), resolvers); err != nil {
+			if m := e.foundMemory(); m != nil {
+				if err := m.RememberFound(p.ID, network, p.Chains[index].Digest(), resolvers); err != nil {
 					e.log.Debug("the resolvers found could not be noted", "err", err)
 				}
 			}
