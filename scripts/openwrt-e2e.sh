@@ -306,6 +306,8 @@ got=$(page "$ORIGIN")
 echo "after a reboot: $got"
 
 say "kept compressed, the profile kept"
+# /tmp went with the reboot.
+r "wget -q -O /tmp/install-openwrt.sh http://10.99.0.1:8000/install-openwrt.sh"
 r "cp /usr/bin/novra /tmp/novra-given"
 out=$(r "sh /tmp/install-openwrt.sh -compressed -binary /tmp/novra-given" 2>&1) || {
 	echo "$out"

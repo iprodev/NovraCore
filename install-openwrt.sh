@@ -8,8 +8,9 @@
 #   wget -O- https://github.com/iprodev/NovraCore/releases/latest/download/install-openwrt.sh |
 #     sh -s -- 'novra://...'
 #
-# Run again with another link, it changes the profile; with none, it
-# brings the program to the newest release and keeps what is set.
+# Run again with another link, it changes the profile; with none, fetched
+# as above, it brings the program to the newest release and keeps what is
+# set.
 # `sh install-openwrt.sh -help` says the rest.
 #
 # What it puts on the router: the program in /usr/bin (or, where flash is
@@ -19,6 +20,10 @@
 set -euf
 
 REPO=https://github.com/iprodev/NovraCore
+# The release this script came with, written in when the release is made,
+# so that the script and the program it installs are of one version. Empty
+# here: the latest release.
+RELEASE=
 BIN=/usr/bin/novra
 PACKED=/usr/lib/novra/novra.gz
 UNPACKED=/tmp/novra
@@ -35,13 +40,14 @@ usage: install-openwrt.sh [options] [LINK]
 
 Installs the Novra client as a service on this router: the router and every
 device behind it go through the tunnel of LINK. Run again, it brings the
-program to the newest release and keeps the profiles and settings.
+program to its release and keeps the profiles and settings.
 
   LINK              a novra:// link, or a file that holds one
   -set NAME=VALUE   a setting, as \`novra settings set NAME VALUE\`; may be
                     given more than once, for example
                     -set routing.direct=iran to reach Iran directly
-  -version vX.Y.Z   the release to install (the latest if not given)
+  -version vX.Y.Z   the release to install (if not given, the one this
+                    script came with, or the latest)
   -from URL         where the release's files are, if not on GitHub
   -binary FILE      install this file instead of fetching a release, as
                     where GitHub cannot be reached
@@ -203,7 +209,7 @@ connected() {
 
 main() {
 	link=
-	version=
+	version=$RELEASE
 	from=
 	binary=
 	kmod=
