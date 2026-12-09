@@ -420,13 +420,36 @@ given up after 15 s more. This exit is the last in a link's order for those
 reasons, and it is there because TCP to port 443 is the last thing a
 network blocks.
 
+## From Iran (2026-12-09)
+
+One log, from someone in Iran with a profile made in the app (with another
+VPN on, so the API was not reached from Iran itself), on core v0.22.0:
+
+- WireGuard: no handshake answered at 48 addresses and ports of the two
+  ranges, with any noise. The API was not asked successfully whether the
+  device was on MASQUE (that was logged only at debug then), but nothing
+  had moved it there.
+- MASQUE over HTTP/3: `timeout: no recent network activity` (QUIC never
+  answered).
+- MASQUE over HTTP/2: TCP to `162.159.198.2:443` opened, and the TLS
+  handshake was never answered in 20 s: what a censor that filters TLS by
+  the server name does (`consumer-masque.cloudflareclient.com`).
+
+Since then (core v0.23.0) the ClientHello of the tunnel over HTTP/2 and of
+the API goes in pieces (`internal/tlsfrag`): TLS records of 8 to 64 bytes,
+the first ending inside the name, written 5 to 20 ms apart. It gets past a
+stand-in censor that reads the name from a connection's first bytes. Not
+yet tried from Iran.
+
 ## Not yet
 
 - **MASQUE to an endpoint's IPv6 address** (enrolment takes the IPv4 one),
   and a scan for the endpoints of MASQUE over HTTP/2.
 - **Making the handshakes harder to tell.** The TLS handshake of the MASQUE
   exits is Go's, with the server name WARP's client sends unless `sni` says
-  otherwise; a ClientHello cut into pieces, ECH and a browser's handshake
-  are not there. WireGuard's noise does not yet imitate a QUIC Initial
-  packet, which a third-party scanner suggests trying first.
+  otherwise. Over HTTP/2, and to the API, the ClientHello goes in pieces
+  (below); ECH, a browser's handshake and a search for a server name the
+  network lets by are not there, nor anything of the kind for QUIC.
+  WireGuard's noise does not yet imitate a QUIC Initial packet, which a
+  third-party scanner suggests trying first.
 - **WARP+ licences and Zero Trust** teams.

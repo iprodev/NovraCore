@@ -3,11 +3,14 @@
 package exit
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,4 +258,100 @@ func closedPort(t *testing.T) string {
 	}
 	defer ln.Close()
 	return ln.Addr().String()
+}
+
+// censorByName stands between a client and addr as a censor that filters
+// TLS by the server name does: a connection whose first bytes name the
+// name in one piece gets nothing back, ever; any other is carried both
+// ways. It reports the connections it stopped.
+func censorByName(t *testing.T, addr, name string) (string, func() int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var mu sync.Mutex
+	stopped := 0
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				first := make([]byte, 16384)
+				c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				n, err := c.Read(first)
+				c.SetReadDeadline(time.Time{})
+				if err != nil {
+					return
+				}
+				if bytes.Contains(first[:n], []byte(name)) {
+					mu.Lock()
+					stopped++
+					mu.Unlock()
+					io.Copy(io.Discard, c) // a black hole
+					return
+				}
+				up, err := net.Dial("tcp", addr)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				up.Write(first[:n])
+				go io.Copy(up, c)
+				io.Copy(c, up)
+			}()
+		}
+	}()
+	return ln.Addr().String(), func() int { mu.Lock(); defer mu.Unlock(); return stopped }
+}
+
+// Over the network itself, the tunnel's ClientHello goes in pieces, which
+// takes it past a censor that reads the server name from the first bytes
+// of a connection; without them, nothing comes back.
+func TestMASQUEH2PastACensorOfNames(t *testing.T) {
+	key, encoded := masqueKey(t)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+	censored, stopped := censorByName(t, peer.EndpointH2, masque.ServerName)
+	open := func(extra map[string]any) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		options := map[string]any{"endpoint": censored}
+		for k, v := range extra {
+			options[k] = v
+		}
+		st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, options))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		return st.(transport.Warmer).Warm(ctx)
+	}
+	if err := open(nil); err != nil {
+		t.Fatalf("with the ClientHello in pieces: %v", err)
+	}
+	if n := stopped(); n != 0 {
+		t.Errorf("the censor stopped %d connections", n)
+	}
+	if err := open(map[string]any{"fragment": map[string]any{"size": []int{4, 16}, "delay_ms": []int{0, 1}}}); err != nil {
+		t.Fatalf("with pieces of its own size: %v", err)
+	}
+	if err := open(map[string]any{"fragment": false}); err == nil || !strings.Contains(err.Error(), "did not answer in time") {
+		t.Errorf("in one piece, past the censor: %v", err)
+	}
+	if n := stopped(); n < 1 {
+		t.Errorf("the censor stopped %d connections", n)
+	}
+	for _, bad := range []any{"yes", map[string]any{"size": []int{1}}, map[string]any{"size": []int{0, 10}}, map[string]any{"pieces": 3}} {
+		if _, err := WarpMASQUEH2Spec.New(context.Background(), transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, map[string]any{"fragment": bad})); err == nil {
+			t.Errorf("fragment %v was taken", bad)
+		}
+	}
+	if _, err := WarpMASQUESpec.New(context.Background(), transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, map[string]any{"fragment": true})); err == nil {
+		t.Error("the tunnel over HTTP/3 took a fragment")
+	}
 }

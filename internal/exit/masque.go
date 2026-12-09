@@ -3,6 +3,7 @@
 package exit
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -18,8 +19,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
 )
@@ -129,6 +132,54 @@ type masqueOptions struct {
 	// endpoint does not know the key because the device is on
 	// WireGuard, the exit asks the API to enrol the key.
 	Device *deviceOptions `json:"device"`
+	// Fragment, for the tunnel over HTTP/2, says how its TLS ClientHello
+	// is cut into pieces (tlsfrag): false for not at all, or {"size":
+	// [least, most], "delay_ms": [least, most]}. Without it, the
+	// ClientHello is cut as tlsfrag.Default says when the stage below is
+	// the network itself, and not through a tunnel.
+	Fragment json.RawMessage `json:"fragment"`
+}
+
+// fragmentOf returns how options say a ClientHello is cut over the stage
+// named below, or nil for not at all.
+func fragmentOf(raw json.RawMessage, below string) (*tlsfrag.Fragment, error) {
+	raw = bytes.TrimSpace(raw)
+	switch string(raw) {
+	case "", "null":
+		if below != carrier.DirectName {
+			return nil, nil
+		}
+		f := tlsfrag.Default
+		return &f, nil
+	case "false":
+		return nil, nil
+	case "true":
+		f := tlsfrag.Default
+		return &f, nil
+	}
+	var o struct {
+		Size    []int `json:"size"`
+		DelayMS []int `json:"delay_ms"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&o); err != nil {
+		return nil, errors.New("want false, true, or {\"size\": [least, most], \"delay_ms\": [least, most]}")
+	}
+	f := tlsfrag.Default
+	if o.Size != nil {
+		if len(o.Size) != 2 {
+			return nil, errors.New("size: want the least and the most, in bytes")
+		}
+		f.MinSize, f.MaxSize = o.Size[0], o.Size[1]
+	}
+	if o.DelayMS != nil {
+		if len(o.DelayMS) != 2 {
+			return nil, errors.New("delay_ms: want the least and the most")
+		}
+		f.MinDelay, f.MaxDelay = time.Duration(o.DelayMS[0])*time.Millisecond, time.Duration(o.DelayMS[1])*time.Millisecond
+	}
+	return &f, f.Validate()
 }
 
 // masqueTunnel is an open tunnel, over either HTTP.
@@ -168,16 +219,30 @@ type warpMASQUE struct {
 
 func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage, name string) (transport.Stage, error) {
 	m := &warpMASQUE{name: name}
+	var opts masqueOptions
+	if err := transport.DecodeOptions(raw, &opts); err != nil {
+		return nil, err
+	}
 	if name == WarpMASQUEH2Name {
 		dialer, ok := below.(transport.StreamDialer)
 		if !ok || !below.Capabilities().Has(transport.CapStream) {
 			return nil, fmt.Errorf("exit %s: stage below (%T) carries no streams", name, below)
 		}
 		m.transient = masque.TransientH2
+		fragment, err := fragmentOf(opts.Fragment, below.Name())
+		if err != nil {
+			return nil, fmt.Errorf("%w: exit %s: fragment: %v", transport.ErrBadOptions, name, err)
+		}
 		m.dial = func(ctx context.Context) (masqueTunnel, error) {
 			stream, err := dialer.DialStream(ctx, m.endpoint)
 			if err != nil {
 				return nil, err
+			}
+			if fragment != nil {
+				if tcp, ok := stream.(*net.TCPConn); ok {
+					tcp.SetNoDelay(true) // each piece its own segment
+				}
+				stream = tlsfrag.Client(stream, *fragment)
 			}
 			t, err := masque.OpenH2(ctx, stream, m.config)
 			if err != nil {
@@ -202,10 +267,9 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			}
 			return t, nil
 		}
-	}
-	var opts masqueOptions
-	if err := transport.DecodeOptions(raw, &opts); err != nil {
-		return nil, err
+		if len(opts.Fragment) > 0 {
+			return nil, fmt.Errorf("%w: exit %s: fragment: only the tunnel over HTTP/2 has a ClientHello of its own to cut", transport.ErrBadOptions, name)
+		}
 	}
 	bad := func(format string, args ...any) error {
 		return fmt.Errorf("%w: exit %s: %s", transport.ErrBadOptions, name, fmt.Sprintf(format, args...))

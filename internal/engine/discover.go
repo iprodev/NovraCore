@@ -179,8 +179,11 @@ func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.C
 	if !s.settings.Discovery.Enabled || w.Answers(ctx, wireGuardProbeTimeout) || ctx.Err() != nil {
 		return c, nil, nil
 	}
-	if moved, err := w.ToWireGuard(ctx); err != nil {
-		e.log.Debug("whether the device is on WireGuard could not be asked", "chain", i, "err", err)
+	moved, apiErr := w.ToWireGuard(ctx)
+	if apiErr != nil {
+		// A device on MASQUE would answer no WireGuard handshake: what
+		// the search finds then says nothing of WireGuard.
+		e.log.Info("the API could not be asked whether the device is on WireGuard", "chain", i, "err", apiErr)
 	} else if moved {
 		e.log.Info("the device was on MASQUE and was brought back to WireGuard", "chain", i)
 		if w.Answers(ctx, wireGuardProbeTimeout) {
@@ -198,7 +201,11 @@ func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.C
 		return c, nil, nil
 	}
 	if !ok {
-		e.log.Warn("no WARP endpoint answered the handshake: WireGuard may be blocked here", "chain", i)
+		if apiErr != nil {
+			e.log.Warn("no WARP endpoint answered the handshake: WireGuard may be blocked here, or the device may be on MASQUE, which the API could not be asked", "chain", i)
+		} else {
+			e.log.Warn("no WARP endpoint answered the handshake: WireGuard may be blocked here", "chain", i)
+		}
 		return c, nil, errNoWireGuard
 	}
 	noise := "none"

@@ -680,8 +680,19 @@ carries it (command 3, §8.1).
     another way to open a tunnel: the same key, pins, device handling,
     reopening and check that the tunnel carries data. Packets never wait
     for the stream: they queue, and are dropped when the queue is full.
-  - TLS options: the `sni` option (implemented); ECH where available,
-    ClientHello fragmentation (planned).
+  - TLS options: the `sni` option (implemented). **ClientHello in pieces**
+    (implemented, `internal/tlsfrag`, the `fragment` option of
+    `warp-masque-h2`): over the network itself the ClientHello is cut into
+    TLS records of 8 to 64 bytes, the first ending inside the server name,
+    each written on its own 5 to 20 ms apart, so that it leaves in several
+    TCP segments; a server puts it together again (RFC 8446, 5.1). A
+    censor that reads the server name from the first segment of a
+    connection, or from one record, does not find it. From Iran, a log of
+    the tunnel over HTTP/2 showed TCP to the endpoint opening and the
+    handshake never answered, which is what such a censor does. The WARP
+    API is reached the same way (in pieces first, and whole in the rest of
+    the time if that fails). `"fragment": false` turns it off; through a
+    tunnel nothing is cut. ECH is not there.
 - **`warp-wg`** (implemented). WireGuard (wireguard-go) in user space. It
   needs only datagrams to the peer from the stage below: a UDP socket over
   the `direct` carrier, or a stream through the relay exit, which makes WARP
