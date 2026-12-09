@@ -8,19 +8,15 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/iprodev/novracore/cli"
-	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/service"
-	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/version"
 )
 
@@ -34,7 +30,8 @@ const usage = `usage:
                                     profile, novra up, novra status. If the
                                     settings name a profile to connect at
                                     the start, it is connected, and tried
-                                    until it is.
+                                    until it is. DIR may also be named in
+                                    NOVRA_DIR. novra service does the same.
   novrad version
 `
 
@@ -71,28 +68,5 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
-	fs := flag.NewFlagSet("novrad", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	dir := fs.String("dir", "", "")
-	socket := fs.String("socket", "", "")
-	verbose := fs.Bool("v", false, "")
-	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
-		return err
-	}
-	if *dir == "" {
-		var err error
-		if *dir, err = store.DefaultDir(); err != nil {
-			return err
-		}
-	}
-	level := slog.LevelInfo
-	if *verbose {
-		level = slog.LevelDebug
-	}
-	return service.Run(ctx, service.Options{
-		Dir: *dir, Socket: *socket,
-		Registry: builtin.Registry(),
-		Version:  version.String("novrad"),
-		Logger:   slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level})),
-	})
+	return service.Command(ctx, args, stderr, version.String("novrad"))
 }

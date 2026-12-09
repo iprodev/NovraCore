@@ -1,0 +1,71 @@
+name: openwrt
+
+# The client on routers: the router installer run on OpenWrt itself, the
+# x86-64 image of each supported release booted in QEMU, with a device on
+# its LAN and the tunnel's server on its WAN (scripts/openwrt-e2e.sh); and
+# the program for each router processor started under emulation.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  router:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The release OpenWrt is at, the one before (still on many
+        # routers), and the one before that.
+        openwrt: ["25.12.6", "24.10.8", "23.05.6"]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: QEMU, and the machine's virtualisation for it
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 > /dev/null
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm || true
+      - name: shellcheck
+        run: shellcheck -s sh install-openwrt.sh && shellcheck scripts/openwrt-e2e.sh
+      - name: OpenWrt ${{ matrix.openwrt }}, with the client installed on it
+        env:
+          OPENWRT: ${{ matrix.openwrt }}
+        run: sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" scripts/openwrt-e2e.sh "$OPENWRT"
+
+  processors:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: QEMU for other processors
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static > /dev/null
+      - name: the program on each router processor
+        run: |
+          set -euo pipefail
+          # What the installer may ask a release for, as the release
+          # workflow builds it.
+          for target in mipsle:softfloat:mipsel mips:softfloat:mips arm::arm arm64::aarch64; do
+            IFS=: read -r arch mips emulator <<< "$target"
+            GOOS=linux GOARCH=$arch GOMIPS=$mips CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "novra-$arch" ./cmd/novra
+            ls -l "novra-$arch"
+            "qemu-$emulator-static" "./novra-$arch" version
+            # The routing rules and the Iran list, read and decided on.
+            "qemu-$emulator-static" "./novra-$arch" settings set -dir "$RUNNER_TEMP/store-$arch" routing.direct iran > /dev/null
+            "qemu-$emulator-static" "./novra-$arch" route -dir "$RUNNER_TEMP/store-$arch" example.ir 2.144.0.1 example.com
+          done

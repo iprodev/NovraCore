@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The router installer, run on OpenWrt itself: the x86-64 image of a
+# release, booted in QEMU, with a device on its LAN and the tunnel's
+# server on its WAN, each in a network of its own. Root is needed, for the
+# networks.
+#
+#   sudo scripts/openwrt-e2e.sh 25.12.6
+#
+# The WAN side refuses whatever comes from the router itself, as a
+# censored network would: what reaches the destination there came through
+# the tunnel. It checks that the installer fetches and checks a release,
+# that the LAN device and the router reach the destination by address and
+# by name, that the end of a request goes through, that the service comes
+# back after a reboot, that the program can be kept compressed, and that
+# removing it leaves the router as it was.
+set -euo pipefail
+
+VERSION=${1:?which OpenWrt release, as 25.12.6}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$(mktemp -d /tmp/openwrt-e2e.XXXXXX)
+ZONE=t.example
+ORIGIN=203.0.113.80
+pids=()
+
+say() { echo "== $*"; }
+fail() {
+	echo "FAILED: $*" >&2
+	exit 1
+}
+
+finish() {
+	status=$?
+	if [ "$status" != 0 ]; then
+		echo "--- the router's console, last lines ---"
+		tail -n 60 "$WORK/serial.log" 2> /dev/null || true
+		echo "--- the router's log ---"
+		r "logread | tail -n 80" 2> /dev/null || true
+		echo "--- the tunnel's server ---"
+		tail -n 30 "$WORK/server.log" 2> /dev/null || true
+	fi
+	for pid in "${pids[@]}"; do kill "$pid" 2> /dev/null || true; done
+	sleep 1
+	ip netns del client 2> /dev/null || true
+	ip netns del inet 2> /dev/null || true
+	for dev in brl brw tap-lan tap-wan vl0 vw0; do ip link del "$dev" 2> /dev/null || true; done
+	exit "$status"
+}
+trap finish EXIT
+
+# r runs a command on the router, over SSH from the LAN device; fresh
+# OpenWrt lets root in without a password.
+r() {
+	ip netns exec client ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+		-o ConnectTimeout=5 -o BatchMode=yes root@192.168.1.1 "$@"
+}
+# lan runs a command on the LAN device.
+lan() { ip netns exec client "$@"; }
+
+say "the programs"
+cd "$HERE"
+go build -o "$WORK/novra" ./cmd/novra
+go build -o "$WORK/tunnelserver" ./internal/e2e/tunnelserver
+"$WORK/novra" version
+
+say "OpenWrt $VERSION"
+base=https://downloads.openwrt.org/releases/$VERSION/targets/x86/64
+image=openwrt-$VERSION-x86-64-generic-squashfs-combined.img.gz
+curl -fsSL --retry 3 -o "$WORK/$image" "$base/$image"
+curl -fsSL --retry 3 -o "$WORK/sha256sums" "$base/sha256sums"
+(cd "$WORK" && grep " \*$image\$" sha256sums | sha256sum -c -)
+# The image has padding after its end, which gunzip says (status 2).
+gunzip -c "$WORK/$image" > "$WORK/openwrt.img" || [ $? = 2 ]
+
+say "the networks: a LAN with a device, and a WAN with the tunnel's server"
+ip netns add client
+ip netns add inet
+for side in l w; do
+	ip link add "br$side" type bridge
+	ip link set "br$side" up
+done
+ip tuntap add tap-lan mode tap
+ip tuntap add tap-wan mode tap
+ip link set tap-lan master brl up
+ip link set tap-wan master brw up
+ip link add vl0 type veth peer name vl1
+ip link add vw0 type veth peer name vw1
+ip link set vl0 master brl up
+ip link set vw0 master brw up
+ip link set vl1 netns client
+ip link set vw1 netns inet
+lan ip link set lo up
+lan ip link set vl1 up
+lan ip addr add 192.168.1.100/24 dev vl1
+lan ip route add default via 192.168.1.1
+ip netns exec inet ip link set lo up
+ip netns exec inet ip link set vw1 up
+ip netns exec inet ip addr add 10.99.0.1/24 dev vw1
+ip netns exec inet ip addr add "$ORIGIN/32" dev lo
+# What the router sends to the destination itself is dropped: only what
+# came through the tunnel, from the server here, reaches it.
+ip netns exec inet iptables -A INPUT -s 10.99.0.2 -d "$ORIGIN" -j DROP
+
+say "the WAN side: the tunnel's server, the destination, a resolver, a release"
+"$WORK/tunnelserver" -key "$WORK/key" -keygen
+link=$("$WORK/tunnelserver" -key "$WORK/key" -zone "$ZONE" -link 10.99.0.1:53)
+ip netns exec inet "$WORK/tunnelserver" -key "$WORK/key" -zone "$ZONE" -listen 10.99.0.1:53 > "$WORK/server.log" 2>&1 &
+pids+=($!)
+mkdir "$WORK/www" "$WORK/release"
+echo "novra-openwrt-page" > "$WORK/www/index.html"
+(cd "$WORK/www" && exec ip netns exec inet python3 -m http.server 8080 --bind "$ORIGIN") > /dev/null 2>&1 &
+pids+=($!)
+cp "$WORK/novra" "$WORK/release/novra-linux-amd64"
+cp "$HERE/install-openwrt.sh" "$WORK/release/"
+(cd "$WORK/release" && sha256sum novra-linux-amd64 install-openwrt.sh > sha256sums.txt)
+(cd "$WORK/release" && exec ip netns exec inet python3 -m http.server 8000 --bind 10.99.0.1) > /dev/null 2>&1 &
+pids+=($!)
+cat > "$WORK/servers.py" << 'EOF'
+# A destination that answers once the request has ended, and a resolver
+# over TCP that knows one name.
+import socket, struct, sys, threading
+
+def to_the_end(conn):
+    data = b""
+    while True:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    conn.sendall(b"%d bytes, to the end" % len(data))
+    conn.close()
+
+def answer(query):
+    ident, qd = query[:2], struct.unpack(">H", query[4:6])[0]
+    end = 12
+    while query[end] != 0:
+        end += query[end] + 1
+    question = query[12:end + 5]
+    qtype = struct.unpack(">H", query[end + 1:end + 3])[0]
+    name = query[12:end + 1].lower()
+    known = qtype == 1 and name == b"\x06origin\x04test\x00"
+    head = ident + b"\x81\x80" + struct.pack(">HHHH", 1, 1 if known else 0, 0, 0)
+    body = question
+    if known:
+        body += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(sys.argv[1])
+    return head + body
+
+def resolver(conn):
+    try:
+        while True:
+            size = conn.recv(2, socket.MSG_WAITALL)
+            if len(size) < 2:
+                break
+            query = conn.recv(struct.unpack(">H", size)[0], socket.MSG_WAITALL)
+            reply = answer(query)
+            conn.sendall(struct.pack(">H", len(reply)) + reply)
+    finally:
+        conn.close()
+
+def serve(address, port, handler):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((address, port))
+    s.listen(16)
+    while True:
+        conn, _ = s.accept()
+        threading.Thread(target=handler, args=(conn,), daemon=True).start()
+
+threading.Thread(target=serve, args=(sys.argv[1], 8081, to_the_end), daemon=True).start()
+serve("10.99.0.1", 5300, resolver)
+EOF
+ip netns exec inet python3 "$WORK/servers.py" "$ORIGIN" > "$WORK/servers.log" 2>&1 &
+pids+=($!)
+
+say "the router"
+accel=tcg
+[ -w /dev/kvm ] && accel=kvm
+qemu-system-x86_64 -machine "accel=$accel" -m 256 -smp 2 -display none -monitor none \
+	-serial "file:$WORK/serial.log" -drive "file=$WORK/openwrt.img,format=raw,if=virtio" \
+	-netdev tap,id=lan,ifname=tap-lan,script=no,downscript=no -device virtio-net-pci,netdev=lan,mac=52:54:00:00:01:01 \
+	-netdev tap,id=wan,ifname=tap-wan,script=no,downscript=no -device virtio-net-pci,netdev=wan,mac=52:54:00:00:01:02 &
+pids+=($!)
+up() {
+	for _ in $(seq 1 90); do
+		r true 2> /dev/null && return 0
+		sleep 2
+	done
+	fail "the router does not answer on its LAN"
+}
+up
+r "cat /etc/openwrt_release | grep DISTRIB_DESCRIPTION; uname -r"
+r "uci set network.wan.proto=static; uci set network.wan.ipaddr=10.99.0.2; uci set network.wan.netmask=255.255.255.0;
+	uci set network.wan.gateway=10.99.0.1; uci -q delete network.wan.dns; uci add_list network.wan.dns=10.99.0.1;
+	uci -q delete network.wan6; uci commit network; /etc/init.d/network reload"
+for _ in $(seq 1 30); do
+	r "ping -c 1 -W 1 10.99.0.1" > /dev/null 2>&1 && break
+	sleep 1
+done
+r "ping -c 1 -W 2 10.99.0.1" > /dev/null || fail "the router does not reach its WAN"
+
+page() { lan curl -s -m "${2:-10}" "http://$1:8080/" || true; }
+say "before: the destination is out of reach, as behind a censor"
+[ -z "$(page "$ORIGIN" 5)" ] || fail "the LAN device reaches the destination without the tunnel"
+
+say "installing, the release fetched by the router"
+r "wget -q -O /tmp/install-openwrt.sh http://10.99.0.1:8000/install-openwrt.sh"
+out=$(r "sh /tmp/install-openwrt.sh -from http://10.99.0.1:8000 -set health.targets=$ORIGIN:8080 \
+	-set tun.dns=tcp://10.99.0.1:5300 '$link'" 2>&1) || {
+	echo "$out"
+	fail "the installer failed"
+}
+echo "$out"
+grep -q "^Fetching http://10.99.0.1:8000/novra-linux-amd64" <<< "$out" || fail "the installer did not fetch the release"
+grep -q "^connected: " <<< "$out" || fail "the installer did not see the service connected"
+r "ls -l /usr/bin/novra; df -h /overlay | tail -n 1"
+
+say "the LAN device and the router, through the tunnel"
+got=$(page "$ORIGIN")
+[ "$got" = "novra-openwrt-page" ] || fail "the LAN device got '$got' from the destination"
+echo "by address: $got"
+got=$(page origin.test)
+[ "$got" = "novra-openwrt-page" ] || fail "the LAN device got '$got' from the destination by name"
+echo "by name, the router's resolver asked through the tunnel: $got"
+got=$(r "wget -q -O- http://$ORIGIN:8080/" || true)
+[ "$got" = "novra-openwrt-page" ] || fail "the router itself got '$got'"
+echo "the router's own traffic: $got"
+got=$(lan python3 -c '
+import socket, sys
+s = socket.create_connection((sys.argv[1], 8081), timeout=20)
+s.sendall(b"r" * 1000)
+s.shutdown(socket.SHUT_WR)
+data = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+print(data.decode())
+' "$ORIGIN" || true)
+[ "$got" = "1000 bytes, to the end" ] || fail "a request whose end is waited for: '$got'"
+echo "the end of a request: $got"
+# shellcheck disable=SC2016 # it is the router's shell that expands it
+r 'NOVRA_DIR=/etc/novra novra status; grep -E "VmRSS|VmHWM" /proc/$(pidof novra)/status; free | head -n 2'
+
+say "after a reboot"
+r "reboot" || true
+for _ in $(seq 1 60); do
+	r true 2> /dev/null || break
+	sleep 1
+done
+up
+for _ in $(seq 1 60); do
+	r "NOVRA_DIR=/etc/novra novra status" 2> /dev/null | grep -q '^connected' && break
+	sleep 2
+done
+r "NOVRA_DIR=/etc/novra novra status" | grep '^connected' || fail "the service did not connect after a reboot"
+got=$(page "$ORIGIN")
+[ "$got" = "novra-openwrt-page" ] || fail "after a reboot the LAN device got '$got'"
+echo "after a reboot: $got"
+
+say "kept compressed, the profile kept"
+r "cp /usr/bin/novra /tmp/novra-given"
+out=$(r "sh /tmp/install-openwrt.sh -compressed -binary /tmp/novra-given" 2>&1) || {
+	echo "$out"
+	fail "installing compressed failed"
+}
+echo "$out" | tail -n 12
+r "ls -l /usr/lib/novra/novra.gz /tmp/novra && head -n 2 /usr/bin/novra"
+got=$(page "$ORIGIN")
+[ "$got" = "novra-openwrt-page" ] || fail "kept compressed, the LAN device got '$got'"
+echo "kept compressed: $got"
+
+say "removing it"
+r "sh /tmp/install-openwrt.sh -uninstall"
+[ -z "$(page "$ORIGIN" 5)" ] || fail "removed, the LAN device still reaches the destination through the tunnel"
+[ "$(r "uci show firewall | grep -c novra" || true)" = 0 ] || fail "removed, the firewall still has the zone"
+[ -z "$(r "ip rule | grep -E '^1094[0-4]:'" || true)" ] || fail "removed, the routing rules are still there"
+r "test ! -e /usr/bin/novra && test ! -e /etc/init.d/novra && test -d /etc/novra" || fail "removed, files are left, or the profiles are gone"
+got=$(lan curl -s -m 10 -o /dev/null -w '%{http_code}' http://10.99.0.1:8000/sha256sums.txt || true)
+[ "$got" = 200 ] || fail "removed, the LAN device does not reach the WAN as before: $got"
+r "sh /tmp/install-openwrt.sh -uninstall -purge"
+r "test ! -e /etc/novra" || fail "purged, the profiles are still there"
+
+say "all well on OpenWrt $VERSION"

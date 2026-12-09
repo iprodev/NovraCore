@@ -324,6 +324,76 @@ func novrad(t *testing.T, dir string) *testpeer.Exits {
 	return exits
 }
 
+// novra service is novrad, for where there is room for one program; and
+// NOVRA_DIR names the directory every command uses when none is named, as
+// a router's service and its command line share one in /etc.
+func TestServiceCommand(t *testing.T) {
+	dir := shortDir(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	logged := &syncBuffer{}
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"service", "-dir", dir}, strings.NewReader(""), io.Discard, logged) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if status, out, _ := execute("", "status", "-dir", dir); status == 0 && out == "idle: nothing is connected\n" {
+			break
+		}
+		select {
+		case status := <-done:
+			t.Fatalf("novra service ended with %d:\n%s", status, logged.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("novra service does not answer:\n%s", logged.String())
+		}
+	}
+	if status, out, _ := execute("", "status", "-dir", dir, "-json"); status != 0 || !strings.Contains(out, `"version": "novra `) {
+		t.Errorf("status -json: %d %s", status, out)
+	}
+
+	t.Setenv(store.DirVariable, dir)
+	if status, out, _ := execute("", "status"); status != 0 || out != "idle: nothing is connected\n" {
+		t.Errorf("status with %s=%s: %d %q", store.DirVariable, dir, status, out)
+	}
+	if status, _, stderr := execute("", "settings", "set", "socks5.listen", "off"); status != 0 {
+		t.Errorf("settings set with %s: %s", store.DirVariable, stderr)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "settings.json")); err != nil || !strings.Contains(string(b), `"listen": "off"`) {
+		t.Errorf("the settings in %s: %s, %v", dir, b, err)
+	}
+
+	// A service that is told something it does not know says so.
+	if status, _, stderr := execute("", "service", "-daemon"); status != 2 || !strings.HasSuffix(stderr, "novra: there is no option -daemon\n") {
+		t.Errorf("service -daemon: %d %s", status, stderr)
+	}
+	cancel()
+	select {
+	case status := <-done:
+		if status != 0 {
+			t.Errorf("novra service ended with %d:\n%s", status, logged.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("novra service did not stop")
+	}
+}
+
+// syncBuffer is a buffer two goroutines may use.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
 func TestUpAndDown(t *testing.T) {
 	dir := shortDir(t)
 	// Settings and profiles are in place before the service starts, put

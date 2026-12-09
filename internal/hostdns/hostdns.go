@@ -54,7 +54,9 @@ func Install() {
 // public ones are returned.
 func Upstreams() []string {
 	for _, path := range []string{
-		"/run/systemd/resolve/resolv.conf", // what systemd's go-between asks
+		"/run/systemd/resolve/resolv.conf",    // what systemd's go-between asks
+		"/tmp/resolv.conf.d/resolv.conf.auto", // what OpenWrt's dnsmasq asks
+		"/tmp/resolv.conf.auto",               // the same, before OpenWrt 21.02
 		"/etc/resolv.conf",
 		filepath.Join(os.Getenv("PREFIX"), "etc", "resolv.conf"), // Termux
 	} {

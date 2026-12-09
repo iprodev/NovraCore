@@ -54,9 +54,17 @@ type Store struct {
 	mu  sync.Mutex
 }
 
-// DefaultDir returns the directory used when none is named: novra, under
-// the user's configuration directory.
+// DirVariable is the environment variable that names the directory used
+// when none is named, as on a router, where the service's store is in /etc
+// and the command line has to find it.
+const DirVariable = "NOVRA_DIR"
+
+// DefaultDir returns the directory used when none is named: the one in
+// DirVariable, or else novra, under the user's configuration directory.
 func DefaultDir() (string, error) {
+	if dir := os.Getenv(DirVariable); dir != "" {
+		return dir, nil
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("store: no place for settings is known (%v); name a directory", err)

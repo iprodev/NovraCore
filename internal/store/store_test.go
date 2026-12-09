@@ -234,3 +234,19 @@ func TestMemory(t *testing.T) {
 		t.Errorf("after a broken memory: %v", err)
 	}
 }
+
+// The directory used when none is named is the one in NOVRA_DIR, where
+// that is set.
+func TestDefaultDir(t *testing.T) {
+	t.Setenv(DirVariable, "")
+	t.Setenv("XDG_CONFIG_HOME", "/somewhere")
+	t.Setenv("HOME", "/somewhere")
+	dir, err := DefaultDir()
+	if err != nil || filepath.Base(dir) != "novra" {
+		t.Errorf("without %s: %q, %v", DirVariable, dir, err)
+	}
+	t.Setenv(DirVariable, "/etc/novra")
+	if dir, err := DefaultDir(); err != nil || dir != "/etc/novra" {
+		t.Errorf("with %s: %q, %v", DirVariable, dir, err)
+	}
+}

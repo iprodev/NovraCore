@@ -2,9 +2,10 @@
 
 // Command tunnelserver is the server side of a tunnel for the tests that
 // need one as a program of its own, in a network of its own. It is the
-// core's server package with a main and nothing more. The server people
-// run is novra-server, which has a repository of its own
-// (github.com/iprodev/novraserver).
+// core's server package with a main and nothing more: it serves, or with
+// -keygen makes the key file, or with -link prints a link for a resolver.
+// The server people run is novra-server, which has a repository of its
+// own (github.com/iprodev/novraserver).
 package main
 
 import (
@@ -24,7 +25,21 @@ func main() {
 	zone := flag.String("zone", "", "the tunnel's zone")
 	key := flag.String("key", "", "the file that holds the private key")
 	listen := flag.String("listen", ":53", "the address to answer DNS on")
+	keygen := flag.Bool("keygen", false, "make the key file, and do nothing else")
+	link := flag.String("link", "", "print a link with this resolver, and do nothing else")
 	flag.Parse()
+
+	if *keygen {
+		private, _, err := server.GenerateKey()
+		if err == nil {
+			err = os.WriteFile(*key, []byte(server.FormatKey(private)+"\n"), 0o600)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	text, err := os.ReadFile(*key)
 	if err != nil {
@@ -33,6 +48,18 @@ func main() {
 	}
 	private, err := server.ParseKey(strings.TrimSpace(string(text)))
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+		os.Exit(1)
+	}
+	if *link != "" {
+		public, err := server.PublicKey(private)
+		if err == nil {
+			var l string
+			if l, err = server.Link(server.LinkOptions{Zone: *zone, PublicKey: public, Resolvers: []string{*link}, Name: "Test"}); err == nil {
+				fmt.Println(l)
+				return
+			}
+		}
 		fmt.Fprintln(os.Stderr, "tunnelserver:", err)
 		os.Exit(1)
 	}

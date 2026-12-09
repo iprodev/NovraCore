@@ -56,6 +56,10 @@ const usage = `usage:
                                     With -keep-trying it does not fail: it
                                     tries until it connects.
   novra down                        have novrad take the connection down
+  novra service [-dir DIR] [-socket PATH] [-v]
+                                    be novrad: run the engine until stopped,
+                                    for novra up, status and the rest. For
+                                    where there is room for one program.
   novra status [-json]              what novrad is doing
   novra log                         follow novrad: states and log lines
   novra settings                    print the settings
@@ -185,6 +189,8 @@ func dispatch(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return link(args[1:], stdin, stdout)
 	case "warp":
 		return warpCmd(ctx, args[1:], stdin, stdout, stderr)
+	case "service":
+		return service.Command(ctx, args[1:], stderr, version.String("novra"))
 	case "help", "-h", "--help":
 		_, err := fmt.Fprint(stdout, usage)
 		return err
