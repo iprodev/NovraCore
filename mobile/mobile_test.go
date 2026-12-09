@@ -221,6 +221,19 @@ func TestService(t *testing.T) {
 		t.Fatalf("the echo: %q, %v", got, err)
 	}
 	conn.Close()
+	// What an application sent through the device is counted, and an
+	// app that asks the status again is told so: the engine tells of its
+	// state when it changes, and the counts change without it.
+	var counts struct {
+		Sent     uint64 `json:"bytes_sent"`
+		Received uint64 `json:"bytes_received"`
+	}
+	if err := json.Unmarshal([]byte(call("engine.status", nil)), &counts); err != nil {
+		t.Fatal(err)
+	}
+	if counts.Sent < 26 || counts.Received < 26 {
+		t.Errorf("after 26 bytes each way through the device the status counts %d sent, %d received", counts.Sent, counts.Received)
+	}
 	s.NetworkChanged() // looked at now; the tunnel is fine, so nothing changes
 	time.Sleep(100 * time.Millisecond)
 	if host.state() != "connected" {
