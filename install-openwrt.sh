@@ -261,7 +261,9 @@ $2"
 
 	[ -f /etc/openwrt_release ] || fail "this is for OpenWrt; on another Linux, take novra from $REPO/releases"
 	[ "$(id -u)" = 0 ] || fail "run it as root"
-	command -v uci > /dev/null 2>&1 && [ -f /etc/rc.common ] || fail "this OpenWrt has no uci or no procd: it is too old or not whole"
+	if ! command -v uci > /dev/null 2>&1 || [ ! -f /etc/rc.common ]; then
+		fail "this OpenWrt has no uci or no procd: it is too old or not whole"
+	fi
 
 	if [ -n "$removing" ]; then
 		uninstall "$purging"
@@ -283,9 +285,9 @@ $2"
 	if [ ! -c /dev/net/tun ]; then
 		say "The kernel's TUN driver is missing; installing kmod-tun."
 		if command -v apk > /dev/null 2>&1; then
-			apk update > /dev/null 2>&1 && apk add kmod-tun > /dev/null 2>&1 || true
+			if apk update > /dev/null 2>&1; then apk add kmod-tun > /dev/null 2>&1 || true; fi
 		elif command -v opkg > /dev/null 2>&1; then
-			opkg update > /dev/null 2>&1 && opkg install kmod-tun > /dev/null 2>&1 || true
+			if opkg update > /dev/null 2>&1; then opkg install kmod-tun > /dev/null 2>&1 || true; fi
 		fi
 		modprobe tun > /dev/null 2>&1 || true
 		[ -c /dev/net/tun ] || fail "the kernel's TUN driver (kmod-tun) is not on this router and could not be installed; install it (apk add kmod-tun, or opkg install kmod-tun) and run this again"
