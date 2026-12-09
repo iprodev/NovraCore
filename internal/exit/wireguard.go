@@ -36,6 +36,7 @@ var WarpWGSpec = transport.Spec{
 	Requires: transport.CapDatagram,
 	Provides: transport.CapStream | transport.CapDatagram,
 	New:      newWireGuard,
+	Holds:    warpHolds,
 }
 
 const (

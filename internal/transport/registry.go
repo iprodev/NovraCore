@@ -64,6 +64,12 @@ type Spec struct {
 	// Provides is what the stage offers to the stage above it.
 	Provides Capability
 	New      Factory
+	// Holds, if set, names what a stage built from options has to itself
+	// while it is up, such as an account that has one session at a time:
+	// two stages that hold a name in common are never up together. Options
+	// it cannot read hold nothing; building the stage says what is wrong
+	// with them.
+	Holds func(options json.RawMessage) []string
 }
 
 type specKey struct {

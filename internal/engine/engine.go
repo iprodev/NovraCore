@@ -130,9 +130,16 @@ type Engine struct {
 	out    *outbound
 	routes routeCounters
 
+	// raceMu keeps raced, which is closed when every attempt of the last
+	// race of chains has ended. A race starts only then: the attempts of
+	// one that a chain won are cancelled, and may take a moment to end,
+	// and what one holds must not be held by two (chain.Race).
+	raceMu sync.Mutex
+	raced  chan struct{}
+
 	// For tests: shorter waits than a person is given.
 	retryFirst, recheckAfter, probeTimeout time.Duration
-	healthInterval                         time.Duration
+	healthInterval, raceAfter              time.Duration
 }
 
 type command struct {
@@ -174,6 +181,7 @@ func New(cfg Config) *Engine {
 		retryFirst:   retryFirst,
 		recheckAfter: recheckAfter,
 		probeTimeout: probeTimeout,
+		raceAfter:    chain.RaceAfter,
 	}
 	e.log = slog.New(tee{cfg.Logger.Handler(), e.hub.handler()})
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
@@ -577,9 +585,40 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 
 // connect tries the profile's chains, the one that connected last on this
 // network first, and returns the event that ends the attempt: validated
-// with a chain, failed with the reasons, or stopped when ctx ended.
+// with a chain, failed with the reasons, or stopped when ctx ended. The
+// chains of a round are raced (chain.Race): the next is started beside
+// the ones before when they have had their head start, or at once when
+// one fails.
 func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveUpAfter time.Duration) event {
 	env := transport.Env{Logger: e.log}
+	holds := make([][]string, len(s.profile.Chains))
+	for i, c := range s.profile.Chains {
+		holds[i] = chain.Holds(e.cfg.Registry, c)
+	}
+	try := func(ctx context.Context, i int) (*chain.Chain, error) {
+		e.log.Debug("trying a chain", "chain", i)
+		bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+		ch, err := chain.Build(bctx, e.cfg.Registry, env, s.profile.Chains[i])
+		cancel()
+		if err == nil {
+			if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
+				err = fmt.Errorf("%s is up and carries nothing: %w", ch.String(), err)
+				ch.Close()
+				ch = nil
+			}
+		}
+		switch {
+		case err == nil:
+		case ctx.Err() != nil:
+			// Another chain connected first, or connecting was called
+			// off: this one did not fail.
+			e.log.Debug("a chain was not needed", "chain", i)
+		default:
+			e.log.Warn("chain failed", "chain", i, "err", err)
+		}
+		return ch, err
+	}
+
 	started := time.Now()
 	wait := e.retryFirst
 	for round := 1; ; round++ {
@@ -591,34 +630,21 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
 		}
-		var errs []error
-		for _, i := range order(s.profile.Chains, remembered) {
-			c := s.profile.Chains[i]
-			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
-			cancel()
-			if err == nil {
-				if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
-					err = fmt.Errorf("%s is up and carries nothing: %w", ch.String(), err)
-					ch.Close()
+		r, ok := e.race(ctx, s, order(s.profile.Chains, remembered), holds, try)
+		if !ok {
+			return event{kind: EventStopped}
+		}
+		if r.Chain != nil {
+			if e.cfg.Memory != nil {
+				if err := e.cfg.Memory.Remember(s.profile.ID, network, s.profile.Chains[r.Index].Digest()); err != nil {
+					e.log.Debug("which chain connected could not be noted", "err", err)
 				}
 			}
-			if ctx.Err() != nil {
-				if err == nil {
-					ch.Close()
-				}
-				return event{kind: EventStopped}
-			}
-			if err == nil {
-				if e.cfg.Memory != nil {
-					if err := e.cfg.Memory.Remember(s.profile.ID, network, c.Digest()); err != nil {
-						e.log.Debug("which chain connected could not be noted", "err", err)
-					}
-				}
-				return event{kind: EventValidated, chain: ch, net: network}
-			}
-			e.log.Warn("chain failed", "chain", i, "err", err)
-			errs = append(errs, fmt.Errorf("chain %d: %w", i, err))
+			return event{kind: EventValidated, chain: r.Chain, net: network}
+		}
+		errs := make([]error, len(r.Failures))
+		for k, f := range r.Failures {
+			errs[k] = fmt.Errorf("chain %d: %w", f.Index, f.Err)
 		}
 		failure := fmt.Errorf("no chain could connect: %w", errors.Join(errs...))
 		if !keepTrying || (giveUpAfter > 0 && time.Since(started) >= giveUpAfter) {
@@ -635,6 +661,53 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 	}
 }
+
+// race runs one round of chain.Race, once the attempts of the round before
+// it, of this session or another, have all ended. It reports false, with
+// no chain, when ctx ended first. What the attempts that lost build is
+// closed in the session's time: the session is not over until it is.
+func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]string, try chain.Try) (chain.Result, bool) {
+	e.raceMu.Lock()
+	before, mine := e.raced, make(chan struct{})
+	e.raced = mine
+	e.raceMu.Unlock()
+	after := func(over <-chan struct{}) {
+		s.work.Add(1)
+		go func() {
+			defer s.work.Done()
+			if before != nil {
+				<-before
+			}
+			<-over
+			close(mine)
+		}()
+	}
+
+	if before != nil {
+		select {
+		case <-before:
+		case <-ctx.Done():
+			after(closed)
+			return chain.Result{Index: -1}, false
+		}
+	}
+	r := chain.Race(ctx, tries, holds, e.raceAfter, try)
+	after(r.Done)
+	if ctx.Err() != nil {
+		if r.Chain != nil {
+			r.Chain.Close()
+		}
+		return chain.Result{Index: -1}, false
+	}
+	return r, true
+}
+
+// closed is a channel that is closed.
+var closed = func() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
 
 // order returns the indexes of chains in the order to try them: the one
 // with the remembered digest first, the rest as the profile has them.

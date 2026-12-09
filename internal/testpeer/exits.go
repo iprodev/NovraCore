@@ -24,7 +24,8 @@ import (
 // each of which the test can break, so that it cannot be built, or
 // silence, so that it is built and carries nothing. A stream through one
 // that works is echoed by its far end; a stream to refused.test is
-// refused there.
+// refused there. An exit may say it holds names (transport.Spec.Holds),
+// and the exits count how often two that hold a name were open together.
 type Exits struct {
 	mu      sync.Mutex
 	broken  map[string]bool
@@ -32,12 +33,22 @@ type Exits struct {
 	built   []string
 	open    int
 	dials   int
-	reached []string // where streams were dialled to
+	reached []string       // where streams were dialled to
+	holding map[string]int // by the exits that are open
+	clashes []string
 }
 
 // NewExits returns a set of exits that all work.
 func NewExits() *Exits {
-	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}}
+	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, holding: map[string]int{}}
+}
+
+// Clashes returns the names two open exits held at the same time, once
+// for each time it happened.
+func (x *Exits) Clashes() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return append([]string(nil), x.clashes...)
 }
 
 // Break makes the exit of a name impossible to build, or mends it.
@@ -88,18 +99,22 @@ func (x *Exits) Reached() []string {
 	return out
 }
 
+// exitOptions are what a fake exit is told.
+type exitOptions struct {
+	Name    string   `json:"name"`
+	Packets bool     `json:"packets"`
+	Holds   []string `json:"holds"`
+}
+
 // Spec returns the exit to register. It runs on any carrier that carries
-// streams. Its options are name, and packets for whether it says it
-// carries datagrams (it carries none).
+// streams. Its options are name, packets for whether it says it carries
+// datagrams (it carries none), and holds for the names it holds.
 func (x *Exits) Spec() transport.Spec {
 	return transport.Spec{
 		Kind: transport.KindExit, Name: "fake",
 		Requires: transport.CapStream, Provides: transport.CapStream | transport.CapDatagram,
 		New: func(_ context.Context, _ transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
-			var options struct {
-				Name    string `json:"name"`
-				Packets bool   `json:"packets"`
-			}
+			var options exitOptions
 			if err := transport.DecodeOptions(raw, &options); err != nil {
 				return nil, err
 			}
@@ -110,7 +125,20 @@ func (x *Exits) Spec() transport.Spec {
 				return nil, fmt.Errorf("%s is broken", options.Name)
 			}
 			x.open++
-			return &fakeExit{exits: x, name: options.Name, packets: options.Packets}, nil
+			for _, name := range options.Holds {
+				if x.holding[name] > 0 {
+					x.clashes = append(x.clashes, name)
+				}
+				x.holding[name]++
+			}
+			return &fakeExit{exits: x, name: options.Name, packets: options.Packets, holds: options.Holds}, nil
+		},
+		Holds: func(raw json.RawMessage) []string {
+			var options exitOptions
+			if transport.DecodeOptions(raw, &options) != nil {
+				return nil
+			}
+			return options.Holds
 		},
 	}
 }
@@ -133,6 +161,7 @@ type fakeExit struct {
 	exits   *Exits
 	name    string
 	packets bool
+	holds   []string
 	once    sync.Once
 }
 
@@ -149,6 +178,9 @@ func (f *fakeExit) Close() error {
 	f.once.Do(func() {
 		f.exits.mu.Lock()
 		f.exits.open--
+		for _, name := range f.holds {
+			f.exits.holding[name]--
+		}
 		f.exits.mu.Unlock()
 	})
 	return nil

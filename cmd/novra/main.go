@@ -282,24 +282,37 @@ func connect(ctx context.Context, args []string, stdin io.Reader, stderr io.Writ
 	}
 }
 
-// buildFirst connects the profile's chains in order of preference and
-// returns the first that works.
+// buildFirst connects the profile's chains in order of preference, raced
+// as the engine races them, and returns the first that works.
 func buildFirst(ctx context.Context, p config.Profile, log *slog.Logger) (*chain.Chain, error) {
 	reg := builtin.Registry()
 	env := transport.Env{Logger: log}
-	var errs []error
+	tries := make([]int, len(p.Chains))
+	holds := make([][]string, len(p.Chains))
 	for i, c := range p.Chains {
+		tries[i], holds[i] = i, chain.Holds(reg, c)
+	}
+	r := chain.Race(ctx, tries, holds, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
 		bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-		ch, err := chain.Build(bctx, reg, env, c)
-		cancel()
-		if err == nil {
-			return ch, nil
+		defer cancel()
+		ch, err := chain.Build(bctx, reg, env, p.Chains[i])
+		if err != nil && ctx.Err() == nil {
+			log.Warn("chain failed", "chain", i, "err", err)
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		return ch, err
+	})
+	if ctx.Err() != nil {
+		if r.Chain != nil {
+			r.Chain.Close()
 		}
-		log.Warn("chain failed", "chain", i, "err", err)
-		errs = append(errs, fmt.Errorf("chain %d: %w", i, err))
+		return nil, ctx.Err()
+	}
+	if r.Chain != nil {
+		return r.Chain, nil
+	}
+	errs := make([]error, len(r.Failures))
+	for k, f := range r.Failures {
+		errs[k] = fmt.Errorf("chain %d: %w", f.Index, f.Err)
 	}
 	return nil, fmt.Errorf("no chain could connect: %w", errors.Join(errs...))
 }

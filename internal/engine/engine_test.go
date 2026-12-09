@@ -13,12 +13,14 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/testpeer"
@@ -321,6 +323,221 @@ func TestTheChainThatConnectedIsTriedFirst(t *testing.T) {
 		!reflect.DeepEqual(order(turned.Chains, "nothing"), []int{0, 1, 2}) || !reflect.DeepEqual(order(turned.Chains, ""), []int{0, 1, 2}) {
 		t.Error("the order of chains")
 	}
+}
+
+// profileHolding returns a profile with a chain for each name, each a
+// fake exit on the direct carrier that holds what holds names for it.
+func profileHolding(holds map[string][]string, names ...string) config.Profile {
+	p := profileOf(names...)
+	for i, name := range names {
+		options, _ := json.Marshal(map[string]any{"type": "fake", "name": name, "holds": holds[name]})
+		p.Chains[i].Exit.Options = options
+	}
+	return p
+}
+
+// openAfterAWhile waits for the stand-in exits that are open to be n: what
+// lost a race is closed soon after, not at once.
+func openAfterAWhile(t *testing.T, w *testpeer.Exits, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for w.Open() != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d exits are open, not %d", w.Open(), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A chain that takes long has the next started beside it; the one that
+// connects first is kept and remembered, and the other is called off,
+// closed, and not counted as a failure.
+func TestChainsAreRaced(t *testing.T) {
+	ctx := context.Background()
+	w := testpeer.NewExits()
+	memory := &memoryOf{}
+	var logged lockedBuffer
+	e := running(t, w, func(c *Config) {
+		c.Memory = memory
+		c.Logger = slog.New(slog.NewTextHandler(&logged, nil))
+	})
+	e.raceAfter = 30 * time.Millisecond
+	e.probeTimeout = 5 * time.Second
+
+	w.Silence("a", true)
+	p := profileOf("a", "b")
+	if err := e.Connect(ctx, p, settingsFor(), ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if s := await(t, e, StateConnected); s.Chain != "fake-b > direct" {
+		t.Fatalf("connected over %s", s.Chain)
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("connecting took %v: the silent chain was waited for", took)
+	}
+	openAfterAWhile(t, w, 1)
+	if got := w.Builds(); got != "a b" {
+		t.Errorf("built %q", got)
+	}
+	if want := "test@net-1=" + p.Chains[1].Digest(); len(memory.said) != 1 || memory.said[0] != want {
+		t.Errorf("remembered %v, want %s", memory.said, want)
+	}
+	if text := logged.String(); strings.Contains(text, "chain failed") {
+		t.Errorf("a chain that was called off was logged as failed:\n%s", text)
+	}
+	// It carries.
+	conn, code := throughProxy(t, e.Status().SOCKS5, "echo.test:80")
+	if code != 0 {
+		t.Fatalf("through the chain that won: %d", code)
+	}
+	conn.Close()
+
+	// The next time, the one that won is tried first, and alone.
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Connect(ctx, p, settingsFor(), ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, e, StateConnected)
+	time.Sleep(100 * time.Millisecond)
+	if got := w.Builds(); got != "b" {
+		t.Errorf("built %q", got)
+	}
+}
+
+// Chains that hold the same, as the WARP exits of one device do, are not
+// tried together: another starts in the place of the one that waits, and
+// that one starts when the attempt in its way has ended.
+func TestChainsThatHoldTheSameAreNotRaced(t *testing.T) {
+	ctx := context.Background()
+	w := testpeer.NewExits()
+	e := running(t, w, func(c *Config) { c.Memory = &memoryOf{} })
+	e.raceAfter = 30 * time.Millisecond
+
+	// a and b hold the device; c is a chain of another kind. a and c
+	// carry nothing, so a fails when its check gives up, and b, started
+	// then, connects.
+	w.Silence("a", true)
+	w.Silence("c", true)
+	p := profileHolding(map[string][]string{"a": {"device"}, "b": {"device"}}, "a", "b", "c")
+	if err := e.Connect(ctx, p, settingsFor(), ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s := await(t, e, StateConnected); s.Chain != "fake-b > direct" {
+		t.Fatalf("connected over %s", s.Chain)
+	}
+	openAfterAWhile(t, w, 1)
+	if got := w.Builds(); got != "a c b" {
+		t.Errorf("built %q", got)
+	}
+	if clashes := w.Clashes(); len(clashes) != 0 {
+		t.Errorf("held together: %v", clashes)
+	}
+
+	// When every chain fails, the reasons are in the order the chains
+	// were to be tried: b, which connected last, first.
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.Silence("b", true)
+	if err := e.Connect(ctx, p, settingsFor(), ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := await(t, e, StateFailed)
+	reasons := regexp.MustCompile(`chain \d`).FindAllString(s.Error, -1)
+	if !reflect.DeepEqual(reasons, []string{"chain 1", "chain 0", "chain 2"}) {
+		t.Errorf("the reasons: %s", s.Error)
+	}
+	if clashes := w.Clashes(); len(clashes) != 0 {
+		t.Errorf("held together: %v", clashes)
+	}
+}
+
+// A race waits for every attempt of the race before it to end, those that
+// lost included, so that what they hold is free.
+func TestARaceWaitsForTheOneBefore(t *testing.T) {
+	e := New(Config{})
+	e.raceAfter = 10 * time.Millisecond
+	s := &session{}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	defer s.cancel()
+	stand := func() *chain.Chain {
+		ch, err := chain.Build(context.Background(), registryOf(t, testpeer.NewExits()), transport.Env{}, profileOf("x").Chains[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ch
+	}
+
+	// The first race: 0 holds on after it is called off, until let go;
+	// 1 wins.
+	letGo, let := make(chan struct{}), make(chan struct{})
+	first, ok := e.race(s.ctx, s, []int{0, 1}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+		if i == 0 {
+			<-ctx.Done()
+			close(letGo)
+			<-let
+			return nil, ctx.Err()
+		}
+		return stand(), nil
+	})
+	if !ok || first.Index != 1 {
+		t.Fatalf("the first race came to %d", first.Index)
+	}
+	defer first.Chain.Close()
+	<-letGo
+
+	// The second waits for 0 to end.
+	began := make(chan struct{})
+	second := make(chan chain.Result, 1)
+	go func() {
+		r, _ := e.race(s.ctx, s, []int{0}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+			close(began)
+			return stand(), nil
+		})
+		second <- r
+	}()
+	select {
+	case <-began:
+		t.Fatal("a race began while an attempt of the one before was still going")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(let)
+	select {
+	case r := <-second:
+		if r.Index != 0 {
+			t.Fatalf("the second race came to %d", r.Index)
+		}
+		r.Chain.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second race did not begin when the one before was over")
+	}
+
+	// A race called off while it waits says so, and the one after it
+	// still waits for all before.
+	held := make(chan struct{})
+	third, _ := e.race(s.ctx, s, []int{0, 1}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+		if i == 0 {
+			<-ctx.Done()
+			<-held
+			return nil, ctx.Err()
+		}
+		return stand(), nil
+	})
+	defer third.Chain.Close()
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	if r, ok := e.race(ctx, s, []int{0}, nil, func(context.Context, int) (*chain.Chain, error) {
+		t.Error("a race that was called off began")
+		return nil, errors.New("no")
+	}); ok || r.Chain != nil {
+		t.Errorf("a race called off came to %d", r.Index)
+	}
+	close(held)
+	s.cancel()
+	s.work.Wait()
 }
 
 func TestFailed(t *testing.T) {

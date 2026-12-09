@@ -57,8 +57,9 @@ where.
 **Milestone M4 — the engine as a service.** `novrad` keeps
 profiles, connects one and keeps it connected: it checks that the tunnel
 carries traffic, notices when it stops, and connects again. It remembers
-which way of a profile connected on which network and tries that first.
-`novra` tells it what to do. Routing rules say what goes through the tunnel:
+which way of a profile connected on which network and tries that first;
+when that one has not connected within three seconds, the next is started
+beside it, and the first to connect is kept. `novra` tells it what to do. Routing rules say what goes through the tunnel:
 destinations inside Iran can be reached directly, so that banks and public
 services there keep working, and others refused. On Linux, as root, a tunnel
 device takes the whole system's traffic, DNS included.
@@ -119,10 +120,10 @@ novra connect 'novra://…the new link…'
 ```
 
 The link reaches WARP with one device over WireGuard, over MASQUE, and over
-MASQUE on HTTP/2, and `novra connect` tries them in that order until one
-connects. They look different on the wire — WireGuard on its own UDP ports,
-MASQUE as QUIC on UDP 443, MASQUE on HTTP/2 as TLS on TCP 443 — so where one
-is blocked another may pass. Cloudflare knows a device by one key at a time,
+MASQUE on HTTP/2, and `novra connect` tries them in that order, one at a
+time, until one connects. They look different on the wire — WireGuard on its
+own UDP ports, MASQUE as QUIC on UDP 443, MASQUE on HTTP/2 as TLS on TCP 443 —
+so where one is blocked another may pass. Cloudflare knows a device by one key at a time,
 its WireGuard key or its MASQUE key; going from one to the other is a
 request to WARP's API, which Novra makes when it is needed. If a link does
 not connect, `novra connect -v` says what the endpoint did.

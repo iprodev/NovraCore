@@ -716,8 +716,8 @@ endpoint reported, is planned.
 ### 9.3 Ladder
 
 A profile may contain several chains in preference order. The engine tries
-them one after the other and keeps the first one that passes end-to-end
-validation (§10).
+them in that order, a little apart, and keeps the first one that passes
+end-to-end validation (§10).
 
 **Memory** (implemented). The chain that connected is remembered for the
 network the device was on, and tried first the next time on that network;
@@ -729,9 +729,26 @@ network is known by the address the device has on it (its /24, or /64 for
 IPv6), which needs no permission to learn and is only a hint: networks can
 share it, and a wrong guess costs one attempt.
 
-**Racing** (planned): starting the top candidates a little apart and keeping
-the first that validates. Chains that share one WARP device cannot be raced,
-since the device has one key at a time (§8.4).
+**Racing** (implemented, `chain.Race`). The first chain is started on its
+own. The next is started beside it when it has been tried for three seconds
+without connecting, or at once when it fails, and so on down the list; the
+first to connect is kept, and the attempts still going are called off and
+what they built is closed. A chain that works usually connects within a
+second or two, so where the first one does it is in most cases alone; a
+chain that is blocked costs its head start, three seconds, instead of the
+up to a minute it may take to give up. An attempt that was called off is
+not a failure and is not logged as one. When every chain has failed, the
+reasons are given in the order the chains were to be tried.
+
+Some chains cannot be up at the same time: a stage may say that it holds
+something for as long as it is up (`transport.Spec.Holds`), and two chains
+that hold a name in common are never tried together. The WARP exits hold
+their device, which is on one key at a time and is moved between them by
+whichever exit needs it (§8.4), and their key, with which an endpoint keeps
+one session. So the chains of one WARP link are tried one at a time as
+before, and a chain of another kind is started beside them in the place of
+the one that waits. A round starts only when every attempt of the round
+before has ended, those that lost included.
 
 A typical ladder:
 
@@ -1151,7 +1168,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4b**   | Router: rules by name, address, list, port and network, with actions `tunnel`, `direct` and `block`; the lists `iran` (domestic bypass) and `private`, and lists of the user's own; `novra route`; the name in a TLS ClientHello or an HTTP request, for the TUN ingress to come. | done |
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
-| **M6**    | `quic` session; connection ladder; desktop UI; OpenWrt packaging; installer script.     |        |
+| **M6**    | `quic` session; connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer. | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---

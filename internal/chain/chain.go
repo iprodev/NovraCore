@@ -27,18 +27,7 @@ type ref struct {
 // capabilities, constructs the stages from the bottom up and warms those
 // that can connect ahead of use. On error, everything built is closed.
 func Build(ctx context.Context, reg *transport.Registry, env transport.Env, c config.Chain) (*Chain, error) {
-	refs := []ref{{transport.KindExit, c.Exit}}
-	for _, via := range c.Via {
-		refs = append(refs, ref{transport.KindExit, via})
-	}
-	if c.Session != nil {
-		refs = append(refs, ref{transport.KindSession, *c.Session})
-	}
-	if c.Wire != nil {
-		refs = append(refs, ref{transport.KindWire, *c.Wire})
-	}
-	refs = append(refs, ref{transport.KindCarrier, c.Carrier})
-
+	refs := refsOf(c)
 	specs := make([]transport.Spec, len(refs))
 	for i, r := range refs {
 		spec, err := reg.Lookup(r.kind, r.stage.Type)
@@ -72,6 +61,36 @@ func Build(ctx context.Context, reg *transport.Registry, env transport.Env, c co
 		}
 	}
 	return ch, nil
+}
+
+// refsOf lists the stages of c from the top down.
+func refsOf(c config.Chain) []ref {
+	refs := []ref{{transport.KindExit, c.Exit}}
+	for _, via := range c.Via {
+		refs = append(refs, ref{transport.KindExit, via})
+	}
+	if c.Session != nil {
+		refs = append(refs, ref{transport.KindSession, *c.Session})
+	}
+	if c.Wire != nil {
+		refs = append(refs, ref{transport.KindWire, *c.Wire})
+	}
+	return append(refs, ref{transport.KindCarrier, c.Carrier})
+}
+
+// Holds returns what c holds while it is up, by what its stages say they
+// hold (transport.Spec.Holds): two chains that hold a name in common are
+// never up together. A stage the registry does not know holds nothing;
+// building the chain says what is wrong with it.
+func Holds(reg *transport.Registry, c config.Chain) []string {
+	var names []string
+	for _, r := range refsOf(c) {
+		spec, err := reg.Lookup(r.kind, r.stage.Type)
+		if err == nil && spec.Holds != nil {
+			names = append(names, spec.Holds(r.stage.Options)...)
+		}
+	}
+	return names
 }
 
 // Dialer returns the top stage as a stream dialer.

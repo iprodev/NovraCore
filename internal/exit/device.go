@@ -4,6 +4,9 @@ package exit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -29,6 +32,31 @@ type deviceOptions struct {
 	Token string `json:"token"`
 	// API is the registration API's address (default Cloudflare's).
 	API string `json:"api"`
+}
+
+// warpHolds names what a WARP exit has to itself while it is up, so that
+// no two are up together that would get in each other's way (see
+// transport.Spec.Holds): its device, which is on one of its keys at a time
+// and is moved between them by whichever exit needs the other; and its
+// key, with which an endpoint keeps one session, the latest. The key is
+// named by a digest of it, so that it is in no list of names.
+func warpHolds(raw json.RawMessage) []string {
+	var o struct {
+		PrivateKey string         `json:"private_key"`
+		Device     *deviceOptions `json:"device"`
+	}
+	if json.Unmarshal(raw, &o) != nil {
+		return nil
+	}
+	var names []string
+	if o.Device != nil && o.Device.ID != "" {
+		names = append(names, "warp device "+o.Device.ID)
+	}
+	if o.PrivateKey != "" {
+		sum := sha256.Sum256([]byte(o.PrivateKey))
+		names = append(names, "warp key "+hex.EncodeToString(sum[:8]))
+	}
+	return names
 }
 
 // PlausibleAPI reports whether a link's address for the API is one requests

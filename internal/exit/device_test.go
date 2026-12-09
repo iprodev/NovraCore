@@ -241,6 +241,59 @@ func TestDeviceOptions(t *testing.T) {
 	}
 }
 
+// What a WARP exit holds: its device, whichever tunnel it is for, and its
+// key; so the exits of one device are never up together, nor two that
+// share a key, and exits of other devices may be. A key is named by a
+// digest of it, not by the key.
+func TestWARPExitsHoldTheirDeviceAndKey(t *testing.T) {
+	_, masqueKey := masqueKey(t)
+	wireGuardKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	holds := func(spec transport.Spec, key string, device any) []string {
+		t.Helper()
+		options := map[string]any{"type": spec.Name, "private_key": key, "endpoint": "192.0.2.1:443"}
+		if device != nil {
+			options["device"] = device
+		}
+		raw, _ := json.Marshal(options)
+		names := spec.Holds(raw)
+		for _, name := range names {
+			if strings.Contains(name, key) || strings.Contains(name, "token") {
+				t.Errorf("%s names what it holds by a secret: %s", spec.Name, name)
+			}
+		}
+		return names
+	}
+	device := map[string]any{"id": "device-1", "token": "token-1"}
+	wg := holds(WarpWGSpec, wireGuardKey, device)
+	h3 := holds(WarpMASQUESpec, masqueKey, device)
+	h2 := holds(WarpMASQUEH2Spec, masqueKey, device)
+	if len(wg) != 2 || len(h3) != 2 || wg[0] != "warp device device-1" || h3[0] != wg[0] || h2[0] != wg[0] {
+		t.Errorf("the exits of one device hold %q, %q, %q", wg, h3, h2)
+	}
+	if wg[1] == h3[1] || h3[1] != h2[1] {
+		t.Errorf("the keys are held as %q, %q, %q", wg[1], h3[1], h2[1])
+	}
+	// Without the device, the key alone; another device, another name.
+	if got := holds(WarpWGSpec, wireGuardKey, nil); len(got) != 1 || got[0] != wg[1] {
+		t.Errorf("an exit without its device holds %q", got)
+	}
+	if got := holds(WarpMASQUESpec, masqueKey, map[string]any{"id": "device-2", "token": "t"}); got[0] != "warp device device-2" {
+		t.Errorf("another device is held as %q", got)
+	}
+	// Options that cannot be read hold nothing; building says why.
+	if got := WarpWGSpec.Holds(json.RawMessage(`{"private_key": 1}`)); len(got) != 0 {
+		t.Errorf("options that cannot be read hold %q", got)
+	}
+	if got := WarpWGSpec.Holds(json.RawMessage(`{}`)); len(got) != 0 {
+		t.Errorf("no key holds %q", got)
+	}
+	for _, spec := range []transport.Spec{RelaySpec, SOCKS5Spec} {
+		if spec.Holds != nil {
+			t.Errorf("the %s exit holds something", spec.Name)
+		}
+	}
+}
+
 // The API is asked while the handshake is waited for, and neither wait
 // cuts the other short.
 func TestWireGuardWaitsForTheAPIAndTheHandshake(t *testing.T) {

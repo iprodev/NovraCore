@@ -47,6 +47,7 @@ var WarpMASQUESpec = transport.Spec{
 	New: func(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 		return newMASQUE(ctx, env, below, raw, WarpMASQUEName)
 	},
+	Holds: warpHolds,
 }
 
 // WarpMASQUEH2Spec registers the MASQUE exit over HTTP/2: the same tunnel
@@ -67,6 +68,7 @@ var WarpMASQUEH2Spec = transport.Spec{
 	New: func(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 		return newMASQUE(ctx, env, below, raw, WarpMASQUEH2Name)
 	},
+	Holds: warpHolds,
 }
 
 const (

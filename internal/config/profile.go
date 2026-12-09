@@ -24,7 +24,8 @@ var ErrInvalid = errors.New("config: invalid profile")
 var idPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 
 // Profile is one named way of reaching the internet. Chains are tried in
-// order of preference.
+// order of preference, a little apart: the engine keeps the first that
+// connects.
 type Profile struct {
 	Schema int     `json:"schema"`
 	ID     string  `json:"id"`
