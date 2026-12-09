@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -283,6 +284,34 @@ func inOwnNetwork(t *testing.T) string {
 	unix.Close(fd)
 	if err != nil || string(buf[:n]) != "answer:query" {
 		return "the answer to a DNS query for a local resolver: " + string(buf[:max(n, 0)]) + " " + errString(err)
+	}
+	// Over TCP too: one rule names the port, and no protocol.
+	fd, err = socket(unix.SOCK_STREAM, [4]byte{192, 0, 2, 53}, 53, 0)
+	if err != nil {
+		return "a DNS connection: " + err.Error()
+	}
+	if _, err := unix.Write(fd, []byte("\x00\x05query")); err != nil {
+		unix.Close(fd)
+		return "a DNS query over TCP: " + err.Error()
+	}
+	want := "\x00\x0canswer:query"
+	n = 0
+	for n < len(want) {
+		got, err := unix.Read(fd, buf[n:])
+		if err != nil || got == 0 {
+			break
+		}
+		n += got
+	}
+	unix.Close(fd)
+	if string(buf[:n]) != want {
+		return "the answer to a DNS query over TCP for a local resolver: " + strconv.Quote(string(buf[:n]))
+	}
+	list, _ := netlink.RuleList(unix.AF_INET)
+	for _, r := range list {
+		if r.Dport != nil && r.IPProto != 0 {
+			return "the rule for DNS names a protocol"
+		}
 	}
 	// A datagram of the engine's own does not come into the device; one
 	// without the mark does.

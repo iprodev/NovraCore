@@ -250,6 +250,9 @@ grep -q "^Fetching http://10.99.0.1:8000/novra-linux-amd64" <<< "$out" || fail "
 grep -q "installing kmod-tun from OpenWrt's packages" <<< "$out" && echo "(the TUN driver came from OpenWrt's packages)"
 grep -q "^connected: " <<< "$out" || fail "the installer did not see the service connected"
 r "ls -l /usr/bin/novra; df -h /overlay | tail -n 1"
+# What the program asks of the kernel, the kernel takes as it is.
+warned=$(r "dmesg | grep \"netlink: 'novra'\"" || true)
+[ -z "$warned" ] || fail "the kernel found fault with what the program sent it: $warned"
 
 say "the LAN device and the router, through the tunnel"
 got=$(page "$ORIGIN")

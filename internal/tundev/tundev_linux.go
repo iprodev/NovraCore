@@ -128,16 +128,16 @@ func (d *Device) route() error {
 			return fmt.Errorf("tundev: the rule for the engine's own packets: %w", err)
 		}
 		// Every DNS query, also one for a resolver on the local
-		// network. An old kernel cannot tell packets by port in a
-		// rule; there such a query goes to its resolver as before.
-		for _, proto := range []int{unix.IPPROTO_UDP, unix.IPPROTO_TCP} {
-			dns := d.rule(family, d.cfg.Priority+2)
-			dns.IPProto = proto
-			dns.Dport = netlink.NewRulePortRange(53, 53)
-			if err := netlink.RuleAdd(dns); err != nil {
-				d.cfg.Logger.Warn("this kernel cannot route DNS queries by their port: queries to a resolver on the local network will not go through the tunnel", "err", err)
-				break
-			}
+		// network, over UDP or TCP alike: the rule names the port and
+		// no protocol. (The library sends a protocol in four bytes,
+		// where the kernel reads one: on a big-endian machine, as many
+		// MIPS routers are, it would read 0.) An old kernel cannot
+		// tell packets by port in a rule; there such a query goes to
+		// its resolver as before.
+		dns := d.rule(family, d.cfg.Priority+2)
+		dns.Dport = netlink.NewRulePortRange(53, 53)
+		if err := netlink.RuleAdd(dns); err != nil {
+			d.cfg.Logger.Warn("this kernel cannot route DNS queries by their port: queries to a resolver on the local network will not go through the tunnel", "err", err)
 		}
 		// What the main table reaches without its default route.
 		local := d.rule(family, d.cfg.Priority+3)

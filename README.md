@@ -257,8 +257,8 @@ program for its processor (`novra-linux-arm64`, `-arm`, `-mipsle`, `-mips` or
 `-amd64`) and, if needed, the `kmod-tun` package of its exact firmware, and
 run `sh install-openwrt.sh -binary FILE -kmod FILE 'novra://…'`. The program
 takes about 17 MB of flash; where there is less, it is kept compressed
-(about 6 MB) and unpacked into memory at each start. Running, it uses about
-16 MB of memory. ARMv5 and ARMv6 routers are not supported. Connections
+(about 6 MB) and unpacked into memory at each start, where it takes 16 MB
+more. Running, it uses about 16 MB of memory. ARMv5 and ARMv6 routers are not supported. Connections
 from the internet to the router or the LAN (port forwards, a VPN server on
 the router) do not work while connected: their replies go into the tunnel.
 
