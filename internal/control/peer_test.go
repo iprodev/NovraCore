@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/iprodev/novracore/internal/config"
@@ -33,8 +34,11 @@ func TestARefusedPeerIsToldWhy(t *testing.T) {
 // A peer that may not name files may do the rest, and send back the
 // lists that are there; it may not name others, which root may.
 func TestAUserMayNotNameFiles(t *testing.T) {
-	var access Access = AccessUser
-	s := startWith(t, func(net.Conn) (Access, error) { return access, nil })
+	// What the next connection may do: the server asks from its own
+	// goroutine.
+	var access atomic.Int32
+	access.Store(int32(AccessUser))
+	s := startWith(t, func(net.Conn) (Access, error) { return Access(access.Load()), nil })
 	ctx := context.Background()
 
 	settings := config.DefaultSettings()
@@ -76,7 +80,7 @@ func TestAUserMayNotNameFiles(t *testing.T) {
 		t.Fatalf("what a user could not change was changed: %+v", after.Routing)
 	}
 
-	access = AccessAll
+	access.Store(int32(AccessAll))
 	root := s.client(t)
 	got.Routing.Lists = map[string]string{"work": "/etc/novra/other.txt"}
 	if err := root.Call(ctx, MethodSettingsPut, SettingsParams{Settings: got}, nil); err != nil {
