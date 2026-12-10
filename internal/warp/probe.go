@@ -14,6 +14,7 @@ import (
 
 	"github.com/flynn/noise"
 	"golang.org/x/crypto/blake2s"
+	"golang.org/x/crypto/chacha20poly1305"
 
 	"github.com/iprodev/novracore/internal/sockmark"
 )
@@ -22,8 +23,12 @@ import (
 // all-zero preshared key, under the prologue below, in messages of fixed
 // layout that end in two MACs.
 const (
-	wgPrologue = "WireGuard v1 zx2c4 Jason@zx2c4.com"
-	wgLabelMAC = "mac1----"
+	wgPrologue     = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+	wgLabelMAC     = "mac1----"
+	wgLabelCookie  = "cookie--"
+	wgCookieSize   = 64
+	wgCookieNonce  = 24
+	wgMAC1Position = 8 + wgInitiationNoise
 
 	wgInitiation     = 1
 	wgResponse       = 2
@@ -51,6 +56,13 @@ var wgCipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, 
 // handshake in time.
 var ErrNoHandshake = errors.New("warp: no handshake")
 
+// ErrUnderLoad is returned by Probe when the endpoint answered the
+// handshake with a cookie reply: it is under load, or limits handshakes
+// from here, and asks for the handshake again with the cookie, which a
+// tunnel does. The reply is to this handshake (it is sealed with its MAC),
+// so the endpoint is reached; whether it takes the device is not shown.
+var ErrUnderLoad = errors.New("warp: the endpoint is under load and asks for the handshake again with a cookie")
+
 // Prober tells whether WireGuard endpoints answer a device: it starts a
 // handshake and checks the response, which only an endpoint that holds the
 // peer's key and accepts the device can produce. No tunnel is set up.
@@ -62,6 +74,11 @@ type Prober struct {
 	Reserved [3]byte
 	// Noise goes before the handshake, as the tunnel sends it.
 	Noise Noise
+	// Resend, if set, is how long the handshake waits for an answer
+	// before it is sent again, once: a datagram can be lost. A
+	// responder takes one handshake of a time only once, so one that
+	// arrived twice is answered once.
+	Resend time.Duration
 }
 
 // Probe starts a handshake with the endpoint and returns how long the
@@ -130,6 +147,10 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 	if _, err := conn.Write(msg); err != nil {
 		return 0, err
 	}
+	resent := p.Resend <= 0
+	if !resent {
+		conn.SetReadDeadline(start.Add(p.Resend))
+	}
 	buf := make([]byte, 256)
 	for {
 		n, err := conn.Read(buf)
@@ -137,11 +158,28 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 			if ctx.Err() != nil {
 				return 0, ErrNoHandshake
 			}
+			var timeout interface{ Timeout() bool }
+			if !resent && errors.As(err, &timeout) && timeout.Timeout() {
+				resent, start = true, time.Now()
+				if _, err := conn.Write(msg); err != nil {
+					return 0, err
+				}
+				// Until ctx ends, which ends the read; it may have
+				// ended while the deadline was being put off.
+				conn.SetReadDeadline(time.Time{})
+				if ctx.Err() != nil {
+					return 0, ErrNoHandshake
+				}
+				continue
+			}
 			return 0, err
 		}
 		rtt := time.Since(start)
-		if n == 64 && buf[0] == wgCookieReply {
-			return 0, errors.New("warp: the endpoint is under load and asks to come back later")
+		if n == wgCookieSize && buf[0] == wgCookieReply && binary.LittleEndian.Uint32(buf[4:8]) == index {
+			if cookieFor(buf[:n], msg[wgMAC1Position:wgMAC1Position+wgMACSize], p.PeerPublicKey) {
+				return rtt, ErrUnderLoad
+			}
+			continue // not sealed for this handshake
 		}
 		if n != wgResponseSize || buf[0] != wgResponse || binary.LittleEndian.Uint32(buf[8:12]) != index {
 			continue // not an answer to this handshake
@@ -151,4 +189,18 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 		}
 		return rtt, nil
 	}
+}
+
+// cookieFor reports whether a cookie reply opens with the key the
+// responder's public key gives and the MAC1 of the handshake it answers,
+// as WireGuard seals one.
+func cookieFor(reply, mac1, peerPublic []byte) bool {
+	key := blake2s.Sum256(append([]byte(wgLabelCookie), peerPublic...))
+	aead, err := chacha20poly1305.NewX(key[:])
+	if err != nil {
+		return false
+	}
+	nonce := reply[8 : 8+wgCookieNonce]
+	_, err = aead.Open(nil, nonce, reply[8+wgCookieNonce:], mac1)
+	return err == nil
 }

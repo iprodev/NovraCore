@@ -497,6 +497,18 @@ of what goes through the tunnel afterwards. And the tunnel over HTTP/2 can
 spread over several TCP connections, experimentally (above), for a path
 that slows each connection down.
 
+From Sweden (owner, Novra v0.25.0, 2026-12-10): a WARP profile connected
+over WireGuard at once, as before. Connected again 27 s later, the
+endpoint that had just carried the tunnel (162.159.192.9:2408) did not
+answer the one handshake of the check in 2 s; the search found
+162.159.192.98:500 in 2 s, **answering a handshake that a QUIC Initial and
+random bytes went before** (23 ms), and the tunnel came up through it. So
+Cloudflare's WireGuard endpoints take the handshake after that noise: the
+first run of it against Cloudflare. Why the first endpoint was silent is
+not known: one datagram lost, or a cookie reply, which the check did not
+count. Core v0.28.0 sends the check's handshake again after 1 s, and counts
+a cookie reply sealed for it (searches still count only a response).
+
 ## Not yet
 
 - **MASQUE to an endpoint's IPv6 address** (enrolment takes the IPv4 one),

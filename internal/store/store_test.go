@@ -235,6 +235,66 @@ func TestMemory(t *testing.T) {
 	}
 }
 
+// Chains put in another order are tried in that order: which connected is
+// forgotten, what searches found for each is not. Any other change keeps
+// what is remembered.
+func TestAnOrderIsAChoice(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := profile("warp")
+	second := config.Chain{
+		Exit:    config.Stage{Type: "socks5", Options: []byte(`{"type":"socks5"}`)},
+		Carrier: config.Stage{Type: "direct", Options: []byte(`{"type":"direct"}`)},
+	}
+	p.Chains = append(p.Chains, second)
+	a, b := p.Chains[0].Digest(), p.Chains[1].Digest()
+	if err := s.PutProfile(p, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Remember("warp", "wifi", b)
+	s.Remember("warp", "mobile", b)
+	s.RememberFound("warp", "wifi", "mq "+b, []string{`{"endpoint":"192.0.2.1:443"}`})
+	s.Remember("other", "wifi", "zzz")
+
+	// Written again as it is, or with a name changed: nothing forgotten.
+	p.Name = "WARP"
+	if err := s.PutProfile(p, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Recall("warp", "wifi"); got != b {
+		t.Fatalf("after the name changed: %q", got)
+	}
+
+	// In another order: the order is what counts now.
+	p.Chains[0], p.Chains[1] = p.Chains[1], p.Chains[0]
+	if err := s.PutProfile(p, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, network := range []string{"wifi", "mobile", "hotel"} {
+		if got := s.Recall("warp", network); got != "" {
+			t.Errorf("on %s after the order changed: %q", network, got)
+		}
+	}
+	if got := s.RecallFound("warp", "wifi", "mq "+b); len(got) != 1 {
+		t.Errorf("what a search found was forgotten too: %q", got)
+	}
+	if got := s.Recall("other", "wifi"); got != "zzz" {
+		t.Errorf("another profile's memory: %q", got)
+	}
+
+	// Learnt again, and kept when a chain is changed rather than moved.
+	s.Remember("warp", "wifi", a)
+	p.Chains[1].Exit.Options = []byte(`{"type":"relay","note":"changed"}`)
+	if err := s.PutProfile(p, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Recall("warp", "wifi"); got != a {
+		t.Errorf("after a chain was changed: %q", got)
+	}
+}
+
 // The directory used when none is named is the one in NOVRA_DIR, where
 // that is set.
 func TestDefaultDir(t *testing.T) {

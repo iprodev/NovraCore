@@ -156,7 +156,10 @@ func validID(id string) bool {
 }
 
 // PutProfile stores a profile under its ID. An ID that is taken is an
-// error unless replace is set.
+// error unless replace is set. A profile that replaces one with the same
+// chains in another order is a choice of order: which chain connected,
+// anywhere and on each network, is forgotten, so that the chains are tried
+// in the order given; what searches found for each stays.
 func (s *Store) PutProfile(p config.Profile, replace bool) error {
 	if err := p.Validate(); err != nil {
 		return err
@@ -172,7 +175,46 @@ func (s *Store) PutProfile(p config.Profile, replace bool) error {
 			return fmt.Errorf("%w: %q", ErrExists, p.ID)
 		}
 	}
-	return s.write(s.profilePath(p.ID), raw)
+	old, oldErr := s.readProfile(p.ID)
+	if err := s.write(s.profilePath(p.ID), raw); err != nil {
+		return err
+	}
+	if oldErr == nil && reordered(old.Chains, p.Chains) {
+		m := s.readMemory()
+		if pm := m.Profiles[p.ID]; pm != nil {
+			pm.Last = ""
+			for _, r := range pm.Networks {
+				r.Chain = ""
+			}
+			return s.writeMemory(m)
+		}
+	}
+	return nil
+}
+
+// reordered reports whether two lists of chains hold the same chains in
+// another order.
+func reordered(before, after []config.Chain) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	count := map[string]int{}
+	same := true
+	for i := range before {
+		b, a := before[i].Digest(), after[i].Digest()
+		count[b]++
+		count[a]--
+		same = same && a == b
+	}
+	if same {
+		return false
+	}
+	for _, n := range count {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // FreeID returns id if no profile has it, and otherwise id with the first
@@ -298,8 +340,9 @@ type memory struct {
 
 // profileMemory is which chain of a profile connected last, anywhere and
 // on each network. A chain is named by a digest of its configuration, so
-// that the memory survives the chains being put in another order and does
-// not outlive a chain that was changed.
+// that the memory does not outlive a chain that was changed; which chain
+// connected is forgotten when the chains are put in another order
+// (PutProfile), what searches found for each is not.
 type profileMemory struct {
 	Last     string             `json:"last,omitempty"`
 	Networks map[string]*recall `json:"networks,omitempty"`

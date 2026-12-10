@@ -4,12 +4,16 @@ package warp
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/blake2s"
+	"golang.org/x/crypto/chacha20poly1305"
 
 	"github.com/iprodev/novracore/internal/testpeer"
 )
@@ -200,5 +204,153 @@ func TestScanAndCandidates(t *testing.T) {
 	parsed, err = ParseEndpoints(strings.NewReader("162.159.198.1"), MASQUEPorts)
 	if err != nil || len(parsed) != len(MASQUEPorts) || parsed[0].Port() != 443 || parsed[6].Port() != 8095 {
 		t.Errorf("ParseEndpoints for MASQUE: %v, %v", parsed, err)
+	}
+}
+
+// dropFirst passes datagrams between its clients and target, except the
+// first handshake initiation from each client: a datagram lost on the way.
+func dropFirst(t *testing.T, target string) netip.AddrPort {
+	t.Helper()
+	front, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { front.Close() })
+	to, err := net.ResolveUDPAddr("udp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backs := map[string]*net.UDPConn{}
+	dropped := map[string]bool{}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := front.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			key := from.String()
+			if n == wgInitiationSize && buf[0] == wgInitiation && !dropped[key] {
+				dropped[key] = true
+				continue
+			}
+			back := backs[key]
+			if back == nil {
+				if back, err = net.DialUDP("udp", nil, to); err != nil {
+					return
+				}
+				backs[key] = back
+				t.Cleanup(func() { back.Close() })
+				go func(back *net.UDPConn, client *net.UDPAddr) {
+					reply := make([]byte, 2048)
+					for {
+						n, err := back.Read(reply)
+						if err != nil {
+							return
+						}
+						front.WriteToUDP(reply[:n], client)
+					}
+				}(back, from)
+			}
+			back.Write(buf[:n])
+		}
+	}()
+	return front.LocalAddr().(*net.UDPAddr).AddrPort()
+}
+
+// cookieStandIn answers every handshake initiation with a cookie reply, as
+// an endpoint under load does, sealed as WireGuard seals one for the peer
+// key given; or, with forged, sealed with nothing it can be checked by.
+func cookieStandIn(t *testing.T, peerPublic []byte, forged bool) netip.AddrPort {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	key := blake2s.Sum256(append([]byte(wgLabelCookie), peerPublic...))
+	aead, err := chacha20poly1305.NewX(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n != wgInitiationSize || buf[0] != wgInitiation {
+				continue
+			}
+			reply := make([]byte, 8+wgCookieNonce, wgCookieSize)
+			reply[0] = wgCookieReply
+			copy(reply[4:8], buf[4:8])
+			rand.Read(reply[8:])
+			cookie := make([]byte, 16)
+			rand.Read(cookie)
+			if forged {
+				reply = append(reply, make([]byte, 32)...)
+			} else {
+				reply = aead.Seal(reply, reply[8:8+wgCookieNonce], cookie, buf[wgMAC1Position:wgMAC1Position+wgMACSize])
+			}
+			conn.WriteToUDP(reply, from)
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr).AddrPort()
+}
+
+// A handshake that is lost is sent again, once, when the prober is told
+// to; and an endpoint that answers with a cookie reply sealed for this
+// handshake is said to be under load, one with any other cookie reply not
+// to answer at all.
+func TestProbeAgainAndCookies(t *testing.T) {
+	private, public := testpeer.WireGuardKeys(t)
+	peer := testpeer.StartWireGuard(t, public, [3]byte{})
+	lossy := dropFirst(t, peer.Endpoint)
+
+	p := &Prober{PrivateKey: private, PeerPublicKey: peer.Public}
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	_, err := p.Probe(ctx, lossy)
+	cancel()
+	if !errors.Is(err, ErrNoHandshake) {
+		t.Fatalf("with the handshake lost and not sent again: %v", err)
+	}
+	time.Sleep(2 * probeInterval)
+	p.Resend = 300 * time.Millisecond
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	rtt, err := p.Probe(ctx, lossy)
+	cancel()
+	if err != nil || rtt <= 0 || rtt > time.Second {
+		t.Fatalf("with the handshake sent again: %v after %v", err, rtt)
+	}
+	// Straight to the peer, sent again or not, one answer.
+	time.Sleep(2 * probeInterval)
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	_, err = p.Probe(ctx, netip.MustParseAddrPort(peer.Endpoint))
+	cancel()
+	if err != nil {
+		t.Fatalf("straight to the peer: %v", err)
+	}
+
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	rtt, err = p.Probe(ctx, cookieStandIn(t, peer.Public, false))
+	cancel()
+	if !errors.Is(err, ErrUnderLoad) || rtt <= 0 {
+		t.Errorf("a cookie reply for this handshake: %v after %v", err, rtt)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 600*time.Millisecond)
+	_, err = p.Probe(ctx, cookieStandIn(t, peer.Public, true))
+	cancel()
+	if !errors.Is(err, ErrNoHandshake) {
+		t.Errorf("a cookie reply that is not sealed for this handshake: %v", err)
+	}
+	// One sealed for another peer's key is not this endpoint's either.
+	_, other := testpeer.WireGuardKeys(t)
+	ctx, cancel = context.WithTimeout(context.Background(), 600*time.Millisecond)
+	_, err = p.Probe(ctx, cookieStandIn(t, other, false))
+	cancel()
+	if !errors.Is(err, ErrNoHandshake) {
+		t.Errorf("a cookie reply sealed for another peer: %v", err)
 	}
 }

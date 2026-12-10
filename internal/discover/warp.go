@@ -80,14 +80,19 @@ func WireGuardOf(c config.Chain) (WireGuard, error) {
 }
 
 // Answers reports whether the endpoint answers the device's handshake,
-// with the noise the chain sends, within timeout.
+// with the noise the chain sends, within timeout. The handshake is sent
+// again halfway through if nothing came, as one datagram can be lost; and
+// a cookie reply counts, which an endpoint under load, or one that limits
+// handshakes from here, sends instead of its response: the tunnel answers
+// it with the handshake again. A search counts only a response.
 func (w WireGuard) Answers(ctx context.Context, timeout time.Duration) bool {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	p := w.prober
 	p.Noise = w.Noise
+	p.Resend = timeout / 2
 	_, err := p.Probe(ctx, w.Endpoint)
-	return err == nil
+	return err == nil || errors.Is(err, warp.ErrUnderLoad)
 }
 
 // ToWireGuard brings the device back to WireGuard if the API says it is

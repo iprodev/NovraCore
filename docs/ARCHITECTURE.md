@@ -850,7 +850,11 @@ reported as `data` or `dead`, and `-set` takes the fastest that carried.
 
 **In the engine** (implemented, `discover.WireGuardOf`). Before a chain of
 WARP over WireGuard straight over the network is built, the device's
-handshake is tried at its endpoint with its noise (2 s). If it is not
+handshake is tried at its endpoint with its noise (2 s, the handshake sent
+again after 1 s if nothing came, since one datagram can be lost; a cookie
+reply sealed for that handshake counts, which an endpoint under load, or
+one that limits handshakes from an address, sends instead of its response,
+and which the tunnel answers with the handshake again). If it is not
 answered, the device is brought back to WireGuard if the API says it is on
 MASQUE, and, with `discovery.enabled`, a search begins: the chain's own
 endpoint with the other kinds of noise (a DNS question first, a STUN
@@ -939,8 +943,11 @@ end-to-end validation (§10).
 network the device was on, and tried first the next time on that network;
 on a network nothing is known of, the chain that connected last anywhere is
 tried first. The others follow in the profile's order. A chain is
-remembered by a digest of its configuration, so the memory survives the
-chains being reordered and does not outlive a chain that was changed. A
+remembered by a digest of its configuration, so the memory does not outlive
+a chain that was changed. Putting a profile's chains in another order is a
+choice of order: which chain connected is forgotten, anywhere and on every
+network, so that the new order is tried as it is (what searches found for
+each chain stays); it is learnt again from the next connection. A
 network is known by the address the device has on it (its /24, or /64 for
 IPv6), which needs no permission to learn and is only a hint: networks can
 share it, and a wrong guess costs one attempt. On a phone, a mobile network

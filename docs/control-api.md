@@ -47,7 +47,7 @@ an engine for the methods that only need the store.
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
 | `profiles.list` | none | an array of `{id, name, chains}`; `chains` are the stage names of each chain, top down, with no options and so no keys |
 | `profiles.get` | `id` | the profile, keys and all |
-| `profiles.put` | `profile`, `replace` (optional) | `{id, name}` |
+| `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order |
 | `profiles.delete` | `id` | `{}`; what is connected stays connected |
 | `profiles.import` | `link`, `id` (optional), `replace` (optional) | `{id, name}`: the ID it was stored under, which is the next free one (`warp-2`) if the ID is taken and `replace` is not set |
 | `profiles.link` | `id` | `{link}`: the profile as a `novra://` link, keys and all |
