@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -146,6 +149,8 @@ func TestSettingsCommands(t *testing.T) {
 		{"health.interval_s", "30"},
 		{"health.targets", `["9.9.9.9:443"]`},
 		{"reconnect.give_up_after_s", "600"},
+		// In a group left out while all of it is as by default.
+		{"experimental.masque_connections", "3"},
 	} {
 		if status, _, stderr := execute("", "settings", "set", "-dir", dir, set[0], set[1]); status != 0 {
 			t.Fatalf("set %s: %d %s", set[0], status, stderr)
@@ -154,7 +159,7 @@ func TestSettingsCommands(t *testing.T) {
 	_, out, _ = execute("", "settings", "-dir", dir)
 	json.Unmarshal([]byte(out), &settings)
 	if settings.SOCKS5.Listen != "127.0.0.1:1081" || settings.ConnectOnStart != "7" || settings.Health.IntervalS != 30 ||
-		len(settings.Health.Targets) != 1 || settings.Reconnect.GiveUpAfterS != 600 {
+		len(settings.Health.Targets) != 1 || settings.Reconnect.GiveUpAfterS != 600 || settings.Experimental.MASQUEConnections != 3 {
 		t.Errorf("after setting: %+v", settings)
 	}
 	for name, c := range map[string]struct {
@@ -526,6 +531,28 @@ func TestUpAndDown(t *testing.T) {
 	// What connected is remembered where the service keeps its things.
 	if raw, err := os.ReadFile(filepath.Join(dir, "memory.json")); err != nil || !strings.Contains(string(raw), testpeer.ExitsProfile("first", "a", "b").Chains[1].Digest()) {
 		t.Errorf("the memory: %s, %v", raw, err)
+	}
+
+	// The connection measured, against a stand-in for the speed test's
+	// server; a faster way is for WARP over MASQUE alone.
+	speed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cf-Meta-Colo", "TST")
+		switch r.URL.Path {
+		case "/__down":
+			n, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
+			w.Write(make([]byte, n))
+		case "/__up":
+			io.Copy(io.Discard, r.Body)
+		}
+	}))
+	defer speed.Close()
+	exits.Forward("speed.test:80", speed.Listener.Addr().String())
+	status, out, stderr = execute("", "speed", "-dir", dir, "-url", "http://speed.test")
+	if status != 0 || !regexp.MustCompile(`^over fake-b > direct, to http://speed\.test \(TST\)\nlatency \d+ ms, jitter \d+ ms\ndown  [\d.]+ Mbit/s \([\d.]+ MB\)\nup    [\d.]+ Mbit/s \([\d.]+ MB\)\n$`).MatchString(out) {
+		t.Errorf("speed: status %d, %q, %s", status, out, stderr)
+	}
+	if status, _, stderr := execute("", "faster", "-dir", dir); status != 1 || !strings.Contains(stderr, "only for WARP over MASQUE") {
+		t.Errorf("faster for the stand-in exit: status %d, %s", status, stderr)
 	}
 
 	// Another profile takes the place of the one that is up.

@@ -420,6 +420,16 @@ given up after 15 s more. This exit is the last in a link's order for those
 reasons, and it is there because TCP to port 443 is the last thing a
 network blocks.
 
+**Several connections** (experimental, `"connections"`). The exit can open
+up to eight such tunnels, each on a TCP connection of its own, with the
+same key, and send the packets of each flow into one of them; what comes
+back through any is taken. That is the cost above split up: a lost segment
+holds back only the flows of its connection, and a path that slows each
+connection down gives each its own share. What WARP's endpoints do with a
+second session for a key is not known; the stand-in the tests use can be
+made to end the one before, and then the exit stays on one and logs that it
+did (`the endpoint ended a connection of the tunnel as another opened`).
+
 ## From Iran (2026-12-09)
 
 One log, from someone in Iran with a profile made in the app (with another
@@ -474,6 +484,18 @@ answers fastest within 1.5 s of the first answer, not the first. The key
 is not built in: a log line is no proof of whose it is. Why it was slow is
 not known yet: on a path of 200 ms with no loss, the tunnel over HTTP/2
 here gave 75 to 86 % of one plain TCP connection.
+
+Core v0.27.0 gives a way to find out from the phone: a speed test through
+the tunnel (`engine.speed`: latency, download and upload against
+Cloudflare's speed test, and the data centre that answered), and, while
+connected, a look for a faster way to the endpoint, which the connection
+moves to (`engine.faster`). Measured here on the stand-in: a ClientHello in
+pieces of 8 to 64 bytes takes about 0.4 s to send, since Go's is about
+1.5 kB, which is why a search can find the same endpoint faster with it
+whole where that gets through; it costs only the handshake, not the speed
+of what goes through the tunnel afterwards. And the tunnel over HTTP/2 can
+spread over several TCP connections, experimentally (above), for a path
+that slows each connection down.
 
 ## Not yet
 

@@ -1,6 +1,18 @@
 {
   "engine.connect": null,
   "engine.disconnect": null,
+  "engine.speed": {
+    "chain": "fake-a \u003e direct",
+    "colo": "FRA",
+    "down_bps": 4200000,
+    "down_bytes": 4194304,
+    "jitter_ms": 14,
+    "latency_ms": 180,
+    "network": "192.0.2.0/24",
+    "up_bps": 1300000,
+    "up_bytes": 1048576,
+    "url": "http://speed.test"
+  },
   "engine.status, connected": {
     "blocked": 0,
     "bytes_received": 5242880,
@@ -28,6 +40,10 @@
     "streams_opened": 3,
     "version": "novra v0.0.0"
   },
+  "error, faster way for a chain that is not WARP over MASQUE": {
+    "code": 4,
+    "message": "engine: a faster way is looked for only for WARP over MASQUE straight over the network"
+  },
   "error, no such profile": {
     "code": 1,
     "message": "store: no such profile: \"missing\""
@@ -35,6 +51,10 @@
   "error, scan of a profile with no DNS tunnel": {
     "code": 4,
     "message": "engine: no chain of the profile runs over DNS"
+  },
+  "error, speed test with nothing connected": {
+    "code": 3,
+    "message": "engine: not connected"
   },
   "event, connected": {
     "status": {

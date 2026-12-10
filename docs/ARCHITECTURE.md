@@ -714,6 +714,21 @@ carries it (command 3, §8.1).
   given); `"ech"` (an ECHConfigList in base64) makes the handshake with
   Encrypted ClientHello, which WARP's endpoints are not known to take. The
   engine searches these on its own (§9.2).
+- **Several connections** (experimental, implemented): `"connections": N`
+  (up to 8) has the tunnel over HTTP/2 spread its packets over N TCP
+  connections, each a tunnel of its own with the same key, the packets of a
+  flow all in one (by its addresses, protocol and ports) so that they keep
+  their order, and what comes back through any of them taken. One TCP
+  connection holds every flow up when one of its segments is lost, and a
+  path that slows each connection down slows the whole tunnel; several do
+  not. The first is opened as the stage is set up, the others one at a
+  time after it, each given three seconds: an endpoint that keeps one
+  session for a key ends the one before as the next opens, and the tunnel
+  then stays on one and says so. A connection that is lost is left out and
+  its flows go into the others. Whether WARP's endpoints keep more than one
+  session for a key has not been tried. The setting
+  `experimental.masque_connections` gives it to every such chain that does
+  not say for itself.
 - **`warp-wg`** (implemented). WireGuard (wireguard-go) in user space. It
   needs only datagrams to the peer from the stage below: a UDP socket over
   the `direct` carrier, or a stream through the relay exit, which makes WARP
@@ -883,6 +898,37 @@ where nothing answers, a round takes one search over MASQUE, not two. A
 profile the app makes tries MASQUE first: where WireGuard is filtered, the
 device is then already on the key that works, and needs no API to move.
 
+**A faster way, while connected** (implemented, `Engine.Faster`,
+`engine.faster`). For a chain of WARP over MASQUE straight over the
+network that is connected, the way in use is measured, the best of three
+handshakes to the endpoint's key, and so are the ways a search tries: the
+endpoint in the other ways, and the other endpoints in the way in use,
+which is the one known to get through. Each is asked once, 30 ms apart, and
+every answer is waited for, since the way in use answers first; the three
+fastest are asked again. A way that takes at most four fifths of the time,
+and 20 ms less, is built (once no round of chains is under way, which then
+waits for it); once it carries traffic it takes the place of the chain in
+use, is watched as that was, and is remembered for the network. An
+endpoint keeps one session for a key, so the chain in use stops as the
+other is built; what was open through it is closed, as when the
+connection is made again. If the other cannot be built, the connection is
+looked at at once and made again the usual way. Only a chain of this kind
+has ways that can be measured without its device: over WireGuard the
+device's handshake is what answers.
+
+**Speed** (implemented, `Engine.Speed`, `engine.speed`). Through the
+tunnel itself, not the routing rules: five small requests on one
+connection for the latency (the median, less what the server says it spent
+in `Server-Timing`) and its jitter, then a download for up to 8 s and an
+upload for up to 6 s, each over four HTTP/1.1 connections at once, against
+Cloudflare's speed test (`speed.cloudflare.com`, `/__down` and `/__up`) or
+a server that answers as it does. At most 60 MB down and 30 MB up, which a
+fast connection reaches early; the rate is from the first byte to the last,
+for the upload to the last answer, so that what was still on its way when
+sending stopped counts once the server has it. What it moves is counted as
+traffic of the tunnel. One runs at a time, and not with a search for a
+faster way.
+
 ### 9.3 Ladder
 
 A profile may contain several chains in preference order. The engine tries
@@ -1022,6 +1068,8 @@ dials through it meanwhile is told there is no connection.
 | `events.subscribe`             | stream of state changes and logs            | implemented |
 | `settings.get` / `settings.put`|                                             | implemented |
 | `scan.start` / `scan.cancel`   | search for resolvers that carry a chain's DNS tunnel (§9.1) | implemented |
+| `engine.speed`                 | measure the connection: latency, download, upload (§9.2) | implemented |
+| `engine.faster`                | for WARP over MASQUE, move to a faster way to the endpoint (§9.2) | implemented |
 
 Parameters, results and error codes are in
 [`docs/control-api.md`](control-api.md). Closing the UI never stops the
@@ -1082,7 +1130,9 @@ in a second versioned schema (`config.Settings`):
 goes through the tunnel. `tun` is the tunnel device (§5.1, §5.2), with a
 `name` (`novra0`) and an `mtu` (1500) that can be set. `discovery` is the
 search for resolvers when a chain's own do not reach its server (§9.1).
-They take effect with the next connection.
+`experimental` holds what is being tried out, each off unless set, and is
+written only when something in it is: `masque_connections` (§8.4, several
+connections). They take effect with the next connection.
 
 **The store** (`internal/store`) is one directory, `novra` in the user's
 configuration directory unless another is named: a file for each profile,

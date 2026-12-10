@@ -42,6 +42,7 @@ func TestSettings(t *testing.T) {
 		"a list of the user's":        `{"routing": {"lists": {"work": "/somewhere/work.txt"}, "direct": ["work"]}}`,
 		"a tunnel device":             `{"tun": {"enabled": true, "name": "novra-1", "mtu": 1400, "dns": ["https://1.1.1.1/dns-query", "tls://9.9.9.9", "tcp://8.8.8.8"]}}`,
 		"a device with the defaults":  `{"tun": {"enabled": true}}`,
+		"several connections":         `{"experimental": {"masque_connections": 4}}`,
 	} {
 		if _, err := DecodeSettings([]byte(in)); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -70,6 +71,8 @@ func TestSettings(t *testing.T) {
 		"a device without a resolver":    `{"tun": {"enabled": true, "dns": []}}`,
 		"a resolver over datagrams":      `{"tun": {"dns": ["1.1.1.1"]}}`,
 		"what is no resolver":            `{"tun": {"dns": ["https://"]}}`,
+		"too many connections":           `{"experimental": {"masque_connections": 9}}`,
+		"an experiment nobody knows":     `{"experimental": {"warp_speed": true}}`,
 	} {
 		_, err := DecodeSettings([]byte(in))
 		if !errors.Is(err, ErrInvalid) {

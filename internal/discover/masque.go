@@ -3,6 +3,7 @@
 package discover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -192,6 +193,107 @@ func (m MASQUE) FindMASQUE(ctx context.Context, candidates []netip.AddrPort, tim
 	}, func(w MASQUEWay) time.Duration { return w.RTT })
 }
 
+// Measured is what Measure found: how long the chain's own way took to
+// present a pinned key, and the fastest of the others that did.
+type Measured struct {
+	// Own is the chain's way, with the time it took; zero if it did not
+	// answer.
+	Own MASQUEWay
+	// Fastest is the fastest other way that answered, if Found.
+	Fastest MASQUEWay
+	Found   bool
+	// Tried and Answered count the other ways.
+	Tried, Answered int
+}
+
+// measureTries is how often a way is asked when it counts: one handshake
+// may be slow, or quick, by chance.
+const measureTries = 3
+
+// Measure finds out how long the chain's own way takes to present a pinned
+// key, the best of a few tries, and the same of the fastest of the ways a
+// search would try instead: its endpoint in the other ways, and the
+// candidates in its own way, which is the one known to get through here.
+// Those are asked once each, warp.ProbeInterval apart, and the few that
+// answered first again. Unlike a search, it waits for every answer, as the
+// way in use answers first.
+func (m MASQUE) Measure(ctx context.Context, candidates []netip.AddrPort, timeout time.Duration) Measured {
+	best := func(w MASQUEWay) (MASQUEWay, bool) {
+		ok := false
+		for range measureTries {
+			rtt, err := m.probe(ctx, w, timeout)
+			if err == nil && (!ok || rtt < w.RTT) {
+				w.RTT, ok = rtt, true
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return w, ok
+	}
+	var out Measured
+	out.Own = m.Way
+	out.Own.RTT = 0
+	if own, ok := best(m.Way); ok {
+		out.Own = own
+	}
+
+	ways := m.ways()
+	var probes []MASQUEWay
+	for _, w := range ways[1:] {
+		w.Endpoint = m.Way.Endpoint
+		probes = append(probes, w)
+	}
+	for _, e := range candidates {
+		if e == m.Way.Endpoint {
+			continue
+		}
+		w := m.Way
+		w.Endpoint, w.RTT = e, 0
+		probes = append(probes, w)
+	}
+	out.Tried = len(probes)
+
+	var (
+		mu       sync.Mutex
+		answered []MASQUEWay
+		wg       sync.WaitGroup
+	)
+	tick := time.NewTicker(warp.ProbeInterval)
+	defer tick.Stop()
+ask:
+	for i, w := range probes {
+		if i > 0 {
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				break ask
+			}
+		}
+		wg.Add(1)
+		go func(w MASQUEWay) {
+			defer wg.Done()
+			rtt, err := m.probe(ctx, w, timeout)
+			if err != nil {
+				return
+			}
+			w.RTT = rtt
+			mu.Lock()
+			answered = append(answered, w)
+			mu.Unlock()
+		}(w)
+	}
+	wg.Wait()
+	out.Answered = len(answered)
+	slices.SortFunc(answered, func(a, b MASQUEWay) int { return cmp.Compare(a.RTT, b.RTT) })
+	for _, w := range answered[:min(measureTries, len(answered))] {
+		if again, ok := best(w); ok && (!out.Found || again.RTT < out.Fastest.RTT) {
+			out.Fastest, out.Found = again, true
+		}
+	}
+	return out
+}
+
 // Settle is how long a search goes on after the first answer, for a
 // faster one: the first to answer is the first asked of those that
 // answer, not the nearest.
@@ -322,6 +424,41 @@ func WithMASQUE(c config.Chain, found []string) (config.Chain, error) {
 		return c, err
 	}
 	return out, nil
+}
+
+// WithMASQUEConnections returns c with its exits of WARP over MASQUE over
+// HTTP/2 spreading their packets over n connections, where they do not say
+// how many for themselves; c as it is for n of 1 or less.
+func WithMASQUEConnections(c config.Chain, n int) config.Chain {
+	if n <= 1 {
+		return c
+	}
+	set := func(s config.Stage) config.Stage {
+		if s.Type != exit.WarpMASQUEH2Name {
+			return s
+		}
+		var o map[string]any
+		if err := json.Unmarshal(orEmpty(s.Options), &o); err != nil || o == nil {
+			return s
+		}
+		if _, ok := o["connections"]; ok {
+			return s
+		}
+		o["connections"] = n
+		if raw, err := json.Marshal(o); err == nil {
+			s.Options = raw
+		}
+		return s
+	}
+	c.Exit = set(c.Exit)
+	if len(c.Via) > 0 {
+		via := make([]config.Stage, len(c.Via))
+		for i, s := range c.Via {
+			via[i] = set(s)
+		}
+		c.Via = via
+	}
+	return c
 }
 
 // WithMASQUEPins returns chain c with pins, keys in hex, added to those of

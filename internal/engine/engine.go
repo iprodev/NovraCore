@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
@@ -157,6 +158,9 @@ type Engine struct {
 	// scan the search asked for through Scan.
 	searches searches
 	scan     scanning
+	// busy is set while a speed test, or a search for a faster way, is
+	// under way.
+	busy atomic.Bool
 
 	// For tests: shorter waits than a person is given.
 	retryFirst, recheckAfter, probeTimeout time.Duration
@@ -171,7 +175,11 @@ type Engine struct {
 type command struct {
 	connect    *connectCommand
 	disconnect bool
-	reply      chan error
+	// look asks what is connected; swap puts a chain in the place of
+	// the one that is (Faster).
+	look  chan<- lookReply
+	swap  *swapCommand
+	reply chan error
 }
 
 type connectCommand struct {
@@ -190,6 +198,7 @@ type event struct {
 	index int          // with EventValidated: which of the profile's chains
 	err   error        // with EventFailed and EventPathLost
 	net   string       // with EventValidated: the network it was built on
+	of    *chain.Chain // with EventPathLost: the chain that was lost
 }
 
 // New returns an engine. It does nothing until Run is called.
@@ -478,6 +487,37 @@ func (e *Engine) Run(ctx context.Context) {
 				e.connectorFor(s, s.options.KeepTrying, 0)
 				c.reply <- nil
 
+			case c.look != nil:
+				if state != StateConnected || s == nil || s.chain == nil {
+					c.look <- lookReply{err: ErrNotConnected}
+				} else {
+					c.look <- lookReply{gen: s.gen, index: s.index, profile: s.profile, settings: s.settings}
+				}
+				c.reply <- nil
+
+			case c.swap != nil:
+				sw := c.swap
+				if state != StateConnected || s == nil || s.chain == nil || s.gen != sw.gen || s.index != sw.index {
+					sw.chain.Close()
+					c.reply <- ErrChanged
+					continue
+				}
+				old := e.out.set(sw.chain)
+				s.chain, s.since = sw.chain, time.Now()
+				if old != nil {
+					old.Close()
+				}
+				e.keepPins(s.profile.ID, sw.chain)
+				// The new chain is watched from now; what the watch of
+				// the old one may have said is of the old one.
+				e.monitorFor(s)
+				e.mu.Lock()
+				e.status.Chain = sw.chain.String()
+				e.mu.Unlock()
+				e.hub.publishState(e.Status())
+				e.log.Info("moved to the faster way", "profile", s.profile.Name, "chain", sw.chain.String())
+				c.reply <- nil
+
 			case c.disconnect:
 				if state == StateDisconnecting {
 					waiting = append(waiting, c.reply)
@@ -532,7 +572,8 @@ func (e *Engine) Run(ctx context.Context) {
 				e.monitorFor(s)
 
 			case EventPathLost:
-				if state != StateConnected {
+				if state != StateConnected || ev.of != s.chain {
+					// Of a chain that was replaced since.
 					continue
 				}
 				e.log.Warn("the connection was lost; connecting again", "err", ev.err)
@@ -705,7 +746,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
 		// The keys of WARP's MASQUE endpoints learned before.
-		c = discover.WithMASQUEPins(c, e.recallPins(s))
+		c = discover.WithMASQUEPins(c, e.recallPins(s.profile.ID))
+		c = discover.WithMASQUEConnections(c, s.settings.Experimental.MASQUEConnections)
 		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
 		if err == nil && found.key == "" {
 			c, found, err = e.masqueFor(ctx, ahead, s, i, c, network)
@@ -774,7 +816,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 					e.log.Debug("the way found could not be noted", "err", err)
 				}
 			}
-			e.keepPins(s, r.Chain)
+			e.keepPins(s.profile.ID, r.Chain)
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
 		}
 		errs := make([]error, len(r.Failures))
@@ -943,7 +985,7 @@ func (e *Engine) monitorFor(s *session) {
 			return
 		}
 		select {
-		case e.events <- event{gen: s.gen, kind: EventPathLost, err: err}:
+		case e.events <- event{gen: s.gen, kind: EventPathLost, err: err, of: ch}:
 		case <-ctx.Done():
 		}
 	}()

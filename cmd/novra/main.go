@@ -61,6 +61,17 @@ const usage = `usage:
                                     for novra up, status and the rest. For
                                     where there is room for one program.
   novra status [-json]              what novrad is doing
+  novra speed [-json] [-url URL]    measure the connection: latency, and
+                                    download and upload over four
+                                    connections at once, through the tunnel
+                                    to Cloudflare's speed test (or URL, a
+                                    server that answers as it does). About
+                                    twenty seconds; at most 90 MB.
+  novra faster [-json]              for WARP over MASQUE: measure the way to
+                                    the endpoint in use and others, and move
+                                    the connection to one that is faster by
+                                    enough, which is remembered for the
+                                    network
   novra log                         follow novrad: states and log lines
   novra settings                    print the settings
   novra settings set <name> <value> change one: socks5.listen 127.0.0.1:1081,
@@ -187,6 +198,10 @@ func dispatch(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return downCmd(ctx, args[1:])
 	case "status":
 		return statusCmd(ctx, args[1:], stdout)
+	case "speed":
+		return speedCmd(ctx, args[1:], stdout)
+	case "faster":
+		return fasterCmd(ctx, args[1:], stdout)
 	case "log":
 		return logCmd(ctx, args[1:], stdout)
 	case "settings":

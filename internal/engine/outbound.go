@@ -41,6 +41,9 @@ type outbound struct {
 	// be to blame for. suspect is told when there are enough.
 	doubts  atomic.Int32
 	suspect chan struct{}
+	// sets counts the chains set, so that what is measured through one
+	// can tell that it was replaced meanwhile.
+	sets atomic.Uint64
 
 	counters
 }
@@ -62,6 +65,7 @@ func (o *outbound) set(ch *chain.Chain) *chain.Chain {
 	defer o.mu.Unlock()
 	old := o.chain
 	o.chain, o.streams, o.packets = ch, nil, nil
+	o.sets.Add(1)
 	if ch != nil {
 		o.streams, _ = ch.Dialer()
 		o.packets, _ = ch.PacketDialer()

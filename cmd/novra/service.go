@@ -320,6 +320,97 @@ func downCmd(ctx context.Context, args []string) error {
 	return a.call(ctx, control.MethodDisconnect, nil, nil)
 }
 
+// speedCmd has the engine measure the connection.
+func speedCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("speed", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	asJSON := fs.Bool("json", false, "")
+	server := fs.String("url", "", "")
+	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	var r engine.SpeedResult
+	if err := a.call(ctx, control.MethodSpeed, control.SpeedParams{URL: *server}, &r); err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(r)
+	}
+	where := r.URL
+	if r.Colo != "" {
+		where += " (" + r.Colo + ")"
+	}
+	fmt.Fprintf(stdout, "over %s, to %s\n", r.Chain, where)
+	fmt.Fprintf(stdout, "latency %d ms, jitter %d ms\n", r.LatencyMS, r.JitterMS)
+	for _, way := range []struct {
+		name       string
+		bps, bytes int64
+		err        string
+	}{{"down", r.DownBPS, r.DownBytes, r.DownError}, {"up", r.UpBPS, r.UpBytes, r.UpError}} {
+		if way.err != "" {
+			fmt.Fprintf(stdout, "%-4s  failed: %s\n", way.name, way.err)
+			continue
+		}
+		fmt.Fprintf(stdout, "%-4s  %.2f Mbit/s (%s)\n", way.name, float64(way.bps)/1e6, bytesText(uint64(way.bytes)))
+	}
+	return nil
+}
+
+// fasterCmd has the engine look for a faster way for the chain that is
+// connected, and move to it.
+func fasterCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("faster", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	asJSON := fs.Bool("json", false, "")
+	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
+		return err
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	var r engine.FasterResult
+	if err := a.call(ctx, control.MethodFaster, nil, &r); err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(r)
+	}
+	fmt.Fprintf(stdout, "in use: %s, %s\n", r.Way, msText(r.WayMS))
+	if r.Fastest != "" {
+		fmt.Fprintf(stdout, "fastest of %d others (%d answered): %s, %s\n", r.Tried, r.Answered, r.Fastest, msText(r.FastestMS))
+	} else {
+		fmt.Fprintf(stdout, "none of %d others answered\n", r.Tried)
+	}
+	switch {
+	case r.Moved:
+		fmt.Fprintln(stdout, "moved to it")
+	case r.Error != "":
+		fmt.Fprintf(stdout, "not moved to it: %s\n", r.Error)
+	default:
+		fmt.Fprintln(stdout, "the way in use is fast enough: stayed")
+	}
+	return nil
+}
+
+// msText says a handshake's time, or that there was none.
+func msText(ms int64) string {
+	if ms == 0 {
+		return "no answer"
+	}
+	return fmt.Sprintf("%d ms", ms)
+}
+
 // statusCmd prints the engine's status.
 func statusCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
@@ -532,6 +623,11 @@ func setIn(settings config.Settings, path string, value any) (config.Settings, e
 	names := strings.Split(path, ".")
 	at := tree
 	for _, name := range names[:len(names)-1] {
+		if at[name] == nil {
+			// A group left out where all of it is as by default; one
+			// that is none is told apart below.
+			at[name] = map[string]any{}
+		}
 		next, ok := at[name].(map[string]any)
 		if !ok {
 			return settings, fmt.Errorf("there is no setting %q", path)

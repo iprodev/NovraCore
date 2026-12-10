@@ -39,6 +39,8 @@ const (
 	MethodWARPRegister   = "warp.register"
 	MethodScanStart      = "scan.start"
 	MethodScanCancel     = "scan.cancel"
+	MethodSpeed          = "engine.speed"
+	MethodFaster         = "engine.faster"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -87,6 +89,10 @@ func errorOf(err error) *Error {
 		code = CodeInvalid
 	case errors.Is(err, engine.ErrStopped):
 		code = CodeStopped
+	case errors.Is(err, engine.ErrNotConnected), errors.Is(err, engine.ErrBusy), errors.Is(err, engine.ErrChanged):
+		code = CodeInvalidState
+	case errors.Is(err, engine.ErrNoFaster):
+		code = CodeInvalid
 	}
 	return &Error{Code: code, Message: err.Error()}
 }
@@ -178,7 +184,6 @@ type LinkResult struct {
 	Link string `json:"link"`
 }
 
-// WARPParams are the parameters of warp.register.
 // ScanParams are the parameters of scan.start.
 type ScanParams struct {
 	// Profile is the ID of the profile to search resolvers for.
@@ -191,6 +196,13 @@ type ScanParams struct {
 	Keep bool `json:"keep,omitempty"`
 }
 
+// SpeedParams are the parameters of engine.speed.
+type SpeedParams struct {
+	// URL is the speed test's server; absent, Cloudflare's.
+	URL string `json:"url,omitempty"`
+}
+
+// WARPParams are the parameters of warp.register.
 type WARPParams struct {
 	// MASQUEFirst puts MASQUE before WireGuard in what the profile
 	// tries.

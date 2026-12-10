@@ -62,7 +62,9 @@ when that one has not connected within three seconds, the next is started
 beside it, and the first to connect is kept. `novra` tells it what to do. Routing rules say what goes through the tunnel:
 destinations inside Iran can be reached directly, so that banks and public
 services there keep working, and others refused. On Linux, as root, a tunnel
-device takes the whole system's traffic, DNS included.
+device takes the whole system's traffic, DNS included. `novra speed`
+measures the connection through the tunnel, and for WARP over MASQUE,
+`novra faster` looks for a faster way to the endpoint and moves to it.
 
 **Milestone M5 — the Android app.** The same engine with a screen, built on
 package `mobile` of this repository. It lives in [Novra](https://github.com/iprodev/Novra).

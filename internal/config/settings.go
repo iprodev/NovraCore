@@ -43,7 +43,21 @@ type Settings struct {
 	// Discovery is the search for resolvers that carry a chain's DNS
 	// tunnel when none of its own reaches the tunnel's server.
 	Discovery DiscoverySettings `json:"discovery"`
+	// Experimental is what is being tried out, each off unless set.
+	Experimental ExperimentalSettings `json:"experimental,omitzero"`
 }
+
+// ExperimentalSettings are what is being tried out.
+type ExperimentalSettings struct {
+	// MASQUEConnections is how many TCP connections WARP over MASQUE over
+	// HTTP/2 spreads its packets over, those of a flow all in one: 0 or 1
+	// for one, up to MaxMASQUEConnections. It is given to the chains of
+	// that kind that do not say for themselves.
+	MASQUEConnections int `json:"masque_connections,omitempty"`
+}
+
+// MaxMASQUEConnections is the most experimental.masque_connections may be.
+const MaxMASQUEConnections = 8
 
 // DiscoverySettings shape the search for resolvers (internal/discover).
 type DiscoverySettings struct {
@@ -215,6 +229,9 @@ func (s *Settings) Validate() error {
 	}
 	if s.Discovery.Enabled && len(s.Discovery.Lists) == 0 {
 		return bad("discovery.lists: a search needs a list to take resolvers from")
+	}
+	if n := s.Experimental.MASQUEConnections; n < 0 || n > MaxMASQUEConnections {
+		return bad("experimental.masque_connections: want 0 to %d", MaxMASQUEConnections)
 	}
 	for i, text := range s.TUN.DNS {
 		resolver, err := carrier.ParseResolver(text)

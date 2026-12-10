@@ -9,9 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/iprodev/novracore/internal/builtin"
@@ -159,7 +163,33 @@ func TestWhatTheAppReads(t *testing.T) {
 			t.Fatalf("the phone was not sent %q; it was sent %q", name, events)
 		}
 	}
+	// A speed test, against a stand-in for the server it is made
+	// against; and a faster way, which is looked for only for WARP over
+	// MASQUE.
+	speed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cf-Meta-Colo", "FRA")
+		switch r.URL.Path {
+		case "/__down":
+			n, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
+			w.Write(make([]byte, n))
+		case "/__up":
+			io.Copy(io.Discard, r.Body)
+		}
+	}))
+	defer speed.Close()
+	exits.Forward("speed.test:80", speed.Listener.Addr().String())
+	ask("engine.speed", "engine.speed", map[string]any{"url": "http://speed.test"})
+	_, err = s.Call("engine.faster", "")
+	if err == nil {
+		t.Fatal("a faster way was looked for for a chain that is not WARP over MASQUE")
+	}
+	answers["error, faster way for a chain that is not WARP over MASQUE"] = steady(t, err.Error())
 	ask("engine.disconnect", "engine.disconnect", nil)
+	_, err = s.Call("engine.speed", "")
+	if err == nil {
+		t.Fatal("a speed test was made with nothing connected")
+	}
+	answers["error, speed test with nothing connected"] = steady(t, err.Error())
 
 	// A search for resolvers is for a profile that runs over DNS.
 	_, err = s.Call("scan.start", `{"profile":"home"}`)
@@ -249,6 +279,12 @@ func steady(t *testing.T, text string) any {
 		"bytes_received": 5242880,
 		"resolver":       "192.0.2.53:53",
 		"rtt_ms":         12,
+		"latency_ms":     180,
+		"jitter_ms":      14,
+		"down_bps":       4200000,
+		"up_bps":         1300000,
+		"down_bytes":     4194304,
+		"up_bytes":       1048576,
 	}
 	var walk func(any)
 	walk = func(v any) {

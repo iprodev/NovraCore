@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/scan"
 	"github.com/iprodev/novracore/server"
 )
@@ -179,5 +182,31 @@ func TestFindAndReaches(t *testing.T) {
 	}
 	if Reaches(context.Background(), tun, nil, time.Second) {
 		t.Error("none reach")
+	}
+}
+
+func TestWithMASQUEConnections(t *testing.T) {
+	stage := func(typ, options string) config.Stage {
+		return config.Stage{Type: typ, Options: json.RawMessage(options)}
+	}
+	c := config.Chain{
+		Exit:    stage(exit.WarpMASQUEH2Name, `{"endpoint":"192.0.2.1:443"}`),
+		Via:     []config.Stage{stage(exit.WarpMASQUEH2Name, `{"endpoint":"192.0.2.2:443","connections":2}`), stage(exit.WarpMASQUEName, `{"endpoint":"192.0.2.3:443"}`)},
+		Carrier: config.Stage{Type: carrier.DirectName},
+	}
+	got := WithMASQUEConnections(c, 4)
+	connections := func(s config.Stage) any {
+		var o map[string]any
+		json.Unmarshal(s.Options, &o)
+		return o["connections"]
+	}
+	if connections(got.Exit) != float64(4) || connections(got.Via[0]) != float64(2) || connections(got.Via[1]) != nil {
+		t.Errorf("%s / %s / %s", got.Exit.Options, got.Via[0].Options, got.Via[1].Options)
+	}
+	if connections(c.Exit) != nil {
+		t.Error("the chain given was changed")
+	}
+	if one := WithMASQUEConnections(c, 1); !reflect.DeepEqual(one, c) {
+		t.Errorf("with one: %+v", one)
 	}
 }

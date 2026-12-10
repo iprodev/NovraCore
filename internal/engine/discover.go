@@ -43,16 +43,17 @@ type pinLearner interface {
 	LearnedPins() []string
 }
 
-// recallPins returns the keys kept for the session's profile.
-func (e *Engine) recallPins(s *session) []string {
+// recallPins returns the keys kept for a profile.
+func (e *Engine) recallPins(profile string) []string {
 	if m, ok := e.cfg.Memory.(PinMemory); ok {
-		return m.RecallPins(s.profile.ID)
+		return m.RecallPins(profile)
 	}
 	return nil
 }
 
-// keepPins keeps the keys the stages of a chain that connected learned.
-func (e *Engine) keepPins(s *session, ch *chain.Chain) {
+// keepPins keeps the keys the stages of a chain of a profile that
+// connected learned.
+func (e *Engine) keepPins(profile string, ch *chain.Chain) {
 	m, ok := e.cfg.Memory.(PinMemory)
 	if !ok {
 		return
@@ -63,7 +64,7 @@ func (e *Engine) keepPins(s *session, ch *chain.Chain) {
 			continue
 		}
 		if pins := l.LearnedPins(); len(pins) > 0 {
-			if err := m.RememberPins(s.profile.ID, pins); err != nil {
+			if err := m.RememberPins(profile, pins); err != nil {
 				e.log.Debug("the endpoint's key could not be kept", "err", err)
 			} else {
 				e.log.Info("kept the key WARP's MASQUE endpoints present, as the API named it: the API need not be asked for it again", "keys", len(pins))
@@ -475,7 +476,7 @@ func (e *Engine) masqueFor(ctx, ahead context.Context, s *session, i int, c conf
 		return c, foundWay{}, nil
 	}
 	key := "mq " + s.profile.Chains[i].Digest()
-	c, m = e.recallMASQUE(s, network, key, c, m)
+	c, m = e.recallMASQUE(s.profile.ID, network, key, c, m)
 	if !s.settings.Discovery.Enabled || ctx.Err() != nil {
 		return c, foundWay{}, nil
 	}
@@ -541,11 +542,11 @@ func (e *Engine) masqueFor(ctx, ahead context.Context, s *session, i int, c conf
 	return out, foundWay{key: key, values: found.Strings(m.H2)}, nil
 }
 
-// recallMASQUE returns chain c, whose MASQUE is m, with the way found for
-// it on this network, if one was.
-func (e *Engine) recallMASQUE(s *session, network, key string, c config.Chain, m discover.MASQUE) (config.Chain, discover.MASQUE) {
+// recallMASQUE returns chain c of a profile, whose MASQUE is m, with the
+// way found for it on this network, if one was.
+func (e *Engine) recallMASQUE(profile, network, key string, c config.Chain, m discover.MASQUE) (config.Chain, discover.MASQUE) {
 	if mem := e.foundMemory(); mem != nil {
-		if found := mem.RecallFound(s.profile.ID, network, key); len(found) > 0 {
+		if found := mem.RecallFound(profile, network, key); len(found) > 0 {
 			if out, err := discover.WithMASQUE(c, found); err == nil {
 				if again, err := discover.MASQUEOf(out); err == nil {
 					return out, again
@@ -570,7 +571,7 @@ func (e *Engine) searchAhead(ahead context.Context, s *session, i int, network s
 			continue
 		}
 		key := "mq " + c.Digest()
-		c, m = e.recallMASQUE(s, network, key, c, m)
+		c, m = e.recallMASQUE(s.profile.ID, network, key, c, m)
 		rkey := s.profile.ID + "\x00" + network + "\x00" + key
 		rec, fresh := e.searches.begin(rkey, e.searchEvery)
 		if !fresh {

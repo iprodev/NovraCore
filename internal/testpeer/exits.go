@@ -36,6 +36,7 @@ type Exits struct {
 	reached []string       // where streams were dialled to
 	holding map[string]int // by the exits that are open
 	clashes []string
+	forward map[string]string
 }
 
 // NewExits returns a set of exits that all work.
@@ -49,6 +50,18 @@ func (x *Exits) Clashes() []string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return append([]string(nil), x.clashes...)
+}
+
+// Forward has the streams to dst (a host and port) through any of the
+// exits reach the TCP address addr, a server of the test's, in place of
+// the echo.
+func (x *Exits) Forward(dst, addr string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.forward == nil {
+		x.forward = map[string]string{}
+	}
+	x.forward[dst] = addr
 }
 
 // Break makes the exit of a name impossible to build, or mends it.
@@ -191,6 +204,7 @@ func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.C
 	f.exits.dials++
 	silent := f.exits.silent[f.name]
 	f.exits.reached = append(f.exits.reached, dst.String())
+	forward, forwarded := f.exits.forward[dst.String()]
 	f.exits.mu.Unlock()
 	switch {
 	case silent:
@@ -198,6 +212,13 @@ func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.C
 		return nil, &transport.DialError{Code: transport.DialTimeout, Err: ctx.Err()}
 	case dst.Host() == "refused.test":
 		return nil, &transport.DialError{Code: transport.DialConnectionRefused, Err: syscall.ECONNREFUSED}
+	case forwarded:
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, "tcp", forward)
+		if err != nil {
+			return nil, &transport.DialError{Code: transport.DialConnectionRefused, Err: err}
+		}
+		return conn, nil
 	}
 	near, far := net.Pipe()
 	go func() {

@@ -274,7 +274,7 @@ func decode(raw json.RawMessage, v any) error {
 func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
-		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel:
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster:
 			return nil, errNoEngine
 		}
 	}
@@ -300,6 +300,23 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 	case MethodCheck:
 		s.Engine.Check()
 		return nil, nil
+
+	case MethodSpeed:
+		var p SpeedParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		r, err := s.Engine.Speed(ctx, engine.SpeedOptions{URL: p.URL})
+		if errors.Is(err, engine.ErrSpeedURL) {
+			return nil, invalidParams("url: %v", err)
+		}
+		return r, err
+
+	case MethodFaster:
+		if err := decode(params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return s.Engine.Faster(ctx)
 
 	case MethodDisconnect:
 		err := s.Engine.Disconnect(ctx)

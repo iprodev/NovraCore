@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -144,6 +145,12 @@ type masqueOptions struct {
 	// ClientHello is cut as tlsfrag.Default says when the stage below is
 	// the network itself, and not through a tunnel.
 	Fragment json.RawMessage `json:"fragment"`
+	// Connections, for the tunnel over HTTP/2, is how many TCP
+	// connections it spreads its packets over, the packets of a flow all
+	// in one (1 to 8; 0 is 1). Those after the first are opened once the
+	// first carries traffic. Experimental: an endpoint may keep one
+	// session for a key, and then the tunnel stays on one.
+	Connections int `json:"connections"`
 	// Noise, for the tunnel over HTTP/3, is datagrams sent to the
 	// endpoint before QUIC's first packet, shaped as WireGuard's noise
 	// is (warp.Noise), so that a censor that judges a flow by its first
@@ -198,11 +205,15 @@ type warpMASQUE struct {
 	name      string
 	dial      func(ctx context.Context) (masqueTunnel, error)
 	transient func(error) bool
-	endpoint  transport.Address
-	config    masque.Config
-	addresses []netip.Addr
-	resolvers []netip.Addr
-	log       *slog.Logger
+	// connections is how many tunnels the packets are spread over, and
+	// single is set once the endpoint was seen to keep one.
+	connections int
+	single      atomic.Bool
+	endpoint    transport.Address
+	config      masque.Config
+	addresses   []netip.Addr
+	resolvers   []netip.Addr
+	log         *slog.Logger
 
 	net *netstack.Stack
 
@@ -262,6 +273,10 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			return nil, fmt.Errorf("exit %s: stage below (%T) carries no streams", name, below)
 		}
 		m.transient = masque.TransientH2
+		if opts.Connections < 0 || opts.Connections > maxConnections {
+			return nil, fmt.Errorf("%w: exit %s: connections: want 1 to %d", transport.ErrBadOptions, name, maxConnections)
+		}
+		m.connections = opts.Connections
 		if opts.Noise != nil {
 			return nil, fmt.Errorf("%w: exit %s: noise: only the tunnel over HTTP/3 sends datagrams of its own to go before", transport.ErrBadOptions, name)
 		}
@@ -292,6 +307,9 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			return nil, fmt.Errorf("exit %s: stage below (%T) carries no datagrams", name, below)
 		}
 		m.transient = masque.Transient
+		if opts.Connections > 1 {
+			return nil, fmt.Errorf("%w: exit %s: connections: only the tunnel over HTTP/2 spreads over several", transport.ErrBadOptions, name)
+		}
 		var noise warp.Noise
 		if opts.Noise != nil && below.Name() == carrier.DirectName {
 			n, err := opts.Noise.noise()
@@ -386,11 +404,24 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		stack.Close()
 		return nil, fmt.Errorf("exit %s: %s: %w", name, endpoint, err)
 	}
-	m.tunnel = first
+	m.tunnel = m.spreading(first)
 	m.wg.Add(2)
 	go m.outbound()
 	go m.inbound()
 	return m, nil
+}
+
+// spreading returns the tunnel to use for one that was opened: itself, or,
+// when the options ask for several connections, the first of several,
+// whose others are opened meanwhile.
+func (m *warpMASQUE) spreading(first masqueTunnel) masqueTunnel {
+	if m.connections <= 1 || m.single.Load() {
+		return first
+	}
+	s := newSeveral(first, m.log)
+	m.wg.Add(1)
+	go m.spread(s, m.connections)
+	return s
 }
 
 // open makes one attempt to open a tunnel: a path to the endpoint from the
@@ -569,7 +600,7 @@ func (m *warpMASQUE) inbound() {
 				next.Close()
 				return
 			}
-			m.tunnel = next
+			m.tunnel = m.spreading(next)
 			m.mu.Unlock()
 			retry = masqueRetry
 			m.log.Info("tunnel open again", "endpoint", m.endpoint)

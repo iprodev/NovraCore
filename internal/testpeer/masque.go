@@ -57,6 +57,10 @@ type MASQUE struct {
 	silent   atomic.Bool
 	prefixed atomic.Bool
 	cut      atomic.Int32 // attempts still to cut short
+	// one ends the tunnel over HTTP/2 that is open when another opens,
+	// and ending is what ends it.
+	one    atomic.Bool
+	ending atomic.Pointer[func()]
 
 	mu      sync.Mutex
 	conns   []*quic.Conn
@@ -64,6 +68,7 @@ type MASQUE struct {
 	wrong   []string
 	names   []string // server names the handshakes asked for
 	tunnels int
+	open    int // tunnels over HTTP/2 open now
 }
 
 // Prefixed makes the stand-in put the context ID in front of the packets
@@ -91,6 +96,18 @@ func (m *MASQUE) Tunnels() int {
 	defer m.mu.Unlock()
 	return m.tunnels
 }
+
+// OpenH2 counts the tunnels over HTTP/2 open now.
+func (m *MASQUE) OpenH2() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.open
+}
+
+// OneSession makes the stand-in end the tunnel over HTTP/2 that is open
+// when another opens, as an endpoint that keeps one session for a key
+// would, or ends that.
+func (m *MASQUE) OneSession(on bool) { m.one.Store(on) }
 
 // Silence makes the stand-in go on accepting tunnels and carry nothing
 // through them, or ends that.
@@ -295,7 +312,21 @@ func (m *MASQUE) handleH2(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 	m.mu.Lock()
 	m.tunnels++
+	m.open++
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.open--
+		m.mu.Unlock()
+	}()
+	ended := make(chan struct{})
+	var endOnce sync.Once
+	end := func() { endOnce.Do(func() { close(ended) }) }
+	if m.one.Load() {
+		if before := m.ending.Swap(&end); before != nil {
+			(*before)()
+		}
+	}
 
 	var writing sync.Mutex
 	done := r.Context().Done()
@@ -328,33 +359,38 @@ func (m *MASQUE) handleH2(w http.ResponseWriter, r *http.Request) {
 		writing.Unlock()
 	}()
 
-	body := bufio.NewReader(r.Body)
-	for {
-		typ, err := quicvarint.Read(body)
-		if err != nil {
-			return
+	go func() {
+		defer end()
+		body := bufio.NewReader(r.Body)
+		for {
+			typ, err := quicvarint.Read(body)
+			if err != nil {
+				return
+			}
+			size, err := quicvarint.Read(body)
+			if err != nil || size > 1<<16 {
+				return
+			}
+			value := make([]byte, size)
+			if _, err := io.ReadFull(body, value); err != nil {
+				return
+			}
+			if typ != 0 {
+				continue
+			}
+			if len(value) == 0 || (value[0]>>4 != 4 && value[0]>>4 != 6) {
+				m.mu.Lock()
+				m.wrong = append(m.wrong, "a capsule that is not an IP packet")
+				m.mu.Unlock()
+				continue
+			}
+			if !m.silent.Load() {
+				m.inside.WritePacket(value)
+			}
 		}
-		size, err := quicvarint.Read(body)
-		if err != nil || size > 1<<16 {
-			return
-		}
-		value := make([]byte, size)
-		if _, err := io.ReadFull(body, value); err != nil {
-			return
-		}
-		if typ != 0 {
-			continue
-		}
-		if len(value) == 0 || (value[0]>>4 != 4 && value[0]>>4 != 6) {
-			m.mu.Lock()
-			m.wrong = append(m.wrong, "a capsule that is not an IP packet")
-			m.mu.Unlock()
-			continue
-		}
-		if !m.silent.Load() {
-			m.inside.WritePacket(value)
-		}
-	}
+	}()
+	// Over when the device ends it, or another takes its place.
+	<-ended
 }
 
 func (m *MASQUE) handle(w http.ResponseWriter, r *http.Request) {
