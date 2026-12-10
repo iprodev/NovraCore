@@ -137,7 +137,7 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 		return nil, fmt.Errorf("the tunnel device cannot be opened: %w", err)
 	}
 	t.name = dev.Name()
-	dial := tunDialer{&routed{router: s.routes, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}}
+	dial := tunDialer{&routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes}}
 	in, err := ingress.Start(dev, dial, tundns.New(cfg), log)
 	if err != nil {
 		dev.Close()

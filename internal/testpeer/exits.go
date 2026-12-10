@@ -34,6 +34,7 @@ type Exits struct {
 	open    int
 	dials   int
 	reached []string       // where streams were dialled to
+	through []string       // the same, as "exit>destination"
 	holding map[string]int // by the exits that are open
 	clashes []string
 	forward map[string]string
@@ -109,6 +110,16 @@ func (x *Exits) Reached() []string {
 	defer x.mu.Unlock()
 	out := x.reached
 	x.reached = nil
+	return out
+}
+
+// Through returns where streams were dialled to, and through which exit,
+// as "exit>destination", since it was last asked.
+func (x *Exits) Through() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	out := x.through
+	x.through = nil
 	return out
 }
 
@@ -204,6 +215,7 @@ func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.C
 	f.exits.dials++
 	silent := f.exits.silent[f.name]
 	f.exits.reached = append(f.exits.reached, dst.String())
+	f.exits.through = append(f.exits.through, f.name+">"+dst.String())
 	forward, forwarded := f.exits.forward[dst.String()]
 	f.exits.mu.Unlock()
 	switch {

@@ -105,6 +105,14 @@ engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
 (`mobile 432-11`).
 
+`others` lists the chains of the profiles the routing rules send
+destinations through (`"outbound"`), other than the connected one:
+`{profile, name, state, chain, error}`, where `state` is `idle` until
+something is sent through it, then `connecting`, `connected` or `failed`
+(with `error`). A chain that stops carrying traffic is `idle` again, and
+built anew by the next connection through it. `engine.connect` refuses
+(code 4) settings whose rules name a profile that is not stored.
+
 `account` is what a Novra server that keeps accounts says of the user's:
 what the user has sent (`up`) and received (`down`) through it, on every
 device that has the link, since the count was last reset; how much the user

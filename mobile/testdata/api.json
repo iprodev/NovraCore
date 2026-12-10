@@ -21,6 +21,13 @@
     "direct": 0,
     "name": "Home",
     "network": "192.0.2.0/24",
+    "others": [
+      {
+        "name": "Office",
+        "profile": "office",
+        "state": "idle"
+      }
+    ],
     "profile": "home",
     "since": "2026-01-02T03:04:05Z",
     "state": "connected",
@@ -69,6 +76,13 @@
       "direct": 0,
       "name": "Home",
       "network": "192.0.2.0/24",
+      "others": [
+        {
+          "name": "Office",
+          "profile": "office",
+          "state": "idle"
+        }
+      ],
       "profile": "home",
       "since": "2026-01-02T03:04:05Z",
       "state": "connected",
@@ -119,6 +133,13 @@
       "bytes_sent": 1536,
       "direct": 0,
       "name": "Home",
+      "others": [
+        {
+          "name": "Office",
+          "profile": "office",
+          "state": "idle"
+        }
+      ],
       "profile": "home",
       "since": "2026-01-02T03:04:05Z",
       "state": "connecting",

@@ -295,7 +295,11 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err != nil {
 			return nil, err
 		}
-		return nil, s.Engine.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: p.KeepTrying})
+		others, err := engine.Others(settings.Routing, profile.ID, s.Store.Profile)
+		if err != nil {
+			return nil, config.InvalidSettings("routing: %v", err)
+		}
+		return nil, s.Engine.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: p.KeepTrying, Others: others})
 
 	case MethodCheck:
 		s.Engine.Check()

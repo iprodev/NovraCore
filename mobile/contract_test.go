@@ -21,6 +21,7 @@ import (
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/server"
 )
@@ -141,7 +142,15 @@ func TestWhatTheAppReads(t *testing.T) {
 	ask("geo.info", "geo.info", nil)
 	_, err = s.Call("routing.import", `{"xray": "{\"routing\": "}`)
 	answers["error, routing that is not Xray's"] = steady(t, err.Error())
-	// The settings as they were, for what follows.
+	// The settings as they were, for what follows, with a rule that
+	// sends a name through another profile, whose chain the status
+	// lists once connected.
+	officeLink, err := config.EncodeLink(testpeer.ExitsProfile("office", "o"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(s.Call("profiles.import", `{"link":"`+officeLink+`"}`))
+	changed.Routing.Rules = []router.Rule{{Domain: []string{"domain:office.test"}, Outbound: "office"}}
 	ask("settings.put, back", "settings.put", map[string]any{"settings": changed})
 
 	// What going wrong looks like.

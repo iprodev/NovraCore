@@ -96,6 +96,11 @@ type ConnectOptions struct {
 	// one connects. Without it one round is made, and the engine fails
 	// with the reasons if no chain connects in it.
 	KeepTrying bool
+	// Others are the profiles the routing rules send destinations
+	// through, other than the one that connects, by their IDs (Others
+	// gathers them). Their chains are built when something is first sent
+	// through them.
+	Others map[string]config.Profile
 }
 
 // Status is the engine's state and what goes with it.
@@ -124,6 +129,9 @@ type Status struct {
 	// Account is what the server says of the user's account, for
 	// servers that keep accounts: what is used and what is left.
 	Account *Account `json:"account,omitempty"`
+	// Others are the chains of the profiles the routing rules send
+	// destinations through, other than the connected one.
+	Others []OtherStatus `json:"others,omitempty"`
 	// SOCKS5 is the address the proxy listens on.
 	SOCKS5 string `json:"socks5,omitempty"`
 	// TUN is the name of the tunnel device, if there is one.
@@ -186,6 +194,8 @@ type Engine struct {
 	current uint64
 	out     *outbound
 	routes  routeCounters
+	// others are the current session's other chains, if any.
+	others *others
 
 	// raceMu keeps raced, which is closed when every attempt of the last
 	// race of chains has ended. A race starts only then: the attempts of
@@ -300,6 +310,18 @@ func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Setting
 	e.searches.forgetNothing()
 	// The rules are read now, with the lists they name: a list that
 	// cannot be read is said before anything is taken up.
+	for _, id := range s.Routing.Outbounds() {
+		if id == p.ID {
+			continue
+		}
+		other, ok := o.Others[id]
+		if !ok {
+			return config.InvalidSettings("routing: a rule sends destinations through the profile %q, which is not there", id)
+		}
+		if err := other.Validate(); err != nil {
+			return config.InvalidSettings("routing: the profile %q: %v", id, err)
+		}
+	}
 	var rules *router.Router
 	if !s.Routing.Empty() {
 		var err error
@@ -349,7 +371,9 @@ func (e *Engine) Check() {
 func (e *Engine) Status() Status {
 	e.mu.Lock()
 	s := e.status
+	others := e.others
 	e.mu.Unlock()
+	s.Others = others.status()
 	s.StreamsOpened, s.StreamsFailed = e.out.opened.Load(), e.out.failed.Load()
 	s.BytesSent, s.BytesReceived = e.out.sent.Load(), e.out.received.Load()
 	s.Direct, s.Blocked = e.routes.direct.Load(), e.routes.blocked.Load()
@@ -426,6 +450,8 @@ type session struct {
 	routes *router.Router
 	// tun is the tunnel device, if the settings ask for one.
 	tun *tunnelDevice
+	// others are the chains of the other profiles the rules name.
+	others *others
 }
 
 // Run runs the engine until ctx is done, then takes down whatever is up
@@ -692,6 +718,7 @@ func (e *Engine) Run(ctx context.Context) {
 // be dialled through it until a chain is up.
 func (e *Engine) listen(s *session) error {
 	s.routes = e.routerFor(s)
+	s.others = e.othersFor(s)
 	e.keepGeoFresh(s)
 	if err := e.serveSOCKS5(s); err != nil {
 		return err
@@ -728,7 +755,7 @@ func (e *Engine) serveSOCKS5(s *session) error {
 		return fmt.Errorf("the SOCKS5 proxy cannot listen: %w", err)
 	}
 	s.listener = ln
-	dial := &routed{router: s.routes, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}
+	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes}
 	proxy := &socks5.Server{
 		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
 		Username: settings.Username, Password: settings.Password,
@@ -1142,15 +1169,20 @@ func (e *Engine) accountTimeout() time.Duration { return accountTimeout }
 // tunnel is news of it, so the tunnel is only asked when there has been no
 // news for interval, or bad news several times running.
 func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration) error {
+	return e.watch(ctx, e.out, ch, targets, interval)
+}
+
+// watch is monitor for the chain an outbound dials through.
+func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration) error {
 	tick := time.NewTicker(max(interval/4, 10*time.Millisecond))
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-e.out.suspect:
+		case <-out.suspect:
 		case <-tick.C:
-			if e.out.since() < interval {
+			if out.since() < interval {
 				continue
 			}
 		}
@@ -1170,6 +1202,6 @@ func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string,
 		if err != nil {
 			return err
 		}
-		e.out.good()
+		out.good()
 	}
 }

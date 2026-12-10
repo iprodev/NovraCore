@@ -27,9 +27,13 @@ var errBlocked = &transport.DialError{Code: transport.DialNotAllowed, Err: error
 type routed struct {
 	router *router.Router // nil: everything through the tunnel
 	tunnel *outbound
-	direct carrier.Direct
-	log    *slog.Logger
-	c      *routeCounters
+	// others are the chains of other profiles the rules name; connected
+	// is the ID of the profile tunnel is the chain of.
+	others    *others
+	connected string
+	direct    carrier.Direct
+	log       *slog.Logger
+	c         *routeCounters
 }
 
 // routeCounters count what did not go through the tunnel.
@@ -61,11 +65,13 @@ func (r *routed) DialPacket(ctx context.Context, dst transport.Address) (net.Pac
 	return r.dialPacket(ctx, router.Query{Network: "udp", Dst: dst})
 }
 
-// tunnelFor returns the chain a decision sends a destination through.
-func (r *routed) tunnelFor(d router.Decision) *outbound {
-	// Other profiles' chains are not built yet: what the rules send
-	// through one goes through the connected profile's.
-	return r.tunnel
+// tunnelFor returns the chain a decision sends a destination through: the
+// connected profile's, or another's.
+func (r *routed) tunnelFor(ctx context.Context, d router.Decision) (*outbound, error) {
+	if d.Outbound == "" || d.Outbound == r.connected {
+		return r.tunnel, nil
+	}
+	return r.others.get(ctx, d.Outbound)
 }
 
 func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, error) {
@@ -82,7 +88,11 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 		r.c.direct.Add(1)
 		return conn, nil
 	}
-	return r.tunnelFor(d).DialStream(ctx, q.Dst)
+	out, err := r.tunnelFor(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	return out.DialStream(ctx, q.Dst)
 }
 
 func (r *routed) dialPacket(ctx context.Context, q router.Query) (net.PacketConn, error) {
@@ -99,7 +109,11 @@ func (r *routed) dialPacket(ctx context.Context, q router.Query) (net.PacketConn
 		r.c.direct.Add(1)
 		return conn, nil
 	}
-	return r.tunnelFor(d).DialPacket(ctx, q.Dst)
+	out, err := r.tunnelFor(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	return out.DialPacket(ctx, q.Dst)
 }
 
 // tunDialer is the routed dialer as a tunnel device's ingress asks for it:

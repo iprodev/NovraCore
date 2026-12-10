@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/platform"
@@ -132,8 +133,12 @@ func Run(ctx context.Context, o Options) error {
 	// often starts before the network does.
 	if id := settings.ConnectOnStart; id != "" {
 		profile, err := st.Profile(id)
+		var others map[string]config.Profile
 		if err == nil {
-			err = eng.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: true})
+			others, err = engine.Others(settings.Routing, profile.ID, st.Profile)
+		}
+		if err == nil {
+			err = eng.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: true, Others: others})
 		}
 		if err != nil && !errors.Is(err, context.Canceled) {
 			o.Logger.Error("the profile to connect at the start was not connected", "profile", id, "err", err)

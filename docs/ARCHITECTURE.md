@@ -299,9 +299,21 @@ It decides by the `routing` section of the settings (§12):
 - **`outbound`** sends what a rule fits through the chain of another
   profile, by its ID, instead of the connected one's: an office through
   its own server, the rest through WARP. The rule's action is `tunnel`, or
-  none. For now what such a rule fits goes through the connected profile's
-  chain; the engine building other profiles' chains is the next step of M8
-  (§19).
+  none. Every profile the rules name has to be there when connecting
+  (`engine.Others` gathers them from the store). Its chain is built the
+  first time something is sent through it, the way the connected profile's
+  is — its chains raced, the one that connected last on this network
+  first, resolvers and endpoints searched for, what connected remembered
+  for that profile — and a connection waits for it at most 45 s. Once up it
+  is checked like the connected one, and dropped when it stops carrying
+  traffic, to be built again by the next connection through it; one that
+  could not be built is not tried again for 30 s, and what the rules send
+  through it meanwhile is refused at once. The status lists these chains
+  (`others`: `idle`, `connecting`, `connected` or `failed`, with the chain
+  and the error). The connected profile is never disturbed by them: when
+  it is lost, the engine connects it again as before. A profile's chains
+  and another's are not built at the same time, as no two races are
+  (§9.3).
 - **`direct`** names lists whose destinations are reached directly. It is the
   short way to write the rule most people want, and is looked at after the
   rules.
@@ -1728,7 +1740,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
 | **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). Since 2026-12-10, by the owner's choice, only the Android app is built, tested and released: the core's checks (Go tests and the Android binding) run on every change and its releases are the module versions the app is built on, with no programs; the builds and the router and Linux service tests are run by hand, and so are the server's. v0.23.0 is the last release of the core with programs (every kind of machine, Android's included) and the router installer. | in progress |
 | **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2: `reality`, `cdn`, `quic`. Phase 3: moving between ways. Phase 4: several ways at once; the panel. | phase 1 done |
-| **M8**    | For every censored country, not one: Novra is used in China, Russia, Iran and elsewhere (decided 2026-12-10). Step 1: Xray's routing (§5.3) — names and addresses as Xray writes them, geosite and geoip from Xray's files, built in and downloaded, a list for every country, protocols sniffed, the domain strategy with lookups through the tunnel, rules that name another profile's chain, and Xray routing imported (`routing.import`, `routing.check`, `geo.info`, `geo.update`; `novra route import`, `novra geo`). Step 2: the engine builds the chains of the profiles rules name. Step 3: the app in Chinese, Russian, Turkish and Arabic as well, English where the phone's language is none of its own, a country chosen for the domestic bypass, Xray routing imported. Then phase 2 of M7. | in progress |
+| **M8**    | For every censored country, not one: Novra is used in China, Russia, Iran and elsewhere (decided 2026-12-10). Step 1: Xray's routing (§5.3) — names and addresses as Xray writes them, geosite and geoip from Xray's files, built in and downloaded, a list for every country, protocols sniffed, the domain strategy with lookups through the tunnel, rules that name another profile's chain, and Xray routing imported (`routing.import`, `routing.check`, `geo.info`, `geo.update`; `novra route import`, `novra geo`). Step 2: the engine builds the chains of the profiles rules name, when first needed, and watches them (`others` in the status). Step 3: the app in Chinese, Russian, Turkish and Arabic as well, English where the phone's language is none of its own, a country chosen for the domestic bypass, Xray routing imported. Then phase 2 of M7. | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---

@@ -322,7 +322,13 @@ func connect(ctx context.Context, args []string, stdin io.Reader, stderr io.Writ
 		close(done)
 	}()
 	defer func() { cancel(); <-done }()
-	if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+	var others map[string]config.Profile
+	if st != nil {
+		if others, err = engine.Others(settings.Routing, p.ID, st.Profile); err != nil {
+			return fmt.Errorf("routing: %w", err)
+		}
+	}
+	if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{Others: others}); err != nil {
 		return err
 	}
 	// Until it is up, a failure ends the program with the reasons.
