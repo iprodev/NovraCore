@@ -174,9 +174,9 @@ func TestOneDeviceBothExits(t *testing.T) {
 	}
 	w.Down(false)
 
-	// A link with the key of the endpoints of another day: the API names
-	// today's when it enrols the device's key, which it does whenever the
-	// endpoint answers with anything but a tunnel.
+	// A link with the key of the endpoints of another day: the API is
+	// asked which key the endpoints present, which changes nothing, and
+	// names today's; the device, on MASQUE already, is not moved.
 	stale := without(mq, "pins")
 	stale["pins"] = []string{strings.Repeat("00", 32)}
 	if err := through(t, ctx, WarpMASQUESpec, without(stale, "device")); !errors.Is(err, masque.ErrUntrusted) {
@@ -186,7 +186,7 @@ func TestOneDeviceBothExits(t *testing.T) {
 	if err := through(t, ctx, WarpMASQUESpec, stale); err != nil {
 		t.Errorf("MASQUE with an old pin: %v", err)
 	}
-	if got := strings.Join(w.Requests()[before:], " "); got != "masque" {
+	if got := strings.Join(w.Requests()[before:], " "); got != "get" {
 		t.Errorf("the API was asked %q", got)
 	}
 

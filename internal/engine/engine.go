@@ -14,6 +14,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/transport"
@@ -703,6 +704,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		e.attempting(s, i, 1)
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
+		// The keys of WARP's MASQUE endpoints learned before.
+		c = discover.WithMASQUEPins(c, e.recallPins(s))
 		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
 		if err == nil && found.key == "" {
 			c, found, err = e.masqueFor(ctx, ahead, s, i, c, network)
@@ -771,6 +774,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 					e.log.Debug("the way found could not be noted", "err", err)
 				}
 			}
+			e.keepPins(s, r.Chain)
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
 		}
 		errs := make([]error, len(r.Failures))

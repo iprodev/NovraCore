@@ -395,6 +395,21 @@ func (c *Client) OnMASQUE(ctx context.Context, id, token string) (bool, error) {
 	return acc.endpointPin() != nil, nil
 }
 
+// EndpointPin asks the API, without changing anything, which key WARP's
+// MASQUE endpoints present to the device: the SHA-256 of its
+// SubjectPublicKeyInfo. It is nil when the device is on WireGuard, for
+// which the API names no such key.
+func (c *Client) EndpointPin(ctx context.Context, id, token string) ([]byte, error) {
+	var acc account
+	if err := c.call(ctx, http.MethodGet, "/reg/"+id, token, nil, &acc); err != nil {
+		return nil, fmt.Errorf("asking for the device: %w", err)
+	}
+	if len(acc.Config.Peers) == 0 {
+		return nil, unusable("peer")
+	}
+	return acc.endpointPin(), nil
+}
+
 // call makes one API request with a JSON body and decodes the JSON answer
 // into out, if out is not nil.
 // firstTry is how long the first of the two ways of reaching the API is

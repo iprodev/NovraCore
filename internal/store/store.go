@@ -17,6 +17,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -302,7 +303,13 @@ type memory struct {
 type profileMemory struct {
 	Last     string             `json:"last,omitempty"`
 	Networks map[string]*recall `json:"networks,omitempty"`
+	// Pins are keys WARP's MASQUE endpoints present that the API named,
+	// in hex, the latest last.
+	Pins []string `json:"pins,omitempty"`
 }
+
+// maxPins is how many keys of WARP's endpoints are kept for a profile.
+const maxPins = 8
 
 type recall struct {
 	// Chain is the chain that connected last on the network, if one has.
@@ -416,6 +423,40 @@ func (s *Store) RememberFound(profile, network, chain string, resolvers []string
 		delete(r.Found, oldest)
 	}
 	s.pruneNetworks(p, network)
+	return s.writeMemory(m)
+}
+
+// RecallPins returns the keys of WARP's MASQUE endpoints kept for a
+// profile, in hex.
+func (s *Store) RecallPins(profile string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.readMemory().Profiles[profile]; p != nil {
+		return append([]string(nil), p.Pins...)
+	}
+	return nil
+}
+
+// RememberPins keeps keys of WARP's MASQUE endpoints for a profile, with
+// those kept before; the oldest go past maxPins.
+func (s *Store) RememberPins(profile string, pins []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	if m.Profiles == nil {
+		m.Profiles = map[string]*profileMemory{}
+	}
+	p := m.Profiles[profile]
+	if p == nil {
+		p = &profileMemory{}
+		m.Profiles[profile] = p
+	}
+	for _, pin := range pins {
+		p.Pins = append(slices.DeleteFunc(p.Pins, func(have string) bool { return have == pin }), pin)
+	}
+	if len(p.Pins) > maxPins {
+		p.Pins = p.Pins[len(p.Pins)-maxPins:]
+	}
 	return s.writeMemory(m)
 }
 

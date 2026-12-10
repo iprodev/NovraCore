@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/hostdns"
@@ -25,6 +26,50 @@ type FoundMemory interface {
 	RecallFound(profile, network, chain string) []string
 	// RememberFound notes what was found.
 	RememberFound(profile, network, chain string, found []string) error
+}
+
+// PinMemory is where the keys WARP's MASQUE endpoints present, learned
+// from the API, are kept, by profile; the store is one.
+type PinMemory interface {
+	// RecallPins returns the keys kept for a profile, in hex.
+	RecallPins(profile string) []string
+	// RememberPins keeps keys for a profile, with those kept before.
+	RememberPins(profile string, pins []string) error
+}
+
+// pinLearner is an exit that may learn keys of WARP's MASQUE endpoints
+// from the API while it opens its tunnel.
+type pinLearner interface {
+	LearnedPins() []string
+}
+
+// recallPins returns the keys kept for the session's profile.
+func (e *Engine) recallPins(s *session) []string {
+	if m, ok := e.cfg.Memory.(PinMemory); ok {
+		return m.RecallPins(s.profile.ID)
+	}
+	return nil
+}
+
+// keepPins keeps the keys the stages of a chain that connected learned.
+func (e *Engine) keepPins(s *session, ch *chain.Chain) {
+	m, ok := e.cfg.Memory.(PinMemory)
+	if !ok {
+		return
+	}
+	for _, st := range ch.Stages() {
+		l, ok := st.(pinLearner)
+		if !ok {
+			continue
+		}
+		if pins := l.LearnedPins(); len(pins) > 0 {
+			if err := m.RememberPins(s.profile.ID, pins); err != nil {
+				e.log.Debug("the endpoint's key could not be kept", "err", err)
+			} else {
+				e.log.Info("kept the key WARP's MASQUE endpoints present, as the API named it: the API need not be asked for it again", "keys", len(pins))
+			}
+		}
+	}
 }
 
 const (

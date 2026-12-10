@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -118,11 +119,13 @@ func (m MASQUE) probe(ctx context.Context, w MASQUEWay, timeout time.Duration) (
 	return p.Probe(ctx, w.Endpoint)
 }
 
-// Answers reports whether the endpoint presents its key as the chain
-// reaches it now, within timeout.
+// Answers reports whether the endpoint presents a key as the chain
+// reaches it now, within timeout: one of its pins, or one not known, which
+// the chain's exit asks the API about (and takes only if the API names
+// it). A search counts only an endpoint that presents a pin.
 func (m MASQUE) Answers(ctx context.Context, timeout time.Duration) bool {
 	_, err := m.probe(ctx, m.Way, timeout)
-	return err == nil
+	return err == nil || errors.Is(err, masque.ErrUntrusted) && ctx.Err() == nil
 }
 
 // tinyPieces cuts a ClientHello into pieces of 1 to 4 bytes, 5 to 15 ms
@@ -287,4 +290,41 @@ func WithMASQUE(c config.Chain, found []string) (config.Chain, error) {
 		return c, err
 	}
 	return out, nil
+}
+
+// WithMASQUEPins returns chain c with pins, keys in hex, added to those of
+// its exits over MASQUE.
+func WithMASQUEPins(c config.Chain, pins []string) config.Chain {
+	if len(pins) == 0 {
+		return c
+	}
+	add := func(s config.Stage) config.Stage {
+		if s.Type != exit.WarpMASQUEName && s.Type != exit.WarpMASQUEH2Name {
+			return s
+		}
+		var o map[string]any
+		if err := json.Unmarshal(orEmpty(s.Options), &o); err != nil || o == nil {
+			return s
+		}
+		have, _ := o["pins"].([]any)
+		for _, p := range pins {
+			if !slices.Contains(have, any(p)) {
+				have = append(have, p)
+			}
+		}
+		o["pins"] = have
+		if raw, err := json.Marshal(o); err == nil {
+			s.Options = raw
+		}
+		return s
+	}
+	c.Exit = add(c.Exit)
+	if len(c.Via) > 0 {
+		via := make([]config.Stage, len(c.Via))
+		for i, s := range c.Via {
+			via[i] = add(s)
+		}
+		c.Via = via
+	}
+	return c
 }

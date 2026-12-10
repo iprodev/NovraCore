@@ -155,3 +155,92 @@ func TestTheDeviceIsPutBackOnMASQUE(t *testing.T) {
 		t.Errorf("the API was asked %v", asked)
 	}
 }
+
+// An endpoint that presents a key the profile does not know, as WARP's
+// endpoints come to present new ones: the exit asks the API which key the
+// endpoints present, changing nothing, takes it as the API names it, and
+// connects without moving the device; the engine keeps the key for the
+// profile, and the next connection needs no API at all.
+func TestAKeyTheAPINamesIsKept(t *testing.T) {
+	ctx := context.Background()
+	api := testpeer.StartWARP(t)
+	p, err := provision.WARP(ctx, provision.WARPOptions{Client: &warp.Client{BaseURL: api.API}, MASQUEFirst: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The link knows no key of the endpoint's.
+	for i, c := range p.Chains {
+		if c.Exit.Type != exit.WarpMASQUEName && c.Exit.Type != exit.WarpMASQUEH2Name {
+			continue
+		}
+		var o map[string]any
+		json.Unmarshal(c.Exit.Options, &o)
+		delete(o, "pins")
+		p.Chains[i].Exit.Options, _ = json.Marshal(o)
+	}
+	reg := transport.NewRegistry()
+	for _, spec := range []transport.Spec{carrier.DirectSpec, exit.WarpWGSpec, exit.WarpMASQUESpec, exit.WarpMASQUEH2Spec} {
+		if err := reg.Register(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged lockedBuffer
+	e := New(Config{
+		Registry: reg, Memory: st, Network: func() string { return "net-1" },
+		Logger: slog.New(slog.NewTextHandler(&logged, nil)),
+	})
+	e.masqueCandidates = func(bool) []netip.AddrPort { return nil }
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { e.Run(runCtx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen = "127.0.0.1:0"
+	settings.Health.Targets = []string{"10.9.0.1:80"}
+	before := len(api.Requests())
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(40 * time.Second)
+		for e.Status().State != StateConnected {
+			if s := e.Status(); s.State == StateFailed || time.Now().After(deadline) {
+				t.Fatalf("attempt %d: the engine is %s: %s\n%s", attempt, s.State, s.Error, logged.String())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if chain := e.Status().Chain; chain != "warp-masque > direct" {
+			t.Errorf("attempt %d: connected over %s", attempt, chain)
+		}
+		if err := e.Disconnect(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 1 {
+			// Asked once, without moving the device.
+			if asked := api.Requests()[before:]; !slices.Equal(asked, []string{"get"}) {
+				t.Errorf("the API was asked %v", asked)
+			}
+			before = len(api.Requests())
+		}
+	}
+	if asked := api.Requests()[before:]; len(asked) != 0 {
+		t.Errorf("the second connection asked the API %v", asked)
+	}
+	if kept := st.RecallPins(p.ID); !slices.Equal(kept, []string{api.MASQUE.Pin}) {
+		t.Errorf("kept %v, not the endpoint's key %s", kept, api.MASQUE.Pin)
+	}
+	text := logged.String()
+	for _, said := range []string{
+		`msg="the endpoint presents a key not known before, which the API names as WARP's: trying again with it"`,
+		`msg="kept the key WARP's MASQUE endpoints present, as the API named it: the API need not be asked for it again"`,
+	} {
+		if strings.Count(text, said) != 1 {
+			t.Errorf("the log does not say once %s:\n%s", said, text)
+		}
+	}
+}

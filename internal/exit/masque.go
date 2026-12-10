@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -214,6 +215,39 @@ type warpMASQUE struct {
 
 	mu     sync.Mutex
 	tunnel masqueTunnel // nil while there is none
+	// learned are the endpoints' keys the API named that were not known
+	// before: the engine keeps them for the profile (LearnedPins).
+	learned []masque.Pin
+}
+
+// LearnedPins returns the keys of WARP's MASQUE endpoints, in hex, that
+// the API named while this exit opened its tunnel and that were not known
+// before, so that they may be kept: an endpoint presenting one of them
+// is then known without asking the API.
+func (m *warpMASQUE) LearnedPins() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.learned))
+	for i, p := range m.learned {
+		out[i] = hex.EncodeToString(p[:])
+	}
+	return out
+}
+
+// learn takes a key the API named for the endpoints, if it is new.
+func (m *warpMASQUE) learn(pin []byte) bool {
+	if len(pin) != len(masque.Pin{}) {
+		return false
+	}
+	p := masque.Pin(pin)
+	if slices.Contains(m.config.Pins, p) {
+		return false
+	}
+	m.config.Pins = append(m.config.Pins, p)
+	m.mu.Lock()
+	m.learned = append(m.learned, p)
+	m.mu.Unlock()
+	return true
 }
 
 func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage, name string) (transport.Stage, error) {
@@ -409,10 +443,26 @@ func (m *warpMASQUE) enrol(ctx context.Context) error {
 		return err
 	}
 	// The API names the key of the endpoints of the day with the answer.
-	if len(enrolled.EndpointPin) == len(masque.Pin{}) {
-		m.config.Pins = append(m.config.Pins, masque.Pin(enrolled.EndpointPin))
-	}
+	m.learn(enrolled.EndpointPin)
 	return nil
+}
+
+// askPin asks the API, changing nothing, which key the endpoints present
+// to the device, for an endpoint that presented one not known; it reports
+// whether the API named one that was not known, which is then taken.
+func (m *warpMASQUE) askPin(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, m.device.patience)
+	defer cancel()
+	pin, err := m.device.api.EndpointPin(ctx, m.device.id, m.device.token)
+	if err != nil {
+		m.log.Info("the API could not be asked which key the endpoint presents", "err", err)
+		return false
+	}
+	if !m.learn(pin) {
+		return false
+	}
+	m.log.Info("the endpoint presents a key not known before, which the API names as WARP's: trying again with it", "key", hex.EncodeToString(pin))
+	return true
 }
 
 // openFirst opens the first tunnel. It tries again when the endpoint cut
@@ -420,7 +470,7 @@ func (m *warpMASQUE) enrol(ctx context.Context) error {
 // device down and the link names the device, the API is asked once to
 // enrol this exit's key, and the tunnel is tried again.
 func (m *warpMASQUE) openFirst(ctx context.Context) (masqueTunnel, error) {
-	enrolled := false
+	enrolled, asked := false, false
 	for attempt := 1; ; attempt++ {
 		t, err := m.open(ctx)
 		if err == nil {
@@ -437,6 +487,15 @@ func (m *warpMASQUE) openFirst(ctx context.Context) (masqueTunnel, error) {
 		}
 		if m.device == nil || enrolled || !turnedDown(err) || ctx.Err() != nil {
 			return nil, err
+		}
+		// A key not known may be one WARP's endpoints have come to
+		// present: the API is asked which, before the device is moved.
+		if !asked && errors.Is(err, masque.ErrUntrusted) {
+			asked = true
+			if m.askPin(ctx) {
+				attempt = 0
+				continue
+			}
 		}
 		m.log.Info("the endpoint turned the device down; moving the device to MASQUE", "err", err)
 		if failed := m.enrol(ctx); failed != nil {

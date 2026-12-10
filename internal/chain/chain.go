@@ -112,6 +112,11 @@ func (c *Chain) PacketDialer() (transport.PacketDialer, bool) {
 	return d, true
 }
 
+// Stages returns the chain's stages, from the top down.
+func (c *Chain) Stages() []transport.Stage {
+	return append([]transport.Stage(nil), c.stages...)
+}
+
 // String lists the stages from the top down, for logs.
 func (c *Chain) String() string {
 	names := make([]string, 0, len(c.stages))
