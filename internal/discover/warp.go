@@ -111,12 +111,14 @@ func (w WireGuard) ToWireGuard(ctx context.Context) (bool, error) {
 }
 
 // Noises are the kinds of noise a search tries, in this order, after the
-// chain's own: the first datagram as a DNS question, then as a STUN
-// request, then random bytes alone, then none at all.
+// chain's own: the first datagram as the first packet of a QUIC
+// connection, which a third-party scanner finds does the most, then as a
+// DNS question, then as a STUN request, then random bytes alone, then none
+// at all.
 func Noises() []warp.Noise {
-	dns, stun, none := warp.DefaultNoise, warp.DefaultNoise, warp.Noise{}
-	dns.First, stun.First = warp.NoiseDNS, warp.NoiseSTUN
-	return []warp.Noise{dns, stun, warp.DefaultNoise, none}
+	quic, dns, stun, none := warp.DefaultNoise, warp.DefaultNoise, warp.DefaultNoise, warp.Noise{}
+	quic.First, dns.First, stun.First = warp.NoiseQUIC, warp.NoiseDNS, warp.NoiseSTUN
+	return []warp.Noise{quic, dns, stun, warp.DefaultNoise, none}
 }
 
 // FoundWireGuard is an endpoint that answered the device's handshake, and

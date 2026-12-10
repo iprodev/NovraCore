@@ -128,6 +128,21 @@ func MASQUECandidates(n int) []netip.AddrPort {
 	return sample(n, masqueHosts, masqueRanges, MASQUEPorts)
 }
 
+// masqueH2Ranges are where MASQUE over HTTP/2 is said to be served: the
+// range of the two hosts, and 162.159.199.0/24, which a third-party
+// scanner names for it. Whether every address of them takes a consumer
+// device is not known.
+var masqueH2Ranges = []netip.Prefix{
+	netip.MustParsePrefix("162.159.198.0/24"),
+	netip.MustParsePrefix("162.159.199.0/24"),
+}
+
+// MASQUEH2Candidates returns up to n endpoints for MASQUE over HTTP/2, on
+// TCP port 443: the two hosts first, then a sample of the ranges.
+func MASQUEH2Candidates(n int) []netip.AddrPort {
+	return sample(n, masqueHosts, masqueH2Ranges, []uint16{MASQUEPort})
+}
+
 // sample returns up to n endpoints: the hosts on every port, in order, and
 // then the rest of the ranges on those ports, shuffled.
 func sample(n int, hosts []netip.Addr, ranges []netip.Prefix, ports []uint16) []netip.AddrPort {

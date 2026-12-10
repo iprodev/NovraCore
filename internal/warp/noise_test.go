@@ -63,7 +63,7 @@ func TestNoise(t *testing.T) {
 		{Count: 1, MinSize: 20, MaxSize: 10},
 		{Count: 1, MinSize: 1, MaxSize: MaxNoiseSize + 1},
 		{Count: 1, MinSize: 1, MaxSize: 1, MaxDelay: time.Second},
-		{First: "quic"},
+		{First: "http"},
 	} {
 		if bad.Validate() == nil {
 			t.Errorf("%+v was taken", bad)

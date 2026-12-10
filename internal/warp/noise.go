@@ -27,9 +27,10 @@ import (
 // censors do for WARP (AmneziaWG's junk packets and its imitated first
 // packet), and it was not tried from inside Iran.
 type Noise struct {
-	// First, if set, is what the first datagram imitates: NoiseDNS, a DNS
-	// question, or NoiseSTUN, a STUN binding request. It comes before
-	// the Count datagrams of random bytes.
+	// First, if set, is what the first datagram imitates: NoiseQUIC, the
+	// first packet of a QUIC connection, NoiseDNS, a DNS question, or
+	// NoiseSTUN, a STUN binding request. It comes before the Count
+	// datagrams of random bytes.
 	First string
 	// Count is how many datagrams of random bytes go before each
 	// initiation; zero sends none.
@@ -62,8 +63,8 @@ const (
 // Validate says what is wrong with n, if anything.
 func (n Noise) Validate() error {
 	switch {
-	case n.First != "" && n.First != NoiseDNS && n.First != NoiseSTUN:
-		return fmt.Errorf("first: want %s, %s or nothing", NoiseDNS, NoiseSTUN)
+	case n.First != "" && n.First != NoiseQUIC && n.First != NoiseDNS && n.First != NoiseSTUN:
+		return fmt.Errorf("first: want %s, %s, %s or nothing", NoiseQUIC, NoiseDNS, NoiseSTUN)
 	case n.Count < 0 || n.Count > MaxNoiseCount:
 		return fmt.Errorf("count: want 0 to %d", MaxNoiseCount)
 	case n.Count == 0:
@@ -80,7 +81,11 @@ func (n Noise) Validate() error {
 // all sent, write fails, or ctx ends.
 func (n Noise) Send(ctx context.Context, write func([]byte) error) error {
 	if n.First != "" {
-		if err := write(imitation(n.First)); err != nil {
+		first, err := imitation(n.First)
+		if err != nil {
+			return err
+		}
+		if err := write(first); err != nil {
 			return err
 		}
 		if err := n.pause(ctx); err != nil {
@@ -127,15 +132,17 @@ var imitatedNames = []string{"www.google.com", "www.apple.com", "www.microsoft.c
 
 // imitation returns a datagram that looks like the start of the protocol
 // named. Its first byte is never one of WireGuard's message types.
-func imitation(kind string) []byte {
+func imitation(kind string) ([]byte, error) {
 	var id [12]byte
 	rand.Read(id[:])
 	switch kind {
+	case NoiseQUIC:
+		return quicInitial(imitatedNames[between(0, len(imitatedNames)-1)])
 	case NoiseSTUN:
 		// A binding request (RFC 8489): type 1, no attributes, the
 		// magic cookie, a random transaction ID.
 		b := []byte{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42}
-		return append(b, id[:]...)
+		return append(b, id[:]...), nil
 	default:
 		// A recursive question for an A record, with a random ID whose
 		// first byte is 5 or more.
@@ -144,7 +151,7 @@ func imitation(kind string) []byte {
 			b = append(b, byte(len(label)))
 			b = append(b, label...)
 		}
-		return append(b, 0, 0, 1, 0, 1)
+		return append(b, 0, 0, 1, 0, 1), nil
 	}
 }
 

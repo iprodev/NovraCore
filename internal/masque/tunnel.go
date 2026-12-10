@@ -122,6 +122,9 @@ type Config struct {
 	// ServerName is the name asked for in the handshake, ServerName if
 	// empty.
 	ServerName string
+	// NoServerName asks for no name at all: the handshake has no server
+	// name in it for a censor to read. The endpoint is known by its key.
+	NoServerName bool
 	// Pins are the keys the endpoint may present. Its certificate is
 	// signed by no authority; the key is all there is to check.
 	Pins []Pin
@@ -207,6 +210,9 @@ func clientTLS(cfg Config, alpn string) (*tls.Config, *error, error) {
 	name := cfg.ServerName
 	if name == "" {
 		name = ServerName
+	}
+	if cfg.NoServerName {
+		name = ""
 	}
 	cert, err := certificate(cfg.Key)
 	if err != nil {

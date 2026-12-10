@@ -163,6 +163,8 @@ type Engine struct {
 	searchTimeout, searchEvery             time.Duration
 	wireGuardSearchTimeout                 time.Duration
 	wireGuardCandidates                    func() []netip.AddrPort
+	masqueSearchTimeout                    time.Duration
+	masqueCandidates                       func(h2 bool) []netip.AddrPort
 }
 
 type command struct {
@@ -212,6 +214,13 @@ func New(cfg Config) *Engine {
 
 		wireGuardSearchTimeout: wireGuardSearchTimeout,
 		wireGuardCandidates:    func() []netip.AddrPort { return warp.Candidates(wireGuardCandidates) },
+		masqueSearchTimeout:    masqueSearchTimeout,
+		masqueCandidates: func(h2 bool) []netip.AddrPort {
+			if h2 {
+				return warp.MASQUEH2Candidates(masqueCandidates)
+			}
+			return warp.MASQUECandidates(masqueCandidates)
+		},
 	}
 	e.log = slog.New(tee{cfg.Logger.Handler(), e.hub.handler()})
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
@@ -343,7 +352,7 @@ type session struct {
 	// found is what searches found for chains that connected in the
 	// round under way, by chain, to be remembered for the one kept; e.mu
 	// guards it.
-	found map[int][]string
+	found map[int]foundWay
 	// index is the chain in use and since when, and lost when chains
 	// were lost soon after they connected, by index; e.mu guards lost.
 	index int
@@ -688,6 +697,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
 		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
+		if err == nil && found.key == "" {
+			c, found, err = e.masqueFor(ctx, s, i, c, network)
+		}
 		var ch *chain.Chain
 		if err == nil {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
@@ -703,11 +715,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		switch {
 		case err == nil:
-			if found != nil {
+			if found.key != "" {
 				// Remembered if this chain is the one kept.
 				e.mu.Lock()
 				if s.found == nil {
-					s.found = map[int][]string{}
+					s.found = map[int]foundWay{}
 				}
 				s.found[i] = found
 				e.mu.Unlock()
@@ -747,9 +759,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			found := s.found[r.Index]
 			s.found = nil
 			e.mu.Unlock()
-			if m := e.foundMemory(); m != nil && found != nil {
-				if err := m.RememberFound(s.profile.ID, network, "wg "+s.profile.Chains[r.Index].Digest(), found); err != nil {
-					e.log.Debug("the endpoint found could not be noted", "err", err)
+			if m := e.foundMemory(); m != nil && found.key != "" {
+				if err := m.RememberFound(s.profile.ID, network, found.key, found.values); err != nil {
+					e.log.Debug("the way found could not be noted", "err", err)
 				}
 			}
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}

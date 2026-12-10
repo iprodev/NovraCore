@@ -118,15 +118,23 @@ func WireGuardNoise(options json.RawMessage) (warp.Noise, error) {
 	return noiseOf(opts.Noise, carrier.DirectName)
 }
 
-// noiseOf returns the noise options say, over the stage named below.
+// noiseOf returns the noise options say for WireGuard, over the stage
+// named below.
 func noiseOf(o *noiseOptions, below string) (warp.Noise, error) {
-	n := warp.DefaultNoise
 	if o == nil {
+		n := warp.DefaultNoise
 		if below != carrier.DirectName {
 			n.Count = 0
 		}
 		return n, nil
 	}
+	return o.noise()
+}
+
+// noise returns the noise o says, what it leaves out as
+// warp.DefaultNoise has it.
+func (o *noiseOptions) noise() (warp.Noise, error) {
+	n := warp.DefaultNoise
 	if o.First != nil {
 		n.First = *o.First
 	}

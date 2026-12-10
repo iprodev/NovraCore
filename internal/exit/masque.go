@@ -119,8 +119,10 @@ type masqueOptions struct {
 	// Addresses are this device's addresses inside the tunnel.
 	Addresses []string `json:"addresses"`
 	// SNI is the server name sent in the handshake (default: the one
-	// WARP's client sends).
-	SNI string `json:"sni"`
+	// WARP's client sends); NoSNI sends none, for where the name is what
+	// a censor filters by.
+	SNI   string `json:"sni"`
+	NoSNI bool   `json:"no_sni"`
 	// Pins are keys the endpoint may present besides the ones built in,
 	// each the SHA-256 of a SubjectPublicKeyInfo in hex. Registration
 	// gives the key of the endpoints of the day.
@@ -138,6 +140,31 @@ type masqueOptions struct {
 	// ClientHello is cut as tlsfrag.Default says when the stage below is
 	// the network itself, and not through a tunnel.
 	Fragment json.RawMessage `json:"fragment"`
+	// Noise, for the tunnel over HTTP/3, is datagrams sent to the
+	// endpoint before QUIC's first packet, shaped as WireGuard's noise
+	// is (warp.Noise), so that a censor that judges a flow by its first
+	// datagram does not see QUIC first. None unless it is given; over a
+	// tunnel none is sent.
+	Noise *noiseOptions `json:"noise"`
+}
+
+// MASQUEFragment returns how the "fragment" option of the tunnel over
+// HTTP/2 cuts its ClientHello straight over the network, or nil for not
+// at all.
+func MASQUEFragment(raw json.RawMessage) (*tlsfrag.Fragment, error) {
+	return fragmentOf(raw, carrier.DirectName)
+}
+
+// MASQUENoise returns the noise the options of the tunnel over HTTP/3 say
+// goes before QUIC straight over the network: none unless they give some.
+func MASQUENoise(options json.RawMessage) (warp.Noise, error) {
+	var o struct {
+		Noise *noiseOptions `json:"noise"`
+	}
+	if err := json.Unmarshal(options, &o); err != nil || o.Noise == nil {
+		return warp.Noise{}, err
+	}
+	return o.Noise.noise()
 }
 
 // fragmentOf returns how options say a ClientHello is cut over the stage
@@ -229,6 +256,9 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			return nil, fmt.Errorf("exit %s: stage below (%T) carries no streams", name, below)
 		}
 		m.transient = masque.TransientH2
+		if opts.Noise != nil {
+			return nil, fmt.Errorf("%w: exit %s: noise: only the tunnel over HTTP/3 sends datagrams of its own to go before", transport.ErrBadOptions, name)
+		}
 		fragment, err := fragmentOf(opts.Fragment, below.Name())
 		if err != nil {
 			return nil, fmt.Errorf("%w: exit %s: fragment: %v", transport.ErrBadOptions, name, err)
@@ -256,9 +286,21 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			return nil, fmt.Errorf("exit %s: stage below (%T) carries no datagrams", name, below)
 		}
 		m.transient = masque.Transient
+		var noise warp.Noise
+		if opts.Noise != nil && below.Name() == carrier.DirectName {
+			n, err := opts.Noise.noise()
+			if err != nil {
+				return nil, fmt.Errorf("%w: exit %s: noise: %v", transport.ErrBadOptions, name, err)
+			}
+			noise = n
+		}
 		m.dial = func(ctx context.Context) (masqueTunnel, error) {
 			link, err := dialer.DialPacket(ctx, m.endpoint)
 			if err != nil {
+				return nil, err
+			}
+			if err := noise.Send(ctx, func(b []byte) error { _, err := link.WriteTo(b, nil); return err }); err != nil {
+				link.Close()
 				return nil, err
 			}
 			t, err := masque.Open(ctx, link, m.config)
@@ -321,7 +363,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 	}
 	m.endpoint, m.addresses, m.resolvers = endpoint, addresses, resolvers
 	m.log, m.net, m.device = log, stack, account
-	m.config = masque.Config{Key: key, ServerName: opts.SNI, Pins: pins, Assigned: m.assigned, Logger: log}
+	m.config = masque.Config{Key: key, ServerName: opts.SNI, NoServerName: opts.NoSNI, Pins: pins, Assigned: m.assigned, Logger: log}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 
 	// The first tunnel is opened here, so that one that cannot be opened
