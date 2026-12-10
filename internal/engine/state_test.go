@@ -3,8 +3,11 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 )
 
 var allStates = []State{
@@ -93,5 +96,30 @@ func TestNames(t *testing.T) {
 	}
 	if got := State(200).String(); got != "state(200)" {
 		t.Errorf("unknown state String() = %q", got)
+	}
+}
+
+// What the app reads of a user's account, and of a refusal, by name.
+func TestTheAccountAsTheAppReadsIt(t *testing.T) {
+	st := Status{
+		State: StateFailed, StateName: "failed", Refusal: "used_up",
+		Account: &Account{
+			Name: "hemn", Up: 1, Down: 2, Quota: 50e9,
+			Expires: time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC),
+			Checked: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"refusal":"used_up"`, `"account":{"name":"hemn","up":1,"down":2,"quota":50000000000,"expires":"2027-02-01T00:00:00Z","checked":"2026-12-10T12:00:00Z"}`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s\ndoes not hold %s", b, want)
+		}
+	}
+	b, _ = json.Marshal(Status{StateName: "idle", Account: &Account{Name: "a"}})
+	if strings.Contains(string(b), "quota") || strings.Contains(string(b), "expires") || strings.Contains(string(b), "refusal") {
+		t.Errorf("what has nothing to say is not left out: %s", b)
 	}
 }

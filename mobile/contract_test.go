@@ -112,6 +112,10 @@ func TestWhatTheAppReads(t *testing.T) {
 	chains[0], chains[1] = chains[1], chains[0]
 	ask("profiles.put", "profiles.put", map[string]any{"profile": again, "replace": true})
 	ask("profiles.list, reordered", "profiles.list", nil)
+	// And one of them turned off, the same way.
+	chains[0].(map[string]any)["off"] = true
+	ask("profiles.put, a way off", "profiles.put", map[string]any{"profile": again, "replace": true})
+	ask("profiles.list, a way off", "profiles.list", nil)
 	ask("profiles.delete, reordered", "profiles.delete", map[string]any{"id": "home-2"})
 	changed := settings()
 	changed.ConnectOnStart = "home"

@@ -532,8 +532,11 @@ func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
 // Summary returns what a profile is called and made of.
 func Summary(p config.Profile) ProfileSummary {
 	out := ProfileSummary{ID: p.ID, Name: p.Name}
-	for _, c := range p.Chains {
+	for i, c := range p.Chains {
 		out.Chains = append(out.Chains, c.Stages())
+		if c.Off {
+			out.Off = append(out.Off, i)
+		}
 	}
 	return out
 }

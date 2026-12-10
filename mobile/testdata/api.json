@@ -175,6 +175,27 @@
       "name": "Home"
     }
   ],
+  "profiles.list, a way off": [
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home",
+      "name": "Home"
+    },
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home-2",
+      "name": "Home",
+      "off": [
+        0
+      ]
+    }
+  ],
   "profiles.list, none": [],
   "profiles.list, reordered": [
     {
@@ -195,6 +216,10 @@
     }
   ],
   "profiles.put": {
+    "id": "home-2",
+    "name": "Home"
+  },
+  "profiles.put, a way off": {
     "id": "home-2",
     "name": "Home"
   },

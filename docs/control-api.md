@@ -45,7 +45,7 @@ an engine for the methods that only need the store.
 | `engine.disconnect` | none | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
-| `profiles.list` | none | an array of `{id, name, chains}`; `chains` are the stage names of each chain, top down, with no options and so no keys |
+| `profiles.list` | none | an array of `{id, name, chains, off}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains` |
 | `profiles.get` | `id` | the profile, keys and all |
 | `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order. A chain with `"off": true` is kept and not tried; turning a chain off or on is not a change of order, and a profile with every chain off is refused (code 4) |
 | `profiles.delete` | `id` | `{}`; what is connected stays connected |

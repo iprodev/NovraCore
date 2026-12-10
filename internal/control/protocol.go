@@ -139,6 +139,8 @@ type ProfileSummary struct {
 	ID     string   `json:"id"`
 	Name   string   `json:"name"`
 	Chains []string `json:"chains"`
+	// Off lists the chains turned off, by their place in Chains.
+	Off []int `json:"off,omitempty"`
 }
 
 // IDParams name a profile.
