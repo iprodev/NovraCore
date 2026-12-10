@@ -462,9 +462,14 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 	return nil, &Error{Code: CodeNoMethod, Message: fmt.Sprintf("there is no method %q", method)}
 }
 
+// maxKept is how many resolvers a chain is left with once what searches
+// found was put into it, unless it came with more.
+const maxKept = 24
+
 // keepFound puts the resolvers a search found into a chain of a stored
-// profile, before the chain's own. A profile whose chain was changed since
-// the search began, or that was removed, is left as it is.
+// profile, before the chain's own, at most maxKept in all, and carries
+// what was remembered of the chain over to it. A profile whose chain was
+// changed since the search began, or that was removed, is left as it is.
 func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
 	id := searched.ID
 	p, err := s.Store.Profile(id)
@@ -475,7 +480,23 @@ func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
 	if err != nil {
 		return
 	}
-	c, err := discover.WithResolvers(p.Chains[chain], discover.Merge(found, t.Resolvers))
+	old := p.Chains[chain].Digest()
+	resolvers := discover.Merge(found, t.Resolvers)
+	if len(resolvers) > maxKept {
+		// The resolvers searches put in before go, the oldest first;
+		// those the profile came with stay.
+		before := s.Store.FoundAnywhere(id, old)
+		now := map[string]bool{}
+		for _, r := range found {
+			now[r] = true
+		}
+		for k := len(resolvers) - 1; k >= 0 && len(resolvers) > maxKept; k-- {
+			if before[resolvers[k]] && !now[resolvers[k]] {
+				resolvers = append(resolvers[:k], resolvers[k+1:]...)
+			}
+		}
+	}
+	c, err := discover.WithResolvers(p.Chains[chain], resolvers)
 	if err != nil {
 		return
 	}
@@ -483,6 +504,10 @@ func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
 	if err := s.Store.PutProfile(p, true); err != nil {
 		s.logger().Warn("the resolvers found could not be put into the profile", "profile", id, "err", err)
 		return
+	}
+	// What was remembered of the chain goes with it.
+	if err := s.Store.RenameChain(id, old, c.Digest()); err != nil {
+		s.logger().Debug("what was remembered of the chain could not be carried over", "profile", id, "err", err)
 	}
 	s.logger().Info("the resolvers found were put into the profile", "profile", id, "chain", chain, "found", len(found))
 }

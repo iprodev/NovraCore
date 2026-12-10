@@ -419,6 +419,58 @@ func (s *Store) RememberFound(profile, network, chain string, resolvers []string
 	return s.writeMemory(m)
 }
 
+// FoundAnywhere returns the resolvers searches found for a chain of a
+// profile, on any network.
+func (s *Store) FoundAnywhere(profile, chain string) map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]bool{}
+	p := s.readMemory().Profiles[profile]
+	if p == nil {
+		return out
+	}
+	for _, r := range p.Networks {
+		if f := r.Found[chain]; f != nil {
+			for _, resolver := range f.Resolvers {
+				out[resolver] = true
+			}
+		}
+	}
+	return out
+}
+
+// RenameChain carries what is remembered of a chain of a profile, named
+// by the digest old, over to the chain changed into the one named new:
+// which connected, anywhere and on each network, and what searches found
+// for it, as resolvers or WARP's ways ("wg " and "mq " before the digest).
+func (s *Store) RenameChain(profile, old, new string) error {
+	if old == new {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	p := m.Profiles[profile]
+	if p == nil {
+		return nil
+	}
+	if p.Last == old {
+		p.Last = new
+	}
+	for _, r := range p.Networks {
+		if r.Chain == old {
+			r.Chain = new
+		}
+		for _, prefix := range []string{"", "wg ", "mq "} {
+			if f, ok := r.Found[prefix+old]; ok {
+				delete(r.Found, prefix+old)
+				r.Found[prefix+new] = f
+			}
+		}
+	}
+	return s.writeMemory(m)
+}
+
 // Remember notes that a chain of a profile connected on a network.
 func (s *Store) Remember(profile, network, chain string) error {
 	s.mu.Lock()

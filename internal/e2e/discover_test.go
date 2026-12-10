@@ -167,6 +167,13 @@ func TestTheEngineFindsResolvers(t *testing.T) {
 	if len(tun.Resolvers) != 2 || tun.Resolvers[0] != working {
 		t.Errorf("the profile's resolvers after the search: %v", tun.Resolvers)
 	}
+	// What was remembered of the chain went over to it as it now is.
+	if got := st.Recall(p.ID, "192.0.2.0/24"); got != kept.Chains[0].Digest() {
+		t.Errorf("remembered as connected there: %q, not the chain as it now is", got)
+	}
+	if got := st.RecallFound(p.ID, "192.0.2.0/24", kept.Chains[0].Digest()); len(got) != 1 || got[0] != working {
+		t.Errorf("remembered as found there: %v", got)
+	}
 	// A profile that does not run over DNS has nothing to search for.
 	warp := p
 	warp.ID, warp.Chains = "other", warp.Chains[:0]
