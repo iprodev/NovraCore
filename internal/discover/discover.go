@@ -50,6 +50,8 @@ type Tunnel struct {
 	Fingerprint carrier.Fingerprint
 	// Resolvers are the chain's own.
 	Resolvers []string
+	// TLS is how the chain's carrier reaches TLS and HTTPS resolvers.
+	TLS carrier.Options
 }
 
 // wireOptions are the options of a DNS wire stage that matter to a search.
@@ -96,7 +98,11 @@ func TunnelOf(c config.Chain) (Tunnel, error) {
 	if err != nil {
 		return Tunnel{}, err
 	}
-	return Tunnel{Zone: zone, Wire: wire, Stealth: w.Stealth, Record: record, Fingerprint: fingerprint, Resolvers: co.Resolvers}, nil
+	tlsOptions, err := carrier.TLSOptions(c.Carrier.Options)
+	if err != nil {
+		return Tunnel{}, fmt.Errorf("discover: the carrier: %w", err)
+	}
+	return Tunnel{Zone: zone, Wire: wire, Stealth: w.Stealth, Record: record, Fingerprint: fingerprint, Resolvers: co.Resolvers, TLS: tlsOptions}, nil
 }
 
 func orEmpty(raw json.RawMessage) json.RawMessage {
@@ -284,7 +290,7 @@ func Reaches(ctx context.Context, t Tunnel, resolvers []string, timeout time.Dur
 func (t Tunnel) scanOptions(timeout time.Duration, concurrency int, reachOnly bool) scan.Options {
 	return scan.Options{
 		Zone: t.Zone, Profile: t.Wire, Stealth: t.Stealth, Record: t.Record, Fingerprint: t.Fingerprint,
-		Timeout: timeout, Concurrency: concurrency, ReachOnly: reachOnly,
+		Timeout: timeout, Concurrency: concurrency, ReachOnly: reachOnly, TLS: t.TLS,
 	}
 }
 

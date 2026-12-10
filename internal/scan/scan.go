@@ -60,6 +60,10 @@ type Options struct {
 	// ReachOnly stops after the first probe: whether the resolver
 	// reaches the tunnel's server at all.
 	ReachOnly bool
+	// TLS is how TLS and HTTPS resolvers are reached, as the tunnel's
+	// carrier reaches them (its ClientHello in pieces, its pins, ECH);
+	// Fingerprint, if set, is the client imitated.
+	TLS carrier.Options
 }
 
 // Result is what a scan learned about one resolver.
@@ -139,7 +143,11 @@ func Scan(ctx context.Context, resolvers []carrier.Endpoint, opts Options, repor
 
 func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 	res := Result{Resolver: r}
-	client := carrier.NewClient(r, carrier.Options{Fingerprint: opts.Fingerprint})
+	tlsOptions := opts.TLS
+	if opts.Fingerprint != "" {
+		tlsOptions.Fingerprint = opts.Fingerprint
+	}
+	client := carrier.NewClient(r, tlsOptions)
 	defer client.Close()
 	exchange := func(query []byte) ([]byte, time.Duration, error) {
 		pctx, cancel := context.WithTimeout(ctx, opts.Timeout)

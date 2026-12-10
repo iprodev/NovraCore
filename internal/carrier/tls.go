@@ -4,11 +4,17 @@ package carrier
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 
 	utls "github.com/refraction-networking/utls"
+
+	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
 // Fingerprint names the TLS client whose handshake is imitated on
@@ -63,14 +69,33 @@ func (o Options) dialTLS(ctx context.Context, e Endpoint, protocols []string) (n
 	if err != nil {
 		return nil, "", err
 	}
+	if o.Fragment != nil && o.Dial == nil {
+		if tcp, ok := raw.(*net.TCPConn); ok {
+			tcp.SetNoDelay(true)
+		}
+		raw = tlsfrag.Client(raw, *o.Fragment)
+	}
+	name := e.serverName()
+	ech := o.ECH[strings.ToLower(name)]
+	// With pins, the certificate is checked here: one an authority signed
+	// for the name passes, and so does one with a pinned key.
+	skip, verify := false, (func([][]byte, [][]*x509.Certificate) error)(nil)
+	if len(o.Pins) > 0 {
+		skip, verify = true, o.verifyPinned(name)
+	}
 
 	if fingerprint == FingerprintGo {
 		if protocols == nil {
 			protocols = browserProtocols
 		}
-		conn := tls.Client(raw, &tls.Config{
-			ServerName: e.serverName(), RootCAs: o.Roots, NextProtos: protocols, MinVersion: tls.VersionTLS12,
-		})
+		cfg := &tls.Config{
+			ServerName: name, RootCAs: o.Roots, NextProtos: protocols, MinVersion: tls.VersionTLS12,
+			InsecureSkipVerify: skip, VerifyPeerCertificate: verify,
+		}
+		if ech != nil {
+			cfg.EncryptedClientHelloConfigList, cfg.MinVersion = ech, tls.VersionTLS13
+		}
+		conn := tls.Client(raw, cfg)
 		if err := conn.HandshakeContext(ctx); err != nil {
 			raw.Close()
 			return nil, "", err
@@ -91,7 +116,11 @@ func (o Options) dialTLS(ctx context.Context, e Endpoint, protocols []string) (n
 			}
 		}
 	}
-	conn := utls.UClient(raw, &utls.Config{ServerName: e.serverName(), RootCAs: o.Roots}, utls.HelloCustom)
+	cfg := &utls.Config{ServerName: name, RootCAs: o.Roots, InsecureSkipVerify: skip, VerifyPeerCertificate: verify}
+	if ech != nil {
+		cfg.EncryptedClientHelloConfigList, cfg.MinVersion = ech, utls.VersionTLS13
+	}
+	conn := utls.UClient(raw, cfg, utls.HelloCustom)
 	if err := conn.ApplyPreset(&spec); err != nil {
 		raw.Close()
 		return nil, "", err
@@ -101,4 +130,37 @@ func (o Options) dialTLS(ctx context.Context, e Endpoint, protocols []string) (n
 		return nil, "", err
 	}
 	return conn, conn.ConnectionState().NegotiatedProtocol, nil
+}
+
+// verifyPinned returns a check of a resolver's certificates for when pins
+// are given: a leaf whose key is pinned passes; any other must be signed
+// for name by an authority among the roots, as without pins.
+func (o Options) verifyPinned(name string) func([][]byte, [][]*x509.Certificate) error {
+	return func(raw [][]byte, _ [][]*x509.Certificate) error {
+		if len(raw) == 0 {
+			return errors.New("carrier: the resolver presented no certificate")
+		}
+		certs := make([]*x509.Certificate, len(raw))
+		for i, der := range raw {
+			c, err := x509.ParseCertificate(der)
+			if err != nil {
+				return err
+			}
+			certs[i] = c
+		}
+		pin := sha256.Sum256(certs[0].RawSubjectPublicKeyInfo)
+		for _, p := range o.Pins {
+			if p == pin {
+				return nil
+			}
+		}
+		intermediates := x509.NewCertPool()
+		for _, c := range certs[1:] {
+			intermediates.AddCert(c)
+		}
+		if _, err := certs[0].Verify(x509.VerifyOptions{Roots: o.Roots, Intermediates: intermediates, DNSName: name}); err != nil {
+			return fmt.Errorf("carrier: the resolver's key (%x) is not pinned, and %w", pin, err)
+		}
+		return nil
+	}
 }

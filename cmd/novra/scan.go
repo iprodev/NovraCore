@@ -23,6 +23,7 @@ import (
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/scan"
 	"github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
 // systemResolvers returns the resolvers of the network the device is on;
@@ -69,6 +70,7 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		profile     config.Profile
 		zone        dnswire.Zone
 		wire        dnswire.Profile
+		tlsOptions  = carrier.Options{Fragment: &tlsfrag.Default}
 		fingerprint = *fingerprintArg
 		stealth     = *stealthArg
 		record      = *recordArg
@@ -92,6 +94,9 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		if fingerprint == "" {
 			// Probe the way the tunnel will connect.
 			fingerprint = carrierFingerprintOf(profile)
+		}
+		if tlsOptions, err = carrierTLSOf(profile); err != nil {
+			return err
 		}
 	case *zoneArg != "":
 		if *top > 0 {
@@ -148,7 +153,7 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 
 	var usable []scan.Result
-	scan.Scan(ctx, targets, scan.Options{Zone: zone, Profile: wire, Timeout: *timeout, Concurrency: *concurrency, Fingerprint: tlsFingerprint, Stealth: stealth, Record: answers},
+	scan.Scan(ctx, targets, scan.Options{Zone: zone, Profile: wire, Timeout: *timeout, Concurrency: *concurrency, Fingerprint: tlsFingerprint, Stealth: stealth, Record: answers, TLS: tlsOptions},
 		func(r scan.Result) {
 			switch {
 			case r.Usable():
@@ -233,6 +238,17 @@ func carrierFingerprintOf(p config.Profile) string {
 		}
 	}
 	return ""
+}
+
+// carrierTLSOf returns how the first DNS carrier of p reaches TLS and
+// HTTPS resolvers: its ClientHello in pieces, its pins and ECH.
+func carrierTLSOf(p config.Profile) (carrier.Options, error) {
+	for _, c := range p.Chains {
+		if c.Carrier.Type == carrier.DNSName {
+			return carrier.TLSOptions(c.Carrier.Options)
+		}
+	}
+	return carrier.Options{Fragment: &tlsfrag.Default}, nil
 }
 
 func wireForProtocol(protocol string) (dnswire.Profile, error) {

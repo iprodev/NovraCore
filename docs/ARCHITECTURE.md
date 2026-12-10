@@ -373,7 +373,22 @@ Implemented:
   RFC 8484 asks, no `User-Agent`, and no proxy taken from the environment. A
   connection that went quiet for 10 s is checked with a ping.
 - **Certificates** are verified against the resolver's name, or its IP address
-  when it has no name, with the system's root certificates.
+  when it has no name, with the system's root certificates. For a resolver of
+  one's own (implemented, `carrier.TLSOptions`): `"ca"` adds authorities in
+  PEM to the system's, and `"pins"` (SHA-256 of a SubjectPublicKeyInfo, in
+  hex) passes a resolver that presents a pinned key whatever signed it.
+- **The ClientHello in pieces** (implemented, `internal/tlsfrag`): to `tls://`
+  and `https://` resolvers it goes in TLS records of 8 to 64 bytes, the first
+  ending inside the resolver's name, written 5 to 20 ms apart, unless
+  `"fragment": false`; a censor that filters TLS by the name it reads from a
+  connection's first bytes (`cloudflare-dns.com`, `dns.google`) does not find
+  it. Scans and searches reach resolvers the same way.
+- **Encrypted ClientHello** (implemented): `"ech": {"<name>": "<base64
+  ECHConfigList>"}` makes the handshake with a resolver asked by that name
+  with ECH: in the clear is the configuration's public name, the name and
+  the rest of the ClientHello are inside. The configuration is what the
+  name's DNS HTTPS record gives (`dig TYPE65 <name>`, its `ech=`); Novra does
+  not look it up, which would ask the network's resolvers for the name.
 - **A browser's TLS handshake.** A censor that cannot read a TLS connection can
   still tell clients apart by the ClientHello, and Go's own is rare enough to
   be singled out. Connections to `tls://` and `https://` resolvers imitate
@@ -693,6 +708,12 @@ carries it (command 3, §8.1).
     API is reached the same way (in pieces first, and whole in the rest of
     the time if that fails). `"fragment": false` turns it off; through a
     tunnel nothing is cut. ECH is not there.
+- **Ways to the endpoint** (implemented): `"no_sni": true` sends no server
+  name (the endpoint is known by its key); over HTTP/3, `"noise"` sends
+  datagrams before QUIC's first packet as WireGuard's noise does (none unless
+  given); `"ech"` (an ECHConfigList in base64) makes the handshake with
+  Encrypted ClientHello, which WARP's endpoints are not known to take. The
+  engine searches these on its own (§9.2).
 - **`warp-wg`** (implemented). WireGuard (wireguard-go) in user space. It
   needs only datagrams to the peer from the stage below: a UDP socket over
   the `direct` carrier, or a stream through the relay exit, which makes WARP
@@ -820,6 +841,24 @@ remembered for the network once the chain has carried traffic. A search
 that finds nothing says so, and the chain is not built (it would wait for
 a handshake no endpoint gives, holding the device from the MASQUE chains);
 one chain is searched for at most once in ten minutes on a network.
+WireGuard's noise may begin with a real QUIC version 1 Initial packet for a
+common name (`"first": "quic"`, RFC 9001 protection; a QUIC server answers
+it), which the search tries first.
+
+The same for MASQUE (implemented, `discover.MASQUEOf`). Before a chain of
+WARP over MASQUE straight over the network is built, its endpoint is asked
+to present its key (4 s); a key made for the purpose is presented, so no
+device is needed or touched. If it does not, a search tries the endpoint
+with and without a server name, over HTTP/2 with the ClientHello in
+pieces, in pieces of 1 to 4 bytes, or whole, over HTTP/3 with no noise or
+a DNS, STUN or random datagram before QUIC, and then other endpoints in
+each way (over HTTP/3 the two hosts on every documented port and a sample
+of the ranges; over HTTP/2 the two hosts and a sample of 162.159.198.0/24
+and 162.159.199.0/24 on 443), for at most 30 s. The first that answers is
+used and remembered for the network once the chain carried traffic; where
+nothing answers, the chain is given up at once. A profile the app makes
+tries MASQUE first: where WireGuard is filtered, the device is then
+already on the key that works, and needs no API to move.
 
 ### 9.3 Ladder
 

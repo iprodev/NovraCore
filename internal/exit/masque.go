@@ -3,7 +3,6 @@
 package exit
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -123,6 +122,10 @@ type masqueOptions struct {
 	// a censor filters by.
 	SNI   string `json:"sni"`
 	NoSNI bool   `json:"no_sni"`
+	// ECH, if given, is an ECHConfigList in base64 to make the handshake
+	// with (Encrypted ClientHello). Whether WARP's endpoints take it is
+	// not known.
+	ECH string `json:"ech"`
 	// Pins are keys the endpoint may present besides the ones built in,
 	// each the SHA-256 of a SubjectPublicKeyInfo in hex. Registration
 	// gives the key of the endpoints of the day.
@@ -168,45 +171,14 @@ func MASQUENoise(options json.RawMessage) (warp.Noise, error) {
 }
 
 // fragmentOf returns how options say a ClientHello is cut over the stage
-// named below, or nil for not at all.
+// named below, or nil for not at all: in pieces over the network itself
+// unless they say otherwise, and not through a tunnel.
 func fragmentOf(raw json.RawMessage, below string) (*tlsfrag.Fragment, error) {
-	raw = bytes.TrimSpace(raw)
-	switch string(raw) {
-	case "", "null":
-		if below != carrier.DirectName {
-			return nil, nil
-		}
-		f := tlsfrag.Default
-		return &f, nil
-	case "false":
-		return nil, nil
-	case "true":
-		f := tlsfrag.Default
-		return &f, nil
+	var def *tlsfrag.Fragment
+	if below == carrier.DirectName {
+		def = &tlsfrag.Default
 	}
-	var o struct {
-		Size    []int `json:"size"`
-		DelayMS []int `json:"delay_ms"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&o); err != nil {
-		return nil, errors.New("want false, true, or {\"size\": [least, most], \"delay_ms\": [least, most]}")
-	}
-	f := tlsfrag.Default
-	if o.Size != nil {
-		if len(o.Size) != 2 {
-			return nil, errors.New("size: want the least and the most, in bytes")
-		}
-		f.MinSize, f.MaxSize = o.Size[0], o.Size[1]
-	}
-	if o.DelayMS != nil {
-		if len(o.DelayMS) != 2 {
-			return nil, errors.New("delay_ms: want the least and the most")
-		}
-		f.MinDelay, f.MaxDelay = time.Duration(o.DelayMS[0])*time.Millisecond, time.Duration(o.DelayMS[1])*time.Millisecond
-	}
-	return &f, f.Validate()
+	return tlsfrag.Parse(raw, def)
 }
 
 // masqueTunnel is an open tunnel, over either HTTP.
@@ -363,7 +335,13 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 	}
 	m.endpoint, m.addresses, m.resolvers = endpoint, addresses, resolvers
 	m.log, m.net, m.device = log, stack, account
-	m.config = masque.Config{Key: key, ServerName: opts.SNI, NoServerName: opts.NoSNI, Pins: pins, Assigned: m.assigned, Logger: log}
+	var ech []byte
+	if opts.ECH != "" {
+		if ech, err = base64.StdEncoding.DecodeString(opts.ECH); err != nil || len(ech) < 4 {
+			return nil, bad("ech: want an ECHConfigList in base64")
+		}
+	}
+	m.config = masque.Config{Key: key, ServerName: opts.SNI, NoServerName: opts.NoSNI, ECH: ech, Pins: pins, Assigned: m.assigned, Logger: log}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 
 	// The first tunnel is opened here, so that one that cannot be opened

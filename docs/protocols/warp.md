@@ -441,6 +441,12 @@ the first ending inside the name, written 5 to 20 ms apart. It gets past a
 stand-in censor that reads the name from a connection's first bytes. Not
 yet tried from Iran.
 
+Since core v0.24.0 the engine also searches on its own (architecture §9.2):
+for MASQUE, with and without a server name, the ClientHello in pieces of
+other sizes or whole, noise before QUIC, and other endpoints; for
+WireGuard, a real QUIC Initial packet as the first noise datagram. And the
+app makes WARP profiles with MASQUE first.
+
 ## Not yet
 
 - **MASQUE to an endpoint's IPv6 address** (enrolment takes the IPv4 one),
@@ -448,8 +454,8 @@ yet tried from Iran.
 - **Making the handshakes harder to tell.** The TLS handshake of the MASQUE
   exits is Go's, with the server name WARP's client sends unless `sni` says
   otherwise. Over HTTP/2, and to the API, the ClientHello goes in pieces
-  (below); ECH, a browser's handshake and a search for a server name the
-  network lets by are not there, nor anything of the kind for QUIC.
-  WireGuard's noise does not yet imitate a QUIC Initial packet, which a
-  third-party scanner suggests trying first.
+  (below); with no server name, noise before QUIC, and ECH (given a
+  configuration) are there. A browser's handshake is not, nor a search for
+  another server name the network lets by (no list of such names is known
+  to work).
 - **WARP+ licences and Zero Trust** teams.

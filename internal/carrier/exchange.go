@@ -16,6 +16,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/sockmark"
+	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
 const (
@@ -57,6 +58,21 @@ type Options struct {
 	// Dial, if set, makes the streams to TCP, TLS and HTTPS resolvers,
 	// for example through a tunnel. Nil means from this device.
 	Dial func(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
+	// Fragment, if set, cuts the ClientHello to TLS and HTTPS resolvers
+	// into pieces (internal/tlsfrag), where they are reached from this
+	// device: a censor that reads the name a resolver is asked by from
+	// the first bytes of a connection does not find it.
+	Fragment *tlsfrag.Fragment
+	// Pins are keys, each the SHA-256 of a SubjectPublicKeyInfo, that a
+	// TLS or HTTPS resolver may present in place of a certificate an
+	// authority signed for its name: for resolvers of one's own, with a
+	// certificate of their own making.
+	Pins [][32]byte
+	// ECH holds ECH configurations (an ECHConfigList each, as a DNS HTTPS
+	// record gives it) by the name a resolver is asked by. A resolver
+	// that has one is asked with Encrypted ClientHello: what is seen in
+	// the clear is the configuration's public name, not the resolver's.
+	ECH map[string][]byte
 }
 
 // dial opens a stream to a resolver.

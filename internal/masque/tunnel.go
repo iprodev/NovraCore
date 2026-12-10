@@ -125,6 +125,10 @@ type Config struct {
 	// NoServerName asks for no name at all: the handshake has no server
 	// name in it for a censor to read. The endpoint is known by its key.
 	NoServerName bool
+	// ECH, if set, is an ECHConfigList: the handshake is made with
+	// Encrypted ClientHello, the name inside, the configuration's public
+	// name outside. Whether WARP's endpoints take it is not known.
+	ECH []byte
 	// Pins are the keys the endpoint may present. Its certificate is
 	// signed by no authority; the key is all there is to check.
 	Pins []Pin
@@ -219,9 +223,15 @@ func clientTLS(cfg Config, alpn string) (*tls.Config, *error, error) {
 		return nil, nil, err
 	}
 	untrusted := new(error)
+	var minVersion uint16
+	if cfg.ECH != nil {
+		minVersion = tls.VersionTLS13
+	}
 	return &tls.Config{
-		ServerName: name,
-		NextProtos: []string{alpn},
+		MinVersion:                     minVersion,
+		EncryptedClientHelloConfigList: cfg.ECH,
+		ServerName:                     name,
+		NextProtos:                     []string{alpn},
 		// The certificate is presented whatever the endpoint says it
 		// accepts: it has no issuer for the endpoint to name.
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {

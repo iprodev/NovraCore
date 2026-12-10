@@ -13,9 +13,11 @@
 package tlsfrag
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -202,4 +204,47 @@ func Dialer(dial func(ctx context.Context) (net.Conn, error), f Fragment) func(c
 		}
 		return Client(conn, f), nil
 	}
+}
+
+// Parse reads how options say a ClientHello is cut: false for not at all
+// (nil), true for Default, {"size": [least, most], "delay_ms": [least,
+// most]} for Default with those, and nothing (empty or null) for def.
+func Parse(raw json.RawMessage, def *Fragment) (*Fragment, error) {
+	raw = bytes.TrimSpace(raw)
+	switch string(raw) {
+	case "", "null":
+		if def == nil {
+			return nil, nil
+		}
+		f := *def
+		return &f, nil
+	case "false":
+		return nil, nil
+	case "true":
+		f := Default
+		return &f, nil
+	}
+	var o struct {
+		Size    []int `json:"size"`
+		DelayMS []int `json:"delay_ms"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&o); err != nil {
+		return nil, errors.New(`want false, true, or {"size": [least, most], "delay_ms": [least, most]}`)
+	}
+	f := Default
+	if o.Size != nil {
+		if len(o.Size) != 2 {
+			return nil, errors.New("size: want the least and the most, in bytes")
+		}
+		f.MinSize, f.MaxSize = o.Size[0], o.Size[1]
+	}
+	if o.DelayMS != nil {
+		if len(o.DelayMS) != 2 {
+			return nil, errors.New("delay_ms: want the least and the most")
+		}
+		f.MinDelay, f.MaxDelay = time.Duration(o.DelayMS[0])*time.Millisecond, time.Duration(o.DelayMS[1])*time.Millisecond
+	}
+	return &f, f.Validate()
 }
