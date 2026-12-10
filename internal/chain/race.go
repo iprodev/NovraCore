@@ -167,6 +167,14 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 			for _, name := range holdsOf(o.at) {
 				held[name]--
 			}
+			if o.err == nil && ctx.Err() != nil {
+				// Built as the race was called off: select chose this
+				// outcome over the end of ctx, which was there as well.
+				// A race called off comes to nothing.
+				o.ch.Close()
+				over(running)
+				return Result{Index: -1, Failures: failed(order, failures), Done: done}
+			}
 			if o.err == nil {
 				cancel() // the others
 				over(running)
