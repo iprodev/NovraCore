@@ -815,7 +815,13 @@ again with the fastest endpoint. Details and what is not known are in
   noise, and counts an endpoint only if its response verifies.
 - **MASQUE** (over HTTP/3). It starts the QUIC handshake with a key made for
   the purpose and counts an endpoint that presents a pinned key; the device
-  is not involved. Before `-set` writes an endpoint into the link, it opens
+  is not involved. WARP's endpoints have been seen to present a key that was
+  not known before, behind an address where others present a known one. A
+  chain whose endpoint does so is still built: its exit asks the API,
+  changing nothing, which key the endpoints present to the device, takes it
+  if the API names it (only otherwise moving the device to MASQUE, whose
+  answer names it too), and the engine keeps the key for the profile once
+  the chain connected, so that the next connection needs no API. Before `-set` writes an endpoint into the link, it opens
   a tunnel through it and asks a question through the tunnel, as connecting
   would.
 
@@ -865,7 +871,9 @@ of the ranges; over HTTP/2 the two hosts and a sample of 162.159.198.0/24
 and 162.159.199.0/24 on 443), for at most 30 s. Pieces of 1 to 4 bytes go
 only as far as the end of the server name, and the rest in one record: a
 whole ClientHello (about 1.5 kB from Go) in such pieces would take over ten
-seconds, more than a probe waits. The first that answers is used and
+seconds, more than a probe waits. A search goes on for 1.5 s after the
+first answer (the first asked of those that answer, not the nearest), and
+the way that answered fastest is used and
 remembered for the network once the chain carried traffic; where nothing
 answers, the chain is given up at once, and as for WireGuard, given up in
 the rounds of the next ten minutes as soon as its endpoint does not answer.

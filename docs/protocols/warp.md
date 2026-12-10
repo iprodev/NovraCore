@@ -459,6 +459,22 @@ on MASQUE after a search for which it was moved found nothing). The other
 chain over MASQUE is searched for at the same time, and a phone names a
 mobile network by its operator, whose addresses change.
 
+The first connection from inside Iran (Novra v0.23.0, 2026-12-10): HTTP/3
+answered in no way tried in 7 s; the search over HTTP/2, run at the same
+time, found 162.159.199.243:443 in a second, with the server name and the
+ClientHello whole, so it is the default addresses (162.159.198.1 and .2)
+that are blocked there, not the name. That endpoint presented a key not
+known before (SHA-256 of its SubjectPublicKeyInfo
+`4c9b9a0b422a3054399a8450dcaf685e72345498dd1de816d7507113914d1c9d`) where
+the probe had seen a known one; the device was moved to MASQUE, the API's
+answer named the key, and the tunnel connected 3 s later. The user found it
+very slow. Core v0.26.0: the key the API names is kept for the profile,
+and asked for without moving the device; and a search takes the way that
+answers fastest within 1.5 s of the first answer, not the first. The key
+is not built in: a log line is no proof of whose it is. Why it was slow is
+not known yet: on a path of 200 ms with no loss, the tunnel over HTTP/2
+here gave 75 to 86 % of one plain TCP connection.
+
 ## Not yet
 
 - **MASQUE to an endpoint's IPv6 address** (enrolment takes the IPv4 one),

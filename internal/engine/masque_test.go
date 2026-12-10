@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -226,13 +227,16 @@ func TestMASQUEIsFound(t *testing.T) {
 				t.Fatalf("not connected: %s\n%s", s.Error, logged.String())
 			}
 			t.Logf("connected in %v", time.Since(began).Round(time.Millisecond))
+			// The way that answered fastest: over HTTP/2 with no server
+			// name, over HTTP/3 with noise before QUIC, with or without a
+			// name.
 			text := logged.String()
-			want := `how="with no server name`
+			want := regexp.MustCompile(`how="with no server name`)
 			if !h2 {
-				want = `how="with the server name, after`
+				want = regexp.MustCompile(`how="with (the|no) server name, after`)
 			}
-			if !strings.Contains(text, "looking for a way that does") || !strings.Contains(text, want) {
-				t.Errorf("the log does not say %q:\n%s", want, text)
+			if !strings.Contains(text, "looking for a way that does") || !want.MatchString(text) {
+				t.Errorf("the log does not say %s:\n%s", want, text)
 			}
 			found := st.RecallFound("warp", "net-1", "mq "+p.Chains[0].Digest())
 			if len(found) != 1 || !strings.Contains(found[0], endpoint) {

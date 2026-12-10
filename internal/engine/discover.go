@@ -599,7 +599,7 @@ func (e *Engine) searchAhead(ahead context.Context, s *session, i int, network s
 			case ahead.Err() != nil:
 				e.searches.abandon(rkey, rec)
 			case ok:
-				e.log.Info("found a way to WARP over MASQUE for the chain that comes later", "chain", j, "over", over, "endpoint", found.Endpoint.String(), "how", found.Describe(m.H2))
+				e.log.Info("found a way to WARP over MASQUE for the chain that comes later", "chain", j, "over", over, "endpoint", found.Endpoint.String(), "how", found.Describe(m.H2), "rtt", found.RTT.Round(time.Millisecond).String())
 				e.searches.end(rec, found.Strings(m.H2), false)
 			default:
 				e.log.Info("no way to WARP over MASQUE was found for the chain that comes later either", "chain", j, "over", over)

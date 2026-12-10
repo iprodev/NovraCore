@@ -166,8 +166,8 @@ func (m MASQUE) ways() []MASQUEWay {
 // the chain's own endpoint in each of the other ways, then the candidates
 // in the chain's way and then in each of the others. The probes are
 // started in that order, warp.ProbeInterval apart, each given timeout;
-// the first answer ends the search. It reports false when none came
-// before ctx ended.
+// Settle after the first answer the search ends, with the way that
+// answered the fastest. It reports false when none came before ctx ended.
 func (m MASQUE) FindMASQUE(ctx context.Context, candidates []netip.AddrPort, timeout time.Duration) (MASQUEWay, bool) {
 	ways := m.ways()
 	var probes []MASQUEWay
@@ -185,14 +185,47 @@ func (m MASQUE) FindMASQUE(ctx context.Context, candidates []netip.AddrPort, tim
 		}
 	}
 
+	return fastest(ctx, probes, func(ctx context.Context, w MASQUEWay) (MASQUEWay, bool) {
+		rtt, err := m.probe(ctx, w, timeout)
+		w.RTT = rtt
+		return w, err == nil
+	}, func(w MASQUEWay) time.Duration { return w.RTT })
+}
+
+// Settle is how long a search goes on after the first answer, for a
+// faster one: the first to answer is the first asked of those that
+// answer, not the nearest.
+var Settle = 1500 * time.Millisecond
+
+// fastest asks probes one after another, warp.ProbeInterval apart, each
+// with probe, until ctx ends or Settle after the first answer, and returns
+// the answer whose rtt is shortest; false when none answered.
+func fastest[T any](ctx context.Context, probes []T, probe func(context.Context, T) (T, bool), rtt func(T) time.Duration) (T, bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	answers := make(chan MASQUEWay, 1)
+	var (
+		mu    sync.Mutex
+		best  T
+		found bool
+		first = make(chan struct{})
+		once  sync.Once
+	)
+	go func() {
+		select {
+		case <-first:
+			select {
+			case <-time.After(Settle):
+			case <-ctx.Done():
+			}
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	var wg sync.WaitGroup
 	tick := time.NewTicker(warp.ProbeInterval)
 	defer tick.Stop()
 start:
-	for i, w := range probes {
+	for i, p := range probes {
 		if i > 0 {
 			select {
 			case <-tick.C:
@@ -201,25 +234,24 @@ start:
 			}
 		}
 		wg.Add(1)
-		go func(w MASQUEWay) {
+		go func(p T) {
 			defer wg.Done()
-			if rtt, err := m.probe(ctx, w, timeout); err == nil {
-				w.RTT = rtt
-				select {
-				case answers <- w:
-					cancel()
-				default:
-				}
+			got, ok := probe(ctx, p)
+			if !ok {
+				return
 			}
-		}(w)
+			mu.Lock()
+			if !found || rtt(got) < rtt(best) {
+				best, found = got, true
+			}
+			mu.Unlock()
+			once.Do(func() { close(first) })
+		}(p)
 	}
 	wg.Wait()
-	select {
-	case w := <-answers:
-		return w, true
-	default:
-		return MASQUEWay{}, false
-	}
+	mu.Lock()
+	defer mu.Unlock()
+	return best, found
 }
 
 // Strings writes a way as a memory keeps it: the options it changes, as

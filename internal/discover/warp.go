@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -179,8 +178,8 @@ type FoundWireGuard struct {
 // candidates with the chain's noise and then with each of the others. The
 // probes are started in that order, warp.ProbeInterval apart (each newer
 // than the last, as a responder insists), each given timeout to be
-// answered; the first answer ends the search. It reports false when none
-// came before ctx ended.
+// answered; Settle after the first answer the search ends, with the answer
+// that came the fastest. It reports false when none came before ctx ended.
 func (w WireGuard) FindWireGuard(ctx context.Context, candidates []netip.AddrPort, timeout time.Duration) (FoundWireGuard, bool) {
 	noises := []warp.Noise{w.Noise}
 	for _, n := range Noises() {
@@ -204,44 +203,19 @@ func (w WireGuard) FindWireGuard(ctx context.Context, candidates []netip.AddrPor
 		}
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	answers := make(chan FoundWireGuard, 1)
-	var wg sync.WaitGroup
-	tick := time.NewTicker(warp.ProbeInterval)
-	defer tick.Stop()
-start:
+	found := make([]FoundWireGuard, len(probes))
 	for i, pr := range probes {
-		if i > 0 {
-			select {
-			case <-tick.C:
-			case <-ctx.Done():
-				break start
-			}
-		}
-		wg.Add(1)
-		go func(pr probe) {
-			defer wg.Done()
-			p := w.prober
-			p.Noise = pr.noise
-			pctx, stop := context.WithTimeout(ctx, timeout)
-			defer stop()
-			if rtt, err := p.Probe(pctx, pr.endpoint); err == nil {
-				select {
-				case answers <- FoundWireGuard{Endpoint: pr.endpoint, Noise: pr.noise, RTT: rtt}:
-					cancel()
-				default:
-				}
-			}
-		}(pr)
+		found[i] = FoundWireGuard{Endpoint: pr.endpoint, Noise: pr.noise}
 	}
-	wg.Wait()
-	select {
-	case f := <-answers:
-		return f, true
-	default:
-		return FoundWireGuard{}, false
-	}
+	return fastest(ctx, found, func(ctx context.Context, f FoundWireGuard) (FoundWireGuard, bool) {
+		p := w.prober
+		p.Noise = f.Noise
+		pctx, stop := context.WithTimeout(ctx, timeout)
+		defer stop()
+		rtt, err := p.Probe(pctx, f.Endpoint)
+		f.RTT = rtt
+		return f, err == nil
+	}, func(f FoundWireGuard) time.Duration { return f.RTT })
 }
 
 // Strings writes what was found as a memory keeps it: the endpoint, and
