@@ -17,6 +17,7 @@ var Specs = []transport.Spec{
 	carrier.DirectSpec,
 	dnswire.StageSpec,
 	session.NoiseKCPSpec,
+	session.TLSSpec,
 	exit.RelaySpec,
 	exit.SOCKS5Spec,
 	exit.WarpWGSpec,

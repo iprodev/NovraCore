@@ -441,7 +441,23 @@ func statusCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "routing: %d reached directly, %d refused\n", status.Direct, status.Blocked)
 		}
 	}
+	if a := status.Account; a != nil {
+		fmt.Fprintln(stdout, accountLine(*a))
+	}
 	return nil
+}
+
+// accountLine says what the server says of the user's account.
+func accountLine(a engine.Account) string {
+	used := a.Up + a.Down
+	line := fmt.Sprintf("account: %s, %s used", a.Name, quotaText(used))
+	if a.Quota > 0 {
+		line += fmt.Sprintf(" of %s (%s left)", quotaText(a.Quota), quotaText(max(a.Quota-used, 0)))
+	}
+	if !a.Expires.IsZero() {
+		line += ", until " + a.Expires.Local().Format("2006-01-02 15:04")
+	}
+	return line
 }
 
 // routeCmd says what the routing rules of the settings make of
@@ -711,6 +727,22 @@ func logLine(raw json.RawMessage) string {
 }
 
 // bytesText says a number of bytes the way people do.
+// quotaText says an amount as servers give quotas: in powers of 1000, so
+// that a quota of 50GB reads as 50 GB.
+func quotaText(n int64) string {
+	switch {
+	case n >= 1e12:
+		return fmt.Sprintf("%.2f TB", float64(n)/1e12)
+	case n >= 1e9:
+		return fmt.Sprintf("%.2f GB", float64(n)/1e9)
+	case n >= 1e6:
+		return fmt.Sprintf("%.1f MB", float64(n)/1e6)
+	case n >= 1e3:
+		return fmt.Sprintf("%.1f kB", float64(n)/1e3)
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
 func bytesText(n uint64) string {
 	switch {
 	case n >= 1<<30:

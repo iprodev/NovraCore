@@ -142,3 +142,18 @@ func TestChainDigest(t *testing.T) {
 		t.Errorf("digests %q %q %q %q", a, b, c, d)
 	}
 }
+
+// A profile may have ways turned off, but not all of them.
+func TestWaysTurnedOff(t *testing.T) {
+	p := Profile{Schema: SchemaVersion, ID: "p", Name: "p", Chains: []Chain{
+		{Exit: Stage{Type: "relay"}, Carrier: Stage{Type: "direct"}, Off: true},
+		{Exit: Stage{Type: "socks5"}, Carrier: Stage{Type: "direct"}},
+	}}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("one way off: %v", err)
+	}
+	p.Chains[1].Off = true
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "turned off") {
+		t.Errorf("every way off: %v", err)
+	}
+}

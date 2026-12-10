@@ -44,6 +44,8 @@ type Chain struct {
 	Session *Stage  `json:"session,omitempty"`
 	Wire    *Stage  `json:"wire,omitempty"`
 	Carrier Stage   `json:"carrier"`
+	// Off is a way the user turned off: it is kept, and not tried.
+	Off bool `json:"off,omitempty"`
 }
 
 // Stage is one stage's configuration: its registered type name plus the
@@ -114,10 +116,17 @@ func (p *Profile) Validate() error {
 	if len(p.Chains) == 0 {
 		return fmt.Errorf("%w: no chains", ErrInvalid)
 	}
+	on := 0
 	for i, c := range p.Chains {
 		if err := c.validate(); err != nil {
 			return fmt.Errorf("%w: chain %d: %v", ErrInvalid, i, err)
 		}
+		if !c.Off {
+			on++
+		}
+	}
+	if on == 0 {
+		return fmt.Errorf("%w: every chain is turned off", ErrInvalid)
 	}
 	return nil
 }
@@ -167,8 +176,10 @@ func (c Chain) Stages() string {
 // Digest returns a short name for a chain that depends on nothing but its
 // configuration: the same chain has the same digest wherever it stands in
 // a profile, and a chain that was changed has another. It is what the
-// engine files its memory of a chain under.
+// engine files its memory of a chain under. Whether it is turned off is
+// not part of it.
 func (c Chain) Digest() string {
+	c.Off = false // the same way, on or off
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return ""

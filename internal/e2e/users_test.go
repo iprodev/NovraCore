@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/server"
+)
+
+// loopbackPort finds a port free on the loopback for both TCP and UDP.
+func loopbackPort(t *testing.T) int {
+	t.Helper()
+	for range 20 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+		ln.Close()
+		if err == nil {
+			pc.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return 0
+}
+
+// startUsersServer runs a server from a configuration file, with a TLS and
+// a DNS way in on the loopback, and returns it.
+func startUsersServer(t *testing.T, ctx context.Context, users ...server.User) *server.Server {
+	t.Helper()
+	dir := t.TempDir()
+	priv, _, _ := server.GenerateKey()
+	if err := os.WriteFile(filepath.Join(dir, "server.key"), []byte(server.FormatKey(priv)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tlsPort, dnsPort := loopbackPort(t), loopbackPort(t)
+	f := &server.File{
+		Exit: server.Exit{AllowPrivate: true},
+		Inbounds: []server.Inbound{
+			{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", tlsPort), Address: fmt.Sprintf("127.0.0.1:%d", tlsPort), Name: "novra.test"},
+			{Type: server.InboundDNS, Listen: fmt.Sprintf("127.0.0.1:%d", dnsPort), Zone: zone, Resolvers: []string{fmt.Sprintf("127.0.0.1:%d", dnsPort)}},
+		},
+		Users: users,
+		State: "state.json",
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := f.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(sctx) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Errorf("the server: %v", err)
+		}
+	})
+	time.Sleep(100 * time.Millisecond) // listening by then
+	return s
+}
+
+// A user's link has every way the server has; the engine connects over
+// one, and shows what the server says of the user's account.
+func TestTheEngineShowsTheAccount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	body := bytes.Repeat([]byte("a user's own traffic "), 4096)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(body) }))
+	defer origin.Close()
+
+	hemn, _ := server.NewUser("hemn")
+	hemn.Quota, hemn.Expires = 50e9, "2027-01-31"
+	s := startUsersServer(t, ctx, hemn)
+	link, err := s.UserLink("hemn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := engine.New(engine.Config{Registry: builtin.Registry()})
+	ectx, stop := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() { eng.Run(ectx); close(stopped) }()
+	defer func() { stop(); <-stopped }()
+
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen = "127.0.0.1:0"
+	settings.Health.Targets = []string{strings.TrimPrefix(origin.URL, "http://")}
+	settings.Discovery.Enabled = false
+	if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var st engine.Status
+	for {
+		st = eng.Status()
+		if st.State == engine.StateConnected && st.Account != nil {
+			break
+		}
+		if st.State == engine.StateFailed || ctx.Err() != nil {
+			t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st.Chain != "relay > tls > direct" {
+		t.Errorf("connected over %s, not the first way", st.Chain)
+	}
+	a := st.Account
+	if a.Name != "hemn" || a.Quota != 50e9 || !a.Expires.Equal(time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)) || a.Checked.IsZero() {
+		t.Errorf("the account: %+v", a)
+	}
+	if got := fetchThroughSOCKS5(t, ctx, st.SOCKS5, origin.URL); !bytes.Equal(got, body) {
+		t.Errorf("%d bytes of %d", len(got), len(body))
+	}
+	if err := eng.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := eng.Status(); st.Account != nil {
+		t.Errorf("the account outlived the connection: %+v", st.Account)
+	}
+}
+
+// A user the server turns away on every way is not tried again and again:
+// the engine stops, and says why.
+func TestARefusedUserIsNotTriedAgain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	zed, _ := server.NewUser("zed")
+	zed.Expires = "2020-01-01"
+	s := startUsersServer(t, ctx, zed)
+	link, _ := s.UserLink("zed")
+	p, _ := config.DecodeLink(link)
+
+	eng := engine.New(engine.Config{Registry: builtin.Registry()})
+	ectx, stop := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() { eng.Run(ectx); close(stopped) }()
+	defer func() { stop(); <-stopped }()
+
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen = "127.0.0.1:0"
+	settings.Discovery.Enabled = false
+	began := time.Now()
+	if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{KeepTrying: true}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		st := eng.Status()
+		if st.State == engine.StateFailed {
+			if st.Refusal != "expired" || !strings.Contains(st.Error, "time has run out") {
+				t.Errorf("failed with %q: %s", st.Refusal, st.Error)
+			}
+			t.Logf("given up after %v", time.Since(began).Round(time.Millisecond))
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("still %s: %s", st.StateName, st.Error)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

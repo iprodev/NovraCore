@@ -10,40 +10,35 @@ import (
 	"testing"
 )
 
-func handshake(t *testing.T, clientKey, serverPriv []byte, clientPrologue, serverPrologue string) (*Conn, *Conn, error, error) {
+type result struct {
+	c    *Conn
+	user []byte
+	err  error
+}
+
+// handshake runs dial as the client and Accept as the server over a pipe.
+func handshake(t *testing.T, serverPriv []byte, admit Admit, dial func(net.Conn) (*Conn, error)) (*Conn, result, error) {
 	t.Helper()
 	a, b := net.Pipe()
-	type result struct {
-		c   *Conn
-		err error
-	}
 	srv := make(chan result, 1)
 	go func() {
-		c, err := Server(b, serverPriv, serverPrologue)
+		c, user, err := Accept(b, serverPriv, admit)
 		if err != nil {
 			b.Close()
 		}
-		srv <- result{c, err}
+		srv <- result{c, user, err}
 	}()
-	cli, cerr := Client(a, clientKey, clientPrologue)
+	cli, cerr := dial(a)
 	if cerr != nil {
 		a.Close()
 	}
-	s := <-srv
-	return cli, s.c, cerr, s.err
+	return cli, <-srv, cerr
 }
 
-func TestHandshakeAndTraffic(t *testing.T) {
-	priv, pub, err := GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli, srv, cerr, serr := handshake(t, pub, priv, PrologueNovra, PrologueNovra)
-	if cerr != nil || serr != nil {
-		t.Fatalf("handshake: client %v, server %v", cerr, serr)
-	}
-	defer cli.Close()
+func everyone(user []byte) (Refusal, bool) { return Admitted, true }
 
+func traffic(t *testing.T, cli, srv *Conn) {
+	t.Helper()
 	big := bytes.Repeat([]byte("0123456789"), 2000) // several Noise messages
 	go func() {
 		cli.Write(big)
@@ -56,7 +51,6 @@ func TestHandshakeAndTraffic(t *testing.T) {
 	if !bytes.Equal(got[:len(big)], big) || string(got[len(big):]) != "end" {
 		t.Fatal("server received different bytes")
 	}
-
 	go srv.Write([]byte("reply"))
 	reply := make([]byte, 5)
 	if _, err := io.ReadFull(cli, reply); err != nil || string(reply) != "reply" {
@@ -64,15 +58,112 @@ func TestHandshakeAndTraffic(t *testing.T) {
 	}
 }
 
-func TestHandshakeFailsWithWrongKeyOrPrologue(t *testing.T) {
-	priv, _, _ := GenerateKey()
-	_, otherPub, _ := GenerateKey()
-	if _, _, cerr, serr := handshake(t, otherPub, priv, PrologueNovra, PrologueNovra); cerr == nil && serr == nil {
-		t.Error("handshake with the wrong server key succeeded")
+func TestWithoutAUserKey(t *testing.T) {
+	priv, pub, _ := GenerateKey()
+	var asked [][]byte
+	admit := func(user []byte) (Refusal, bool) { asked = append(asked, user); return Admitted, true }
+	cli, srv, cerr := handshake(t, priv, admit, func(c net.Conn) (*Conn, error) { return Client(c, pub) })
+	if cerr != nil || srv.err != nil {
+		t.Fatalf("handshake: client %v, server %v", cerr, srv.err)
 	}
-	pub, _ := PublicKey(priv)
-	if _, _, cerr, serr := handshake(t, pub, priv, PrologueDnstt, PrologueNovra); cerr == nil && serr == nil {
-		t.Error("handshake with mismatched prologues succeeded")
+	defer cli.Close()
+	if srv.user != nil || len(asked) != 1 || asked[0] != nil {
+		t.Fatalf("a client without a key was taken for %x (asked about %x)", srv.user, asked)
+	}
+	traffic(t, cli, srv.c)
+}
+
+func TestWithAUserKey(t *testing.T) {
+	priv, pub, _ := GenerateKey()
+	userPriv, userPub, _ := GenerateKey()
+	cli, srv, cerr := handshake(t, priv, everyone, func(c net.Conn) (*Conn, error) { return ClientUser(c, pub, userPriv) })
+	if cerr != nil || srv.err != nil {
+		t.Fatalf("handshake: client %v, server %v", cerr, srv.err)
+	}
+	defer cli.Close()
+	if !bytes.Equal(srv.user, userPub) {
+		t.Fatalf("the server saw the user as %x, want %x", srv.user, userPub)
+	}
+	traffic(t, cli, srv.c)
+}
+
+func TestWhoIsTurnedAway(t *testing.T) {
+	priv, pub, _ := GenerateKey()
+	userPriv, userPub, _ := GenerateKey()
+	_, otherPub, _ := GenerateKey()
+	only := func(want []byte, reason Refusal) Admit {
+		return func(user []byte) (Refusal, bool) {
+			if user == nil || !bytes.Equal(user, want) {
+				return Admitted, false
+			}
+			return reason, true
+		}
+	}
+	asUser := func(server []byte) func(net.Conn) (*Conn, error) {
+		return func(c net.Conn) (*Conn, error) { return ClientUser(c, server, userPriv) }
+	}
+
+	// A user the server knows but does not let in is told why.
+	for _, r := range []Refusal{Expired, UsedUp, Disabled} {
+		_, srv, cerr := handshake(t, priv, only(userPub, r), asUser(pub))
+		var refused *RefusedError
+		if !errors.As(cerr, &refused) || refused.Reason != r {
+			t.Errorf("%v: client got %v", r, cerr)
+		}
+		if !errors.As(srv.err, &refused) || refused.Reason != r || !bytes.Equal(srv.user, userPub) {
+			t.Errorf("%v: server got %v for %x", r, srv.err, srv.user)
+		}
+	}
+
+	// A user it does not know, a client without a key where none is let
+	// in, and a client with another server's key hear nothing.
+	cases := []struct {
+		name  string
+		admit Admit
+		dial  func(net.Conn) (*Conn, error)
+	}{
+		{"unknown user", only(otherPub, Admitted), asUser(pub)},
+		{"no key", only(userPub, Admitted), func(c net.Conn) (*Conn, error) { return Client(c, pub) }},
+		{"no key, refused", func([]byte) (Refusal, bool) { return Disabled, true }, func(c net.Conn) (*Conn, error) { return Client(c, pub) }},
+		{"another server's key", everyone, asUser(otherPub)},
+		{"another server's key, no user", everyone, func(c net.Conn) (*Conn, error) { return Client(c, otherPub) }},
+	}
+	for _, c := range cases {
+		_, srv, cerr := handshake(t, priv, c.admit, c.dial)
+		if cerr == nil || !errors.Is(srv.err, ErrNotHandshake) {
+			t.Errorf("%s: client %v, server %v", c.name, cerr, srv.err)
+		}
+		var refused *RefusedError
+		if errors.As(cerr, &refused) {
+			t.Errorf("%s: the client was told %v", c.name, refused)
+		}
+	}
+}
+
+// countingReader counts what is read through it.
+type countingReader struct {
+	io.ReadWriteCloser
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.ReadWriteCloser.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestSomethingElseIsTurnedAwayAtOnce(t *testing.T) {
+	priv, _, _ := GenerateKey()
+	for _, first := range []string{"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", "\x00\x10short"} {
+		a, b := net.Pipe()
+		go func() { a.Write([]byte(first)) }()
+		r := &countingReader{ReadWriteCloser: b}
+		_, _, err := Accept(r, priv, everyone)
+		if !errors.Is(err, ErrNotHandshake) || r.n != 2 {
+			t.Errorf("%q: %v after reading %d bytes", first[:4], err, r.n)
+		}
+		a.Close()
+		b.Close()
 	}
 }
 

@@ -150,7 +150,6 @@ func TestEndToEnd(t *testing.T) {
 	)
 	cases := []struct {
 		name      string
-		protocol  string
 		mode      string
 		exit      string
 		resolvers int
@@ -159,27 +158,27 @@ func TestEndToEnd(t *testing.T) {
 		wire    map[string]any
 	}{
 		// Novra's own format, the server relays.
-		{"native relay", "novra", server.ModeRelay, "relay", lossyUDP, nil, nil},
-		// dnstt-style deployment: the server pipes every stream to a
-		// SOCKS5 proxy, and the client speaks SOCKS5 through the tunnel.
-		{"dnstt pipe to socks5", "dnstt", server.ModePipe, "socks5", lossyUDP, nil, nil},
+		{"native relay", server.ModeRelay, "relay", lossyUDP, nil, nil},
+		// The server pipes every stream to a SOCKS5 proxy, and the
+		// client speaks SOCKS5 through the tunnel.
+		{"pipe to socks5", server.ModePipe, "socks5", lossyUDP, nil, nil},
 		// One of the two resolvers never answers; the pool sets it aside.
-		{"native relay with a dead resolver", "novra", server.ModeRelay, "relay", withDeadUDP, nil, nil},
+		{"native relay with a dead resolver", server.ModeRelay, "relay", withDeadUDP, nil, nil},
 		// Every query on a few TCP connections.
-		{"native relay over TCP", "novra", server.ModeRelay, "relay", overTCP, nil, nil},
-		{"dnstt pipe to socks5 over TCP", "dnstt", server.ModePipe, "socks5", overTCP, nil, nil},
+		{"native relay over TCP", server.ModeRelay, "relay", overTCP, nil, nil},
+		{"pipe to socks5 over TCP", server.ModePipe, "socks5", overTCP, nil, nil},
 		// Resolvers of both kinds share the work.
-		{"native relay over UDP and TCP", "novra", server.ModeRelay, "relay", mixed, nil, nil},
+		{"native relay over UDP and TCP", server.ModeRelay, "relay", mixed, nil, nil},
 		// Cover lookups mixed in, and no resolver sent more than 150
 		// queries a second.
-		{"native relay with cover traffic and a rate limit", "novra", server.ModeRelay, "relay", lossyUDP,
+		{"native relay with cover traffic and a rate limit", server.ModeRelay, "relay", lossyUDP,
 			map[string]any{"rate_limit": 150, "cover": map[string]any{"every_ms": 50}}, nil},
 		// Short, irregular query names; the server is not told.
-		{"native relay in stealth", "novra", server.ModeRelay, "relay", lossyUDP, nil, map[string]any{"stealth": true}},
-		{"dnstt pipe to socks5 in stealth", "dnstt", server.ModePipe, "socks5", overTCP, nil, map[string]any{"stealth": true}},
+		{"native relay in stealth", server.ModeRelay, "relay", lossyUDP, nil, map[string]any{"stealth": true}},
+		{"pipe to socks5 in stealth", server.ModePipe, "socks5", overTCP, nil, map[string]any{"stealth": true}},
 		// Answers as IPv6 addresses instead of text.
-		{"native relay, answers in AAAA", "novra", server.ModeRelay, "relay", lossyUDP, nil, map[string]any{"record": "aaaa"}},
-		{"dnstt pipe to socks5, AAAA and stealth", "dnstt", server.ModePipe, "socks5", overTCP, nil,
+		{"native relay, answers in AAAA", server.ModeRelay, "relay", lossyUDP, nil, map[string]any{"record": "aaaa"}},
+		{"pipe to socks5, AAAA and stealth", server.ModePipe, "socks5", overTCP, nil,
 			map[string]any{"record": "aaaa", "stealth": true}},
 	}
 	for _, tc := range cases {
@@ -191,7 +190,7 @@ func TestEndToEnd(t *testing.T) {
 			if tc.mode == server.ModePipe {
 				upstream = startSOCKS5(t, ctx)
 			}
-			udp, tcp, pub := startServer(t, ctx, tc.protocol, tc.mode, upstream)
+			udp, tcp, pub := startServer(t, ctx, tc.mode, upstream)
 			lossy := newImpairedPath(t, udp, 0.05, 30*time.Millisecond).String()
 			var resolvers []string
 			switch tc.resolvers {
@@ -207,7 +206,7 @@ func TestEndToEnd(t *testing.T) {
 
 			// Go through a share link, as a real client would.
 			p, err := server.ClientProfile(server.LinkOptions{
-				Zone: zone, PublicKey: pub, Protocol: tc.protocol, Exit: tc.exit,
+				Zone: zone, PublicKey: pub, Exit: tc.exit,
 				Resolvers: resolvers,
 			})
 			if err != nil {
@@ -356,7 +355,7 @@ func silentResolver(t *testing.T) string {
 
 // startServer runs a server on UDP and TCP and returns both addresses and
 // its public key.
-func startServer(t *testing.T, ctx context.Context, protocol, mode, upstream string) (*net.UDPAddr, *net.TCPAddr, []byte) {
+func startServer(t *testing.T, ctx context.Context, mode, upstream string) (*net.UDPAddr, *net.TCPAddr, []byte) {
 	t.Helper()
 	priv, pub, err := noise.GenerateKey()
 	if err != nil {
@@ -374,7 +373,7 @@ func startServer(t *testing.T, ctx context.Context, protocol, mode, upstream str
 	done := make(chan error, 1)
 	go func() {
 		done <- server.Serve(sctx, server.Config{
-			Zone: zone, PrivateKey: priv, Protocol: protocol, Mode: mode, Upstream: upstream,
+			Zone: zone, PrivateKey: priv, Mode: mode, Upstream: upstream,
 			Policy: relay.Policy{AllowPrivate: true}, // the test origin is on loopback
 		}, conn, ln)
 	}()
@@ -460,11 +459,11 @@ func TestDatagramsEndToEnd(t *testing.T) {
 		}
 	}()
 
-	build := func(protocol, mode, exit, upstream string) *chain.Chain {
-		udp, _, pub := startServer(t, ctx, protocol, mode, upstream)
+	build := func(mode, exit, upstream string) *chain.Chain {
+		udp, _, pub := startServer(t, ctx, mode, upstream)
 		lossy := newImpairedPath(t, udp, 0.05, 30*time.Millisecond).String()
 		p, err := server.ClientProfile(server.LinkOptions{
-			Zone: zone, PublicKey: pub, Protocol: protocol, Exit: exit, Resolvers: []string{lossy},
+			Zone: zone, PublicKey: pub, Exit: exit, Resolvers: []string{lossy},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -477,7 +476,7 @@ func TestDatagramsEndToEnd(t *testing.T) {
 		return ch
 	}
 
-	ch := build("novra", server.ModeRelay, "relay", "")
+	ch := build(server.ModeRelay, "relay", "")
 	packets, ok := ch.PacketDialer()
 	if !ok {
 		t.Fatal("a chain ending in the relay exit carries no datagrams")
@@ -503,7 +502,7 @@ func TestDatagramsEndToEnd(t *testing.T) {
 	t.Logf("20 datagrams there and back in %v", time.Since(start).Round(time.Millisecond))
 
 	// The SOCKS5 exit, whose far end is some SOCKS5 proxy, carries none.
-	if _, ok := build("dnstt", server.ModePipe, "socks5", startSOCKS5(t, ctx)).PacketDialer(); ok {
+	if _, ok := build(server.ModePipe, "socks5", startSOCKS5(t, ctx)).PacketDialer(); ok {
 		t.Error("a chain ending in the socks5 exit claims to carry datagrams")
 	}
 }
@@ -520,7 +519,7 @@ func TestWireGuardThroughTheTunnel(t *testing.T) {
 	reserved := [3]byte{7, 8, 9}
 	peer := testpeer.StartWireGuard(t, public, reserved)
 
-	udp, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	udp, _, pub := startServer(t, ctx, server.ModeRelay, "")
 	lossy := newImpairedPath(t, udp, 0.05, 30*time.Millisecond).String()
 	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{lossy}})
 	if err != nil {
@@ -587,7 +586,7 @@ func TestMASQUEThroughTheTunnel(t *testing.T) {
 	}
 	peer := testpeer.StartMASQUE(t, &key.PublicKey)
 
-	udp, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	udp, _, pub := startServer(t, ctx, server.ModeRelay, "")
 	lossy := newImpairedPath(t, udp, 0.05, 30*time.Millisecond).String()
 	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{lossy}})
 	if err != nil {
@@ -654,7 +653,7 @@ func TestMASQUEOverHTTP2ThroughTheTunnel(t *testing.T) {
 	}
 	peer := testpeer.StartMASQUE(t, &key.PublicKey)
 
-	udp, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	udp, _, pub := startServer(t, ctx, server.ModeRelay, "")
 	lossy := newImpairedPath(t, udp, 0.05, 30*time.Millisecond).String()
 	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{lossy}})
 	if err != nil {
@@ -741,7 +740,7 @@ func TestOneDeviceThroughTheTunnel(t *testing.T) {
 		},
 	}
 
-	udp, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	udp, _, pub := startServer(t, ctx, server.ModeRelay, "")
 	lossy := newImpairedPath(t, udp, 0.05, 30*time.Millisecond).String()
 	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{lossy}})
 	if err != nil {

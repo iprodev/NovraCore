@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package noise secures a byte stream with the Noise protocol
-// Noise_NK_25519_ChaChaPoly_BLAKE2s. The client knows the server's static
-// public key in advance, so only a client holding that key can complete a
-// handshake, and the server is authenticated.
+// Package noise secures a byte stream with the Noise protocol. The client
+// knows the server's static public key in advance, so only a client holding
+// that key can complete a handshake, and the server is authenticated.
+//
+// Two handshakes are spoken. A user's client proves its own key too:
+// Noise_IK_25519_ChaChaPoly_BLAKE2s with the prologue "novra/2", the
+// client's static key sent, encrypted, in the first message, so that the
+// server knows which user it is before it answers. Links made before users
+// existed carry no user key and speak Noise_NK_25519_ChaChaPoly_BLAKE2s
+// with the prologue "novra/1". The server tells the two apart by the length
+// of the first message.
 //
 // Every Noise message travels with a two-byte big-endian length prefix.
-// With the dnstt prologue the framing is identical to dnstt's, so Novra can
-// talk to stock dnstt servers.
 package noise
 
 import (
@@ -29,12 +34,63 @@ const KeySize = 32
 
 // Prologues bind a handshake to a protocol; both ends must use the same one.
 const (
+	// PrologueNovra is the handshake without a user key (NK).
 	PrologueNovra = "novra/1"
-	PrologueDnstt = "dnstt 2020-04-13"
+	// PrologueUsers is the handshake with the user's key (IK).
+	PrologueUsers = "novra/2"
 )
 
+// The lengths of a first message. NK's is an ephemeral key and the tag of
+// an empty payload; IK's adds the client's static key and its tag. A first
+// message carries no payload today; up to maxFirstPayload bytes are let in
+// for what may come.
+const (
+	firstNK         = 32 + 16
+	firstIK         = 32 + 48 + 16
+	maxFirstPayload = 160
+)
+
+// Refusal is what a server answers a user it knows but does not let in, in
+// the first byte of its handshake message's payload. Admitted (0) lets the
+// user in.
+type Refusal byte
+
+// Refusals.
+const (
+	Admitted Refusal = 0
+	Expired  Refusal = 1 // the user's time has run out
+	UsedUp   Refusal = 2 // the traffic the user was given is used up
+	Disabled Refusal = 3 // the user has been turned off
+)
+
+func (r Refusal) String() string {
+	switch r {
+	case Admitted:
+		return "admitted"
+	case Expired:
+		return "this user's time has run out"
+	case UsedUp:
+		return "the traffic this user was given is used up"
+	case Disabled:
+		return "this user has been turned off"
+	}
+	return fmt.Sprintf("refused for a reason this version does not know (%d)", byte(r))
+}
+
+// RefusedError is returned to a client that the server knew and turned
+// away.
+type RefusedError struct{ Reason Refusal }
+
+func (e *RefusedError) Error() string { return "noise: the server refused: " + e.Reason.String() }
+
+// ErrNotHandshake is returned by Accept when what arrived is not a
+// handshake the server takes: something else entirely, a handshake made
+// for another key, or one from a user it does not know. Nothing has been
+// sent back.
+var ErrNotHandshake = errors.New("noise: not a handshake for this server")
+
 // maxPlaintext is the largest plaintext per Noise message. Messages are
-// limited to 65535 bytes; dnstt uses this same chunk size.
+// limited to 65535 bytes.
 const maxPlaintext = 4096
 
 var cipherSuite = noise.NewCipherSuite(noise.DH25519, noise.CipherChaChaPoly, noise.HashBLAKE2s)
@@ -84,8 +140,9 @@ type Conn struct {
 	wmu sync.Mutex
 }
 
-// Client runs the initiator side of the handshake over rw.
-func Client(rw io.ReadWriteCloser, serverPublic []byte, prologue string) (*Conn, error) {
+// Client runs the initiator side of the handshake without a user key (NK)
+// over rw: the handshake of links made before users existed.
+func Client(rw io.ReadWriteCloser, serverPublic []byte) (*Conn, error) {
 	if len(serverPublic) != KeySize {
 		return nil, ErrBadKey
 	}
@@ -93,7 +150,7 @@ func Client(rw io.ReadWriteCloser, serverPublic []byte, prologue string) (*Conn,
 		CipherSuite: cipherSuite,
 		Pattern:     noise.HandshakeNK,
 		Initiator:   true,
-		Prologue:    []byte(prologue),
+		Prologue:    []byte(PrologueNovra),
 		PeerStatic:  serverPublic,
 	})
 	if err != nil {
@@ -120,41 +177,126 @@ func Client(rw io.ReadWriteCloser, serverPublic []byte, prologue string) (*Conn,
 	return &Conn{rw: rw, send: toServer, recv: toClient}, nil
 }
 
-// Server runs the responder side of the handshake over rw.
-func Server(rw io.ReadWriteCloser, private []byte, prologue string) (*Conn, error) {
-	public, err := PublicKey(private)
+// ClientUser runs the initiator side of the handshake with the user's key
+// (IK) over rw. A server that knows the user but does not let them in
+// answers with a *RefusedError.
+func ClientUser(rw io.ReadWriteCloser, serverPublic, userPrivate []byte) (*Conn, error) {
+	if len(serverPublic) != KeySize {
+		return nil, ErrBadKey
+	}
+	userPublic, err := PublicKey(userPrivate)
 	if err != nil {
 		return nil, err
 	}
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   cipherSuite,
-		Pattern:       noise.HandshakeNK,
-		Initiator:     false,
-		Prologue:      []byte(prologue),
-		StaticKeypair: noise.DHKey{Private: private, Public: public},
+		Pattern:       noise.HandshakeIK,
+		Initiator:     true,
+		Prologue:      []byte(PrologueUsers),
+		StaticKeypair: noise.DHKey{Private: userPrivate, Public: userPublic},
+		PeerStatic:    serverPublic,
 	})
 	if err != nil {
 		return nil, err
 	}
-	msg, err := readFrame(rw)
-	if err != nil {
-		return nil, err
-	}
-	payload, _, _, err := hs.ReadMessage(nil, msg)
-	if err != nil {
-		return nil, fmt.Errorf("noise: handshake: %w", err)
-	}
-	if len(payload) != 0 {
-		return nil, errors.New("noise: unexpected handshake payload")
-	}
-	msg, toServer, toClient, err := hs.WriteMessage(nil, nil)
+	msg, _, _, err := hs.WriteMessage(nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	if err := writeFrame(rw, msg); err != nil {
 		return nil, err
 	}
-	return &Conn{rw: rw, send: toClient, recv: toServer}, nil
+	msg, err = readFrame(rw)
+	if err != nil {
+		return nil, err
+	}
+	payload, toServer, toClient, err := hs.ReadMessage(nil, msg)
+	if err != nil {
+		return nil, fmt.Errorf("noise: handshake: %w", err)
+	}
+	if len(payload) == 0 {
+		return nil, errors.New("noise: the server's answer says nothing")
+	}
+	if r := Refusal(payload[0]); r != Admitted {
+		return nil, &RefusedError{Reason: r}
+	}
+	return &Conn{rw: rw, send: toServer, recv: toClient}, nil
+}
+
+// Admit decides whether a client may open a session. user is the client's
+// static public key, or nil for a client that has none (the handshake of
+// links made before users existed). known false means the server answers
+// nothing; known true with a refusal sends the refusal back.
+type Admit func(user []byte) (reason Refusal, known bool)
+
+// Accept runs the responder side of either handshake over rw and returns
+// the client's static public key, nil for a client without one. Before it
+// reads a whole first message it checks its length, so that a stream
+// carrying something else is turned away at once (with ErrNotHandshake)
+// rather than waited on.
+func Accept(rw io.ReadWriteCloser, private []byte, admit Admit) (*Conn, []byte, error) {
+	public, err := PublicKey(private)
+	if err != nil {
+		return nil, nil, err
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(rw, hdr[:]); err != nil {
+		return nil, nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	pattern, prologue := noise.HandshakeIK, PrologueUsers
+	switch {
+	case n == firstNK:
+		pattern, prologue = noise.HandshakeNK, PrologueNovra
+	case n >= firstIK && n <= firstIK+maxFirstPayload:
+	default:
+		return nil, nil, ErrNotHandshake
+	}
+	msg := make([]byte, n)
+	if _, err := io.ReadFull(rw, msg); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, nil, err
+	}
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   cipherSuite,
+		Pattern:       pattern,
+		Initiator:     false,
+		Prologue:      []byte(prologue),
+		StaticKeypair: noise.DHKey{Private: private, Public: public},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, _, _, err := hs.ReadMessage(nil, msg); err != nil {
+		return nil, nil, ErrNotHandshake
+	}
+	var user []byte
+	if pattern.Name == noise.HandshakeIK.Name {
+		user = hs.PeerStatic()
+	}
+	reason, known := admit(user)
+	if !known || (user == nil && reason != Admitted) {
+		// A client without a key learns nothing either way: the old
+		// handshake has no room for a reason.
+		return nil, user, ErrNotHandshake
+	}
+	var payload []byte
+	if user != nil {
+		payload = []byte{byte(reason)}
+	}
+	msg, toServer, toClient, err := hs.WriteMessage(nil, payload)
+	if err != nil {
+		return nil, user, err
+	}
+	if err := writeFrame(rw, msg); err != nil {
+		return nil, user, err
+	}
+	if reason != Admitted {
+		return nil, user, &RefusedError{Reason: reason}
+	}
+	return &Conn{rw: rw, send: toClient, recv: toServer}, user, nil
 }
 
 // Read returns decrypted bytes.

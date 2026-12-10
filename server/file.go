@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// DefaultFile is where a server's configuration is kept.
+const DefaultFile = "/etc/novra-server/config.json"
+
+// File is a server's configuration, as it is kept in a JSON file. People
+// write it, and the server writes it back when its users are changed
+// through the management API; what the users have used is kept apart, in
+// the state file.
+type File struct {
+	// KeyFile holds the server's private key, in hexadecimal; relative to
+	// the file's directory. Default "server.key".
+	KeyFile string `json:"key_file,omitempty"`
+	// Keyless lets in clients without a user key: links made before users
+	// existed. Their traffic is counted under the name "keyless".
+	Keyless bool `json:"keyless,omitempty"`
+	// Exit says what is done with each stream.
+	Exit Exit `json:"exit,omitzero"`
+	// Inbounds are the ways in, in the order links list them.
+	Inbounds []Inbound `json:"inbounds"`
+	Users    []User    `json:"users"`
+	// API is the management API; none if not given.
+	API *API `json:"api,omitempty"`
+	// State is the file where what each user has used is kept. Default
+	// "/var/lib/novra-server/state.json".
+	State string `json:"state,omitempty"`
+	// Log is how much to log: "debug", "info" (the default) or "warn".
+	Log string `json:"log,omitempty"`
+}
+
+// Exit says what a server does with each stream.
+type Exit struct {
+	// Mode is ModeRelay (the default) or ModePipe.
+	Mode string `json:"mode,omitempty"`
+	// Upstream is where every stream goes in pipe mode, as host:port.
+	Upstream string `json:"upstream,omitempty"`
+	// AllowPorts, if not empty, are the only ports a relay connects to.
+	AllowPorts []uint16 `json:"allow_ports,omitempty"`
+	// AllowPrivate lets a relay connect to private and loopback
+	// addresses: the server's own network.
+	AllowPrivate bool `json:"allow_private,omitempty"`
+}
+
+// The kinds of inbound.
+const (
+	InboundTLS = "tls"
+	InboundDNS = "dns"
+)
+
+// Certificates a TLS inbound can have.
+const (
+	CertSelf = "self" // made by the server and kept; links pin its key
+	CertACME = "acme" // from Let's Encrypt, for the inbound's name
+)
+
+// Inbound is one way in.
+type Inbound struct {
+	Type string `json:"type"`
+	// Listen is where to listen: ":443" for TLS and ":53" for DNS unless
+	// given.
+	Listen string `json:"listen,omitempty"`
+	// Disabled leaves the inbound out, of the server and of links.
+	Disabled bool `json:"disabled,omitempty"`
+
+	// For TLS. Address is where clients connect, as host or host:port
+	// (port 443 if not given); the inbound's name if not given. Name is
+	// the name clients ask for in the handshake and the certificate is
+	// for.
+	Address string `json:"address,omitempty"`
+	Name    string `json:"name,omitempty"`
+	// Certificate is CertSelf (the default), CertACME, or the file of a
+	// certificate chain in PEM, with its key in CertificateKey.
+	Certificate    string `json:"certificate,omitempty"`
+	CertificateKey string `json:"certificate_key,omitempty"`
+	// Decoy is the web server, as host:port, that gets every connection
+	// that is not a handshake of a user's; a page of the server's own if
+	// not given.
+	Decoy string `json:"decoy,omitempty"`
+	// Fingerprint is the browser whose handshake links tell clients to
+	// imitate (chrome by default).
+	Fingerprint string `json:"fingerprint,omitempty"`
+
+	// For DNS. Zone is the tunnel's zone; Resolvers are those links name
+	// (8.8.8.8 and 1.1.1.1 if none); Record is the record type answers
+	// come in, for links ("txt" or "aaaa"); Stealth asks clients for
+	// shorter, less regular names.
+	Zone      string   `json:"zone,omitempty"`
+	Resolvers []string `json:"resolvers,omitempty"`
+	Record    string   `json:"record,omitempty"`
+	Stealth   bool     `json:"stealth,omitempty"`
+}
+
+// User is one of a server's users.
+type User struct {
+	Name string `json:"name"`
+	// Key is the user's private key, in hexadecimal. The link carries it;
+	// the server keeps it so that it can give the link out again.
+	Key string `json:"key"`
+	// Quota is how much the user may move in all, up and down; none if 0.
+	Quota Bytes `json:"quota,omitempty"`
+	// Expires is when the user's access ends: a date (to the end of that
+	// day, UTC) or a time in RFC 3339; never if empty.
+	Expires  string `json:"expires,omitempty"`
+	Disabled bool   `json:"disabled,omitempty"`
+	Note     string `json:"note,omitempty"`
+}
+
+// API is the management API.
+type API struct {
+	// Listen is where it listens: on the loopback unless the operator
+	// means it to be reached from elsewhere.
+	Listen string `json:"listen"`
+	// Token is asked for as a bearer token.
+	Token string `json:"token"`
+}
+
+// KeylessName is the name the traffic of clients without keys is counted
+// under.
+const KeylessName = "keyless"
+
+// DefaultState is where what users have used is kept unless the file says
+// otherwise.
+const DefaultState = "/var/lib/novra-server/state.json"
+
+// Bytes is an amount of bytes. In JSON it is a number or a text with a
+// unit: "500MB", "50GB", "1.5TB" (powers of 1000) or "50GiB" (of 1024).
+type Bytes int64
+
+var units = []struct {
+	name string
+	n    float64
+}{
+	{"TIB", 1 << 40}, {"GIB", 1 << 30}, {"MIB", 1 << 20}, {"KIB", 1 << 10},
+	{"TB", 1e12}, {"GB", 1e9}, {"MB", 1e6}, {"KB", 1e3}, {"B", 1},
+}
+
+// ParseBytes reads an amount of bytes.
+func ParseBytes(s string) (Bytes, error) {
+	t := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), " ", ""))
+	mult := 1.0
+	for _, u := range units {
+		if strings.HasSuffix(t, u.name) {
+			t, mult = strings.TrimSuffix(t, u.name), u.n
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(t, 64)
+	if err != nil || f < 0 || math.IsInf(f, 0) || f*mult > math.MaxInt64 {
+		return 0, fmt.Errorf("%q is not an amount of bytes (write it as 50GB, for example)", s)
+	}
+	return Bytes(math.Round(f * mult)), nil
+}
+
+// String writes b with the largest unit of 1000 that divides it.
+func (b Bytes) String() string {
+	for _, u := range []struct {
+		name string
+		n    int64
+	}{{"TB", 1e12}, {"GB", 1e9}, {"MB", 1e6}, {"KB", 1e3}} {
+		if b != 0 && int64(b)%u.n == 0 {
+			return strconv.FormatInt(int64(b)/u.n, 10) + u.name
+		}
+	}
+	return strconv.FormatInt(int64(b), 10)
+}
+
+func (b Bytes) MarshalJSON() ([]byte, error) {
+	if s := b.String(); strings.IndexFunc(s, unicode.IsLetter) >= 0 {
+		return json.Marshal(s)
+	}
+	return []byte(strconv.FormatInt(int64(b), 10)), nil
+}
+
+func (b *Bytes) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		var n int64
+		if err := json.Unmarshal(data, &n); err != nil || n < 0 {
+			return fmt.Errorf("%s is not an amount of bytes", data)
+		}
+		*b = Bytes(n)
+		return nil
+	}
+	v, err := ParseBytes(s)
+	*b = v
+	return err
+}
+
+// ParseExpires reads when a user's access ends: a date, which means the
+// end of that day in UTC, or a time in RFC 3339. Empty is never (zero).
+func ParseExpires(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if d, err := time.Parse(time.DateOnly, s); err == nil {
+		return d.AddDate(0, 0, 1), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%q is neither a date (2027-01-31) nor a time in RFC 3339", s)
+	}
+	return t, nil
+}
+
+// expiresAfter returns the time days after the later of from and now, as
+// User.Expires holds it.
+func expiresAfter(from, now time.Time, days int) string {
+	if from.Before(now) {
+		from = now
+	}
+	return from.UTC().AddDate(0, 0, days).Truncate(time.Second).Format(time.RFC3339)
+}
+
+// ValidName reports whether a user's name can be used: 1 to 64 letters,
+// digits, ".", "_", "-" or "@", and not the name of keyless clients.
+func ValidName(name string) bool {
+	if name == "" || len(name) > 64 || name == KeylessName {
+		return false
+	}
+	for _, r := range name {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("._-@", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// NewUser makes a user with a new key.
+func NewUser(name string) (User, error) {
+	if !ValidName(name) {
+		return User{}, fmt.Errorf("%w: %q is not a name a user can have (letters, digits, . _ - @; at most 64)", ErrConfig, name)
+	}
+	priv, _, err := noise.GenerateKey()
+	if err != nil {
+		return User{}, err
+	}
+	return User{Name: name, Key: noise.FormatKey(priv)}, nil
+}
+
+// NewToken makes a token for the management API.
+func NewToken() string {
+	b := make([]byte, 24)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// ReadFile reads a configuration file and checks it.
+func ReadFile(path string) (*File, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := ParseFile(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return f, nil
+}
+
+// ParseFile reads a configuration and checks it.
+func ParseFile(b []byte) (*File, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var f File
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrConfig, err)
+	}
+	if err := f.Validate(); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// Marshal writes the configuration as the file holds it.
+func (f *File) Marshal() ([]byte, error) {
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// WriteFile writes the configuration to path in one step: a file written
+// beside it and renamed over it, with the mode and owner of the one it
+// replaces (0600 for a new one), so that a reader sees the old file or
+// the new one, never part of either.
+func (f *File) WriteFile(path string) error {
+	if err := f.Validate(); err != nil {
+		return err
+	}
+	b, err := f.Marshal()
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, b, 0o600)
+}
+
+// writeAtomic replaces path with b.
+func writeAtomic(path string, b []byte, mode os.FileMode) error {
+	uid, gid := -1, -1
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+		uid, gid = ownerOf(fi)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if uid >= 0 {
+		tmp.Chown(uid, gid) // where the writer may: as root
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+// Validate checks the configuration.
+func (f *File) Validate() error {
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("%w: %s", ErrConfig, fmt.Sprintf(format, a...))
+	}
+	switch f.Exit.Mode {
+	case "", ModeRelay:
+		if f.Exit.Upstream != "" {
+			return bad("exit: upstream is only used in pipe mode")
+		}
+	case ModePipe:
+		if _, err := transport.ParseAddress(f.Exit.Upstream); err != nil {
+			return bad("exit: pipe mode needs an upstream host:port: %v", err)
+		}
+	default:
+		return bad("exit: unknown mode %q", f.Exit.Mode)
+	}
+	switch f.Log {
+	case "", "debug", "info", "warn":
+	default:
+		return bad("log: %q is not debug, info or warn", f.Log)
+	}
+	listening := map[string]string{}
+	active := 0
+	for i, in := range f.Inbounds {
+		where := fmt.Sprintf("inbounds[%d] (%s)", i, in.Type)
+		if err := in.validate(); err != nil {
+			return bad("%s: %v", where, err)
+		}
+		if in.Disabled {
+			continue
+		}
+		active++
+		network := "tcp"
+		if in.Type == InboundDNS {
+			network = "udp+tcp"
+		}
+		key := network + " " + in.listen()
+		if other, ok := listening[key]; ok {
+			return bad("%s listens where %s does (%s)", where, other, in.listen())
+		}
+		listening[key] = where
+	}
+	if active == 0 {
+		return bad("no inbound: a server needs at least one way in")
+	}
+	names := map[string]bool{}
+	keys := map[string]string{}
+	for i, u := range f.Users {
+		where := fmt.Sprintf("users[%d]", i)
+		if !ValidName(u.Name) {
+			return bad("%s: %q is not a name a user can have (letters, digits, . _ - @; at most 64; not %q)", where, u.Name, KeylessName)
+		}
+		where = fmt.Sprintf("user %q", u.Name)
+		if names[u.Name] {
+			return bad("%s is there twice", where)
+		}
+		names[u.Name] = true
+		k, err := noise.ParseKey(u.Key)
+		if err != nil {
+			return bad("%s: key: %v", where, err)
+		}
+		pub, err := noise.PublicKey(k)
+		if err != nil {
+			return bad("%s: key: %v", where, err)
+		}
+		if other, ok := keys[string(pub)]; ok {
+			return bad("%s has the key of user %q", where, other)
+		}
+		keys[string(pub)] = u.Name
+		if u.Quota < 0 {
+			return bad("%s: quota below zero", where)
+		}
+		if _, err := ParseExpires(u.Expires); err != nil {
+			return bad("%s: expires: %v", where, err)
+		}
+	}
+	if f.API != nil {
+		if _, _, err := net.SplitHostPort(f.API.Listen); err != nil {
+			return bad("api: listen: %v", err)
+		}
+		if len(f.API.Token) < 16 {
+			return bad("api: the token must be at least 16 characters")
+		}
+	}
+	return nil
+}
+
+func (in Inbound) listen() string {
+	if in.Listen != "" {
+		return in.Listen
+	}
+	if in.Type == InboundDNS {
+		return ":53"
+	}
+	return ":443"
+}
+
+func (in Inbound) validate() error {
+	if in.Listen != "" {
+		if _, _, err := net.SplitHostPort(in.Listen); err != nil {
+			return fmt.Errorf("listen: %v", err)
+		}
+	}
+	switch in.Type {
+	case InboundTLS:
+		if in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth {
+			return errors.New("zone, resolvers, record and stealth are for DNS")
+		}
+		if in.Name == "" && in.Address == "" {
+			return errors.New("needs a name or an address that clients connect to")
+		}
+		if in.Name != "" && net.ParseIP(in.Name) != nil {
+			return errors.New("name is the name asked for in the handshake, not an address (put that in address)")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		switch in.Certificate {
+		case "", CertSelf:
+		case CertACME:
+			if in.Name == "" {
+				return errors.New("a certificate from Let's Encrypt needs the server's name")
+			}
+		default:
+			if in.CertificateKey == "" {
+				return errors.New("a certificate from a file needs certificate_key")
+			}
+		}
+		if in.Decoy != "" {
+			if _, err := transport.ParseAddress(in.Decoy); err != nil {
+				return fmt.Errorf("decoy: %v", err)
+			}
+		}
+		if _, err := carrier.ParseFingerprint(in.Fingerprint); err != nil {
+			return err
+		}
+	case InboundDNS:
+		if in.Address != "" || in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Decoy != "" || in.Fingerprint != "" {
+			return errors.New("address, name, certificate, decoy and fingerprint are for TLS")
+		}
+		if _, err := dnswire.ParseZone(in.Zone); err != nil {
+			return err
+		}
+		for _, r := range in.Resolvers {
+			if _, err := carrier.ParseResolver(r); err != nil {
+				return fmt.Errorf("resolvers: %v", err)
+			}
+		}
+		if _, err := dnswire.RecordByName(in.Record); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown type %q (want %s or %s)", in.Type, InboundTLS, InboundDNS)
+	}
+	return nil
+}
+
+// address is where clients reach a TLS inbound.
+func (in Inbound) address() (transport.Address, error) {
+	a := in.Address
+	if a == "" {
+		a = in.Name
+	}
+	if _, _, err := net.SplitHostPort(a); err != nil {
+		a = net.JoinHostPort(strings.Trim(a, "[]"), "443")
+	}
+	return transport.ParseAddress(a)
+}
+
+// resolve gives a path in the file relative to its directory.
+func resolve(dir, path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(dir, path)
+}
+
+// keyFile is the file of the server's key.
+func (f *File) keyFile(dir string) string {
+	if f.KeyFile == "" {
+		return filepath.Join(dir, "server.key")
+	}
+	return resolve(dir, f.KeyFile)
+}
+
+func (f *File) statePath(dir string) string {
+	if f.State == "" {
+		return DefaultState
+	}
+	return resolve(dir, f.State)
+}
+
+// User returns the user named name.
+func (f *File) User(name string) (User, bool) {
+	i := slices.IndexFunc(f.Users, func(u User) bool { return u.Name == name })
+	if i < 0 {
+		return User{}, false
+	}
+	return f.Users[i], true
+}
+
+// ReadKey reads a private key written by FormatKey from a file.
+func ReadKey(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	k, err := noise.ParseKey(string(b))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return k, nil
+}

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/session"
+)
+
+// defaultResolvers are those a DNS inbound's links name when it names none.
+var defaultResolvers = []string{"8.8.8.8", "1.1.1.1"}
+
+// LinkOptions describe the profile of a server with a DNS way in alone,
+// as the older way of running one gives out.
+type LinkOptions struct {
+	Name      string
+	Zone      string
+	PublicKey []byte
+	// UserKey is the user's private key; without it the link is for a
+	// server that lets clients without keys in.
+	UserKey []byte
+	// Exit is ExitRelay (the default) or ExitSOCKS5.
+	Exit string
+	// Resolvers are given in any form carrier.ParseResolver reads.
+	Resolvers []string
+	// Stealth makes the client's query names shorter and less regular,
+	// at the cost of most of its upstream capacity.
+	Stealth bool
+	// Record is the type of record answers come in: "txt" (the default)
+	// or "aaaa".
+	Record string
+}
+
+// ClientProfile returns the profile a client needs to reach a server with
+// a DNS way in alone.
+func ClientProfile(o LinkOptions) (config.Profile, error) {
+	zone, err := dnswire.ParseZone(o.Zone)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	if len(o.Resolvers) == 0 {
+		return config.Profile{}, errors.New("server: at least one resolver is needed")
+	}
+	c, err := dnsChain(o.Exit, Inbound{Zone: o.Zone, Resolvers: o.Resolvers, Stealth: o.Stealth, Record: o.Record}, o.PublicKey, o.UserKey)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	name := o.Name
+	if name == "" {
+		name = zone.String()
+	}
+	p := config.Profile{Schema: config.SchemaVersion, ID: profileID(zone.String()), Name: name, Chains: []config.Chain{c}}
+	return p, p.Validate()
+}
+
+// profileID derives a valid profile ID from a name: dots become hyphens
+// and the result is cut to the 64 characters an ID may hold.
+func profileID(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	id := strings.Trim(b.String(), "-")
+	if len(id) > 64 {
+		id = strings.TrimRight(id[:64], "-")
+	}
+	if id == "" {
+		id = "novra"
+	}
+	return id
+}
+
+func stage(v map[string]any) (config.Stage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return config.Stage{}, err
+	}
+	var s config.Stage
+	err = json.Unmarshal(raw, &s)
+	return s, err
+}
+
+func keyOptions(o map[string]any, public, user []byte) error {
+	if len(public) != noise.KeySize {
+		return noise.ErrBadKey
+	}
+	o["server_key"] = noise.FormatKey(public)
+	if user != nil {
+		if _, err := noise.PublicKey(user); err != nil {
+			return err
+		}
+		o["user_key"] = noise.FormatKey(user)
+	}
+	return nil
+}
+
+// dnsChain is the chain of a DNS way in.
+func dnsChain(exit string, in Inbound, public, user []byte) (config.Chain, error) {
+	zone, err := dnswire.ParseZone(in.Zone)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	list := in.Resolvers
+	if len(list) == 0 {
+		list = defaultResolvers
+	}
+	resolvers := make([]string, len(list))
+	for i, r := range list {
+		e, err := carrier.ParseResolver(r)
+		if err != nil {
+			return config.Chain{}, err
+		}
+		resolvers[i] = e.String()
+	}
+	if exit == "" {
+		exit = ExitRelay
+	}
+	exitStage, err := stage(map[string]any{"type": exit})
+	if err != nil {
+		return config.Chain{}, err
+	}
+	so := map[string]any{"type": session.NoiseKCPName}
+	if err := keyOptions(so, public, user); err != nil {
+		return config.Chain{}, err
+	}
+	sessionStage, err := stage(so)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	wire := map[string]any{"type": "dns", "zone": zone.String()}
+	if in.Stealth {
+		wire["stealth"] = true
+	}
+	record, err := dnswire.RecordByName(in.Record)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	if record != dnswire.RecordTXT {
+		wire["record"] = record.String()
+	}
+	wireStage, err := stage(wire)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	carrierStage, err := stage(map[string]any{"type": carrier.DNSName, "resolvers": resolvers})
+	if err != nil {
+		return config.Chain{}, err
+	}
+	return config.Chain{Exit: exitStage, Session: &sessionStage, Wire: &wireStage, Carrier: carrierStage}, nil
+}
+
+// tlsChain is the chain of a TLS way in.
+func tlsChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	if exit == "" {
+		exit = ExitRelay
+	}
+	exitStage, err := stage(map[string]any{"type": exit})
+	if err != nil {
+		return config.Chain{}, err
+	}
+	so := map[string]any{"type": session.TLSName, "server": addr.String()}
+	if in.Name != "" {
+		so["name"] = in.Name
+	}
+	if pin != nil {
+		so["pins"] = []string{hex.EncodeToString(pin)}
+	}
+	if in.Fingerprint != "" {
+		so["fingerprint"] = in.Fingerprint
+	}
+	if err := keyOptions(so, public, user); err != nil {
+		return config.Chain{}, err
+	}
+	sessionStage, err := stage(so)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	carrierStage, err := stage(map[string]any{"type": carrier.DirectName})
+	if err != nil {
+		return config.Chain{}, err
+	}
+	return config.Chain{Exit: exitStage, Session: &sessionStage, Carrier: carrierStage}, nil
+}
+
+// serverName is what a server is called in its links: its TLS name or
+// address, or its zone.
+func serverName(f *File) string {
+	for _, in := range f.Inbounds {
+		if in.Disabled {
+			continue
+		}
+		if in.Type == InboundTLS {
+			if in.Name != "" {
+				return in.Name
+			}
+			if a, err := in.address(); err == nil {
+				return a.Host()
+			}
+		}
+	}
+	for _, in := range f.Inbounds {
+		if !in.Disabled && in.Type == InboundDNS {
+			return strings.TrimSuffix(strings.ToLower(in.Zone), ".")
+		}
+	}
+	return "novra"
+}
+
+// UserProfile returns the profile of a user: one chain for each way in,
+// in the file's order, each with the server's key and the user's. pins are
+// the TLS inbounds' pins, by their index in f.Inbounds; a user nil gives
+// the profile of keyless clients.
+func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.Profile, error) {
+	var userKey []byte
+	if u != nil {
+		k, err := noise.ParseKey(u.Key)
+		if err != nil {
+			return config.Profile{}, fmt.Errorf("user %q: %w", u.Name, err)
+		}
+		userKey = k
+	}
+	exit := ExitRelay
+	if f.Exit.Mode == ModePipe {
+		exit = ExitSOCKS5
+	}
+	var chains []config.Chain
+	for i, in := range f.Inbounds {
+		if in.Disabled {
+			continue
+		}
+		var c config.Chain
+		var err error
+		switch in.Type {
+		case InboundTLS:
+			c, err = tlsChain(exit, in, pins[i], public, userKey)
+		case InboundDNS:
+			c, err = dnsChain(exit, in, public, userKey)
+		}
+		if err != nil {
+			return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
+		}
+		chains = append(chains, c)
+	}
+	host := serverName(f)
+	name := host
+	if u != nil {
+		name = host + " (" + u.Name + ")"
+	}
+	p := config.Profile{Schema: config.SchemaVersion, ID: profileID(host), Name: name, Chains: chains}
+	return p, p.Validate()
+}
+
+// pins are the pins of the server's TLS inbounds.
+func (s *Server) pins() map[int][]byte {
+	p := map[int][]byte{}
+	for i, c := range s.certs {
+		if c.pin != nil {
+			p[i] = c.pin
+		}
+	}
+	return p
+}
+
+// UserLink returns the novra:// link of a user.
+func (s *Server) UserLink(name string) (string, error) {
+	f := s.File()
+	u, ok := f.User(name)
+	if !ok {
+		return "", fmt.Errorf("%w: there is no user %q", ErrConfig, name)
+	}
+	p, err := UserProfile(f, s.public, s.pins(), &u)
+	if err != nil {
+		return "", err
+	}
+	return config.EncodeLink(p)
+}
+
+// KeylessLink returns the link of clients without keys, for a server that
+// lets them in.
+func (s *Server) KeylessLink() (string, error) {
+	p, err := UserProfile(s.File(), s.public, s.pins(), nil)
+	if err != nil {
+		return "", err
+	}
+	return config.EncodeLink(p)
+}

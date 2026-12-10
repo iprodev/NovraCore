@@ -47,7 +47,7 @@ an engine for the methods that only need the store.
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
 | `profiles.list` | none | an array of `{id, name, chains}`; `chains` are the stage names of each chain, top down, with no options and so no keys |
 | `profiles.get` | `id` | the profile, keys and all |
-| `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order |
+| `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order. A chain with `"off": true` is kept and not tried; turning a chain off or on is not a change of order, and a profile with every chain off is refused (code 4) |
 | `profiles.delete` | `id` | `{}`; what is connected stays connected |
 | `profiles.import` | `link`, `id` (optional), `replace` (optional) | `{id, name}`: the ID it was stored under, which is the next free one (`warp-2`) if the ID is taken and `replace` is not set |
 | `profiles.link` | `id` | `{link}`: the profile as a `novra://` link, keys and all |
@@ -75,7 +75,15 @@ an engine for the methods that only need the store.
   "bytes_sent": 48211,
   "bytes_received": 1930442,
   "direct": 3,
-  "blocked": 0
+  "blocked": 0,
+  "account": {
+    "name": "hemn",
+    "up": 120000000,
+    "down": 3400000000,
+    "quota": 50000000000,
+    "expires": "2027-02-01T00:00:00Z",
+    "checked": "2026-12-07T10:15:04.5+01:00"
+  }
 }
 ```
 
@@ -92,6 +100,18 @@ settings ask for one. `network` is the network the device is on, as the
 engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
 (`mobile 432-11`).
+
+`account` is what a Novra server that keeps accounts says of the user's:
+what the user has sent (`up`) and received (`down`) through it, on every
+device that has the link, since the count was last reset; how much the user
+may move up and down together (`quota`, left out for no limit); when the
+user's access ends (`expires`, left out for never); and when the server said
+so (`checked`). The engine asks once connected and every five minutes after,
+and leaves it out for servers without accounts, links without a user key,
+and other kinds of chain. `refusal` is there when the engine failed because
+the server turned the user away on every way: `expired`, `used_up` or
+`disabled` (and `refused` for a reason this version does not know). The
+engine does not try again by itself then, even with `keep_trying`.
 
 ## Settings
 

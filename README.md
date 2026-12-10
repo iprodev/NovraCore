@@ -38,8 +38,15 @@ last two with the TLS handshake of a browser.
 Queries are spread over a pool of resolvers that are scored by speed and loss,
 and dead ones are set aside on their own; `novra scan` finds resolvers that
 work. The client offers a SOCKS5 proxy for TCP and UDP, which can be shared
-with other devices behind a password. Novra also speaks dnstt's wire format
-and works with stock dnstt clients and servers in both directions.
+with other devices behind a password.
+
+**Milestone M7, phase 1 — Novra's own protocol.** A Novra server has users,
+each with a key of their own in the handshake, a quota and an end date, and
+counts what each moves; it is reached over TLS on port 443, where it answers
+whoever has no key like a web site, and over DNS, with one link per user
+that holds both ways. It is set up from one configuration file and run
+through a local management API. Novra speaks to Novra servers alone: dnstt
+compatibility was removed.
 
 **Milestone M3 — exiting through Cloudflare WARP.** `novra warp register`
 creates a Cloudflare WARP device and gives a link that exits through WARP,
@@ -112,9 +119,6 @@ on a phone's hotspot, listen on a network address and set a password:
 ```sh
 novra connect -listen 0.0.0.0:1080 -auth USER:PASSWORD 'novra://…'
 ```
-
-An existing dnstt server that forwards to a SOCKS5 proxy works too:
-[`novra-server link`](https://github.com/iprodev/NovraServer#making-links) makes the link for it.
 
 **Exiting through Cloudflare WARP.** Register a device once and keep the link
 it prints; it holds the device's keys, so it is yours alone:

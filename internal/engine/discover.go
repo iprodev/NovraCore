@@ -563,7 +563,7 @@ func (e *Engine) recallMASQUE(profile, network, key string, c config.Chain, m di
 // their turn comes: one that answers as it is is noted as such.
 func (e *Engine) searchAhead(ahead context.Context, s *session, i int, network string) {
 	for j, c := range s.profile.Chains {
-		if j == i {
+		if j == i || c.Off {
 			continue
 		}
 		m, err := discover.MASQUEOf(c)

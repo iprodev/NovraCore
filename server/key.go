@@ -6,7 +6,6 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
-	"github.com/iprodev/novracore/internal/session"
 )
 
 // What follows is what a server program needs besides Config and Run, in
@@ -15,12 +14,6 @@ import (
 
 // Policy says where a relay server may connect on a client's behalf.
 type Policy = relay.Policy
-
-// The protocols a server speaks.
-const (
-	ProtocolNovra = session.ProtocolNovra // Novra's own
-	ProtocolDnstt = session.ProtocolDnstt // stock dnstt's, for its clients
-)
 
 // The exits a client's profile can name: what the server does with a
 // stream, as the client sees it.
@@ -35,7 +28,7 @@ const KeySize = noise.KeySize
 // ErrBadKey is returned for a key of the wrong size or not in hexadecimal.
 var ErrBadKey = noise.ErrBadKey
 
-// GenerateKey makes a server's key pair.
+// GenerateKey makes a key pair: a server's, or a user's.
 func GenerateKey() (private, public []byte, err error) { return noise.GenerateKey() }
 
 // PublicKey returns the public key of a private key.

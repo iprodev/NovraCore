@@ -17,7 +17,9 @@
 //   - CmdPacket (2): datagrams, each with its length in front;
 //   - CmdFramed (3): a TCP connection's bytes in frames, so that each side
 //     can say it has finished sending and still hear the other, and a
-//     connection that failed is not taken for one that ended (FramedConn).
+//     connection that failed is not taken for one that ended (FramedConn);
+//   - CmdAccount (4): no connection, but the user's own account (Account),
+//     as JSON with its length in front; the address is not used.
 //
 // A server older than CmdFramed answers it with "command not supported",
 // and the client asks again with CmdConnect.
@@ -25,6 +27,7 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +49,8 @@ const (
 	CmdConnect = 1
 	CmdPacket  = 2
 	CmdFramed  = 3
+	// CmdAccount asks for the user's own account.
+	CmdAccount = 4
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -72,7 +77,7 @@ func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
 	if hdr[0] != Version {
 		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
 	}
-	if hdr[1] != CmdConnect && hdr[1] != CmdPacket && hdr[1] != CmdFramed {
+	if hdr[1] < CmdConnect || hdr[1] > CmdAccount {
 		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
 	}
 	dst, err = transport.ReadAddress(r)
@@ -133,6 +138,67 @@ func Packet(stream io.ReadWriter, dst transport.Address) error {
 	return ReadReply(stream)
 }
 
+// Account is what a server tells a user about their own account.
+type Account struct {
+	Name string `json:"name"`
+	// Up and Down are the bytes the user has sent and received.
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+	// Quota is how many bytes the user may move in all, up and down; 0
+	// for no limit.
+	Quota int64 `json:"quota,omitempty"`
+	// Expires is when the user's access ends; zero for never.
+	Expires time.Time `json:"expires,omitzero"`
+}
+
+// noAddress is what an account request names, since it needs none: an
+// address must have a port, so it has port 1.
+var noAddress = transport.AddressFromAddrPort(netip.AddrPortFrom(netip.IPv4Unspecified(), 1))
+
+// maxAccount bounds an account's JSON.
+const maxAccount = 4096
+
+// AskAccount runs the client side of the protocol on a fresh stream,
+// asking for the user's own account. A server that keeps no accounts
+// answers with "command not supported" (*transport.DialError).
+func AskAccount(stream io.ReadWriter) (Account, error) {
+	if err := WriteRequest(stream, CmdAccount, noAddress); err != nil {
+		return Account{}, err
+	}
+	if err := ReadReply(stream); err != nil {
+		return Account{}, err
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
+		return Account{}, err
+	}
+	n := int(hdr[0])<<8 | int(hdr[1])
+	if n > maxAccount {
+		return Account{}, fmt.Errorf("relay: an account of %d bytes", n)
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(stream, b); err != nil {
+		return Account{}, err
+	}
+	var a Account
+	if err := json.Unmarshal(b, &a); err != nil {
+		return Account{}, fmt.Errorf("relay: account: %w", err)
+	}
+	return a, nil
+}
+
+func writeAccount(w io.Writer, a Account) error {
+	b, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxAccount {
+		return fmt.Errorf("relay: an account of %d bytes", len(b))
+	}
+	_, err = w.Write(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
+	return err
+}
+
 // Policy limits where a relay connects.
 type Policy struct {
 	// AllowPrivate permits loopback, private, link-local and similar
@@ -170,7 +236,11 @@ type Server struct {
 	Resolver *net.Resolver
 	// DialTimeout bounds each outgoing connection attempt.
 	DialTimeout time.Duration
-	Logger      *slog.Logger
+	// Account, if set, returns the account of the user whose stream it
+	// is; false when there is none to tell (a client without a key).
+	// Unset, account requests are answered "command not supported".
+	Account func(ctx context.Context) (Account, bool)
+	Logger  *slog.Logger
 }
 
 // Handle serves one stream: it reads the request, checks the policy,
@@ -194,6 +264,21 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 
+	if command == CmdAccount {
+		if s.Account == nil {
+			WriteReply(stream, transport.DialCommandNotSupported)
+			return
+		}
+		a, ok := s.Account(ctx)
+		if !ok {
+			WriteReply(stream, transport.DialNotAllowed)
+			return
+		}
+		if err := WriteReply(stream, transport.DialOK); err == nil {
+			writeAccount(stream, a)
+		}
+		return
+	}
 	if command == CmdPacket {
 		conn, err := s.dialPacket(ctx, dst)
 		if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {

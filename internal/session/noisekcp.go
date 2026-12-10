@@ -33,13 +33,6 @@ var NoiseKCPSpec = transport.Spec{
 	New:      newNoiseKCP,
 }
 
-// Protocols select the Noise prologue. "dnstt" talks to stock dnstt
-// servers; "novra" (the default) to Novra servers.
-const (
-	ProtocolNovra = "novra"
-	ProtocolDnstt = "dnstt"
-)
-
 const (
 	// handshakeTimeout bounds a handshake when the caller set no deadline.
 	handshakeTimeout = 30 * time.Second
@@ -53,48 +46,28 @@ const (
 	kcpMinMTU = 50
 	// idleTimeout closes a session that hears nothing at all for this long.
 	idleTimeout = 2 * time.Minute
+	// refusalLinger is how long a refused client is given to fetch the
+	// reason.
+	refusalLinger = 5 * time.Second
 )
-
-// PrologueFor returns the Noise prologue of a protocol name.
-func PrologueFor(protocol string) (string, error) {
-	switch protocol {
-	case "", ProtocolNovra:
-		return noise.PrologueNovra, nil
-	case ProtocolDnstt:
-		return noise.PrologueDnstt, nil
-	}
-	return "", fmt.Errorf("session: unknown protocol %q", protocol)
-}
 
 type noiseKCPOptions struct {
 	ServerKey string `json:"server_key"`
-	Protocol  string `json:"protocol"`
+	// UserKey is the user's private key; links made before users existed
+	// have none.
+	UserKey string `json:"user_key"`
+	// Protocol is read for links that name it; only "novra" is spoken.
+	Protocol string `json:"protocol"`
 }
 
-// NoiseKCP is the client side of the session. It opens a link from the
-// stage below on first use and transparently opens a new one when the
-// session dies.
+// NoiseKCP is the client side of the session over a link. It opens a link
+// from the stage below on first use and transparently opens a new one when
+// the session dies.
 type NoiseKCP struct {
-	below     transport.Linker
-	serverKey []byte
-	prologue  string
-	logger    *slog.Logger
-
-	mu     sync.Mutex
-	cur    *clientSession
-	closed bool
-}
-
-type clientSession struct {
-	link net.PacketConn
-	kcp  *kcp.UDPSession
-	mux  *smux.Session
-}
-
-func (c *clientSession) close() {
-	c.mux.Close()
-	c.kcp.Close()
-	c.link.Close()
+	tunnel
+	below  transport.Linker
+	keys   keys
+	logger *slog.Logger
 }
 
 func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -106,11 +79,10 @@ func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, 
 	if err := transport.DecodeOptions(raw, &opts); err != nil {
 		return nil, err
 	}
-	key, err := noise.ParseKey(opts.ServerKey)
-	if err != nil {
-		return nil, fmt.Errorf("session: server_key: %w", err)
+	if err := checkProtocol(opts.Protocol); err != nil {
+		return nil, err
 	}
-	prologue, err := PrologueFor(opts.Protocol)
+	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
 		return nil, err
 	}
@@ -118,84 +90,17 @@ func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &NoiseKCP{
-		below:     linker,
-		serverKey: key,
-		prologue:  prologue,
-		logger:    logger.With("component", NoiseKCPName),
-	}, nil
+	s := &NoiseKCP{
+		below:  linker,
+		keys:   ks,
+		logger: logger.With("component", NoiseKCPName),
+	}
+	s.tunnel.dial = s.dial
+	return s, nil
 }
 
 func (s *NoiseKCP) Name() string                       { return NoiseKCPName }
 func (s *NoiseKCP) Capabilities() transport.Capability { return transport.CapTunnel }
-
-// Close ends the current session and refuses new streams.
-func (s *NoiseKCP) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	if s.cur != nil {
-		s.cur.close()
-		s.cur = nil
-	}
-	return nil
-}
-
-// Warm establishes a session now instead of on the first stream.
-func (s *NoiseKCP) Warm(ctx context.Context) error {
-	_, err := s.session(ctx)
-	return err
-}
-
-// OpenStream opens a stream to the server, establishing a session first if
-// there is none or the last one died.
-func (s *NoiseKCP) OpenStream(ctx context.Context) (net.Conn, error) {
-	for attempt := 0; ; attempt++ {
-		cs, err := s.session(ctx)
-		if err != nil {
-			return nil, err
-		}
-		stream, err := cs.mux.OpenStream()
-		if err == nil {
-			return stream, nil
-		}
-		s.discard(cs)
-		if attempt == 1 {
-			return nil, fmt.Errorf("session: open stream: %w", err)
-		}
-	}
-}
-
-// session returns a live session, dialing one if needed.
-func (s *NoiseKCP) session(ctx context.Context) (*clientSession, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, net.ErrClosed
-	}
-	if s.cur != nil && !s.cur.mux.IsClosed() {
-		return s.cur, nil
-	}
-	if s.cur != nil {
-		s.cur.close()
-		s.cur = nil
-	}
-	cs, err := s.dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	s.cur = cs
-	return cs, nil
-}
-
-func (s *NoiseKCP) discard(cs *clientSession) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cur == cs {
-		s.cur.close()
-		s.cur = nil
-	}
-}
 
 func (s *NoiseKCP) dial(ctx context.Context) (*clientSession, error) {
 	link, err := s.below.OpenLink(ctx)
@@ -224,16 +129,13 @@ func (s *NoiseKCP) dial(ctx context.Context) (*clientSession, error) {
 	}
 	conn.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, err := noise.Client(conn, s.serverKey, s.prologue)
+	secure, err := s.keys.secure(conn)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		link.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("session: handshake: %w", err)
+		return nil, handshakeError(ctx, err)
 	}
 
 	mux, err := smux.Client(secure, smuxConfig())
@@ -243,28 +145,17 @@ func (s *NoiseKCP) dial(ctx context.Context) (*clientSession, error) {
 		return nil, err
 	}
 	s.logger.Debug("session established", "conv", conn.GetConv(), "mtu", mtu)
-	return &clientSession{link: link, kcp: conn, mux: mux}, nil
+	return &clientSession{mux: mux, close: func() {
+		mux.Close()
+		conn.Close()
+		link.Close()
+	}}, nil
 }
 
-// ServerConfig configures Serve.
-type ServerConfig struct {
-	PrivateKey []byte
-	Prologue   string
-	// MTU is the largest packet the link carries towards clients.
-	MTU int
-	// MTUFor, if set, gives the largest packet for one client, when that
-	// differs between clients.
-	MTUFor func(client net.Addr) int
-	Logger *slog.Logger
-}
-
-// Serve accepts sessions arriving on pc and calls handle, in its own
-// goroutine, for every stream a client opens. It returns after ctx is
+// Serve accepts sessions arriving over KCP on pc and calls handle, in its
+// own goroutine, for every stream a client opens. It returns after ctx is
 // cancelled and every session and handler has finished.
 func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func(context.Context, net.Conn)) error {
-	if cfg.Logger == nil {
-		cfg.Logger = slog.New(slog.DiscardHandler)
-	}
 	if _, err := noise.PublicKey(cfg.PrivateKey); err != nil {
 		return err
 	}
@@ -296,52 +187,38 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			serveSession(ctx, conn, cfg, handle)
+			serveKCP(ctx, conn, cfg, handle)
 		}()
 	}
 }
 
-func serveSession(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handle func(context.Context, net.Conn)) {
-	log := cfg.Logger.With("conv", conn.GetConv())
+func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handle func(context.Context, net.Conn)) {
+	cfg.Logger = cfg.logger().With("conv", conn.GetConv())
 	defer conn.Close()
-
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	secure, err := noise.Server(conn, cfg.PrivateKey, cfg.Prologue)
+	secured, err := Handshake(conn, cfg)
 	conn.SetDeadline(time.Time{})
 	if err != nil {
-		log.Debug("handshake failed", "err", err)
-		return
-	}
-	mux, err := smux.Server(secure, smuxConfig())
-	if err != nil {
-		return
-	}
-	defer mux.Close()
-	stop := context.AfterFunc(ctx, func() { mux.Close() })
-	defer stop()
-	log.Debug("session started")
-
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	for {
-		stream, err := mux.AcceptStream()
-		if err != nil {
-			if !errors.Is(err, smux.ErrGoAway) && !mux.IsClosed() {
-				log.Debug("accept stream", "err", err)
+		cfg.Logger.Debug("handshake failed", "err", err)
+		var refused *noise.RefusedError
+		if errors.As(err, &refused) {
+			// The reason is on its way; KCP drops what it has not sent
+			// when closed, and over DNS it goes only when asked for.
+			// KCP does not say when it has been taken, so it is given
+			// a while.
+			t := time.NewTimer(refusalLinger)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
 			}
-			log.Debug("session ended")
-			return
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer stream.Close()
-			handle(ctx, stream)
-		}()
+		return
 	}
+	Run(ctx, secured, cfg, handle)
 }
 
-// configureKCP applies the settings both ends use; they match dnstt's.
+// configureKCP applies the settings both ends use.
 func configureKCP(conn *kcp.UDPSession, mtu int) error {
 	mtu = min(mtu, kcpMaxMTU)
 	if mtu < kcpMinMTU {
@@ -354,12 +231,4 @@ func configureKCP(conn *kcp.UDPSession, mtu int) error {
 		return fmt.Errorf("session: KCP rejected MTU %d", mtu)
 	}
 	return nil
-}
-
-func smuxConfig() *smux.Config {
-	cfg := smux.DefaultConfig()
-	cfg.Version = 2
-	cfg.KeepAliveTimeout = idleTimeout
-	cfg.MaxStreamBuffer = 1 << 20
-	return cfg
 }

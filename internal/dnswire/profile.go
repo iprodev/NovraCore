@@ -55,19 +55,17 @@ type Profile interface {
 	MaxPacket() int
 }
 
-// The profiles.
-var (
-	Native Profile = nativeProfile{}
-	Compat Profile = compatProfile{}
-)
+// Native is Novra's wire format, the only one.
+var Native Profile = nativeProfile{}
 
 // ProfileByName returns the profile with the given configuration name.
+// "compat", dnstt's wire format, is no longer spoken.
 func ProfileByName(name string) (Profile, error) {
 	switch name {
 	case "", Native.Name():
 		return Native, nil
-	case Compat.Name():
-		return Compat, nil
+	case "compat":
+		return nil, errors.New("dnswire: the dnstt wire format (compat) is no longer spoken; ask the server for a new link")
 	}
 	return nil, fmt.Errorf("dnswire: unknown profile %q", name)
 }
@@ -156,109 +154,6 @@ func uvarintLen(n int) int {
 		l++
 	}
 	return l
-}
-
-// ---------------------------------------------------------------------------
-// Compat: the dnstt wire format.
-//
-//	upstream:   client id(8) | (0xe0+n) | n random bytes | { len(1) | bytes }*
-//	downstream: { len(2, big endian) | bytes }*
-//
-// An upstream length byte L < 0xe0 starts a packet of L bytes; L >= 0xe0
-// starts L-0xe0 bytes of padding. Polls carry more padding, to make cache
-// hits even less likely.
-
-const (
-	compatIDLen       = 8
-	compatPadding     = 3
-	compatPollPadding = 8
-	compatPadMark     = 0xe0
-	compatMaxPacket   = compatPadMark - 1
-)
-
-type compatProfile struct{}
-
-func (compatProfile) Name() string   { return "compat" }
-func (compatProfile) MaxPacket() int { return compatMaxPacket }
-
-func compatPaddingFor(packets [][]byte) int {
-	if len(packets) == 0 {
-		return compatPollPadding
-	}
-	return compatPadding
-}
-
-func (compatProfile) UpstreamSize(packets [][]byte) int {
-	n := compatIDLen + 1 + compatPaddingFor(packets)
-	for _, p := range packets {
-		n += 1 + len(p)
-	}
-	return n
-}
-
-func (compatProfile) AppendUpstream(dst []byte, id ClientID, packets [][]byte) []byte {
-	dst = append(dst, id[:compatIDLen]...)
-	pad := compatPaddingFor(packets)
-	dst = append(dst, byte(compatPadMark+pad))
-	start := len(dst)
-	dst = append(dst, make([]byte, pad)...)
-	rand.Read(dst[start:])
-	for _, p := range packets {
-		dst = append(dst, byte(len(p)))
-		dst = append(dst, p...)
-	}
-	return dst
-}
-
-func (compatProfile) ParseUpstream(b []byte) (ClientID, [][]byte, error) {
-	var id ClientID
-	if len(b) < compatIDLen {
-		return id, nil, ErrMalformed
-	}
-	copy(id[:], b[:compatIDLen])
-	b = b[compatIDLen:]
-	var packets [][]byte
-	for len(b) > 0 {
-		l := int(b[0])
-		b = b[1:]
-		if l >= compatPadMark {
-			l -= compatPadMark
-			if l > len(b) {
-				return id, nil, ErrMalformed
-			}
-			b = b[l:]
-			continue
-		}
-		if l > len(b) {
-			return id, nil, ErrMalformed
-		}
-		packets = append(packets, b[:l])
-		b = b[l:]
-	}
-	return id, packets, nil
-}
-
-func (compatProfile) FrameSize(n int) int { return 2 + n }
-
-func (compatProfile) AppendFrame(dst, p []byte) []byte {
-	dst = binary.BigEndian.AppendUint16(dst, uint16(len(p)))
-	return append(dst, p...)
-}
-
-func (compatProfile) ParseDownstream(b []byte) ([][]byte, error) {
-	var packets [][]byte
-	for len(b) > 0 {
-		if len(b) < 2 {
-			return nil, ErrMalformed
-		}
-		n := int(binary.BigEndian.Uint16(b))
-		if n > len(b)-2 {
-			return nil, ErrMalformed
-		}
-		packets = append(packets, b[2:2+n])
-		b = b[2+n:]
-	}
-	return packets, nil
 }
 
 // upstreamMTU is the largest single packet a client can send per query.

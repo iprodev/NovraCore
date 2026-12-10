@@ -7,9 +7,8 @@
 // rides in a TXT answer. Because a server can only speak when spoken to, the
 // client keeps queries in flight by polling.
 //
-// Two wire profiles are implemented: Native, Novra's own compact format, and
-// Compat, which is byte-compatible with dnstt. See docs/ARCHITECTURE.md,
-// section 7.
+// The wire format is Native, Novra's own compact format. See
+// docs/ARCHITECTURE.md, section 7.
 //
 // The client side is a net.PacketConn (ClientConn) on top of any link that
 // moves DNS messages to a resolver. The server side (Server) answers DNS

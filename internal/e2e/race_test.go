@@ -48,7 +48,7 @@ func TestABlockedChainDoesNotHoldUpTheNext(t *testing.T) {
 	body := bytes.Repeat([]byte("through the second chain "), 1024)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(body) }))
 	defer origin.Close()
-	udp, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	udp, _, pub := startServer(t, ctx, server.ModeRelay, "")
 
 	blocked, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{silentResolver(t)}})
 	if err != nil {

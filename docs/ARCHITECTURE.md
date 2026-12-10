@@ -115,8 +115,8 @@ stage below it.
 | Stage       | Question it answers                         | Implemented        | Planned                                    |
 |-------------|---------------------------------------------|--------------------|--------------------------------------------|
 | **Carrier** | How do bytes physically leave the device?   | `dns` (UDP, TCP, TLS, HTTPS), `direct` |                        |
-| **Wire**    | How are datagrams encoded on that carrier?  | `dns` (`native`, `compat`, stealth names, TXT or AAAA answers) | further record types |
-| **Session** | Reliability, encryption, multiplexing       | `noise-kcp`        | (`quic` was measured and set aside, §8.2)  |
+| **Wire**    | How are datagrams encoded on that carrier?  | `dns` (`native`, stealth names, TXT or AAAA answers) | further record types |
+| **Session** | Reliability, encryption, multiplexing       | `noise-kcp` (over a link), `tls` (over a stream) | `reality`, `cdn`, `quic` ways (§8.5) |
 | **Exit**    | Who finally talks to the internet?          | `relay`, `socks5`, `warp-wg`, `warp-masque` (HTTP/3), `warp-masque-h2` (HTTP/2) |  |
 
 Not every chain needs every stage. Valid shapes:
@@ -124,6 +124,7 @@ Not every chain needs every stage. Valid shapes:
 ```
 Exit ─ Carrier                         WARP MASQUE straight over the network
 Exit ─ Session ─ Wire ─ Carrier        anything over a DNS tunnel
+Exit ─ Session ─ Carrier               a Novra server over TLS
 Exit ─ Exit ─ ...                      nested exits (e.g. WARP over a relay)
 ```
 
@@ -455,27 +456,26 @@ All profiles share the same skeleton:
 
 ### 7.1 Profiles
 
-| Profile   | Purpose                                                                 |
-|-----------|-------------------------------------------------------------------------|
-| `compat`  | Byte-compatible with stock dnstt clients and servers (dnstt is public domain). Fixed 63-character labels, TXT answers. |
-| `native`  | Novra's own leaner format (below). Default.                              |
+The wire profile is `native`, Novra's own (below). Until 2026-12-10 there was
+also `compat`, byte-compatible with dnstt; it was removed with every other
+part of dnstt compatibility (§8.5), and a link that names it is turned down
+with a word to ask the server for a new one.
 
 **Stealth names.** The server joins the labels of a name before decoding, so
 how data is laid out in a name is the client's choice alone. With
-`"stealth": true` on the wire stage, either profile uses that freedom to look
+`"stealth": true` on the wire stage, the client uses that freedom to look
 less like a tunnel:
 
-| Names         | Bytes per query | Longest name under `t.example.com` | Labels                    | Upstream packet (`native` / `compat`) |
-|---------------|-----------------|------------------------------------|---------------------------|---------------------------------------|
-| full          | 147             | 253                                | 63 characters             | 140 / 133                             |
-| stealth       | 64              | 127                                | 10 to 30, new for each    | 57 / 50                               |
+| Names         | Bytes per query | Longest name under `t.example.com` | Labels                    | Upstream packet |
+|---------------|-----------------|------------------------------------|---------------------------|-----------------|
+| full          | 147             | 253                                | 63 characters             | 140             |
+| stealth       | 64              | 127                                | 10 to 30, new for each    | 57              |
 
 Fixed 63-character labels and names of the full length are what rules against
 DNS tunnels look for first. The price is upstream capacity: downloads are
 hardly affected, uploads are several times slower. The server needs no setting
-and no update, and a stock dnstt server works too. More resolvers accept the
-shorter names, and the scanner probes with the longest name of the shape in
-use (§9.1).
+and no update. More resolvers accept the shorter names, and the scanner probes
+with the longest name of the shape in use (§9.1).
 
 ### 7.2 `native` framing
 
@@ -500,8 +500,8 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
 - A query carries as many waiting packets as fit, not just one.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
-  packet size is 140 (`native`) or 133 (`compat`, the same as dnstt). A
-  response carries up to 932 bytes of downstream packets.
+  packet size is 140. A response carries up to 932 bytes of downstream
+  packets.
 
 **Record types.** The client chooses the type of record its answers come in by
 the type of its queries (`"record"` on the wire stage), and the server answers
@@ -568,14 +568,16 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
 
 ### 8.1 `noise-kcp` session
 
-- **Noise** `Noise_NK_25519_ChaChaPoly_BLAKE2s`: the client knows the server's
-  static public key from the profile, so active probers cannot complete a
-  handshake.
+- **Noise**: the client knows the server's static public key from the
+  profile, so active probers cannot complete a handshake. With the user's
+  key in the link (`user_key`), `Noise_IK_25519_ChaChaPoly_BLAKE2s` with the
+  prologue `novra/2`, so the server knows the user (§8.5); without one, as
+  in links made before users existed, `Noise_NK_25519_ChaChaPoly_BLAKE2s`
+  with `novra/1`.
 - **KCP** for reliability, tuned for tiny MTUs and long RTTs.
 - **smux** multiplexes many streams over one session.
-- Settings and framing match dnstt's, so with the `dnstt` protocol (its Noise
-  prologue) Novra and stock dnstt clients and servers interoperate. This is
-  tested against dnstt itself in both directions.
+- The same Noise and smux, without KCP, run inside TLS in the `tls` session
+  (§8.5); everything above them, the exits below included, is the same.
 - The session offers raw streams to the server (`CapTunnel`). What a stream
   means is up to the exit above it:
   - **`relay`** starts each stream with a request (version, command, address)
@@ -606,8 +608,11 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
       connected to that one destination, under the same policy as TCP, and
       closes it after two minutes of silence. So the exit offers datagrams
       (`CapDatagram`) as well as streams.
-  - **`socks5`** speaks SOCKS5 over the stream, for servers that forward to a
-    SOCKS5 proxy, as dnstt deployments usually do.
+  - **`socks5`** speaks SOCKS5 over the stream, for servers that pipe every
+    stream to a SOCKS5 proxy.
+  - Command 4 asks for the user's own account (§8.5) instead of a
+    connection; it names a placeholder address (`0.0.0.0:1`), and the reply
+    is followed by the account as JSON with a two-byte length in front.
 - A raw stream cannot say "nothing more from here" and stay open for the
   answer: smux ends a stream in both directions at once. Where a connection
   is carried raw (command 1, or the `socks5` exit) and the application has
@@ -655,7 +660,7 @@ carries it (command 3, §8.1).
   link-local or shared address space, so clients cannot reach the server's own
   network); any port is allowed unless `-allow-ports` lists some.
 - **pipe**: every stream is forwarded, untouched, to one fixed upstream
-  address. Point it at a SOCKS5 proxy for dnstt-style clients, or at a
+  address. Point it at a SOCKS5 proxy for clients with the `socks5` exit, or at a
   Cloudflare MASQUE edge to make the server a dumb pipe that carries only TLS
   it cannot read, never exits traffic with its own IP, and cannot be abused as
   an open proxy. That is **WARP over DNS** with a WARP exit sitting directly on
@@ -760,6 +765,139 @@ carries it (command 3, §8.1).
 What is known about the WARP API and tunnel, how sure each part is, and what
 has been run against Cloudflare, is in
 [`docs/protocols/warp.md`](protocols/warp.md).
+
+### 8.5 Novra's own protocol: users and many ways
+
+Decided with the owner on 2026-12-10. A Novra client speaks to a Novra
+server, and to nothing else: no compatibility with Xray, dnstt or any other
+program is kept or sought. What it gives is one server with many ways in,
+users with their own keys, and the traffic of each counted and held to what
+it was given.
+
+**Who is speaking.** Every user has a key of their own, an X25519 key pair.
+The client proves it holds the private key inside the handshake, which is
+Noise `Noise_IK_25519_ChaChaPoly_BLAKE2s` with the prologue `novra/2`: the
+client knows the server's static key, as before, and sends its own static
+key encrypted in the first message, so the server learns which user it is
+before it answers.
+
+- A key the server does not know gets no answer at all, as anything else
+  that is not a handshake gets none: the server cannot be told apart by
+  anyone without both a user's key and the server's.
+- A known user who may not connect gets a reason in the server's reply (the
+  first byte of its payload): `1` expired, `2` the traffic given is used up,
+  `3` turned off; `0` is admitted. The client stops trying that server and
+  says why; it does not keep knocking.
+- The first message of the old handshake (`Noise_NK`, prologue `novra/1`,
+  no user key) is 48 bytes long, the new one at least 96, so one server
+  takes both. The old one is taken only where the server's configuration
+  allows sessions without a user key (`keyless`), as it does on a server
+  that was installed before users existed, so the links given out then keep
+  working; their traffic is counted under the name `keyless`.
+- A user's key is kept on the server too, as a password is kept by a panel:
+  the server can give out a user's link again at any time. The link carries
+  the user's private key and is the user's secret.
+
+**One session over many ways.** Above the way in, everything is the same:
+Noise, then smux, then the exits of §8.1 (`relay`, `socks5`), on every way.
+What changes from one way to the next is only what carries the session's
+bytes:
+
+| Way | Carried by | Phase |
+|-----|-----------|-------|
+| `dns` | the DNS wire and carrier (§6.2, §7), with KCP for reliability (`noise-kcp`) | 1 |
+| `tls` | a TCP connection to port 443 and TLS, as an HTTPS site is reached; no KCP, since TCP is reliable | 1 |
+| `reality` | TLS whose handshake borrows a real site's, with no domain or certificate of the server's own | 2 |
+| `cdn` | HTTP (WebSocket or plain requests) through a CDN such as Cloudflare, the server behind it | 2 |
+| `quic` | UDP, QUIC-like, with port hopping and a steady rate | 2 |
+
+- **`tls`.** The server listens on TCP port 443 with a certificate: one it
+  makes for itself and keeps (the default; the link pins its key, so the
+  client checks it exactly and the name sent can be any), files given to
+  it, or one from Let's Encrypt by the TLS-ALPN challenge on the same port,
+  for the server's own domain name. It offers `http/1.1` by ALPN. Inside
+  TLS, the first thing the client sends is the Noise handshake. Whatever
+  the server reads first decides: a handshake from an admitted user starts a
+  session, and anything else (a browser, a prober, an unknown key) goes,
+  with the bytes already read, to a decoy: an ordinary web server the
+  operator names, or a plain page of the server's own. So the port answers
+  like a web site to whoever has no key. The client's handshake is a
+  browser's (uTLS, Chrome by default), and its ClientHello can be cut into
+  pieces as for MASQUE over HTTP/2 (`tlsfrag`).
+- **One link, every way.** A user's link is one profile with a chain for
+  each way the server has, in the server's order (`tls` first, `dns`
+  after), each with the server's key and the user's. The engine races the
+  chains and remembers which one connects on which network (§9.3); the user
+  can put them in another order or turn one off. Phase 3 moves a session
+  from one way to another without a break; phase 4 carries one session over
+  several ways at once.
+- **dnstt compatibility is gone**: the `dnstt` prologue, the `compat` DNS
+  wire and `novra-server -protocol` are removed. Links that name `"protocol":
+  "novra"` or `"profile": "native"` are still read.
+
+**Traffic and time.** The server counts, for every user, the bytes of their
+sessions in both directions (what goes through Noise, so smux's few bytes of
+framing are counted too, on every way alike). A user has a quota in bytes (0
+for none), a date their access ends (none for never), and can be turned off.
+
+- The count is checked as it grows: when a user's quota is used up, their
+  sessions are ended and new ones are refused with reason `2`. The end date
+  is checked at each handshake and every minute.
+- Counts are kept in a state file of the server's, written every minute and
+  when it stops, apart from the configuration, which people write.
+- Inside the tunnel, the `relay` exit has one more command, `4`, which
+  answers with the user's own account: name, bytes used, quota, end date.
+  The engine asks for it once connected and every few minutes after, and
+  puts it in its status, so the app shows what is left.
+
+**The server's configuration** is one JSON file,
+`/etc/novra-server/config.json`, readable by its owner alone:
+
+```json
+{
+  "key_file": "server.key",
+  "keyless": false,
+  "exit": { "mode": "relay", "allow_ports": [] },
+  "inbounds": [
+    { "type": "tls", "listen": ":443", "address": "203.0.113.7:443",
+      "name": "example.com", "certificate": "self", "decoy": "" },
+    { "type": "dns", "listen": ":53", "zone": "t.example.com",
+      "resolvers": ["8.8.8.8", "1.1.1.1"] }
+  ],
+  "users": [
+    { "name": "hemn", "key": "<64 hex digits>", "quota": "50GB",
+      "expires": "2027-01-31", "disabled": false }
+  ],
+  "api": { "listen": "127.0.0.1:8090", "token": "<random>" },
+  "state": "/var/lib/novra-server/state.json"
+}
+```
+
+- An inbound is a way in: its type, where it listens, and what a link needs
+  to reach it (`address` and `name` for `tls`, `zone` and `resolvers` for
+  `dns`).
+- **The management API** listens on the machine's loopback unless told
+  otherwise, and asks for the token as a bearer token: users listed with
+  what they have used, one added (its key made, its link returned), changed
+  (quota, end date, days added, turned off or on, count reset) or removed,
+  a user's link, the server's totals, and a reload. Changes are written back
+  to the file in one step. A panel, in a repository of its own, is to be
+  built on it later.
+- `novra-server init` writes a first configuration (keys, certificate, a
+  first user); `novra-server user add|list|show|set|del` changes users and
+  has a running server reload; `novra-server user show NAME -qr` prints the
+  link and its QR code in the terminal. `install.sh` does the first two and
+  prints the first user's link and QR code; on a server installed before,
+  it turns the old settings into a configuration with `keyless` on, so the
+  old links keep working, and adds a first user.
+- The old way of running, with flags (`run -zone … -key …`), stays and
+  serves DNS alone, keyless, as before.
+
+**Phases.** 1: the handshake with users, the configuration file, users with
+quota and end date, the management API, the `tls` way, links with every way
+(`tls` and `dns`), the account in the status, dnstt compatibility removed,
+the installer. 2: `reality`, `cdn` and `quic`. 3: moving between ways without
+a break. 4: one session over several ways at once; the panel's repository.
 
 ---
 
@@ -1092,29 +1230,39 @@ stage down:
 ```json
 {
   "schema": 1,
-  "id": "home-dns",
-  "name": "Home server over DNS",
+  "id": "example-com",
+  "name": "example.com (hemn)",
   "chains": [
     {
       "exit":    { "type": "relay" },
-      "session": { "type": "noise-kcp", "protocol": "novra",
-                   "server_key": "<64 hex digits>" },
-      "wire":    { "type": "dns", "profile": "native", "zone": "t.example.com",
-                   "stealth": true },
+      "session": { "type": "tls", "server": "203.0.113.7:443", "name": "example.com",
+                   "pins": ["<64 hex digits>"],
+                   "server_key": "<64 hex digits>", "user_key": "<64 hex digits>" },
+      "carrier": { "type": "direct" }
+    },
+    {
+      "exit":    { "type": "relay" },
+      "session": { "type": "noise-kcp",
+                   "server_key": "<64 hex digits>", "user_key": "<64 hex digits>" },
+      "wire":    { "type": "dns", "zone": "t.example.com", "stealth": true },
       "carrier": { "type": "dns",
                    "resolvers": ["10.0.0.1", "tcp://10.0.0.2",
                                  "https://dns.example/dns-query#192.0.2.1"],
                    "fingerprint": "chrome", "rate_limit": 50,
-                   "cover": { "every_ms": 5000 } }
+                   "cover": { "every_ms": 5000 } },
+      "off": false
     }
   ]
 }
 ```
 
-Each stage decodes its own options and rejects fields it does not know. To
-reach a stock dnstt server, use `"protocol": "dnstt"`, `"profile": "compat"`
-and, if the server forwards to a SOCKS5 proxy, the `socks5` exit.
-`novra-server link` writes such profiles for you.
+Each stage decodes its own options and rejects fields it does not know. A
+chain with `"off": true` is a way the user turned off: it is kept and not
+tried, and whether a chain is off is not part of its digest (§9.3). A
+profile with every chain off is not valid. The server writes users' links
+(§13); links made before users existed have no `user_key`, and may name
+`"protocol": "novra"` on the session and `"profile": "native"` on the wire,
+which are still read.
 
 **Settings** are what the engine runs with whichever profile is connected,
 in a second versioned schema (`config.Settings`):
@@ -1148,38 +1296,70 @@ is for its owner alone, and each file is replaced in one step.
 
 **Share links:** `novra://` followed by base64url (no padding) of the
 DEFLATE-compressed profile JSON. The same payload is used for QR codes.
-Secrets in links are limited to what a client needs (public keys, never server
-private keys).
+Secrets in links are limited to what a client needs: the server's public
+key, never its private one, and the user's own private key, which makes the
+link the user's secret.
 
 ---
 
 ## 13. Server
 
-`novra-server` is one static binary:
+`novra-server` is one static binary, `server` with a command line. It is
+described by its configuration file, `/etc/novra-server/config.json` (§8.5):
 
-- Authoritative DNS for a tunnel zone on UDP and TCP port 53, answering as
-  described in §7.3.
-- `-protocol novra` (native wire, Novra prologue) or `-protocol dnstt`
-  (compat wire, dnstt prologue). One process serves one protocol.
-- Terminates `noise-kcp` sessions.
-- Runs in `relay` or `pipe` mode (§8.3).
-- `keygen` writes a private key (mode 0600, never overwritten) and prints the
-  public key; `link` prints a ready-to-share client link.
-- One command sets it up as a systemd service, with its key, and says which
-  DNS records to make: `install.sh` in NovraServer.
+- Its ways in (`inbounds`): DNS for a tunnel zone on UDP and TCP port 53,
+  answering as described in §7.3, and TLS on TCP port 443 with a decoy for
+  whoever is not a user (§8.5).
+- Its users, each with a key, a quota, an end date, and on or off; what each
+  has used, counted on every way alike and kept in a state file
+  (`/var/lib/novra-server/state.json`), written every minute and when it
+  stops. A user whose quota is used up, whose time has run out or who is
+  turned off is cut off at once and refused with the reason.
+- `keyless`: whether clients without a user key (links made before users
+  existed) are let in; their traffic is counted as `keyless`.
+- What is done with each stream (`exit`): `relay` or `pipe` (§8.3), with the
+  ports a relay may reach and whether it may reach private addresses.
+- The management API (`api`), on the loopback, with a bearer token (§8.5).
 
-Operator setup: point an `NS` record for the tunnel zone (for example
-`t.example.com`) at a name that resolves to the server, open port 53 for UDP
-and TCP, then:
+The commands:
 
 ```sh
-novra-server keygen -key server.key
-novra-server run -zone t.example.com -key server.key
-novra-server link -zone t.example.com -key server.key -resolver 8.8.8.8 -resolver 1.1.1.1
+novra-server init -zone t.example.com -name example.com -address 203.0.113.7 -user hemn
+novra-server run                       # the file at /etc/novra-server/config.json
+novra-server user add ali -quota 50GB -days 30
+novra-server user show ali -qr         # the link, and its QR code in the terminal
+novra-server user set ali -days 30 -reset
+novra-server user list
+novra-server user del ali
 ```
 
-A client connects with `novra connect 'novra://…'` and gets a SOCKS5 proxy on
-`127.0.0.1:1080`, for TCP and, with the relay exit, UDP.
+`init` writes a first configuration (refusing to overwrite one): the
+server's key, a certificate of its own for the TLS way, a token for the API,
+the DNS way if a zone is given and the TLS way if a name or an address is,
+and a first user. The `user` commands ask the running server through its API
+where it answers, so that a change takes effect at once and what users have
+used is shown; where it does not, they change the file (and `-reset` the
+state file) themselves. `-config FILE` names another file for all of them.
+`SIGHUP` makes a running server read its file again: users, keyless clients
+and the exit at once, the key and the ways in when it is started again.
+
+The older way of running stays, for servers set up before the file:
+`run -zone … -key …` serves DNS alone, to clients without user keys, as
+before; `keygen` and `link` with flags too.
+
+One command sets it up as a systemd service, with its key, its file and its
+first user, and says which DNS records to make and which ports to open:
+`install.sh` in NovraServer. On a server it set up before the file existed,
+it writes a file with the old zone and key and `keyless` on, so that the
+links given out before keep working, and adds a first user.
+
+Operator setup for the DNS way: point an `NS` record for the tunnel zone (for
+example `t.example.com`) at a name that resolves to the server, and open port
+53 for UDP and TCP. For the TLS way, open TCP port 443; with
+`"certificate": "acme"` the name must resolve to the server for Let's
+Encrypt. A client adds the user's link and connects; `novra connect
+'novra://…'` gives a SOCKS5 proxy on `127.0.0.1:1080`, for TCP and, with the
+relay exit, UDP.
 
 ---
 
@@ -1366,8 +1546,11 @@ RFC 8484 (DoH),
 RFC 4648 (base32), RFC 9000/9001 (QUIC), RFC 9221 (QUIC datagrams),
 RFC 9114 (HTTP/3), RFC 9220 (Extended CONNECT over HTTP/3), RFC 9113 (HTTP/2, a library's),
 RFC 9297 (HTTP Datagrams and Capsules), RFC 9484 (CONNECT-IP),
-the Noise Protocol Framework, the WireGuard whitepaper, and the dnstt protocol
-description (public domain).
+the Noise Protocol Framework (patterns NK and IK), the WireGuard whitepaper,
+RFC 8446 (TLS 1.3, Go's own and uTLS), and RFC 8555 with RFC 8737 (ACME and
+its TLS-ALPN challenge, the library golang.org/x/crypto/acme/autocert). The
+dnstt protocol description (public domain) was followed until dnstt
+compatibility was removed (§8.5).
 
 ### 16.3 Projects studied for ideas (no code reused)
 
@@ -1423,8 +1606,13 @@ Novra is licensed under **AGPL-3.0-or-later**.
 - Threat model: an on-path censor with DPI, active probing, resolver
   hijacking, IP blocking and throttling. Out of scope: a compromised device.
 - Active probing resistance: the server answers non-tunnel queries like any
-  other authoritative server, and sessions cannot be opened without the
-  server's public key.
+  other authoritative server, its TLS port answers like a web site, and a
+  session cannot be opened without the server's public key and, unless the
+  server lets clients without keys in, a user's key. A handshake that is not
+  a known user's gets no answer, over DNS, and the decoy, over TLS.
+- What a server operator learns: which user's key opened each session, and
+  how much each user moved; not what was inside, beyond where the relay was
+  asked to connect.
 - Resolvers are reached by IP address only; the system resolver is never asked
   (§6.2). Encrypted resolvers must present a certificate that verifies.
 - What a resolver sees is the tunnel zone and opaque names under it. The
@@ -1452,6 +1640,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
 | **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). Since 2026-12-10, by the owner's choice, only the Android app is built, tested and released: the core's checks (Go tests and the Android binding) run on every change and its releases are the module versions the app is built on, with no programs; the builds and the router and Linux service tests are run by hand, and so are the server's. v0.23.0 is the last release of the core with programs (every kind of machine, Android's included) and the router installer. | in progress |
+| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1: users, the file, the API, the `tls` way, links with every way, dnstt compatibility removed. Phase 2: `reality`, `cdn`, `quic`. Phase 3: moving between ways. Phase 4: several ways at once; the panel. | phase 1 in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---

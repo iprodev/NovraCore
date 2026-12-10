@@ -53,7 +53,7 @@ func TestTheEngineFindsResolvers(t *testing.T) {
 	body := []byte("found by a search")
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(body) }))
 	defer origin.Close()
-	udp, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	udp, _, pub := startServer(t, ctx, server.ModeRelay, "")
 	working := udp.String()
 
 	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{silentResolver(t)}})
@@ -187,7 +187,7 @@ func TestTheEngineFindsResolvers(t *testing.T) {
 func TestASearchThatFindsNothing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	_, _, pub := startServer(t, ctx, "novra", server.ModeRelay, "")
+	_, _, pub := startServer(t, ctx, server.ModeRelay, "")
 	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{silentResolver(t)}})
 	if err != nil {
 		t.Fatal(err)

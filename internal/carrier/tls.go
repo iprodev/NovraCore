@@ -61,8 +61,7 @@ var browserProtocols = []string{"h2", "http/1.1"}
 // offer by ALPN; nil means what a browser offers. It returns the
 // connection and the protocol the resolver chose.
 func (o Options) dialTLS(ctx context.Context, e Endpoint, protocols []string) (net.Conn, string, error) {
-	fingerprint, err := ParseFingerprint(string(o.Fingerprint))
-	if err != nil {
+	if _, err := ParseFingerprint(string(o.Fingerprint)); err != nil {
 		return nil, "", err
 	}
 	raw, err := o.dial(ctx, e.Addr)
@@ -75,7 +74,20 @@ func (o Options) dialTLS(ctx context.Context, e Endpoint, protocols []string) (n
 		}
 		raw = tlsfrag.Client(raw, *o.Fragment)
 	}
-	name := e.serverName()
+	return o.HandshakeTLS(ctx, raw, e.serverName(), protocols)
+}
+
+// HandshakeTLS completes a TLS handshake over raw that looks like the chosen
+// client's, with the certificate verified for name (or its key pinned).
+// protocols is what to offer by ALPN; nil means what a browser offers. It
+// returns the connection and the protocol the server chose; on failure raw
+// is closed.
+func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, protocols []string) (net.Conn, string, error) {
+	fingerprint, err := ParseFingerprint(string(o.Fingerprint))
+	if err != nil {
+		raw.Close()
+		return nil, "", err
+	}
 	ech := o.ECH[strings.ToLower(name)]
 	// With pins, the certificate is checked here: one an authority signed
 	// for the name passes, and so does one with a pinned key.

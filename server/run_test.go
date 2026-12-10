@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// freePort finds a port free on the loopback, for TCP and, if udp, UDP too.
+func freePort(t *testing.T, udp bool) int {
+	t.Helper()
+	for range 20 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if !udp {
+			ln.Close()
+			return port
+		}
+		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+		ln.Close()
+		if err == nil {
+			pc.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return 0
+}
+
+// testServer is a server run from a file in a directory of its own.
+type testServer struct {
+	*Server
+	path  string
+	token string
+	api   string
+	stop  func()
+}
+
+func startServer(t *testing.T, mutate func(f *File)) *testServer {
+	t.Helper()
+	dir := t.TempDir()
+	priv, _, _ := noise.GenerateKey()
+	if err := os.WriteFile(filepath.Join(dir, "server.key"), []byte(noise.FormatKey(priv)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tlsPort, dnsPort, apiPort := freePort(t, false), freePort(t, true), freePort(t, false)
+	alice, _ := NewUser("alice")
+	f := &File{
+		Exit: Exit{AllowPrivate: true},
+		Inbounds: []Inbound{
+			{Type: InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", tlsPort), Address: fmt.Sprintf("127.0.0.1:%d", tlsPort), Name: "novra.test"},
+			{Type: InboundDNS, Listen: fmt.Sprintf("127.0.0.1:%d", dnsPort), Zone: "t.novra.test", Resolvers: []string{fmt.Sprintf("127.0.0.1:%d", dnsPort)}},
+		},
+		Users: []User{alice},
+		API:   &API{Listen: fmt.Sprintf("127.0.0.1:%d", apiPort), Token: NewToken()},
+		State: "state.json",
+	}
+	if mutate != nil {
+		mutate(f)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := f.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	return runServer(t, path)
+}
+
+func runServer(t *testing.T, path string) *testServer {
+	t.Helper()
+	s, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	ts := &testServer{Server: s, path: path, token: s.File().API.Token, api: "http://" + s.File().API.Listen}
+	stopped := false
+	ts.stop = func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}
+	t.Cleanup(ts.stop)
+	// Wait for the API to answer: everything is listening by then.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := ts.call("GET", "/api/status", nil, nil); err == nil {
+			return ts
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the server did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// call asks the management API; out, if not nil, gets the answer.
+func (ts *testServer) call(method, path string, body, out any) (int, error) {
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, ts.api+path, r)
+	req.Header.Set("Authorization", "Bearer "+ts.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("%s %s: %d %s", method, path, resp.StatusCode, data)
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// payloadServer serves n bytes of a known pattern.
+func payloadServer(t *testing.T, n int) (*httptest.Server, []byte) {
+	t.Helper()
+	body := bytes.Repeat([]byte("novra-0123456789"), n/16+1)[:n]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, body
+}
+
+// connect builds one chain of a link.
+func connect(t *testing.T, link string, index int) (*chain.Chain, error) {
+	t.Helper()
+	return connectWithin(t, link, index, 20*time.Second)
+}
+
+// connectWithin builds one chain of a link, giving up after d.
+func connectWithin(t *testing.T, link string, index int, d time.Duration) (*chain.Chain, error) {
+	t.Helper()
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index >= len(p.Chains) {
+		t.Fatalf("the link has %d chains", len(p.Chains))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	return chain.Build(ctx, builtin.Registry(), transport.Env{}, p.Chains[index])
+}
+
+// fetch gets url through a chain.
+func fetch(t *testing.T, ch *chain.Chain, url string) ([]byte, error) {
+	t.Helper()
+	d, err := ch.Dialer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			a, err := transport.ParseAddress(addr)
+			if err != nil {
+				return nil, err
+			}
+			return d.DialStream(ctx, a)
+		},
+		DisableKeepAlives: true,
+	}}
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+type accounter interface {
+	Account(context.Context) (relay.Account, error)
+}
+
+func TestUsersOverEveryWay(t *testing.T) {
+	ts := startServer(t, nil)
+	dest, body := payloadServer(t, 96<<10)
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := config.DecodeLink(link)
+	if len(p.Chains) != 2 || p.Chains[0].Stages() != "relay > tls > direct" || p.Chains[1].Stages() != "relay > noise-kcp > dns > dns" {
+		t.Fatalf("alice's link: %v", p.Chains)
+	}
+	if p.Name != "novra.test (alice)" || p.ID != "novra-test" {
+		t.Errorf("profile %q, %q", p.ID, p.Name)
+	}
+	for i, name := range []string{"tls", "dns"} {
+		t.Run(name, func(t *testing.T) {
+			ch, err := connect(t, link, i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ch.Close()
+			got, err := fetch(t, ch, dest.URL)
+			if err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("fetched %d bytes, %v", len(got), err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			a, err := ch.Stages()[0].(accounter).Account(ctx)
+			if err != nil || a.Name != "alice" || a.Down < int64(len(body)) || a.Quota != 0 || !a.Expires.IsZero() {
+				t.Errorf("alice's account: %+v, %v", a, err)
+			}
+		})
+	}
+	var users []UserView
+	if _, err := ts.call("GET", "/api/users", nil, &users); err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || users[0].Name != "alice" || users[0].Down < 2*int64(len(body)) || users[0].State != "active" {
+		t.Errorf("users: %+v", users)
+	}
+
+	// A user the server does not know is not answered, over either way.
+	stranger, _ := NewUser("stranger")
+	sp, err := UserProfile(ts.File(), ts.PublicKey(), ts.pins(), &stranger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strangerLink, _ := config.EncodeLink(sp)
+	for i := range 2 {
+		ch, err := connectWithin(t, strangerLink, i, 4*time.Second)
+		var refused *noise.RefusedError
+		if err == nil || errors.As(err, &refused) {
+			t.Errorf("chain %d: a stranger got %v", i, err)
+		}
+		if ch != nil {
+			ch.Close()
+		}
+	}
+	// Nor is a client without a key, where none is let in.
+	keyless, _ := ts.KeylessLink()
+	if ch, err := connectWithin(t, keyless, 1, 4*time.Second); err == nil {
+		ch.Close()
+		t.Error("a client without a key got in")
+	}
+}
+
+// get asks the TLS inbound for a page, as a browser would.
+func get(t *testing.T, addr, path string) (int, string) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: "novra.test", InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if p := conn.ConnectionState().NegotiatedProtocol; p != "http/1.1" {
+		t.Errorf("ALPN: %q", p)
+	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: novra.test\r\nConnection: close\r\n\r\n", path)
+	data, _ := io.ReadAll(conn)
+	resp := string(data)
+	var code int
+	fmt.Sscanf(resp, "HTTP/1.1 %d", &code)
+	return code, resp
+}
+
+func TestTheDecoy(t *testing.T) {
+	ts := startServer(t, nil)
+	addr := ts.File().Inbounds[0].Listen
+	if code, resp := get(t, addr, "/"); code != 200 || !strings.Contains(resp, "<h1>Welcome</h1>") {
+		t.Errorf("the page: %d\n%s", code, resp)
+	}
+	if code, _ := get(t, addr, "/admin"); code != 404 {
+		t.Errorf("another path: %d", code)
+	}
+
+	// With a web server named, it answers instead.
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "a real site, asked for %s", r.URL.Path)
+	}))
+	defer site.Close()
+	ts2 := startServer(t, func(f *File) { f.Inbounds[0].Decoy = strings.TrimPrefix(site.URL, "http://") })
+	if code, resp := get(t, ts2.File().Inbounds[0].Listen, "/blog"); code != 200 || !strings.Contains(resp, "a real site, asked for /blog") {
+		t.Errorf("through the decoy: %d\n%s", code, resp)
+	}
+}
+
+func TestQuotaAndTheAPI(t *testing.T) {
+	ts := startServer(t, func(f *File) {
+		bob, _ := NewUser("bob")
+		bob.Quota = 100e3
+		f.Users = append(f.Users, bob)
+	})
+	dest, body := payloadServer(t, 300<<10)
+	link, _ := ts.UserLink("bob")
+
+	// Bob's quota runs out in the middle of a download: his session is
+	// ended, and he is told so when he comes again.
+	ch, err := connect(t, link, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fetch(t, ch, dest.URL)
+	ch.Close()
+	if err == nil && bytes.Equal(got, body) {
+		t.Fatal("bob downloaded more than his quota")
+	}
+	_, err = connect(t, link, 0)
+	var refused *noise.RefusedError
+	if !errors.As(err, &refused) || refused.Reason != noise.UsedUp {
+		t.Fatalf("bob came again: %v", err)
+	}
+	var v UserView
+	if _, err := ts.call("GET", "/api/users/bob", nil, &v); err != nil || v.State != "used up" || v.Link != link {
+		t.Errorf("bob: %+v, %v", v, err)
+	}
+
+	// More quota lets him in again.
+	if _, err := ts.call("PATCH", "/api/users/bob", map[string]any{"quota": "10MB"}, &v); err != nil || v.Quota != 10e6 || v.State != "active" {
+		t.Fatalf("more quota: %+v, %v", v, err)
+	}
+	ch, err = connect(t, link, 0)
+	if err != nil {
+		t.Fatalf("bob with more quota: %v", err)
+	}
+	ch.Close()
+	if _, err := ts.call("PATCH", "/api/users/bob", map[string]any{"reset": true}, &v); err != nil || v.Used != 0 {
+		t.Errorf("reset: %+v, %v", v, err)
+	}
+
+	// A user added through the API gets a link that works.
+	if code, err := ts.call("POST", "/api/users", map[string]any{"name": "dave", "days": 30, "quota": "1GB"}, &v); err != nil || code != http.StatusCreated {
+		t.Fatalf("add dave: %d, %v", code, err)
+	}
+	if v.Name != "dave" || v.Quota != 1e9 || v.ExpiresAt.Sub(time.Now()) < 29*24*time.Hour || v.Link == "" {
+		t.Errorf("dave: %+v", v)
+	}
+	daveLink := v.Link
+	ch, err = connect(t, daveLink, 1)
+	if err != nil {
+		t.Fatalf("dave over DNS: %v", err)
+	}
+	ch.Close()
+	if code, _ := ts.call("POST", "/api/users", map[string]any{"name": "dave"}, nil); code != http.StatusConflict {
+		t.Errorf("dave again: %d", code)
+	}
+	if code, _ := ts.call("POST", "/api/users", map[string]any{"name": "no spaces"}, nil); code != http.StatusBadRequest {
+		t.Errorf("a bad name: %d", code)
+	}
+
+	// Turned off, he is told so; removed, he hears nothing.
+	if _, err := ts.call("PATCH", "/api/users/dave", map[string]any{"disabled": true}, &v); err != nil || v.State != "disabled" {
+		t.Fatalf("turn dave off: %+v, %v", v, err)
+	}
+	_, err = connect(t, daveLink, 0)
+	if !errors.As(err, &refused) || refused.Reason != noise.Disabled {
+		t.Errorf("dave turned off: %v", err)
+	}
+	if code, err := ts.call("DELETE", "/api/users/dave", nil, nil); err != nil || code != http.StatusNoContent {
+		t.Fatalf("remove dave: %d, %v", code, err)
+	}
+	_, err = connectWithin(t, daveLink, 0, 4*time.Second)
+	if err == nil || errors.As(err, &refused) {
+		t.Errorf("dave removed: %v", err)
+	}
+	if code, _ := ts.call("GET", "/api/users/dave", nil, nil); code != http.StatusNotFound {
+		t.Errorf("dave removed, asked for: %d", code)
+	}
+
+	// The file holds every change.
+	f, err := ReadFile(ts.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.User("dave"); ok {
+		t.Error("dave is still in the file")
+	}
+	if bob, _ := f.User("bob"); bob.Quota != 10e6 {
+		t.Errorf("bob in the file: %+v", bob)
+	}
+
+	// A user written into the file by hand comes in with a reload.
+	erin, _ := NewUser("erin")
+	f.Users = append(f.Users, erin)
+	if err := f.WriteFile(ts.path); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := ts.call("POST", "/api/reload", nil, nil); err != nil || code != http.StatusNoContent {
+		t.Fatalf("reload: %d, %v", code, err)
+	}
+	erinLink, err := ts.UserLink("erin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err = connect(t, erinLink, 0)
+	if err != nil {
+		t.Fatalf("erin: %v", err)
+	}
+	ch.Close()
+
+	// Without the token, nothing.
+	ts.token = "wrong"
+	if code, _ := ts.call("GET", "/api/users", nil, nil); code != http.StatusUnauthorized {
+		t.Errorf("a wrong token: %d", code)
+	}
+}
+
+func TestKeylessAndWhatIsKept(t *testing.T) {
+	ts := startServer(t, func(f *File) { f.Keyless = true })
+	dest, body := payloadServer(t, 32<<10)
+	link, err := ts.KeylessLink()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := connect(t, link, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fetch(t, ch, dest.URL)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("a client without a key: %d bytes, %v", len(got), err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err = ch.Stages()[0].(accounter).Account(ctx)
+	cancel()
+	if transport.CodeOf(err) != transport.DialNotAllowed {
+		t.Errorf("a client without a key asked for its account: %v", err)
+	}
+	ch.Close()
+	var st StatusView
+	if _, err := ts.call("GET", "/api/status", nil, &st); err != nil || st.Keyless == nil || st.Keyless.Down < int64(len(body)) || len(st.Inbounds) != 2 {
+		t.Errorf("status: %+v, %v", st, err)
+	}
+
+	// What was used is written when the server stops, and read when it
+	// starts again.
+	ts.stop()
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(ts.path), "state.json"))
+	if err != nil || !strings.Contains(string(data), `"keyless"`) {
+		t.Fatalf("the state file: %s, %v", data, err)
+	}
+	again := runServer(t, ts.path)
+	if u := again.book.usage()[KeylessName]; u.Down < int64(len(body)) {
+		t.Errorf("after starting again: %+v", u)
+	}
+}

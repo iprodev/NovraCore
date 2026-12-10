@@ -7,6 +7,7 @@ package exit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -45,7 +46,7 @@ var RelaySpec = transport.Spec{
 }
 
 // SOCKS5Spec registers the SOCKS5 exit: the far end of the tunnel is a
-// SOCKS5 proxy, as with a dnstt server forwarding to one.
+// SOCKS5 proxy, as with a server that pipes its streams to one.
 var SOCKS5Spec = transport.Spec{
 	Kind:     transport.KindExit,
 	Name:     SOCKS5Name,
@@ -135,6 +136,26 @@ func (e *tunnelExit) DialPacket(ctx context.Context, dst transport.Address) (net
 		return nil, err
 	}
 	return relay.NewPacketConn(stream), nil
+}
+
+// Account asks the server for the user's own account: what they have used
+// and what they were given. Only the relay exit can; a server that keeps no
+// accounts answers "command not supported".
+func (e *tunnelExit) Account(ctx context.Context) (relay.Account, error) {
+	if e.name != RelayName {
+		return relay.Account{}, errors.ErrUnsupported
+	}
+	var a relay.Account
+	stream, err := e.open(ctx, transport.Address{}, func(rw io.ReadWriter, _ transport.Address) error {
+		var err error
+		a, err = relay.AskAccount(rw)
+		return err
+	})
+	if err != nil {
+		return relay.Account{}, err
+	}
+	stream.Close()
+	return a, nil
 }
 
 // open opens a tunnel stream and runs handshake on it for dst.

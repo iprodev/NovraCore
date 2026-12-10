@@ -323,6 +323,30 @@ func TestTheChainThatConnectedIsTriedFirst(t *testing.T) {
 		!reflect.DeepEqual(order(turned.Chains, "nothing"), []int{0, 1, 2}) || !reflect.DeepEqual(order(turned.Chains, ""), []int{0, 1, 2}) {
 		t.Error("the order of chains")
 	}
+
+	// A way the user turned off is not tried, even where it was the one
+	// that connected; turned on again, it is the same way, remembered.
+	again()
+	off := profileOf("b", "a", "c")
+	off.Chains[2].Off = true
+	if off.Chains[2].Digest() != turned.Chains[2].Digest() {
+		t.Error("turning a way off changed its digest")
+	}
+	if !reflect.DeepEqual(order(off.Chains, off.Chains[2].Digest()), []int{0, 1}) {
+		t.Errorf("order with a way off: %v", order(off.Chains, off.Chains[2].Digest()))
+	}
+	w.Break("b", true)
+	w.Builds()
+	if err := e.Connect(ctx, off, settingsFor(), ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s := await(t, e, StateConnected); s.Chain != "fake-a > direct" {
+		t.Errorf("with c turned off, connected over %s", s.Chain)
+	}
+	if got := w.Builds(); got != "b a" {
+		t.Errorf("built %q: a way turned off was tried, or the others not in order", got)
+	}
+	w.Break("b", false)
 }
 
 // profileHolding returns a profile with a chain for each name, each a

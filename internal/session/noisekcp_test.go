@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +25,7 @@ import (
 const zone = "t.example.com"
 
 // startServer runs a DNS tunnel server whose streams echo their input.
-func startServer(t *testing.T, profile dnswire.Profile, protocol string) (addr string, public []byte) {
+func startServer(t *testing.T, gate session.Gate) (addr string, public []byte) {
 	t.Helper()
 	priv, pub, err := noise.GenerateKey()
 	if err != nil {
@@ -34,11 +36,10 @@ func startServer(t *testing.T, profile dnswire.Profile, protocol string) (addr s
 		t.Fatal(err)
 	}
 	z, _ := dnswire.ParseZone(zone)
-	srv, err := dnswire.NewServer(conn, dnswire.ServerConfig{Zone: z, Profile: profile, ResponseDelay: 200 * time.Millisecond})
+	srv, err := dnswire.NewServer(conn, dnswire.ServerConfig{Zone: z, Profile: dnswire.Native, ResponseDelay: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	prologue, _ := session.PrologueFor(protocol)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -46,14 +47,14 @@ func startServer(t *testing.T, profile dnswire.Profile, protocol string) (addr s
 	go func() { defer wg.Done(); srv.Serve(ctx) }()
 	go func() {
 		defer wg.Done()
-		cfg := session.ServerConfig{PrivateKey: priv, Prologue: prologue, MTU: srv.MaxPacketSize()}
+		cfg := session.ServerConfig{PrivateKey: priv, Gate: gate, MTU: srv.MaxPacketSize()}
 		session.Serve(ctx, srv.Sessions(), cfg, func(_ context.Context, c net.Conn) { io.Copy(c, c) })
 	}()
 	t.Cleanup(func() { cancel(); wg.Wait() })
 	return conn.LocalAddr().String(), pub
 }
 
-func newClient(t *testing.T, addr string, key []byte, profile, protocol string) transport.Tunneler {
+func newClient(t *testing.T, addr string, options map[string]any) transport.Tunneler {
 	t.Helper()
 	ctx := context.Background()
 	env := transport.Env{}
@@ -63,13 +64,11 @@ func newClient(t *testing.T, addr string, key []byte, profile, protocol string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := dnswire.StageSpec.New(ctx, env, c, opts(map[string]any{"zone": zone, "profile": profile}))
+	w, err := dnswire.StageSpec.New(ctx, env, c, opts(map[string]any{"zone": zone, "profile": "native"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := session.NoiseKCPSpec.New(ctx, env, w, opts(map[string]any{
-		"server_key": noise.FormatKey(key), "protocol": protocol,
-	}))
+	s, err := session.NoiseKCPSpec.New(ctx, env, w, opts(options))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,19 +76,67 @@ func newClient(t *testing.T, addr string, key []byte, profile, protocol string) 
 	return s.(transport.Tunneler)
 }
 
-func TestStreamsOverDNS(t *testing.T) {
-	cases := []struct {
-		profile  dnswire.Profile
-		protocol string
-	}{
-		{dnswire.Native, session.ProtocolNovra},
-		{dnswire.Compat, session.ProtocolDnstt},
-	}
-	for _, tc := range cases {
-		t.Run(tc.profile.Name()+"/"+tc.protocol, func(t *testing.T) {
-			addr, key := startServer(t, tc.profile, tc.protocol)
-			client := newClient(t, addr, key, tc.profile.Name(), tc.protocol)
+// book is a gate for tests: users by public key, each with a reason, and
+// what each admitted session carried.
+type book struct {
+	mu      sync.Mutex
+	users   map[string]noise.Refusal
+	keyless bool
+	in, out map[string]int
+	cut     chan struct{}
+	open    int
+}
 
+func newBook() *book {
+	return &book{users: map[string]noise.Refusal{}, in: map[string]int{}, out: map[string]int{}, cut: make(chan struct{})}
+}
+
+func (b *book) gate(user []byte) (*session.Pass, noise.Refusal, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	name := "keyless"
+	if user != nil {
+		name = noise.FormatKey(user)
+		r, ok := b.users[name]
+		if !ok {
+			return nil, 0, false
+		}
+		if r != noise.Admitted {
+			return nil, r, true
+		}
+	} else if !b.keyless {
+		return nil, 0, false
+	}
+	b.open++
+	return &session.Pass{
+		Count: func(in, out int) {
+			b.mu.Lock()
+			b.in[name] += in
+			b.out[name] += out
+			b.mu.Unlock()
+		},
+		Cut:   b.cut,
+		Done:  func() { b.mu.Lock(); b.open--; b.mu.Unlock() },
+		Value: name,
+	}, noise.Admitted, true
+}
+
+func TestStreamsOverDNS(t *testing.T) {
+	b := newBook()
+	userPriv, userPub, _ := noise.GenerateKey()
+	b.users[noise.FormatKey(userPub)] = noise.Admitted
+	b.keyless = true
+	addr, key := startServer(t, b.gate)
+
+	cases := map[string]map[string]any{
+		"with a user key": {"server_key": noise.FormatKey(key), "user_key": noise.FormatKey(userPriv)},
+		// Links made before users existed name the protocol and carry no
+		// user key.
+		"without one": {"server_key": noise.FormatKey(key), "protocol": "novra"},
+	}
+	for name, options := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := newClient(t, addr, options)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
@@ -111,6 +158,100 @@ func TestStreamsOverDNS(t *testing.T) {
 			}
 		})
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, name := range []string{noise.FormatKey(userPub), "keyless"} {
+		// 64 KiB each way, and smux's few bytes of framing.
+		if b.in[name] < 64<<10 || b.in[name] > 70<<10 || b.out[name] < 64<<10 || b.out[name] > 70<<10 {
+			t.Errorf("%.8s: counted %d in, %d out, want a little over %d", name, b.in[name], b.out[name], 64<<10)
+		}
+	}
+}
+
+func TestWhoIsTurnedAwayOverDNS(t *testing.T) {
+	b := newBook()
+	refusedPriv, refusedPub, _ := noise.GenerateKey()
+	b.users[noise.FormatKey(refusedPub)] = noise.UsedUp
+	strangerPriv, _, _ := noise.GenerateKey()
+	addr, key := startServer(t, b.gate)
+	_, otherKey, _ := noise.GenerateKey()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client := newClient(t, addr, map[string]any{"server_key": noise.FormatKey(key), "user_key": noise.FormatKey(refusedPriv)})
+	_, err := client.OpenStream(ctx)
+	var refused *noise.RefusedError
+	if !errors.As(err, &refused) || refused.Reason != noise.UsedUp {
+		t.Fatalf("a user whose traffic is used up got %v", err)
+	}
+
+	for name, options := range map[string]map[string]any{
+		"a stranger":           {"server_key": noise.FormatKey(key), "user_key": noise.FormatKey(strangerPriv)},
+		"no key, none let in":  {"server_key": noise.FormatKey(key)},
+		"another server's key": {"server_key": noise.FormatKey(otherKey), "user_key": noise.FormatKey(refusedPriv)},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := newClient(t, addr, options).OpenStream(ctx)
+		cancel()
+		if err == nil || errors.As(err, &refused) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestACutEndsTheSession(t *testing.T) {
+	b := newBook()
+	userPriv, userPub, _ := noise.GenerateKey()
+	b.users[noise.FormatKey(userPub)] = noise.Admitted
+	addr, key := startServer(t, b.gate)
+	client := newClient(t, addr, map[string]any{"server_key": noise.FormatKey(key), "user_key": noise.FormatKey(userPriv)})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.SetDeadline(time.Now().Add(15 * time.Second))
+	close(b.cut)
+	if _, err := stream.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a stream of a cut session went on")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b.mu.Lock()
+		open := b.open
+		b.mu.Unlock()
+		if open == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d sessions still open after the cut", open)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestOldOptions(t *testing.T) {
+	_, key, _ := noise.GenerateKey()
+	for options, want := range map[string]string{
+		`{"server_key":"` + noise.FormatKey(key) + `","protocol":"dnstt"}`: "no longer spoken",
+		`{"server_key":"` + noise.FormatKey(key) + `","user_key":"00"}`:    "user_key",
+	} {
+		_, err := session.NoiseKCPSpec.New(context.Background(), transport.Env{}, linkerStub{}, json.RawMessage(options))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want an error naming %q", options, err, want)
+		}
+	}
+}
+
+type linkerStub struct{}
+
+func (linkerStub) Name() string                       { return "stub" }
+func (linkerStub) Close() error                       { return nil }
+func (linkerStub) Capabilities() transport.Capability { return transport.CapLink }
+func (linkerStub) OpenLink(context.Context) (net.PacketConn, error) {
+	return nil, errors.New("stub")
 }
 
 func echo(ctx context.Context, client transport.Tunneler, payload []byte) error {
@@ -131,16 +272,4 @@ func echo(ctx context.Context, client transport.Tunneler, payload []byte) error 
 		return fmt.Errorf("echo differs")
 	}
 	return nil
-}
-
-func TestWrongServerKeyFails(t *testing.T) {
-	addr, _ := startServer(t, dnswire.Native, session.ProtocolNovra)
-	_, otherKey, _ := noise.GenerateKey()
-	client := newClient(t, addr, otherKey, "native", session.ProtocolNovra)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if _, err := client.OpenStream(ctx); err == nil {
-		t.Fatal("OpenStream succeeded against a server with a different key")
-	}
 }

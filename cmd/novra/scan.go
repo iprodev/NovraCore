@@ -22,7 +22,6 @@ import (
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/scan"
-	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
@@ -37,7 +36,6 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	fs.SetOutput(io.Discard)
 	linkArg := fs.String("link", "", "")
 	zoneArg := fs.String("zone", "", "")
-	protocol := fs.String("protocol", session.ProtocolNovra, "")
 	concurrency := fs.Int("c", 64, "")
 	timeout := fs.Duration("timeout", 4*time.Second, "")
 	fingerprintArg := fs.String("fingerprint", "", "")
@@ -105,9 +103,7 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		if zone, err = dnswire.ParseZone(*zoneArg); err != nil {
 			return err
 		}
-		if wire, err = wireForProtocol(*protocol); err != nil {
-			return err
-		}
+		wire = dnswire.Native
 	default:
 		return fmt.Errorf("%w: give -link or -zone", errUsage)
 	}
@@ -249,16 +245,6 @@ func carrierTLSOf(p config.Profile) (carrier.Options, error) {
 		}
 	}
 	return carrier.Options{Fragment: &tlsfrag.Default}, nil
-}
-
-func wireForProtocol(protocol string) (dnswire.Profile, error) {
-	switch protocol {
-	case session.ProtocolNovra:
-		return dnswire.Native, nil
-	case session.ProtocolDnstt:
-		return dnswire.Compat, nil
-	}
-	return nil, fmt.Errorf("%w: unknown protocol %q", errUsage, protocol)
 }
 
 // withResolvers sets the resolvers of every DNS carrier in p.

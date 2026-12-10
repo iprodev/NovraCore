@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package server runs the server side of a Novra DNS tunnel: it answers
-// DNS for the tunnel zone, terminates sessions, and relays or pipes each
-// stream.
+// Package server runs the server side of Novra: its ways in (DNS for a
+// tunnel zone, TLS on port 443), the sessions of its users, counted and
+// held to what each was given, and what is done with each stream (relayed
+// or piped). A server is described by a configuration file (File, Open);
+// the older way, a Config with a zone and a key, serves DNS alone, to
+// clients without user keys.
 package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
-	"strings"
 	"sync"
 
-	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/noise"
@@ -37,13 +36,10 @@ type Config struct {
 	// Listen is the address for DNS, on both UDP and TCP, normally ":53".
 	Listen     string
 	PrivateKey []byte
-	// Protocol is ProtocolNovra or ProtocolDnstt. It selects both the
-	// DNS wire profile and the Noise prologue.
-	Protocol string
-	Mode     string
-	Upstream string
-	Policy   Policy
-	Logger   *slog.Logger
+	Mode       string
+	Upstream   string
+	Policy     Policy
+	Logger     *slog.Logger
 }
 
 // ErrConfig is wrapped by every configuration error.
@@ -59,9 +55,6 @@ func (c *Config) Validate() error {
 	if _, err := noise.PublicKey(c.PrivateKey); err != nil {
 		return fmt.Errorf("%w: private key: %v", ErrConfig, err)
 	}
-	if _, err := profileFor(c.Protocol); err != nil {
-		return fmt.Errorf("%w: %v", ErrConfig, err)
-	}
 	switch c.Mode {
 	case "", ModeRelay:
 		if c.Upstream != "" {
@@ -75,16 +68,6 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%w: unknown mode %q", ErrConfig, c.Mode)
 	}
 	return nil
-}
-
-func profileFor(protocol string) (dnswire.Profile, error) {
-	switch protocol {
-	case "", session.ProtocolNovra:
-		return dnswire.Native, nil
-	case session.ProtocolDnstt:
-		return dnswire.Compat, nil
-	}
-	return nil, fmt.Errorf("unknown protocol %q", protocol)
 }
 
 // Run listens on cfg.Listen, on UDP and TCP, and serves until ctx is
@@ -130,25 +113,36 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 		log = slog.New(slog.DiscardHandler)
 	}
 	zone, _ := cfg.zone()
-	profile, _ := profileFor(cfg.Protocol)
-	prologue, _ := session.PrologueFor(cfg.Protocol)
+	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, log)
+	log.Info("serving", "zone", zone.String(), "listen", conn.LocalAddr().String(), "mode", modeName(cfg.Mode))
+	return serveDNS(ctx, zone, conn, ln, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
+}
 
+// exitHandler returns what is done with each stream.
+func exitHandler(mode, upstream string, policy Policy, account func(context.Context) (relay.Account, bool), log *slog.Logger) func(context.Context, net.Conn) {
+	if mode == ModePipe {
+		p := &relay.Pipe{Upstream: upstream, Logger: log.With("component", "pipe")}
+		return p.Handle
+	}
+	r := &relay.Server{Policy: policy, Account: account, Logger: log.With("component", "relay")}
+	return r.Handle
+}
+
+// serveDNS answers DNS for zone on conn (and ln, unless nil) and serves the
+// sessions that arrive in it, until ctx is cancelled. It closes both.
+func serveDNS(ctx context.Context, zone dnswire.Zone, conn net.PacketConn, ln net.Listener, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) error {
 	dns, err := dnswire.NewServer(conn, dnswire.ServerConfig{
-		Zone: zone, Profile: profile, Listener: ln, Logger: log.With("component", "dnswire"),
+		Zone: zone, Profile: dnswire.Native, Listener: ln, Logger: log.With("component", "dnswire"),
 	})
 	if err != nil {
-		closeAll()
+		conn.Close()
+		if ln != nil {
+			ln.Close()
+		}
 		return err
 	}
-
-	var handle func(context.Context, net.Conn)
-	if cfg.Mode == ModePipe {
-		p := &relay.Pipe{Upstream: cfg.Upstream, Logger: log.With("component", "pipe")}
-		handle = p.Handle
-	} else {
-		r := &relay.Server{Policy: cfg.Policy, Logger: log.With("component", "relay")}
-		handle = r.Handle
-	}
+	cfg.MTU = dns.MaxPacketSize()
+	cfg.MTUFor = dns.MaxPacketSizeFor
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -162,37 +156,12 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- session.Serve(ctx, dns.Sessions(), session.ServerConfig{
-			PrivateKey: cfg.PrivateKey,
-			Prologue:   prologue,
-			MTU:        dns.MaxPacketSize(),
-			MTUFor:     dns.MaxPacketSizeFor,
-			Logger:     log.With("component", "session"),
-		}, handle)
+		errs <- session.Serve(ctx, dns.Sessions(), cfg, handle)
 		cancel()
 	}()
-	log.Info("serving", "zone", zone.String(), "listen", conn.LocalAddr().String(),
-		"protocol", protocolName(cfg.Protocol), "mode", modeName(cfg.Mode))
 	wg.Wait()
 	close(errs)
 	return errors.Join(<-errs, <-errs)
-}
-
-// profileID derives a valid profile ID from a zone: dots become hyphens and
-// the result is cut to the 64 characters an ID may hold.
-func profileID(z dnswire.Zone) string {
-	id := strings.ReplaceAll(z.String(), ".", "-")
-	if len(id) > 64 {
-		id = id[:64]
-	}
-	return strings.TrimRight(id, "-")
-}
-
-func protocolName(p string) string {
-	if p == "" {
-		return session.ProtocolNovra
-	}
-	return p
 }
 
 func modeName(m string) string {
@@ -200,103 +169,4 @@ func modeName(m string) string {
 		return ModeRelay
 	}
 	return m
-}
-
-// LinkOptions describe the client profile for a server.
-type LinkOptions struct {
-	Name      string
-	Zone      string
-	PublicKey []byte
-	Protocol  string
-	// Exit is ExitRelay (the default) or ExitSOCKS5.
-	Exit string
-	// Resolvers are given in any form carrier.ParseResolver reads.
-	Resolvers []string
-	// Stealth makes the client's query names shorter and less regular,
-	// at the cost of most of its upstream capacity.
-	Stealth bool
-	// Record is the type of record answers come in: "txt" (the default)
-	// or "aaaa".
-	Record string
-}
-
-// ClientProfile returns the profile a client needs to reach this server.
-func ClientProfile(o LinkOptions) (config.Profile, error) {
-	zone, err := dnswire.ParseZone(o.Zone)
-	if err != nil {
-		return config.Profile{}, err
-	}
-	profile, err := profileFor(o.Protocol)
-	if err != nil {
-		return config.Profile{}, err
-	}
-	if len(o.PublicKey) != noise.KeySize {
-		return config.Profile{}, noise.ErrBadKey
-	}
-	if len(o.Resolvers) == 0 {
-		return config.Profile{}, errors.New("server: at least one resolver is needed")
-	}
-	resolvers := make([]string, len(o.Resolvers))
-	for i, r := range o.Resolvers {
-		e, err := carrier.ParseResolver(r)
-		if err != nil {
-			return config.Profile{}, err
-		}
-		resolvers[i] = e.String()
-	}
-	exitType := o.Exit
-	if exitType == "" {
-		exitType = "relay"
-	}
-	name := o.Name
-	if name == "" {
-		name = zone.String()
-	}
-
-	stage := func(v map[string]any) (config.Stage, error) {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			return config.Stage{}, err
-		}
-		var s config.Stage
-		err = json.Unmarshal(raw, &s)
-		return s, err
-	}
-	exitStage, err := stage(map[string]any{"type": exitType})
-	if err != nil {
-		return config.Profile{}, err
-	}
-	sessionStage, err := stage(map[string]any{
-		"type": "noise-kcp", "server_key": noise.FormatKey(o.PublicKey), "protocol": protocolName(o.Protocol),
-	})
-	if err != nil {
-		return config.Profile{}, err
-	}
-	wire := map[string]any{"type": "dns", "zone": zone.String(), "profile": profile.Name()}
-	if o.Stealth {
-		wire["stealth"] = true
-	}
-	record, err := dnswire.RecordByName(o.Record)
-	if err != nil {
-		return config.Profile{}, err
-	}
-	if record != dnswire.RecordTXT {
-		wire["record"] = record.String()
-	}
-	wireStage, err := stage(wire)
-	if err != nil {
-		return config.Profile{}, err
-	}
-	carrierStage, err := stage(map[string]any{"type": carrier.DNSName, "resolvers": resolvers})
-	if err != nil {
-		return config.Profile{}, err
-	}
-
-	p := config.Profile{
-		Schema: config.SchemaVersion,
-		ID:     profileID(zone),
-		Name:   name,
-		Chains: []config.Chain{{Exit: exitStage, Session: &sessionStage, Wire: &wireStage, Carrier: carrierStage}},
-	}
-	return p, p.Validate()
 }

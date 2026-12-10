@@ -21,7 +21,6 @@ func TestValidate(t *testing.T) {
 	bad := map[string]func(c *Config){
 		"zone":            func(c *Config) { c.Zone = "bad..zone" },
 		"key":             func(c *Config) { c.PrivateKey = []byte{1} },
-		"protocol":        func(c *Config) { c.Protocol = "wireguard" },
 		"mode":            func(c *Config) { c.Mode = "bridge" },
 		"pipe upstream":   func(c *Config) { c.Mode = ModePipe },
 		"relay upstream":  func(c *Config) { c.Upstream = "1.2.3.4:443" },
@@ -44,7 +43,7 @@ func TestClientProfile(t *testing.T) {
 	}
 	c := p.Chains[0]
 	if p.ID != "t-example-com" || p.Name != "t.example.com" || c.Exit.Type != "relay" ||
-		!strings.Contains(string(c.Wire.Options), `"native"`) || !strings.Contains(string(c.Session.Options), `"novra"`) {
+		strings.Contains(string(c.Session.Options), "user_key") {
 		t.Errorf("profile = %+v", p)
 	}
 	if _, err := ClientProfile(LinkOptions{Zone: "t.example.com", PublicKey: pub}); err == nil {
@@ -59,7 +58,7 @@ func TestClientProfile(t *testing.T) {
 func TestLink(t *testing.T) {
 	_, pub, _ := GenerateKey()
 	link, err := Link(LinkOptions{
-		Zone: "t.example.com", PublicKey: pub, Protocol: ProtocolDnstt, Exit: ExitSOCKS5,
+		Zone: "t.example.com", PublicKey: pub, Exit: ExitSOCKS5,
 		Resolvers: []string{"8.8.8.8", "udp://1.1.1.1:53", "tcp://9.9.9.9", "tls://dns.example#9.9.9.9", "https://1.1.1.1"},
 	})
 	if err != nil {
@@ -70,8 +69,7 @@ func TestLink(t *testing.T) {
 		t.Fatalf("the link does not decode: %v", err)
 	}
 	c := p.Chains[0]
-	if p.ID != "t-example-com" || c.Exit.Type != "socks5" || !strings.Contains(string(c.Session.Options), FormatKey(pub)) ||
-		!strings.Contains(string(c.Wire.Options), `"compat"`) {
+	if p.ID != "t-example-com" || c.Exit.Type != "socks5" || !strings.Contains(string(c.Session.Options), FormatKey(pub)) {
 		t.Errorf("unexpected profile: %+v", p)
 	}
 	want := `"resolvers":["8.8.8.8:53","1.1.1.1:53","tcp://9.9.9.9:53","tls://dns.example#9.9.9.9","https://1.1.1.1/dns-query"]`
@@ -124,8 +122,13 @@ func TestProfileIDFitsTheSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := profileID(z)
+	id := profileID(z.String())
 	if len(id) > 64 || strings.HasSuffix(id, "-") {
 		t.Errorf("profileID(%s) = %q", long, id)
+	}
+	for in, want := range map[string]string{"Example.COM": "example-com", "203.0.113.7": "203-0-113-7", "": "novra", "مثال.ir": "ir"} {
+		if got := profileID(in); got != want {
+			t.Errorf("profileID(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

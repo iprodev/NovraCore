@@ -38,10 +38,6 @@ func TestNameCapacity(t *testing.T) {
 	if got := fullShape.capacity(z); got != 147 {
 		t.Fatalf("capacity = %d, want 147", got)
 	}
-	// Same per-packet limit dnstt computes for this zone.
-	if got := upstreamMTU(Compat, fullShape, z); got != 133 {
-		t.Errorf("compat upstream MTU = %d, want 133", got)
-	}
 	if got := upstreamMTU(Native, fullShape, z); got != 140 {
 		t.Errorf("native upstream MTU = %d, want 140", got)
 	}
@@ -54,7 +50,7 @@ func TestStealthShape(t *testing.T) {
 	if got := stealthShape.capacity(z); got != stealthPayload {
 		t.Fatalf("capacity = %d, want %d", got, stealthPayload)
 	}
-	for _, p := range []Profile{Native, Compat} {
+	for _, p := range []Profile{Native} {
 		if got := upstreamMTU(p, stealthShape, z); got < minUpstreamPacket || got > 60 {
 			t.Errorf("%s upstream MTU = %d, want %d to 60", p.Name(), got, minUpstreamPacket)
 		}
@@ -239,7 +235,7 @@ func TestProfilesRoundTrip(t *testing.T) {
 		{[]byte("one")},
 		{[]byte("one"), {}, bytes.Repeat([]byte("x"), 130)},
 	}
-	for _, p := range []Profile{Native, Compat} {
+	for _, p := range []Profile{Native} {
 		for _, packets := range sets {
 			up := p.AppendUpstream(nil, id, packets)
 			if len(up) != p.UpstreamSize(packets) {
@@ -277,9 +273,6 @@ func TestProfilesRejectMalformed(t *testing.T) {
 	}{
 		{Native, []byte{0x40, 1, 2, 3, 4}, []byte{0x05, 'a'}},
 		{Native, []byte{0x20, 1}, []byte{0x80}},
-		{Compat, []byte{1, 2, 3}, []byte{0x00}},
-		{Compat, []byte{1, 2, 3, 4, 5, 6, 7, 8, 0xe5, 1}, []byte{0x00, 0x09, 'a'}},
-		{Compat, []byte{1, 2, 3, 4, 5, 6, 7, 8, 0x05, 'a'}, nil},
 	}
 	for i, tt := range tests {
 		if _, _, err := tt.p.ParseUpstream(tt.up); err == nil {
@@ -290,20 +283,6 @@ func TestProfilesRejectMalformed(t *testing.T) {
 				t.Errorf("case %d: %s ParseDownstream accepted % x", i, tt.p.Name(), tt.down)
 			}
 		}
-	}
-}
-
-// A dnstt client's query payload, built by hand from the documented format,
-// parses with the compat profile.
-func TestCompatParsesDnsttLayout(t *testing.T) {
-	b := []byte("CLIENTID")
-	b = append(b, 0xe3, 0xd9, 0xa3, 0x15)
-	b = append(b, 34)
-	b = append(b, "supercalifragilisticexpialidocious"...)
-	id, packets, err := Compat.ParseUpstream(b)
-	if err != nil || string(id[:]) != "CLIENTID" || len(packets) != 1 ||
-		string(packets[0]) != "supercalifragilisticexpialidocious" {
-		t.Fatalf("got %q %q %v", id, packets, err)
 	}
 }
 
@@ -337,7 +316,7 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("CLIENTID\xe3abc\x03xyz"))
 	f.Add([]byte{0, 3, 'a', 'b', 'c'})
 	f.Fuzz(func(t *testing.T, b []byte) {
-		for _, p := range []Profile{Native, Compat} {
+		for _, p := range []Profile{Native} {
 			p.ParseUpstream(b)
 			p.ParseDownstream(b)
 		}

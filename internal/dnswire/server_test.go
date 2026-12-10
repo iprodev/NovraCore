@@ -303,8 +303,8 @@ func TestTunnelBothWays(t *testing.T) {
 		stealth bool
 		record  Record
 	}{
-		{Native, false, RecordTXT}, {Compat, false, RecordTXT}, {Native, true, RecordTXT}, {Compat, true, RecordTXT},
-		{Native, false, RecordAAAA}, {Compat, true, RecordAAAA},
+		{Native, false, RecordTXT}, {Native, true, RecordTXT},
+		{Native, false, RecordAAAA}, {Native, true, RecordAAAA},
 	} {
 		p := tc.p
 		name := p.Name() + " " + tc.record.String()

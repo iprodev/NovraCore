@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/iprodev/novracore/internal/noise"
+)
+
+// The management API speaks JSON over HTTP, on the loopback unless the
+// operator says otherwise, and asks for the file's token as a bearer token.
+//
+//	GET    /api/status              the server's totals
+//	GET    /api/users               every user, with what each has used
+//	POST   /api/users               add a user (NewUserRequest); its link comes back
+//	GET    /api/users/{name}        one user, and its link
+//	PATCH  /api/users/{name}        change a user (ChangeUserRequest)
+//	DELETE /api/users/{name}        remove a user
+//	GET    /api/users/{name}/link   a user's link
+//	POST   /api/reload              read the configuration file again
+//
+// A failure is {"error": "…"} with a status that says what kind.
+
+// UserView is a user as the API shows it.
+type UserView struct {
+	Name  string `json:"name"`
+	Quota int64  `json:"quota"`
+	Up    int64  `json:"up"`
+	Down  int64  `json:"down"`
+	Used  int64  `json:"used"`
+	// Expires is as the file holds it; ExpiresAt is the moment it means.
+	Expires   string    `json:"expires,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	Disabled  bool      `json:"disabled"`
+	Note      string    `json:"note,omitempty"`
+	Sessions  int       `json:"sessions"`
+	// State is "active", "expired", "used up" or "disabled".
+	State string `json:"state"`
+	Link  string `json:"link,omitempty"`
+}
+
+// StatusView is the server's totals.
+type StatusView struct {
+	PublicKey string        `json:"public_key"`
+	Users     int           `json:"users"`
+	Sessions  int           `json:"sessions"`
+	Up        int64         `json:"up"`
+	Down      int64         `json:"down"`
+	Keyless   *Usage        `json:"keyless,omitempty"`
+	Inbounds  []InboundView `json:"inbounds"`
+}
+
+// InboundView is a way in, as the API shows it.
+type InboundView struct {
+	Type   string `json:"type"`
+	Listen string `json:"listen"`
+	Name   string `json:"name,omitempty"`
+	Zone   string `json:"zone,omitempty"`
+}
+
+// NewUserRequest adds a user. Days, if given, is how many days from now
+// the user's access lasts; Expires names the end instead.
+type NewUserRequest struct {
+	Name    string `json:"name"`
+	Quota   Bytes  `json:"quota,omitempty"`
+	Days    int    `json:"days,omitempty"`
+	Expires string `json:"expires,omitempty"`
+	Note    string `json:"note,omitempty"`
+}
+
+// ChangeUserRequest changes a user; what is left out stays as it is.
+// AddDays adds days to the user's time (from now, if it had run out);
+// Expires "" means never. Reset sets what the user has used back to
+// nothing; NewKey gives the user a new key, so that the old link stops
+// working.
+type ChangeUserRequest struct {
+	Quota    *Bytes  `json:"quota,omitempty"`
+	Expires  *string `json:"expires,omitempty"`
+	AddDays  int     `json:"add_days,omitempty"`
+	Disabled *bool   `json:"disabled,omitempty"`
+	Note     *string `json:"note,omitempty"`
+	Reset    bool    `json:"reset,omitempty"`
+	NewKey   bool    `json:"new_key,omitempty"`
+}
+
+// apiError is a failure with the status it is answered with.
+type apiError struct {
+	status int
+	msg    string
+}
+
+func (e *apiError) Error() string { return e.msg }
+
+func notFound(name string) error {
+	return &apiError{http.StatusNotFound, fmt.Sprintf("there is no user %q", name)}
+}
+
+func badRequest(format string, a ...any) error {
+	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, a...)}
+}
+
+func (s *Server) api(token string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", s.apiStatus)
+	mux.HandleFunc("GET /api/users", s.apiUsers)
+	mux.HandleFunc("POST /api/users", s.apiAddUser)
+	mux.HandleFunc("GET /api/users/{name}", s.apiUser)
+	mux.HandleFunc("PATCH /api/users/{name}", s.apiChangeUser)
+	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
+	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
+	mux.HandleFunc("POST /api/reload", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.Reload(); err != nil {
+			reply(w, nil, badRequest("%v", err))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			reply(w, nil, &apiError{http.StatusUnauthorized, "the token is missing or wrong"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// reply answers with v as JSON, or with err.
+func reply(w http.ResponseWriter, v any, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		status := http.StatusInternalServerError
+		var ae *apiError
+		if errors.As(err, &ae) {
+			status = ae.status
+		} else if errors.Is(err, ErrConfig) {
+			status = http.StatusBadRequest
+		}
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(v)
+}
+
+func decode(r *http.Request, v any) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return badRequest("the request is not as it should be: %v", err)
+	}
+	return nil
+}
+
+// view shows a user with what they have used.
+func (s *Server) view(u User, usage map[string]Usage) UserView {
+	use := usage[u.Name]
+	exp, _ := ParseExpires(u.Expires)
+	v := UserView{
+		Name: u.Name, Quota: int64(u.Quota), Up: use.Up, Down: use.Down, Used: use.Up + use.Down,
+		Expires: u.Expires, ExpiresAt: exp, Disabled: u.Disabled, Note: u.Note, Sessions: use.Sessions,
+		State: "active",
+	}
+	switch {
+	case u.Disabled:
+		v.State = "disabled"
+	case !exp.IsZero() && !s.now().Before(exp):
+		v.State = "expired"
+	case u.Quota > 0 && v.Used >= int64(u.Quota):
+		v.State = "used up"
+	}
+	return v
+}
+
+func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
+	f := s.File()
+	usage := s.book.usage()
+	st := StatusView{PublicKey: noise.FormatKey(s.public), Users: len(f.Users)}
+	for name, u := range usage {
+		st.Sessions += u.Sessions
+		st.Up += u.Up
+		st.Down += u.Down
+		if name == KeylessName && (f.Keyless || u.Up+u.Down > 0) {
+			st.Keyless = &u
+		}
+	}
+	for _, in := range s.started.Inbounds {
+		if !in.Disabled {
+			st.Inbounds = append(st.Inbounds, InboundView{Type: in.Type, Listen: in.listen(), Name: in.Name, Zone: in.Zone})
+		}
+	}
+	reply(w, st, nil)
+}
+
+func (s *Server) apiUsers(w http.ResponseWriter, r *http.Request) {
+	f := s.File()
+	usage := s.book.usage()
+	views := make([]UserView, 0, len(f.Users))
+	for _, u := range f.Users {
+		views = append(views, s.view(u, usage))
+	}
+	reply(w, views, nil)
+}
+
+func (s *Server) apiUser(w http.ResponseWriter, r *http.Request) {
+	s.answerUser(w, r.PathValue("name"), http.StatusOK)
+}
+
+func (s *Server) answerUser(w http.ResponseWriter, name string, status int) {
+	u, ok := s.File().User(name)
+	if !ok {
+		reply(w, nil, notFound(name))
+		return
+	}
+	v := s.view(u, s.book.usage())
+	link, err := s.UserLink(name)
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	v.Link = link
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(v)
+		return
+	}
+	reply(w, v, nil)
+}
+
+func (s *Server) apiAddUser(w http.ResponseWriter, r *http.Request) {
+	var req NewUserRequest
+	if err := decode(r, &req); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	u, err := NewUser(req.Name)
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	if req.Days < 0 || (req.Days > 0 && req.Expires != "") {
+		reply(w, nil, badRequest("give days or expires, not both, and days not below zero"))
+		return
+	}
+	u.Quota, u.Expires, u.Note = req.Quota, req.Expires, req.Note
+	if req.Days > 0 {
+		u.Expires = expiresAfter(time.Time{}, s.now(), req.Days)
+	}
+	_, err = s.change(func(f *File) error {
+		if _, ok := f.User(u.Name); ok {
+			return &apiError{http.StatusConflict, fmt.Sprintf("there is a user %q already", u.Name)}
+		}
+		f.Users = append(f.Users, u)
+		return nil
+	})
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	s.log.Info("user added", "user", u.Name)
+	s.answerUser(w, u.Name, http.StatusCreated)
+}
+
+func (s *Server) apiChangeUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req ChangeUserRequest
+	if err := decode(r, &req); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	if req.AddDays < 0 || (req.AddDays > 0 && req.Expires != nil) {
+		reply(w, nil, badRequest("give add_days or expires, not both, and add_days not below zero"))
+		return
+	}
+	_, err := s.change(func(f *File) error {
+		i := slices.IndexFunc(f.Users, func(u User) bool { return u.Name == name })
+		if i < 0 {
+			return notFound(name)
+		}
+		return ChangeUser(&f.Users[i], req, s.now())
+	})
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	if req.Reset {
+		s.book.reset(name)
+	}
+	s.log.Info("user changed", "user", name)
+	s.answerUser(w, name, http.StatusOK)
+}
+
+// ChangeUser applies a change to a user, as of now. Reset is left to the
+// caller: what a user has used is not in the file.
+func ChangeUser(u *User, req ChangeUserRequest, now time.Time) error {
+	if req.Quota != nil {
+		if *req.Quota < 0 {
+			return badRequest("quota below zero")
+		}
+		u.Quota = *req.Quota
+	}
+	if req.Expires != nil {
+		if _, err := ParseExpires(*req.Expires); err != nil {
+			return badRequest("expires: %v", err)
+		}
+		u.Expires = strings.TrimSpace(*req.Expires)
+	}
+	if req.AddDays > 0 {
+		cur, err := ParseExpires(u.Expires)
+		if err != nil {
+			return err
+		}
+		if cur.IsZero() {
+			cur = now
+		}
+		u.Expires = expiresAfter(cur, now, req.AddDays)
+	}
+	if req.Disabled != nil {
+		u.Disabled = *req.Disabled
+	}
+	if req.Note != nil {
+		u.Note = *req.Note
+	}
+	if req.NewKey {
+		n, err := NewUser(u.Name)
+		if err != nil {
+			return err
+		}
+		u.Key = n.Key
+	}
+	return nil
+}
+
+func (s *Server) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	_, err := s.change(func(f *File) error {
+		i := slices.IndexFunc(f.Users, func(u User) bool { return u.Name == name })
+		if i < 0 {
+			return notFound(name)
+		}
+		f.Users = slices.Delete(f.Users, i, i+1)
+		return nil
+	})
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	s.log.Info("user removed", "user", name)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) apiLink(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, ok := s.File().User(name); !ok {
+		reply(w, nil, notFound(name))
+		return
+	}
+	link, err := s.UserLink(name)
+	reply(w, map[string]string{"link": link}, err)
+}

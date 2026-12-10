@@ -16,6 +16,8 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/transport"
@@ -43,6 +45,11 @@ const (
 	// every time, and be lost again every time.
 	shortLived = 5 * time.Minute
 	lastFor    = 30 * time.Minute
+
+	// A server that keeps accounts is asked for the user's every
+	// accountEvery while connected, each time for at most accountTimeout.
+	accountEvery   = 5 * time.Minute
+	accountTimeout = 30 * time.Second
 )
 
 // Memory is where the engine keeps which chain of a profile connected on
@@ -106,6 +113,13 @@ type Status struct {
 	Trying []string `json:"trying,omitempty"`
 	// Error is why the engine failed, or why it is reconnecting.
 	Error string `json:"error,omitempty"`
+	// Refusal, when the engine failed because the server turned the
+	// user away on every way, says why: "expired", "used_up" or
+	// "disabled". The engine does not try again on its own then.
+	Refusal string `json:"refusal,omitempty"`
+	// Account is what the server says of the user's account, for
+	// servers that keep accounts: what is used and what is left.
+	Account *Account `json:"account,omitempty"`
 	// SOCKS5 is the address the proxy listens on.
 	SOCKS5 string `json:"socks5,omitempty"`
 	// TUN is the name of the tunnel device, if there is one.
@@ -123,6 +137,28 @@ type Status struct {
 	// or refused.
 	Direct  uint64 `json:"direct"`
 	Blocked uint64 `json:"blocked"`
+}
+
+// Account is the user's account on the server, as it last said.
+type Account struct {
+	Name string `json:"name"`
+	// Up and Down are what the user has sent and received through the
+	// server, on every device, since the count was last reset.
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+	// Quota is how much the user may move, up and down together; 0 for
+	// no limit.
+	Quota int64 `json:"quota,omitempty"`
+	// Expires is when the user's access ends; zero for never.
+	Expires time.Time `json:"expires,omitzero"`
+	// Checked is when the server said so.
+	Checked time.Time `json:"checked"`
+}
+
+// accounter is a stage that can ask its server for the user's account:
+// the relay exit.
+type accounter interface {
+	Account(context.Context) (relay.Account, error)
 }
 
 // Engine connects a profile and keeps it connected. It is an actor: the
@@ -163,13 +199,13 @@ type Engine struct {
 	busy atomic.Bool
 
 	// For tests: shorter waits than a person is given.
-	retryFirst, recheckAfter, probeTimeout time.Duration
-	healthInterval, raceAfter              time.Duration
-	searchTimeout, searchEvery             time.Duration
-	wireGuardSearchTimeout                 time.Duration
-	wireGuardCandidates                    func() []netip.AddrPort
-	masqueSearchTimeout                    time.Duration
-	masqueCandidates                       func(h2 bool) []netip.AddrPort
+	retryFirst, recheckAfter, probeTimeout     time.Duration
+	healthInterval, raceAfter, accountInterval time.Duration
+	searchTimeout, searchEvery                 time.Duration
+	wireGuardSearchTimeout                     time.Duration
+	wireGuardCandidates                        func() []netip.AddrPort
+	masqueSearchTimeout                        time.Duration
+	masqueCandidates                           func(h2 bool) []netip.AddrPort
 }
 
 type command struct {
@@ -197,8 +233,11 @@ type event struct {
 	chain *chain.Chain // with EventValidated
 	index int          // with EventValidated: which of the profile's chains
 	err   error        // with EventFailed and EventPathLost
-	net   string       // with EventValidated: the network it was built on
-	of    *chain.Chain // with EventPathLost: the chain that was lost
+	// refusal, with EventFailed, is why the server turned the user away
+	// on every way, if it did.
+	refusal string
+	net     string       // with EventValidated: the network it was built on
+	of      *chain.Chain // with EventPathLost: the chain that was lost
 }
 
 // New returns an engine. It does nothing until Run is called.
@@ -457,6 +496,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if err := apply(EventConnect, func(st *Status) {
 					st.Profile, st.Name = c.connect.profile.ID, c.connect.profile.Name
 					st.Chain, st.Error, st.SOCKS5, st.Network, st.Trying = "", "", "", "", nil
+					st.Refusal, st.Account = "", nil
 				}); err != nil {
 					c.reply <- err
 					continue
@@ -618,7 +658,9 @@ func (e *Engine) Run(ctx context.Context) {
 					}
 				}()
 				e.log.Error("not connected", "err", ev.err)
-				apply(EventFailed, func(st *Status) { st.Chain, st.SOCKS5, st.TUN, st.Error = "", "", "", ev.err.Error() })
+				apply(EventFailed, func(st *Status) {
+					st.Chain, st.SOCKS5, st.TUN, st.Error, st.Refusal = "", "", "", ev.err.Error(), ev.refusal
+				})
 
 			case EventStopped:
 				if state != StateDisconnecting {
@@ -627,6 +669,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s = nil
 				apply(EventStopped, func(st *Status) {
 					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.TUN, st.Network = "", "", "", "", "", "", ""
+					st.Refusal, st.Account = "", nil
 				})
 				for _, w := range waiting {
 					w <- nil
@@ -824,6 +867,12 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			errs[k] = fmt.Errorf("chain %d: %w", f.Index, f.Err)
 		}
 		failure := fmt.Errorf("no chain could connect: %w", errors.Join(errs...))
+		if refusal := refusalOf(r.Failures); refusal != "" {
+			// The server knows the user and will not let them in:
+			// knocking again changes nothing until someone changes
+			// the user's account.
+			return event{kind: EventFailed, err: failure, refusal: refusal}
+		}
 		if !keepTrying || (giveUpAfter > 0 && time.Since(started) >= giveUpAfter) {
 			return event{kind: EventFailed, err: failure}
 		}
@@ -837,6 +886,32 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			wait = retryMax
 		}
 	}
+}
+
+// refusalOf returns why the server turned the user away, if every chain
+// failed that way: "expired", "used_up" or "disabled".
+func refusalOf(failures []chain.Failure) string {
+	if len(failures) == 0 {
+		return ""
+	}
+	reason := ""
+	for _, f := range failures {
+		var refused *noise.RefusedError
+		if !errors.As(f.Err, &refused) {
+			return ""
+		}
+		switch refused.Reason {
+		case noise.Expired:
+			reason = "expired"
+		case noise.UsedUp:
+			reason = "used_up"
+		case noise.Disabled:
+			reason = "disabled"
+		default:
+			reason = "refused"
+		}
+	}
+	return reason
 }
 
 // race runs one round of chain.Race, once the attempts of the round before
@@ -909,15 +984,15 @@ func order(chains []config.Chain, remembered string) []int {
 	first := -1
 	if remembered != "" {
 		for i, c := range chains {
-			if c.Digest() == remembered {
+			if !c.Off && c.Digest() == remembered {
 				first = i
 				out = append(out, i)
 				break
 			}
 		}
 	}
-	for i := range chains {
-		if i != first {
+	for i, c := range chains {
+		if i != first && !c.Off {
 			out = append(out, i)
 		}
 	}
@@ -963,6 +1038,17 @@ func (e *Engine) probe(ctx context.Context, ch *chain.Chain, targets []string) e
 
 // monitorFor starts the goroutine that watches the session's chain.
 func (e *Engine) monitorFor(s *session) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	if s.phase != nil {
+		s.phase()
+	}
+	s.phase = cancel
+	ch := s.chain
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		e.watchAccount(ctx, s.gen, ch)
+	}()
 	targets := s.settings.Health.Targets
 	if len(targets) == 0 {
 		return
@@ -971,12 +1057,6 @@ func (e *Engine) monitorFor(s *session) {
 	if e.healthInterval > 0 {
 		interval = e.healthInterval
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	if s.phase != nil {
-		s.phase()
-	}
-	s.phase = cancel
-	ch := s.chain
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
@@ -990,6 +1070,62 @@ func (e *Engine) monitorFor(s *session) {
 		}
 	}()
 }
+
+// watchAccount asks the server of a chain for the user's account now and
+// every accountEvery, until ctx is done, and puts what it says in the
+// status. A chain without a stage that can ask, or a server that keeps no
+// accounts, is asked no more.
+func (e *Engine) watchAccount(ctx context.Context, gen uint64, ch *chain.Chain) {
+	var asker accounter
+	for _, st := range ch.Stages() {
+		if a, ok := st.(accounter); ok {
+			asker = a
+			break
+		}
+	}
+	if asker == nil {
+		return
+	}
+	for {
+		actx, cancel := context.WithTimeout(ctx, e.accountTimeout())
+		a, err := asker.Account(actx)
+		cancel()
+		switch {
+		case err == nil:
+			acc := &Account{Name: a.Name, Up: a.Up, Down: a.Down, Quota: a.Quota, Expires: a.Expires, Checked: time.Now()}
+			e.mu.Lock()
+			current := e.current == gen
+			if current {
+				e.status.Account = acc
+			}
+			e.mu.Unlock()
+			if current {
+				e.hub.publishState(e.Status())
+			}
+		case ctx.Err() != nil:
+			return
+		case errors.Is(err, errors.ErrUnsupported), transport.CodeOf(err) == transport.DialCommandNotSupported,
+			transport.CodeOf(err) == transport.DialNotAllowed:
+			return // a server without accounts, or a client without one
+		default:
+			e.log.Debug("the account could not be asked for", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(e.accountEvery()):
+		}
+	}
+}
+
+func (e *Engine) accountEvery() time.Duration {
+	if e.accountInterval > 0 {
+		return e.accountInterval
+	}
+	return accountEvery
+}
+
+func (e *Engine) accountTimeout() time.Duration { return accountTimeout }
 
 // monitor watches a chain until ctx is done, and returns an error when the
 // chain no longer carries traffic. Every stream that opens through the

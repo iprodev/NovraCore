@@ -87,7 +87,7 @@ const usage = `usage:
                                     what the routing rules of the settings
                                     make of destinations: tunnel, direct or
                                     block, and which rule said so
-  novra scan (-link LINK | -zone ZONE [-protocol novra|dnstt])
+  novra scan (-link LINK | -zone ZONE)
              [-c 64] [-timeout 4s] [-fingerprint NAME] [-stealth]
              [-record txt|aaaa] [-all] [-top N]
              [-lists system,iran,global] [file|-]
