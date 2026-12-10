@@ -58,8 +58,9 @@ func expandLabel(secret []byte, label string, length int) ([]byte, error) {
 	return hkdf.Expand(sha256.New, secret, string(info), length)
 }
 
-// quicClientHello returns the ClientHello Go's QUIC client sends for name.
-func quicClientHello(name string) ([]byte, error) {
+// quicClientHello returns the ClientHello Go's QUIC client sends for name,
+// from a connection whose source connection ID is scid.
+func quicClientHello(name string, scid []byte) ([]byte, error) {
 	// Classic key shares only: with a post-quantum one the ClientHello
 	// does not fit in one packet of 1200 bytes, and a QUIC client then
 	// sends it in two, which a single datagram of noise cannot be.
@@ -67,15 +68,22 @@ func quicClientHello(name string) ([]byte, error) {
 		ServerName: name, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
 	}})
-	// The transport parameters a browser sends first, in short: an idle
-	// timeout, the largest UDP payload, and stream limits.
+	// The transport parameters a browser sends first: an idle timeout,
+	// the largest UDP payload, data and stream limits, and the source
+	// connection ID, which every client must send.
 	params := []byte{
 		0x01, 0x04, 0x80, 0x00, 0x75, 0x30, // max_idle_timeout 30000
 		0x03, 0x02, 0x45, 0xc0, // max_udp_payload_size 1472
 		0x04, 0x04, 0x80, 0xf0, 0x00, 0x00, // initial_max_data
+		0x05, 0x04, 0x80, 0x60, 0x00, 0x00, // initial_max_stream_data_bidi_local
+		0x06, 0x04, 0x80, 0x60, 0x00, 0x00, // initial_max_stream_data_bidi_remote
+		0x07, 0x04, 0x80, 0x60, 0x00, 0x00, // initial_max_stream_data_uni
 		0x08, 0x02, 0x40, 0x64, // initial_max_streams_bidi 100
 		0x09, 0x02, 0x40, 0x64, // initial_max_streams_uni 100
+		0x0e, 0x01, 0x04, // active_connection_id_limit 4
 	}
+	params = append(params, 0x0f, byte(len(scid))) // initial_source_connection_id
+	params = append(params, scid...)
 	q.SetTransportParameters(params)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -99,13 +107,13 @@ func quicClientHello(name string) ([]byte, error) {
 // quicInitial returns a QUIC version 1 Initial packet from a client,
 // padded to 1200 bytes, that carries a ClientHello for name.
 func quicInitial(name string) ([]byte, error) {
-	hello, err := quicClientHello(name)
-	if err != nil {
-		return nil, err
-	}
 	dcid, scid := make([]byte, 8), make([]byte, 8)
 	rand.Read(dcid)
 	rand.Read(scid)
+	hello, err := quicClientHello(name, scid)
+	if err != nil {
+		return nil, err
+	}
 	key, iv, hp, err := quicInitialKeys(dcid)
 	if err != nil {
 		return nil, err

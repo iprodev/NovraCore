@@ -47,6 +47,12 @@ type Host interface {
 	// Resolvers returns the DNS servers of the network the phone is on,
 	// as addresses with commas between; empty if it cannot tell.
 	Resolvers() string
+	// Network names the network the phone is on, where the phone knows it
+	// better than its address does: a mobile network by its operator
+	// ("mobile 432-11", country and network codes), whose addresses
+	// change from one connection to the next. Empty for the engine to
+	// name it by the address the phone has on it.
+	Network() string
 	// Event is told each event of the engine, as the JSON object the
 	// control API's events.subscribe sends: {"status": ...} for a change
 	// of state, {"log": ...} for a line of the log. It must not block.
@@ -102,7 +108,13 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	// developer's tools show it.
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	eng := engine.New(engine.Config{
-		Registry: registry, Logger: log, Memory: st, Network: platform.NetworkID,
+		Registry: registry, Logger: log, Memory: st,
+		Network: func() string {
+			if name := strings.TrimSpace(host.Network()); name != "" {
+				return name
+			}
+			return platform.NetworkID()
+		},
 		OpenTUN: func(o engine.TUNOptions) (engine.TUNDevice, error) {
 			mtu := o.MTU
 			if mtu == 0 {

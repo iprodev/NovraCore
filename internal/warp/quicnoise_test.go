@@ -83,6 +83,12 @@ func TestTheQUICNoiseIsQUIC(t *testing.T) {
 	if answer[0]&0x80 == 0 || answer[1] != 0 || answer[2] != 0 || answer[3] != 0 || answer[4] != 1 {
 		t.Errorf("the server answered %d bytes beginning %x", n, answer[:min(n, 8)])
 	}
+	// And it goes on with the handshake: a Handshake packet comes with
+	// its Initial. A server that finds the transport parameters wrong
+	// closes the connection in its Initial alone.
+	if next := afterInitial(answer[:n]); len(next) == 0 || next[0]&0x80 == 0 || next[0]&0x30>>4 != 2 {
+		t.Errorf("no Handshake packet after the server's Initial (%d bytes in all)", n)
+	}
 
 	// Each one is new.
 	again, _ := quicInitial("www.google.com")
@@ -99,4 +105,42 @@ func TestTheQUICNoiseIsQUIC(t *testing.T) {
 	}); err != nil || len(first) < 1200 || first[0]&0xc0 != 0xc0 {
 		t.Errorf("the noise began with %d bytes: %v", len(first), err)
 	}
+}
+
+// afterInitial returns what follows the long-header packet that begins b.
+func afterInitial(b []byte) []byte {
+	p := 5
+	if len(b) < p+1 {
+		return nil
+	}
+	p += 1 + int(b[p]) // destination connection ID
+	if len(b) < p+1 {
+		return nil
+	}
+	p += 1 + int(b[p]) // source connection ID
+	token, k := readVarint(b[p:])
+	p += k + int(token)
+	length, k := readVarint(b[p:])
+	p += k + int(length)
+	if k == 0 || p > len(b) {
+		return nil
+	}
+	return b[p:]
+}
+
+// readVarint reads a QUIC variable-length integer, and how many bytes it
+// took; 0 bytes when there is none.
+func readVarint(b []byte) (uint64, int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	n := 1 << (b[0] >> 6)
+	if len(b) < n {
+		return 0, 0
+	}
+	v := uint64(b[0] & 0x3f)
+	for _, c := range b[1:n] {
+		v = v<<8 | uint64(c)
+	}
+	return v, n
 }

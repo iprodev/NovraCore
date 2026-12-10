@@ -35,6 +35,7 @@ type phone struct {
 	events   []string
 	refuse   error
 	resolver string
+	network  string
 }
 
 func (p *phone) OpenTun(name string, mtu int, address4, address6, dns string) (int, error) {
@@ -78,6 +79,12 @@ func (p *phone) Resolvers() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.resolver
+}
+
+func (p *phone) Network() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.network
 }
 
 func (p *phone) Event(event string) {
@@ -150,7 +157,7 @@ func TestService(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	host := &phone{t: t, apps: apps, resolver: "192.168.1.1, fe80::1%wlan0"}
+	host := &phone{t: t, apps: apps, resolver: "192.168.1.1, fe80::1%wlan0", network: "mobile 432-11"}
 	dir := t.TempDir()
 	s, err := start(dir, host, registry)
 	if err != nil {
@@ -225,7 +232,8 @@ func TestService(t *testing.T) {
 	if asked != "novra0 198.18.110.1/30 fd6e:6f76:7261::1/126 198.18.110.2" {
 		t.Errorf("the device was asked for as %q", asked)
 	}
-	if got := call("engine.status", nil); !strings.Contains(got, `"tun":"novra0"`) {
+	// The network is as the phone names it.
+	if got := call("engine.status", nil); !strings.Contains(got, `"tun":"novra0"`) || !strings.Contains(got, `"network":"mobile 432-11"`) {
 		t.Errorf("the status when connected: %s", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
