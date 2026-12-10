@@ -447,6 +447,18 @@ other sizes or whole, noise before QUIC, and other endpoints; for
 WireGuard, a real QUIC Initial packet as the first noise datagram. And the
 app makes WARP profiles with MASQUE first.
 
+Core v0.25.0 mends what a review of that found: the ClientHello in pieces
+of 1 to 4 bytes went whole in such pieces, over ten seconds, longer than a
+probe waits, so that way was never found (now only as far as the end of
+the server name, under a second); the QUIC Initial lacked a transport
+parameter every client sends, so a QUIC server closed the connection at
+once; in the rounds after a search that found nothing, the chain was built
+the blocked way, and the device was moved to WireGuard again each round
+(now it is given up at once, the device is left as it is, and is put back
+on MASQUE after a search for which it was moved found nothing). The other
+chain over MASQUE is searched for at the same time, and a phone names a
+mobile network by its operator, whose addresses change.
+
 ## Not yet
 
 - **MASQUE to an endpoint's IPv6 address** (enrolment takes the IPv4 one),

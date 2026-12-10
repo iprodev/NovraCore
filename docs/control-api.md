@@ -54,7 +54,7 @@ an engine for the methods that only need the store.
 | `warp.register` | `masque_first` (optional), `name` (optional) | `{id, name}` of a new profile: a WARP device is registered with Cloudflare and the profile that reaches the internet through it is stored. Registering accepts Cloudflare's terms of service for WARP; whoever calls this has told the user so |
 | `settings.get` | none | the settings |
 | `settings.put` | `settings` | `{}`; they take effect with the next connection |
-| `scan.start` | `profile`, `chain` (optional), `keep` (optional) | `{}` once the search has begun; how it goes is told to subscribers (`scan`, below). It looks for resolvers that carry the DNS tunnel of the profile's chain `chain`, or of its first chain over DNS: among the chain's own resolvers, then those of the lists `discovery.lists` names. What it finds is remembered for the network the device is on, so that the chain starts from it there; with `keep`, it is also written into the profile, before the chain's own. Code 4 for a profile or chain with no DNS tunnel, code 3 while another search runs |
+| `scan.start` | `profile`, `chain` (optional), `keep` (optional) | `{}` once the search has begun; how it goes is told to subscribers (`scan`, below). It looks for resolvers that carry the DNS tunnel of the profile's chain `chain`, or of its first chain over DNS: among the chain's own resolvers, then those of the lists `discovery.lists` names. What it finds is remembered for the network the device is on, so that the chain starts from it there; with `keep`, it is also written into the profile, before the chain's own, and at most 24 resolvers stay (more only if the profile came with more): those earlier searches put in go, the oldest first, and the profile's own stay; what was remembered of the chain goes over to it as it now is. Code 4 for a profile or chain with no DNS tunnel, code 3 while another search runs |
 | `scan.cancel` | none | `{}`; the search under way, if there is one, ends as `cancelled` |
 
 ## Status
@@ -86,7 +86,10 @@ get in each other's way are tried side by side. Fields that have nothing to say 
 of what applications sent through the tunnel since the engine left `idle`;
 `direct` and `blocked` count the destinations the routing rules had reached
 directly, or refused. `tun` is the name of the tunnel device, when the
-settings ask for one.
+settings ask for one. `network` is the network the device is on, as the
+engine names it to remember what worked there: by the device's address
+(`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
+(`mobile 432-11`).
 
 ## Settings
 

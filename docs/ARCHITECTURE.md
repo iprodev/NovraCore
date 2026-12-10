@@ -839,11 +839,19 @@ all paced 30 ms apart and given 2 s each, for at most 30 s; the first
 answer ends it. The chain is built with what answered, and that is
 remembered for the network once the chain has carried traffic. A search
 that finds nothing says so, and the chain is not built (it would wait for
-a handshake no endpoint gives, holding the device from the MASQUE chains);
-one chain is searched for at most once in ten minutes on a network.
-WireGuard's noise may begin with a real QUIC version 1 Initial packet for a
-common name (`"first": "quic"`, RFC 9001 protection; a QUIC server answers
-it), which the search tries first.
+a handshake no endpoint gives, holding the device from the MASQUE chains).
+One chain is searched for at most once in ten minutes on a network, and
+what the search came to is kept for those ten minutes: in the rounds that
+follow, a chain nothing was found for is given up as soon as its own
+endpoint does not answer, without moving the device or asking the API
+anything, and a way found is tried once. When the user asks to connect
+again, the engine looks again. A device moved from MASQUE to WireGuard for
+a search that found nothing is put back on the MASQUE key of the profile's
+chain over MASQUE, while the API is known to answer, so that MASQUE does
+not need it later. WireGuard's noise may begin with a real QUIC version 1
+Initial packet for a common name (`"first": "quic"`, RFC 9001 protection,
+with the transport parameters every client sends; a QUIC server goes on
+with the handshake), which the search tries first.
 
 The same for MASQUE (implemented, `discover.MASQUEOf`). Before a chain of
 WARP over MASQUE straight over the network is built, its endpoint is asked
@@ -854,11 +862,18 @@ pieces, in pieces of 1 to 4 bytes, or whole, over HTTP/3 with no noise or
 a DNS, STUN or random datagram before QUIC, and then other endpoints in
 each way (over HTTP/3 the two hosts on every documented port and a sample
 of the ranges; over HTTP/2 the two hosts and a sample of 162.159.198.0/24
-and 162.159.199.0/24 on 443), for at most 30 s. The first that answers is
-used and remembered for the network once the chain carried traffic; where
-nothing answers, the chain is given up at once. A profile the app makes
-tries MASQUE first: where WireGuard is filtered, the device is then
-already on the key that works, and needs no API to move.
+and 162.159.199.0/24 on 443), for at most 30 s. Pieces of 1 to 4 bytes go
+only as far as the end of the server name, and the rest in one record: a
+whole ClientHello (about 1.5 kB from Go) in such pieces would take over ten
+seconds, more than a probe waits. The first that answers is used and
+remembered for the network once the chain carried traffic; where nothing
+answers, the chain is given up at once, and as for WireGuard, given up in
+the rounds of the next ten minutes as soon as its endpoint does not answer.
+The profile's other chains over MASQUE are searched for at the same time as
+the first one's search, ahead of their turn, since no device is needed:
+where nothing answers, a round takes one search over MASQUE, not two. A
+profile the app makes tries MASQUE first: where WireGuard is filtered, the
+device is then already on the key that works, and needs no API to move.
 
 ### 9.3 Ladder
 
@@ -874,7 +889,12 @@ remembered by a digest of its configuration, so the memory survives the
 chains being reordered and does not outlive a chain that was changed. A
 network is known by the address the device has on it (its /24, or /64 for
 IPv6), which needs no permission to learn and is only a hint: networks can
-share it, and a wrong guess costs one attempt.
+share it, and a wrong guess costs one attempt. On a phone, a mobile network
+is known by its operator instead (`mobile 432-11`, the country and network
+codes the phone is registered with, which an app reads without asking for
+any permission): a mobile network gives the phone another address, often in
+another /24, at each connection, and what was found on it would otherwise
+be lost each time.
 
 **Racing** (implemented, `chain.Race`). The first chain is started on its
 own. The next is started beside it when it has been tried for three seconds
