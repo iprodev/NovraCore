@@ -1222,7 +1222,7 @@ func TestRouting(t *testing.T) {
 	settings = settingsFor()
 	settings.Routing.Direct = []string{"work"}
 	settings.Routing.Lists = map[string]string{"work": t.TempDir() + "/missing.txt"}
-	if err := e.Connect(ctx, profileOf("a"), settings, ConnectOptions{}); !errors.Is(err, config.ErrInvalid) || !strings.Contains(err.Error(), `routing.direct: list "work"`) {
+	if err := e.Connect(ctx, profileOf("a"), settings, ConnectOptions{}); !errors.Is(err, config.ErrInvalid) || !strings.Contains(err.Error(), `routing.list "work"`) {
 		t.Errorf("a list that cannot be read: %v", err)
 	}
 	if s := e.Status(); s.State != StateIdle {

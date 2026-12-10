@@ -190,3 +190,55 @@ func FuzzName(f *testing.F) {
 		}
 	})
 }
+
+// What an application speaks is told from its first bytes.
+func TestProtocol(t *testing.T) {
+	hello := clientHello(t, "example.com")
+	for name, c := range map[string]struct {
+		first []byte
+		want  string
+	}{
+		"tls":        {hello, "tls"},
+		"http":       {[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), "http"},
+		"bittorrent": {append(append([]byte{}, btHandshake...), make([]byte, 48)...), "bittorrent"},
+		"ssh":        {[]byte("SSH-2.0-OpenSSH_9.6\r\n"), ""},
+		"nothing":    {nil, ""},
+	} {
+		if got := Protocol(c.first); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+
+	quic := make([]byte, 1252)
+	quic[0] = 0xc3
+	binary.BigEndian.PutUint32(quic[1:], 1)
+	quic[5] = 8
+	quic2 := append([]byte(nil), quic...)
+	quic2[0] = 0xd3
+	binary.BigEndian.PutUint32(quic2[1:], 0x6b3343cf)
+	short := append([]byte(nil), quic[:600]...)
+	handshake := append([]byte(nil), quic...)
+	handshake[0] = 0xe3 // a Handshake packet is not how a flow begins
+	syn := make([]byte, 20)
+	syn[0] = 0x41
+	tracker := append(append([]byte{}, utpTracker...), make([]byte, 8)...)
+	dns := []byte{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	for name, c := range map[string]struct {
+		d    []byte
+		want string
+	}{
+		"quic v1":        {quic, "quic"},
+		"quic v2":        {quic2, "quic"},
+		"quic too short": {short, ""},
+		"quic handshake": {handshake, ""},
+		"dht query":      {[]byte("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe"), "bittorrent"},
+		"utp syn":        {syn, "bittorrent"},
+		"tracker":        {tracker, "bittorrent"},
+		"dns":            {dns, ""},
+		"nothing":        {nil, ""},
+	} {
+		if got := DatagramProtocol(c.d); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}

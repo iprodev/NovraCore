@@ -46,9 +46,9 @@ func (s *seen) has(what string) bool {
 	return false
 }
 
-func (s *seen) Names() bool { return false }
+func (s *seen) Sniffs() bool { return false }
 
-func (s *seen) DialStream(_ context.Context, dst transport.Address, _ string) (net.Conn, error) {
+func (s *seen) DialStream(_ context.Context, dst transport.Address, _ ingress.Seen) (net.Conn, error) {
 	s.note("tcp " + dst.String())
 	near, far := net.Pipe()
 	go func() {
@@ -58,7 +58,7 @@ func (s *seen) DialStream(_ context.Context, dst transport.Address, _ string) (n
 	return near, nil
 }
 
-func (s *seen) DialPacket(_ context.Context, dst transport.Address) (net.PacketConn, error) {
+func (s *seen) DialPacket(_ context.Context, dst transport.Address, _ ingress.Seen) (net.PacketConn, error) {
 	s.note("udp " + dst.String())
 	return nil, errors.New("no datagrams in this test")
 }

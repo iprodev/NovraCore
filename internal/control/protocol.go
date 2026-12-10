@@ -18,6 +18,8 @@ import (
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/geo"
+	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/store"
 )
 
@@ -41,6 +43,10 @@ const (
 	MethodScanCancel     = "scan.cancel"
 	MethodSpeed          = "engine.speed"
 	MethodFaster         = "engine.faster"
+	MethodRoutingImport  = "routing.import"
+	MethodRoutingCheck   = "routing.check"
+	MethodGeoInfo        = "geo.info"
+	MethodGeoUpdate      = "geo.update"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -177,6 +183,75 @@ type ImportResult struct {
 // SettingsParams are the parameters of settings.put.
 type SettingsParams struct {
 	Settings config.Settings `json:"settings"`
+}
+
+// RoutingImportParams are those of routing.import.
+type RoutingImportParams struct {
+	// Xray is an Xray configuration, whole or its routing section alone:
+	// as JSON, or as a string that holds it.
+	Xray json.RawMessage `json:"xray"`
+	// Outbounds maps Xray's outbound tags to the IDs of profiles whose
+	// chains what their rules fit goes through.
+	Outbounds map[string]string `json:"outbounds,omitempty"`
+	// Apply puts the routing into the settings, in place of the one
+	// there; without it the routing is only sent back.
+	Apply bool `json:"apply,omitempty"`
+}
+
+// RoutingImportResult is the result of routing.import.
+type RoutingImportResult struct {
+	Routing  router.Config `json:"routing"`
+	Warnings []string      `json:"warnings,omitempty"`
+}
+
+// RoutingCheckParams are those of routing.check.
+type RoutingCheckParams struct {
+	// Destinations are names or addresses, with a port or without one
+	// (443 then).
+	Destinations []string `json:"destinations"`
+	// UDP asks about datagrams rather than streams.
+	UDP bool `json:"udp,omitempty"`
+	// Protocol, if set, is what the application is taken to speak.
+	Protocol string `json:"protocol,omitempty"`
+	// Routing, if set, is checked instead of that of the settings.
+	Routing *router.Config `json:"routing,omitempty"`
+}
+
+// RoutingCheckResult is the result of routing.check.
+type RoutingCheckResult struct {
+	Decisions []RouteDecision `json:"decisions"`
+}
+
+// RouteDecision is what the routing rules make of one destination.
+type RouteDecision struct {
+	Destination string `json:"destination"`
+	Network     string `json:"network"`
+	Action      string `json:"action"`
+	Outbound    string `json:"outbound,omitempty"`
+	Why         string `json:"why"`
+}
+
+// GeoInfoResult is the result of geo.info.
+type GeoInfoResult struct {
+	Files []geo.About `json:"files"`
+	// Countries are the codes of the countries Novra has a list for.
+	Countries []string `json:"countries"`
+	// Sources says where the lists that come with Novra were taken from.
+	Sources string `json:"sources"`
+}
+
+// GeoUpdateParams are those of geo.update.
+type GeoUpdateParams struct {
+	// Kind is "geosite" or "geoip"; empty for both.
+	Kind string `json:"kind,omitempty"`
+	// URL, with a kind, is where it is downloaded from instead of where
+	// the settings say.
+	URL string `json:"url,omitempty"`
+}
+
+// GeoUpdateResult is the result of geo.update.
+type GeoUpdateResult struct {
+	Updated []geo.Info `json:"updated"`
 }
 
 // LinkResult is the result of profiles.link.

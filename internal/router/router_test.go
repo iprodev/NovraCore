@@ -51,15 +51,15 @@ func TestDomesticBypass(t *testing.T) {
 		t.Fatal(err)
 	}
 	for dst, want := range map[string]Decision{
-		"example.ir:443":             {Direct, "list iran"},
-		"www.bank.co.ir:443":         {Direct, "list iran"},
-		"2.144.0.1:443":              {Direct, "list iran"},
-		"example.com:443":            {Tunnel, "default"},
-		"1.1.1.1:443":                {Tunnel, "default"},
-		"192.168.1.1:80":             {Direct, "list private"},
-		"localhost:8080":             {Direct, "list private"},
-		"[fe80::1]:80":               {Direct, "list private"},
-		"[2606:4700:4700::1111]:443": {Tunnel, "default"},
+		"example.ir:443":             {Action: Direct, Why: "list ir"},
+		"www.bank.co.ir:443":         {Action: Direct, Why: "list ir"},
+		"2.144.0.1:443":              {Action: Direct, Why: "list ir"},
+		"example.com:443":            {Action: Tunnel, Why: "default"},
+		"1.1.1.1:443":                {Action: Tunnel, Why: "default"},
+		"192.168.1.1:80":             {Action: Direct, Why: "list private"},
+		"localhost:8080":             {Action: Direct, Why: "list private"},
+		"[fe80::1]:80":               {Action: Direct, Why: "list private"},
+		"[2606:4700:4700::1111]:443": {Action: Tunnel, Why: "default"},
 	} {
 		if got := r.Route("tcp", addr(t, dst)); got != want {
 			t.Errorf("%s: %+v, want %+v", dst, got, want)
@@ -102,24 +102,24 @@ func TestRules(t *testing.T) {
 		network, dst string
 		want         Decision
 	}{
-		{"tcp", "ads.example.com:443", Decision{Block, "rule 1"}},
-		{"tcp", "sub.ads.example.com:443", Decision{Tunnel, "rule 2"}}, // domain fits as it is, not what is under it
-		{"tcp", "example.com:80", Decision{Tunnel, "rule 2"}},
-		{"tcp", "www.example.org:80", Decision{Tunnel, "rule 2"}},
-		{"tcp", "198.51.100.200:25", Decision{Tunnel, "rule 2"}},
-		{"udp", "[2001:db8::5]:443", Decision{Tunnel, "rule 2"}}, // the first that fits decides
-		{"udp", "other.test:443", Decision{Block, "rule 3"}},
-		{"tcp", "other.test:443", Decision{Direct, "default"}},
-		{"udp", "other.test:53", Decision{Direct, "default"}},
-		{"tcp", "wiki.intranet.example:22", Decision{Direct, "rule 4"}},
-		{"tcp", "10.20.1.1:8050", Decision{Direct, "rule 4"}},
-		{"tcp", "10.20.1.1:8101", Decision{Direct, "default"}},
-		{"tcp", "example.ir:80", Decision{Direct, "rule 5"}},
-		{"udp", "example.ir:53", Decision{Direct, "default"}},
-		{"udp", "203.0.113.7:9", Decision{Block, "rule 6"}},
-		{"udp", "203.0.113.8:9", Decision{Direct, "default"}},
+		{"tcp", "ads.example.com:443", Decision{Action: Block, Why: "rule 1"}},
+		{"tcp", "sub.ads.example.com:443", Decision{Action: Tunnel, Why: "rule 2"}}, // domain fits as it is, not what is under it
+		{"tcp", "example.com:80", Decision{Action: Tunnel, Why: "rule 2"}},
+		{"tcp", "www.example.org:80", Decision{Action: Tunnel, Why: "rule 2"}},
+		{"tcp", "198.51.100.200:25", Decision{Action: Tunnel, Why: "rule 2"}},
+		{"udp", "[2001:db8::5]:443", Decision{Action: Tunnel, Why: "rule 2"}}, // the first that fits decides
+		{"udp", "other.test:443", Decision{Action: Block, Why: "rule 3"}},
+		{"tcp", "other.test:443", Decision{Action: Direct, Why: "default"}},
+		{"udp", "other.test:53", Decision{Action: Direct, Why: "default"}},
+		{"tcp", "wiki.intranet.example:22", Decision{Action: Direct, Why: "rule 4"}},
+		{"tcp", "10.20.1.1:8050", Decision{Action: Direct, Why: "rule 4"}},
+		{"tcp", "10.20.1.1:8101", Decision{Action: Direct, Why: "default"}},
+		{"tcp", "example.ir:80", Decision{Action: Direct, Why: "rule 5"}},
+		{"udp", "example.ir:53", Decision{Action: Direct, Why: "default"}},
+		{"udp", "203.0.113.7:9", Decision{Action: Block, Why: "rule 6"}},
+		{"udp", "203.0.113.8:9", Decision{Action: Direct, Why: "default"}},
 		// A name is compared with names, an address with addresses.
-		{"tcp", "EXAMPLE.com:80", Decision{Tunnel, "rule 2"}},
+		{"tcp", "EXAMPLE.com:80", Decision{Action: Tunnel, Why: "rule 2"}},
 	} {
 		if got := r.Route(c.network, addr(t, c.dst)); got != c.want {
 			t.Errorf("%s %s: %+v, want %+v", c.network, c.dst, got, c.want)
@@ -147,16 +147,16 @@ func TestRouteNamed(t *testing.T) {
 		dst, name string
 		want      Decision
 	}{
-		{"1.1.1.1:443", "example.ir", Decision{Direct, "list iran"}},
-		{"1.1.1.1:443", "Example.IR.", Decision{Direct, "list iran"}},
-		{"1.1.1.1:443", "example.com", Decision{Tunnel, "default"}},
-		{"1.1.1.1:443", "", Decision{Tunnel, "default"}},
-		{"2.144.0.1:443", "example.com", Decision{Direct, "list iran"}},
-		{"2.144.0.1:443", "blocked.example", Decision{Block, "rule 1"}},
-		{"192.0.2.1:443", "example.ir", Decision{Tunnel, "rule 2"}},
-		{"192.0.2.1:443", "blocked.example", Decision{Block, "rule 1"}},
+		{"1.1.1.1:443", "example.ir", Decision{Action: Direct, Why: "list ir"}},
+		{"1.1.1.1:443", "Example.IR.", Decision{Action: Direct, Why: "list ir"}},
+		{"1.1.1.1:443", "example.com", Decision{Action: Tunnel, Why: "default"}},
+		{"1.1.1.1:443", "", Decision{Action: Tunnel, Why: "default"}},
+		{"2.144.0.1:443", "example.com", Decision{Action: Direct, Why: "list ir"}},
+		{"2.144.0.1:443", "blocked.example", Decision{Action: Block, Why: "rule 1"}},
+		{"192.0.2.1:443", "example.ir", Decision{Action: Tunnel, Why: "rule 2"}},
+		{"192.0.2.1:443", "blocked.example", Decision{Action: Block, Why: "rule 1"}},
 		// A destination that is a name already keeps it.
-		{"example.com:443", "example.ir", Decision{Tunnel, "default"}},
+		{"example.com:443", "example.ir", Decision{Action: Tunnel, Why: "default"}},
 	} {
 		if got := r.RouteNamed("tcp", addr(t, c.dst), c.name); got != c.want {
 			t.Errorf("%s named %q: %+v, want %+v", c.dst, c.name, got, c.want)

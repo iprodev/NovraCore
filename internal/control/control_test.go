@@ -71,7 +71,7 @@ func startWith(t *testing.T, admit func(net.Conn) (Access, error)) *service {
 	if err := st.PutSettings(settings); err != nil {
 		t.Fatal(err)
 	}
-	eng := engine.New(engine.Config{Registry: reg, Memory: st})
+	eng := engine.New(engine.Config{Registry: reg, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo")})
 	socket := filepath.Join(st.Dir(), "novrad.sock")
 	ln, err := Listen(socket)
 	if err != nil {

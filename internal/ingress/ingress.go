@@ -45,16 +45,27 @@ type Device interface {
 
 // A Dialer reaches the destinations applications ask for.
 type Dialer interface {
-	// Names reports whether the name an application wants could change
-	// what happens to a connection that is known by its address. Where
-	// it could, the name is looked for in what the application sends
-	// first.
-	Names() bool
-	// DialStream opens a stream to dst, which the application may have
-	// named: name is empty where it did not, or was not asked.
-	DialStream(ctx context.Context, dst transport.Address, name string) (net.Conn, error)
+	// Sniffs reports whether what an application sends first could
+	// change what happens to a connection that is known by its address:
+	// by the name it wants, or by what it speaks. Where it could, that
+	// is looked at before the destination is reached.
+	Sniffs() bool
+	// DialStream opens a stream to dst, of which seen says what was
+	// learned; it is empty where nothing was looked at.
+	DialStream(ctx context.Context, dst transport.Address, seen Seen) (net.Conn, error)
 	// DialPacket opens a datagram socket towards dst.
-	DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error)
+	DialPacket(ctx context.Context, dst transport.Address, seen Seen) (net.PacketConn, error)
+}
+
+// Seen is what was learned of a connection from what the application sent
+// first.
+type Seen struct {
+	// Name is the name it wants, as its TLS ClientHello or HTTP request
+	// gives it; empty for a flow of datagrams.
+	Name string
+	// Protocol is what it speaks: "tls", "http", "quic", "bittorrent",
+	// or "" for none of these.
+	Protocol string
 }
 
 // A Resolver answers DNS queries. It returns nil for what gets no answer.
@@ -170,11 +181,11 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 	// takes as long as it takes.
 	defer cancel()
 
-	if !in.dial.Names() || serverFirst[flow.Dst.Port()] {
+	if !in.dial.Sniffs() || serverFirst[flow.Dst.Port()] {
 		// Nothing to wait for: the destination is reached first, and
 		// the application is told what came of it, as by the
 		// destination itself.
-		upstream, err := in.dial.DialStream(ctx, dst, "")
+		upstream, err := in.dial.DialStream(ctx, dst, Seen{})
 		if err != nil {
 			in.log.Debug("a destination was not reached", "dst", dst.String(), "err", err)
 			refuse()
@@ -197,7 +208,8 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 		return
 	}
 	first, name := sniff(conn)
-	upstream, err := in.dial.DialStream(ctx, dst, name)
+	seen := Seen{Name: name, Protocol: router.Protocol(first)}
+	upstream, err := in.dial.DialStream(ctx, dst, seen)
 	if err != nil {
 		in.log.Debug("a destination was not reached", "dst", dst.String(), "name", name, "err", err)
 		conn.Close()
@@ -287,14 +299,32 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 		return
 	}
 	dst := transport.AddressFromAddrPort(flow.Dst)
+	var first []byte
+	var seen Seen
+	if in.dial.Sniffs() {
+		// The flow began with a datagram, which is there to be read.
+		first = make([]byte, maxDatagram)
+		conn.SetReadDeadline(time.Now().Add(sniffTime))
+		n, err := conn.Read(first)
+		if err != nil {
+			return
+		}
+		first = first[:n]
+		seen.Protocol = router.DatagramProtocol(first)
+	}
 	ctx, cancel := context.WithTimeout(in.ctx, dialTime)
-	upstream, err := in.dial.DialPacket(ctx, dst)
+	upstream, err := in.dial.DialPacket(ctx, dst, seen)
 	cancel()
 	if err != nil {
 		in.log.Debug("a destination was not reached", "network", "udp", "dst", dst.String(), "err", err)
 		return
 	}
 	defer upstream.Close()
+	if first != nil {
+		if _, err := upstream.WriteTo(first, nil); err != nil {
+			return
+		}
+	}
 	stop := context.AfterFunc(in.ctx, func() {
 		conn.Close()
 		upstream.Close()

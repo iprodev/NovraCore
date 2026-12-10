@@ -103,7 +103,7 @@ func Run(ctx context.Context, o Options) error {
 
 	eng := engine.New(engine.Config{
 		Registry: o.Registry, Logger: o.Logger, Memory: st, Network: platform.NetworkID,
-		OpenTUN: OpenTUN, Mark: tundev.DefaultMark,
+		OpenTUN: OpenTUN, Mark: tundev.DefaultMark, GeoDir: filepath.Join(st.Dir(), "geo"),
 	})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

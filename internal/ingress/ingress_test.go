@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -29,11 +30,19 @@ type world struct {
 	refused map[string]bool
 }
 
-func (w *world) Names() bool { return w.names }
+func (w *world) Sniffs() bool { return w.names }
 
-func (w *world) DialStream(_ context.Context, dst transport.Address, name string) (net.Conn, error) {
+// spoke writes what an application was seen to speak, if anything.
+func spoke(seen Seen) string {
+	if seen.Protocol == "" {
+		return ""
+	}
+	return " (" + seen.Protocol + ")"
+}
+
+func (w *world) DialStream(_ context.Context, dst transport.Address, seen Seen) (net.Conn, error) {
 	w.mu.Lock()
-	w.streams = append(w.streams, dst.String()+" "+name)
+	w.streams = append(w.streams, dst.String()+" "+seen.Name+spoke(seen))
 	refused := w.refused[dst.String()]
 	w.mu.Unlock()
 	if refused {
@@ -47,9 +56,9 @@ func (w *world) DialStream(_ context.Context, dst transport.Address, name string
 	return near, nil
 }
 
-func (w *world) DialPacket(_ context.Context, dst transport.Address) (net.PacketConn, error) {
+func (w *world) DialPacket(_ context.Context, dst transport.Address, seen Seen) (net.PacketConn, error) {
 	w.mu.Lock()
-	w.packets = append(w.packets, dst.String())
+	w.packets = append(w.packets, dst.String()+spoke(seen))
 	refused := w.refused[dst.String()]
 	w.mu.Unlock()
 	if refused {
@@ -284,8 +293,8 @@ func TestStreamsByName(t *testing.T) {
 
 	streams, _ := w.asked()
 	want := []string{
-		"198.51.100.7:443 www.example.ir", "198.51.100.8:80 plain.example.ir", "198.51.100.9:5222 ",
-		"198.51.100.10:9000 ", "198.51.100.11:22 ", "203.0.113.9:443 refused.example",
+		"198.51.100.7:443 www.example.ir (tls)", "198.51.100.8:80 plain.example.ir (http)", "198.51.100.9:5222 ",
+		"198.51.100.10:9000 ", "198.51.100.11:22 ", "203.0.113.9:443 refused.example (http)",
 	}
 	if len(streams) != len(want) {
 		t.Fatalf("asked for: %q", streams)
@@ -331,6 +340,40 @@ func TestDatagrams(t *testing.T) {
 	}
 	conn.Close()
 	if _, packets := w.asked(); len(packets) != 4 || packets[0] != "198.51.100.7:443" || packets[1] != "[2001:db8::7]:3478" || packets[2] != "198.51.100.53:53" {
+		t.Errorf("flows asked for: %q", packets)
+	}
+}
+
+// With rules that ask what applications speak, the first datagram of a
+// flow is looked at, and sent on first.
+func TestDatagramsSniffed(t *testing.T) {
+	w := &world{names: true}
+	apps := started(t, w, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	quic := make([]byte, 1200)
+	quic[0] = 0xc3
+	binary.BigEndian.PutUint32(quic[1:], 1)
+	quic[5] = 8
+	for dst, first := range map[string][]byte{"198.51.100.7:443": quic, "198.51.100.8:3478": []byte("stun")} {
+		conn, err := apps.DialContext(ctx, "udp", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		for _, d := range [][]byte{first, []byte("two")} {
+			conn.Write(d)
+			buf := make([]byte, 2000)
+			if n, err := conn.Read(buf); err != nil || !bytes.Equal(buf[:n], append([]byte("re:"), d...)) {
+				t.Fatalf("%s: %d bytes came back as %d: %v", dst, len(d), n, err)
+			}
+		}
+		conn.Close()
+	}
+	_, packets := w.asked()
+	slices.Sort(packets)
+	if !slices.Equal(packets, []string{"198.51.100.7:443 (quic)", "198.51.100.8:3478"}) {
 		t.Errorf("flows asked for: %q", packets)
 	}
 }

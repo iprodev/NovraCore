@@ -142,6 +142,12 @@ func (o *outbound) DialStream(ctx context.Context, dst transport.Address) (net.C
 	return counted, nil
 }
 
+// carriesStreams reports whether a chain is up.
+func (o *outbound) carriesStreams() bool {
+	streams, _ := o.current()
+	return streams != nil
+}
+
 // carriesDatagrams reports whether the active chain carries datagrams.
 func (o *outbound) carriesDatagrams() bool {
 	_, packets := o.current()

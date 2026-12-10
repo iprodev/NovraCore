@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -20,10 +19,8 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
-	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/service"
 	"github.com/iprodev/novracore/internal/store"
-	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/version"
 )
 
@@ -461,48 +458,158 @@ func accountLine(a engine.Account) string {
 }
 
 // routeCmd says what the routing rules of the settings make of
-// destinations, without connecting anything.
-func routeCmd(ctx context.Context, args []string, stdout io.Writer) error {
+// destinations, without connecting anything; or, with "import", reads an
+// Xray routing.
+func routeCmd(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	if len(args) > 0 && args[0] == "import" {
+		return routeImport(ctx, args[1:], stdin, stdout)
+	}
 	fs := flag.NewFlagSet("route", flag.ContinueOnError)
 	dir := dirFlag(fs)
 	udp := fs.Bool("udp", false, "")
+	protocol := fs.String("protocol", "", "")
 	if err := cli.Parse(fs, args, 1, 64, ""); err != nil {
 		return err
+	}
+	for _, arg := range fs.Args() {
+		if _, err := control.ParseDestination(arg); err != nil {
+			return cli.Bad("%s: %v", arg, err)
+		}
 	}
 	a, err := openAPI(ctx, *dir)
 	if err != nil {
 		return err
 	}
 	defer a.close()
-	var settings config.Settings
-	if err := a.call(ctx, control.MethodSettingsGet, nil, &settings); err != nil {
+	var result control.RoutingCheckResult
+	if err := a.call(ctx, control.MethodRoutingCheck, control.RoutingCheckParams{Destinations: fs.Args(), UDP: *udp, Protocol: *protocol}, &result); err != nil {
 		return err
 	}
-	rules, err := router.New(settings.Routing)
-	if err != nil {
-		return fmt.Errorf("routing.%w", err)
-	}
-	network := "tcp"
-	if *udp {
-		network = "udp"
-	}
-	for _, arg := range fs.Args() {
-		var dst transport.Address
-		var err error
-		// The port matters to few rules; where none is given, 443 is
-		// what most destinations are asked on.
-		if ip, ipErr := netip.ParseAddr(arg); ipErr == nil {
-			dst = transport.AddressFromAddrPort(netip.AddrPortFrom(ip, 443))
-		} else if dst, err = transport.ParseAddress(arg); errors.Is(err, transport.ErrMissingPort) {
-			dst, err = transport.ParseAddress(arg + ":443")
+	for _, d := range result.Decisions {
+		action := d.Action
+		if d.Outbound != "" {
+			action += " via " + d.Outbound
 		}
-		if err != nil {
-			return cli.Bad("%s: %v", arg, err)
-		}
-		d := rules.Route(network, dst)
-		fmt.Fprintf(stdout, "%s %s: %s (%s)\n", network, dst, d.Action, d.Why)
+		fmt.Fprintf(stdout, "%s %s: %s (%s)\n", d.Network, d.Destination, action, d.Why)
 	}
 	return nil
+}
+
+// outboundFlags gathers -outbound TAG=PROFILE options.
+type outboundFlags map[string]string
+
+func (o outboundFlags) String() string { return "" }
+
+func (o outboundFlags) Set(v string) error {
+	tag, id, ok := strings.Cut(v, "=")
+	if !ok || tag == "" || id == "" {
+		return fmt.Errorf("%q: write TAG=PROFILE", v)
+	}
+	o[tag] = id
+	return nil
+}
+
+// routeImport reads an Xray configuration, whole or its routing section,
+// and prints the routing Novra makes of it; with -apply it puts it into
+// the settings.
+func routeImport(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+	fs := flag.NewFlagSet("route import", flag.ContinueOnError)
+	dir := dirFlag(fs)
+	apply := fs.Bool("apply", false, "")
+	outbounds := outboundFlags{}
+	fs.Var(outbounds, "outbound", "")
+	if err := cli.Parse(fs, args, 1, 1, "the Xray configuration"); err != nil {
+		return err
+	}
+	raw, err := readFileOrStdin(fs.Arg(0), stdin)
+	if err != nil {
+		return err
+	}
+	if !json.Valid(raw) {
+		return cli.Bad("%s is not JSON", fs.Arg(0))
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	var result control.RoutingImportResult
+	if err := a.call(ctx, control.MethodRoutingImport, control.RoutingImportParams{Xray: raw, Outbounds: outbounds, Apply: *apply}, &result); err != nil {
+		return err
+	}
+	for _, w := range result.Warnings {
+		fmt.Fprintln(stdout, "warning:", w)
+	}
+	out, err := json.MarshalIndent(result.Routing, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "%s\n", out)
+	if *apply {
+		fmt.Fprintln(stdout, "The routing is in the settings; it takes effect with the next connection.")
+	}
+	return nil
+}
+
+// readFileOrStdin reads a file, or what comes in when it is "-".
+func readFileOrStdin(name string, stdin io.Reader) ([]byte, error) {
+	if name == "-" {
+		return io.ReadAll(io.LimitReader(stdin, 8<<20))
+	}
+	return os.ReadFile(name)
+}
+
+// geoCmd tells of the lists the routing rules read, and downloads them.
+func geoCmd(ctx context.Context, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return cli.Bad("say info or update")
+	}
+	fs := flag.NewFlagSet("geo "+args[0], flag.ContinueOnError)
+	dir := dirFlag(fs)
+	url := fs.String("url", "", "")
+	switch args[0] {
+	case "info":
+		if err := cli.Parse(fs, args[1:], 0, 0, ""); err != nil {
+			return err
+		}
+	case "update":
+		if err := cli.Parse(fs, args[1:], 0, 1, ""); err != nil {
+			return err
+		}
+	default:
+		return cli.Bad("there is no command %q", "geo "+args[0])
+	}
+	a, err := openAPI(ctx, *dir)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	if args[0] == "info" {
+		var info control.GeoInfoResult
+		if err := a.call(ctx, control.MethodGeoInfo, nil, &info); err != nil {
+			return err
+		}
+		for _, f := range info.Files {
+			line := fmt.Sprintf("%s: %s, %d tags, %d bytes", f.Kind, f.Origin, f.Tags, f.Size)
+			if !f.Modified.IsZero() {
+				line += ", " + f.Modified.Local().Format("2006-01-02 15:04")
+			}
+			fmt.Fprintln(stdout, line)
+		}
+		fmt.Fprintf(stdout, "countries: %d (%s)\n", len(info.Countries), strings.Join(info.Countries, " "))
+		fmt.Fprintf(stdout, "built in: %s", info.Sources)
+		return nil
+	}
+	params := control.GeoUpdateParams{Kind: fs.Arg(0), URL: *url}
+	var result control.GeoUpdateResult
+	err = a.call(ctx, control.MethodGeoUpdate, params, &result)
+	for _, u := range result.Updated {
+		fmt.Fprintf(stdout, "%s: %d tags, %d bytes, from %s\n", u.Kind, u.Tags, u.Size, u.URL)
+	}
+	if err == nil && len(result.Updated) > 0 {
+		fmt.Fprintln(stdout, "The routing rules read them from the next connection on.")
+	}
+	return err
 }
 
 // logCmd follows the engine: its changes of state and its log.

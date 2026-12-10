@@ -84,6 +84,10 @@ type Config struct {
 	// is on, as host:port, for the names the routing rules send directly.
 	// Nil means what the system's files say.
 	Resolvers func() []string
+	// GeoDir, if set, is where lists for the routing rules are kept: the
+	// geosite.dat and geoip.dat that take the place of those that come
+	// with Novra, and the files rules name with ext:.
+	GeoDir string
 }
 
 // ConnectOptions say how a connection is made.
@@ -299,7 +303,7 @@ func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Setting
 	var rules *router.Router
 	if !s.Routing.Empty() {
 		var err error
-		if rules, err = router.New(s.Routing); err != nil {
+		if rules, err = router.NewWith(s.Routing, router.Options{Geo: e.geoFiles()}); err != nil {
 			return config.InvalidSettings("routing.%v", err)
 		}
 	}
@@ -416,6 +420,10 @@ type session struct {
 	// router decides what goes through the tunnel; nil when everything
 	// does.
 	router *router.Router
+	// routes is router as connections are routed by: with a way to look
+	// names up through the tunnel, where its domain strategy asks for
+	// one. Names asked of the resolver are routed by router alone.
+	routes *router.Router
 	// tun is the tunnel device, if the settings ask for one.
 	tun *tunnelDevice
 }
@@ -683,6 +691,8 @@ func (e *Engine) Run(ctx context.Context) {
 // listen opens the session's ingress and starts serving it. Nothing can
 // be dialled through it until a chain is up.
 func (e *Engine) listen(s *session) error {
+	s.routes = e.routerFor(s)
+	e.keepGeoFresh(s)
 	if err := e.serveSOCKS5(s); err != nil {
 		return err
 	}
@@ -718,7 +728,7 @@ func (e *Engine) serveSOCKS5(s *session) error {
 		return fmt.Errorf("the SOCKS5 proxy cannot listen: %w", err)
 	}
 	s.listener = ln
-	dial := &routed{router: s.router, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}
+	dial := &routed{router: s.routes, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}
 	proxy := &socks5.Server{
 		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
 		Username: settings.Username, Password: settings.Password,

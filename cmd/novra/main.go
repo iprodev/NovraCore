@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -76,17 +77,36 @@ const usage = `usage:
   novra settings                    print the settings
   novra settings set <name> <value> change one: socks5.listen 127.0.0.1:1081,
                                     connect_on_start warp, routing.direct
-                                    iran, tun.enabled true (the whole
+                                    ir,private (or cn, ru, any country's
+                                    code), tun.enabled true (the whole
                                     system's traffic; Linux, as root),
                                     discovery.enabled false (no search for
                                     resolvers when a chain's own do not
                                     reach its server), discovery.lists
                                     system,iran. They take effect with the
                                     next connection.
-  novra route [-udp] <host[:port]>...
+  novra route [-udp] [-protocol tls|http|quic|bittorrent] <host[:port]>...
                                     what the routing rules of the settings
                                     make of destinations: tunnel, direct or
                                     block, and which rule said so
+  novra route import [-apply] [-outbound TAG=PROFILE]... <file|->
+                                    read the routing of an Xray
+                                    configuration (whole, or its routing
+                                    section) and print the rules Novra makes
+                                    of it, with what it cannot do as Xray
+                                    would; -apply puts them into the
+                                    settings. Outbounds of the freedom
+                                    protocol, or tagged direct, are reached
+                                    directly; blackhole, or block, refused;
+                                    the rest go through the tunnel, or that
+                                    of PROFILE for TAG.
+  novra geo info                    the lists the rules read with geosite:,
+                                    geoip: and a country's code: built in,
+                                    or downloaded
+  novra geo update [geosite|geoip] [-url URL]
+                                    download the lists (through the tunnel
+                                    while connected) from where the settings
+                                    say (routing.geo), or v2fly's
   novra scan (-link LINK | -zone ZONE)
              [-c 64] [-timeout 4s] [-fingerprint NAME] [-stealth]
              [-record txt|aaaa] [-all] [-top N]
@@ -207,7 +227,9 @@ func dispatch(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	case "settings":
 		return settingsCmd(ctx, args[1:], stdout)
 	case "route":
-		return routeCmd(ctx, args[1:], stdout)
+		return routeCmd(ctx, args[1:], stdin, stdout)
+	case "geo":
+		return geoCmd(ctx, args[1:], stdout)
 	case "scan":
 		return scanCmd(ctx, args[1:], stdin, stdout, stderr)
 	case "link":
@@ -282,9 +304,13 @@ func connect(ctx context.Context, args []string, stdin io.Reader, stderr io.Writ
 		p = stored
 	}
 
+	geoDir := ""
+	if st != nil {
+		geoDir = filepath.Join(st.Dir(), "geo")
+	}
 	eng := engine.New(engine.Config{
 		Registry: builtin.Registry(), Logger: log, Memory: memory, Network: platform.NetworkID,
-		OpenTUN: service.OpenTUN, Mark: tundev.DefaultMark,
+		OpenTUN: service.OpenTUN, Mark: tundev.DefaultMark, GeoDir: geoDir,
 	})
 	updates := eng.Subscribe()
 	defer updates.Cancel()

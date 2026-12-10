@@ -6,8 +6,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 func TestListNames(t *testing.T) {
@@ -142,57 +145,48 @@ func TestLoadList(t *testing.T) {
 	}
 }
 
-// The lists that come with Novra can be read, and hold what they are for.
+// The lists that come with Novra hold what they are for: a country's names
+// and addresses, and what is not on the internet at all.
 func TestBuiltinLists(t *testing.T) {
-	iran, err := builtin[ListIran]()
+	r, err := New(Config{Direct: []string{"iran", "cn", "ru", ListPrivate}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	names, spans := iran.Size()
-	if names != 2 || spans < 1000 || spans > 5000 {
-		t.Errorf("the list of Iran holds %d names and %d runs of addresses", names, spans)
-	}
-	for name, want := range map[string]bool{
-		"ir": true, "example.ir": true, "www.bank.co.ir": true, "xn--mgba3a4f16a": true,
-		"example.com": false, "ir.example.com": false, "example.iq": false,
+	for name, want := range map[string]string{
+		"ir": "list ir", "example.ir": "list ir", "www.bank.co.ir": "list ir", "xn--mgba3a4f16a": "list ir",
+		"digikala.com": "list ir", "baidu.com": "list cn", "www.qq.com": "list cn", "example.cn": "list cn",
+		"xn--fiqs8s": "list cn", "yandex.ru": "list ru", "vk.com": "list ru", "xn--p1ai": "list ru",
+		"printer.local": "list private", "localhost": "list private",
+		"example.com": "default", "ir.example.com": "default", "example.iq": "default", "google.com": "default",
 	} {
-		if got := iran.HasName(name); got != want {
-			t.Errorf("iran: HasName(%q) = %v", name, got)
+		if got := r.Route("tcp", addr(t, name+":443")).Why; got != want {
+			t.Errorf("%s: %s, not %s", name, got, want)
 		}
 	}
-	for text, want := range map[string]bool{
-		// The first and the last address of the first prefixes of the
-		// list, and their neighbours.
-		"2.144.0.0": true, "2.147.255.255": true, "2.143.255.255": false, "2.176.0.0": true, "2.191.255.255": true, "2.192.0.0": false,
-		// Addresses that are certainly somewhere else.
-		"1.1.1.1": false, "8.8.8.8": false, "9.9.9.9": false, "162.159.192.1": false, "127.0.0.1": false, "10.0.0.1": false,
-		"2606:4700:4700::1111": false, "2001:4860:4860::8888": false, "::1": false,
+	for text, want := range map[string]string{
+		"2.144.0.1": "list ir", "5.200.200.200": "list ir", "114.114.114.114": "list cn", "223.5.5.5": "list cn",
+		"77.88.8.8": "list ru", "127.0.0.1": "list private", "10.1.2.3": "list private", "172.31.255.255": "list private",
+		"172.32.0.0": "default", "192.168.1.1": "list private", "169.254.1.1": "list private", "100.64.0.1": "list private",
+		"100.128.0.0": "default", "0.1.2.3": "list private", "::1": "list private", "fe80::1": "list private",
+		"fd00::1": "list private", "2001:db8::1": "default",
+		"1.1.1.1": "default", "8.8.8.8": "default", "9.9.9.9": "default", "162.159.192.1": "default",
+		"2606:4700:4700::1111": "default", "2001:4860:4860::8888": "default",
 	} {
-		if got := iran.HasAddr(netip.MustParseAddr(text)); got != want {
-			t.Errorf("iran: HasAddr(%s) = %v", text, got)
+		addr := netip.MustParseAddr(text)
+		if got := r.Route("udp", transport.AddressFromAddrPort(netip.AddrPortFrom(addr, 53))).Why; got != want {
+			t.Errorf("%s: %s, not %s", text, got, want)
 		}
 	}
-
-	private, err := builtin[ListPrivate]()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for text, want := range map[string]bool{
-		"127.0.0.1": true, "10.1.2.3": true, "172.16.0.1": true, "172.31.255.255": true, "172.32.0.0": false,
-		"192.168.1.1": true, "169.254.1.1": true, "100.64.0.1": true, "100.128.0.0": false, "0.1.2.3": true,
-		"::1": true, "fe80::1": true, "fd00::1": true, "fc00::1": true, "2001:db8::1": false, "1.1.1.1": false,
-	} {
-		if got := private.HasAddr(netip.MustParseAddr(text)); got != want {
-			t.Errorf("private: HasAddr(%s) = %v", text, got)
+	for name, want := range map[string]bool{"iran": true, "ir": true, "cn": true, "us": true, "gb": true, ListPrivate: true, "work": false, "zz": false, "": false, "IR": false} {
+		if Builtin(name) != want {
+			t.Errorf("Builtin(%q) = %v", name, !want)
 		}
 	}
-	for name, want := range map[string]bool{"localhost": true, "printer.local": true, "nas.home.arpa": true, "example.com": false, "arpa": false} {
-		if got := private.HasName(name); got != want {
-			t.Errorf("private: HasName(%q) = %v", name, got)
-		}
+	if got := topLevelDomains("gb"); !slices.Contains(got, "uk") {
+		t.Errorf("Britain's domains: %v", got)
 	}
-	if !Builtin(ListIran) || !Builtin(ListPrivate) || Builtin("work") {
-		t.Error("Builtin")
+	if n := len(Countries()); n < 240 {
+		t.Errorf("lists come for %d countries", n)
 	}
 }
 
@@ -210,8 +204,11 @@ func TestListMerges(t *testing.T) {
 	if l.v4[0].first.String() != "9.0.0.0" || l.v4[0].last.String() != "11.0.0.0" || l.v4[1].first.String() != "192.0.0.0" || l.v4[1].last.String() != "192.0.255.255" {
 		t.Errorf("runs: %v", l.v4)
 	}
-	iran, _ := builtin[ListIran]()
-	for _, spans := range [][]span{iran.v4, iran.v6} {
+	r, err := New(Config{Direct: []string{"ir", "cn"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spans := range [][]span{r.rules[0].addrs.v4, r.rules[0].addrs.v6, r.rules[1].addrs.v4, r.rules[1].addrs.v6} {
 		for i := range spans {
 			if spans[i].last.Less(spans[i].first) {
 				t.Errorf("run %d ends before it begins: %v", i, spans[i])

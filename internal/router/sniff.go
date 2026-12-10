@@ -203,3 +203,54 @@ func hostName(s string) string {
 	}
 	return name
 }
+
+// btHandshake is how a BitTorrent peer begins a connection.
+var btHandshake = append([]byte{19}, "BitTorrent protocol"...)
+
+// Protocol tells what the first bytes of a stream are: "tls", "http" or
+// "bittorrent"; "" for none of them.
+func Protocol(first []byte) string {
+	switch {
+	case len(first) >= 3 && first[0] == 22 && first[1] == 3:
+		return "tls"
+	case bytes.HasPrefix(first, btHandshake):
+		return "bittorrent"
+	}
+	for _, method := range methods {
+		if bytes.HasPrefix(first, method) {
+			return "http"
+		}
+	}
+	return ""
+}
+
+// utpTracker is how a request to a BitTorrent tracker over UDP begins: the
+// protocol's number (BEP 15).
+var utpTracker = []byte{0, 0, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80}
+
+// DatagramProtocol tells what the first datagram of a flow is: "quic" or
+// "bittorrent"; "" for neither.
+func DatagramProtocol(d []byte) string {
+	// A QUIC client's first datagram holds an Initial packet, with a long
+	// header, and is padded to 1200 bytes at least (RFC 9000, 14.1); the
+	// type bits of Initial are 00 in version 1 and 01 in version 2
+	// (RFC 9369).
+	if len(d) >= 1200 && d[0]&0xc0 == 0xc0 && int(d[5]) <= 20 {
+		switch v := binary.BigEndian.Uint32(d[1:5]); {
+		case v == 1 && d[0]&0x30 == 0x00, v == 0x6b3343cf && d[0]&0x30 == 0x10:
+			return "quic"
+		}
+	}
+	switch {
+	// BitTorrent's DHT sends bencoded dictionaries (BEP 5), whose keys
+	// are in order: "a" or "e" or "r" comes first.
+	case len(d) >= 12 && (bytes.HasPrefix(d, []byte("d1:a")) || bytes.HasPrefix(d, []byte("d1:r")) || bytes.HasPrefix(d, []byte("d1:e"))) && d[len(d)-1] == 'e':
+		return "bittorrent"
+	// uTP (BEP 29) begins a connection with ST_SYN of version 1.
+	case len(d) >= 20 && d[0] == 0x41 && d[1] <= 2:
+		return "bittorrent"
+	case len(d) >= 16 && bytes.HasPrefix(d, utpTracker) && binary.BigEndian.Uint32(d[8:12]) == 0:
+		return "bittorrent"
+	}
+	return ""
+}

@@ -3,7 +3,6 @@
 package engine
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/ingress"
 	"github.com/iprodev/novracore/internal/router"
@@ -96,18 +94,12 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 	// The resolvers: through the tunnel for most names, the network's
 	// own for the names the rules send directly.
 	cfg := tundns.Config{Logger: e.log.With("component", "dns")}
-	for _, text := range settings.DNS {
-		endpoint, err := carrier.ParseResolver(text)
-		if err != nil {
-			t.close()
-			return nil, config.InvalidSettings("tun.dns: %v", err)
-		}
-		client := carrier.NewClient(endpoint, carrier.Options{
-			Fingerprint: carrier.FingerprintGo,
-			Dial: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
-				return e.out.DialStream(ctx, transport.AddressFromAddrPort(addr))
-			},
-		})
+	clients, err := e.tunnelResolvers(s.settings)
+	if err != nil {
+		t.close()
+		return nil, err
+	}
+	for _, client := range clients {
 		t.clients = append(t.clients, client)
 		cfg.Tunnel = append(cfg.Tunnel, client)
 	}
@@ -145,7 +137,7 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 		return nil, fmt.Errorf("the tunnel device cannot be opened: %w", err)
 	}
 	t.name = dev.Name()
-	dial := tunDialer{&routed{router: s.router, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}}
+	dial := tunDialer{&routed{router: s.routes, tunnel: e.out, log: e.log.With("component", "router"), c: &e.routes}}
 	in, err := ingress.Start(dev, dial, tundns.New(cfg), log)
 	if err != nil {
 		dev.Close()

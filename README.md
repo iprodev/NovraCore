@@ -2,7 +2,8 @@
 
 **English** · [فارسی](README.fa.md)
 
-Novra gets you onto the open internet from heavily censored networks — even
+Novra gets you onto the open internet from heavily censored networks — in
+China, Russia, Iran, Turkmenistan or wherever the internet is filtered — even
 during shutdowns when the only thing still leaving the country is DNS through
 domestic resolvers.
 
@@ -66,9 +67,10 @@ profiles, connects one and keeps it connected: it checks that the tunnel
 carries traffic, notices when it stops, and connects again. It remembers
 which way of a profile connected on which network and tries that first;
 when that one has not connected within three seconds, the next is started
-beside it, and the first to connect is kept. `novra` tells it what to do. Routing rules say what goes through the tunnel:
-destinations inside Iran can be reached directly, so that banks and public
-services there keep working, and others refused. On Linux, as root, a tunnel
+beside it, and the first to connect is kept. `novra` tells it what to do. Routing rules say what goes through the tunnel,
+written as Xray writes them and imported from an Xray configuration:
+destinations inside one's own country can be reached directly, so that banks
+and public services there keep working, and others refused. On Linux, as root, a tunnel
 device takes the whole system's traffic, DNS included. `novra speed`
 measures the connection through the tunnel, and for WARP over MASQUE,
 `novra faster` looks for a faster way to the endpoint and moves to it.
@@ -233,23 +235,37 @@ traffic it is made again, and the way that connected is tried first next
 time on that network. `novra settings` shows what can be set.
 
 **What goes through the tunnel.** Everything, unless the routing rules say
-otherwise. To reach destinations inside Iran directly (banks and public
-services there refuse visitors from abroad) and the local network too:
+otherwise. To reach destinations inside your country directly (banks and
+public services refuse visitors from abroad) and the local network too, name
+the country by its code — `cn`, `ru`, `ir`, `tr`, any other:
 
 ```sh
-novra settings set routing.direct iran,private
-novra route example.ir example.com 192.168.1.1   # what the rules make of them
+novra settings set routing.direct cn,private
+novra route baidu.com example.com 192.168.1.1   # what the rules make of them
 ```
 
-`iran` holds the names under `.ir` and the addresses registered in Iran;
-`private` holds this device and the local network. Both are part of the
-program and nothing is fetched. A list of your own is a file with a name, an
-address or a prefix on each line, and rules can also refuse destinations or
-choose by port; see
-[the router](docs/ARCHITECTURE.md#53-router). The rules take effect with the
-next connection. An application that hands the proxy names (`socks5h://`, or
-"proxy DNS" in a browser) is routed by name, one that hands it addresses by
-address: Novra looks nothing up to decide.
+A country's list holds the addresses registered there, the names under its
+top-level domains, and for China, Iran and Russia the names of their sites
+under other domains, from v2fly's lists; `private` holds this device and the
+local network. Rules are written as Xray writes them — `geosite:cn`,
+`geoip:ru`, `domain:example.com`, `keyword:`, `regexp:`, `ext:file.dat:tag`
+— and can also choose by port, by protocol (`bittorrent`, `quic`, `tls`,
+`http`) and send what they fit through another profile; see
+[the router](docs/ARCHITECTURE.md#53-router). An Xray configuration you
+already have brings its routing with it:
+
+```sh
+novra route import config.json            # what Novra makes of it, and what it cannot
+novra route import -apply -outbound proxy=warp config.json
+novra geo update                          # newer geosite and geoip lists, through the tunnel
+```
+
+The geosite and geoip lists come with the program; `novra geo update`
+downloads newer ones (v2fly's, or those `routing.geo` names). The rules take
+effect with the next connection. An application that hands the proxy names
+(`socks5h://`, or "proxy DNS" in a browser) is routed by name, one that hands
+it addresses by address: Novra looks nothing up to decide, unless
+`routing.domain_strategy` asks, and then through the tunnel.
 
 **The whole system, not one application** (Linux, as root). With a tunnel
 device every application's traffic goes through the tunnel without being
@@ -290,7 +306,7 @@ TUN driver (`kmod-tun`) from OpenWrt's packages if the firmware lacks it,
 and installs a service that starts with the router, with a firewall zone for
 the tunnel that the LAN forwards to. Profiles and settings are kept in
 `/etc/novra`, which a firmware upgrade keeps. Settings can be given at once,
-`-set routing.direct=iran` to reach Iran directly for example; `novra status`
+`-set routing.direct=iran` to reach Iran directly for example (v0.23.0 has that list alone); `novra status`
 and `logread -e novra` tell how it is going. Run again with another link, it
 changes the profile; `-uninstall` takes it all away (`-purge` the profiles
 too).

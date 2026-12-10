@@ -454,6 +454,9 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		s.Engine.CancelScan()
 		return nil, nil
 
+	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate:
+		return s.routingCall(ctx, method, params)
+
 	case MethodSettingsGet:
 		return s.Store.Settings()
 

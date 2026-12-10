@@ -125,6 +125,25 @@ func TestWhatTheAppReads(t *testing.T) {
 	ask("settings.put", "settings.put", map[string]any{"settings": changed})
 	ask("settings.get", "settings.get", nil)
 
+	// The routing: what it makes of destinations, an Xray routing read
+	// and put in place, and the lists it reads.
+	ask("routing.check", "routing.check", map[string]any{"destinations": []string{"example.ir", "192.168.1.1:80", "example.com"}})
+	xray := `{"outbounds": [{"tag": "proxy", "protocol": "vless"}, {"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}],
+	  "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+	    {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+	    {"type": "field", "domain": ["geosite:category-ads-all"], "outboundTag": "block"},
+	    {"type": "field", "domain": ["geosite:cn", "domain:example.cn"], "outboundTag": "direct"},
+	    {"type": "field", "ip": ["geoip:cn", "geoip:private"], "outboundTag": "direct"},
+	    {"type": "field", "domain": ["domain:work.example"], "outboundTag": "office"}]}}`
+	ask("routing.import", "routing.import", map[string]any{"xray": xray, "outbounds": map[string]string{"office": "home"}})
+	ask("routing.import, applied", "routing.import", map[string]any{"xray": xray, "outbounds": map[string]string{"office": "home"}, "apply": true})
+	ask("routing.check, imported", "routing.check", map[string]any{"destinations": []string{"www.baidu.com", "git.work.example", "example.com"}})
+	ask("geo.info", "geo.info", nil)
+	_, err = s.Call("routing.import", `{"xray": "{\"routing\": "}`)
+	answers["error, routing that is not Xray's"] = steady(t, err.Error())
+	// The settings as they were, for what follows.
+	ask("settings.put, back", "settings.put", map[string]any{"settings": changed})
+
 	// What going wrong looks like.
 	_, err = s.Call("engine.connect", `{"profile":"missing"}`)
 	if err == nil {
@@ -295,7 +314,9 @@ func steady(t *testing.T, text string) any {
 		switch v := v.(type) {
 		case map[string]any:
 			for key, value := range v {
-				if to, ok := fixed[key]; ok {
+				if to, ok := fixed[key]; ok && !(key == "network" && (value == "tcp" || value == "udp")) {
+					// A routing decision's network is TCP or UDP, which
+					// does not differ.
 					v[key] = to
 					continue
 				}

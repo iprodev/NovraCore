@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -108,7 +109,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	// developer's tools show it.
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	eng := engine.New(engine.Config{
-		Registry: registry, Logger: log, Memory: st,
+		Registry: registry, Logger: log, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo"),
 		Network: func() string {
 			if name := strings.TrimSpace(host.Network()); name != "" {
 				return name

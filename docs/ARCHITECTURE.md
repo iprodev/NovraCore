@@ -248,61 +248,128 @@ for.
 The router (`internal/router`, implemented) sits between the ingress and the
 chain and decides what happens to each destination an application asks for:
 `tunnel` (through the chain), `direct` (from this device's own network) or
-`block` (refused; a SOCKS5 client is told "not allowed by ruleset").
+`block` (refused; a SOCKS5 client is told "not allowed by ruleset"). Novra is
+for every country where the internet is censored, so nothing in it is about
+one country: every country has its list, by its code, and rules are written
+as Xray writes them, so that the routing people already have can be brought
+over.
 
 It decides by the `routing` section of the settings (§12):
 
 ```json
 "routing": {
   "rules": [
-    { "domain_suffix": ["ads.example"], "action": "block" },
-    { "network": "udp", "port": ["443"], "action": "block" },
+    { "domain": ["geosite:category-ads-all"], "action": "block" },
+    { "protocol": ["bittorrent"], "action": "direct" },
+    { "domain": ["domain:work.example"], "outbound": "office" },
+    { "ip": ["geoip:cn"], "network": "udp", "port": ["443"], "action": "direct" },
     { "list": ["work"], "port": ["22", "8000-8100"], "action": "direct" }
   ],
-  "direct": ["iran", "private"],
+  "direct": ["cn", "private"],
   "lists": { "work": "/path/to/work.txt" },
-  "default": "tunnel"
+  "default": "tunnel",
+  "domain_strategy": "ip_if_non_match",
+  "geo": { "site_url": "https://…/geosite.dat", "ip_url": "https://…/geoip.dat", "every_h": 24 }
 }
 ```
 
 - **Rules** are looked at in order and the first that fits decides. A rule
-  fits a destination that is one of those it names — by `domain` (the name as
-  it is), `domain_suffix` (the name and every name under it), `ip` (addresses
-  and prefixes) or `list` — on one of its `port`s, over its `network` (`tcp`
-  or `udp`). What a rule does not say, it does not ask.
+  fits a destination that is one of those it names — by `domain`,
+  `domain_suffix` (the name and every name under it), `ip` or `list`; any
+  destination if it names none — on one of its `port`s, over its `network`
+  (`tcp` or `udp`), speaking one of its `protocol`s. What a rule does not
+  say, it does not ask.
+- **Names**, in `domain`, as Xray writes them: `full:a.example.com` (that
+  name alone), `domain:example.com` (it and every name under it),
+  `keyword:google` (every name holding it), `regexp:^cdn[0-9]+\.` (Go's
+  regular expressions, which are Xray's), `geosite:TAG` with
+  `@ATTR` or `@!ATTR` to keep the entries that have an attribute or not
+  (`geosite:google@cn`), and `ext:FILE:TAG` for a list of one's own in
+  Xray's format. A name with no prefix fits as it is, as `full:` does: Xray
+  takes it for `keyword:`, and an imported routing is written out with the
+  prefixes, so the difference never shows.
+- **Addresses**, in `ip`: addresses and prefixes, `geoip:CC`, `geoip:!CC`
+  (every address not in the country's list), `geoip:private` and
+  `ext:FILE:TAG`.
+- **Protocols**, in `protocol`: `tls`, `http` and `bittorrent` from the
+  first bytes of a stream, `quic` and `bittorrent` (DHT, uTP, a tracker)
+  from the first datagram of a flow. They are known where those bytes are
+  read, behind the tunnel device; a client of the proxy says nothing of
+  them, and a rule that asks for a protocol does not fit what it sends.
+- **`outbound`** sends what a rule fits through the chain of another
+  profile, by its ID, instead of the connected one's: an office through
+  its own server, the rest through WARP. The rule's action is `tunnel`, or
+  none. For now what such a rule fits goes through the connected profile's
+  chain; the engine building other profiles' chains is the next step of M8
+  (§19).
 - **`direct`** names lists whose destinations are reached directly. It is the
   short way to write the rule most people want, and is looked at after the
   rules.
 - **`default`** is what happens to what no rule fits: `tunnel` unless said
   otherwise. With `"default": "direct"` only what the rules name goes through
   the tunnel.
-- **Lists.** Two come with Novra. `iran` holds the destinations inside Iran:
-  the names under `.ir` and `.ایران`, and the addresses the regional
-  registries list as allocated or assigned there (§16.1). Banks and public
-  services there refuse visitors from abroad, and reaching them directly is
-  also faster. `private` holds what is not on the internet at all: this
-  device, the local network (RFC 1918, 6598, 3927, 4193, 4291), and the names
-  `localhost`, `.local` and `.home.arpa`. A list of the user's own is a file:
-  one name, address or prefix on a line, `#` for comments. Lists are read
-  when a connection is made; nothing is ever fetched.
+- **Lists.** Novra comes with one for every country, by its ISO 3166 code
+  (`ir`, `cn`, `ru`, `tr`, `ae`, …; `iran` is still read as `ir`): the
+  addresses registered there (`geoip:CC`), the names under its top-level
+  domains, its internationalised ones included (`.ir` and `.ایران`, `.cn`
+  and `.中国`, `.ru` and `.рф`), and, for the countries v2fly keeps one for,
+  the names of its sites under other domains (`cn` for China,
+  `category-ir` for Iran, `category-ru` for Russia: `baidu.com`,
+  `digikala.com`, `vk.com`). Banks and public services refuse visitors from
+  abroad, and reaching them directly is also faster. `private` holds what is
+  not on the internet at all: this device, the local network (RFC 1918,
+  6598, 3927, 4193, 4291), and the names `localhost`, `.local` and
+  `.home.arpa`. A list of the user's own is a file: one name, address or
+  prefix on a line, `#` for comments.
+- **geosite and geoip** are read from Xray's files, `geosite.dat` and
+  `geoip.dat` (`internal/geo`, read without a protobuf library). Novra
+  comes with both, about 1.5 MB together (§16.1): v2fly's
+  `domain-list-community`, 1,561 tags, and the addresses of 238 countries.
+  `novra geo update` (`geo.update`) downloads newer ones — or others, such
+  as those made for Iran or Russia, from `geo.site_url` and `geo.ip_url` —
+  through the tunnel while it is up, and they take the place of those that
+  come with Novra from the next connection on; with `geo.every_h` the engine
+  downloads them that often, while connected. Each is read whole before it
+  is put in place, and one that does not read is refused. Files for `ext:`
+  are names in the same directory (`geo/` in the store), never paths: an
+  engine that runs as root reads them for whoever wrote the rule.
 
 With no rules everything goes through the tunnel, which is how a fresh
 installation behaves: the domestic bypass is a choice, `novra settings set
-routing.direct iran`. `novra route <host>` says what the rules make of a
-destination without connecting anything.
+routing.direct cn,private`. `novra route <host>` (`routing.check`) says what
+the rules make of a destination without connecting anything.
 
-**A name is compared with names and an address with addresses.** Nothing is
-looked up to decide: a rule about addresses does not fit a destination given
-by name. Looking the name up from here would tell the local network every
-name that is asked for, and where names are answered falsely would decide by
-a false answer. So a client that sends names (`socks5h`) is routed by the
-names in the rules and lists, and one that sends addresses by the addresses.
-An ingress that only ever sees addresses (the tunnel device) reads the name from
-what the application sends first — the server name of a TLS ClientHello or
-the `Host` of an HTTP request (`router.Name`, implemented) — and a rule fits
-if it fits the address or that name. With Encrypted ClientHello the name
-found is the one sent in the clear, not the real one. UDP flows are routed by
-address and port only.
+**Xray routing is imported** (`router.FromXray`, `routing.import`, `novra
+route import`): a whole Xray configuration, or its routing section. Each
+outbound tag becomes an action: one the user maps to a profile sends what
+its rules fit through that profile's chain; a `freedom` outbound, or a tag
+named `direct`, is `direct`; `blackhole`, or `block`, is `block`; any other
+is the tunnel. What no rule fits goes where Xray would send it, the first
+outbound. Rules that ask what Novra cannot tell — `inboundTag`, `source`,
+`user`, `attrs`, `process` — are left out, as are those after a rule that
+fits everything; a balancer is the tunnel; and where Xray asks for a name
+and an address together, Novra fits either. Each such difference is said
+as a warning.
+
+**A name is compared with names and an address with addresses**, unless
+`domain_strategy` says otherwise. By default (`as_is`) nothing is looked up
+to decide: a rule about addresses does not fit a destination given by name.
+Looking the name up from here would tell the local network every name that
+is asked for, and where names are answered falsely would decide by a false
+answer. With `ip_if_non_match` a name no rule fits by name is looked up and
+the rules asked about its addresses; with `ip_on_demand` it is looked up as
+soon as a rule about addresses is reached. Either way it is looked up
+**through the tunnel**, at the resolvers of `tun.dns`, never on the local
+network, and what is found is kept for as long as its records allow,
+between thirty seconds and five minutes. So a client that sends names
+(`socks5h`) is routed by the names in the rules and lists, and one that
+sends addresses by the addresses. An ingress that only ever sees addresses
+(the tunnel device) reads the name from what the application sends first —
+the server name of a TLS ClientHello or the `Host` of an HTTP request
+(`router.Name`, implemented) — and a rule fits if it fits the address or
+that name. With Encrypted ClientHello the name found is the one sent in the
+clear, not the real one. UDP flows are routed by address, port and
+protocol; the name inside a QUIC Initial is not read.
 
 What is reached directly does not wait for the tunnel: it works while the
 engine is connecting or reconnecting. A name reached directly is looked up by
@@ -963,7 +1030,11 @@ The lists ask about the tunnel's zone of resolvers that may log it. That is
 no more than the chain's own resolvers see, and the zone is no secret from
 a resolver that carries the tunnel; `discovery.enabled false` keeps the
 engine to the resolvers the profile names. The Iranian list is of
-operators' published addresses and has not been tried from inside Iran.
+operators' published addresses and has not been tried from inside Iran. It
+is the only list of one country's resolvers so far: in a shutdown the
+domestic resolvers are what still reaches the outside, and lists for China,
+Russia and others are to come once there are addresses to trust; until then
+the network's own (`system`) are where a search starts everywhere.
 
 ### 9.2 WARP edge scanner
 
@@ -1226,6 +1297,9 @@ dials through it meanwhile is told there is no connection.
 | `scan.start` / `scan.cancel`   | search for resolvers that carry a chain's DNS tunnel (§9.1) | implemented |
 | `engine.speed`                 | measure the connection: latency, download, upload (§9.2) | implemented |
 | `engine.faster`                | for WARP over MASQUE, move to a faster way to the endpoint (§9.2) | implemented |
+| `routing.import`               | read an Xray routing into rules, and put them in the settings (§5.3) | implemented |
+| `routing.check`                | what the rules make of destinations (§5.3)  | implemented |
+| `geo.info` / `geo.update`      | the geosite and geoip lists read, and downloading newer ones (§5.3) | implemented |
 
 Parameters, results and error codes are in
 [`docs/control-api.md`](control-api.md). Closing the UI never stops the
@@ -1285,7 +1359,7 @@ in a second versioned schema (`config.Settings`):
   "connect_on_start": "home-dns",
   "health": { "targets": ["1.1.1.1:443", "8.8.8.8:443"], "interval_s": 60 },
   "reconnect": { "give_up_after_s": 0 },
-  "routing": { "direct": ["iran"] },
+  "routing": { "direct": ["ir", "private"] },
   "tun": { "enabled": false, "dns": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"] },
   "discovery": { "enabled": true, "lists": ["system", "iran", "global"] }
 }
@@ -1543,12 +1617,14 @@ Data that ships inside the binaries:
 
 | Data | Use | Source and licence |
 |------|-----|--------------------|
-| Address prefixes registered in Iran | the `iran` routing list (§5.3) | [ipverse/country-ip-blocks](https://github.com/ipverse/country-ip-blocks), aggregated from the registries' delegation statistics; CC0 1.0 |
+| Address prefixes registered in each country (`geoip:CC`, the countries' lists) | the routing (§5.3), `internal/geo/data/ip.dat.gz` | [ipverse/country-ip-blocks](https://github.com/ipverse/country-ip-blocks), aggregated from the registries' delegation statistics; CC0 1.0 |
+| Names by site and country (`geosite:TAG`) | the routing (§5.3), `internal/geo/data/site.dat.gz` | [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community), its `dlc.dat` as it is; MIT (`internal/geo/data/LICENSE-v2fly`) |
+| The countries' top-level domains | the countries' lists (§5.3), `internal/router/countries.go` | the root zone, as the [Public Suffix List](https://publicsuffix.org) gives it; facts, not its text |
 | Vazirmatn 33.0.3 | the app's typeface, for Persian and Latin | [rastikerdar/vazirmatn](https://github.com/rastikerdar/vazirmatn); SIL Open Font License 1.1 |
 
-The copy in `internal/router/lists/iran.txt` says when it was taken. It is
-refreshed with releases, by hand; a user who needs a newer one names a file
-of their own in the settings.
+`internal/geo/data/SOURCES` says which release of each list was taken, and
+when; `go run ./gen` in `internal/geo` takes them again. They are refreshed
+with releases; between releases `novra geo update` downloads newer ones.
 
 ### 16.2 Specifications implemented
 
@@ -1647,11 +1723,12 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M3c**   | `warp-masque` exit over HTTP/3 (QUIC, with the HTTP/3 it needs written out; pinned endpoint key; reopening; a check that the tunnel carries data); MASQUE key enrolment and `novra warp register -masque`. | done |
 | **M3d**   | One device for every WARP exit: one registration, one link with a chain for each, and exits that move the device between its two keys through the API. MASQUE over HTTP/2 (`warp-masque-h2`). A scan for MASQUE endpoints, and `novra warp prefer`. The HTTP/2 exit and the move between keys are tested against stand-ins, not yet against Cloudflare. | done |
 | **M4a**   | The engine as an actor (connecting, validating, watching, reconnecting); memory of which chain connects on which network; profile and settings store; control API over a Unix socket; `novrad`; `novra profile`, `up`, `down`, `status`, `log`, `settings`; `novra connect` on the same engine. | done |
-| **M4b**   | Router: rules by name, address, list, port and network, with actions `tunnel`, `direct` and `block`; the lists `iran` (domestic bypass) and `private`, and lists of the user's own; `novra route`; the name in a TLS ClientHello or an HTTP request, for the TUN ingress to come. | done |
+| **M4b**   | Router: rules by name, address, list, port and network, with actions `tunnel`, `direct` and `block`; the lists `iran` (domestic bypass; a list for every country since M8) and `private`, and lists of the user's own; `novra route`; the name in a TLS ClientHello or an HTTP request, for the TUN ingress to come. | done |
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
 | **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). Since 2026-12-10, by the owner's choice, only the Android app is built, tested and released: the core's checks (Go tests and the Android binding) run on every change and its releases are the module versions the app is built on, with no programs; the builds and the router and Linux service tests are run by hand, and so are the server's. v0.23.0 is the last release of the core with programs (every kind of machine, Android's included) and the router installer. | in progress |
 | **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2: `reality`, `cdn`, `quic`. Phase 3: moving between ways. Phase 4: several ways at once; the panel. | phase 1 done |
+| **M8**    | For every censored country, not one: Novra is used in China, Russia, Iran and elsewhere (decided 2026-12-10). Step 1: Xray's routing (§5.3) — names and addresses as Xray writes them, geosite and geoip from Xray's files, built in and downloaded, a list for every country, protocols sniffed, the domain strategy with lookups through the tunnel, rules that name another profile's chain, and Xray routing imported (`routing.import`, `routing.check`, `geo.info`, `geo.update`; `novra route import`, `novra geo`). Step 2: the engine builds the chains of the profiles rules name. Step 3: the app in Chinese, Russian, Turkish and Arabic as well, English where the phone's language is none of its own, a country chosen for the domestic bypass, Xray routing imported. Then phase 2 of M7. | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 
 ---

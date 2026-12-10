@@ -48,6 +48,10 @@
     "code": 1,
     "message": "store: no such profile: \"missing\""
   },
+  "error, routing that is not Xray's": {
+    "code": -32602,
+    "message": "xray: unexpected EOF"
+  },
   "error, scan of a profile with no DNS tunnel": {
     "code": 4,
     "message": "engine: no chain of the profile runs over DNS"
@@ -125,6 +129,272 @@
       ],
       "tun": "novra0"
     }
+  },
+  "geo.info": {
+    "countries": [
+      "ad",
+      "ae",
+      "af",
+      "ag",
+      "ai",
+      "al",
+      "am",
+      "ao",
+      "aq",
+      "ar",
+      "as",
+      "at",
+      "au",
+      "aw",
+      "ax",
+      "az",
+      "ba",
+      "bb",
+      "bd",
+      "be",
+      "bf",
+      "bg",
+      "bh",
+      "bi",
+      "bj",
+      "bl",
+      "bm",
+      "bn",
+      "bo",
+      "bq",
+      "br",
+      "bs",
+      "bt",
+      "bv",
+      "bw",
+      "by",
+      "bz",
+      "ca",
+      "cc",
+      "cd",
+      "cf",
+      "cg",
+      "ch",
+      "ci",
+      "ck",
+      "cl",
+      "cm",
+      "cn",
+      "co",
+      "cr",
+      "cu",
+      "cv",
+      "cw",
+      "cx",
+      "cy",
+      "cz",
+      "de",
+      "dj",
+      "dk",
+      "dm",
+      "do",
+      "dz",
+      "ec",
+      "ee",
+      "eg",
+      "er",
+      "es",
+      "et",
+      "fi",
+      "fj",
+      "fk",
+      "fm",
+      "fo",
+      "fr",
+      "ga",
+      "gb",
+      "gd",
+      "ge",
+      "gf",
+      "gg",
+      "gh",
+      "gi",
+      "gl",
+      "gm",
+      "gn",
+      "gp",
+      "gq",
+      "gr",
+      "gs",
+      "gt",
+      "gu",
+      "gw",
+      "gy",
+      "hk",
+      "hm",
+      "hn",
+      "hr",
+      "ht",
+      "hu",
+      "id",
+      "ie",
+      "il",
+      "im",
+      "in",
+      "io",
+      "iq",
+      "ir",
+      "is",
+      "it",
+      "je",
+      "jm",
+      "jo",
+      "jp",
+      "ke",
+      "kg",
+      "kh",
+      "ki",
+      "km",
+      "kn",
+      "kp",
+      "kr",
+      "kw",
+      "ky",
+      "kz",
+      "la",
+      "lb",
+      "lc",
+      "li",
+      "lk",
+      "lr",
+      "ls",
+      "lt",
+      "lu",
+      "lv",
+      "ly",
+      "ma",
+      "mc",
+      "md",
+      "me",
+      "mf",
+      "mg",
+      "mh",
+      "mk",
+      "ml",
+      "mm",
+      "mn",
+      "mo",
+      "mp",
+      "mq",
+      "mr",
+      "ms",
+      "mt",
+      "mu",
+      "mv",
+      "mw",
+      "mx",
+      "my",
+      "mz",
+      "na",
+      "nc",
+      "ne",
+      "nf",
+      "ng",
+      "ni",
+      "nl",
+      "no",
+      "np",
+      "nr",
+      "nu",
+      "nz",
+      "om",
+      "pa",
+      "pe",
+      "pf",
+      "pg",
+      "ph",
+      "pk",
+      "pl",
+      "pm",
+      "pn",
+      "pr",
+      "ps",
+      "pt",
+      "pw",
+      "py",
+      "qa",
+      "re",
+      "ro",
+      "rs",
+      "ru",
+      "rw",
+      "sa",
+      "sb",
+      "sc",
+      "sd",
+      "se",
+      "sg",
+      "sh",
+      "si",
+      "sj",
+      "sk",
+      "sl",
+      "sm",
+      "sn",
+      "so",
+      "sr",
+      "ss",
+      "st",
+      "sv",
+      "sx",
+      "sy",
+      "sz",
+      "tc",
+      "td",
+      "tf",
+      "tg",
+      "th",
+      "tj",
+      "tk",
+      "tl",
+      "tm",
+      "tn",
+      "to",
+      "tr",
+      "tt",
+      "tv",
+      "tw",
+      "tz",
+      "ua",
+      "ug",
+      "us",
+      "uy",
+      "uz",
+      "va",
+      "vc",
+      "ve",
+      "vg",
+      "vi",
+      "vn",
+      "vu",
+      "wf",
+      "ws",
+      "ye",
+      "yt",
+      "za",
+      "zm",
+      "zw"
+    ],
+    "files": [
+      {
+        "kind": "geosite",
+        "origin": "built in",
+        "size": 2433644,
+        "tags": 1561
+      },
+      {
+        "kind": "geoip",
+        "origin": "built in",
+        "size": 3338867,
+        "tags": 238
+      }
+    ],
+    "sources": "site.dat.gz: v2fly/domain-list-community, release 20261210040053 (dlc.dat as it is, sha256 acd4b662cda2127a2053473461a81cdc5c0ab0e3e1bfdb131707b2b08fb458fd), MIT licence (LICENSE-v2fly)\nip.dat.gz: ipverse/country-ip-blocks, master as of 2026-12-10, 238 countries, CC0 1.0 (sha256 of the file unpacked e1c1b91be0c4ed1aec6f32636d6fbffabbc10fbbc847e146dcb5c336abf985b6)\nmade by: go run ./gen (in internal/geo)\n"
   },
   "profiles.delete": null,
   "profiles.delete, reordered": null,
@@ -223,6 +493,123 @@
     "id": "home-2",
     "name": "Home"
   },
+  "routing.check": {
+    "decisions": [
+      {
+        "action": "direct",
+        "destination": "example.ir:443",
+        "network": "tcp",
+        "why": "list ir"
+      },
+      {
+        "action": "tunnel",
+        "destination": "192.168.1.1:80",
+        "network": "tcp",
+        "why": "default"
+      },
+      {
+        "action": "tunnel",
+        "destination": "example.com:443",
+        "network": "tcp",
+        "why": "default"
+      }
+    ]
+  },
+  "routing.check, imported": {
+    "decisions": [
+      {
+        "action": "direct",
+        "destination": "www.baidu.com:443",
+        "network": "tcp",
+        "why": "rule 2"
+      },
+      {
+        "action": "tunnel",
+        "destination": "git.work.example:443",
+        "network": "tcp",
+        "outbound": "home",
+        "why": "rule 4"
+      },
+      {
+        "action": "tunnel",
+        "destination": "example.com:443",
+        "network": "tcp",
+        "why": "default"
+      }
+    ]
+  },
+  "routing.import": {
+    "routing": {
+      "domain_strategy": "ip_if_non_match",
+      "rules": [
+        {
+          "action": "block",
+          "domain": [
+            "geosite:category-ads-all"
+          ]
+        },
+        {
+          "action": "direct",
+          "domain": [
+            "geosite:cn",
+            "domain:example.cn"
+          ]
+        },
+        {
+          "action": "direct",
+          "ip": [
+            "geoip:cn",
+            "geoip:private"
+          ]
+        },
+        {
+          "domain": [
+            "domain:work.example"
+          ],
+          "outbound": "home"
+        }
+      ]
+    },
+    "warnings": [
+      "rule 1 is left out: Novra cannot tell inboundTag"
+    ]
+  },
+  "routing.import, applied": {
+    "routing": {
+      "domain_strategy": "ip_if_non_match",
+      "rules": [
+        {
+          "action": "block",
+          "domain": [
+            "geosite:category-ads-all"
+          ]
+        },
+        {
+          "action": "direct",
+          "domain": [
+            "geosite:cn",
+            "domain:example.cn"
+          ]
+        },
+        {
+          "action": "direct",
+          "ip": [
+            "geoip:cn",
+            "geoip:private"
+          ]
+        },
+        {
+          "domain": [
+            "domain:work.example"
+          ],
+          "outbound": "home"
+        }
+      ]
+    },
+    "warnings": [
+      "rule 1 is left out: Novra cannot tell inboundTag"
+    ]
+  },
   "scan.cancel": null,
   "scan.start": null,
   "settings.get": {
@@ -292,5 +679,6 @@
       "enabled": true
     }
   },
-  "settings.put": null
+  "settings.put": null,
+  "settings.put, back": null
 }

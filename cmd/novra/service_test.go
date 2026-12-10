@@ -218,9 +218,9 @@ func TestRoutingCommands(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &settings); err != nil || strings.Join(settings.Routing.Direct, "+") != "iran+private" {
 		t.Fatalf("after setting routing.direct: %v\n%s", err, out)
 	}
-	want := `tcp example.ir:443: direct (list iran)
+	want := `tcp example.ir:443: direct (list ir)
 tcp example.com:443: tunnel (default)
-tcp 2.144.0.1:443: direct (list iran)
+tcp 2.144.0.1:443: direct (list ir)
 tcp 192.168.1.1:80: direct (list private)
 tcp [2001:4860:4860::8888]:443: tunnel (default)
 tcp [fe80::1]:22: direct (list private)
@@ -231,10 +231,10 @@ tcp [fe80::1]:22: direct (list private)
 
 	// Rules, as JSON; they come before the lists.
 	set("routing.rules", `[{"domain_suffix":["ads.example"],"action":"block"},{"network":"udp","port":["443"],"action":"block"}]`)
-	if out := route("x.ads.example", "example.ir"); out != "tcp x.ads.example:443: block (rule 1)\ntcp example.ir:443: direct (list iran)\n" {
+	if out := route("x.ads.example", "example.ir"); out != "tcp x.ads.example:443: block (rule 1)\ntcp example.ir:443: direct (list ir)\n" {
 		t.Errorf("with rules:\n%s", out)
 	}
-	if out := route("-udp", "example.ir:443", "example.ir:53"); out != "udp example.ir:443: block (rule 2)\nudp example.ir:53: direct (list iran)\n" {
+	if out := route("-udp", "example.ir:443", "example.ir:53"); out != "udp example.ir:443: block (rule 2)\nudp example.ir:53: direct (list ir)\n" {
 		t.Errorf("with rules, over UDP:\n%s", out)
 	}
 
@@ -254,7 +254,7 @@ tcp [fe80::1]:22: direct (list private)
 	if err := os.Remove(list); err != nil {
 		t.Fatal(err)
 	}
-	if status, _, stderr := execute("", "route", "-dir", dir, "example.ir"); status != 1 || !strings.Contains(stderr, `routing.direct: list "work"`) {
+	if status, _, stderr := execute("", "route", "-dir", dir, "example.ir"); status != 1 || !strings.Contains(stderr, `routing.list "work"`) {
 		t.Errorf("a list that is gone: %d %s", status, stderr)
 	}
 
@@ -770,5 +770,53 @@ func TestConnectInThisTerminal(t *testing.T) {
 	// Neither a link, nor a file, nor a profile.
 	if status, _, stderr := execute("", "connect", "-dir", dir, "nothing"); status != 1 || !strings.Contains(stderr, "nothing") {
 		t.Errorf("connect with nothing of the kind: status %d\n%s", status, stderr)
+	}
+}
+
+// novra route import reads an Xray routing, and novra geo tells of the
+// lists the rules read.
+func TestRouteImportAndGeo(t *testing.T) {
+	dir := shortDir(t)
+	xray := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(xray, []byte(`{"routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+	  {"type": "field", "domain": ["geosite:cn", "baidu"], "outboundTag": "direct"},
+	  {"type": "field", "ip": ["geoip:cn"], "outboundTag": "direct"},
+	  {"type": "field", "domain": ["domain:work.example"], "outboundTag": "office"},
+	  {"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, stderr := execute("", "route", "import", "-dir", dir, "-outbound", "office=nowhere", xray); status != 1 || !strings.Contains(stderr, `no profile "nowhere"`) {
+		t.Errorf("an outbound to no profile: %d %s", status, stderr)
+	}
+	status, out, stderr := execute("", "route", "import", "-dir", dir, xray)
+	if status != 0 || !strings.Contains(out, "warning: rule 4 is left out") || !strings.Contains(out, `"keyword:baidu"`) || strings.Contains(out, "settings") {
+		t.Errorf("import: %d %s %s", status, out, stderr)
+	}
+	if status, out, stderr := execute("", "route", "import", "-dir", dir, "-apply", xray); status != 0 || !strings.Contains(out, "next connection") {
+		t.Errorf("import -apply: %d %s %s", status, out, stderr)
+	}
+	status, out, stderr = execute("", "route", "-dir", dir, "www.baidu.com", "114.114.114.114", "git.work.example:22", "example.com")
+	want := "tcp www.baidu.com:443: direct (rule 1)\ntcp 114.114.114.114:443: direct (rule 2)\ntcp git.work.example:22: tunnel (rule 3)\ntcp example.com:443: tunnel (default)\n"
+	if status != 0 || out != want {
+		t.Errorf("after the import: %d\n%s%s", status, out, stderr)
+	}
+	status, out, stderr = execute("", "geo", "info", "-dir", dir)
+	if status != 0 || !strings.Contains(out, "geosite: built in,") || !strings.Contains(out, "geoip: built in,") || !strings.Contains(out, " ir ") {
+		t.Errorf("geo info: %d %s %s", status, out, stderr)
+	}
+	for name, c := range map[string]struct {
+		args   []string
+		status int
+		reason string
+	}{
+		"no such kind":       {[]string{"geo", "update", "-dir", dir, "geofoo"}, 1, `"geofoo" is not geosite or geoip`},
+		"no geo command":     {[]string{"geo", "remove"}, 2, `there is no command "geo remove"`},
+		"not json":           {[]string{"route", "import", "-dir", dir, "-"}, 2, "is not JSON"},
+		"a bad outbound tag": {[]string{"route", "import", "-dir", dir, "-outbound", "office", xray}, 2, "TAG=PROFILE"},
+	} {
+		status, _, stderr := execute("not json", c.args...)
+		if status != c.status || !strings.Contains(stderr, c.reason) {
+			t.Errorf("%s: status %d, %s", name, status, stderr)
+		}
 	}
 }

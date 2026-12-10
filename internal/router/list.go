@@ -4,7 +4,6 @@ package router
 
 import (
 	"bufio"
-	_ "embed"
 	"fmt"
 	"io"
 	"net/netip"
@@ -14,19 +13,16 @@ import (
 	"sync"
 )
 
-// The lists that come with Novra.
+// The lists that come with Novra, besides those of the countries, which are
+// named by their ISO 3166 codes ("ir", "cn", "ru").
 const (
-	// ListIran holds the destinations inside Iran: the names under its
-	// top-level domains and the addresses registered there.
+	// ListIran is the old name of Iran's list, "ir"; it is still read.
 	ListIran = "iran"
 	// ListPrivate holds the destinations that are not on the internet
 	// at all: this device, the local network, and the names that are
 	// only known there.
 	ListPrivate = "private"
 )
-
-//go:embed lists/iran.txt
-var iranList string
 
 // privateList is written out here because it does not change: the address
 // blocks are set aside by RFC 1122, 1918, 3927, 4193, 4291 and 6598, the
@@ -61,15 +57,42 @@ type List struct {
 // span is a run of addresses, both ends included.
 type span struct{ first, last netip.Addr }
 
-var builtin = map[string]func() (*List, error){
-	ListIran:    sync.OnceValues(func() (*List, error) { return ParseList(strings.NewReader(iranList)) }),
-	ListPrivate: sync.OnceValues(func() (*List, error) { return ParseList(strings.NewReader(privateList)) }),
+var builtinPrivate = sync.OnceValues(func() (*List, error) { return ParseList(strings.NewReader(privateList)) })
+
+// canonical returns the name a list is known by: "iran" is "ir".
+func canonical(name string) string {
+	if name == ListIran {
+		return "ir"
+	}
+	return name
 }
 
-// Builtin reports whether name is a list that comes with Novra.
-func Builtin(name string) bool {
-	_, ok := builtin[name]
+// country reports whether name, as canonical returns it, is a country's
+// list.
+func country(name string) bool {
+	_, ok := countryDomains[name]
 	return ok
+}
+
+// topLevelDomains returns a country's top-level domains.
+func topLevelDomains(code string) []string { return countryDomains[code] }
+
+// Builtin reports whether name is a list that comes with Novra: a
+// country's code, "private", or "iran".
+func Builtin(name string) bool {
+	name = canonical(name)
+	return name == ListPrivate || country(name)
+}
+
+// Countries returns the codes of the countries a list comes with Novra
+// for, in order.
+func Countries() []string {
+	out := make([]string, 0, len(countryDomains))
+	for code := range countryDomains {
+		out = append(out, code)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // LoadList reads the list in the file at path.
