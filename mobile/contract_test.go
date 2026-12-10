@@ -95,6 +95,20 @@ func TestWhatTheAppReads(t *testing.T) {
 	ask("profiles.import", "profiles.import", map[string]any{"link": link})
 	ask("profiles.list", "profiles.list", nil)
 	ask("profiles.link", "profiles.link", map[string]any{"id": "home"})
+
+	// The ways of a profile put in another order, as the screen does it:
+	// read whole, written back with its chains reordered.
+	ask("profiles.import, again", "profiles.import", map[string]any{"link": link})
+	ask("profiles.get", "profiles.get", map[string]any{"id": "home-2"})
+	var again map[string]any
+	if err := json.Unmarshal([]byte(must(s.Call("profiles.get", `{"id":"home-2"}`))), &again); err != nil {
+		t.Fatal(err)
+	}
+	chains := again["chains"].([]any)
+	chains[0], chains[1] = chains[1], chains[0]
+	ask("profiles.put", "profiles.put", map[string]any{"profile": again, "replace": true})
+	ask("profiles.list, reordered", "profiles.list", nil)
+	ask("profiles.delete, reordered", "profiles.delete", map[string]any{"id": "home-2"})
 	changed := settings()
 	changed.ConnectOnStart = "home"
 	changed.Routing.Direct = []string{"iran"}

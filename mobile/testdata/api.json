@@ -107,9 +107,39 @@
     }
   },
   "profiles.delete": null,
+  "profiles.delete, reordered": null,
   "profiles.delete, searched": null,
+  "profiles.get": {
+    "chains": [
+      {
+        "carrier": {
+          "type": "direct"
+        },
+        "exit": {
+          "name": "a",
+          "type": "fake"
+        }
+      },
+      {
+        "carrier": {
+          "type": "direct"
+        },
+        "exit": {
+          "name": "b",
+          "type": "fake"
+        }
+      }
+    ],
+    "id": "home-2",
+    "name": "Home",
+    "schema": 1
+  },
   "profiles.import": {
     "id": "home",
+    "name": "Home"
+  },
+  "profiles.import, again": {
+    "id": "home-2",
     "name": "Home"
   },
   "profiles.link": {
@@ -126,6 +156,28 @@
     }
   ],
   "profiles.list, none": [],
+  "profiles.list, reordered": [
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home",
+      "name": "Home"
+    },
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home-2",
+      "name": "Home"
+    }
+  ],
+  "profiles.put": {
+    "id": "home-2",
+    "name": "Home"
+  },
   "scan.cancel": null,
   "scan.start": null,
   "settings.get": {
