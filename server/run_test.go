@@ -117,6 +117,12 @@ func runServer(t *testing.T, path string) *testServer {
 		if _, err := ts.call("GET", "/api/status", nil, nil); err == nil {
 			return ts
 		}
+		select {
+		case err := <-done:
+			stopped = true
+			t.Fatalf("the server stopped as it started: %v", err)
+		default:
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("the server did not start")
 		}
@@ -325,7 +331,7 @@ func TestQuotaAndTheAPI(t *testing.T) {
 		bob.Quota = 100e3
 		f.Users = append(f.Users, bob)
 	})
-	dest, body := payloadServer(t, 300<<10)
+	dest, body := payloadServer(t, 1<<20)
 	link, _ := ts.UserLink("bob")
 
 	// Bob's quota runs out in the middle of a download: his session is
@@ -338,6 +344,12 @@ func TestQuotaAndTheAPI(t *testing.T) {
 	ch.Close()
 	if err == nil && bytes.Equal(got, body) {
 		t.Fatal("bob downloaded more than his quota")
+	}
+	var bobNow UserView
+	ts.call("GET", "/api/users/bob", nil, &bobNow)
+	// What gets past the cut is at most what one write carries.
+	if bobNow.Used > 100e3+64<<10 {
+		t.Errorf("bob moved %d bytes on a quota of 100 kB", bobNow.Used)
 	}
 	_, err = connect(t, link, 0)
 	var refused *noise.RefusedError

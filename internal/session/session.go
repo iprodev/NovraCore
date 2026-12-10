@@ -270,7 +270,7 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 	if s.pass != nil {
 		ctx = context.WithValue(ctx, passKey{}, s.pass)
 		if s.pass.Count != nil {
-			rw = &counted{Conn: s.conn, count: s.pass.Count}
+			rw = &counted{Conn: s.conn, count: s.pass.Count, cut: s.pass.Cut}
 		}
 	}
 	mux, err := smux.Server(rw, smuxConfig())
@@ -314,13 +314,31 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 	}
 }
 
-// counted tells a pass what goes through a session.
+// counted tells a pass what goes through a session, and carries nothing
+// more once the pass is cut: a session whose quota was used up by what it
+// just carried stops there, not when it is next looked at.
 type counted struct {
 	*noise.Conn
 	count func(in, out int)
+	cut   <-chan struct{}
+}
+
+// errCut is what a session's reads and writes fail with once it is cut.
+var errCut = errors.New("session: cut")
+
+func (c *counted) isCut() bool {
+	select {
+	case <-c.cut:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *counted) Read(p []byte) (int, error) {
+	if c.isCut() {
+		return 0, errCut
+	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.count(n, 0)
@@ -329,6 +347,9 @@ func (c *counted) Read(p []byte) (int, error) {
 }
 
 func (c *counted) Write(p []byte) (int, error) {
+	if c.isCut() {
+		return 0, errCut
+	}
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.count(0, n)

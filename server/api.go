@@ -91,20 +91,28 @@ type ChangeUserRequest struct {
 	NewKey   bool    `json:"new_key,omitempty"`
 }
 
+// Errors the user actions return, for callers to tell apart.
+var (
+	ErrNoUser     = errors.New("server: there is no such user")
+	ErrUserExists = errors.New("server: there is a user of that name already")
+)
+
 // apiError is a failure with the status it is answered with.
 type apiError struct {
 	status int
 	msg    string
+	is     error
 }
 
 func (e *apiError) Error() string { return e.msg }
+func (e *apiError) Unwrap() error { return e.is }
 
 func notFound(name string) error {
-	return &apiError{http.StatusNotFound, fmt.Sprintf("there is no user %q", name)}
+	return &apiError{http.StatusNotFound, fmt.Sprintf("there is no user %q", name), ErrNoUser}
 }
 
 func badRequest(format string, a ...any) error {
-	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, a...)}
+	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, a...), ErrConfig}
 }
 
 func (s *Server) api(token string) http.Handler {
@@ -127,7 +135,7 @@ func (s *Server) api(token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			reply(w, nil, &apiError{http.StatusUnauthorized, "the token is missing or wrong"})
+			reply(w, nil, &apiError{http.StatusUnauthorized, "the token is missing or wrong", nil})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -162,6 +170,66 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
+func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
+	reply(w, s.Status(), nil)
+}
+
+func (s *Server) apiUsers(w http.ResponseWriter, r *http.Request) {
+	reply(w, s.Users(), nil)
+}
+
+func (s *Server) apiUser(w http.ResponseWriter, r *http.Request) {
+	v, err := s.User(r.PathValue("name"))
+	reply(w, v, err)
+}
+
+func (s *Server) apiAddUser(w http.ResponseWriter, r *http.Request) {
+	var req NewUserRequest
+	if err := decode(r, &req); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	v, err := s.AddUser(req)
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) apiChangeUser(w http.ResponseWriter, r *http.Request) {
+	var req ChangeUserRequest
+	if err := decode(r, &req); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	v, err := s.ChangeUser(r.PathValue("name"), req)
+	reply(w, v, err)
+}
+
+func (s *Server) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
+	if err := s.DeleteUser(r.PathValue("name")); err != nil {
+		reply(w, nil, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) apiLink(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, ok := s.File().User(name); !ok {
+		reply(w, nil, notFound(name))
+		return
+	}
+	link, err := s.UserLink(name)
+	reply(w, map[string]string{"link": link}, err)
+}
+
+// What follows is what the API does, for the API and for a program that
+// changes a server's users where the server is not running.
+
 // view shows a user with what they have used.
 func (s *Server) view(u User, usage map[string]Usage) UserView {
 	use := usage[u.Name]
@@ -182,7 +250,8 @@ func (s *Server) view(u User, usage map[string]Usage) UserView {
 	return v
 }
 
-func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
+// Status returns the server's totals.
+func (s *Server) Status() StatusView {
 	f := s.File()
 	usage := s.book.usage()
 	st := StatusView{PublicKey: noise.FormatKey(s.public), Users: len(f.Users)}
@@ -199,89 +268,73 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 			st.Inbounds = append(st.Inbounds, InboundView{Type: in.Type, Listen: in.listen(), Name: in.Name, Zone: in.Zone})
 		}
 	}
-	reply(w, st, nil)
+	return st
 }
 
-func (s *Server) apiUsers(w http.ResponseWriter, r *http.Request) {
+// Users returns every user, with what each has used.
+func (s *Server) Users() []UserView {
 	f := s.File()
 	usage := s.book.usage()
 	views := make([]UserView, 0, len(f.Users))
 	for _, u := range f.Users {
 		views = append(views, s.view(u, usage))
 	}
-	reply(w, views, nil)
+	return views
 }
 
-func (s *Server) apiUser(w http.ResponseWriter, r *http.Request) {
-	s.answerUser(w, r.PathValue("name"), http.StatusOK)
-}
-
-func (s *Server) answerUser(w http.ResponseWriter, name string, status int) {
+// User returns one user, with what they have used and their link.
+func (s *Server) User(name string) (UserView, error) {
 	u, ok := s.File().User(name)
 	if !ok {
-		reply(w, nil, notFound(name))
-		return
+		return UserView{}, notFound(name)
 	}
 	v := s.view(u, s.book.usage())
 	link, err := s.UserLink(name)
 	if err != nil {
-		reply(w, nil, err)
-		return
+		return UserView{}, err
 	}
 	v.Link = link
-	if status != http.StatusOK {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		json.NewEncoder(w).Encode(v)
-		return
-	}
-	reply(w, v, nil)
+	return v, nil
 }
 
-func (s *Server) apiAddUser(w http.ResponseWriter, r *http.Request) {
-	var req NewUserRequest
-	if err := decode(r, &req); err != nil {
-		reply(w, nil, err)
-		return
-	}
+// AddUser adds a user with a new key, writes the file, and returns the
+// user with their link.
+func (s *Server) AddUser(req NewUserRequest) (UserView, error) {
 	u, err := NewUser(req.Name)
 	if err != nil {
-		reply(w, nil, err)
-		return
+		return UserView{}, err
 	}
 	if req.Days < 0 || (req.Days > 0 && req.Expires != "") {
-		reply(w, nil, badRequest("give days or expires, not both, and days not below zero"))
-		return
+		return UserView{}, badRequest("give days or expires, not both, and days not below zero")
 	}
-	u.Quota, u.Expires, u.Note = req.Quota, req.Expires, req.Note
+	if _, err := ParseExpires(req.Expires); err != nil {
+		return UserView{}, badRequest("expires: %v", err)
+	}
+	if req.Quota < 0 {
+		return UserView{}, badRequest("quota below zero")
+	}
+	u.Quota, u.Expires, u.Note = req.Quota, strings.TrimSpace(req.Expires), req.Note
 	if req.Days > 0 {
 		u.Expires = expiresAfter(time.Time{}, s.now(), req.Days)
 	}
 	_, err = s.change(func(f *File) error {
 		if _, ok := f.User(u.Name); ok {
-			return &apiError{http.StatusConflict, fmt.Sprintf("there is a user %q already", u.Name)}
+			return &apiError{http.StatusConflict, fmt.Sprintf("there is a user %q already", u.Name), ErrUserExists}
 		}
 		f.Users = append(f.Users, u)
 		return nil
 	})
 	if err != nil {
-		reply(w, nil, err)
-		return
+		return UserView{}, err
 	}
 	s.log.Info("user added", "user", u.Name)
-	s.answerUser(w, u.Name, http.StatusCreated)
+	return s.User(u.Name)
 }
 
-func (s *Server) apiChangeUser(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	var req ChangeUserRequest
-	if err := decode(r, &req); err != nil {
-		reply(w, nil, err)
-		return
-	}
+// ChangeUser changes a user, writes the file, and returns the user.
+func (s *Server) ChangeUser(name string, req ChangeUserRequest) (UserView, error) {
 	if req.AddDays < 0 || (req.AddDays > 0 && req.Expires != nil) {
-		reply(w, nil, badRequest("give add_days or expires, not both, and add_days not below zero"))
-		return
+		return UserView{}, badRequest("give add_days or expires, not both, and add_days not below zero")
 	}
 	_, err := s.change(func(f *File) error {
 		i := slices.IndexFunc(f.Users, func(u User) bool { return u.Name == name })
@@ -291,14 +344,13 @@ func (s *Server) apiChangeUser(w http.ResponseWriter, r *http.Request) {
 		return ChangeUser(&f.Users[i], req, s.now())
 	})
 	if err != nil {
-		reply(w, nil, err)
-		return
+		return UserView{}, err
 	}
 	if req.Reset {
 		s.book.reset(name)
 	}
 	s.log.Info("user changed", "user", name)
-	s.answerUser(w, name, http.StatusOK)
+	return s.User(name)
 }
 
 // ChangeUser applies a change to a user, as of now. Reset is left to the
@@ -342,8 +394,8 @@ func ChangeUser(u *User, req ChangeUserRequest, now time.Time) error {
 	return nil
 }
 
-func (s *Server) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
+// DeleteUser removes a user and writes the file.
+func (s *Server) DeleteUser(name string) error {
 	_, err := s.change(func(f *File) error {
 		i := slices.IndexFunc(f.Users, func(u User) bool { return u.Name == name })
 		if i < 0 {
@@ -352,20 +404,14 @@ func (s *Server) apiDeleteUser(w http.ResponseWriter, r *http.Request) {
 		f.Users = slices.Delete(f.Users, i, i+1)
 		return nil
 	})
-	if err != nil {
-		reply(w, nil, err)
-		return
+	if err == nil {
+		s.log.Info("user removed", "user", name)
 	}
-	s.log.Info("user removed", "user", name)
-	w.WriteHeader(http.StatusNoContent)
+	return err
 }
 
-func (s *Server) apiLink(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if _, ok := s.File().User(name); !ok {
-		reply(w, nil, notFound(name))
-		return
-	}
-	link, err := s.UserLink(name)
-	reply(w, map[string]string{"link": link}, err)
+// SaveState writes what users have used to the state file now.
+func (s *Server) SaveState() error {
+	s.book.changed.Store(true)
+	return s.book.save(s.File().statePath(s.dir))
 }
