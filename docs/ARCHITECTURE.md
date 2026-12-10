@@ -886,9 +886,9 @@ bytes:
 |-----|-----------|-------|
 | `dns` | the DNS wire and carrier (§6.2, §7), with KCP for reliability (`noise-kcp`) | 1 |
 | `tls` | a TCP connection to port 443 and TLS, as an HTTPS site is reached; no KCP, since TCP is reliable | 1 |
-| `reality` | TLS whose handshake borrows a real site's, with no domain or certificate of the server's own | 2 |
-| `cdn` | HTTP (WebSocket or plain requests) through a CDN such as Cloudflare, the server behind it | 2 |
-| `quic` | UDP, QUIC-like, with port hopping and a steady rate | 2 |
+| `reality` | TLS whose handshake is a browser's for a real site's name; whoever is not a client gets the real site | 2, done |
+| `cdn` | a WebSocket through a CDN such as Cloudflare, the server behind it | 2, done |
+| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked | 2, done |
 
 - **`tls`.** The server listens on TCP port 443 with a certificate: one it
   makes for itself and keeps (the default; the link pins its key, so the
@@ -903,6 +903,56 @@ bytes:
   like a web site to whoever has no key. The client's handshake is a
   browser's (uTLS, Chrome by default), and its ClientHello can be cut into
   pieces as for MASQUE over HTTP/2 (`tlsfrag`).
+- **`reality`** (`internal/reality`, `server/reality.go`). The client
+  connects to the server's address, and sends a browser's ClientHello
+  (uTLS) for the name of a real site the operator chose, the target (a site
+  that plausibly lives where the server does). Its session ID, random in
+  every browser's hello, holds instead a note sealed with AES-GCM: a
+  version, the time, random bytes; the key is derived (HKDF-SHA256) from the
+  X25519 secret of the client's key share and the server's static key (its
+  Noise key, so the link carries nothing more), and the rest of the hello is
+  the additional data. The server reads the hello, from however many
+  records it came in, and opens the note. A hello that is not for one of the
+  target's names, whose note does not open, whose time is more than ten
+  minutes from the server's, or which was seen before (notes are kept for
+  twice that window), is not a client's: the server connects to the target
+  and hands it the connection, the bytes read first, and from then on
+  carries the bytes both ways. A prober, a browser, a replayed hello, and
+  anything that is no TLS at all meet the real site, its certificate and
+  its pages. A client's hello is answered by the server itself, TLS 1.3,
+  with a certificate made for the connection: for the name asked, with a
+  serial number that is a MAC of the certificate's key under the note's
+  key. The client checks that serial before it sends anything (a
+  certificate is encrypted in TLS 1.3, so no one between sees it); a server
+  that does not know the note — someone in between, or the real site —
+  fails the check, and the client says so. Then Noise and the session, as on
+  every way. What is not hidden: the server's address is not the target's,
+  and its ServerHello is Go's, not the target's server's; the target should
+  be chosen with that in mind.
+- **`cdn`** (`server/cdn.go`). The server listens for HTTP (`:80` by
+  default, where Cloudflare's "flexible" mode sends what its clients asked
+  over HTTPS on 443; TLS with a certificate of its own if asked, for its
+  "full" mode, on the port Cloudflare is told to use) and the CDN —
+  Cloudflare, with the server's name proxied — is put in front of it. The client makes a TLS handshake with the CDN for that name
+  (a browser's, ALPN `http/1.1`, the CDN's certificate checked as a browser
+  checks it), at the CDN's address or another of its addresses that is not
+  blocked, and opens a WebSocket on a path only links know; the session is
+  carried in binary messages. Every other request gets the decoy, or the
+  server's page. The CDN sees what the client sends only as encrypted
+  Noise; the network sees a site of the CDN's.
+- **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
+  `:443` by default (beside TCP 443, which TLS or reality may hold), with
+  ALPN `h3` and the server's own certificate, pinned in the link as for
+  `tls`; the session runs in the connection's first stream. The server can
+  listen on a range of ports as well (`ports`, at most 1000), read as one:
+  the client sends from one socket to one port at a time and moves to
+  another at random every 30 seconds, so a port blocked or slowed is soon
+  left, and the server answers from the port each packet came to. Where the
+  QUIC way is to look like nothing, `obfs` gives a password: every packet is
+  a random nonce and the packet XORed with ChaCha20 under a key from it, so
+  that no QUIC header or name is seen. A steady sending rate, as some tools
+  have, needs a congestion control quic-go does not let be changed, and is
+  not done.
 - **One link, every way.** A user's link is one profile with a chain for
   each way the server has, in the server's order (`tls` first, `dns`
   after), each with the server's key and the user's. The engine races the
@@ -940,6 +990,12 @@ for none), a date their access ends (none for never), and can be turned off.
   "inbounds": [
     { "type": "tls", "listen": ":443", "address": "203.0.113.7:443",
       "name": "example.com", "certificate": "self", "decoy": "" },
+    { "type": "reality", "listen": ":8443", "address": "203.0.113.7:8443",
+      "target": "www.example.org:443", "server_names": ["www.example.org"] },
+    { "type": "cdn", "listen": ":80", "host": "cdn.example.com",
+      "path": "/3f9c41d2a7b05e86", "address": "cdn.example.com:443" },
+    { "type": "quic", "listen": ":443", "address": "203.0.113.7:443",
+      "name": "example.com", "ports": "20000-20100", "obfs": "" },
     { "type": "dns", "listen": ":53", "zone": "t.example.com",
       "resolvers": ["8.8.8.8", "1.1.1.1"] }
   ],
@@ -953,8 +1009,9 @@ for none), a date their access ends (none for never), and can be turned off.
 ```
 
 - An inbound is a way in: its type, where it listens, and what a link needs
-  to reach it (`address` and `name` for `tls`, `zone` and `resolvers` for
-  `dns`).
+  to reach it (`address` and `name` for `tls` and `quic`, `address`,
+  `target` and `server_names` for `reality`, `host`, `path` and `address`
+  for `cdn`, `zone` and `resolvers` for `dns`).
 - **The management API** listens on the machine's loopback unless told
   otherwise, and asks for the token as a bearer token: users listed with
   what they have used, one added (its key made, its link returned), changed
@@ -977,6 +1034,18 @@ quota and end date, the management API, the `tls` way, links with every way
 (`tls` and `dns`), the account in the status, dnstt compatibility removed,
 the installer. 2: `reality`, `cdn` and `quic`. 3: moving between ways without
 a break. 4: one session over several ways at once; the panel's repository.
+
+Phase 2 is in core v0.31.0 (2026-12-10). What is known of it: each way end
+to end in the `server` package's tests with the real stages — reality
+against a stand-in real site (clients in; browsers, other names, plain HTTP
+and a client with another server's key get the site), the CDN through a
+stand-in CDN (a TLS reverse proxy with a certificate an authority signed,
+passing the WebSocket on over plain HTTP, as Cloudflare does), QUIC moving
+between four ports every second while megabytes go through, and QUIC
+scrambled (another password, or none, gets nothing); the note checked with
+the real hellos of Chrome, Firefox and Safari, in one record and in pieces.
+Not known: a real Cloudflare, a real target site, and any censor's view of
+any of it.
 
 Phase 1 is in core v0.29.0 (2026-12-10). What is known of it: the server
 from its file, both ways, the decoy, quotas and their cut (at most one
@@ -1739,7 +1808,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
 | **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). Since 2026-12-10, by the owner's choice, only the Android app is built, tested and released: the core's checks (Go tests and the Android binding) run on every change and its releases are the module versions the app is built on, with no programs; the builds and the router and Linux service tests are run by hand, and so are the server's. v0.23.0 is the last release of the core with programs (every kind of machine, Android's included) and the router installer. | in progress |
-| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2: `reality`, `cdn`, `quic`. Phase 3: moving between ways. Phase 4: several ways at once; the panel. | phase 1 done |
+| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2 done (core v0.31.0): `reality`, `cdn`, `quic` with port hopping and scrambling; no steady rate. Phase 3: moving between ways. Phase 4: several ways at once; the panel. | phases 1 and 2 done |
 | **M8**    | For every censored country, not one: Novra is used in China, Russia, Iran and elsewhere (decided 2026-12-10). Step 1: Xray's routing (§5.3) — names and addresses as Xray writes them, geosite and geoip from Xray's files, built in and downloaded, a list for every country, protocols sniffed, the domain strategy with lookups through the tunnel, rules that name another profile's chain, and Xray routing imported (`routing.import`, `routing.check`, `geo.info`, `geo.update`; `novra route import`, `novra geo`). Step 2: the engine builds the chains of the profiles rules name, when first needed, and watches them (`others` in the status). Step 3: the app in Chinese, Russian, Turkish and Arabic as well, English where the phone's language is none of its own, a country chosen for the domestic bypass, Xray routing imported. Then phase 2 of M7. | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 

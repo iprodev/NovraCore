@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"time"
+
+	"golang.org/x/net/websocket"
+
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/session"
+)
+
+// cdnInbound serves sessions inside WebSockets, which a CDN opens on the
+// server's path for its clients; every other request gets the decoy, or a
+// page of the server's own.
+type cdnInbound struct {
+	path    string
+	tls     *tls.Config // nil: plain HTTP to the CDN
+	decoy   string
+	session session.ServerConfig
+	handle  func(context.Context, net.Conn)
+	log     *slog.Logger
+}
+
+func (c *cdnInbound) serve(ctx context.Context, ln net.Listener) error {
+	if c.tls != nil {
+		ln = tls.NewListener(ln, c.tls)
+	}
+	ws := websocket.Server{
+		// A CDN's request is not a browser's: what it says of its origin
+		// does not matter.
+		Handshake: func(*websocket.Config, *http.Request) error { return nil },
+		Handler: func(conn *websocket.Conn) {
+			conn.PayloadType = websocket.BinaryFrame
+			c.conn(ctx, conn)
+		},
+	}
+	mux := http.NewServeMux()
+	mux.Handle(c.path, ws)
+	mux.Handle("/", c.other())
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 15 * time.Second,
+		ErrorLog:          nil,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	stop := context.AfterFunc(ctx, func() {
+		shut, done := context.WithTimeout(context.Background(), 2*time.Second)
+		defer done()
+		srv.Shutdown(shut)
+		srv.Close()
+	})
+	defer stop()
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// other answers what is not the WebSocket: the decoy, or the page.
+func (c *cdnInbound) other() http.Handler {
+	if c.decoy == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if r.Method != http.MethodHead {
+				io.WriteString(w, page)
+			}
+		})
+	}
+	return &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(&url.URL{Scheme: "http", Host: c.decoy})
+			r.Out.Host = r.In.Host
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			c.log.Warn("the decoy does not answer", "decoy", c.decoy, "err", err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
+	}
+}
+
+// conn serves one session inside a WebSocket.
+func (c *cdnInbound) conn(ctx context.Context, conn *websocket.Conn) {
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+	secured, err := session.Handshake(conn, c.session)
+	if err != nil {
+		var refused *noise.RefusedError
+		if errors.As(err, &refused) {
+			c.log.Debug("refused", "reason", refused.Reason)
+		}
+		return
+	}
+	conn.SetDeadline(time.Time{})
+	session.Run(ctx, secured, c.session, c.handle)
+}

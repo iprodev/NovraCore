@@ -47,7 +47,13 @@ counts what each moves; it is reached over TLS on port 443, where it answers
 whoever has no key like a web site, and over DNS, with one link per user
 that holds both ways. It is set up from one configuration file and run
 through a local management API. Novra speaks to Novra servers alone: dnstt
-compatibility was removed.
+compatibility was removed. **Phase 2** adds three more ways in: **reality**,
+whose handshake is a browser's for a real site's name, the server handing
+whoever is not a client to that site; **cdn**, a WebSocket through
+Cloudflare or another CDN, the server behind it; and **quic**, over UDP,
+moving between many of the server's ports, its packets scrambled if asked.
+One link holds every way the server has, and the engine finds the one that
+works.
 
 **Milestone M3 — exiting through Cloudflare WARP.** `novra warp register`
 creates a Cloudflare WARP device and gives a link that exits through WARP,

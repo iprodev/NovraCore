@@ -176,3 +176,35 @@ func (o Options) verifyPinned(name string) func([][]byte, [][]*x509.Certificate)
 		return nil
 	}
 }
+
+// BrowserConn returns a TLS client on raw that sends the hello of a
+// browser's fingerprint, with only the ALPN list changed if protocols is
+// not nil, not yet handshaken: for a caller that has more to do with the
+// hello before it is sent. Go's own handshake imitates no browser and is
+// not offered.
+func BrowserConn(raw net.Conn, cfg *utls.Config, f Fingerprint, protocols []string) (*utls.UConn, error) {
+	f, err := ParseFingerprint(string(f))
+	if err != nil {
+		return nil, err
+	}
+	id, ok := hellos[f]
+	if !ok {
+		return nil, fmt.Errorf("carrier: the fingerprint %q is no browser's", f)
+	}
+	spec, err := utls.UTLSIdToSpec(id)
+	if err != nil {
+		return nil, err
+	}
+	if protocols != nil {
+		for _, ext := range spec.Extensions {
+			if alpn, ok := ext.(*utls.ALPNExtension); ok {
+				alpn.AlpnProtocols = protocols
+			}
+		}
+	}
+	conn := utls.UClient(raw, cfg, utls.HelloCustom)
+	if err := conn.ApplyPreset(&spec); err != nil {
+		return nil, err
+	}
+	return conn, nil
+}

@@ -68,9 +68,15 @@ type Exit struct {
 
 // The kinds of inbound.
 const (
-	InboundTLS = "tls"
-	InboundDNS = "dns"
+	InboundTLS     = "tls"
+	InboundDNS     = "dns"
+	InboundReality = "reality"
+	InboundCDN     = "cdn"
+	InboundQUIC    = "quic"
 )
+
+// maxHopPorts bounds the ports a QUIC inbound hops over.
+const maxHopPorts = 1000
 
 // Certificates a TLS inbound can have.
 const (
@@ -81,8 +87,10 @@ const (
 // Inbound is one way in.
 type Inbound struct {
 	Type string `json:"type"`
-	// Listen is where to listen: ":443" for TLS and ":53" for DNS unless
-	// given.
+	// Listen is where to listen unless given: ":443" for TLS, reality and
+	// QUIC (UDP), ":53" for DNS, ":80" for CDN (where a CDN that takes
+	// HTTPS from its clients speaks plain HTTP to the server, as
+	// Cloudflare does in its "flexible" mode).
 	Listen string `json:"listen,omitempty"`
 	// Disabled leaves the inbound out, of the server and of links.
 	Disabled bool `json:"disabled,omitempty"`
@@ -113,6 +121,32 @@ type Inbound struct {
 	Resolvers []string `json:"resolvers,omitempty"`
 	Record    string   `json:"record,omitempty"`
 	Stealth   bool     `json:"stealth,omitempty"`
+
+	// For reality. Target is the real site, as host:port, that gets every
+	// connection that is not a client's; ServerNames are the names of it
+	// clients may ask for (the target's host if none), the first of which
+	// links name. Address is where clients connect, as for TLS.
+	Target      string   `json:"target,omitempty"`
+	ServerNames []string `json:"server_names,omitempty"`
+
+	// For CDN. Host is the name the CDN serves the server under: clients
+	// ask the CDN for it, in the handshake and in the request. Path is
+	// the path of the WebSocket clients open; everything else gets the
+	// decoy or a page of the server's own. Address is where clients reach
+	// the CDN (Host, port 443, if not given: the CDN's own address for it,
+	// or one of its addresses that is not blocked). The server speaks
+	// plain HTTP to the CDN unless Certificate is given ("self" for a
+	// certificate of its own, as a CDN's "full" mode takes).
+	Host string `json:"host,omitempty"`
+	Path string `json:"path,omitempty"`
+
+	// For QUIC. Name is the name clients ask for in the handshake;
+	// Address is where they connect (port: Listen's). Ports, as "first-
+	// last", are more UDP ports the server listens on too, which clients
+	// move between. Obfs, if set, is a password every packet is scrambled
+	// with, so that it is not seen to be QUIC at all.
+	Ports string `json:"ports,omitempty"`
+	Obfs  string `json:"obfs,omitempty"`
 }
 
 // User is one of a server's users.
@@ -388,15 +422,12 @@ func (f *File) Validate() error {
 			continue
 		}
 		active++
-		network := "tcp"
-		if in.Type == InboundDNS {
-			network = "udp+tcp"
+		for _, key := range in.sockets() {
+			if other, ok := listening[key]; ok {
+				return bad("%s listens where %s does (%s)", where, other, key)
+			}
+			listening[key] = where
 		}
-		key := network + " " + in.listen()
-		if other, ok := listening[key]; ok {
-			return bad("%s listens where %s does (%s)", where, other, in.listen())
-		}
-		listening[key] = where
 	}
 	if active == 0 {
 		return bad("no inbound: a server needs at least one way in")
@@ -447,10 +478,76 @@ func (in Inbound) listen() string {
 	if in.Listen != "" {
 		return in.Listen
 	}
-	if in.Type == InboundDNS {
+	switch in.Type {
+	case InboundDNS:
 		return ":53"
+	case InboundCDN:
+		return ":80"
 	}
 	return ":443"
+}
+
+// sockets are what an inbound listens on, as "network address".
+func (in Inbound) sockets() []string {
+	switch in.Type {
+	case InboundDNS:
+		return []string{"udp " + in.listen(), "tcp " + in.listen()}
+	case InboundQUIC:
+		out := []string{"udp " + in.listen()}
+		host, _, _ := net.SplitHostPort(in.listen())
+		first, last, _ := parsePorts(in.Ports)
+		for p := int(first); first != 0 && p <= int(last); p++ {
+			out = append(out, "udp "+net.JoinHostPort(host, strconv.Itoa(p)))
+		}
+		return out
+	}
+	return []string{"tcp " + in.listen()}
+}
+
+// parsePorts reads a range of ports, "first-last" or one port; none if
+// empty.
+func parsePorts(s string) (first, last uint16, err error) {
+	if s == "" {
+		return 0, 0, nil
+	}
+	a, b, ranged := strings.Cut(s, "-")
+	if !ranged {
+		b = a
+	}
+	x, errA := strconv.ParseUint(strings.TrimSpace(a), 10, 16)
+	y, errB := strconv.ParseUint(strings.TrimSpace(b), 10, 16)
+	if errA != nil || errB != nil || x == 0 || x > y {
+		return 0, 0, fmt.Errorf("%q is not a range of ports (20000-20100)", s)
+	}
+	if y-x+1 > maxHopPorts {
+		return 0, 0, fmt.Errorf("%q: more than %d ports", s, maxHopPorts)
+	}
+	return uint16(x), uint16(y), nil
+}
+
+// hasCertificate reports whether an inbound needs a certificate of the
+// server's: TLS and QUIC always, CDN where it speaks TLS to the CDN.
+func (in Inbound) hasCertificate() bool {
+	switch in.Type {
+	case InboundTLS, InboundQUIC:
+		return true
+	case InboundCDN:
+		return in.Certificate != ""
+	}
+	return false
+}
+
+// realityNames are the names clients of a reality inbound may ask for.
+func (in Inbound) realityNames() []string {
+	if len(in.ServerNames) > 0 {
+		return in.ServerNames
+	}
+	if t, err := transport.ParseAddress(in.Target); err == nil {
+		if _, isIP := t.IP(); !isIP {
+			return []string{t.Host()}
+		}
+	}
+	return nil
 }
 
 func (in Inbound) validate() error {
@@ -459,11 +556,20 @@ func (in Inbound) validate() error {
 			return fmt.Errorf("listen: %v", err)
 		}
 	}
+	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth) {
+		return errors.New("zone, resolvers, record and stealth are for DNS")
+	}
+	if in.Type != InboundReality && (in.Target != "" || len(in.ServerNames) > 0) {
+		return errors.New("target and server_names are for reality")
+	}
+	if in.Type != InboundCDN && (in.Host != "" || in.Path != "") {
+		return errors.New("host and path are for CDN")
+	}
+	if in.Type != InboundQUIC && (in.Ports != "" || in.Obfs != "") {
+		return errors.New("ports and obfs are for QUIC")
+	}
 	switch in.Type {
 	case InboundTLS:
-		if in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth {
-			return errors.New("zone, resolvers, record and stealth are for DNS")
-		}
 		if in.Name == "" && in.Address == "" {
 			return errors.New("needs a name or an address that clients connect to")
 		}
@@ -507,20 +613,119 @@ func (in Inbound) validate() error {
 		if _, err := dnswire.RecordByName(in.Record); err != nil {
 			return err
 		}
+	case InboundReality:
+		if in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Decoy != "" {
+			return errors.New("name, certificate and decoy are not for reality: the target answers whoever is not a client, with its own certificate")
+		}
+		t, err := transport.ParseAddress(in.Target)
+		if err != nil || t.Port() == 0 {
+			return errors.New("target: the real site, as host:port")
+		}
+		names := in.realityNames()
+		if len(names) == 0 {
+			return errors.New("server_names: the target is an address; name the site's names")
+		}
+		for _, n := range names {
+			if n == "" || net.ParseIP(n) != nil || strings.ContainsAny(n, " /:") {
+				return fmt.Errorf("server_names: %q is not a name", n)
+			}
+		}
+		if in.Address == "" {
+			return errors.New("needs the address clients connect to")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		fp, err := carrier.ParseFingerprint(in.Fingerprint)
+		if err != nil {
+			return err
+		}
+		if fp == carrier.FingerprintGo {
+			return errors.New("fingerprint: the handshake has to be a browser's")
+		}
+	case InboundCDN:
+		if in.Name != "" {
+			return errors.New("name is not for CDN: clients ask for host")
+		}
+		if in.Host == "" || net.ParseIP(in.Host) != nil || strings.ContainsAny(in.Host, " /:") {
+			return errors.New("host: the name the CDN serves the server under")
+		}
+		if !strings.HasPrefix(in.Path, "/") || strings.ContainsAny(in.Path, " ?#") {
+			return errors.New("path: the WebSocket's path, beginning with /")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		if err := otherCertificate(in); err != nil {
+			return err
+		}
+		if in.Decoy != "" {
+			if _, err := transport.ParseAddress(in.Decoy); err != nil {
+				return fmt.Errorf("decoy: %v", err)
+			}
+		}
+		if _, err := carrier.ParseFingerprint(in.Fingerprint); err != nil {
+			return err
+		}
+	case InboundQUIC:
+		if in.Decoy != "" || in.Fingerprint != "" {
+			return errors.New("decoy and fingerprint are not for QUIC")
+		}
+		if in.Name == "" && in.Address == "" {
+			return errors.New("needs a name or an address that clients connect to")
+		}
+		if in.Name != "" && net.ParseIP(in.Name) != nil {
+			return errors.New("name is the name asked for in the handshake, not an address (put that in address)")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		if _, _, err := parsePorts(in.Ports); err != nil {
+			return fmt.Errorf("ports: %v", err)
+		}
+		if err := otherCertificate(in); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("unknown type %q (want %s or %s)", in.Type, InboundTLS, InboundDNS)
+		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundQUIC, InboundDNS)
 	}
 	return nil
 }
 
-// address is where clients reach a TLS inbound.
+// otherCertificate checks the certificate of an inbound other than TLS:
+// one of the server's own or from files, not from Let's Encrypt.
+func otherCertificate(in Inbound) error {
+	switch in.Certificate {
+	case "", CertSelf:
+	case CertACME:
+		return errors.New("a certificate from Let's Encrypt is for the TLS inbound alone")
+	default:
+		if in.CertificateKey == "" {
+			return errors.New("a certificate from a file needs certificate_key")
+		}
+	}
+	return nil
+}
+
+// address is where clients reach an inbound: for TLS and QUIC its address
+// or name, for CDN its address or host; port 443 if none is given (for
+// QUIC the port it listens on).
 func (in Inbound) address() (transport.Address, error) {
 	a := in.Address
 	if a == "" {
 		a = in.Name
+		if in.Type == InboundCDN {
+			a = in.Host
+		}
 	}
 	if _, _, err := net.SplitHostPort(a); err != nil {
-		a = net.JoinHostPort(strings.Trim(a, "[]"), "443")
+		port := "443"
+		if in.Type == InboundQUIC {
+			if _, p, err := net.SplitHostPort(in.listen()); err == nil {
+				port = p
+			}
+		}
+		a = net.JoinHostPort(strings.Trim(a, "[]"), port)
 	}
 	return transport.ParseAddress(a)
 }

@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -73,7 +74,7 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	}
 	s.certs = map[int]*certificate{}
 	for i, in := range f.Inbounds {
-		if in.Disabled || in.Type != InboundTLS {
+		if in.Disabled || !in.hasCertificate() {
 			continue
 		}
 		c, err := loadCertificate(in, s.dir, filepath.Dir(f.statePath(s.dir)))
@@ -221,6 +222,41 @@ func (s *Server) Run(ctx context.Context) error {
 			t := &tlsInbound{config: s.certs[i].config, session: cfg, handle: s.handle, decoy: in.Decoy, log: s.log.With("component", "tls")}
 			s.log.Info("serving TLS", "listen", ln.Addr().String(), "name", in.Name)
 			starts = append(starts, func() error { return t.serve(ctx, ln) })
+		case InboundReality:
+			ln, err := net.Listen("tcp", in.listen())
+			if err != nil {
+				return fail(fmt.Errorf("reality inbound: %w", err))
+			}
+			opened = append(opened, ln)
+			r, err := newRealityInbound(in, s.key, cfg, s.handle, s.log.With("component", "reality"))
+			if err != nil {
+				return fail(err)
+			}
+			s.log.Info("serving reality", "listen", ln.Addr().String(), "target", in.Target, "names", in.realityNames())
+			starts = append(starts, func() error { return r.serve(ctx, ln) })
+		case InboundCDN:
+			ln, err := net.Listen("tcp", in.listen())
+			if err != nil {
+				return fail(fmt.Errorf("cdn inbound: %w", err))
+			}
+			opened = append(opened, ln)
+			c := &cdnInbound{path: in.Path, decoy: in.Decoy, session: cfg, handle: s.handle, log: s.log.With("component", "cdn")}
+			if cert := s.certs[i]; cert != nil {
+				c.tls = cert.config
+			}
+			s.log.Info("serving CDN", "listen", ln.Addr().String(), "host", in.Host, "tls", c.tls != nil)
+			starts = append(starts, func() error { return c.serve(ctx, ln) })
+		case InboundQUIC:
+			socks, err := listenQUIC(ctx, in)
+			if err != nil {
+				return fail(fmt.Errorf("quic inbound: %w", err))
+			}
+			opened = append(opened, socks)
+			tlsConf := s.certs[i].config.Clone()
+			tlsConf.NextProtos, tlsConf.MinVersion = []string{"h3"}, tls.VersionTLS13
+			q := &quicInbound{tls: tlsConf, obfs: in.Obfs, session: cfg, handle: s.handle, log: s.log.With("component", "quic")}
+			s.log.Info("serving QUIC", "listen", socks.LocalAddr().String(), "ports", in.Ports, "obfs", in.Obfs != "")
+			starts = append(starts, func() error { return q.serve(ctx, socks) })
 		}
 	}
 	if f.API != nil {

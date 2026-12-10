@@ -200,6 +200,78 @@ func tlsChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, 
 	return config.Chain{Exit: exitStage, Session: &sessionStage, Carrier: carrierStage}, nil
 }
 
+// directChain is a chain of a session on the network itself, with the
+// session's options and the keys.
+func directChain(exit string, so map[string]any, public, user []byte) (config.Chain, error) {
+	if exit == "" {
+		exit = ExitRelay
+	}
+	exitStage, err := stage(map[string]any{"type": exit})
+	if err != nil {
+		return config.Chain{}, err
+	}
+	if err := keyOptions(so, public, user); err != nil {
+		return config.Chain{}, err
+	}
+	sessionStage, err := stage(so)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	carrierStage, err := stage(map[string]any{"type": carrier.DirectName})
+	if err != nil {
+		return config.Chain{}, err
+	}
+	return config.Chain{Exit: exitStage, Session: &sessionStage, Carrier: carrierStage}, nil
+}
+
+// realityChain is the chain of a reality way in.
+func realityChain(exit string, in Inbound, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	so := map[string]any{"type": session.RealityName, "server": addr.String(), "name": in.realityNames()[0]}
+	if in.Fingerprint != "" {
+		so["fingerprint"] = in.Fingerprint
+	}
+	return directChain(exit, so, public, user)
+}
+
+// cdnChain is the chain of a way in through a CDN.
+func cdnChain(exit string, in Inbound, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	so := map[string]any{"type": session.CDNName, "server": addr.String(), "host": in.Host, "path": in.Path}
+	if in.Fingerprint != "" {
+		so["fingerprint"] = in.Fingerprint
+	}
+	return directChain(exit, so, public, user)
+}
+
+// quicChain is the chain of a QUIC way in.
+func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	so := map[string]any{"type": session.QUICName, "server": addr.String()}
+	if in.Name != "" {
+		so["name"] = in.Name
+	}
+	if pin != nil {
+		so["pins"] = []string{hex.EncodeToString(pin)}
+	}
+	if in.Ports != "" {
+		so["ports"] = in.Ports
+	}
+	if in.Obfs != "" {
+		so["obfs"] = in.Obfs
+	}
+	return directChain(exit, so, public, user)
+}
+
 // serverName is what a server is called in its links: its TLS name or
 // address, or its zone.
 func serverName(f *File) string {
@@ -211,6 +283,26 @@ func serverName(f *File) string {
 			if in.Name != "" {
 				return in.Name
 			}
+			if a, err := in.address(); err == nil {
+				return a.Host()
+			}
+		}
+	}
+	for _, in := range f.Inbounds {
+		if in.Disabled {
+			continue
+		}
+		switch in.Type {
+		case InboundQUIC:
+			if in.Name != "" {
+				return in.Name
+			}
+			if a, err := in.address(); err == nil {
+				return a.Host()
+			}
+		case InboundCDN:
+			return in.Host
+		case InboundReality:
 			if a, err := in.address(); err == nil {
 				return a.Host()
 			}
@@ -251,6 +343,12 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 		switch in.Type {
 		case InboundTLS:
 			c, err = tlsChain(exit, in, pins[i], public, userKey)
+		case InboundReality:
+			c, err = realityChain(exit, in, public, userKey)
+		case InboundCDN:
+			c, err = cdnChain(exit, in, public, userKey)
+		case InboundQUIC:
+			c, err = quicChain(exit, in, pins[i], public, userKey)
 		case InboundDNS:
 			c, err = dnsChain(exit, in, public, userKey)
 		}
