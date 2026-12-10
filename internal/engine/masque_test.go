@@ -32,8 +32,11 @@ import (
 
 // reassemblingCensor stands before addr as a censor that puts a
 // connection's TLS records together again, pieces and all, and stops it if
-// they name name: it gets nothing back, ever. Any other is carried.
-func reassemblingCensor(t *testing.T, addr, name string) string {
+// they name name: it gets nothing back, ever. Any other is carried. With
+// records not 0 it puts together only that many records, and stops too a
+// ClientHello that does not name name at all, as an endpoint that answers
+// none might.
+func reassemblingCensor(t *testing.T, addr, name string, records int) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -49,19 +52,23 @@ func reassemblingCensor(t *testing.T, addr, name string) string {
 			go func() {
 				defer c.Close()
 				// The records, read until a whole ClientHello is in.
-				var seen, hello []byte
+				var seen, hello, first []byte
 				buf := make([]byte, 4096)
-				c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				c.SetReadDeadline(time.Now().Add(5 * time.Second))
 				for {
 					n, err := c.Read(buf)
 					seen = append(seen, buf[:n]...)
-					hello = hello[:0]
-					for p := seen; len(p) >= 5 && p[0] == 0x16; {
+					hello, first = hello[:0], first[:0]
+					count := 0
+					for p := seen; len(p) >= 5 && p[0] == 0x16; count++ {
 						size := int(binary.BigEndian.Uint16(p[3:5]))
 						if len(p) < 5+size {
 							break
 						}
 						hello = append(hello, p[5:5+size]...)
+						if count < records {
+							first = append(first, p[5:5+size]...)
+						}
 						p = p[5+size:]
 					}
 					if len(hello) >= 4 && len(hello) >= 4+(int(hello[1])<<16|int(hello[2])<<8|int(hello[3])) || err != nil {
@@ -69,7 +76,11 @@ func reassemblingCensor(t *testing.T, addr, name string) string {
 					}
 				}
 				c.SetReadDeadline(time.Time{})
-				if bytes.Contains(hello, []byte(name)) {
+				stop := bytes.Contains(hello, []byte(name))
+				if records > 0 {
+					stop = bytes.Contains(first, []byte(name)) || !bytes.Contains(hello, []byte(name))
+				}
+				if stop {
 					io.Copy(io.Discard, c)
 					return
 				}
@@ -159,7 +170,7 @@ func TestMASQUEIsFound(t *testing.T) {
 			peer := testpeer.StartMASQUE(t, &key.PublicKey)
 			stage, endpoint := exit.WarpMASQUEName, quicCensor(t, peer.Endpoint)
 			if h2 {
-				stage, endpoint = exit.WarpMASQUEH2Name, reassemblingCensor(t, peer.EndpointH2, masque.ServerName)
+				stage, endpoint = exit.WarpMASQUEH2Name, reassemblingCensor(t, peer.EndpointH2, masque.ServerName, 0)
 			}
 			options, _ := json.Marshal(map[string]any{
 				"private_key": base64.StdEncoding.EncodeToString(der), "endpoint": endpoint,
@@ -283,5 +294,68 @@ func TestMASQUEIsFound(t *testing.T) {
 				t.Errorf("with nothing answering: %s %s", s.State, s.Error)
 			}
 		})
+	}
+}
+
+// WARP over MASQUE over HTTP/2 behind a censor that puts together only the
+// first few records of a ClientHello, and an endpoint that answers none
+// with no server name: only the ClientHello in tiny pieces, as far as the
+// name, gets through, and the search finds it in time.
+func TestMASQUEInTinyPieces(t *testing.T) {
+	ctx := context.Background()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+	endpoint := reassemblingCensor(t, peer.EndpointH2, masque.ServerName, 12)
+	options, _ := json.Marshal(map[string]any{
+		"private_key": base64.StdEncoding.EncodeToString(der), "endpoint": endpoint,
+		"addresses": []string{"10.9.0.2"}, "pins": []string{peer.Pin}, "dns": []string{"10.9.0.1"},
+	})
+	p := config.Profile{Schema: config.SchemaVersion, ID: "warp", Name: "WARP", Chains: []config.Chain{{
+		Exit: config.Stage{Type: exit.WarpMASQUEH2Name, Options: options}, Carrier: config.Stage{Type: carrier.DirectName},
+	}}}
+	reg := transport.NewRegistry()
+	for _, spec := range []transport.Spec{carrier.DirectSpec, exit.WarpMASQUEH2Spec} {
+		if err := reg.Register(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged lockedBuffer
+	e := New(Config{
+		Registry: reg, Memory: st, Network: func() string { return "net-1" },
+		Logger: slog.New(slog.NewTextHandler(&logged, nil)),
+	})
+	e.masqueCandidates = func(bool) []netip.AddrPort { return nil }
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { e.Run(runCtx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen = "127.0.0.1:0"
+	settings.Health.Targets = []string{"10.9.0.1:80"}
+	if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(40 * time.Second)
+	for {
+		s := e.Status()
+		if s.State == StateConnected {
+			break
+		}
+		if s.State == StateFailed || time.Now().After(deadline) {
+			t.Fatalf("the engine is %s: %s\n%s", s.State, s.Error, logged.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if want := `how="with the server name, the ClientHello in tiny pieces"`; !strings.Contains(logged.String(), want) {
+		t.Errorf("the log does not say %q:\n%s", want, logged.String())
 	}
 }

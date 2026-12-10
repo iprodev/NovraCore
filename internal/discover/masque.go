@@ -125,9 +125,12 @@ func (m MASQUE) Answers(ctx context.Context, timeout time.Duration) bool {
 	return err == nil
 }
 
-// tinyPieces cuts a ClientHello into pieces of 1 to 4 bytes, 10 to 30 ms
-// apart, for a censor that puts larger ones together again.
-var tinyPieces = tlsfrag.Fragment{MinSize: 1, MaxSize: 4, MinDelay: 10 * time.Millisecond, MaxDelay: 30 * time.Millisecond}
+// tinyPieces cuts a ClientHello into pieces of 1 to 4 bytes, 5 to 15 ms
+// apart, as far as the end of the server name, and sends the rest whole:
+// for a censor that puts larger pieces together again. All of a
+// ClientHello in such pieces would take over ten seconds, longer than a
+// probe waits.
+var tinyPieces = tlsfrag.Fragment{MinSize: 1, MaxSize: 4, MinDelay: 5 * time.Millisecond, MaxDelay: 15 * time.Millisecond, NameOnly: true}
 
 // ways returns the ways a search tries at each endpoint, the chain's own
 // first: with and without a server name, and over HTTP/2 with the
@@ -224,8 +227,9 @@ func (w MASQUEWay) Strings(h2 bool) []string {
 		o["fragment"] = false
 		if w.Fragment != nil {
 			o["fragment"] = map[string]any{
-				"size":     []int{w.Fragment.MinSize, w.Fragment.MaxSize},
-				"delay_ms": []int{int(w.Fragment.MinDelay / time.Millisecond), int(w.Fragment.MaxDelay / time.Millisecond)},
+				"size":      []int{w.Fragment.MinSize, w.Fragment.MaxSize},
+				"delay_ms":  []int{int(w.Fragment.MinDelay / time.Millisecond), int(w.Fragment.MaxDelay / time.Millisecond)},
+				"name_only": w.Fragment.NameOnly,
 			}
 		}
 	} else {

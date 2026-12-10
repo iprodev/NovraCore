@@ -125,51 +125,53 @@ func TestWireGuardIsFound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Where nothing answers, that is said, and the chain is tried as it
-	// is; it is not searched for again on this network for a while. Each
-	// attempt is called off once it is past the search: a WireGuard chain
-	// without a handshake takes a while to fail.
+	// Where nothing answers, that is said, and the chain is not built:
+	// no endpoint would give it a handshake. Asked to connect again, the
+	// engine looks again.
 	peer.RequireFirst(func([]byte) bool { return false })
 	other := p
 	other.ID = "warp-2"
 	e.wireGuardSearchTimeout = 5 * time.Second
-	for attempt, wait := range []string{"no WARP endpoint answered the handshake", ""} {
+	const nothing = "no WARP endpoint answered the handshake: WireGuard"
+	for attempt := 1; attempt <= 2; attempt++ {
 		if err := e.Connect(ctx, other, settings, ConnectOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if wait == "" {
-			// No search: the endpoint's own probe, and on to the
-			// chain.
-			time.Sleep(wireGuardProbeTimeout + time.Second)
-		}
 		deadline := time.Now().Add(30 * time.Second)
-		for wait != "" && !strings.Contains(logged.String(), wait) {
+		for strings.Count(logged.String(), nothing) < attempt || e.Status().State != StateFailed {
 			if time.Now().After(deadline) {
-				t.Fatalf("attempt %d: the log does not say %q\n%s", attempt, wait, logged.String())
+				t.Fatalf("attempt %d: the engine is %s\n%s", attempt, e.Status().State, logged.String())
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		if wait != "" {
-			// The chain is not built: no endpoint would give it a
-			// handshake.
-			for e.Status().State != StateFailed {
-				if time.Now().After(deadline) {
-					t.Fatalf("the engine is %s", e.Status().State)
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if s := e.Status(); !strings.Contains(s.Error, "no WARP endpoint answers the WireGuard handshake") {
-				t.Errorf("failed with %q", s.Error)
-			}
+		if s := e.Status(); !strings.Contains(s.Error, "no WARP endpoint answers the WireGuard handshake") {
+			t.Errorf("failed with %q", s.Error)
 		}
 		if err := e.Disconnect(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := strings.Count(logged.String(), "looking for one that does"); n != 2 {
+	if n := strings.Count(logged.String(), "looking for one that does"); n != 3 {
 		t.Errorf("searched %d times in all:\n%s", n, logged.String())
 	}
-	if n := strings.Count(logged.String(), "no WARP endpoint answered the handshake"); n != 1 {
-		t.Errorf("said %d times that nothing answered:\n%s", n, logged.String())
+
+	// Round after round of one connection, it is not searched for again
+	// for a while: given up at once, as soon as its endpoint does not
+	// answer.
+	if err := e.Connect(ctx, other, settings, ConnectOptions{KeepTrying: true}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(40 * time.Second)
+	for !strings.Contains(logged.String(), "not looking again yet") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the rounds after the first searched again:\n%s", logged.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(logged.String(), "looking for one that does"); n != 4 {
+		t.Errorf("searched %d times in all:\n%s", n, logged.String())
 	}
 }

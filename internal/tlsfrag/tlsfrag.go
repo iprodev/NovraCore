@@ -29,11 +29,20 @@ import (
 type Fragment struct {
 	// MinSize and MaxSize bound the bytes of handshake each record
 	// carries; the first record ends inside the server name when there
-	// is one.
+	// is one and a record could hold it all (MaxSize over 8 bytes).
 	MinSize, MaxSize int
 	// MinDelay and MaxDelay bound the pause between two writes.
 	MinDelay, MaxDelay time.Duration
+	// NameOnly cuts the ClientHello only as far as the end of the server
+	// name (the first NameOnlyBytes bytes where there is none), and sends
+	// the rest in one record: for pieces so small that a whole
+	// ClientHello in them would take seconds.
+	NameOnly bool
 }
+
+// NameOnlyBytes is how much of a ClientHello with no server name is cut
+// when only the name is to be.
+const NameOnlyBytes = 128
 
 // Default cuts records of 8 to 64 bytes and writes them 5 to 20 ms apart:
 // a ClientHello of 500 bytes takes about a tenth of a second longer.
@@ -120,15 +129,29 @@ func (f Fragment) split(b []byte) ([][]byte, error) {
 			pieces = append(pieces, append(header(typ, version, len(payload)), payload...))
 			continue
 		}
-		cut := nameCut(payload)
-		for len(payload) > 0 {
+		cut, end := nameCut(payload)
+		if f.MaxSize <= 8 {
+			cut = 0 // no record holds a name whole anyway
+		}
+		upto := len(payload)
+		if f.NameOnly {
+			upto = min(upto, NameOnlyBytes)
+			if end > 0 {
+				upto = end
+			}
+		}
+		for sent := 0; len(payload) > 0; {
 			size := between(f.MinSize, f.MaxSize)
 			if cut > 0 {
 				size, cut = cut, 0
 			}
+			if sent >= upto {
+				size = len(payload) // the rest, whole
+			}
 			size = min(size, len(payload))
 			pieces = append(pieces, append(header(typ, version, size), payload[:size]...))
 			payload = payload[size:]
+			sent += size
 		}
 	}
 	return pieces, nil
@@ -141,29 +164,29 @@ func header(typ byte, version []byte, n int) []byte {
 }
 
 // nameCut returns where in a ClientHello message the first piece ends so
-// that the server name is cut in two, or 0 if it has none that can be
-// found.
-func nameCut(m []byte) int {
+// that the server name is cut in two, and where the name ends; 0 and 0 if
+// it has none that can be found.
+func nameCut(m []byte) (cut, end int) {
 	// handshake type(1) length(3) version(2) random(32)
 	p := 4 + 2 + 32
 	if len(m) < p+1 {
-		return 0
+		return 0, 0
 	}
 	p += 1 + int(m[p]) // session id
 	if len(m) < p+2 {
-		return 0
+		return 0, 0
 	}
 	p += 2 + int(binary.BigEndian.Uint16(m[p:])) // cipher suites
 	if len(m) < p+1 {
-		return 0
+		return 0, 0
 	}
 	p += 1 + int(m[p]) // compression methods
 	if len(m) < p+2 {
-		return 0
+		return 0, 0
 	}
-	end := p + 2 + int(binary.BigEndian.Uint16(m[p:]))
+	exts := p + 2 + int(binary.BigEndian.Uint16(m[p:]))
 	p += 2
-	for p+4 <= end && p+4 <= len(m) {
+	for p+4 <= exts && p+4 <= len(m) {
 		typ, n := binary.BigEndian.Uint16(m[p:]), int(binary.BigEndian.Uint16(m[p+2:]))
 		if typ == 0 { // server_name: list length(2) type(1) name length(2) name
 			name := p + 4 + 5
@@ -172,13 +195,13 @@ func nameCut(m []byte) int {
 				nameLen = int(binary.BigEndian.Uint16(m[name-2:]))
 			}
 			if nameLen < 2 || name+nameLen > len(m) {
-				return 0
+				return 0, 0
 			}
-			return name + nameLen/2
+			return name + nameLen/2, name + nameLen
 		}
 		p += 4 + n
 	}
-	return 0
+	return 0, 0
 }
 
 // between returns a random number from lo to hi, both included.
@@ -208,7 +231,8 @@ func Dialer(dial func(ctx context.Context) (net.Conn, error), f Fragment) func(c
 
 // Parse reads how options say a ClientHello is cut: false for not at all
 // (nil), true for Default, {"size": [least, most], "delay_ms": [least,
-// most]} for Default with those, and nothing (empty or null) for def.
+// most], "name_only": true} for Default with those, and nothing (empty or
+// null) for def.
 func Parse(raw json.RawMessage, def *Fragment) (*Fragment, error) {
 	raw = bytes.TrimSpace(raw)
 	switch string(raw) {
@@ -225,15 +249,17 @@ func Parse(raw json.RawMessage, def *Fragment) (*Fragment, error) {
 		return &f, nil
 	}
 	var o struct {
-		Size    []int `json:"size"`
-		DelayMS []int `json:"delay_ms"`
+		Size     []int `json:"size"`
+		DelayMS  []int `json:"delay_ms"`
+		NameOnly bool  `json:"name_only"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&o); err != nil {
-		return nil, errors.New(`want false, true, or {"size": [least, most], "delay_ms": [least, most]}`)
+		return nil, errors.New(`want false, true, or {"size": [least, most], "delay_ms": [least, most], "name_only": true or false}`)
 	}
 	f := Default
+	f.NameOnly = o.NameOnly
 	if o.Size != nil {
 		if len(o.Size) != 2 {
 			return nil, errors.New("size: want the least and the most, in bytes")

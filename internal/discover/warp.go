@@ -4,6 +4,8 @@ package discover
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -108,6 +110,49 @@ func (w WireGuard) ToWireGuard(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return true, api.EnrollWireGuard(ctx, d.ID, d.Token, public)
+}
+
+// ErrNotTheDevice is what BackToMASQUE says of a chain that is not over
+// MASQUE with the same device.
+var ErrNotTheDevice = errors.New("discover: the chain is not over MASQUE with the same device")
+
+// BackToMASQUE puts the device back on the MASQUE key of chain c, which is
+// to be over MASQUE with the same device; it reports whether it did. It is
+// for a device that ToWireGuard moved for a search that found nothing.
+func (w WireGuard) BackToMASQUE(ctx context.Context, c config.Chain) (bool, error) {
+	d := w.device
+	if d == nil || d.ID == "" || d.Token == "" || !exit.PlausibleAPI(d.API) {
+		return false, nil
+	}
+	if c.Exit.Type != exit.WarpMASQUEName && c.Exit.Type != exit.WarpMASQUEH2Name {
+		return false, ErrNotTheDevice
+	}
+	var o struct {
+		PrivateKey string `json:"private_key"`
+		Device     *struct {
+			ID string `json:"id"`
+		} `json:"device"`
+	}
+	if err := json.Unmarshal(orEmpty(c.Exit.Options), &o); err != nil || o.Device == nil || o.Device.ID != d.ID {
+		return false, ErrNotTheDevice
+	}
+	der, err := base64.StdEncoding.DecodeString(o.PrivateKey)
+	if err != nil {
+		return false, fmt.Errorf("discover: the MASQUE key: %w", err)
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		return false, fmt.Errorf("discover: the MASQUE key: %w", err)
+	}
+	key, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		return false, errors.New("discover: the MASQUE key is not an ECDSA key")
+	}
+	api := &warp.Client{BaseURL: d.API}
+	if _, err := api.EnrollMASQUE(ctx, d.ID, d.Token, key); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Noises are the kinds of noise a search tries, in this order, after the

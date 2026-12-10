@@ -242,6 +242,9 @@ func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Setting
 	if err := s.Validate(); err != nil {
 		return err
 	}
+	// Asked to connect, the engine looks again for what it found nothing
+	// for a short while ago.
+	e.searches.forgetNothing()
 	// The rules are read now, with the lists they name: a list that
 	// cannot be read is said before anything is taken up.
 	var rules *router.Router
@@ -691,6 +694,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	}
 	// The network of the round being made, for what was found on it.
 	network := ""
+	// What is searched for ahead of a chain's turn is called off once
+	// connecting is over, whichever way.
+	ahead, stopAhead := context.WithCancel(ctx)
+	defer stopAhead()
 	try := func(ctx context.Context, i int) (*chain.Chain, error) {
 		e.log.Debug("trying a chain", "chain", i)
 		e.attempting(s, i, 1)
@@ -698,7 +705,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		c := e.resolversFor(ctx, s, i, network)
 		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
 		if err == nil && found.key == "" {
-			c, found, err = e.masqueFor(ctx, s, i, c, network)
+			c, found, err = e.masqueFor(ctx, ahead, s, i, c, network)
 		}
 		var ch *chain.Chain
 		if err == nil {
