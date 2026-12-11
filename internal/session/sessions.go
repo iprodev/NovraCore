@@ -198,7 +198,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		return
 	}
 	go func() {
-		serve(ctx, mux, pass, log, handle)
+		serve(ctx, mux, s.d, pass, log, handle)
 		s.d.Close()
 		if pass != nil && pass.Done != nil {
 			pass.Done()

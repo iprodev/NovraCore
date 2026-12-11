@@ -293,10 +293,7 @@ func (t *tunnel) open(l *leg) (*clientSession, error) {
 		return nil, err
 	}
 	cs := &clientSession{mux: mux, d: d, id: id}
-	cs.close = func() {
-		mux.Close()
-		d.Close()
-	}
+	cs.close = func() { closeMux(mux, d) }
 	d.setOnLost(func() { t.restore(cs) })
 	t.log.Debug("session established; it can move")
 	return cs, nil
@@ -606,11 +603,12 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 		return
 	}
 	defer s.Close()
-	mux, err := smux.Server(passed(s.conn, s.pass), smuxConfig())
+	rw := passed(s.conn, s.pass)
+	mux, err := smux.Server(rw, smuxConfig())
 	if err != nil {
 		return
 	}
-	serve(ctx, mux, s.pass, cfg.logger(), handle)
+	serve(ctx, mux, rw, s.pass, cfg.logger(), handle)
 }
 
 // passed is rw counted by pass, if it counts.
@@ -623,13 +621,14 @@ func passed(conn *noise.Conn, pass *Pass) io.ReadWriteCloser {
 
 // serve hands the streams of mux to handle until the session ends, its
 // pass is cut or ctx is cancelled, and returns once every handler has
-// finished.
-func serve(ctx context.Context, mux *smux.Session, pass *Pass, log *slog.Logger, handle func(context.Context, net.Conn)) {
-	defer mux.Close()
+// finished. under is what mux runs over, closed before it.
+func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, log *slog.Logger, handle func(context.Context, net.Conn)) {
+	shut := func() { closeMux(mux, under) }
+	defer shut()
 	if pass != nil {
 		ctx = context.WithValue(ctx, passKey{}, pass)
 	}
-	stop := context.AfterFunc(ctx, func() { mux.Close() })
+	stop := context.AfterFunc(ctx, shut)
 	defer stop()
 	if pass != nil && pass.Cut != nil {
 		done := make(chan struct{})
@@ -638,7 +637,7 @@ func serve(ctx context.Context, mux *smux.Session, pass *Pass, log *slog.Logger,
 			select {
 			case <-pass.Cut:
 				log.Debug("session cut")
-				mux.Close()
+				shut()
 			case <-done:
 			}
 		}()
@@ -714,6 +713,19 @@ func smuxConfig() *smux.Config {
 	cfg.KeepAliveTimeout = idleTimeout
 	cfg.MaxStreamBuffer = 1 << 20
 	return cfg
+}
+
+// closeMux closes mux and what it runs over. smux lets its writers go when
+// it is closed, while its sender may still be about to read what one of
+// them handed it; it stops reading once a write fails. So what it runs
+// over is closed first, and a stream is opened, whose write fails, before
+// mux is closed.
+func closeMux(mux *smux.Session, under io.Closer) {
+	under.Close()
+	if st, err := mux.OpenStream(); err == nil {
+		st.Close()
+	}
+	mux.Close()
 }
 
 // durableSmuxConfig is smuxConfig for a session that can move: whether

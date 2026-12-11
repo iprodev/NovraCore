@@ -55,7 +55,11 @@ const (
 // durableConfig sets how a durable connection waits and keeps.
 type durableConfig struct {
 	// window is how many bytes may be written and not yet read by the
-	// far end; each end keeps them until they are.
+	// far end; each end keeps them until they are. It is a bound on what
+	// is kept, not the flow of the session: smux's own window per stream
+	// holds a writer back long before, and smux must not be held up in a
+	// write, where its writers can give their bytes up while it still
+	// reads them (a stream's write deadline).
 	window int
 	// An ack is sent once ackStep bytes are read, or ackDelay after the
 	// first byte not yet acknowledged.
@@ -74,11 +78,11 @@ type durableConfig struct {
 // the client to come back than the client waits for a way.
 var (
 	clientDurable = durableConfig{
-		window: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
+		window: 16 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, deadAfter: 25 * time.Second, linger: 2 * time.Minute,
 	}
 	serverDurable = durableConfig{
-		window: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
+		window: 16 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		deadAfter: 70 * time.Second, linger: 3 * time.Minute,
 	}
 )
@@ -114,6 +118,8 @@ type durable struct {
 	since    time.Time // when consumed passed told
 
 	cur        *way
+	last       *way        // the way attached last, lost or not
+	writing    int         // writes under way
 	lost       *time.Timer // runs while there is no way
 	closed     bool
 	peerClosed bool
@@ -131,6 +137,7 @@ type way struct {
 	once sync.Once
 
 	// Under the durable's mu.
+	detached  bool   // another way is being or has been attached
 	sendPos   uint64 // the next byte to send on this way
 	heard     time.Time
 	pinged    time.Time
@@ -201,6 +208,11 @@ func (d *durable) Read(p []byte) (int, error) {
 func (d *durable) Write(p []byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.writing++
+	defer func() {
+		d.writing--
+		d.cond.Broadcast()
+	}()
 	for len(d.out) >= d.cfg.window && !d.closed {
 		d.cond.Wait()
 	}
@@ -257,6 +269,12 @@ func (d *durable) closeWith(err error, bye bool) {
 	bye = bye && !d.peerClosed
 	onClosed := d.onClosed
 	d.cond.Broadcast()
+	// The writes under way give up their bytes before this returns: smux,
+	// closed after this, may hand them back to their writers as soon as it
+	// is, and they would be reused while still read here.
+	for d.writing > 0 {
+		d.cond.Wait()
+	}
 	d.mu.Unlock()
 	if c != nil {
 		if bye {
@@ -290,6 +308,11 @@ func (d *durable) prepare() (uint64, error) {
 	}
 	c := d.cur
 	d.cur = nil
+	if d.last != nil {
+		// What the last way read from now on is not taken: the far end
+		// is told what was, and sends the rest again.
+		d.last.detached = true
+	}
 	d.waitForWay()
 	received := d.received
 	d.mu.Unlock()
@@ -317,7 +340,10 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerReceived uint64) (*way, erro
 	old := d.cur
 	now := time.Now()
 	c := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), sendPos: peerReceived, heard: now, pinged: now}
-	d.cur = c
+	if d.last != nil {
+		d.last.detached = true
+	}
+	d.cur, d.last = c, c
 	if d.lost != nil {
 		d.lost.Stop()
 		d.lost = nil
@@ -386,7 +412,10 @@ func (d *durable) readLoop(c *way) {
 			return
 		}
 		d.mu.Lock()
-		if d.cur != c {
+		// A way that was lost, and not replaced, still gives what it
+		// had read: its writer may have failed first, as when the far
+		// end closed after saying so.
+		if c.detached || d.closed {
 			d.mu.Unlock()
 			return
 		}
