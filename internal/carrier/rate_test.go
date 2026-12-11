@@ -187,3 +187,65 @@ func TestDNSAddAndStats(t *testing.T) {
 		t.Errorf("stats with no link open: %+v", st)
 	}
 }
+
+// TestDNSSetOff: a resolver left out is not asked, in a link open now or
+// one opened later, until it is let back in.
+func TestDNSSetOff(t *testing.T) {
+	a, b := newFakeResolver(t, 0), newFakeResolver(t, 0)
+	d, err := NewDNS([]string{a.addr().String(), b.addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := d.OpenLink(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	if err := d.SetOff([]string{b.addr().String()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetOff([]string{"not a resolver"}); err == nil {
+		t.Error("SetOff took a bad resolver")
+	}
+	d.SetOff([]string{b.addr().String()})
+	p := link.(*pool)
+	for i := 0; i < 40; i++ {
+		roundTrip(t, p)
+	}
+	if n := b.seen.Load(); n != 0 {
+		t.Errorf("the resolver left out was asked %d times", n)
+	}
+	off := 0
+	for _, st := range d.Stats() {
+		if st.Off {
+			off++
+			if st.Endpoint != b.addr() {
+				t.Errorf("%s said to be left out", st.Endpoint)
+			}
+		}
+	}
+	if off != 1 {
+		t.Errorf("%d left out in the stats", off)
+	}
+
+	later, err := d.OpenLink(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer later.Close()
+	for i := 0; i < 20; i++ {
+		roundTrip(t, later.(*pool))
+	}
+	if n := b.seen.Load(); n != 0 {
+		t.Errorf("the resolver left out was asked %d times by a later link", n)
+	}
+
+	d.SetOff(nil)
+	a.silent.Store(true)
+	for i := 0; i < 40 && b.seen.Load() == 0; i++ {
+		roundTrip(t, p)
+	}
+	if b.seen.Load() == 0 {
+		t.Error("the resolver let back in was not asked")
+	}
+}

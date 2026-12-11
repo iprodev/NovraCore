@@ -20,11 +20,11 @@ import (
 type censorship int
 
 const (
-	passes       censorship = iota
-	dropped                 // the query goes nowhere
-	refused                 // answered REFUSED, not passed on
-	injected                // answered with the censor's address, 10.10.34.35
-	answerLost              // passed on to the server, its answer thrown away
+	passes     censorship = iota
+	dropped               // the query goes nowhere
+	refused               // answered REFUSED, not passed on
+	injected              // answered with the censor's address, 10.10.34.35
+	answerLost            // passed on to the server, its answer thrown away
 )
 
 // censor is a resolver in front of server that treats each record type as
@@ -321,5 +321,43 @@ func TestRecordTypesRememberedAndTriedAgain(t *testing.T) {
 	}
 	if st := link.Stats()[0]; st.Record != "txt" {
 		t.Errorf("after the tries: %q", st.Record)
+	}
+}
+
+// TestLossDoesNotMoveACarriedType: a resolver that has carried a type is
+// not moved off it by a few queries lost in a row, as a lossy network
+// loses them; one that never has, or that answers as a censor does, is.
+func TestLossDoesNotMoveACarriedType(t *testing.T) {
+	types := []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeAAAA, dnsmessage.TypeA}
+	now := time.Now()
+	log := discardLogger()
+
+	r := &resolver{}
+	r.held(dnsmessage.TypeTXT, types, log)
+	for i := 0; i < typeFailAfterCarried-1; i++ {
+		r.missed(dnsmessage.TypeTXT, types, false, now, log)
+	}
+	if r.rec != 0 {
+		t.Fatalf("moved off a carried type after %d losses", typeFailAfterCarried-1)
+	}
+	r.held(dnsmessage.TypeTXT, types, log)
+	for i := 0; i < typeFailAfterCarried; i++ {
+		r.missed(dnsmessage.TypeTXT, types, false, now, log)
+	}
+	if r.rec != 1 {
+		t.Errorf("still in TXT after %d unanswered in a row", typeFailAfterCarried)
+	}
+
+	fresh := &resolver{}
+	for i := 0; i < typeFailAfter; i++ {
+		fresh.missed(dnsmessage.TypeTXT, types, false, now, log)
+	}
+	if fresh.rec != 1 {
+		t.Errorf("a type never carried kept after %d unanswered", typeFailAfter)
+	}
+	censored := &resolver{}
+	censored.missed(dnsmessage.TypeTXT, types, true, now, log)
+	if censored.rec != 1 {
+		t.Error("a censor's answer did not move it")
 	}
 }

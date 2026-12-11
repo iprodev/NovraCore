@@ -135,6 +135,7 @@ type DNS struct {
 	resolvers []Endpoint
 	cfg       poolConfig
 	pools     map[*pool]bool // the links open now
+	off       map[Endpoint]bool
 }
 
 func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -221,6 +222,7 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p := newPool(d.resolvers, d.cfg)
+	p.setOff(d.off)
 	if d.pools == nil {
 		d.pools = map[*pool]bool{}
 	}
@@ -262,6 +264,27 @@ func (d *DNS) Add(resolvers []string) ([]string, error) {
 		p.add(es)
 	}
 	return added, nil
+}
+
+// SetOff leaves out the resolvers given, in any form ParseResolver reads,
+// and no others, in the links open now and those opened later: they are
+// not asked while they are left out.
+func (d *DNS) SetOff(resolvers []string) error {
+	off := map[Endpoint]bool{}
+	for _, r := range resolvers {
+		e, err := ParseResolver(r)
+		if err != nil {
+			return err
+		}
+		off[e] = true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.off = off
+	for p := range d.pools {
+		p.setOff(off)
+	}
+	return nil
 }
 
 // Stats reports the health of the resolvers of the links open now.

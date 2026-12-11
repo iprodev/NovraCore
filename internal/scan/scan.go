@@ -57,6 +57,10 @@ type Options struct {
 	// Record is the type of record the tunnel's answers come in; zero
 	// means TXT.
 	Record dnswire.Record
+	// Records, if set, are tried in order for the tunnel's answers in
+	// place of Record, for a tunnel that asks each resolver in the
+	// roomiest type it lets through: the result says which one did.
+	Records []dnswire.Record
 	// ReachOnly stops after the first probe: whether the resolver
 	// reaches the tunnel's server at all.
 	ReachOnly bool
@@ -74,6 +78,8 @@ type Result struct {
 	Reachable bool
 	LongNames bool
 	Tunnel    bool
+	// Record is the type the tunnel's answers came in.
+	Record dnswire.Record
 	// Hijacks is true when the resolver answered a name that cannot exist
 	// with records; that does not stop it from carrying the tunnel.
 	Hijacks bool
@@ -188,21 +194,34 @@ func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 	}
 	res.LongNames = true
 
-	// 3. A real tunnel poll.
-	q, err = dnswire.ProbeQuery(opts.Zone, opts.Profile, opts.Record)
-	if err != nil {
-		res.Err = err
+	// 3. A real tunnel poll, in each type there is to try until one
+	// carries it.
+	records := opts.Records
+	if len(records) == 0 {
+		records = []dnswire.Record{opts.Record}
+	}
+	for _, rec := range records {
+		q, err = dnswire.ProbeQuery(opts.Zone, opts.Profile, rec)
+		if err != nil {
+			res.Err = err
+			return res
+		}
+		resp, _, err = exchange(q)
+		if err == nil {
+			err = dnswire.CheckTunnelResponse(resp, opts.Zone, rec)
+		}
+		if err == nil {
+			res.Tunnel, res.Record, res.Err = true, rec, nil
+			break
+		}
+		res.Err = fmt.Errorf("%w (%s: %s)", ErrTunnel, rec, describe(resp, err))
+		if ctx.Err() != nil {
+			return res
+		}
+	}
+	if !res.Tunnel {
 		return res
 	}
-	resp, _, err = exchange(q)
-	if err == nil {
-		err = dnswire.CheckTunnelResponse(resp, opts.Zone, opts.Record)
-	}
-	if err != nil {
-		res.Err = fmt.Errorf("%w (%s)", ErrTunnel, describe(resp, err))
-		return res
-	}
-	res.Tunnel = true
 
 	// 4. Hijacking, for information.
 	q, err = addressQuery(randomLabel(12) + ".invalid.")

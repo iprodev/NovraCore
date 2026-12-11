@@ -44,13 +44,16 @@ const (
 
 	// Record types, where the wire lets the pool choose them: a resolver
 	// is asked in the next less roomy type after typeFailAfter queries in
-	// a row that went unanswered, or came back without the tunnel's
-	// records; the roomier type is tried again with one query after
-	// betterAfter, then after twice as long each time it fails, up to
-	// betterAtMost.
-	typeFailAfter = 3
-	betterAfter   = 5 * time.Minute
-	betterAtMost  = time.Hour
+	// a row that went unanswered, or after one that came back without the
+	// tunnel's records (a censor's answer). A type it has carried before
+	// takes typeFailAfterCarried unanswered queries in a row: on a lossy
+	// network a few in a row are lost by chance. The roomier type is
+	// tried again with one query after betterAfter, then after twice as
+	// long each time it fails, up to betterAtMost.
+	typeFailAfter        = 3
+	typeFailAfterCarried = 12
+	betterAfter          = 5 * time.Minute
+	betterAtMost         = time.Hour
 
 	// Where no rate is set, each resolver's own is found: it starts at
 	// startRate queries a second, grows while more is asked of it than
@@ -99,8 +102,12 @@ type resolver struct {
 	// types; recFails counts the queries in it in a row that came to
 	// nothing. A query in the roomier type is tried at betterAt (trying
 	// while it is under way), betterWait being the wait after that.
-	rec        int
-	recFails   int
+	rec      int
+	recFails int
+	carried  uint8 // types (by index, as bits) it has carried
+
+	// off leaves it out: the user does not want it asked.
+	off        bool
 	betterAt   time.Time
 	betterWait time.Duration
 	trying     bool
@@ -213,11 +220,11 @@ func (r *resolver) typeFor(now time.Time, types []dnsmessage.Type) dnsmessage.Ty
 }
 
 // missed records a query in type t that came to nothing: unanswered, or
-// answered without the tunnel's records. It reports whether that counts
+// answered without the tunnel's records (answered). It reports whether that counts
 // against the resolver's health: not when it was a try of a roomier type,
 // a query in a type it is no longer asked in, or the one that moves it to
 // a less roomy type.
-func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, now time.Time, log *slog.Logger) bool {
+func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, answered bool, now time.Time, log *slog.Logger) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch {
@@ -229,8 +236,16 @@ func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, now time.T
 	case t != types[r.rec]:
 		return false
 	}
-	r.recFails++
-	if r.recFails < typeFailAfter || r.rec == len(types)-1 {
+	limit := typeFailAfter
+	if r.carried&(1<<r.rec) != 0 {
+		limit = typeFailAfterCarried
+	}
+	if answered {
+		r.recFails += typeFailAfter
+	} else {
+		r.recFails++
+	}
+	if r.recFails < limit || r.rec == len(types)-1 {
 		return true
 	}
 	r.rec++
@@ -251,11 +266,13 @@ func (r *resolver) held(t dnsmessage.Type, types []dnsmessage.Type, log *slog.Lo
 		r.trying = false
 		r.rec--
 		r.recFails = 0
+		r.carried |= 1 << r.rec
 		r.betterWait = betterAfter
 		r.betterAt = time.Now().Add(r.betterWait)
 		log.Info("resolver carries a roomier record type again", "resolver", r.endpoint.String(), "type", typeName(t))
 	case t == types[r.rec]:
 		r.recFails = 0
+		r.carried |= 1 << r.rec
 	}
 }
 
@@ -337,6 +354,8 @@ type ResolverStats struct {
 	// (0 where a rate is set).
 	Record string
 	Rate   float64
+	// Off is that it is left out.
+	Off bool
 }
 
 // poolConfig is what a pool needs besides its resolvers.
@@ -465,6 +484,30 @@ func (p *pool) list() []*resolver {
 	return p.resolvers
 }
 
+// inUse returns the resolvers not left out.
+func (p *pool) inUse() []*resolver {
+	all := p.list()
+	out := make([]*resolver, 0, len(all))
+	for _, r := range all {
+		r.mu.Lock()
+		off := r.off
+		r.mu.Unlock()
+		if !off {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// setOff leaves out the resolvers in off, and no others.
+func (p *pool) setOff(off map[Endpoint]bool) {
+	for _, r := range p.list() {
+		r.mu.Lock()
+		r.off = off[r.endpoint]
+		r.mu.Unlock()
+	}
+}
+
 // ChooseRecords lets the pool choose, for each resolver, the record type a
 // query asks for: the wire asks in types[0], and each resolver is asked in
 // the roomiest of types it carries; valid tells an answer that carries the
@@ -496,7 +539,7 @@ func (p *pool) SmallestRecord() uint16 {
 	}
 	now := time.Now()
 	worst, any := 0, false
-	all := p.list()
+	all := p.inUse()
 	for _, r := range all {
 		r.mu.Lock()
 		if r.usable(now) {
@@ -537,7 +580,10 @@ func (p *pool) rateLoop() {
 // taken at random instead, to explore. When none is usable, the one whose
 // back-off ends first is probed.
 func (p *pool) pick(n int, now time.Time) []*resolver {
-	all := p.list()
+	all := p.inUse()
+	if len(all) == 0 {
+		return nil
+	}
 	var cands []*resolver
 	for _, r := range all {
 		r.mu.Lock()
@@ -665,7 +711,7 @@ func (p *pool) query(r *resolver, msg []byte, t dnsmessage.Type, types []dnsmess
 		if p.ctx.Err() != nil {
 			return // closed under us; not the resolver's fault
 		}
-		if len(types) > 1 && !r.missed(t, types, time.Now(), p.log) {
+		if len(types) > 1 && !r.missed(t, types, false, time.Now(), p.log) {
 			return
 		}
 		if r.failure(time.Now(), p.minBackoff, p.maxBackoff) {
@@ -679,7 +725,7 @@ func (p *pool) query(r *resolver, msg []byte, t dnsmessage.Type, types []dnsmess
 	if valid != nil && !valid(resp) {
 		// It answered, but not with the tunnel: a censor's answer, or
 		// the type is not let through.
-		if len(types) > 1 && !r.missed(t, types, time.Now(), p.log) {
+		if len(types) > 1 && !r.missed(t, types, true, time.Now(), p.log) {
 			return
 		}
 		if r.failure(time.Now(), p.minBackoff, p.maxBackoff) {
@@ -742,7 +788,7 @@ func (p *pool) Stats() []ResolverStats {
 		r.mu.Lock()
 		st := ResolverStats{
 			Endpoint: r.endpoint, RTT: r.srtt, Loss: r.loss, Alive: r.usable(now),
-			Sent: r.sent, Answered: r.answered, Cover: r.cover, Rate: r.limit,
+			Sent: r.sent, Answered: r.answered, Cover: r.cover, Rate: r.limit, Off: r.off,
 		}
 		if len(types) > 0 {
 			st.Record = typeName(types[r.rec])

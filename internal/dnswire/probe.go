@@ -2,7 +2,10 @@
 
 package dnswire
 
-import "crypto/rand"
+import (
+	"crypto/rand"
+	"fmt"
+)
 
 // ProbeQuery returns the query a client sends when it polls the server: a
 // query in z for records of type rec, carrying no packets, from a fresh
@@ -37,6 +40,9 @@ func LongestQueryName(z Zone, stealth bool) (string, error) {
 // CheckTunnelResponse reports whether resp is a tunnel answer in z: a
 // successful response with intact records of type rec inside the zone.
 func CheckTunnelResponse(resp []byte, z Zone, rec Record) error {
-	_, err := parseResponse(resp, z)
+	_, got, _, err := parseAnswer(resp, z)
+	if err == nil && got != rec {
+		err = fmt.Errorf("dnswire: asked in %s, answered in %s", rec, got)
+	}
 	return err
 }
