@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/xtaci/kcp-go/v5"
-	"github.com/xtaci/smux"
 
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/transport"
@@ -95,14 +94,14 @@ func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, 
 		keys:   ks,
 		logger: logger.With("component", NoiseKCPName),
 	}
-	s.tunnel.dial = s.dial
+	s.tunnel.setup(s.dial, env.Keep, s.keys, s.logger)
 	return s, nil
 }
 
 func (s *NoiseKCP) Name() string                       { return NoiseKCPName }
 func (s *NoiseKCP) Capabilities() transport.Capability { return transport.CapTunnel }
 
-func (s *NoiseKCP) dial(ctx context.Context) (*clientSession, error) {
+func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 	link, err := s.below.OpenLink(ctx)
 	if err != nil {
 		return nil, err
@@ -129,7 +128,7 @@ func (s *NoiseKCP) dial(ctx context.Context) (*clientSession, error) {
 	}
 	conn.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, err := s.keys.secure(conn)
+	secure, resume, err := s.keys.secure(conn)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
@@ -137,16 +136,8 @@ func (s *NoiseKCP) dial(ctx context.Context) (*clientSession, error) {
 		link.Close()
 		return nil, handshakeError(ctx, err)
 	}
-
-	mux, err := smux.Client(secure, smuxConfig())
-	if err != nil {
-		conn.Close()
-		link.Close()
-		return nil, err
-	}
-	s.logger.Debug("session established", "conv", conn.GetConv(), "mtu", mtu)
-	return &clientSession{mux: mux, close: func() {
-		mux.Close()
+	s.logger.Debug("handshake made", "conv", conn.GetConv(), "mtu", mtu)
+	return &leg{conn: secure, raw: conn, resume: resume, close: func() {
 		conn.Close()
 		link.Close()
 	}}, nil

@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/xtaci/smux"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/sockmark"
@@ -158,7 +157,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 		below: below, server: server, ports: ports, every: every, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
-	s.tunnel.dial = s.dial
+	s.tunnel.setup(s.dial, env.Keep, s.keys, s.logger)
 	return s, nil
 }
 
@@ -252,7 +251,7 @@ func quicConfig(obfs bool) *quic.Config {
 // QUICConfig is quicConfig for the server.
 func QUICConfig(obfs bool) *quic.Config { return quicConfig(obfs) }
 
-func (s *QUIC) dial(ctx context.Context) (*clientSession, error) {
+func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
@@ -293,21 +292,14 @@ func (s *QUIC) dial(ctx context.Context) (*clientSession, error) {
 		sc.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { sc.SetDeadline(time.Now()) })
-	secure, err := s.keys.secure(sc)
+	secure, resume, err := s.keys.secure(sc)
 	stop()
 	sc.SetDeadline(time.Time{})
 	if err != nil {
 		closeAll()
 		return nil, handshakeError(ctx, err)
 	}
-	mux, err := smux.Client(secure, smuxConfig())
-	if err != nil {
-		closeAll()
-		return nil, err
-	}
-	s.logger.Debug("session established")
-	return &clientSession{mux: mux, close: func() {
-		mux.Close()
+	return &leg{conn: secure, raw: sc, resume: resume, close: func() {
 		sc.Close()
 		closeAll()
 	}}, nil

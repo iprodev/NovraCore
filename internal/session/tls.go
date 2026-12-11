@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xtaci/smux"
-
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
@@ -124,14 +122,14 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		keys:     ks,
 		logger:   logger.With("component", TLSName),
 	}
-	s.tunnel.dial = s.dial
+	s.tunnel.setup(s.dial, env.Keep, s.keys, s.logger)
 	return s, nil
 }
 
 func (s *TLS) Name() string                       { return TLSName }
 func (s *TLS) Capabilities() transport.Capability { return transport.CapTunnel }
 
-func (s *TLS) dial(ctx context.Context) (*clientSession, error) {
+func (s *TLS) dial(ctx context.Context) (*leg, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
@@ -159,21 +157,12 @@ func (s *TLS) dial(ctx context.Context) (*clientSession, error) {
 		conn.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, err := s.keys.secure(conn)
+	secure, resume, err := s.keys.secure(conn)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		return nil, handshakeError(ctx, err)
 	}
-	mux, err := smux.Client(secure, smuxConfig())
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	s.logger.Debug("session established")
-	return &clientSession{mux: mux, close: func() {
-		mux.Close()
-		conn.Close()
-	}}, nil
+	return &leg{conn: secure, raw: conn, resume: resume, close: func() { conn.Close() }}, nil
 }

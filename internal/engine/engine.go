@@ -421,6 +421,9 @@ type session struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	// keep holds what the stages of a chain given up leave for the chain
+	// that takes over: the session open over the way that was lost.
+	keep *transport.Keeper
 	// work counts the goroutines of the session: the proxy, and whichever
 	// of connector and monitor is running.
 	work sync.WaitGroup
@@ -489,6 +492,9 @@ func (e *Engine) Run(ctx context.Context) {
 		old := e.out.set(nil)
 		go func() {
 			s.work.Wait()
+			// Nothing is left for a chain to come: the session ends
+			// here, told to the server over the way still up.
+			s.keep.Close()
 			if old != nil {
 				old.Close()
 			}
@@ -543,6 +549,9 @@ func (e *Engine) Run(ctx context.Context) {
 				e.current, e.status.Trying = gen, nil
 				e.mu.Unlock()
 				s.ctx, s.cancel = context.WithCancel(ctx)
+				keep := transport.NewKeeper()
+				s.keep = keep
+				context.AfterFunc(s.ctx, func() { keep.Close() })
 				if err := e.listen(s); err != nil {
 					s.cancel()
 					s = nil
@@ -687,6 +696,7 @@ func (e *Engine) Run(ctx context.Context) {
 				old := e.out.set(nil)
 				go func() {
 					failed.work.Wait()
+					failed.keep.Close()
 					if old != nil {
 						old.Close()
 					}
@@ -809,7 +819,7 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 // the ones before when they have had their head start, or at once when
 // one fails.
 func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveUpAfter time.Duration) event {
-	env := transport.Env{Logger: e.log}
+	env := transport.Env{Logger: e.log, Keep: s.keep}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
@@ -897,6 +907,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				}
 			}
 			e.keepPins(s.profile.ID, r.Chain)
+			inherit(ctx, r.Chain)
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
 		}
 		errs := make([]error, len(r.Failures))
@@ -921,6 +932,17 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		if wait *= 2; wait > retryMax {
 			wait = retryMax
+		}
+	}
+}
+
+// inherit lets the stages of the chain chosen take over what the chain
+// before it left: the session that was open over the way that was lost,
+// so that what was open on it goes on over this one.
+func inherit(ctx context.Context, ch *chain.Chain) {
+	for _, st := range ch.Stages() {
+		if h, ok := st.(transport.Inheritor); ok {
+			h.Inherit(ctx)
 		}
 	}
 }
@@ -1176,6 +1198,25 @@ func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string,
 func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration) error {
 	tick := time.NewTicker(max(interval/4, 10*time.Millisecond))
 	defer tick.Stop()
+	// A stage whose way was lost and did not come back at once says so,
+	// before anything dialled through it fails: it is looked at now.
+	for _, st := range ch.Stages() {
+		if tr, ok := st.(transport.Troubler); ok {
+			go func(trouble <-chan struct{}) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-trouble:
+						select {
+						case out.suspect <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}(tr.Trouble())
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():

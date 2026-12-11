@@ -53,7 +53,9 @@ whoever is not a client to that site; **cdn**, a WebSocket through
 Cloudflare or another CDN, the server behind it; and **quic**, over UDP,
 moving between many of the server's ports, its packets scrambled if asked.
 One link holds every way the server has, and the engine finds the one that
-works.
+works. **Phase 3** lets a session outlive its way: when the way under it is
+cut, the session is taken up again over the same way or another, and what
+was open on it — a download, a call, an SSH login — goes on.
 
 **Milestone M3 — exiting through Cloudflare WARP.** `novra warp register`
 creates a Cloudflare WARP device and gives a link that exits through WARP,

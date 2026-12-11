@@ -4,16 +4,20 @@ package session
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/xtaci/smux"
 
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // Every way to a Novra server carries the same session: the Noise
@@ -48,12 +52,22 @@ func parseKeys(server, user string) (keys, error) {
 	return ks, nil
 }
 
-// secure runs the client's handshake over rw.
-func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, error) {
+// secure runs the client's handshake over rw, and says whether the server
+// takes sessions up again over another way (noise.Resume). A client
+// without a user key cannot ask.
+func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, bool, error) {
 	if k.user != nil {
-		return noise.ClientUser(rw, k.server, k.user)
+		conn, agreed, err := noise.ClientOffering(rw, k.server, k.user, noise.Resume)
+		return conn, agreed&noise.Resume != 0, err
 	}
-	return noise.Client(rw, k.server)
+	conn, err := noise.Client(rw, k.server)
+	return conn, false, err
+}
+
+// id names the server and the user, so that a session is taken up only
+// by a way to the same server for the same user.
+func (k keys) id() string {
+	return hex.EncodeToString(k.server) + "/" + hex.EncodeToString(k.user)
 }
 
 // checkProtocol reads the "protocol" option links once carried. Only
@@ -68,31 +82,125 @@ func checkProtocol(p string) error {
 	return fmt.Errorf("session: unknown protocol %q", p)
 }
 
+// leg is a way's connection to the server, its handshake made.
+type leg struct {
+	conn   *noise.Conn
+	raw    net.Conn // what the handshake ran over, for deadlines
+	close  func()
+	resume bool // the server takes sessions up again
+}
+
+// legConn is a leg as the stream a session runs over.
+type legConn struct{ *leg }
+
+func (l legConn) Read(p []byte) (int, error)  { return l.conn.Read(p) }
+func (l legConn) Write(p []byte) (int, error) { return l.conn.Write(p) }
+func (l legConn) Close() error                { l.close(); return nil }
+
 // clientSession is one live session of a client.
 type clientSession struct {
 	mux   *smux.Session
 	close func()
+
+	// A session that can move: its durable connection, its name, and
+	// whether a way is being looked for.
+	d         *durable
+	id        [idSize]byte
+	moving    sync.Mutex
+	restoring atomic.Bool
+	troubled  atomic.Bool // without a way for a while: new streams fail
 }
+
+// errNoWay is what a new stream fails with while its session waits for a
+// way: what is open waits, what is new does not, so that it is seen.
+var errNoWay = errors.New("session: the way to the server was lost; another is being looked for")
+
+// waiting reports whether cs has been without a way for a while.
+func (cs *clientSession) waiting() bool {
+	if cs.d == nil || !cs.troubled.Load() {
+		return false
+	}
+	if cs.d.hasWay() {
+		cs.troubled.Store(false)
+		return false
+	}
+	return true
+}
+
+// Close implements io.Closer, for the keeper.
+func (cs *clientSession) Close() error {
+	cs.close()
+	return nil
+}
+
+func (cs *clientSession) dead() bool {
+	return cs.mux.IsClosed() || (cs.d != nil && cs.d.isClosed())
+}
+
+// troubleAfter is how long a session may wait for its way before the
+// engine is told (transport.Troubler).
+var troubleAfter = 3 * time.Second
 
 // tunnel keeps one session open for a client stage, opening it on first use
-// and again whenever the last one died.
+// and again whenever the last one died. A session that can move is taken
+// up again when its way is lost, over the same way while the stage lives;
+// when the stage's chain is closed, it is left in the keeper for the chain
+// that takes over, if the engine had chosen this one (Inherit).
 type tunnel struct {
-	dial func(ctx context.Context) (*clientSession, error)
+	dial func(ctx context.Context) (*leg, error)
+	keep *transport.Keeper
+	key  string
+	log  *slog.Logger
 
-	mu     sync.Mutex
-	cur    *clientSession
-	closed bool
+	mu      sync.Mutex
+	cur     *clientSession
+	closed  bool
+	serving bool
+	trouble chan struct{}
+	done    chan struct{}
 }
 
-// Close ends the current session and refuses new streams.
+// setup gives the tunnel what it dials with and what it is.
+func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), keep *transport.Keeper, ks keys, log *slog.Logger) {
+	t.dial, t.keep, t.key, t.log = dial, keep, ks.id(), log
+	t.trouble = make(chan struct{}, 1)
+	t.done = make(chan struct{})
+}
+
+// Trouble implements transport.Troubler.
+func (t *tunnel) Trouble() <-chan struct{} { return t.trouble }
+
+func (t *tunnel) troubled() {
+	select {
+	case t.trouble <- struct{}{}:
+	default:
+	}
+}
+
+// Close ends the current session and refuses new streams. A session that
+// can move, of a tunnel the engine chose, is left in the keeper instead.
 func (t *tunnel) Close() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.closed = true
-	if t.cur != nil {
-		t.cur.close()
-		t.cur = nil
+	if t.closed {
+		t.mu.Unlock()
+		return nil
 	}
+	t.closed = true
+	close(t.done)
+	cs := t.cur
+	t.cur = nil
+	park := t.serving && t.keep != nil
+	t.mu.Unlock()
+	if cs == nil {
+		return nil
+	}
+	if park && cs.d != nil && !cs.dead() {
+		cs.d.setOnLost(nil)
+		t.keep.Park(t.key, cs, cs.d.cfg.linger)
+		t.log.Debug("session left for the way that takes over")
+		return nil
+	}
+	cs.close()
 	return nil
 }
 
@@ -109,6 +217,9 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 		cs, err := t.session(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if cs.waiting() {
+			return nil, errNoWay
 		}
 		stream, err := cs.mux.OpenStream()
 		if err == nil {
@@ -127,19 +238,227 @@ func (t *tunnel) session(ctx context.Context) (*clientSession, error) {
 	if t.closed {
 		return nil, net.ErrClosed
 	}
-	if t.cur != nil && !t.cur.mux.IsClosed() {
+	if t.cur != nil && !t.cur.dead() {
 		return t.cur, nil
 	}
 	if t.cur != nil {
 		t.cur.close()
 		t.cur = nil
 	}
-	cs, err := t.dial(ctx)
+	l, err := t.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cs, err := t.open(l)
 	if err != nil {
 		return nil, err
 	}
 	t.cur = cs
 	return cs, nil
+}
+
+// open starts a session over l: one that can move if the server takes
+// sessions up again, else smux over the leg itself.
+func (t *tunnel) open(l *leg) (*clientSession, error) {
+	if !l.resume {
+		mux, err := smux.Client(l.conn, smuxConfig())
+		if err != nil {
+			l.close()
+			return nil, err
+		}
+		t.log.Debug("session established")
+		return &clientSession{mux: mux, close: func() {
+			mux.Close()
+			l.close()
+		}}, nil
+	}
+	id, err := newID()
+	if err != nil {
+		l.close()
+		return nil, err
+	}
+	// The hello goes first and the session's bytes after it, without
+	// waiting for the welcome: a new session has nothing to send again.
+	if err := writeHello(l.conn, hello{id: id}); err != nil {
+		l.close()
+		return nil, err
+	}
+	d := newDurable(clientDurable, t.log)
+	if _, err := d.attach(legConn{l}, 0); err != nil {
+		return nil, err
+	}
+	mux, err := smux.Client(d, durableSmuxConfig())
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	cs := &clientSession{mux: mux, d: d, id: id}
+	cs.close = func() {
+		mux.Close()
+		d.Close()
+	}
+	d.setOnLost(func() { t.restore(cs) })
+	t.log.Debug("session established; it can move")
+	return cs, nil
+}
+
+// resume takes cs up again over l.
+func (t *tunnel) resume(cs *clientSession, l *leg) error {
+	cs.moving.Lock()
+	defer cs.moving.Unlock()
+	received, err := cs.d.prepare()
+	if err != nil {
+		l.close()
+		return err
+	}
+	l.raw.SetDeadline(time.Now().Add(handshakeTimeout))
+	err = writeHello(l.conn, hello{resume: true, id: cs.id, received: received})
+	var status byte
+	var peer uint64
+	if err == nil {
+		status, peer, err = readWelcome(l.conn)
+	}
+	l.raw.SetDeadline(time.Time{})
+	if err != nil {
+		l.close()
+		return err
+	}
+	if status != welcomeResumed {
+		l.close()
+		return errGone
+	}
+	_, err = cs.d.attach(legConn{l}, peer)
+	return err
+}
+
+// restore looks for the way again when cs lost it, over the tunnel's own
+// way, until cs comes back, ends, or is no longer the tunnel's.
+func (t *tunnel) restore(cs *clientSession) {
+	if !cs.restoring.CompareAndSwap(false, true) {
+		return
+	}
+	defer cs.restoring.Store(false)
+	warn := time.AfterFunc(troubleAfter, func() {
+		if !cs.d.hasWay() && !cs.d.isClosed() {
+			cs.troubled.Store(true)
+			t.troubled()
+		}
+	})
+	defer warn.Stop()
+	wait := 250 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		t.mu.Lock()
+		mine := t.cur == cs && !t.closed
+		t.mu.Unlock()
+		if !mine || cs.d.isClosed() || cs.d.hasWay() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+		dialled := make(chan struct{})
+		go func() {
+			select {
+			case <-t.done:
+				cancel()
+			case <-dialled:
+			}
+		}()
+		l, err := t.dial(ctx)
+		close(dialled)
+		cancel()
+		if err == nil {
+			if !l.resume {
+				l.close()
+				t.log.Info("the server no longer takes the session up again; it is started anew")
+				cs.close()
+				return
+			}
+			err = t.resume(cs, l)
+			if err == nil {
+				cs.troubled.Store(false)
+				t.log.Info("the session's way came back; what was open goes on", "attempt", attempt)
+				return
+			}
+			if errors.Is(err, errGone) || errors.Is(err, errMismatch) {
+				t.log.Info("the session could not be taken up again; it is started anew", "err", err)
+				cs.close()
+				return
+			}
+		}
+		var refused *noise.RefusedError
+		if errors.As(err, &refused) {
+			// The user's time or traffic ran out meanwhile, or they
+			// were turned off: there is nothing to come back to.
+			t.log.Info("the server turns the user away; the session ends", "err", err)
+			cs.close()
+			return
+		}
+		t.log.Debug("the session's way is not back yet", "attempt", attempt, "err", err)
+		if attempt == 1 {
+			cs.troubled.Store(true)
+			t.troubled()
+		}
+		select {
+		case <-time.After(wait):
+		case <-t.done:
+			return
+		}
+		wait = min(2*wait, 8*time.Second)
+	}
+}
+
+// Inherit implements transport.Inheritor: the session a closed chain left
+// for this server and user, if any, is taken up over this way, and the
+// tunnel leaves its own behind from now on.
+func (t *tunnel) Inherit(ctx context.Context) {
+	t.mu.Lock()
+	t.serving = true
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return
+	}
+	v := t.keep.Take(t.key)
+	parked, ok := v.(*clientSession)
+	if !ok {
+		if v != nil {
+			v.Close()
+		}
+		return
+	}
+	if parked.dead() {
+		parked.close()
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	l, err := t.dial(ctx)
+	if err == nil && !l.resume {
+		l.close()
+		err = errors.New("the server no longer takes sessions up again")
+	}
+	if err == nil {
+		err = t.resume(parked, l)
+	}
+	if err != nil {
+		t.log.Info("the session could not be carried over to this way; what was open ends", "err", err)
+		parked.close()
+		return
+	}
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		parked.close()
+		return
+	}
+	old := t.cur
+	t.cur = parked
+	t.mu.Unlock()
+	parked.troubled.Store(false)
+	parked.d.setOnLost(func() { t.restore(parked) })
+	if old != nil {
+		old.close() // made to try this way; nothing of the user's is on it
+	}
+	t.log.Info("the session moved to this way; what was open goes on")
 }
 
 func (t *tunnel) discard(cs *clientSession) {
@@ -204,6 +523,10 @@ type ServerConfig struct {
 	// differs between clients (KCP only).
 	MTUFor func(client net.Addr) int
 	Logger *slog.Logger
+	// Sessions, if set, keeps sessions that can move (noise.Resume), so
+	// that a client whose way is lost takes its session up again over
+	// another; one for every way the server has. Nil: none can move.
+	Sessions *Sessions
 }
 
 func (cfg *ServerConfig) logger() *slog.Logger {
@@ -215,10 +538,11 @@ func (cfg *ServerConfig) logger() *slog.Logger {
 
 // Secured is a connection whose handshake is done, ready to Run.
 type Secured struct {
-	conn *noise.Conn
-	pass *Pass
-	user []byte
-	done sync.Once
+	conn   *noise.Conn
+	pass   *Pass
+	user   []byte
+	resume bool // the session can move
+	done   sync.Once
 }
 
 // User returns the client's key, nil for a client without one.
@@ -227,12 +551,17 @@ func (s *Secured) User() []byte { return s.user }
 // Close closes the connection without running it.
 func (s *Secured) Close() error {
 	err := s.conn.Close()
+	s.release()
+	return err
+}
+
+// release is done with the connection's pass.
+func (s *Secured) release() {
 	s.done.Do(func() {
 		if s.pass != nil && s.pass.Done != nil {
 			s.pass.Done()
 		}
 	})
-	return err
 }
 
 // Handshake runs the server's side of the handshake over rw. Something
@@ -249,43 +578,65 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 		pass = p
 		return reason, known
 	}
-	conn, user, err := noise.Accept(rw, cfg.PrivateKey, admit)
+	var offer noise.Features
+	if cfg.Sessions != nil {
+		offer = noise.Resume
+	}
+	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
 		}
 		return nil, err
 	}
-	return &Secured{conn: conn, pass: pass, user: user}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: agreed&noise.Resume != 0}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own
 // goroutine, for every stream the client opens, until the session ends,
 // its pass is cut, or ctx is cancelled. It closes the connection and
 // returns once every handler has finished.
+//
+// A session that can move outlives the connection: Run returns when the
+// connection ends, and the session waits for its client to come back
+// over another (ServerConfig.Sessions).
 func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.Context, net.Conn)) {
-	log := cfg.logger()
-	defer s.Close()
-	var rw io.ReadWriteCloser = s.conn
-	if s.pass != nil {
-		ctx = context.WithValue(ctx, passKey{}, s.pass)
-		if s.pass.Count != nil {
-			rw = &counted{Conn: s.conn, count: s.pass.Count, cut: s.pass.Cut}
-		}
+	if s.resume && cfg.Sessions != nil {
+		cfg.Sessions.run(ctx, s, cfg, handle)
+		return
 	}
-	mux, err := smux.Server(rw, smuxConfig())
+	defer s.Close()
+	mux, err := smux.Server(passed(s.conn, s.pass), smuxConfig())
 	if err != nil {
 		return
 	}
+	serve(ctx, mux, s.pass, cfg.logger(), handle)
+}
+
+// passed is rw counted by pass, if it counts.
+func passed(conn *noise.Conn, pass *Pass) io.ReadWriteCloser {
+	if pass != nil && pass.Count != nil {
+		return &counted{Conn: conn, count: pass.Count, cut: pass.Cut}
+	}
+	return conn
+}
+
+// serve hands the streams of mux to handle until the session ends, its
+// pass is cut or ctx is cancelled, and returns once every handler has
+// finished.
+func serve(ctx context.Context, mux *smux.Session, pass *Pass, log *slog.Logger, handle func(context.Context, net.Conn)) {
 	defer mux.Close()
+	if pass != nil {
+		ctx = context.WithValue(ctx, passKey{}, pass)
+	}
 	stop := context.AfterFunc(ctx, func() { mux.Close() })
 	defer stop()
-	if s.pass != nil && s.pass.Cut != nil {
+	if pass != nil && pass.Cut != nil {
 		done := make(chan struct{})
 		defer close(done)
 		go func() {
 			select {
-			case <-s.pass.Cut:
+			case <-pass.Cut:
 				log.Debug("session cut")
 				mux.Close()
 			case <-done:
@@ -362,5 +713,14 @@ func smuxConfig() *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveTimeout = idleTimeout
 	cfg.MaxStreamBuffer = 1 << 20
+	return cfg
+}
+
+// durableSmuxConfig is smuxConfig for a session that can move: whether
+// the far end is there is the durable connection's to tell, and a session
+// waiting for its way is not dead.
+func durableSmuxConfig() *smux.Config {
+	cfg := smuxConfig()
+	cfg.KeepAliveDisabled = true
 	return cfg
 }

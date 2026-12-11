@@ -24,6 +24,9 @@ var (
 // Env carries what every stage may need from its surroundings.
 type Env struct {
 	Logger *slog.Logger
+	// Keep, if set, holds what the stages of a closed chain leave for
+	// the chain that takes over (Keeper).
+	Keep *Keeper
 }
 
 // Factory builds a stage on top of below, which is nil for carriers.

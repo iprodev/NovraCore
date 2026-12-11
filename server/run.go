@@ -181,7 +181,9 @@ func (s *Server) change(edit func(f *File) error) (*File, error) {
 func (s *Server) Run(ctx context.Context) error {
 	hostdns.Install()
 	f := s.started
-	cfg := session.ServerConfig{PrivateKey: s.key, Gate: s.book.gate, Logger: s.log.With("component", "session")}
+	// One keeper of sessions for every way in: a client whose way is
+	// lost takes its session up again over any of them.
+	cfg := session.ServerConfig{PrivateKey: s.key, Gate: s.book.gate, Logger: s.log.With("component", "session"), Sessions: session.NewSessions()}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

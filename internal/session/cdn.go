@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xtaci/smux"
 	"golang.org/x/net/websocket"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -142,14 +141,14 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		keys:     ks,
 		logger:   logger.With("component", CDNName),
 	}
-	s.tunnel.dial = s.dial
+	s.tunnel.setup(s.dial, env.Keep, s.keys, s.logger)
 	return s, nil
 }
 
 func (s *CDN) Name() string                       { return CDNName }
 func (s *CDN) Capabilities() transport.Capability { return transport.CapTunnel }
 
-func (s *CDN) dial(ctx context.Context) (*clientSession, error) {
+func (s *CDN) dial(ctx context.Context) (*leg, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
@@ -187,21 +186,14 @@ func (s *CDN) dial(ctx context.Context) (*clientSession, error) {
 		}
 		return nil, err
 	}
-	secure, err := s.keys.secure(ws)
+	secure, resume, err := s.keys.secure(ws)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		return nil, handshakeError(ctx, err)
 	}
-	mux, err := smux.Client(secure, smuxConfig())
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	s.logger.Debug("session established")
-	return &clientSession{mux: mux, close: func() {
-		mux.Close()
+	return &leg{conn: secure, raw: conn, resume: resume, close: func() {
 		ws.Close()
 		conn.Close()
 	}}, nil

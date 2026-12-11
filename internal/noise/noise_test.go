@@ -185,3 +185,48 @@ func TestKeys(t *testing.T) {
 		}
 	}
 }
+
+// Features are agreed when both ends offer them; an end that offers none
+// speaks as before, to an end that does.
+func TestFeatures(t *testing.T) {
+	serverPriv, serverPub, _ := GenerateKey()
+	userPriv, _, _ := GenerateKey()
+	for _, c := range []struct {
+		name          string
+		client, serve Features
+		want          Features
+	}{
+		{"both", Resume, Resume, Resume},
+		{"an older client", 0, Resume, 0},
+		{"an older server", Resume, 0, 0},
+		{"neither", 0, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			type accepted struct {
+				conn   *Conn
+				agreed Features
+				err    error
+			}
+			done := make(chan accepted, 1)
+			go func() {
+				conn, _, agreed, err := AcceptOffering(b, serverPriv, everyone, c.serve)
+				done <- accepted{conn, agreed, err}
+			}()
+			cli, agreed, err := ClientOffering(a, serverPub, userPriv, c.client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := <-done
+			if srv.err != nil {
+				t.Fatal(srv.err)
+			}
+			if agreed != c.want || srv.agreed != c.want {
+				t.Errorf("agreed %d (client) and %d (server), want %d", agreed, srv.agreed, c.want)
+			}
+			traffic(t, cli, srv.conn)
+		})
+	}
+}

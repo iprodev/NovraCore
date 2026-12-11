@@ -12,6 +12,11 @@
 // with the prologue "novra/1". The server tells the two apart by the length
 // of the first message.
 //
+// A user's client may offer the server features in its first message (one
+// byte of flags); the server answers with those it takes, after the
+// refusal byte of its own message. A server that knows of none ignores the
+// offer, and a client that offered none is answered as before.
+//
 // Every Noise message travels with a two-byte big-endian length prefix.
 package noise
 
@@ -42,12 +47,23 @@ const (
 
 // The lengths of a first message. NK's is an ephemeral key and the tag of
 // an empty payload; IK's adds the client's static key and its tag. A first
-// message carries no payload today; up to maxFirstPayload bytes are let in
-// for what may come.
+// message carries at most the features offered (one byte); up to
+// maxFirstPayload bytes are let in for what may come.
 const (
 	firstNK         = 32 + 16
 	firstIK         = 32 + 48 + 16
 	maxFirstPayload = 160
+)
+
+// Features are what the two ends of a user's handshake agree to speak
+// beyond the session itself: flags, one bit each.
+type Features byte
+
+// Features.
+const (
+	// Resume: the session outlives the connection that carries it, and
+	// is taken up again over another (see the session package).
+	Resume Features = 1 << 0
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in
@@ -181,12 +197,19 @@ func Client(rw io.ReadWriteCloser, serverPublic []byte) (*Conn, error) {
 // (IK) over rw. A server that knows the user but does not let them in
 // answers with a *RefusedError.
 func ClientUser(rw io.ReadWriteCloser, serverPublic, userPrivate []byte) (*Conn, error) {
+	conn, _, err := ClientOffering(rw, serverPublic, userPrivate, 0)
+	return conn, err
+}
+
+// ClientOffering is ClientUser offering the server features, and returns
+// those the server agreed to: none from a server that knows of none.
+func ClientOffering(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer Features) (*Conn, Features, error) {
 	if len(serverPublic) != KeySize {
-		return nil, ErrBadKey
+		return nil, 0, ErrBadKey
 	}
 	userPublic, err := PublicKey(userPrivate)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   cipherSuite,
@@ -197,30 +220,38 @@ func ClientUser(rw io.ReadWriteCloser, serverPublic, userPrivate []byte) (*Conn,
 		PeerStatic:    serverPublic,
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	msg, _, _, err := hs.WriteMessage(nil, nil)
+	var first []byte
+	if offer != 0 {
+		first = []byte{byte(offer)}
+	}
+	msg, _, _, err := hs.WriteMessage(nil, first)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := writeFrame(rw, msg); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	msg, err = readFrame(rw)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	payload, toServer, toClient, err := hs.ReadMessage(nil, msg)
 	if err != nil {
-		return nil, fmt.Errorf("noise: handshake: %w", err)
+		return nil, 0, fmt.Errorf("noise: handshake: %w", err)
 	}
 	if len(payload) == 0 {
-		return nil, errors.New("noise: the server's answer says nothing")
+		return nil, 0, errors.New("noise: the server's answer says nothing")
 	}
 	if r := Refusal(payload[0]); r != Admitted {
-		return nil, &RefusedError{Reason: r}
+		return nil, 0, &RefusedError{Reason: r}
 	}
-	return &Conn{rw: rw, send: toServer, recv: toClient}, nil
+	var agreed Features
+	if len(payload) > 1 {
+		agreed = Features(payload[1]) & offer
+	}
+	return &Conn{rw: rw, send: toServer, recv: toClient}, agreed, nil
 }
 
 // Admit decides whether a client may open a session. user is the client's
@@ -235,13 +266,20 @@ type Admit func(user []byte) (reason Refusal, known bool)
 // carrying something else is turned away at once (with ErrNotHandshake)
 // rather than waited on.
 func Accept(rw io.ReadWriteCloser, private []byte, admit Admit) (*Conn, []byte, error) {
+	conn, user, _, err := AcceptOffering(rw, private, admit, 0)
+	return conn, user, err
+}
+
+// AcceptOffering is Accept for a server that takes the features in offer,
+// and returns those agreed with the client: the ones both offered.
+func AcceptOffering(rw io.ReadWriteCloser, private []byte, admit Admit, offer Features) (*Conn, []byte, Features, error) {
 	public, err := PublicKey(private)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	var hdr [2]byte
 	if _, err := io.ReadFull(rw, hdr[:]); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	n := int(binary.BigEndian.Uint16(hdr[:]))
 	pattern, prologue := noise.HandshakeIK, PrologueUsers
@@ -250,14 +288,14 @@ func Accept(rw io.ReadWriteCloser, private []byte, admit Admit) (*Conn, []byte, 
 		pattern, prologue = noise.HandshakeNK, PrologueNovra
 	case n >= firstIK && n <= firstIK+maxFirstPayload:
 	default:
-		return nil, nil, ErrNotHandshake
+		return nil, nil, 0, ErrNotHandshake
 	}
 	msg := make([]byte, n)
 	if _, err := io.ReadFull(rw, msg); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   cipherSuite,
@@ -267,10 +305,11 @@ func Accept(rw io.ReadWriteCloser, private []byte, admit Admit) (*Conn, []byte, 
 		StaticKeypair: noise.DHKey{Private: private, Public: public},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	if _, _, _, err := hs.ReadMessage(nil, msg); err != nil {
-		return nil, nil, ErrNotHandshake
+	first, _, _, err := hs.ReadMessage(nil, msg)
+	if err != nil {
+		return nil, nil, 0, ErrNotHandshake
 	}
 	var user []byte
 	if pattern.Name == noise.HandshakeIK.Name {
@@ -280,23 +319,30 @@ func Accept(rw io.ReadWriteCloser, private []byte, admit Admit) (*Conn, []byte, 
 	if !known || (user == nil && reason != Admitted) {
 		// A client without a key learns nothing either way: the old
 		// handshake has no room for a reason.
-		return nil, user, ErrNotHandshake
+		return nil, user, 0, ErrNotHandshake
 	}
 	var payload []byte
+	var agreed Features
 	if user != nil {
 		payload = []byte{byte(reason)}
+		if len(first) > 0 {
+			// The client offered: it is told what is taken, if only
+			// that nothing is.
+			agreed = Features(first[0]) & offer
+			payload = append(payload, byte(agreed))
+		}
 	}
 	msg, toServer, toClient, err := hs.WriteMessage(nil, payload)
 	if err != nil {
-		return nil, user, err
+		return nil, user, 0, err
 	}
 	if err := writeFrame(rw, msg); err != nil {
-		return nil, user, err
+		return nil, user, 0, err
 	}
 	if reason != Admitted {
-		return nil, user, &RefusedError{Reason: reason}
+		return nil, user, 0, &RefusedError{Reason: reason}
 	}
-	return &Conn{rw: rw, send: toClient, recv: toServer}, user, nil
+	return &Conn{rw: rw, send: toClient, recv: toServer}, user, agreed, nil
 }
 
 // Read returns decrypted bytes.

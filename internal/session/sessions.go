@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"context"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/xtaci/smux"
+
+	"github.com/iprodev/novracore/internal/noise"
+)
+
+// maxSessionsPerUser is how many sessions that can move a user may have at
+// once; past it, the one used least lately is ended.
+const maxSessionsPerUser = 16
+
+// Sessions keeps a server's sessions that can move, by user and name, so
+// that a client takes its session up again over whichever way it comes
+// back by. A session waits for its client for a while after its way is
+// lost, then ends.
+type Sessions struct {
+	mu     sync.Mutex
+	byName map[sessionName]*serverSession
+	byUser map[[noise.KeySize]byte][]*serverSession
+}
+
+type sessionName struct {
+	user [noise.KeySize]byte
+	id   [idSize]byte
+}
+
+// serverSession is a session that can move, on the server.
+type serverSession struct {
+	name sessionName
+	d    *durable
+	pass *Pass
+	used time.Time // under Sessions.mu
+}
+
+// NewSessions returns an empty keeper of sessions.
+func NewSessions() *Sessions {
+	return &Sessions{byName: map[sessionName]*serverSession{}, byUser: map[[noise.KeySize]byte][]*serverSession{}}
+}
+
+// Len is how many sessions there are.
+func (ss *Sessions) Len() int {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return len(ss.byName)
+}
+
+func (ss *Sessions) find(name sessionName) *serverSession {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	s := ss.byName[name]
+	if s != nil {
+		s.used = time.Now()
+	}
+	return s
+}
+
+// add keeps s, ending the oldest of its user's if there are too many.
+func (ss *Sessions) add(s *serverSession) {
+	ss.mu.Lock()
+	var ended []*serverSession
+	if old := ss.byName[s.name]; old != nil {
+		ended = append(ended, old)
+		ss.dropLocked(old)
+	}
+	list := ss.byUser[s.name.user]
+	for len(list) >= maxSessionsPerUser {
+		oldest := 0
+		for i := range list {
+			if list[i].used.Before(list[oldest].used) {
+				oldest = i
+			}
+		}
+		ended = append(ended, list[oldest])
+		ss.dropLocked(list[oldest])
+		list = ss.byUser[s.name.user]
+	}
+	s.used = time.Now()
+	ss.byName[s.name] = s
+	ss.byUser[s.name.user] = append(ss.byUser[s.name.user], s)
+	ss.mu.Unlock()
+	for _, old := range ended {
+		old.d.closeWith(errReplaced, true)
+	}
+}
+
+func (ss *Sessions) remove(s *serverSession) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.byName[s.name] == s {
+		ss.dropLocked(s)
+	}
+}
+
+func (ss *Sessions) dropLocked(s *serverSession) {
+	delete(ss.byName, s.name)
+	list := ss.byUser[s.name.user]
+	for i := range list {
+		if list[i] == s {
+			list = append(list[:i:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(ss.byUser, s.name.user)
+	} else {
+		ss.byUser[s.name.user] = list
+	}
+}
+
+// run serves a connection whose client can move its session: it starts a
+// session, or takes one up again, and returns when the connection ends.
+func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, handle func(context.Context, net.Conn)) {
+	log := cfg.logger()
+	late := time.AfterFunc(handshakeTimeout, func() { sec.conn.Close() })
+	h, err := readHello(sec.conn)
+	for tries := 0; err == nil && h.resume; tries++ {
+		var name sessionName
+		copy(name.user[:], sec.user)
+		name.id = h.id
+		s := ss.find(name)
+		if s == nil {
+			// Not known, or no longer: the client starts anew, over
+			// the same connection.
+			if tries > 0 {
+				err = errProtocol
+				break
+			}
+			if err = writeWelcome(sec.conn, welcomeGone, 0); err == nil {
+				h, err = readHello(sec.conn)
+			}
+			continue
+		}
+		received, perr := s.d.prepare()
+		if perr != nil {
+			err = perr
+			break
+		}
+		if err = writeWelcome(sec.conn, welcomeResumed, received); err != nil {
+			break
+		}
+		late.Stop()
+		// The session runs under its own pass; this connection's is
+		// let go, so that the user has one session and not two.
+		sec.release()
+		c, aerr := s.d.attach(passed(sec.conn, s.pass), h.received)
+		if aerr != nil {
+			log.Debug("session not taken up again", "err", aerr)
+			s.d.closeWith(aerr, true)
+			return
+		}
+		log.Debug("session taken up again")
+		<-c.done
+		return
+	}
+	if err != nil {
+		late.Stop()
+		log.Debug("no session", "err", err)
+		sec.Close()
+		return
+	}
+
+	// A new session, which keeps the pass of the connection that began it.
+	var name sessionName
+	copy(name.user[:], sec.user)
+	name.id = h.id
+	pass := sec.pass
+	sec.pass = nil
+	s := &serverSession{name: name, d: newDurable(serverDurable, log), pass: pass}
+	if err := writeWelcome(sec.conn, welcomeNew, 0); err != nil {
+		late.Stop()
+		sec.Close()
+		if pass != nil && pass.Done != nil {
+			pass.Done()
+		}
+		return
+	}
+	late.Stop()
+	s.d.onClosed = func() { ss.remove(s) }
+	ss.add(s)
+	c, err := s.d.attach(passed(sec.conn, pass), 0)
+	if err != nil {
+		if pass != nil && pass.Done != nil {
+			pass.Done()
+		}
+		return
+	}
+	mux, err := smux.Server(s.d, durableSmuxConfig())
+	if err != nil {
+		s.d.Close()
+		return
+	}
+	go func() {
+		serve(ctx, mux, pass, log, handle)
+		s.d.Close()
+		if pass != nil && pass.Done != nil {
+			pass.Done()
+		}
+	}()
+	<-c.done
+}
