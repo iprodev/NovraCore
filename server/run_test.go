@@ -5,7 +5,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +60,24 @@ type testServer struct {
 	token string
 	api   string
 	stop  func()
+	// client calls the API; over HTTPS it checks the certificate's pin.
+	client *http.Client
+	pin    string
+}
+
+// pinnedClient trusts the one certificate whose key has pin, as a panel
+// does.
+func pinnedClient(pin string) *http.Client {
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: true, // the pin is checked instead
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+			if hex.EncodeToString(sum[:]) != pin {
+				return errors.New("not the server's certificate")
+			}
+			return nil
+		},
+	}}}
 }
 
 func startServer(t *testing.T, mutate func(f *File)) *testServer {
@@ -98,7 +118,14 @@ func runServer(t *testing.T, path string) *testServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
-	ts := &testServer{Server: s, path: path, token: s.File().API.Token, api: "http://" + s.File().API.Listen}
+	ts := &testServer{Server: s, path: path, token: s.File().API.Token, api: "http://" + s.File().API.Listen, client: http.DefaultClient}
+	if s.File().API.TLS {
+		_, pin, err := APICertificate(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts.api, ts.client, ts.pin = "https://"+s.File().API.Listen, pinnedClient(pin), pin
+	}
 	stopped := false
 	ts.stop = func() {
 		if stopped {
@@ -139,7 +166,7 @@ func (ts *testServer) call(method, path string, body, out any) (int, error) {
 	}
 	req, _ := http.NewRequest(method, ts.api+path, r)
 	req.Header.Set("Authorization", "Bearer "+ts.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ts.client.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -488,5 +515,34 @@ func TestKeylessAndWhatIsKept(t *testing.T) {
 	again := runServer(t, ts.path)
 	if u := again.book.usage()[KeylessName]; u.Down < int64(len(body)) {
 		t.Errorf("after starting again: %+v", u)
+	}
+}
+
+// The API over HTTPS, as a panel reaches it: its certificate checked by
+// its key's pin, the server's version and since when it runs in its
+// status; plain HTTP and another pin get nowhere.
+func TestAPIOverHTTPS(t *testing.T) {
+	ts := startServer(t, func(f *File) { f.API.TLS = true })
+	var st StatusView
+	if _, err := ts.call("GET", "/api/status", nil, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Since.IsZero() || time.Since(st.Since) > time.Minute || st.Users != 1 {
+		t.Errorf("status: %+v", st)
+	}
+	if resp, err := http.Get("http://" + ts.File().API.Listen + "/api/status"); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode < 400 {
+			t.Errorf("plain HTTP answered %d", resp.StatusCode)
+		}
+	}
+	other := *ts
+	other.client = pinnedClient(strings.Repeat("0", 64))
+	if _, err := other.call("GET", "/api/status", nil, nil); err == nil {
+		t.Error("a client with another pin was answered")
+	}
+	// The certificate stays: its pin is the same the next time.
+	if _, pin, err := APICertificate(filepath.Dir(ts.path)); err != nil || pin != ts.pin {
+		t.Errorf("the pin changed: %v", err)
 	}
 }

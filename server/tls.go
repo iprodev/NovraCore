@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -94,6 +95,52 @@ func withCert(base *tls.Config, cert tls.Certificate) (*certificate, error) {
 	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	base.Certificates = []tls.Certificate{cert}
 	return &certificate{config: base, pin: pin[:]}, nil
+}
+
+// The management API's own certificate and key, beside the configuration
+// file, made the first time they are wanted.
+const (
+	APICertFile = "api.crt"
+	APIKeyFile  = "api.key"
+)
+
+// APICertificate reads the management API's certificate from dir, or makes
+// it, and returns it with its pin: the SHA-256 of its public key (its
+// SubjectPublicKeyInfo), in hex, which a panel checks it by.
+func APICertificate(dir string) (tls.Certificate, string, error) {
+	certFile, keyFile := filepath.Join(dir, APICertFile), filepath.Join(dir, APIKeyFile)
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if errors.Is(err, os.ErrNotExist) {
+		var certPEM, keyPEM []byte
+		if certPEM, keyPEM, err = MakeSelfCertificate("novra-api", time.Now()); err != nil {
+			return tls.Certificate{}, "", err
+		}
+		err = writeNew(keyFile, keyPEM)
+		if err == nil {
+			err = writeNew(certFile, certPEM)
+		}
+		switch {
+		case err == nil:
+			cert, err = tls.X509KeyPair(certPEM, keyPEM)
+		case errors.Is(err, os.ErrExist):
+			// Made meanwhile, by the server or its command: that one.
+			for range 50 {
+				if cert, err = tls.LoadX509KeyPair(certFile, keyFile); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return tls.Certificate{}, "", err
+	}
+	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	return cert, hex.EncodeToString(pin[:]), nil
 }
 
 // selfCertificate reads the certificate the server made for itself, or

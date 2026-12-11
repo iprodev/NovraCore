@@ -44,7 +44,14 @@ type Server struct {
 	// started is the file as it was when the server started: inbounds
 	// and the key are read once.
 	started *File
+	// version is the program's, for the status; since, when it ran.
+	version string
+	since   time.Time
 }
+
+// SetVersion tells the server the version of the program it is, which its
+// status says. Before Run.
+func (s *Server) SetVersion(v string) { s.version = v }
 
 // Open reads a server's configuration file and its key, and makes the
 // certificates its TLS inbounds need. logger may be nil.
@@ -181,6 +188,7 @@ func (s *Server) change(edit func(f *File) error) (*File, error) {
 func (s *Server) Run(ctx context.Context) error {
 	hostdns.Install()
 	f := s.started
+	s.since = s.now()
 	// One keeper of sessions for every way in: a client whose way is
 	// lost takes its session up again over any of them.
 	cfg := session.ServerConfig{PrivateKey: s.key, Gate: s.book.gate, Logger: s.log.With("component", "session"), Sessions: session.NewSessions()}
@@ -268,7 +276,16 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		opened = append(opened, ln)
 		srv := &http.Server{Handler: s.api(f.API.Token), ReadHeaderTimeout: 10 * time.Second}
-		s.log.Info("management API", "listen", ln.Addr().String())
+		over := "HTTP"
+		if f.API.TLS {
+			cert, pin, err := APICertificate(s.dir)
+			if err != nil {
+				return fail(fmt.Errorf("api: its certificate: %w", err))
+			}
+			ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+			over = "HTTPS, pin " + pin
+		}
+		s.log.Info("management API", "listen", ln.Addr().String(), "over", over)
 		starts = append(starts, func() error {
 			stop := context.AfterFunc(ctx, func() {
 				shut, done := context.WithTimeout(context.Background(), 5*time.Second)

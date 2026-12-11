@@ -171,6 +171,11 @@ type API struct {
 	Listen string `json:"listen"`
 	// Token is asked for as a bearer token.
 	Token string `json:"token"`
+	// TLS serves the API over HTTPS, with a certificate the server makes
+	// for itself (APICertFile, APIKeyFile beside the configuration): for
+	// a panel that reaches it from elsewhere, and checks the certificate
+	// by the pin of its key (APIPin).
+	TLS bool `json:"tls,omitempty"`
 }
 
 // KeylessName is the name the traffic of clients without keys is counted

@@ -1003,7 +1003,7 @@ for none), a date their access ends (none for never), and can be turned off.
     { "name": "hemn", "key": "<64 hex digits>", "quota": "50GB",
       "expires": "2027-01-31", "disabled": false }
   ],
-  "api": { "listen": "127.0.0.1:8090", "token": "<random>" },
+  "api": { "listen": "127.0.0.1:8090", "token": "<random>", "tls": false },
   "state": "/var/lib/novra-server/state.json"
 }
 ```
@@ -1017,8 +1017,13 @@ for none), a date their access ends (none for never), and can be turned off.
   what they have used, one added (its key made, its link returned), changed
   (quota, end date, days added, turned off or on, count reset) or removed,
   a user's link, the server's totals, and a reload. Changes are written back
-  to the file in one step. A panel, in a repository of its own, is to be
-  built on it later.
+  to the file in one step. With `"tls": true` it is served over HTTPS,
+  with a certificate the server makes for itself (`api.crt`, `api.key`
+  beside the file), which a client checks by the SHA-256 of its public key
+  (its pin, logged at start); the status also says the server's version and
+  since when it runs. That is how NovraPanel, in a repository of its own,
+  reaches the servers it manages: `novra-server panel` turns it on and
+  prints what the panel asks for, in one line.
 - `novra-server init` writes a first configuration (keys, certificate, a
   first user); `novra-server user add|list|show|set|del` changes users and
   has a running server reload; `novra-server user show NAME -qr` prints the

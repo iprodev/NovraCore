@@ -49,6 +49,9 @@ type UserView struct {
 
 // StatusView is the server's totals.
 type StatusView struct {
+	// Version is the server program's, as it was told (SetVersion).
+	Version   string        `json:"version,omitempty"`
+	Since     time.Time     `json:"since,omitzero"`
 	PublicKey string        `json:"public_key"`
 	Users     int           `json:"users"`
 	Sessions  int           `json:"sessions"`
@@ -254,7 +257,7 @@ func (s *Server) view(u User, usage map[string]Usage) UserView {
 func (s *Server) Status() StatusView {
 	f := s.File()
 	usage := s.book.usage()
-	st := StatusView{PublicKey: noise.FormatKey(s.public), Users: len(f.Users)}
+	st := StatusView{Version: s.version, Since: s.since, PublicKey: noise.FormatKey(s.public), Users: len(f.Users)}
 	for name, u := range usage {
 		st.Sessions += u.Sessions
 		st.Up += u.Up
