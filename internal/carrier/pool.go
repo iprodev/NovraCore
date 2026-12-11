@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -208,12 +209,22 @@ func (r *resolver) lateAfter() time.Duration {
 	return min(lateAtMost, max(lateAtLeast, 4*r.srtt))
 }
 
-// typeFor is the record type to ask the resolver in now: its own, or the
-// roomier one when it is time to try that.
-func (r *resolver) typeFor(now time.Time, types []dnsmessage.Type) dnsmessage.Type {
+// typeFor is the record type to ask the resolver in now, for a query the
+// wire asked in type asked: its own, or the roomier one when it is time to
+// try that, but never roomier than asked: a wire that asks in a less roomy
+// type than the roomiest (before the server has answered, so that the
+// server sizes its packets for every resolver) is asked in that type.
+func (r *resolver) typeFor(now time.Time, types []dnsmessage.Type, asked dnsmessage.Type) dnsmessage.Type {
+	i := slices.Index(types, asked)
+	if i < 0 {
+		return asked
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.rec > 0 && !r.trying && !now.Before(r.betterAt) {
+	if i > r.rec {
+		return asked
+	}
+	if r.rec > 0 && r.rec-1 >= i && !r.trying && !now.Before(r.betterAt) {
 		r.trying = true
 		return types[r.rec-1]
 	}
@@ -234,6 +245,11 @@ func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, answered b
 		r.betterWait = min(max(2*r.betterWait, betterAfter), betterAtMost)
 		r.betterAt = now.Add(r.betterWait)
 		return false
+	case slices.Index(types, t) > r.rec:
+		// Asked in a less roomy type than its own, as the wire asks
+		// before the server has answered: that is the type it is
+		// tried in now.
+		r.rec, r.recFails = slices.Index(types, t), 0
 	case t != types[r.rec]:
 		return false
 	}
@@ -274,7 +290,16 @@ func (r *resolver) held(t dnsmessage.Type, types []dnsmessage.Type, log *slog.Lo
 	case t == types[r.rec]:
 		r.recFails = 0
 		r.carried |= 1 << r.rec
+	case slices.Index(types, t) > r.rec:
+		r.carried |= 1 << slices.Index(types, t)
 	}
+}
+
+// carriedType reports whether the resolver has carried type t; r.mu is
+// held.
+func (r *resolver) carriedType(t dnsmessage.Type, types []dnsmessage.Type) bool {
+	i := slices.Index(types, t)
+	return i >= 0 && r.carried&(1<<i) != 0
 }
 
 // typeName is how a record type is written in settings and logs.
@@ -662,8 +687,8 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 	for _, r := range p.pick(p.fanout, now) {
 		t := q.typ
 		query := append([]byte(nil), msg...)
-		if len(types) > 1 && t == types[0] {
-			if t = r.typeFor(now, types); t != q.typ {
+		if len(types) > 1 {
+			if t = r.typeFor(now, types, q.typ); t != q.typ {
 				query = withType(query, t)
 			}
 		}
@@ -710,7 +735,11 @@ func (p *pool) query(r *resolver, msg []byte, t dnsmessage.Type, types []dnsmess
 	r.mu.Unlock()
 	late := time.AfterFunc(r.lateAfter(), func() {
 		r.mu.Lock()
-		r.winLost++
+		// A query in a type the resolver has not carried says nothing
+		// of its rate: the type may be what is not let through.
+		if len(types) < 2 || r.carriedType(t, types) {
+			r.winLost++
+		}
 		r.mu.Unlock()
 	})
 

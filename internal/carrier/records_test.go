@@ -361,3 +361,35 @@ func TestLossDoesNotMoveACarriedType(t *testing.T) {
 		t.Error("a censor's answer did not move it")
 	}
 }
+
+// A query the wire asks in a less roomy type than a resolver's own goes in
+// that type, and what comes of it is learned of that type; one in a roomier
+// type goes in the resolver's.
+func TestTheTypeAskedIn(t *testing.T) {
+	types := []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeAAAA, dnsmessage.TypeA}
+	now := time.Now()
+	log := discardLogger()
+	r := &resolver{}
+	if got := r.typeFor(now, types, dnsmessage.TypeAAAA); got != dnsmessage.TypeAAAA {
+		t.Errorf("a resolver in TXT asked in AAAA: %v", got)
+	}
+	for i := 0; i < typeFailAfter; i++ {
+		r.missed(dnsmessage.TypeAAAA, types, false, now, log)
+	}
+	if r.rec != 2 {
+		t.Errorf("after AAAA went unanswered, asked in %v", types[r.rec])
+	}
+	for _, asked := range types[:2] {
+		if got := r.typeFor(now, types, asked); got != dnsmessage.TypeA {
+			t.Errorf("a resolver in A, asked in %v: %v", asked, got)
+		}
+	}
+	// No roomier try for a query asked in a less roomy type.
+	r.betterAt = now.Add(-time.Second)
+	if got := r.typeFor(now, types, dnsmessage.TypeA); got != dnsmessage.TypeA || r.trying {
+		t.Errorf("a try of AAAA for a query in A: %v", got)
+	}
+	if got := r.typeFor(now, types, dnsmessage.TypeTXT); got != dnsmessage.TypeAAAA || !r.trying {
+		t.Errorf("no try of AAAA for a query in TXT: %v", got)
+	}
+}
