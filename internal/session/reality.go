@@ -120,7 +120,7 @@ func newReality(ctx context.Context, env transport.Env, below transport.Stage, r
 		serverKey:   serverKey,
 		logger:      logger.With("component", RealityName),
 	}
-	s.tunnel.setup(s.dial, env.Keep, s.keys, s.logger)
+	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

@@ -48,6 +48,23 @@ type Chain struct {
 	Off bool `json:"off,omitempty"`
 }
 
+// Peer names whom the chain's session reaches: its server's key and the
+// user's, from the session stage's options. Chains with the same peer can
+// carry one session together. Empty for a chain without both.
+func (c Chain) Peer() string {
+	if c.Session == nil {
+		return ""
+	}
+	var keys struct {
+		Server string `json:"server_key"`
+		User   string `json:"user_key"`
+	}
+	if json.Unmarshal(c.Session.Options, &keys) != nil || keys.Server == "" || keys.User == "" {
+		return ""
+	}
+	return keys.Server + "/" + keys.User
+}
+
 // Stage is one stage's configuration: its registered type name plus the
 // options that type understands. The options are kept as raw JSON and are
 // decoded by the stage implementation, so this package never needs to know

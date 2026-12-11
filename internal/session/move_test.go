@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,16 +19,19 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// cutWay is a way to the server that can be cut: a TCP relay whose
-// connections are closed by cut, and which turns everyone away while shut.
+// cutWay is a way to the server a censor can work on: a TCP relay whose
+// connections can be cut, which can turn everyone away, or drop all it
+// carries without a word.
 type cutWay struct {
 	ln     net.Listener
 	target string
 
-	mu    sync.Mutex
-	conns []net.Conn
-	shut  bool
-	made  int
+	mu      sync.Mutex
+	conns   []net.Conn
+	shut    bool
+	made    int
+	silent  atomic.Bool
+	carried atomic.Int64
 }
 
 func newCutWay(t *testing.T, target string) *cutWay {
@@ -62,11 +66,29 @@ func newCutWay(t *testing.T, target string) *cutWay {
 			w.mu.Lock()
 			w.conns = append(w.conns, c, s)
 			w.mu.Unlock()
-			go func() { io.Copy(s, c); s.Close() }()
-			go func() { io.Copy(c, s); c.Close() }()
+			go w.pass(c, s)
+			go w.pass(s, c)
 		}
 	}()
 	return w
+}
+
+func (w *cutWay) pass(from, to net.Conn) {
+	defer to.Close()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := from.Read(buf)
+		if err != nil {
+			return
+		}
+		if w.silent.Load() {
+			continue
+		}
+		w.carried.Add(int64(n))
+		if _, err := to.Write(buf[:n]); err != nil {
+			return
+		}
+	}
 }
 
 func (w *cutWay) addr() string { return w.ln.Addr().String() }
@@ -103,8 +125,8 @@ type testServer struct {
 }
 
 // startEchoServer runs sessions over TCP, every stream echoing its input.
-// With resume false it is a server from before sessions could move.
-func startEchoServer(t *testing.T, resume bool) testServer {
+// With moving false it is a server from before sessions could move.
+func startEchoServer(t *testing.T, moving bool) testServer {
 	t.Helper()
 	priv, pub, err := noise.GenerateKey()
 	if err != nil {
@@ -114,8 +136,8 @@ func startEchoServer(t *testing.T, resume bool) testServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := ServerConfig{PrivateKey: priv, Logger: testLogger()}
-	if resume {
+	cfg := ServerConfig{PrivateKey: priv, Logger: testLogger("server")}
+	if moving {
 		cfg.Sessions = NewSessions()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -144,16 +166,16 @@ func startEchoServer(t *testing.T, resume bool) testServer {
 	return testServer{addr: ln.Addr().String(), public: pub, sessions: cfg.Sessions}
 }
 
-func testLogger() *slog.Logger {
+func testLogger(who string) *slog.Logger {
 	if os.Getenv("NOVRA_TEST_LOG") != "" {
-		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})).With("who", who)
 	}
 	return slog.New(slog.DiscardHandler)
 }
 
-// newTestTunnel is a client stage's tunnel to srv over the TCP address of
-// a way, for the user with the given key.
-func newTestTunnel(t *testing.T, way string, ks keys, keep *transport.Keeper) *tunnel {
+// newTestTunnel is a client stage's tunnel to a server over the TCP
+// address of a way, for the user with the given keys.
+func newTestTunnel(t *testing.T, way string, ks keys, env transport.Env) *tunnel {
 	t.Helper()
 	tn := &tunnel{}
 	tn.setup(func(ctx context.Context) (*leg, error) {
@@ -172,7 +194,7 @@ func newTestTunnel(t *testing.T, way string, ks keys, keep *transport.Keeper) *t
 			return nil, err
 		}
 		return &leg{conn: secure, raw: c, resume: resume, close: func() { c.Close() }}, nil
-	}, keep, ks, testLogger())
+	}, env, ks, testLogger("client "+way))
 	t.Cleanup(func() { tn.Close() })
 	return tn
 }
@@ -180,7 +202,7 @@ func newTestTunnel(t *testing.T, way string, ks keys, keep *transport.Keeper) *t
 func (t *tunnel) current() *clientSession {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.cur
+	return t.cs
 }
 
 func userKeys(t *testing.T, server []byte) keys {
@@ -248,7 +270,7 @@ func transfer(t *testing.T, stream net.Conn, size int, pace time.Duration, durin
 func TestSessionComesBack(t *testing.T) {
 	srv := startEchoServer(t, true)
 	w := newCutWay(t, srv.addr)
-	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), nil)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
 	stream, err := tn.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -271,8 +293,87 @@ func TestSessionComesBack(t *testing.T) {
 	}
 }
 
-// When a way is shut for good, the session is left in the keeper with its
-// chain, and the next way takes it up: the stream open on it goes on.
+// Stages to the same server and user share one session, each carrying it
+// over its own way; in standby its bytes go over one, and when that way
+// falls silent, the other carries them, soon, the stream open across.
+func TestSessionStandby(t *testing.T) {
+	srv := startEchoServer(t, true)
+	first, second := newCutWay(t, srv.addr), newCutWay(t, srv.addr)
+	ks := userKeys(t, srv.public)
+	keep := transport.NewKeeper()
+	defer keep.Close()
+	a := newTestTunnel(t, first.addr(), ks, transport.Env{Keep: keep})
+	b := newTestTunnel(t, second.addr(), ks, transport.Env{Keep: keep})
+	if err := a.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a.current() != b.current() || !a.Shares() || !b.Shares() {
+		t.Fatal("the two stages do not share the session")
+	}
+	stream, err := a.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var quietAt time.Time
+	transfer(t, stream, 8<<20, 4*time.Millisecond, func() {
+		time.Sleep(300 * time.Millisecond)
+		if c := second.carried.Load(); c > 256<<10 {
+			t.Errorf("in standby the second way carried %d bytes", c)
+		}
+		quietAt = time.Now()
+		first.silent.Store(true)
+		for second.carried.Load() < 1<<20 && time.Since(quietAt) < 10*time.Second {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	if c := second.carried.Load(); c < 1<<20 {
+		t.Errorf("the second way carried %d bytes after the first fell silent", c)
+	}
+	if a.Standing() == false && b.Standing() == false {
+		t.Error("neither way is standing")
+	}
+	if n := srv.sessions.Len(); n != 1 {
+		t.Errorf("the server has %d sessions, want the one", n)
+	}
+}
+
+// Split, the session's bytes go over all its ways at once.
+func TestSessionSplit(t *testing.T) {
+	srv := startEchoServer(t, true)
+	ks := userKeys(t, srv.public)
+	keep := transport.NewKeeper()
+	defer keep.Close()
+	env := transport.Env{Keep: keep, Split: true}
+	var ways []*cutWay
+	var tunnels []*tunnel
+	for range 3 {
+		w := newCutWay(t, srv.addr)
+		tn := newTestTunnel(t, w.addr(), ks, env)
+		if err := tn.Warm(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ways, tunnels = append(ways, w), append(tunnels, tn)
+	}
+	stream, err := tunnels[0].OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	transfer(t, stream, 16<<20, 0, nil)
+	for i, w := range ways {
+		if c := w.carried.Load(); c < 2<<20 {
+			t.Errorf("way %d carried %d bytes of 32 MiB", i, c)
+		}
+	}
+}
+
+// When a way is shut for good and its chain closed, the session waits
+// with nothing to carry it (it was chosen), and the next chain takes it
+// up: the stream open on it goes on.
 func TestSessionMovesToAnotherWay(t *testing.T) {
 	srv := startEchoServer(t, true)
 	first, second := newCutWay(t, srv.addr), newCutWay(t, srv.addr)
@@ -280,21 +381,21 @@ func TestSessionMovesToAnotherWay(t *testing.T) {
 	keep := transport.NewKeeper()
 	defer keep.Close()
 
-	a := newTestTunnel(t, first.addr(), ks, keep)
+	saved := troubleAfter
+	troubleAfter = 100 * time.Millisecond
+	defer func() { troubleAfter = saved }()
+
+	a := newTestTunnel(t, first.addr(), ks, transport.Env{Keep: keep})
 	if err := a.Warm(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	a.Inherit(context.Background()) // chosen: nothing to take over yet
+	a.Inherit(context.Background()) // chosen
 	stream, err := a.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stream.Close()
 	trouble := a.Trouble()
-
-	saved := troubleAfter
-	troubleAfter = 100 * time.Millisecond
-	defer func() { troubleAfter = saved }()
 	id := a.current().id
 	transfer(t, stream, 8<<20, 4*time.Millisecond, func() {
 		time.Sleep(300 * time.Millisecond)
@@ -305,21 +406,17 @@ func TestSessionMovesToAnotherWay(t *testing.T) {
 			t.Error("the stage did not say its way was lost")
 		}
 		a.Close() // the engine gives the chain up...
-		b := newTestTunnel(t, second.addr(), ks, keep)
-		if err := b.Warm(context.Background()); err != nil { // ...tries another...
+		b := newTestTunnel(t, second.addr(), ks, transport.Env{Keep: keep})
+		if err := b.Warm(context.Background()); err != nil { // ...and builds another
 			t.Error(err)
 			return
 		}
-		b.Inherit(context.Background()) // ...and chooses it.
 		if cs := b.current(); cs == nil || cs.d == nil || cs.id != id {
 			t.Error("the next way did not take the session up")
 		}
 	})
-	if second.connections() < 2 {
-		t.Errorf("%d connections over the second way, want the one tried and the one taking over", second.connections())
-	}
 	if n := srv.sessions.Len(); n != 1 {
-		t.Errorf("the server has %d sessions, want the one moved (the tried one ends)", n)
+		t.Errorf("the server has %d sessions, want the one moved", n)
 	}
 }
 
@@ -333,7 +430,7 @@ func TestSessionGone(t *testing.T) {
 
 	srv := startEchoServer(t, true)
 	w := newCutWay(t, srv.addr)
-	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), nil)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
 	stream, err := tn.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -357,13 +454,15 @@ func TestSessionGone(t *testing.T) {
 // smux over the way itself.
 func TestSessionToAnOlderServer(t *testing.T) {
 	srv := startEchoServer(t, false)
-	tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), nil)
+	keep := transport.NewKeeper()
+	defer keep.Close()
+	tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), transport.Env{Keep: keep})
 	stream, err := tn.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	if tn.current().d != nil {
+	if tn.current().d != nil || tn.Shares() {
 		t.Error("a session that can move, with a server that cannot")
 	}
 	transfer(t, stream, 256<<10, 0, nil)
@@ -372,7 +471,7 @@ func TestSessionToAnOlderServer(t *testing.T) {
 // A link made before users existed (no user key) cannot ask to move.
 func TestSessionWithoutAUserKey(t *testing.T) {
 	srv := startEchoServer(t, true)
-	tn := newTestTunnel(t, srv.addr, keys{server: srv.public}, nil)
+	tn := newTestTunnel(t, srv.addr, keys{server: srv.public}, transport.Env{})
 	stream, err := tn.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -384,32 +483,53 @@ func TestSessionWithoutAUserKey(t *testing.T) {
 	transfer(t, stream, 64<<10, 0, nil)
 }
 
-// A chain closed without being chosen leaves nothing in the keeper; nor
-// does the engine's disconnect leave anything behind.
-func TestSessionLeftOnlyByTheChosen(t *testing.T) {
+// A session only tried ends when its stages let it go; one chosen waits,
+// and ends with the keeper; neither stays on the server.
+func TestSessionEnds(t *testing.T) {
 	srv := startEchoServer(t, true)
 	ks := userKeys(t, srv.public)
 	keep := transport.NewKeeper()
-	tried := newTestTunnel(t, srv.addr, ks, keep)
+	emptied := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for srv.sessions.Len() != 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := srv.sessions.Len(); n != 0 {
+			t.Errorf("%s: the server still has %d sessions", what, n)
+		}
+	}
+	tried := newTestTunnel(t, srv.addr, ks, transport.Env{Keep: keep})
 	if err := tried.Warm(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	tried.Close()
-	if keep.Take(ks.id()) != nil {
-		t.Error("a chain that was only tried left its session")
-	}
-	chosen := newTestTunnel(t, srv.addr, ks, keep)
+	emptied("after a chain only tried")
+
+	chosen := newTestTunnel(t, srv.addr, ks, transport.Env{Keep: keep})
 	if err := chosen.Warm(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	chosen.Inherit(context.Background())
+	id := chosen.current().id
+	for deadline := time.Now().Add(2 * time.Second); srv.sessions.Len() != 1 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond) // a new session's hello is not waited for
+	}
 	chosen.Close()
+	time.Sleep(50 * time.Millisecond)
+	if srv.sessions.Len() != 1 {
+		t.Error("the chosen chain's session did not wait")
+	}
+	next := newTestTunnel(t, srv.addr, ks, transport.Env{Keep: keep})
+	if err := next.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if next.current().id != id {
+		t.Error("the next chain did not take the session that waited")
+	}
+	// The engine stops: its keeper first, which ends the session over
+	// the way there is, then its chains.
 	keep.Close()
-	deadline := time.Now().Add(5 * time.Second)
-	for srv.sessions.Len() != 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if n := srv.sessions.Len(); n != 0 {
-		t.Errorf("the server still has %d sessions after the client stopped", n)
-	}
+	next.Close()
+	emptied("after the engine stopped")
 }

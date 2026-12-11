@@ -9,44 +9,54 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 )
 
-// A session that can move (noise.Resume agreed in the handshake) does not
+// A session that can move (noise.Ways agreed in the handshake) does not
 // run smux over the Noise channel of one way. It runs it over a durable
-// connection, which the ways carry one after another: what one end writes
-// reaches the other in order and once, whichever way carries it, and a way
-// that is lost costs a wait, not the session.
+// connection, which any number of ways carry at once: what one end writes
+// reaches the other in order and once, whichever ways carry it, and a way
+// that is lost costs, at most, a wait.
 //
-// Over each way's Noise channel the two ends speak in frames: a type
-// byte, a two-byte big-endian length, the payload. The client's first
-// frame is a hello: a new session, or the one it names to be taken up
-// again, with the bytes of it the client has received. The server
-// answers with a welcome and the bytes it has received, and each end
-// sends again what the other has not had. Bytes are acknowledged once
-// read, and each end keeps what it wrote until then, up to a window: so
-// what was written but not read on the way that was lost is not lost.
+// Over each way's Noise channel the two ends speak in frames: a type byte,
+// a two-byte big-endian length, the payload. The client's first frame on
+// a way is a hello: a new session, or the one it names, which this way is
+// to carry too, with the bytes of it the client has received in order. The
+// server answers with a welcome and the same of its own.
+//
+// Bytes go with their place in the session, so that any way can carry any
+// of them, and the far end puts them in order and drops what it already
+// had. They are acknowledged once read, and kept until then, up to a
+// window; what a way that is lost or stalled had under way is sent again
+// on another. Each end pings each way to learn how long it takes, and a
+// way that does not answer while another does is passed over. In standby
+// a session's bytes go on its best way, the others kept up by pings and
+// taking over at once; split, they go on all its ways.
 const (
-	frameData    = 1 // bytes of the session
-	frameAck     = 2 // 8 bytes: how much of the session has been read
-	framePing    = 3 // asks for an ack
-	frameClose   = 4 // the session is over
-	frameHello   = 5 // the client's first: helloSize bytes
-	frameWelcome = 6 // the server's first: welcomeSize bytes
+	frameData    = 1 // 8 bytes: where in the session; then its bytes
+	frameAck     = 2 // 8 bytes read; 8 bytes received in order
+	framePing    = 3 // 8 bytes: a token, to be answered
+	framePong    = 4 // the ping's token, then an ack's 16 bytes
+	frameClose   = 5 // the session is over
+	frameHello   = 6 // the client's first on a way: helloSize bytes
+	frameWelcome = 7 // the server's answer: welcomeSize bytes
 )
 
 const (
-	helloVersion = 1
-	helloResume  = 1 << 0 // take up the session the hello names
+	helloVersion = 2
+	helloJoin    = 1 << 0 // carry the session the hello names
+	helloSplit   = 1 << 1 // the session's bytes go over all its ways
 
 	helloSize   = 1 + 1 + idSize + 8
 	welcomeSize = 1 + 8
 	idSize      = 16
 
-	welcomeNew     = 0 // a new session
-	welcomeResumed = 1 // the session named, taken up again
-	welcomeGone    = 2 // the session named is not known (any more)
+	welcomeNew    = 0 // a new session
+	welcomeJoined = 1 // the session named, carried by this way too
+	welcomeGone   = 2 // the session named is not known (any more)
 
 	dataChunk = 16 << 10
 	maxFrame  = 1<<16 - 1
@@ -54,36 +64,42 @@ const (
 
 // durableConfig sets how a durable connection waits and keeps.
 type durableConfig struct {
-	// window is how many bytes may be written and not yet read by the
-	// far end; each end keeps them until they are. It is a bound on what
-	// is kept, not the flow of the session: smux's own window per stream
-	// holds a writer back long before, and smux must not be held up in a
-	// write, where its writers can give their bytes up while it still
-	// reads them (a stream's write deadline).
+	// window bounds the bytes written and not yet read by the far end,
+	// which each end keeps until they are. It is a bound on memory, not
+	// the flow of the session: smux's own window per stream holds a
+	// writer back long before, and smux must not be held up in a write,
+	// where its writers can give their bytes up while it still reads them
+	// (a stream's write deadline).
 	window int
-	// An ack is sent once ackStep bytes are read, or ackDelay after the
-	// first byte not yet acknowledged.
+	// wayWindow bounds what one way has under way: sent, and not yet
+	// known to have arrived.
+	wayWindow int
+	// An ack is sent once ackStep bytes are read or received, or ackDelay
+	// after the first of them.
 	ackStep  int
 	ackDelay time.Duration
-	// pingEvery, if set, asks for an ack after that long without a word.
+	// pingEvery pings a way after that long without a word on it.
 	pingEvery time.Duration
+	// stallMin: a way that does not answer a ping in this long, or four
+	// times its round trip if longer, is passed over while another way
+	// answers.
+	stallMin time.Duration
 	// deadAfter gives a way up after that long without a word.
 	deadAfter time.Duration
 	// linger ends the session after that long without a way.
 	linger time.Duration
 }
 
-// The client asks after the server when it has heard nothing for a while,
-// and gives its way up sooner than the server, which waits longer for
-// the client to come back than the client waits for a way.
+// The client gives a way up sooner than the server, which waits longer
+// for the client to come back than the client waits for a way.
 var (
 	clientDurable = durableConfig{
-		window: 16 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
-		pingEvery: 10 * time.Second, deadAfter: 25 * time.Second, linger: 2 * time.Minute,
+		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
+		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, linger: 2 * time.Minute,
 	}
 	serverDurable = durableConfig{
-		window: 16 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
-		deadAfter: 70 * time.Second, linger: 3 * time.Minute,
+		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
+		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 70 * time.Second, linger: 3 * time.Minute,
 	}
 )
 
@@ -95,7 +111,17 @@ var (
 	errProtocol = errors.New("session: the far end broke the protocol")
 	errGone     = errors.New("session: the server no longer has this session")
 	errReplaced = errors.New("session: ended for a newer one of the same user")
+	errLeft     = errors.New("session: the way was let go")
 )
+
+// span is the bytes of a session from one place to the next.
+type span struct{ from, to uint64 }
+
+// piece is bytes received ahead of the order.
+type piece struct {
+	at uint64
+	b  []byte
+}
 
 // durable is the byte stream a session that can move runs over.
 type durable struct {
@@ -105,56 +131,72 @@ type durable struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 
-	// Written and not yet acknowledged: out[0] is byte number acked.
+	split bool // bytes go on all ways, not the best one
+
+	// Written and not yet read by the far end: out[0] is byte acked.
 	out     []byte
 	acked   uint64
 	written uint64
+	next    uint64 // the first byte not yet sent on any way
+	resend  []span // to send again, in order
+	peerHas uint64 // received in order by the far end, as it said
 
-	// Received and not yet read.
+	// Received: in order and not yet read, and ahead of the order.
 	in       []byte
 	received uint64
+	early    []piece
+	earlyLen int
 	consumed uint64
-	told     uint64    // consumed, as last told the far end
-	since    time.Time // when consumed passed told
+	toldRead uint64
+	toldHas  uint64
+	since    time.Time // when there was first something to tell
 
-	cur        *way
-	last       *way        // the way attached last, lost or not
-	writing    int         // writes under way
-	lost       *time.Timer // runs while there is no way
-	closed     bool
-	peerClosed bool
-	err        error // what Read and Write fail with once closed
+	ways    []*way
+	primary *way
+	lost    *time.Timer // runs while there is no way
+	lostAt  time.Time   // when the last way was lost
+	closed  bool
+	peerEnd bool
+	err     error // what Read and Write fail with once closed
+	writing int   // writes under way
 
-	onLost   func() // told, in its own goroutine, when a way is lost
 	onClosed func()
 }
 
 // way is one way's connection carrying a durable connection.
 type way struct {
-	rw   io.ReadWriteCloser
-	wake chan struct{}
-	done chan struct{}
-	once sync.Once
+	rw     io.ReadWriteCloser
+	wake   chan struct{}
+	done   chan struct{}
+	once   sync.Once
+	onLost func(error)
 
 	// Under the durable's mu.
-	detached  bool   // another way is being or has been attached
-	sendPos   uint64 // the next byte to send on this way
-	heard     time.Time
-	pinged    time.Time
-	pingAsked bool
+	gone        bool
+	inflight    []span // sent on this way, not yet known to have arrived
+	inflightLen int
+	rtt         time.Duration
+	heard       time.Time
+	pingAt      time.Time // when the ping not yet answered went
+	pingToken   uint64
+	lastPing    time.Time
+	progress    time.Time // when what it carried last arrived
+	stalled     bool
+	pong        bool
+	pongToken   uint64
 }
 
-func (c *way) kick() {
+func (w *way) kick() {
 	select {
-	case c.wake <- struct{}{}:
+	case w.wake <- struct{}{}:
 	default:
 	}
 }
 
-func (c *way) end() {
-	c.once.Do(func() {
-		close(c.done)
-		c.rw.Close()
+func (w *way) end() {
+	w.once.Do(func() {
+		close(w.done)
+		w.rw.Close()
 	})
 }
 
@@ -174,14 +216,13 @@ func newID() ([idSize]byte, error) {
 	return id, err
 }
 
-// Read returns bytes of the session, in order, waiting for a way while
-// there is none.
+// Read returns bytes of the session, in order, waiting for them.
 func (d *durable) Read(p []byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for len(d.in) == 0 {
 		switch {
-		case d.peerClosed:
+		case d.peerEnd:
 			return 0, io.EOF
 		case d.closed:
 			return 0, d.err
@@ -191,20 +232,15 @@ func (d *durable) Read(p []byte) (int, error) {
 	n := copy(p, d.in)
 	d.in = d.in[n:]
 	if len(d.in) == 0 {
-		d.in = d.in[:0:0]
-	}
-	if d.consumed == d.told {
-		d.since = time.Now()
+		d.in = nil
 	}
 	d.consumed += uint64(n)
-	if d.cur != nil {
-		d.cur.kick()
-	}
+	d.toTell()
 	return n, nil
 }
 
-// Write keeps p until the far end has read it, and sends it on the way
-// there is, or the next one. It waits while the window is full.
+// Write keeps p until the far end has read it, and sends it on the ways
+// there are, or the next. It waits while the window is full.
 func (d *durable) Write(p []byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -213,7 +249,7 @@ func (d *durable) Write(p []byte) (int, error) {
 		d.writing--
 		d.cond.Broadcast()
 	}()
-	for len(d.out) >= d.cfg.window && !d.closed {
+	for int(d.written-d.acked) >= d.cfg.window && !d.closed {
 		d.cond.Wait()
 	}
 	if d.closed {
@@ -221,13 +257,11 @@ func (d *durable) Write(p []byte) (int, error) {
 	}
 	d.out = append(d.out, p...)
 	d.written += uint64(len(p))
-	if d.cur != nil {
-		d.cur.kick()
-	}
+	d.kickCarriers()
 	return len(p), nil
 }
 
-// Close ends the session, telling the far end if a way is there.
+// Close ends the session, telling the far end on every way there is.
 func (d *durable) Close() error {
 	d.closeWith(io.ErrClosedPipe, true)
 	return nil
@@ -239,20 +273,54 @@ func (d *durable) isClosed() bool {
 	return d.closed
 }
 
+// hasWay reports whether any way carries the session.
 func (d *durable) hasWay() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.cur != nil
+	return len(d.ways) > 0
 }
 
-func (d *durable) setOnLost(f func()) {
+// carries reports whether w still carries the session.
+func (d *durable) carries(w *way) bool {
 	d.mu.Lock()
-	d.onLost = f
+	defer d.mu.Unlock()
+	return w != nil && !w.gone
+}
+
+// waylessFor is how long the session has been without a way: zero while a
+// way carries it.
+func (d *durable) waylessFor() time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.ways) > 0 || d.lost == nil {
+		return 0
+	}
+	return time.Since(d.lostAt)
+}
+
+// answers reports whether w carries the session and answers its pings.
+func (d *durable) answers(w *way) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return w != nil && !w.gone && !w.stalled
+}
+
+// hasReceived is how much of the session has come, in order.
+func (d *durable) hasReceived() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.received
+}
+
+func (d *durable) setSplit(split bool) {
+	d.mu.Lock()
+	d.split = split
+	d.kickCarriers()
 	d.mu.Unlock()
 }
 
-// closeWith ends the session with err; bye tells the far end, on the way
-// there is, so that it does not wait for this end to come back.
+// closeWith ends the session with err; bye tells the far end, so that it
+// does not wait for this end to come back.
 func (d *durable) closeWith(err error, bye bool) {
 	d.mu.Lock()
 	if d.closed {
@@ -260,13 +328,16 @@ func (d *durable) closeWith(err error, bye bool) {
 		return
 	}
 	d.closed, d.err = true, err
-	c := d.cur
-	d.cur = nil
+	ways := d.ways
+	d.ways, d.primary = nil, nil
+	for _, w := range ways {
+		w.gone = true
+	}
 	if d.lost != nil {
 		d.lost.Stop()
 		d.lost = nil
 	}
-	bye = bye && !d.peerClosed
+	bye = bye && !d.peerEnd
 	onClosed := d.onClosed
 	d.cond.Broadcast()
 	// The writes under way give up their bytes before this returns: smux,
@@ -276,55 +347,34 @@ func (d *durable) closeWith(err error, bye bool) {
 		d.cond.Wait()
 	}
 	d.mu.Unlock()
-	if c != nil {
-		if bye {
-			sent := make(chan struct{})
+	if bye && len(ways) > 0 {
+		var said sync.WaitGroup
+		for _, w := range ways {
+			said.Add(1)
 			go func() {
-				writeFrame(c.rw, frameClose, nil)
-				close(sent)
+				defer said.Done()
+				writeFrame(w.rw, frameClose, nil)
 			}()
-			select {
-			case <-sent:
-			case <-time.After(2 * time.Second):
-			}
 		}
-		c.end()
+		sent := make(chan struct{})
+		go func() { said.Wait(); close(sent) }()
+		select {
+		case <-sent:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	for _, w := range ways {
+		w.end()
 	}
 	if onClosed != nil {
 		onClosed()
 	}
 }
 
-// prepare makes ready for another way: the one there is, if any, is let
-// go, and nothing more is received until the next is attached. It returns
-// how much of the session this end has received, for the far end to send
-// the rest.
-func (d *durable) prepare() (uint64, error) {
-	d.mu.Lock()
-	if d.closed {
-		err := d.err
-		d.mu.Unlock()
-		return 0, err
-	}
-	c := d.cur
-	d.cur = nil
-	if d.last != nil {
-		// What the last way read from now on is not taken: the far end
-		// is told what was, and sends the rest again.
-		d.last.detached = true
-	}
-	d.waitForWay()
-	received := d.received
-	d.mu.Unlock()
-	if c != nil {
-		c.end()
-	}
-	return received, nil
-}
-
-// attach makes rw the way that carries the session, from what the far end
-// says it has received.
-func (d *durable) attach(rw io.ReadWriteCloser, peerReceived uint64) (*way, error) {
+// attach adds rw to the ways that carry the session, from what the far end
+// says it has received in order; onLost, if set, is told when the way is
+// lost (not when it is let go, or the session ends).
+func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(error)) (*way, error) {
 	d.mu.Lock()
 	if d.closed {
 		err := d.err
@@ -332,34 +382,273 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerReceived uint64) (*way, erro
 		rw.Close()
 		return nil, err
 	}
-	if peerReceived < d.acked || peerReceived > d.written {
+	if peerHas > d.next || peerHas < d.acked {
 		d.mu.Unlock()
 		rw.Close()
-		return nil, fmt.Errorf("%w: it has %d bytes, of %d to %d kept here", errMismatch, peerReceived, d.acked, d.written)
+		return nil, fmt.Errorf("%w: it has %d bytes, of %d sent and %d it read", errMismatch, peerHas, d.next, d.acked)
 	}
-	old := d.cur
 	now := time.Now()
-	c := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), sendPos: peerReceived, heard: now, pinged: now}
-	if d.last != nil {
-		d.last.detached = true
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), onLost: onLost, heard: now, progress: now}
+	if len(d.ways) == 0 && d.next > peerHas {
+		// No way carried what was under way: all that the far end has
+		// not had goes again.
+		d.resend = []span{{peerHas, d.next}}
 	}
-	d.cur, d.last = c, c
+	d.notePeerHas(peerHas, now)
+	d.ways = append(d.ways, w)
+	if d.primary == nil {
+		d.primary = w
+	}
 	if d.lost != nil {
 		d.lost.Stop()
 		d.lost = nil
 	}
-	if d.told < d.consumed {
-		// What was read while there was no way is told on this one.
+	if d.toldRead < d.consumed || d.toldHas < d.received {
 		d.since = now.Add(-d.cfg.ackDelay)
 	}
 	d.mu.Unlock()
-	if old != nil {
-		old.end()
+	go d.readLoop(w)
+	go d.writeLoop(w)
+	w.kick()
+	return w, nil
+}
+
+// leave lets w go: it no longer carries the session, and what it had under
+// way goes on the others.
+func (d *durable) leave(w *way) {
+	d.drop(w, errLeft, false)
+}
+
+// lose gives w up as lost.
+func (d *durable) lose(w *way, err error) {
+	d.drop(w, err, true)
+}
+
+func (d *durable) drop(w *way, err error, lost bool) {
+	d.mu.Lock()
+	if w.gone {
+		d.mu.Unlock()
+		w.end()
+		return
 	}
-	go d.readLoop(c)
-	go d.writeLoop(c)
-	c.kick()
-	return c, nil
+	w.gone = true
+	d.ways = slices.DeleteFunc(d.ways, func(o *way) bool { return o == w })
+	d.addResend(w.inflight)
+	w.inflight, w.inflightLen = nil, 0
+	if d.primary == w {
+		d.primary = d.best()
+	}
+	if len(d.ways) == 0 {
+		d.waitForWay()
+	}
+	d.kickCarriers()
+	closed := d.closed
+	left := len(d.ways)
+	d.mu.Unlock()
+	w.end()
+	if closed {
+		return
+	}
+	if lost {
+		d.log.Debug("a way carrying the session was lost", "err", err, "ways left", left)
+		if w.onLost != nil {
+			go w.onLost(err)
+		}
+	}
+}
+
+// best is the way to carry the session's bytes in standby: of those that
+// answer, the quickest. Under mu.
+func (d *durable) best() *way {
+	var b *way
+	for _, w := range d.ways {
+		switch {
+		case b == nil:
+			b = w
+		case b.stalled != w.stalled:
+			if b.stalled {
+				b = w
+			}
+		case w.rtt > 0 && (b.rtt == 0 || w.rtt < b.rtt):
+			b = w
+		}
+	}
+	return b
+}
+
+// usable reports whether a way other than w answers. Under mu.
+func (d *durable) usableBesides(w *way) bool {
+	for _, o := range d.ways {
+		if o != w && !o.stalled {
+			return true
+		}
+	}
+	return false
+}
+
+// mayCarry reports whether w may carry the session's bytes. Under mu.
+func (d *durable) mayCarry(w *way) bool {
+	if w.gone {
+		return false
+	}
+	if w.stalled && d.usableBesides(w) {
+		return false
+	}
+	return d.split || d.primary == w || d.primary == nil
+}
+
+// kickCarriers wakes the writers of the ways that may carry bytes. Under
+// mu.
+func (d *durable) kickCarriers() {
+	for _, w := range d.ways {
+		if d.mayCarry(w) {
+			w.kick()
+		}
+	}
+}
+
+// ackWay is the way acks go on. Under mu.
+func (d *durable) ackWay() *way {
+	if d.primary != nil && !d.primary.stalled {
+		return d.primary
+	}
+	for _, w := range d.ways {
+		if !w.stalled {
+			return w
+		}
+	}
+	return d.primary
+}
+
+// toTell notes that there is something to acknowledge. Under mu.
+func (d *durable) toTell() {
+	if d.toldRead == d.consumed && d.toldHas == d.received {
+		return
+	}
+	if d.since.IsZero() {
+		d.since = time.Now()
+	}
+	if w := d.ackWay(); w != nil {
+		w.kick()
+	}
+}
+
+// addResend adds spans to what is to be sent again, above what the far end
+// has. Under mu.
+func (d *durable) addResend(spans []span) {
+	for _, s := range spans {
+		if s.to <= d.peerHas {
+			continue
+		}
+		s.from = max(s.from, d.peerHas)
+		d.resend = append(d.resend, s)
+	}
+	if len(d.resend) < 2 {
+		return
+	}
+	sort.Slice(d.resend, func(i, j int) bool { return d.resend[i].from < d.resend[j].from })
+	merged := d.resend[:1]
+	for _, s := range d.resend[1:] {
+		last := &merged[len(merged)-1]
+		if s.from <= last.to {
+			last.to = max(last.to, s.to)
+		} else {
+			merged = append(merged, s)
+		}
+	}
+	d.resend = merged
+}
+
+// notePeerHas takes what the far end says it has received in order, and
+// forgets what is under way below it. Under mu.
+func (d *durable) notePeerHas(has uint64, now time.Time) {
+	if has <= d.peerHas {
+		return
+	}
+	d.peerHas = has
+	d.resend = trimBelow(d.resend, has)
+	for _, w := range d.ways {
+		before := w.inflightLen
+		w.inflight = trimBelow(w.inflight, has)
+		w.inflightLen = 0
+		for _, s := range w.inflight {
+			w.inflightLen += int(s.to - s.from)
+		}
+		if w.inflightLen != before {
+			w.progress = now
+		}
+	}
+}
+
+func trimBelow(spans []span, has uint64) []span {
+	i := 0
+	for i < len(spans) && spans[i].to <= has {
+		i++
+	}
+	spans = spans[i:]
+	if len(spans) > 0 && spans[0].from < has {
+		spans[0].from = has
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+	return spans
+}
+
+// take puts bytes at their place: in order, ahead of it, or dropped as had.
+// Under mu.
+func (d *durable) take(at uint64, b []byte) bool {
+	end := at + uint64(len(b))
+	if end > d.consumed+uint64(2*d.cfg.window+maxFrame) {
+		return false // farther ahead than anything may be
+	}
+	if end <= d.received {
+		return true
+	}
+	if at > d.received {
+		i := sort.Search(len(d.early), func(i int) bool { return d.early[i].at >= at })
+		if i < len(d.early) && d.early[i].at == at && len(d.early[i].b) >= len(b) {
+			return true
+		}
+		d.early = slices.Insert(d.early, i, piece{at: at, b: slices.Clone(b)})
+		d.earlyLen += len(b)
+		return true
+	}
+	d.in = append(d.in, b[d.received-at:]...)
+	d.received = end
+	for len(d.early) > 0 && d.early[0].at <= d.received {
+		p := d.early[0]
+		d.early = d.early[1:]
+		d.earlyLen -= len(p.b)
+		if e := p.at + uint64(len(p.b)); e > d.received {
+			d.in = append(d.in, p.b[d.received-p.at:]...)
+			d.received = e
+		}
+	}
+	if len(d.early) == 0 {
+		d.early = nil
+	}
+	d.cond.Broadcast()
+	d.toTell()
+	return true
+}
+
+// ackFrom takes what the far end says it read and has. Under mu.
+func (d *durable) ackFrom(read, has uint64, now time.Time) bool {
+	if has > d.next || read > has {
+		return false
+	}
+	if read > d.acked {
+		d.out = d.out[read-d.acked:]
+		if len(d.out) == 0 {
+			d.out = nil
+		}
+		d.acked = read
+		d.cond.Broadcast()
+	}
+	d.notePeerHas(has, now)
+	d.kickCarriers()
+	return true
 }
 
 // waitForWay starts the wait for the next way, if it has not started.
@@ -368,10 +657,11 @@ func (d *durable) waitForWay() {
 	if d.lost != nil || d.closed {
 		return
 	}
+	d.lostAt = time.Now()
 	var t *time.Timer
 	t = time.AfterFunc(d.cfg.linger, func() {
 		d.mu.Lock()
-		mine := d.lost == t && d.cur == nil
+		mine := d.lost == t && len(d.ways) == 0
 		d.mu.Unlock()
 		if mine {
 			d.closeWith(errLingered, false)
@@ -380,174 +670,207 @@ func (d *durable) waitForWay() {
 	d.lost = t
 }
 
-// lose gives c up, if it is the way there is.
-func (d *durable) lose(c *way, err error) {
-	d.mu.Lock()
-	if d.cur != c {
-		d.mu.Unlock()
-		c.end()
-		return
-	}
-	d.cur = nil
-	d.waitForWay()
-	onLost := d.onLost
-	closed := d.closed
-	d.mu.Unlock()
-	c.end()
-	if closed {
-		return
-	}
-	d.log.Debug("the way carrying the session was lost", "err", err)
-	if onLost != nil {
-		go onLost()
-	}
-}
-
-func (d *durable) readLoop(c *way) {
+func (d *durable) readLoop(w *way) {
 	buf := make([]byte, maxFrame)
 	for {
-		typ, payload, err := readFrame(c.rw, buf)
+		typ, p, err := readFrame(w.rw, buf)
 		if err != nil {
-			d.lose(c, err)
+			d.lose(w, err)
 			return
 		}
+		now := time.Now()
 		d.mu.Lock()
-		// A way that was lost, and not replaced, still gives what it
-		// had read: its writer may have failed first, as when the far
-		// end closed after saying so.
-		if c.detached || d.closed {
+		// A way that was lost still gives what it had read: its writer
+		// may have failed first, as when the far end closed after saying
+		// so; what it gives twice is dropped.
+		if d.closed {
 			d.mu.Unlock()
 			return
 		}
-		c.heard = time.Now()
-		bad := false
+		w.heard = now
+		ok := true
 		switch typ {
 		case frameData:
-			if len(d.in)+len(payload) > 2*d.cfg.window+maxFrame {
-				bad = true
-				break
-			}
-			d.in = append(d.in, payload...)
-			d.received += uint64(len(payload))
-			d.cond.Broadcast()
+			ok = len(p) > 8 && d.take(binary.BigEndian.Uint64(p), p[8:])
 		case frameAck:
-			if len(payload) != 8 {
-				bad = true
-				break
-			}
-			v := binary.BigEndian.Uint64(payload)
-			if v < d.acked || v > d.written || v > c.sendPos {
-				bad = true
-				break
-			}
-			d.out = d.out[v-d.acked:]
-			if len(d.out) == 0 {
-				d.out = nil
-			}
-			d.acked = v
-			d.cond.Broadcast()
+			ok = len(p) == 16 && d.ackFrom(binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), now)
 		case framePing:
-			c.pingAsked = true
-			c.kick()
+			if ok = len(p) == 8; ok && !w.gone {
+				w.pong, w.pongToken = true, binary.BigEndian.Uint64(p)
+				w.kick()
+			}
+		case framePong:
+			if ok = len(p) == 24; !ok {
+				break
+			}
+			if tok := binary.BigEndian.Uint64(p); !w.pingAt.IsZero() && tok == w.pingToken {
+				sample := now.Sub(w.pingAt)
+				if w.rtt == 0 {
+					w.rtt = sample
+				} else {
+					w.rtt = (7*w.rtt + sample) / 8
+				}
+				w.pingAt = time.Time{}
+				w.progress = now
+				if w.stalled {
+					w.stalled = false
+					d.log.Debug("a way answers again", "rtt", w.rtt)
+					d.kickCarriers()
+				}
+			}
+			ok = d.ackFrom(binary.BigEndian.Uint64(p[8:]), binary.BigEndian.Uint64(p[16:]), now)
 		case frameClose:
-			d.peerClosed = true
+			d.peerEnd = true
 			d.cond.Broadcast()
 		case frameWelcome:
 			// A new session's answer, which comes before its bytes.
-			bad = len(payload) != welcomeSize || payload[0] != welcomeNew
+			ok = len(p) == welcomeSize && p[0] == welcomeNew
 		default:
-			bad = true
+			ok = false
 		}
 		d.mu.Unlock()
-		if bad {
-			d.log.Debug("the far end broke the protocol", "frame", typ, "size", len(payload))
+		if !ok {
+			d.log.Debug("the far end broke the protocol", "frame", typ, "size", len(p))
 			d.closeWith(errProtocol, true)
 			return
 		}
 	}
 }
 
-func (d *durable) writeLoop(c *way) {
-	data := make([]byte, 3+dataChunk)
-	var ack [3 + 8]byte
+// probeAfter is how long w may carry bytes that do not arrive before it is
+// pinged; stallAfter, how long the ping may go unanswered before w is
+// passed over.
+func (d *durable) probeAfter(w *way) time.Duration {
+	if w.rtt == 0 {
+		return 500 * time.Millisecond
+	}
+	return max(300*time.Millisecond, 2*w.rtt)
+}
+
+func (d *durable) stallAfter(w *way) time.Duration {
+	return max(d.cfg.stallMin, 4*w.rtt)
+}
+
+func (d *durable) writeLoop(w *way) {
+	frame := make([]byte, 0, 3+8+dataChunk+3+24+3+8)
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
 		for {
 			d.mu.Lock()
-			if d.cur != c {
+			if w.gone || d.closed {
 				d.mu.Unlock()
 				return
 			}
 			now := time.Now()
-			sendAck := false
-			if d.consumed > d.told && (c.pingAsked || d.consumed-d.told >= uint64(d.cfg.ackStep) || now.Sub(d.since) >= d.cfg.ackDelay) {
-				sendAck = true
-			} else if c.pingAsked {
-				sendAck = true
+			frame = frame[:0]
+			ack := func(typ byte, token uint64) {
+				size := 16
+				if typ == framePong {
+					size = 24
+				}
+				frame = append(frame, typ, 0, byte(size))
+				if typ == framePong {
+					frame = binary.BigEndian.AppendUint64(frame, token)
+				}
+				frame = binary.BigEndian.AppendUint64(frame, d.consumed)
+				frame = binary.BigEndian.AppendUint64(frame, d.received)
+				d.toldRead, d.toldHas, d.since = d.consumed, d.received, time.Time{}
 			}
-			if sendAck {
-				ack[0] = frameAck
-				binary.BigEndian.PutUint16(ack[1:], 8)
-				binary.BigEndian.PutUint64(ack[3:], d.consumed)
-				d.told, c.pingAsked = d.consumed, false
+			if w.pong {
+				ack(framePong, w.pongToken)
+				w.pong = false
+			} else if (d.consumed > d.toldRead || d.received > d.toldHas) && d.ackWay() == w &&
+				(d.consumed-d.toldRead >= uint64(d.cfg.ackStep) || d.received-d.toldHas >= uint64(d.cfg.ackStep) || now.Sub(d.since) >= d.cfg.ackDelay) {
+				ack(frameAck, 0)
 			}
-			n := 0
-			if off := c.sendPos - d.acked; c.sendPos >= d.acked && off < uint64(len(d.out)) {
-				n = copy(data[3:], d.out[off:])
-				c.sendPos += uint64(n)
+			sent := 0
+			if d.mayCarry(w) && w.inflightLen < d.cfg.wayWindow {
+				var s span
+				switch {
+				case len(d.resend) > 0:
+					s = d.resend[0]
+					s.to = min(s.to, s.from+dataChunk)
+					if d.resend[0].from = s.to; d.resend[0].from == d.resend[0].to {
+						d.resend = d.resend[1:]
+					}
+				case d.next < d.written:
+					s = span{d.next, min(d.written, d.next+dataChunk)}
+					d.next = s.to
+				}
+				if n := int(s.to - s.from); n > 0 {
+					frame = append(frame, frameData, byte((8+n)>>8), byte(8+n))
+					frame = binary.BigEndian.AppendUint64(frame, s.from)
+					frame = append(frame, d.out[s.from-d.acked:s.to-d.acked]...)
+					if w.inflightLen == 0 {
+						w.progress = now
+					}
+					w.inflight = append(w.inflight, s)
+					w.inflightLen += n
+					sent = n
+				}
 			}
-			ping := false
-			if d.cfg.pingEvery > 0 && now.Sub(c.heard) >= d.cfg.pingEvery && now.Sub(c.pinged) >= d.cfg.pingEvery {
-				ping, c.pinged = true, now
+			if w.pingAt.IsZero() && (w.lastPing.IsZero() ||
+				(d.cfg.pingEvery > 0 && now.Sub(w.heard) >= d.cfg.pingEvery && now.Sub(w.lastPing) >= d.cfg.pingEvery) ||
+				(w.inflightLen > 0 && now.Sub(w.progress) >= d.probeAfter(w))) {
+				w.pingAt, w.lastPing, w.pingToken = now, now, uint64(now.UnixNano())
+				frame = append(frame, framePing, 0, 8)
+				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)
 			}
-			dead := now.Sub(c.heard) >= d.cfg.deadAfter
+			if !w.pingAt.IsZero() && !w.stalled && now.Sub(w.pingAt) >= d.stallAfter(w) && d.usableBesides(w) {
+				w.stalled = true
+				d.addResend(w.inflight)
+				w.inflight, w.inflightLen = nil, 0
+				if d.primary == w {
+					d.primary = d.best()
+				}
+				d.log.Debug("a way does not answer; the others carry the session", "rtt", w.rtt)
+				d.kickCarriers()
+			}
+			dead := now.Sub(w.heard) >= d.cfg.deadAfter
 			d.mu.Unlock()
 			if dead {
-				d.lose(c, errSilent)
+				d.lose(w, errSilent)
 				return
 			}
-			if !sendAck && n == 0 && !ping {
+			if len(frame) == 0 {
 				break
 			}
-			var err error
-			if sendAck {
-				_, err = c.rw.Write(ack[:])
-			}
-			if err == nil && n > 0 {
-				data[0] = frameData
-				binary.BigEndian.PutUint16(data[1:], uint16(n))
-				_, err = c.rw.Write(data[:3+n])
-			}
-			if err == nil && ping {
-				err = writeFrame(c.rw, framePing, nil)
-			}
-			if err != nil {
-				d.lose(c, err)
+			if _, err := w.rw.Write(frame); err != nil {
+				d.lose(w, err)
 				return
 			}
+			if sent == 0 {
+				break
+			}
 		}
-		timer.Reset(d.nextWake(c))
+		timer.Reset(d.nextWake(w))
 		select {
-		case <-c.wake:
+		case <-w.wake:
 		case <-timer.C:
-		case <-c.done:
+		case <-w.done:
 			return
 		}
 	}
 }
 
-// nextWake is how long the writer of c may sleep: until an ack is due, a
-// ping, or the way is to be given up.
-func (d *durable) nextWake(c *way) time.Duration {
+// nextWake is how long the writer of w may sleep: until an ack is due, a
+// ping, a way is to be passed over, or given up.
+func (d *durable) nextWake(w *way) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
-	next := d.cfg.deadAfter - now.Sub(c.heard)
+	next := d.cfg.deadAfter - now.Sub(w.heard)
 	if d.cfg.pingEvery > 0 {
-		next = min(next, d.cfg.pingEvery-now.Sub(c.heard), d.cfg.pingEvery-now.Sub(c.pinged))
+		next = min(next, d.cfg.pingEvery-now.Sub(w.heard), d.cfg.pingEvery-now.Sub(w.lastPing))
 	}
-	if d.consumed > d.told {
+	if !w.pingAt.IsZero() && !w.stalled {
+		next = min(next, d.stallAfter(w)-now.Sub(w.pingAt))
+	}
+	if w.inflightLen > 0 && w.pingAt.IsZero() {
+		next = min(next, d.probeAfter(w)-now.Sub(w.progress))
+	}
+	if !d.since.IsZero() && d.ackWay() == w {
 		next = min(next, d.cfg.ackDelay-now.Sub(d.since))
 	}
 	return max(next, time.Millisecond)
@@ -582,9 +905,10 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 	return err
 }
 
-// hello is the client's first frame.
+// hello is the client's first frame on a way.
 type hello struct {
-	resume   bool
+	join     bool
+	split    bool
 	id       [idSize]byte
 	received uint64
 }
@@ -592,8 +916,11 @@ type hello struct {
 func writeHello(w io.Writer, h hello) error {
 	var p [helloSize]byte
 	p[0] = helloVersion
-	if h.resume {
-		p[1] = helloResume
+	if h.join {
+		p[1] |= helloJoin
+	}
+	if h.split {
+		p[1] |= helloSplit
 	}
 	copy(p[2:], h.id[:])
 	binary.BigEndian.PutUint64(p[2+idSize:], h.received)
@@ -610,7 +937,8 @@ func readHello(r io.Reader) (hello, error) {
 		return hello{}, errProtocol
 	}
 	var h hello
-	h.resume = p[1]&helloResume != 0
+	h.join = p[1]&helloJoin != 0
+	h.split = p[1]&helloSplit != 0
 	copy(h.id[:], p[2:])
 	h.received = binary.BigEndian.Uint64(p[2+idSize:])
 	return h, nil

@@ -94,7 +94,7 @@ func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, 
 		keys:   ks,
 		logger: logger.With("component", NoiseKCPName),
 	}
-	s.tunnel.setup(s.dial, env.Keep, s.keys, s.logger)
+	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

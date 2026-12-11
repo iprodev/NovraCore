@@ -9,54 +9,78 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// pairOn attaches a and b to the two ends of a new pipe, from what each
-// has received, as a client and a server do after hello and welcome.
-func pairOn(t *testing.T, a, b *durable) (net.Conn, net.Conn) {
+// gate is a way between two ends that can be made to drop everything
+// without a word, as a censor does, and counts what it carried.
+type gate struct {
+	a, b    net.Conn // the two ends' sides
+	silent  atomic.Bool
+	carried atomic.Int64
+}
+
+func newGate() *gate {
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	g := &gate{a: a1, b: b1}
+	pass := func(from, to net.Conn) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := from.Read(buf)
+			if err != nil {
+				to.Close()
+				return
+			}
+			if g.silent.Load() {
+				continue
+			}
+			g.carried.Add(int64(n))
+			if _, err := to.Write(buf[:n]); err != nil {
+				from.Close()
+				return
+			}
+		}
+	}
+	go pass(a2, b2)
+	go pass(b2, a2)
+	return g
+}
+
+// join adds a new way between a and b, from what each has received, as a
+// hello and a welcome do.
+func join(t *testing.T, a, b *durable) *gate {
 	t.Helper()
-	x, y, err := pair(a, b)
+	g, err := tryJoin(a, b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return x, y
+	return g
 }
 
-func pair(a, b *durable) (net.Conn, net.Conn, error) {
-	ra, err := a.prepare()
-	if err != nil {
-		return nil, nil, err
+func tryJoin(a, b *durable) (*gate, error) {
+	g := newGate()
+	ra, rb := a.hasReceived(), b.hasReceived()
+	if _, err := a.attach(g.a, rb, nil); err != nil {
+		return nil, err
 	}
-	rb, err := b.prepare()
-	if err != nil {
-		return nil, nil, err
+	if _, err := b.attach(g.b, ra, nil); err != nil {
+		return nil, err
 	}
-	x, y := net.Pipe()
-	if _, err := a.attach(x, rb); err != nil {
-		return nil, nil, err
-	}
-	if _, err := b.attach(y, ra); err != nil {
-		return nil, nil, err
-	}
-	return x, y, nil
+	return g, nil
 }
 
 func quick() durableConfig {
-	return durableConfig{window: 256 << 10, ackStep: 16 << 10, ackDelay: 5 * time.Millisecond,
-		pingEvery: 50 * time.Millisecond, deadAfter: 500 * time.Millisecond, linger: 5 * time.Second}
+	return durableConfig{window: 1 << 20, wayWindow: 256 << 10, ackStep: 16 << 10, ackDelay: 5 * time.Millisecond,
+		pingEvery: 50 * time.Millisecond, stallMin: 200 * time.Millisecond, deadAfter: 2 * time.Second, linger: 5 * time.Second}
 }
 
-// What is written reaches the other end in order and once, both ways at
-// once, while the way under it is cut and made anew again and again.
-func TestDurableCarriesAcrossWays(t *testing.T) {
-	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
-	defer a.Close()
-	defer b.Close()
-	pairOn(t, a, b)
-
-	const size = 6 << 20
+// both sends size random bytes each way at once and checks they arrive,
+// while during runs beside.
+func both(t *testing.T, a, b *durable, size int, during func(stop <-chan struct{})) {
+	t.Helper()
 	send := func(d *durable, data []byte, errs chan<- error) {
 		for len(data) > 0 {
 			n := min(len(data), 7000)
@@ -79,42 +103,107 @@ func TestDurableCarriesAcrossWays(t *testing.T) {
 	ab, ba := make([]byte, size), make([]byte, size)
 	rand.Read(ab)
 	rand.Read(ba)
-	errs := make(chan error, 5)
+	errs := make(chan error, 4)
 	go send(a, ab, errs)
 	go send(b, ba, errs)
 	go receive(b, ab, errs)
 	go receive(a, ba, errs)
-
 	stop := make(chan struct{})
-	var cuts sync.WaitGroup
-	cuts.Add(1)
+	var beside sync.WaitGroup
+	if during != nil {
+		beside.Add(1)
+		go func() {
+			defer beside.Done()
+			during(stop)
+		}()
+	}
+	timeout := time.After(60 * time.Second)
+	for range 4 {
+		select {
+		case err := <-errs:
+			if err != nil {
+				close(stop)
+				t.Fatal(err)
+			}
+		case <-timeout:
+			close(stop)
+			t.Fatal("the bytes did not all arrive")
+		}
+	}
+	close(stop)
+	beside.Wait()
+}
+
+// What is written reaches the other end in order and once, both ways at
+// once, while the way under it is cut and made anew again and again.
+func TestDurableCarriesAcrossWays(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	g := join(t, a, b)
 	n := 0
-	go func() {
-		defer cuts.Done()
+	both(t, a, b, 6<<20, func(stop <-chan struct{}) {
 		for {
 			select {
 			case <-stop:
 				return
 			case <-time.After(15 * time.Millisecond):
 			}
-			if _, _, err := pair(a, b); err != nil {
-				errs <- err
+			g.a.Close() // cut
+			next, err := tryJoin(a, b)
+			if err != nil {
 				return
 			}
+			g = next
 			n++
 		}
-	}()
-	for range 4 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
-		}
-	}
-	close(stop)
-	cuts.Wait()
+	})
 	if n < 5 {
 		t.Errorf("the way was cut only %d times", n)
 	}
-	t.Logf("%d MB each way over %d ways", size>>20, n+1)
+}
+
+// Split, the bytes go over every way.
+func TestDurableSplit(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	a.split, b.split = true, true
+	defer a.Close()
+	defer b.Close()
+	ways := []*gate{join(t, a, b), join(t, a, b), join(t, a, b)}
+	both(t, a, b, 8<<20, nil)
+	for i, g := range ways {
+		if c := g.carried.Load(); c < 1<<20 {
+			t.Errorf("way %d carried %d bytes of 16 MiB", i, c)
+		}
+	}
+}
+
+// In standby the bytes go over one way; when it falls silent, the other
+// takes them, soon, with what was under way.
+func TestDurableStandby(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	first, second := join(t, a, b), join(t, a, b)
+	var silentAt time.Time
+	both(t, a, b, 6<<20, func(stop <-chan struct{}) {
+		select {
+		case <-stop:
+			t.Error("the bytes all arrived before the first way fell silent")
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		if second.carried.Load() > 64<<10 {
+			t.Errorf("in standby the second way carried %d bytes", second.carried.Load())
+		}
+		silentAt = time.Now()
+		first.silent.Store(true)
+	})
+	took := time.Since(silentAt)
+	if second.carried.Load() < 1<<20 {
+		t.Errorf("the second way carried %d bytes after the first fell silent", second.carried.Load())
+	}
+	t.Logf("the first way fell silent; all had arrived %v later", took.Round(time.Millisecond))
 }
 
 // A way that dies under the session is noticed, and the session waits
@@ -125,9 +214,14 @@ func TestDurableWaitsThenEnds(t *testing.T) {
 	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
 	defer b.Close()
 	lost := make(chan struct{}, 1)
-	a.setOnLost(func() { lost <- struct{}{} })
-	x, _ := pairOn(t, a, b)
-	x.Close()
+	g := newGate()
+	if _, err := a.attach(g.a, 0, func(error) { lost <- struct{}{} }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.attach(g.b, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	g.a.Close()
 	select {
 	case <-lost:
 	case <-time.After(2 * time.Second):
@@ -148,16 +242,15 @@ func TestDurableGivesUpASilentWay(t *testing.T) {
 	a := newDurable(quick(), nil)
 	defer a.Close()
 	lost := make(chan struct{}, 1)
-	a.setOnLost(func() { lost <- struct{}{} })
 	x, y := net.Pipe()
 	defer y.Close()
 	go io.Copy(io.Discard, y) // takes everything, answers nothing
-	if _, err := a.attach(x, 0); err != nil {
+	if _, err := a.attach(x, 0, func(error) { lost <- struct{}{} }); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-lost:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("a silent way was kept")
 	}
 }
@@ -166,7 +259,8 @@ func TestDurableGivesUpASilentWay(t *testing.T) {
 func TestDurableClose(t *testing.T) {
 	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
 	defer b.Close()
-	pairOn(t, a, b)
+	join(t, a, b)
+	join(t, a, b)
 	if _, err := a.Write([]byte("last words")); err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +278,7 @@ func TestDurableWindow(t *testing.T) {
 	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
 	defer a.Close()
 	defer b.Close()
-	pairOn(t, a, b)
+	join(t, a, b)
 	wrote := make(chan int, 1)
 	go func() {
 		n := 0
@@ -208,14 +302,13 @@ func TestDurableWindow(t *testing.T) {
 	<-wrote
 }
 
-// An end that says it had more than was sent, or less than it read, is
-// not taken.
+// An end that says it had more than was sent is not taken.
 func TestDurableMismatch(t *testing.T) {
 	a := newDurable(quick(), nil)
 	defer a.Close()
 	x, y := net.Pipe()
 	defer y.Close()
-	if _, err := a.attach(x, 10); !errors.Is(err, errMismatch) {
+	if _, err := a.attach(x, 10, nil); !errors.Is(err, errMismatch) {
 		t.Fatalf("attached with 10 bytes had of none sent: %v", err)
 	}
 }

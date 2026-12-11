@@ -1035,58 +1035,92 @@ quota and end date, the management API, the `tls` way, links with every way
 the installer. 2: `reality`, `cdn` and `quic`. 3: moving between ways without
 a break. 4: one session over several ways at once; the panel's repository.
 
-**Moving between ways (phase 3).** A session outlives the connection that
-carries it. A user's client offers `noise.Resume` in its handshake (one byte
-of flags in the first message's payload, which servers before it ignore);
-a server that keeps sessions (`session.Sessions`, one for every way it has)
+**Moving between ways, and several at once (phases 3 and 4).** A session
+outlives the connection that carries it, and can be carried by several at
+once. A user's client offers `noise.Ways` in its handshake (one byte of
+flags in the first message's payload, which servers before it ignore); a
+server that keeps sessions (`session.Sessions`, one for every way it has)
 answers with the features it takes after the refusal byte, which clients
-before it ignore. Links without a user key (NK) cannot ask. Where both
-agree, smux runs over a durable connection instead of the way's Noise
-channel:
+before it ignore. Links without a user key (NK) cannot ask. (`noise.Resume`
+was phase 3's first version, with one way at a time, in core v0.32.0; it is
+no longer offered or taken, so those ends speak plain sessions with these.)
+Where both agree, smux runs over a durable connection instead of a way's
+Noise channel:
 
 - Over each way's Noise channel the two ends speak in frames: type, a
-  two-byte length, the payload. The client's first frame is a hello (a new
-  session, or the 16-byte name of one to take up again, and the bytes of it
-  the client has received); the server answers with a welcome (new, taken
-  up again, or gone) and the bytes it has received, and each end sends again
-  what the other has not had. The hello is sent inside Noise, after the
-  handshake, so a replayed first message takes nothing over; the server
-  keeps sessions by the user's key and the name, so only that user's
-  client can take one up.
-- Bytes are acknowledged once read, and each end keeps what it wrote until
-  then, up to a window of 4 MiB: what was on its way when the way was lost
-  is sent again, once. The client asks for an ack after 10 s without a
-  word and gives a way up after 25 s; the server gives it up after 70 s.
-  smux's own keep-alive is off for these sessions.
+  two-byte length, the payload. The client's first frame on a way is a hello
+  (version 2; a new session, or the 16-byte name of one this way is to carry
+  too; standby or split; the bytes of it the client has received in order);
+  the server answers with a welcome (new, joined, or gone) and the same of
+  its own. The hello is sent inside Noise, after the handshake, so a
+  replayed first message takes nothing over; the server keeps sessions by
+  the user's key and the name, so only that user's client can add a way to
+  one. A client told gone starts a new session on the same connection.
+- Data frames carry their place in the session, so any way can carry any
+  bytes: the far end puts them in order and drops what it had. Acks say how
+  much was read (the sender frees it) and how much came in order (the sender
+  forgets it was under way). Each end keeps what it wrote until it is read,
+  up to 16 MiB, and each way has at most 4 MiB under way.
+- Each end pings each way (a token, answered with a pong that carries an
+  ack): at once when it is added, after 10 s without a word, and when what
+  it carries has not arrived after twice its round trip (at least 300 ms).
+  A way whose ping goes unanswered for four round trips, at least 1.5 s,
+  while another answers, is passed over: what it had under way goes on the
+  others, and it carries again when it answers. The client gives a way up
+  after 25 s without a word, the server after 70 s. smux's own keep-alive
+  is off for these sessions.
+- **Standby** (the default): a session's bytes go on its best way, the first
+  one, or the quickest of those that answer when it is passed over or lost;
+  the others are kept up by pings and take over at once. **Split**: they go
+  on every way that answers, each taking the next bytes as it can send them.
 - A session without a way waits: the client for 2 minutes, the server for
   3, then it ends. A user has at most 16 sessions on a server; past that the
   one used least lately ends.
-- On the client, the session stage looks for its way again at once, over
-  the same way (the network changed, a middlebox reset the connection).
-  When that fails, new streams fail at once (`errNoWay`) while the open ones
-  wait, and the stage tells the engine (`transport.Troubler`), which probes
-  now instead of at its next look. A lost path makes the engine give the
-  chain up: the session stage of a chain the engine had chosen does not end
-  its session then, but leaves it in the engine's keeper
-  (`transport.Keeper`, one per connection). The chains of the next round are
-  raced as always, each with a session of its own; the one chosen takes the
-  session left behind over its own way before anything is carried over it
-  (`transport.Inheritor`), and the session it made to be tried ends. What
-  was open goes on over the new way.
+- On the client, the chains of one engine connection that reach the same
+  server for the same user (`config.Chain.Peer`) share one session, held in
+  the engine's keeper (`transport.Keeper`, one per connection); each chain's
+  session stage adds its own way to it, and makes its way again at once when
+  it is lost (the network changed, a middlebox reset the connection). When
+  that fails, the stage tells the engine (`transport.Troubler`), which
+  probes now instead of at its next look; and if the session has no way at
+  all, new streams fail at once (`errNoWay`) while the open ones wait. The
+  chains raced in a round add their ways too, and those not chosen take
+  theirs back. A lost path makes the engine give the chain up; the session
+  of a chain it had chosen (`transport.Inheritor`) does not end with the
+  last chain that carries it, but waits, and the chain chosen next carries
+  it on.
+- While connected, the engine keeps, beside the chain it chose, as many more
+  of the profile's chains to the same server as `settings.ways.most` asks
+  (2 by default; 1 with `ways.mode` `one`): in standby the profile's other
+  ways first, then the chosen one's again; split, the chosen one's again
+  first, since a second connection of the best way is what gets around a
+  censor who slows each connection. A chain kept whose way is down for 10 s
+  is let go, and not tried for 30 s. When the chosen chain's own way is down
+  for 3 s (`transport.Standing`) while a chain kept carries the session,
+  that chain takes its place. The status lists the chains kept as `extra`.
 - The server keeps a session's pass from the connection that began it: what
   each way carries is counted under it, its cut ends the session (and tells
-  the client, which does not wait), and a connection that takes a session up
-  lets its own pass go, so the user has one session, not two.
+  the client, which does not wait), and a connection that adds a way lets
+  its own pass go, so the user has one session, not two.
 
-Phase 3 is in core v0.32.0. What is known of it: the durable connection
-carrying megabytes both ways at once while its way is cut every 15 ms;
-sessions coming back over the same TCP way cut three times mid-transfer,
-moving to another way when the first is shut for good, a server that forgot
-the session, and servers and links from before; and the engine, end to end
-with the real server, moving a connection open through the tunnel from the
-TLS way to the QUIC way when the TLS way is shut mid-transfer, every byte
-arriving once. Not known: any real network's breaks, a phone moving between
-Wi-Fi and mobile data, and censors.
+Phase 4's ways are in core v0.33.0. What is known of them: the durable
+connection carrying megabytes both ways at once while its way is cut every
+15 ms, split over three ways (each carrying its share), and in standby
+taking over within half a second when its way falls silent; sessions coming
+back over the same TCP way cut three times mid-transfer, shared by stages
+of two TCP ways in standby (the second carrying everything once the first
+falls silent), split over three, moved to another way when the first is
+shut for good, a server that forgot the session, servers and links from
+before; and the engine, end to end with the real server: in standby a
+connection open through the tunnel carried on by the QUIC way kept beside
+1.2 s after the TLS way is shut mid-transfer, the QUIC way then taking the
+TLS way's place; one way at a time, the connection taken up over QUIC in
+about 4 s; split, three TLS connections carrying one session. With the real
+programs and a firewall dropping every packet to the TLS port without a
+word, mid-download: the download lost under a second (it lost about 30 s in
+phase 3), and the engine moved to the QUIC way 7 s after the drop. Not
+known: any real network's breaks, a phone moving between Wi-Fi and mobile
+data, and censors.
 
 Phase 2 is in core v0.31.0 (2026-12-10). What is known of it: each way end
 to end in the `server` package's tests with the real stages — reality
@@ -1861,7 +1895,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
 | **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). Since 2026-12-10, by the owner's choice, only the Android app is built, tested and released: the core's checks (Go tests and the Android binding) run on every change and its releases are the module versions the app is built on, with no programs; the builds and the router and Linux service tests are run by hand, and so are the server's. v0.23.0 is the last release of the core with programs (every kind of machine, Android's included) and the router installer. | in progress |
-| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2 done (core v0.31.0): `reality`, `cdn`, `quic` with port hopping and scrambling; no steady rate. Phase 3 done (core v0.32.0): a session outlives its way, taken up again over the same way or another, open connections going on. Phase 4: several ways at once; the panel. | phases 1, 2 and 3 done |
+| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2 done (core v0.31.0): `reality`, `cdn`, `quic` with port hopping and scrambling; no steady rate. Phase 3 done (core v0.32.0): a session outlives its way, taken up again over the same way or another, open connections going on. Phase 4 (core v0.33.0): several ways at once, in standby (one more way kept up, taking over at once) or split; the panel in NovraPanel. | phases 1 to 4 done |
 | **M8**    | For every censored country, not one: Novra is used in China, Russia, Iran and elsewhere (decided 2026-12-10). Step 1: Xray's routing (§5.3) — names and addresses as Xray writes them, geosite and geoip from Xray's files, built in and downloaded, a list for every country, protocols sniffed, the domain strategy with lookups through the tunnel, rules that name another profile's chain, and Xray routing imported (`routing.import`, `routing.check`, `geo.info`, `geo.update`; `novra route import`, `novra geo`). Step 2: the engine builds the chains of the profiles rules name, when first needed, and watches them (`others` in the status). Step 3: the app in Chinese, Russian, Turkish and Arabic as well, English where the phone's language is none of its own, a country chosen for the domestic bypass, Xray routing imported. Then phase 2 of M7. | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 

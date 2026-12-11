@@ -24,9 +24,12 @@ var (
 // Env carries what every stage may need from its surroundings.
 type Env struct {
 	Logger *slog.Logger
-	// Keep, if set, holds what the stages of a closed chain leave for
-	// the chain that takes over (Keeper).
+	// Keep, if set, holds what the stages of the engine's chains have
+	// together (Keeper).
 	Keep *Keeper
+	// Split asks the stages that carry a session over several ways to
+	// send its bytes over all of them, not only the best.
+	Split bool
 }
 
 // Factory builds a stage on top of below, which is nil for carriers.

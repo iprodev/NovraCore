@@ -68,6 +68,10 @@ type swapCommand struct {
 	gen   uint64
 	index int
 	chain *chain.Chain
+	// to is the chain's place in the profile when it is another way of it
+	// (several ways at once), with why; for a faster way to WARP, zero.
+	to  int
+	why string
 }
 
 // Faster looks, while connected, for a faster way to WARP for the chain

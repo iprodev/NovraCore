@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -32,6 +33,13 @@ type relayWay struct {
 	mu     sync.Mutex
 	conns  []net.Conn
 	shut   bool
+	made   int
+}
+
+func (w *relayWay) connections() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.made
 }
 
 func newRelayWay(t *testing.T, target string) *relayWay {
@@ -62,6 +70,7 @@ func newRelayWay(t *testing.T, target string) *relayWay {
 			}
 			w.mu.Lock()
 			w.conns = append(w.conns, c, s)
+			w.made++
 			w.mu.Unlock()
 			go func() { io.Copy(s, c); s.Close() }()
 			go func() { io.Copy(c, s); c.Close() }()
@@ -105,13 +114,17 @@ func echoServer(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// A connection open through the tunnel outlives the way it began on: the
-// way is shut mid-transfer, the engine moves to the server's other way,
-// the session is taken up there, and every byte arrives, once.
-func TestAConnectionOutlivesItsWay(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+// moveBench is a server with a TLS way, which goes through what a censor
+// can shut, and a QUIC way, and the engine connected to it with ways.
+type moveBench struct {
+	eng  *engine.Engine
+	way  *relayWay
+	echo string
+	st   engine.Status
+}
 
+func newMoveBench(t *testing.T, ctx context.Context, ways config.WaysSettings) *moveBench {
+	t.Helper()
 	dir := t.TempDir()
 	priv, _, _ := server.GenerateKey()
 	if err := os.WriteFile(filepath.Join(dir, "server.key"), []byte(server.FormatKey(priv)), 0o600); err != nil {
@@ -139,12 +152,12 @@ func TestAConnectionOutlivesItsWay(t *testing.T) {
 	sctx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- s.Run(sctx) }()
-	defer func() {
+	t.Cleanup(func() {
 		stop()
 		if err := <-done; err != nil {
 			t.Errorf("the server: %v", err)
 		}
-	}()
+	})
 	time.Sleep(100 * time.Millisecond)
 
 	link, err := s.UserLink("hemn")
@@ -159,45 +172,50 @@ func TestAConnectionOutlivesItsWay(t *testing.T) {
 		t.Fatalf("the link's ways: %v", p.Chains)
 	}
 	// The TLS way goes through what the censor will shut.
-	way := newRelayWay(t, fmt.Sprintf("127.0.0.1:%d", tlsPort))
+	b := &moveBench{way: newRelayWay(t, fmt.Sprintf("127.0.0.1:%d", tlsPort)), echo: echoServer(t)}
 	var opts map[string]any
 	if err := json.Unmarshal(p.Chains[0].Session.Options, &opts); err != nil {
 		t.Fatal(err)
 	}
-	opts["server"] = way.ln.Addr().String()
+	opts["server"] = b.way.ln.Addr().String()
 	stage := *p.Chains[0].Session
 	stage.Options, _ = json.Marshal(opts)
 	p.Chains[0].Session = &stage
 
-	echo := echoServer(t)
-	eng := engine.New(engine.Config{Registry: builtin.Registry()})
+	b.eng = engine.New(engine.Config{Registry: builtin.Registry(), Logger: e2eLogger()})
 	ectx, stopEngine := context.WithCancel(ctx)
 	stopped := make(chan struct{})
-	go func() { eng.Run(ectx); close(stopped) }()
-	defer func() { stopEngine(); <-stopped }()
+	go func() { b.eng.Run(ectx); close(stopped) }()
+	t.Cleanup(func() { stopEngine(); <-stopped })
 	settings := config.DefaultSettings()
 	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Health.Targets = []string{echo}
+	settings.Health.Targets = []string{b.echo}
 	settings.Discovery.Enabled = false
-	if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+	settings.Ways = ways
+	if err := b.eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	st := waitConnected(t, ctx, eng, "")
-	if st.Chain != "relay > tls > direct" {
-		t.Fatalf("connected over %s, not the first way", st.Chain)
+	b.st = waitConnected(t, ctx, b.eng, "")
+	if b.st.Chain != "relay > tls > direct" {
+		t.Fatalf("connected over %s, not the first way", b.st.Chain)
 	}
+	return b
+}
 
-	conn, err := net.Dial("tcp", st.SOCKS5)
+// echoThrough sends size random bytes through the tunnel to the echo
+// server, a chunk every pace, and checks what comes back; during runs
+// beside it. It returns how long it took after during began.
+func (b *moveBench) echoThrough(t *testing.T, size int, pace time.Duration, during func()) time.Duration {
+	t.Helper()
+	conn, err := net.Dial("tcp", b.st.SOCKS5)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	dst, _ := transport.ParseAddress(echo)
+	dst, _ := transport.ParseAddress(b.echo)
 	if err := socks5.Connect(conn, dst); err != nil {
 		t.Fatal(err)
 	}
-
-	const size = 8 << 20
 	data := make([]byte, size)
 	rand.Read(data)
 	sent := make(chan error, 1)
@@ -209,17 +227,22 @@ func TestAConnectionOutlivesItsWay(t *testing.T) {
 				return
 			}
 			p = p[n:]
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(pace)
 		}
 		sent <- nil
 	}()
-	shut := time.AfterFunc(300*time.Millisecond, func() { way.setShut(true) })
-	defer shut.Stop()
-
+	began := time.Now()
+	if during != nil {
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			began = time.Now()
+			during()
+		}()
+	}
 	conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	got := make([]byte, size)
 	if _, err := io.ReadFull(conn, got); err != nil {
-		t.Fatalf("the connection did not outlive its way: %v (the engine: %s, %s)", err, eng.Status().StateName, eng.Status().Error)
+		t.Fatalf("the connection did not outlive its way: %v (the engine: %s, %s)", err, b.eng.Status().StateName, b.eng.Status().Error)
 	}
 	if err := <-sent; err != nil {
 		t.Fatal(err)
@@ -227,8 +250,68 @@ func TestAConnectionOutlivesItsWay(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Fatal("what came back is not what was sent")
 	}
-	if st := eng.Status(); st.Chain != "relay > quic > direct" {
-		t.Errorf("connected over %q, not the way left", st.Chain)
+	return time.Since(began)
+}
+
+// waitStatus waits for the engine's status to be as ok says.
+func waitStatus(t *testing.T, eng *engine.Engine, what string, ok func(engine.Status) bool) engine.Status {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		st := eng.Status()
+		if ok(st) {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: the engine is %s over %q, with %q beside", what, st.StateName, st.Chain, st.Extra)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// One way at a time: a connection open through the tunnel outlives the
+// way it began on: the way is shut mid-transfer, the engine connects again
+// over the server's other way, the session is taken up there, and every
+// byte arrives, once.
+func TestAConnectionOutlivesItsWay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newMoveBench(t, ctx, config.WaysSettings{Mode: config.WaysOne})
+	b.echoThrough(t, 8<<20, 5*time.Millisecond, func() { b.way.setShut(true) })
+	if st := b.eng.Status(); st.Chain != "relay > quic > direct" || len(st.Extra) != 0 {
+		t.Errorf("connected over %q with %q beside, not the way left alone", st.Chain, st.Extra)
+	}
+}
+
+// In standby, the server's other way is kept up beside the one chosen; when
+// the chosen way is shut mid-transfer, the other carries the connection at
+// once, and takes the chosen one's place.
+func TestStandbyTakesOver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newMoveBench(t, ctx, config.WaysSettings{})
+	waitStatus(t, b.eng, "the QUIC way beside", func(st engine.Status) bool {
+		return len(st.Extra) == 1 && st.Extra[0] == "relay > quic > direct"
+	})
+	took := b.echoThrough(t, 8<<20, 5*time.Millisecond, func() { b.way.setShut(true) })
+	t.Logf("the TLS way shut; the transfer ended %v later", took.Round(time.Millisecond))
+	waitStatus(t, b.eng, "the QUIC way in the TLS way's place", func(st engine.Status) bool {
+		return st.State == engine.StateConnected && st.Chain == "relay > quic > direct"
+	})
+}
+
+// Split, the session goes over three connections at once: the chosen way's
+// and two more of it, and carries what is sent.
+func TestSplitOverSeveralWays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newMoveBench(t, ctx, config.WaysSettings{Mode: config.WaysSplit, Most: 3})
+	waitStatus(t, b.eng, "two more TLS connections beside", func(st engine.Status) bool {
+		return len(st.Extra) == 2 && st.Extra[0] == "relay > tls > direct" && st.Extra[1] == "relay > tls > direct"
+	})
+	b.echoThrough(t, 16<<20, 0, nil)
+	if n := b.way.connections(); n < 3 {
+		t.Errorf("%d connections over the TLS way, want three", n)
 	}
 }
 
@@ -246,4 +329,11 @@ func waitConnected(t *testing.T, ctx context.Context, eng *engine.Engine, not st
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func e2eLogger() *slog.Logger {
+	if os.Getenv("NOVRA_TEST_LOG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return nil
 }

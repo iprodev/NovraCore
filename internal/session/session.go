@@ -53,12 +53,12 @@ func parseKeys(server, user string) (keys, error) {
 }
 
 // secure runs the client's handshake over rw, and says whether the server
-// takes sessions up again over another way (noise.Resume). A client
-// without a user key cannot ask.
+// keeps sessions that can move and be carried by several ways
+// (noise.Ways). A client without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, bool, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientOffering(rw, k.server, k.user, noise.Resume)
-		return conn, agreed&noise.Resume != 0, err
+		conn, agreed, err := noise.ClientOffering(rw, k.server, k.user, noise.Ways)
+		return conn, agreed&noise.Ways != 0, err
 	}
 	conn, err := noise.Client(rw, k.server)
 	return conn, false, err
@@ -87,7 +87,7 @@ type leg struct {
 	conn   *noise.Conn
 	raw    net.Conn // what the handshake ran over, for deadlines
 	close  func()
-	resume bool // the server takes sessions up again
+	resume bool // the server keeps sessions that can move
 }
 
 // legConn is a leg as the stream a session runs over.
@@ -102,32 +102,16 @@ type clientSession struct {
 	mux   *smux.Session
 	close func()
 
-	// A session that can move: its durable connection, its name, and
-	// whether a way is being looked for.
-	d         *durable
-	id        [idSize]byte
-	moving    sync.Mutex
-	restoring atomic.Bool
-	troubled  atomic.Bool // without a way for a while: new streams fail
+	// A session that can move: its durable connection and its name.
+	d  *durable
+	id [idSize]byte
 }
 
 // errNoWay is what a new stream fails with while its session waits for a
 // way: what is open waits, what is new does not, so that it is seen.
-var errNoWay = errors.New("session: the way to the server was lost; another is being looked for")
+var errNoWay = errors.New("session: the ways to the server were lost; another is being looked for")
 
-// waiting reports whether cs has been without a way for a while.
-func (cs *clientSession) waiting() bool {
-	if cs.d == nil || !cs.troubled.Load() {
-		return false
-	}
-	if cs.d.hasWay() {
-		cs.troubled.Store(false)
-		return false
-	}
-	return true
-}
-
-// Close implements io.Closer, for the keeper.
+// Close implements io.Closer.
 func (cs *clientSession) Close() error {
 	cs.close()
 	return nil
@@ -137,32 +121,68 @@ func (cs *clientSession) dead() bool {
 	return cs.mux.IsClosed() || (cs.d != nil && cs.d.isClosed())
 }
 
-// troubleAfter is how long a session may wait for its way before the
-// engine is told (transport.Troubler).
+// troubleAfter is how long a stage's way may be down before the engine is
+// told (transport.Troubler), and how long a session may be without any
+// way before new streams fail at once.
 var troubleAfter = 3 * time.Second
 
-// tunnel keeps one session open for a client stage, opening it on first use
-// and again whenever the last one died. A session that can move is taken
-// up again when its way is lost, over the same way while the stage lives;
-// when the stage's chain is closed, it is left in the keeper for the chain
-// that takes over, if the engine had chosen this one (Inherit).
+// shared is the session that the stages of one engine's chains to the same
+// server, for the same user, have together: each carries it over its own
+// way. It ends when the last of them lets it go, unless one of them was
+// chosen by the engine; then it waits a while for a chain to take it up.
+type shared struct {
+	mu      sync.Mutex
+	cs      *clientSession
+	holders int
+	serving bool
+	waiting *time.Timer
+}
+
+// Close implements io.Closer: the keeper's end ends the session.
+func (sh *shared) Close() error {
+	sh.mu.Lock()
+	cs := sh.cs
+	sh.cs = nil
+	if sh.waiting != nil {
+		sh.waiting.Stop()
+		sh.waiting = nil
+	}
+	sh.mu.Unlock()
+	if cs != nil {
+		cs.close()
+	}
+	return nil
+}
+
+// tunnel keeps a session open for a client stage, opening it on first use
+// and again whenever the last one died. A session that can move is shared
+// with the engine's other stages to the same server and user, each of
+// which carries it over its own way and makes its way again when it is
+// lost: the session goes on as long as one way carries it, and waits for
+// one, for a while, when none does.
 type tunnel struct {
-	dial func(ctx context.Context) (*leg, error)
-	keep *transport.Keeper
-	key  string
-	log  *slog.Logger
+	dial  func(ctx context.Context) (*leg, error)
+	keep  *transport.Keeper
+	key   string
+	split bool
+	log   *slog.Logger
 
 	mu      sync.Mutex
-	cur     *clientSession
+	cs      *clientSession
+	own     *way // the stage's own way in cs
+	sh      *shared
 	closed  bool
 	serving bool
 	trouble chan struct{}
 	done    chan struct{}
+
+	restoring  atomic.Bool
+	troubledAt atomic.Int64 // when the engine was last told, in Unix nanoseconds
 }
 
 // setup gives the tunnel what it dials with and what it is.
-func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), keep *transport.Keeper, ks keys, log *slog.Logger) {
-	t.dial, t.keep, t.key, t.log = dial, keep, ks.id(), log
+func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
+	t.dial, t.keep, t.key, t.split, t.log = dial, env.Keep, ks.id(), env.Split, log
 	t.trouble = make(chan struct{}, 1)
 	t.done = make(chan struct{})
 }
@@ -171,14 +191,37 @@ func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), keep *trans
 func (t *tunnel) Trouble() <-chan struct{} { return t.trouble }
 
 func (t *tunnel) troubled() {
+	t.troubledAt.Store(time.Now().UnixNano())
 	select {
 	case t.trouble <- struct{}{}:
 	default:
 	}
 }
 
-// Close ends the current session and refuses new streams. A session that
-// can move, of a tunnel the engine chose, is left in the keeper instead.
+// Standing implements transport.Standing: the stage's own way carries its
+// session and answers.
+func (t *tunnel) Standing() bool {
+	t.mu.Lock()
+	cs, own := t.cs, t.own
+	t.mu.Unlock()
+	if cs == nil || cs.dead() {
+		return false
+	}
+	if cs.d == nil {
+		return true
+	}
+	return cs.d.answers(own)
+}
+
+// Shares implements transport.Standing.
+func (t *tunnel) Shares() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sh != nil
+}
+
+// Close lets the session go: the stage's way no longer carries it, and the
+// session ends if no other stage has it and none was chosen.
 func (t *tunnel) Close() error {
 	t.mu.Lock()
 	if t.closed {
@@ -187,20 +230,52 @@ func (t *tunnel) Close() error {
 	}
 	t.closed = true
 	close(t.done)
-	cs := t.cur
-	t.cur = nil
-	park := t.serving && t.keep != nil
+	cs, own, sh := t.cs, t.own, t.sh
+	t.cs, t.own, t.sh = nil, nil, nil
 	t.mu.Unlock()
 	if cs == nil {
 		return nil
 	}
-	if park && cs.d != nil && !cs.dead() {
-		cs.d.setOnLost(nil)
-		t.keep.Park(t.key, cs, cs.d.cfg.linger)
-		t.log.Debug("session left for the way that takes over")
+	leave := func() {
+		if cs.d != nil && own != nil {
+			cs.d.leave(own)
+		}
+	}
+	if sh == nil {
+		cs.close()
 		return nil
 	}
-	cs.close()
+	sh.mu.Lock()
+	sh.holders--
+	if sh.holders > 0 || sh.cs != cs {
+		sh.mu.Unlock()
+		leave()
+		return nil
+	}
+	if !sh.serving || cs.dead() {
+		// Ended over the way there is, which tells the server.
+		sh.cs = nil
+		sh.mu.Unlock()
+		cs.close()
+		return nil
+	}
+	// Chosen once: it waits for the chain that takes over.
+	leave()
+	t.log.Debug("session left for the way that takes over")
+	var timer *time.Timer
+	timer = time.AfterFunc(cs.d.cfg.linger, func() {
+		sh.mu.Lock()
+		mine := sh.waiting == timer && sh.holders == 0 && sh.cs == cs
+		if mine {
+			sh.cs, sh.waiting = nil, nil
+		}
+		sh.mu.Unlock()
+		if mine {
+			cs.close()
+		}
+	})
+	sh.waiting = timer
+	sh.mu.Unlock()
 	return nil
 }
 
@@ -218,8 +293,12 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if cs.waiting() {
-			return nil, errNoWay
+		if cs.d != nil {
+			// Without a way for a while, or since the engine was told:
+			// what is new fails, so that it is seen.
+			if w := cs.d.waylessFor(); w > 0 && (w > troubleAfter || time.Since(time.Unix(0, t.troubledAt.Load())) < w) {
+				return nil, errNoWay
+			}
 		}
 		stream, err := cs.mux.OpenStream()
 		if err == nil {
@@ -232,84 +311,154 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 	}
 }
 
+// session returns the stage's session: the one it has, the one another
+// stage has with the server and user, which its way then carries too, or
+// a new one.
 func (t *tunnel) session(ctx context.Context) (*clientSession, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
 		return nil, net.ErrClosed
 	}
-	if t.cur != nil && !t.cur.dead() {
-		return t.cur, nil
+	if t.cs != nil && !t.cs.dead() {
+		return t.cs, nil
 	}
-	if t.cur != nil {
-		t.cur.close()
-		t.cur = nil
-	}
+	t.dropLocked()
 	l, err := t.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	cs, err := t.open(l)
-	if err != nil {
-		return nil, err
+	if !l.resume || t.keep == nil {
+		cs, own, err := t.open(l)
+		if err != nil {
+			return nil, err
+		}
+		t.cs, t.own = cs, own
+		return cs, nil
 	}
-	t.cur = cs
-	return cs, nil
+	sh := t.keep.Get("session "+t.key, func() io.Closer { return &shared{} }).(*shared)
+	for {
+		sh.mu.Lock()
+		cs := sh.cs
+		if cs != nil && cs.dead() {
+			sh.cs, cs = nil, nil
+		}
+		if cs == nil {
+			cs, own, err := t.open(l)
+			if err != nil {
+				sh.mu.Unlock()
+				return nil, err
+			}
+			sh.cs = cs
+			t.hold(sh)
+			sh.mu.Unlock()
+			t.cs, t.own, t.sh = cs, own, sh
+			return cs, nil
+		}
+		t.hold(sh)
+		sh.mu.Unlock()
+		own, err := t.join(cs, l)
+		if err == nil {
+			t.cs, t.own, t.sh = cs, own, sh
+			t.log.Debug("this way carries the session too")
+			return cs, nil
+		}
+		t.release(sh)
+		if !errors.Is(err, errGone) {
+			return nil, err
+		}
+		// The server no longer has it: it ends for everyone, and a new
+		// one begins over this leg, which the server keeps listening on.
+		t.log.Info("the server no longer has the session; a new one begins", "err", err)
+		sh.mu.Lock()
+		if sh.cs == cs {
+			sh.cs = nil
+		}
+		sh.mu.Unlock()
+		cs.close()
+		l.resume = true
+	}
 }
 
-// open starts a session over l: one that can move if the server takes
-// sessions up again, else smux over the leg itself.
-func (t *tunnel) open(l *leg) (*clientSession, error) {
+// hold counts the tunnel among the holders of sh. Under sh.mu.
+func (t *tunnel) hold(sh *shared) {
+	sh.holders++
+	if t.serving {
+		sh.serving = true
+	}
+	if sh.waiting != nil {
+		sh.waiting.Stop()
+		sh.waiting = nil
+	}
+}
+
+func (t *tunnel) release(sh *shared) {
+	sh.mu.Lock()
+	sh.holders--
+	sh.mu.Unlock()
+}
+
+// dropLocked forgets a dead session. Under t.mu.
+func (t *tunnel) dropLocked() {
+	if t.cs == nil {
+		return
+	}
+	cs, sh := t.cs, t.sh
+	t.cs, t.own, t.sh = nil, nil, nil
+	if sh != nil {
+		t.release(sh)
+	}
+	cs.close()
+}
+
+// open starts a session over l: one that can move if the server keeps
+// them, else smux over the leg itself.
+func (t *tunnel) open(l *leg) (*clientSession, *way, error) {
 	if !l.resume {
 		mux, err := smux.Client(l.conn, smuxConfig())
 		if err != nil {
 			l.close()
-			return nil, err
+			return nil, nil, err
 		}
 		t.log.Debug("session established")
 		return &clientSession{mux: mux, close: func() {
 			mux.Close()
 			l.close()
-		}}, nil
+		}}, nil, nil
 	}
 	id, err := newID()
 	if err != nil {
 		l.close()
-		return nil, err
+		return nil, nil, err
 	}
 	// The hello goes first and the session's bytes after it, without
 	// waiting for the welcome: a new session has nothing to send again.
-	if err := writeHello(l.conn, hello{id: id}); err != nil {
+	if err := writeHello(l.conn, hello{id: id, split: t.split}); err != nil {
 		l.close()
-		return nil, err
+		return nil, nil, err
 	}
 	d := newDurable(clientDurable, t.log)
-	if _, err := d.attach(legConn{l}, 0); err != nil {
-		return nil, err
+	d.split = t.split
+	cs := &clientSession{d: d, id: id}
+	own, err := d.attach(legConn{l}, 0, t.lost(cs))
+	if err != nil {
+		return nil, nil, err
 	}
 	mux, err := smux.Client(d, durableSmuxConfig())
 	if err != nil {
 		d.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	cs := &clientSession{mux: mux, d: d, id: id}
+	cs.mux = mux
 	cs.close = func() { closeMux(mux, d) }
-	d.setOnLost(func() { t.restore(cs) })
 	t.log.Debug("session established; it can move")
-	return cs, nil
+	return cs, own, nil
 }
 
-// resume takes cs up again over l.
-func (t *tunnel) resume(cs *clientSession, l *leg) error {
-	cs.moving.Lock()
-	defer cs.moving.Unlock()
-	received, err := cs.d.prepare()
-	if err != nil {
-		l.close()
-		return err
-	}
+// join makes l carry cs too.
+func (t *tunnel) join(cs *clientSession, l *leg) (*way, error) {
 	l.raw.SetDeadline(time.Now().Add(handshakeTimeout))
-	err = writeHello(l.conn, hello{resume: true, id: cs.id, received: received})
+	err := writeHello(l.conn, hello{join: true, split: t.split, id: cs.id, received: cs.d.hasReceived()})
 	var status byte
 	var peer uint64
 	if err == nil {
@@ -318,26 +467,30 @@ func (t *tunnel) resume(cs *clientSession, l *leg) error {
 	l.raw.SetDeadline(time.Time{})
 	if err != nil {
 		l.close()
-		return err
+		return nil, err
 	}
-	if status != welcomeResumed {
-		l.close()
-		return errGone
+	if status != welcomeJoined {
+		// The leg stays open: the server waits for a new hello on it.
+		return nil, errGone
 	}
-	_, err = cs.d.attach(legConn{l}, peer)
-	return err
+	return cs.d.attach(legConn{l}, peer, t.lost(cs))
 }
 
-// restore looks for the way again when cs lost it, over the tunnel's own
-// way, until cs comes back, ends, or is no longer the tunnel's.
+// lost is what the tunnel does when its own way in cs is lost: it makes
+// the way again.
+func (t *tunnel) lost(cs *clientSession) func(error) {
+	return func(error) { t.restore(cs) }
+}
+
+// restore makes the tunnel's way again when it was lost, until it carries
+// cs again, cs ends, or the tunnel is closed.
 func (t *tunnel) restore(cs *clientSession) {
-	if !cs.restoring.CompareAndSwap(false, true) {
+	if !t.restoring.CompareAndSwap(false, true) {
 		return
 	}
-	defer cs.restoring.Store(false)
+	defer t.restoring.Store(false)
 	warn := time.AfterFunc(troubleAfter, func() {
-		if !cs.d.hasWay() && !cs.d.isClosed() {
-			cs.troubled.Store(true)
+		if !t.Standing() {
 			t.troubled()
 		}
 	})
@@ -345,9 +498,9 @@ func (t *tunnel) restore(cs *clientSession) {
 	wait := 250 * time.Millisecond
 	for attempt := 1; ; attempt++ {
 		t.mu.Lock()
-		mine := t.cur == cs && !t.closed
+		mine := t.cs == cs && !t.closed
 		t.mu.Unlock()
-		if !mine || cs.d.isClosed() || cs.d.hasWay() {
+		if !mine || cs.dead() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
@@ -362,21 +515,28 @@ func (t *tunnel) restore(cs *clientSession) {
 		l, err := t.dial(ctx)
 		close(dialled)
 		cancel()
+		if err == nil && !l.resume {
+			l.close()
+			err = errors.New("the server no longer keeps sessions that can move")
+		}
 		if err == nil {
-			if !l.resume {
-				l.close()
-				t.log.Info("the server no longer takes the session up again; it is started anew")
-				cs.close()
-				return
-			}
-			err = t.resume(cs, l)
+			var own *way
+			own, err = t.join(cs, l)
 			if err == nil {
-				cs.troubled.Store(false)
-				t.log.Info("the session's way came back; what was open goes on", "attempt", attempt)
+				t.mu.Lock()
+				if t.cs == cs && !t.closed {
+					t.own = own
+					t.mu.Unlock()
+					t.log.Info("the way came back; it carries the session again", "attempt", attempt)
+					return
+				}
+				t.mu.Unlock()
+				cs.d.leave(own)
 				return
 			}
-			if errors.Is(err, errGone) || errors.Is(err, errMismatch) {
-				t.log.Info("the session could not be taken up again; it is started anew", "err", err)
+			if errors.Is(err, errGone) {
+				l.close()
+				t.log.Info("the server no longer has the session; it ends", "err", err)
 				cs.close()
 				return
 			}
@@ -389,9 +549,8 @@ func (t *tunnel) restore(cs *clientSession) {
 			cs.close()
 			return
 		}
-		t.log.Debug("the session's way is not back yet", "attempt", attempt, "err", err)
+		t.log.Debug("the way is not back yet", "attempt", attempt, "err", err)
 		if attempt == 1 {
-			cs.troubled.Store(true)
 			t.troubled()
 		}
 		select {
@@ -403,67 +562,25 @@ func (t *tunnel) restore(cs *clientSession) {
 	}
 }
 
-// Inherit implements transport.Inheritor: the session a closed chain left
-// for this server and user, if any, is taken up over this way, and the
-// tunnel leaves its own behind from now on.
-func (t *tunnel) Inherit(ctx context.Context) {
+// Inherit implements transport.Inheritor: the engine chose this stage's
+// chain, so the session it shares is kept for a while when the last stage
+// lets it go, for the chain that takes over.
+func (t *tunnel) Inherit(context.Context) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.serving = true
-	closed := t.closed
-	t.mu.Unlock()
-	if closed {
-		return
+	if t.sh != nil {
+		t.sh.mu.Lock()
+		t.sh.serving = true
+		t.sh.mu.Unlock()
 	}
-	v := t.keep.Take(t.key)
-	parked, ok := v.(*clientSession)
-	if !ok {
-		if v != nil {
-			v.Close()
-		}
-		return
-	}
-	if parked.dead() {
-		parked.close()
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
-	l, err := t.dial(ctx)
-	if err == nil && !l.resume {
-		l.close()
-		err = errors.New("the server no longer takes sessions up again")
-	}
-	if err == nil {
-		err = t.resume(parked, l)
-	}
-	if err != nil {
-		t.log.Info("the session could not be carried over to this way; what was open ends", "err", err)
-		parked.close()
-		return
-	}
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		parked.close()
-		return
-	}
-	old := t.cur
-	t.cur = parked
-	t.mu.Unlock()
-	parked.troubled.Store(false)
-	parked.d.setOnLost(func() { t.restore(parked) })
-	if old != nil {
-		old.close() // made to try this way; nothing of the user's is on it
-	}
-	t.log.Info("the session moved to this way; what was open goes on")
 }
 
 func (t *tunnel) discard(cs *clientSession) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.cur == cs {
-		t.cur.close()
-		t.cur = nil
+	if t.cs == cs {
+		t.dropLocked()
 	}
 }
 
@@ -520,7 +637,7 @@ type ServerConfig struct {
 	// differs between clients (KCP only).
 	MTUFor func(client net.Addr) int
 	Logger *slog.Logger
-	// Sessions, if set, keeps sessions that can move (noise.Resume), so
+	// Sessions, if set, keeps sessions that can move (noise.Ways), so
 	// that a client whose way is lost takes its session up again over
 	// another; one for every way the server has. Nil: none can move.
 	Sessions *Sessions
@@ -577,7 +694,7 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 	}
 	var offer noise.Features
 	if cfg.Sessions != nil {
-		offer = noise.Resume
+		offer = noise.Ways
 	}
 	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
@@ -586,7 +703,7 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 		}
 		return nil, err
 	}
-	return &Secured{conn: conn, pass: pass, user: user, resume: agreed&noise.Resume != 0}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: agreed&noise.Ways != 0}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

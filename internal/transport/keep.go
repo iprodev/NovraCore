@@ -6,104 +6,72 @@ import (
 	"context"
 	"io"
 	"sync"
-	"time"
 )
 
-// Keeper holds what a stage leaves behind when its chain is closed, for
-// a stage of the chain that takes over: a session to a server, parked
-// while the way that carried it is replaced by another. The engine keeps
-// one for as long as it is connected, and closes what is left in it when
-// it stops. A nil Keeper keeps nothing.
+// Keeper holds, for as long as the engine is connected, what the stages of
+// its chains have together: the session several chains to the same server
+// carry over their ways, and which outlives each of them. It closes what
+// it holds when the engine stops. A nil Keeper holds nothing.
 type Keeper struct {
 	mu     sync.Mutex
-	parked map[string]*parked
+	held   map[string]io.Closer
 	closed bool
 }
 
-type parked struct {
-	v     io.Closer
-	timer *time.Timer
-}
-
 // NewKeeper returns an empty keeper.
-func NewKeeper() *Keeper { return &Keeper{parked: map[string]*parked{}} }
+func NewKeeper() *Keeper { return &Keeper{held: map[string]io.Closer{}} }
 
-// Park keeps v under key for at most ttl, after which it is closed if no
-// one took it. Something already parked under key is closed: what is
-// parked is what the latest chain left. On a closed or nil keeper, v is
-// closed at once.
-func (k *Keeper) Park(key string, v io.Closer, ttl time.Duration) {
-	if k == nil {
-		v.Close()
-		return
-	}
-	k.mu.Lock()
-	if k.closed {
-		k.mu.Unlock()
-		v.Close()
-		return
-	}
-	old := k.parked[key]
-	p := &parked{v: v}
-	p.timer = time.AfterFunc(ttl, func() {
-		k.mu.Lock()
-		mine := k.parked[key] == p
-		if mine {
-			delete(k.parked, key)
-		}
-		k.mu.Unlock()
-		if mine {
-			v.Close()
-		}
-	})
-	k.parked[key] = p
-	k.mu.Unlock()
-	if old != nil {
-		old.timer.Stop()
-		old.v.Close()
-	}
-}
-
-// Take returns what is parked under key, and keeps it no longer; nil if
-// nothing is.
-func (k *Keeper) Take(key string) io.Closer {
-	if k == nil {
-		return nil
-	}
+// Get returns what is held under key, made by make if nothing is. On a
+// closed keeper, what make makes is closed at once (and still returned).
+func (k *Keeper) Get(key string, make func() io.Closer) io.Closer {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	p := k.parked[key]
-	if p == nil {
-		return nil
+	if v := k.held[key]; v != nil {
+		return v
 	}
-	delete(k.parked, key)
-	p.timer.Stop()
-	return p.v
+	v := make()
+	if k.closed {
+		v.Close()
+		return v
+	}
+	k.held[key] = v
+	return v
 }
 
-// Close closes everything parked, and whatever is parked later.
+// Close closes everything held, and whatever is made later.
 func (k *Keeper) Close() error {
 	if k == nil {
 		return nil
 	}
 	k.mu.Lock()
 	k.closed = true
-	all := k.parked
-	k.parked = nil
+	all := k.held
+	k.held = map[string]io.Closer{}
 	k.mu.Unlock()
-	for _, p := range all {
-		p.timer.Stop()
-		p.v.Close()
+	for _, v := range all {
+		v.Close()
 	}
 	return nil
 }
 
-// Inheritor is implemented by stages that can take over what a stage like
-// them left in the keeper. The engine calls Inherit on the stages of the
-// chain it has chosen, before it carries anything over it; from then on
-// the stage leaves its own behind when its chain is closed.
+// Inheritor is implemented by stages whose session outlives their chain.
+// The engine calls Inherit on the stages of the chain it has chosen,
+// before it carries anything over it: from then on, when the last chain
+// that carries the session is closed, the session waits a while for the
+// chain that takes over, instead of ending.
 type Inheritor interface {
 	Inherit(ctx context.Context)
+}
+
+// Standing is implemented by stages that carry a session other stages may
+// carry too: Standing reports whether the stage's own way is up. A chain
+// whose way is down while its session goes on over another's is replaced
+// by that other.
+type Standing interface {
+	Standing() bool
+	// Shares reports whether the stage's session is one other stages'
+	// ways can carry too.
+	Shares() bool
 }
 
 // Troubler is implemented by stages that can tell, before anything is

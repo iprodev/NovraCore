@@ -55,7 +55,11 @@ moving between many of the server's ports, its packets scrambled if asked.
 One link holds every way the server has, and the engine finds the one that
 works. **Phase 3** lets a session outlive its way: when the way under it is
 cut, the session is taken up again over the same way or another, and what
-was open on it — a download, a call, an SSH login — goes on.
+was open on it — a download, a call, an SSH login — goes on. **Phase 4**
+carries a session over several ways at once: in standby (the default) one
+more of the server's ways is kept up and takes over within a second or two
+when the first stops; split, the session's bytes go over several
+connections together, which helps where each connection is slowed.
 
 **Milestone M3 — exiting through Cloudflare WARP.** `novra warp register`
 creates a Cloudflare WARP device and gives a link that exits through WARP,

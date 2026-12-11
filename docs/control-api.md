@@ -105,6 +105,11 @@ engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
 (`mobile 432-11`).
 
+`extra` lists the other chains that carry the session beside `chain`, in
+the form of `chain`: with a Novra server, the engine keeps more of its ways
+up beside the one it chose (`settings.ways`), which take over at once in
+standby, or share the session's bytes when split.
+
 `others` lists the chains of the profiles the routing rules send
 destinations through (`"outbound"`), other than the connected one:
 `{profile, name, state, chain, error}`, where `state` is `idle` until

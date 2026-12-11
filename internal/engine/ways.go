@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// Several ways at once. A Novra server's session can be carried by several
+// of its ways together (the session package): the chains of the profile
+// that reach the same server for the same user share one session, each
+// adding its way to it. While connected, the engine keeps, beside the
+// chain it chose, as many more of those chains as settings.ways asks: in
+// standby they keep their ways up and take the session's bytes the moment
+// the chosen way stops; split, the bytes go over all of them. When the
+// chosen chain's own way is down while another's carries the session,
+// that other takes its place.
+
+// How the ways are kept, and how soon things are done about them.
+var (
+	waysEvery    = time.Second      // how often the ways are looked at
+	promoteAfter = 3 * time.Second  // the chosen way down this long: another takes its place
+	extraDown    = 10 * time.Second // another way down this long is let go
+	extraRest    = 30 * time.Second // a way that could not be added is not tried again for this long
+)
+
+// errNotShared is why a chain cannot carry the session of another.
+var errNotShared = errors.New("engine: this chain's session cannot be carried by several ways")
+
+// extra is a chain kept beside the chosen one, carrying its session.
+type extra struct {
+	ch    *chain.Chain
+	index int
+	down  time.Time // when its way went down; zero while up
+}
+
+// keepWays keeps the other ways of the session for as long as the engine
+// is connected, and lets them go when it is not.
+func (e *Engine) keepWays(s *session) {
+	defer s.work.Done()
+	tick := time.NewTicker(waysEvery)
+	defer tick.Stop()
+	var (
+		extras      []*extra
+		resting     = map[int]time.Time{}
+		chosenDown  time.Time
+		shown       []string
+		lastPromote time.Time
+	)
+	letGo := func(x *extra, why string) {
+		e.log.Info("another way no longer carries the session", "chain", x.ch.String(), "why", why)
+		x.ch.Close()
+		extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
+	}
+	defer func() {
+		for _, x := range extras {
+			x.ch.Close()
+		}
+		e.showExtras(nil)
+	}()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-tick.C:
+		}
+		look := make(chan lookReply, 1)
+		if err := e.send(s.ctx, command{look: look}); err != nil {
+			return
+		}
+		at := <-look
+		if at.err != nil || at.gen != s.gen {
+			// Connecting again: the ways kept carry the session in
+			// the meantime, and the chain chosen next takes it up.
+			chosenDown = time.Time{}
+			continue
+		}
+		chosen := e.out.active()
+		if chosen == nil {
+			continue
+		}
+		ways := at.settings.Ways
+		want := ways.Count() - 1
+		peer := at.profile.Chains[at.index].Peer()
+		if peer == "" || !shares(chosen) {
+			want = 0
+		}
+		now := time.Now()
+
+		// The ways kept: those down too long, of another server, or more
+		// than wanted, go.
+		for _, x := range slices.Clone(extras) {
+			switch {
+			case x.index >= len(at.profile.Chains) || at.profile.Chains[x.index].Peer() != peer:
+				letGo(x, "it reaches another server")
+			case standing(x.ch):
+				x.down = time.Time{}
+			case x.down.IsZero():
+				x.down = now
+			case now.Sub(x.down) >= extraDown:
+				letGo(x, "its way is down")
+				resting[x.index] = now
+			}
+		}
+		for len(extras) > want {
+			letGo(extras[len(extras)-1], "fewer ways are asked for")
+		}
+
+		// The chosen way down while another carries the session: that
+		// other takes its place.
+		switch {
+		case standing(chosen):
+			chosenDown = time.Time{}
+		case chosenDown.IsZero():
+			chosenDown = now
+		case now.Sub(chosenDown) >= promoteAfter && now.Sub(lastPromote) >= promoteAfter:
+			for _, x := range extras {
+				if !standing(x.ch) {
+					continue
+				}
+				if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "its way is down; another way carries the session"}); err == nil {
+					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
+					resting[at.index] = now
+					chosenDown, lastPromote = time.Time{}, now
+				}
+				break
+			}
+		}
+
+		// More ways, if more are asked for.
+		for len(extras) < want {
+			i := e.nextWay(at, ways.Kind(), extras, resting, now)
+			if i < 0 {
+				break
+			}
+			x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
+			if err != nil {
+				e.log.Debug("another way could not carry the session", "chain", i, "err", err)
+				resting[i] = now
+				continue
+			}
+			e.log.Info("another way carries the session too", "chain", x.ch.String(), "mode", ways.Kind())
+			extras = append(extras, x)
+		}
+
+		names := make([]string, 0, len(extras))
+		for _, x := range extras {
+			names = append(names, x.ch.String())
+		}
+		if !slices.Equal(names, shown) {
+			shown = names
+			e.showExtras(names)
+		}
+	}
+}
+
+// nextWay is the chain to add next, -1 for none: in standby the profile's
+// other ways to the same server first, then the chosen way's own again;
+// split, the chosen way's own first. Ways resting, off, or of another
+// server are left out; only the chosen way is taken twice.
+func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map[int]time.Time, now time.Time) int {
+	peer := at.profile.Chains[at.index].Peer()
+	usable := func(i int) bool {
+		c := at.profile.Chains[i]
+		if c.Off || c.Peer() != peer {
+			return false
+		}
+		if t, ok := resting[i]; ok && now.Sub(t) < extraRest {
+			return false
+		}
+		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
+	}
+	var order []int
+	if mode == config.WaysSplit {
+		order = append(order, at.index)
+	}
+	for i := range at.profile.Chains {
+		if i != at.index {
+			order = append(order, i)
+		}
+	}
+	if mode != config.WaysSplit {
+		order = append(order, at.index)
+	}
+	for _, i := range order {
+		if usable(i) {
+			return i
+		}
+	}
+	return -1
+}
+
+// addWay builds chain i to carry the session too: its session stage finds
+// the session the chosen chain shares and adds its own way to it.
+func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, buildTimeout)
+	defer cancel()
+	c := e.resolversFor(ctx, s, i, e.Status().Network)
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split}
+	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
+	if err != nil {
+		return nil, err
+	}
+	if !shares(ch) || !standing(ch) {
+		ch.Close()
+		return nil, errNotShared
+	}
+	inherit(ctx, ch)
+	return &extra{ch: ch, index: i}, nil
+}
+
+// standing reports whether a chain's own way is up, as far as its stages
+// can tell.
+func standing(ch *chain.Chain) bool {
+	for _, st := range ch.Stages() {
+		if s, ok := st.(transport.Standing); ok && !s.Standing() {
+			return false
+		}
+	}
+	return true
+}
+
+// shares reports whether a chain's session can be carried by other ways.
+func shares(ch *chain.Chain) bool {
+	for _, st := range ch.Stages() {
+		if s, ok := st.(transport.Standing); ok && s.Shares() {
+			return true
+		}
+	}
+	return false
+}
+
+// showExtras puts the other ways in the status.
+func (e *Engine) showExtras(names []string) {
+	e.mu.Lock()
+	e.status.Extra = names
+	e.mu.Unlock()
+	e.hub.publishState(e.Status())
+}
+
+// active is the chain dials go through, nil while there is none.
+func (o *outbound) active() *chain.Chain {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.chain
+}

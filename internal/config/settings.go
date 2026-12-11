@@ -43,8 +43,52 @@ type Settings struct {
 	// Discovery is the search for resolvers that carry a chain's DNS
 	// tunnel when none of its own reaches the tunnel's server.
 	Discovery DiscoverySettings `json:"discovery"`
+	// Ways is how many of a Novra server's ways carry a session at once,
+	// and how.
+	Ways WaysSettings `json:"ways,omitzero"`
 	// Experimental is what is being tried out, each off unless set.
 	Experimental ExperimentalSettings `json:"experimental,omitzero"`
+}
+
+// WaysSettings say how a session with a Novra server is carried when its
+// server can carry it over several ways at once.
+type WaysSettings struct {
+	// Mode: "standby" (the default): the session's bytes go on its best
+	// way, the others kept up and taking over at once when it stops;
+	// "split": they go on all its ways; "one": one way at a time.
+	Mode string `json:"mode,omitempty"`
+	// Most is how many ways carry a session at once, 2 to MaxWays;
+	// 0 is 2. With "one" it is 1.
+	Most int `json:"most,omitempty"`
+}
+
+// The modes of WaysSettings.
+const (
+	WaysStandby = "standby"
+	WaysSplit   = "split"
+	WaysOne     = "one"
+)
+
+// MaxWays is the most ways.most may be.
+const MaxWays = 4
+
+// Kind is the mode, the default spelled out.
+func (w WaysSettings) Kind() string {
+	if w.Mode == "" {
+		return WaysStandby
+	}
+	return w.Mode
+}
+
+// Count is how many ways carry a session at once.
+func (w WaysSettings) Count() int {
+	switch {
+	case w.Kind() == WaysOne:
+		return 1
+	case w.Most == 0:
+		return 2
+	}
+	return w.Most
 }
 
 // ExperimentalSettings are what is being tried out.
@@ -229,6 +273,14 @@ func (s *Settings) Validate() error {
 	}
 	if s.Discovery.Enabled && len(s.Discovery.Lists) == 0 {
 		return bad("discovery.lists: a search needs a list to take resolvers from")
+	}
+	switch s.Ways.Mode {
+	case "", WaysStandby, WaysSplit, WaysOne:
+	default:
+		return bad("ways.mode: %q: want standby, split or one", s.Ways.Mode)
+	}
+	if n := s.Ways.Most; n != 0 && (n < 2 || n > MaxWays) {
+		return bad("ways.most: want 2 to %d", MaxWays)
 	}
 	if n := s.Experimental.MASQUEConnections; n < 0 || n > MaxMASQUEConnections {
 		return bad("experimental.masque_connections: want 0 to %d", MaxMASQUEConnections)

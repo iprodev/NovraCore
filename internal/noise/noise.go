@@ -61,9 +61,14 @@ type Features byte
 
 // Features.
 const (
-	// Resume: the session outlives the connection that carries it, and
-	// is taken up again over another (see the session package).
+	// Resume was the first version of sessions that outlive their way,
+	// with one way at a time (core v0.32.0). It is no longer offered or
+	// taken: those ends speak plain sessions with these.
 	Resume Features = 1 << 0
+	// Ways: the session outlives the connection that carries it, is taken
+	// up again over another, and can be carried by several at once (see
+	// the session package).
+	Ways Features = 1 << 1
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in

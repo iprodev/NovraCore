@@ -121,12 +121,12 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	log := cfg.logger()
 	late := time.AfterFunc(handshakeTimeout, func() { sec.conn.Close() })
 	h, err := readHello(sec.conn)
-	for tries := 0; err == nil && h.resume; tries++ {
+	for tries := 0; err == nil && h.join; tries++ {
 		var name sessionName
 		copy(name.user[:], sec.user)
 		name.id = h.id
 		s := ss.find(name)
-		if s == nil {
+		if s == nil || s.d.isClosed() {
 			// Not known, or no longer: the client starts anew, over
 			// the same connection.
 			if tries > 0 {
@@ -138,26 +138,22 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 			}
 			continue
 		}
-		received, perr := s.d.prepare()
-		if perr != nil {
-			err = perr
-			break
-		}
-		if err = writeWelcome(sec.conn, welcomeResumed, received); err != nil {
+		if err = writeWelcome(sec.conn, welcomeJoined, s.d.hasReceived()); err != nil {
 			break
 		}
 		late.Stop()
 		// The session runs under its own pass; this connection's is
 		// let go, so that the user has one session and not two.
 		sec.release()
-		c, aerr := s.d.attach(passed(sec.conn, s.pass), h.received)
+		s.d.setSplit(h.split)
+		w, aerr := s.d.attach(passed(sec.conn, s.pass), h.received, nil)
 		if aerr != nil {
-			log.Debug("session not taken up again", "err", aerr)
+			log.Debug("this way does not carry the session", "err", aerr)
 			s.d.closeWith(aerr, true)
 			return
 		}
-		log.Debug("session taken up again")
-		<-c.done
+		log.Debug("a way carries the session too")
+		<-w.done
 		return
 	}
 	if err != nil {
@@ -174,6 +170,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	pass := sec.pass
 	sec.pass = nil
 	s := &serverSession{name: name, d: newDurable(serverDurable, log), pass: pass}
+	s.d.split = h.split
 	if err := writeWelcome(sec.conn, welcomeNew, 0); err != nil {
 		late.Stop()
 		sec.Close()
@@ -185,7 +182,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	late.Stop()
 	s.d.onClosed = func() { ss.remove(s) }
 	ss.add(s)
-	c, err := s.d.attach(passed(sec.conn, pass), 0)
+	w, err := s.d.attach(passed(sec.conn, pass), 0, nil)
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
@@ -204,5 +201,5 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 			pass.Done()
 		}
 	}()
-	<-c.done
+	<-w.done
 }

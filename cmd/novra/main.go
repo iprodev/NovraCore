@@ -83,8 +83,12 @@ const usage = `usage:
                                     discovery.enabled false (no search for
                                     resolvers when a chain's own do not
                                     reach its server), discovery.lists
-                                    system,iran. They take effect with the
-                                    next connection.
+                                    system,iran, ways.mode split (a Novra
+                                    server's session over several of its
+                                    ways at once; standby, the default,
+                                    keeps one more up to take over; one,
+                                    a way at a time), ways.most 3. They
+                                    take effect with the next connection.
   novra route [-udp] [-protocol tls|http|quic|bittorrent] <host[:port]>...
                                     what the routing rules of the settings
                                     make of destinations: tunnel, direct or

@@ -116,6 +116,9 @@ type Status struct {
 	Name    string `json:"name,omitempty"`
 	// Chain lists the stages of the active chain, from the top down.
 	Chain string `json:"chain,omitempty"`
+	// Extra lists the other chains that carry the session beside Chain
+	// (several ways at once), each as Chain does.
+	Extra []string `json:"extra,omitempty"`
 	// Trying lists the chains being tried while the engine connects or
 	// reconnects, each as Chain does, in the profile's order: chains
 	// that do not get in each other's way are tried side by side.
@@ -552,6 +555,8 @@ func (e *Engine) Run(ctx context.Context) {
 				keep := transport.NewKeeper()
 				s.keep = keep
 				context.AfterFunc(s.ctx, func() { keep.Close() })
+				s.work.Add(1)
+				go e.keepWays(s)
 				if err := e.listen(s); err != nil {
 					s.cancel()
 					s = nil
@@ -587,6 +592,9 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 				old := e.out.set(sw.chain)
 				s.chain, s.since = sw.chain, time.Now()
+				if sw.why != "" {
+					s.index = sw.to
+				}
 				if old != nil {
 					old.Close()
 				}
@@ -598,7 +606,11 @@ func (e *Engine) Run(ctx context.Context) {
 				e.status.Chain = sw.chain.String()
 				e.mu.Unlock()
 				e.hub.publishState(e.Status())
-				e.log.Info("moved to the faster way", "profile", s.profile.Name, "chain", sw.chain.String())
+				if sw.why != "" {
+					e.log.Info("moved to another way", "profile", s.profile.Name, "chain", sw.chain.String(), "why", sw.why)
+				} else {
+					e.log.Info("moved to the faster way", "profile", s.profile.Name, "chain", sw.chain.String())
+				}
 				c.reply <- nil
 
 			case c.disconnect:
@@ -819,7 +831,7 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 // the ones before when they have had their head start, or at once when
 // one fails.
 func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveUpAfter time.Duration) event {
-	env := transport.Env{Logger: e.log, Keep: s.keep}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
