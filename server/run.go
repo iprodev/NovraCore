@@ -17,7 +17,6 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/iprodev/novracore/certs"
-	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
@@ -42,16 +41,21 @@ type Server struct {
 	key    []byte
 	public []byte
 	book   *book
-	certs  map[int]*certificate // by inbound index
-	// sshKey is the host key of the SSH inbounds, if there are any.
+
+	// The certificates of the ways in, by what they are made from, and
+	// the host key of the SSH ways: made or read when first needed.
+	certMu sync.Mutex
+	certs  map[string]*certificate
 	sshKey ssh.Signer
 
 	mu   sync.Mutex
 	file *File
+	// live runs the ways in while Run runs.
+	live *ways
 	// exit is what is done with each stream, as the file now says.
 	exit func(context.Context, net.Conn)
-	// started is the file as it was when the server started: inbounds
-	// and the key are read once.
+	// started is the file as it was when the server started: the key,
+	// the API and the state file are read once.
 	started *File
 	// version is the program's, for the status; since, when it ran.
 	version string
@@ -88,26 +92,7 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	if err := s.book.load(f.statePath(s.dir)); err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
-	s.certs = map[int]*certificate{}
-	for i, in := range f.Inbounds {
-		if in.Disabled || !in.hasCertificate() {
-			continue
-		}
-		c, err := loadCertificate(in, s.dir, filepath.Dir(f.statePath(s.dir)))
-		if err != nil {
-			return nil, fmt.Errorf("inbounds[%d]: certificate: %w", i, err)
-		}
-		s.certs[i] = c
-	}
-	for _, in := range f.Inbounds {
-		if !in.Disabled && in.Type == InboundSSH && s.sshKey == nil {
-			key, err := sshHostKey(s.dir)
-			if err != nil {
-				return nil, fmt.Errorf("the SSH host key: %w", err)
-			}
-			s.sshKey = key
-		}
-	}
+	s.certs = map[string]*certificate{}
 	s.file, s.started = f, f
 	if s.exit, err = s.exitFor(f); err != nil {
 		return nil, err
@@ -154,9 +139,9 @@ func (s *Server) handle(ctx context.Context, stream net.Conn) {
 	exit(ctx, stream)
 }
 
-// Reload reads the configuration file again. Users, the keyless clients
-// and the exit take effect at once; the key and the inbounds only when
-// the server is started again, and it says so.
+// Reload reads the configuration file again. Users, the keyless clients,
+// the exit and the ways in take effect at once; the key, the API and the
+// state file only when the server is started again, and it says so.
 func (s *Server) Reload() error {
 	f, err := ReadFile(s.path)
 	if err != nil {
@@ -178,16 +163,24 @@ func (s *Server) apply(f *File) error {
 	s.file = f
 	s.exit = exit
 	started := s.started
+	live := s.live
 	s.mu.Unlock()
-	if !sameInbounds(started, f) {
-		s.log.Warn("the key, the inbounds or the API changed in the file: they take effect when the server is started again")
+	if live != nil {
+		// The ways in as the file has them now: those gone or changed
+		// stop, those new or changed start, the others go on.
+		live.apply(f)
+	}
+	if !sameStart(started, f) {
+		s.log.Warn("the key, the API or the state file changed in the file: they take effect when the server is started again")
 	}
 	return nil
 }
 
-func sameInbounds(a, b *File) bool {
-	x, _ := (&File{KeyFile: a.KeyFile, Inbounds: a.Inbounds, API: a.API, State: a.State}).Marshal()
-	y, _ := (&File{KeyFile: b.KeyFile, Inbounds: b.Inbounds, API: b.API, State: b.State}).Marshal()
+// sameStart reports whether a and b agree on what is read only when the
+// server starts.
+func sameStart(a, b *File) bool {
+	x, _ := (&File{KeyFile: a.KeyFile, API: a.API, State: a.State}).Marshal()
+	y, _ := (&File{KeyFile: b.KeyFile, API: b.API, State: b.State}).Marshal()
 	return string(x) == string(y)
 }
 
@@ -215,11 +208,13 @@ func (s *Server) change(edit func(f *File) error) (*File, error) {
 }
 
 // Run serves every inbound, and the management API, until ctx is
-// cancelled; then it writes what users have used and returns. It stops at
-// once if an inbound cannot listen.
+// cancelled; then it writes what users have used and returns. A way in
+// that cannot listen does not keep the others, or the API, from being
+// served: it is said, shown in the status, and tried again every
+// apiRetryEvery. The ways in change as the file does.
 func (s *Server) Run(ctx context.Context) error {
 	hostdns.Install()
-	f := s.started
+	f := s.File()
 	s.since = s.now()
 	// One keeper of sessions for every way in: a client whose way is
 	// lost takes its session up again over any of them.
@@ -235,93 +230,30 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		return err
 	}
+	live := &ways{s: s, ctx: ctx, cfg: cfg, by: map[string]*running{}}
+	s.mu.Lock()
+	s.live = live
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.live = nil
+		s.mu.Unlock()
+		live.stopAll()
+	}()
+	live.apply(f)
 	var starts []func() error
-	for i, in := range f.Inbounds {
-		if in.Disabled {
-			continue
+	starts = append(starts, func() error {
+		t := time.NewTicker(apiRetryEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-t.C:
+				live.retry()
+			}
 		}
-		switch in.Type {
-		case InboundDNS:
-			zone, _ := dnswire.ParseZone(in.Zone)
-			conn, err := net.ListenPacket("udp", in.listen())
-			if err != nil {
-				return fail(fmt.Errorf("dns inbound: %w", err))
-			}
-			opened = append(opened, conn)
-			ln, err := net.Listen("tcp", in.listen())
-			if err != nil {
-				return fail(fmt.Errorf("dns inbound: %w", err))
-			}
-			opened = append(opened, ln)
-			s.log.Info("serving DNS", "zone", zone.String(), "listen", conn.LocalAddr().String())
-			starts = append(starts, func() error { return serveDNS(ctx, zone, conn, ln, cfg, s.handle, s.log) })
-		case InboundTLS:
-			ln, err := listenTLS(in)
-			if err != nil {
-				return fail(err)
-			}
-			opened = append(opened, ln)
-			t := &tlsInbound{config: s.certs[i].config, session: cfg, handle: s.handle, decoy: in.Decoy, log: s.log.With("component", "tls")}
-			s.log.Info("serving TLS", "listen", ln.Addr().String(), "name", in.Name)
-			starts = append(starts, func() error { return t.serve(ctx, ln) })
-		case InboundReality:
-			ln, err := net.Listen("tcp", in.listen())
-			if err != nil {
-				return fail(fmt.Errorf("reality inbound: %w", err))
-			}
-			opened = append(opened, ln)
-			r, err := newRealityInbound(in, s.key, cfg, s.handle, s.log.With("component", "reality"))
-			if err != nil {
-				return fail(err)
-			}
-			s.log.Info("serving reality", "listen", ln.Addr().String(), "target", in.Target, "names", in.realityNames())
-			starts = append(starts, func() error { return r.serve(ctx, ln) })
-		case InboundCDN:
-			ln, err := net.Listen("tcp", in.listen())
-			if err != nil {
-				return fail(fmt.Errorf("cdn inbound: %w", err))
-			}
-			opened = append(opened, ln)
-			c := &cdnInbound{path: in.Path, decoy: in.Decoy, session: cfg, handle: s.handle, log: s.log.With("component", "cdn")}
-			if cert := s.certs[i]; cert != nil {
-				c.tls = cert.config
-			}
-			s.log.Info("serving CDN", "listen", ln.Addr().String(), "host", in.Host, "tls", c.tls != nil)
-			starts = append(starts, func() error { return c.serve(ctx, ln) })
-		case InboundXHTTP:
-			ln, err := net.Listen("tcp", in.listen())
-			if err != nil {
-				return fail(fmt.Errorf("xhttp inbound: %w", err))
-			}
-			opened = append(opened, ln)
-			x := &xhttpInbound{path: in.Path, decoy: in.Decoy, session: cfg, handle: s.handle, log: s.log.With("component", "xhttp")}
-			if cert := s.certs[i]; cert != nil {
-				x.tls = cert.config
-			}
-			s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "host", in.Host, "tls", x.tls != nil)
-			starts = append(starts, func() error { return x.serve(ctx, ln) })
-		case InboundSSH:
-			ln, err := net.Listen("tcp", in.listen())
-			if err != nil {
-				return fail(fmt.Errorf("ssh inbound: %w", err))
-			}
-			opened = append(opened, ln)
-			x := newSSHInbound(in, s.sshKey, cfg, s.handle, s.log.With("component", "ssh"))
-			s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(s.sshKey.PublicKey()))
-			starts = append(starts, func() error { return x.serve(ctx, ln) })
-		case InboundQUIC:
-			socks, err := listenQUIC(ctx, in)
-			if err != nil {
-				return fail(fmt.Errorf("quic inbound: %w", err))
-			}
-			opened = append(opened, socks)
-			tlsConf := s.certs[i].config.Clone()
-			tlsConf.NextProtos, tlsConf.MinVersion = []string{"h3"}, tls.VersionTLS13
-			q := &quicInbound{tls: tlsConf, obfs: in.Obfs, session: cfg, handle: s.handle, log: s.log.With("component", "quic")}
-			s.log.Info("serving QUIC", "listen", socks.LocalAddr().String(), "ports", in.Ports, "obfs", in.Obfs != "")
-			starts = append(starts, func() error { return q.serve(ctx, socks) })
-		}
-	}
+	})
 	if f.API != nil {
 		var apiTLS *tls.Config
 		over := "HTTP"

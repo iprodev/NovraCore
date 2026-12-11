@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	mrand "math/rand/v2"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Ways in are added, moved, turned on and off and taken away here: for
+// the management API, and for a program that changes a server's file
+// while the server is not running.
+
+// WaySpec is a way in to add: its type, and what of it the operator
+// chooses; the rest is chosen for them.
+type WaySpec struct {
+	Type string `json:"type"`
+	// Port is where it listens; a free one of those usual for its type
+	// if not given.
+	Port int `json:"port,omitempty"`
+	// Target is the real site of a reality way, host or host:port.
+	Target string `json:"target,omitempty"`
+	// SSHUser is who clients of an SSH way sign in as ("ubuntu" if not
+	// given).
+	SSHUser string `json:"ssh_user,omitempty"`
+	// Host is the name a CDN serves the server under: for a CDN way, and
+	// for an XHTTP way that is reached through a CDN.
+	Host string `json:"host,omitempty"`
+	// Zone, Resolvers and Record are a DNS way's.
+	Zone      string   `json:"zone,omitempty"`
+	Resolvers []string `json:"resolvers,omitempty"`
+	Record    string   `json:"record,omitempty"`
+	// Ports are more UDP ports a QUIC way listens on ("first-last"), and
+	// Obfs has its packets scrambled.
+	Ports string `json:"ports,omitempty"`
+	Obfs  bool   `json:"obfs,omitempty"`
+}
+
+// WayTypes are the types of ways in, in the order they are offered.
+var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundSSH, InboundCDN, InboundDNS}
+
+// The ports each type of way is put on, if free, before one at random.
+var usualPorts = map[string][]int{
+	InboundTLS:     {443, 8443, 2096, 2087},
+	InboundReality: {443, 8443, 2087},
+	InboundXHTTP:   {2053, 2083, 8443, 2096},
+	InboundQUIC:    {443, 8443, 2053},
+	InboundSSH:     {2222, 22222, 2022},
+	// The ports a CDN such as Cloudflare speaks plain HTTP to.
+	InboundCDN: {80, 8080, 8880, 2052, 2082, 2086, 2095},
+}
+
+// Host is where clients reach this machine: the file's address, or else
+// where its ways say; "" if nothing says.
+func (f *File) Host() string {
+	if f.Address != "" {
+		return strings.Trim(f.Address, "[]")
+	}
+	for _, in := range f.Inbounds {
+		if in.Name != "" && !in.viaCDN() && in.Type != InboundDNS {
+			return in.Name
+		}
+	}
+	for _, in := range f.Inbounds {
+		if in.Address == "" || in.viaCDN() {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(in.Address); err == nil {
+			if host != "" {
+				return host
+			}
+		} else {
+			return strings.Trim(in.Address, "[]")
+		}
+	}
+	return ""
+}
+
+// serverNameFor is the name a new way's handshake asks for: that of the
+// server's other ways, or its address where that is a name.
+func (f *File) serverNameFor() string {
+	for _, in := range f.Inbounds {
+		if in.Name != "" && !in.viaCDN() && (in.Type == InboundTLS || in.Type == InboundQUIC || in.Type == InboundXHTTP) {
+			return in.Name
+		}
+	}
+	if h := f.Host(); h != "" && net.ParseIP(h) == nil {
+		return h
+	}
+	return ""
+}
+
+// certificateFor gives a new way the certificate of the server's other
+// ways, where they have one from files or from Let's Encrypt for the
+// same name; a certificate of the server's own otherwise.
+func (f *File) certificateFor(in *Inbound) {
+	for _, o := range f.Inbounds {
+		switch o.Certificate {
+		case "", CertSelf:
+			continue
+		case CertACME:
+			if o.Name == "" || o.Name != in.Name {
+				continue
+			}
+		}
+		if !o.hasCertificate() {
+			continue
+		}
+		in.Certificate, in.CertificateKey = o.Certificate, o.CertificateKey
+		return
+	}
+}
+
+// PortFree reports whether a port, as "host:port", can be listened on
+// over network ("tcp" or "udp") on this machine.
+func PortFree(network, address string) bool {
+	if network == "udp" {
+		c, err := net.ListenPacket("udp", address)
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	}
+	ln, err := net.Listen("tcp", address)
+	if err != nil {
+		return false
+	}
+	ln.Close()
+	return true
+}
+
+// FreePort is the first of ports that is free on this machine over
+// network, or one at random above 20000; 0 if none is found.
+func FreePort(network string, ports ...int) int {
+	return freePortBut(network, nil, ports...)
+}
+
+func freePortBut(network string, taken map[string]bool, ports ...int) int {
+	ok := func(p int) bool {
+		return !taken[network+" "+strconv.Itoa(p)] && PortFree(network, ":"+strconv.Itoa(p))
+	}
+	for _, p := range ports {
+		if p > 0 && ok(p) {
+			return p
+		}
+	}
+	for range 200 {
+		if p := 20000 + mrand.IntN(40000); ok(p) {
+			return p
+		}
+	}
+	return 0
+}
+
+// portsOf are the ports f's ways, on or off, listen on, as "network
+// port".
+func (f *File) portsOf() map[string]bool {
+	taken := map[string]bool{}
+	for _, in := range f.Inbounds {
+		for _, s := range in.sockets() {
+			network, addr, _ := strings.Cut(s, " ")
+			if _, p, err := net.SplitHostPort(addr); err == nil {
+				taken[network+" "+p] = true
+			}
+		}
+	}
+	return taken
+}
+
+// network is what a way listens over.
+func (in Inbound) network() string {
+	if in.Type == InboundQUIC {
+		return "udp"
+	}
+	return "tcp"
+}
+
+// NewWay is a way in as spec asks for, on a free port, reached where the
+// server's other ways are, or at its address. It is not yet in f.
+func NewWay(f *File, spec WaySpec) (Inbound, error) {
+	kind := strings.ToLower(strings.TrimSpace(spec.Type))
+	if !slices.Contains(WayTypes, kind) {
+		return Inbound{}, badRequest("there is no way in of type %q (%s)", spec.Type, strings.Join(WayTypes, ", "))
+	}
+	if spec.Port < 0 || spec.Port > 65535 {
+		return Inbound{}, badRequest("%d is not a port", spec.Port)
+	}
+	host := f.Host()
+	needsHost := kind != InboundDNS && kind != InboundCDN && !(kind == InboundXHTTP && spec.Host != "")
+	if needsHost && host == "" {
+		return Inbound{}, badRequest("the file does not say where clients reach this machine: give it its address (address)")
+	}
+	taken := f.portsOf()
+	pick := func(network string) (int, error) {
+		if spec.Port != 0 {
+			if taken[network+" "+strconv.Itoa(spec.Port)] {
+				return 0, &apiError{http.StatusConflict, fmt.Sprintf("another way of the server is on %s port %d", strings.ToUpper(network), spec.Port), ErrConfig}
+			}
+			if !PortFree(network, ":"+strconv.Itoa(spec.Port)) {
+				return 0, &apiError{http.StatusConflict, fmt.Sprintf("%s port %d is taken on this machine", strings.ToUpper(network), spec.Port), ErrConfig}
+			}
+			return spec.Port, nil
+		}
+		ports := usualPorts[kind]
+		if kind == InboundXHTTP && spec.Host != "" {
+			ports = usualPorts[InboundCDN]
+		}
+		p := freePortBut(network, taken, ports...)
+		if p == 0 {
+			return 0, &apiError{http.StatusConflict, "no free port was found", ErrConfig}
+		}
+		return p, nil
+	}
+	at := func(p int) string { return net.JoinHostPort(host, strconv.Itoa(p)) }
+	name := f.serverNameFor()
+	var in Inbound
+	switch kind {
+	case InboundTLS:
+		p, err := pick("tcp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Name: name, Address: at(p)}
+	case InboundXHTTP:
+		p, err := pick("tcp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Path: "/" + randomHex(8)}
+		if spec.Host != "" {
+			in.Host = strings.TrimSpace(spec.Host)
+		} else {
+			in.Name, in.Address = name, at(p)
+		}
+	case InboundCDN:
+		if spec.Host == "" {
+			return Inbound{}, badRequest("a CDN way needs the name the CDN serves the server under (host)")
+		}
+		p, err := pick("tcp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Host: strings.TrimSpace(spec.Host), Path: "/" + randomHex(8)}
+	case InboundSSH:
+		p, err := pick("tcp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		user := spec.SSHUser
+		if user == "" {
+			user = "ubuntu"
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), User: user, Secret: randomHex(16)}
+	case InboundQUIC:
+		p, err := pick("udp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Name: name, Address: at(p), Ports: spec.Ports}
+		if spec.Obfs {
+			in.Obfs = randomHex(16)
+		}
+	case InboundReality:
+		target := strings.TrimSpace(spec.Target)
+		if target == "" {
+			return Inbound{}, badRequest("a reality way needs the real site (target), as www.example.org")
+		}
+		if _, _, err := net.SplitHostPort(target); err != nil {
+			target = net.JoinHostPort(target, "443")
+		}
+		p, err := pick("tcp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), Target: target}
+	case InboundDNS:
+		if spec.Zone == "" {
+			return Inbound{}, badRequest("a DNS way needs its zone, the name whose queries come to this machine")
+		}
+		if spec.Port != 0 && spec.Port != 53 {
+			return Inbound{}, badRequest("the DNS way answers on port 53, where resolvers ask")
+		}
+		if taken["udp 53"] || !PortFree("udp", ":53") || !PortFree("tcp", ":53") {
+			return Inbound{}, &apiError{http.StatusConflict, "port 53 is taken on this machine (often by systemd-resolved)", ErrConfig}
+		}
+		in = Inbound{Type: kind, Zone: strings.TrimSpace(spec.Zone), Resolvers: spec.Resolvers, Record: spec.Record}
+	}
+	if in.Type == InboundQUIC && in.Ports != "" {
+		for _, s := range in.sockets()[1:] {
+			if taken[s] || !PortFree("udp", strings.TrimPrefix(s, "udp ")) {
+				return Inbound{}, &apiError{http.StatusConflict, fmt.Sprintf("%s is taken", strings.ToUpper(s)), ErrConfig}
+			}
+		}
+	}
+	if in.hasCertificate() {
+		f.certificateFor(&in)
+	}
+	if err := in.validate(); err != nil {
+		return Inbound{}, badRequest("%v", err)
+	}
+	return in, nil
+}
+
+// MovePort has a way listen on port, and its links say so where they
+// said the old one; it refuses a port something else has.
+func MovePort(f *File, in *Inbound, port int) error {
+	if port < 1 || port > 65535 {
+		return badRequest("%d is not a port", port)
+	}
+	host, old, err := net.SplitHostPort(in.listen())
+	if err != nil {
+		return err
+	}
+	if strconv.Itoa(port) == old {
+		return nil
+	}
+	if in.Type == InboundDNS {
+		return badRequest("the DNS way answers on port 53, where resolvers ask")
+	}
+	network := in.network()
+	for j := range f.Inbounds {
+		if &f.Inbounds[j] == in {
+			continue // the way itself
+		}
+		for _, s := range f.Inbounds[j].sockets() {
+			net_, addr, _ := strings.Cut(s, " ")
+			if _, p, err := net.SplitHostPort(addr); err == nil && net_ == network && p == strconv.Itoa(port) {
+				return &apiError{http.StatusConflict, fmt.Sprintf("another way of the server is on %s port %d", strings.ToUpper(network), port), ErrConfig}
+			}
+		}
+	}
+	if !PortFree(network, net.JoinHostPort(host, strconv.Itoa(port))) {
+		return &apiError{http.StatusConflict, fmt.Sprintf("%s port %d is taken on this machine", strings.ToUpper(network), port), ErrConfig}
+	}
+	in.Listen = net.JoinHostPort(host, strconv.Itoa(port))
+	if in.Address != "" && !in.viaCDN() {
+		if h, p, err := net.SplitHostPort(in.Address); err == nil && p == old {
+			in.Address = net.JoinHostPort(h, strconv.Itoa(port))
+		}
+	}
+	return nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// WayView is a way in, as the API shows it: no secrets.
+type WayView struct {
+	// N is its number, from 1, as the API and links take them.
+	N      int    `json:"n"`
+	Type   string `json:"type"`
+	Listen string `json:"listen"`
+	// Sockets are what it listens on, as "network address".
+	Sockets []string `json:"sockets"`
+	Port    int      `json:"port"`
+	// Reach is where clients reach it.
+	Reach string `json:"reach,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Zone  string `json:"zone,omitempty"`
+	Host  string `json:"host,omitempty"`
+	// Target is a reality way's real site.
+	Target   string `json:"target,omitempty"`
+	Disabled bool   `json:"disabled"`
+	// State is "serving", "failed" (Error says why) or "off"; "" where the
+	// server is not running.
+	State string `json:"state,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// reach is where clients reach a way, as people read it.
+func (in Inbound) reach() string {
+	switch {
+	case in.Type == InboundDNS:
+		return in.Zone
+	case in.viaCDN():
+		return in.Host
+	}
+	if a, err := in.address(); err == nil {
+		return a.String()
+	}
+	return ""
+}
+
+// wayView shows the way at index i of f.
+func (s *Server) wayView(f *File, i int) WayView {
+	in := f.Inbounds[i]
+	v := WayView{N: i + 1, Type: in.Type, Listen: in.listen(), Sockets: in.sockets(), Reach: in.reach(),
+		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled}
+	if _, p, err := net.SplitHostPort(in.listen()); err == nil {
+		v.Port, _ = strconv.Atoi(p)
+	}
+	v.State, v.Error = s.wayState(in)
+	return v
+}
+
+// Ways returns the server's ways in, with how each fares.
+func (s *Server) Ways() []WayView {
+	f := s.File()
+	views := make([]WayView, 0, len(f.Inbounds))
+	for i := range f.Inbounds {
+		views = append(views, s.wayView(f, i))
+	}
+	return views
+}
+
+// ErrNoWay is returned for a way that is not there.
+var ErrNoWay = errors.New("server: there is no such way in")
+
+func (s *Server) wayAt(f *File, n int) (int, error) {
+	if n < 1 || n > len(f.Inbounds) {
+		return 0, &apiError{http.StatusNotFound, fmt.Sprintf("there is no way %d", n), ErrNoWay}
+	}
+	return n - 1, nil
+}
+
+// failedToStart is the error of a way that the server could not start,
+// once the change that made it is undone.
+func (s *Server) failedToStart(in Inbound) error {
+	if state, why := s.wayState(in); state == "failed" {
+		return &apiError{http.StatusConflict, "the way could not start, and is left as it was: " + why, ErrConfig}
+	}
+	return nil
+}
+
+// AddWay adds a way in as spec asks for, writes the file and starts it;
+// one that cannot start is taken out again.
+func (s *Server) AddWay(spec WaySpec) (WayView, error) {
+	var added Inbound
+	f, err := s.change(func(f *File) error {
+		in, err := NewWay(f, spec)
+		if err != nil {
+			return err
+		}
+		added = in
+		f.Inbounds = append(f.Inbounds, in)
+		return nil
+	})
+	if err != nil {
+		return WayView{}, err
+	}
+	if err := s.failedToStart(added); err != nil {
+		s.change(func(f *File) error {
+			if i := slices.IndexFunc(f.Inbounds, func(o Inbound) bool { return wayKey(o) == wayKey(added) }); i >= 0 {
+				f.Inbounds = slices.Delete(f.Inbounds, i, i+1)
+			}
+			return nil
+		})
+		return WayView{}, err
+	}
+	s.log.Info("way in added", "way", added.Type, "listen", added.listen())
+	return s.wayView(f, len(f.Inbounds)-1), nil
+}
+
+// ChangeWayRequest changes a way in; what is left out stays as it is.
+type ChangeWayRequest struct {
+	Port     int   `json:"port,omitempty"`
+	Disabled *bool `json:"disabled,omitempty"`
+}
+
+// ChangeWay changes way n (from 1), writes the file and starts the way
+// as it is now; a change it cannot start with is undone.
+func (s *Server) ChangeWay(n int, req ChangeWayRequest) (WayView, error) {
+	var before, after Inbound
+	f, err := s.change(func(f *File) error {
+		i, err := s.wayAt(f, n)
+		if err != nil {
+			return err
+		}
+		in := &f.Inbounds[i]
+		before = *in
+		if req.Port != 0 {
+			if err := MovePort(f, in, req.Port); err != nil {
+				return err
+			}
+		}
+		if req.Disabled != nil {
+			in.Disabled = *req.Disabled
+		}
+		after = *in
+		return nil
+	})
+	if err != nil {
+		return WayView{}, err
+	}
+	if err := s.failedToStart(after); err != nil {
+		s.change(func(f *File) error {
+			if i := n - 1; i < len(f.Inbounds) && wayKey(f.Inbounds[i]) == wayKey(after) {
+				f.Inbounds[i] = before
+			}
+			return nil
+		})
+		return WayView{}, err
+	}
+	s.log.Info("way in changed", "way", after.Type, "listen", after.listen(), "off", after.Disabled)
+	return s.wayView(f, n-1), nil
+}
+
+// DeleteWay takes way n (from 1) away, writes the file and stops it.
+func (s *Server) DeleteWay(n int) error {
+	var gone Inbound
+	_, err := s.change(func(f *File) error {
+		i, err := s.wayAt(f, n)
+		if err != nil {
+			return err
+		}
+		gone = f.Inbounds[i]
+		f.Inbounds = slices.Delete(f.Inbounds, i, i+1)
+		return nil
+	})
+	if err == nil {
+		s.log.Info("way in removed", "way", gone.Type, "listen", gone.listen())
+	}
+	return err
+}
+
+// wayNumber is the {n} of a request.
+func wayNumber(r *http.Request) (int, error) {
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil {
+		return 0, &apiError{http.StatusNotFound, fmt.Sprintf("there is no way %q", r.PathValue("n")), ErrNoWay}
+	}
+	return n, nil
+}
+
+// SetAddress sets where clients reach the machine, and writes the file.
+// The ways there are keep the addresses they have.
+func (s *Server) SetAddress(address string) error {
+	address = strings.TrimSpace(address)
+	_, err := s.change(func(f *File) error {
+		f.Address = address
+		return nil
+	})
+	return err
+}

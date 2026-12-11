@@ -25,6 +25,13 @@ import (
 //	PATCH  /api/users/{name}        change a user (ChangeUserRequest)
 //	DELETE /api/users/{name}        remove a user
 //	GET    /api/users/{name}/link   a user's link
+//	GET    /api/inbounds            the ways in, with how each fares (WayView)
+//	POST   /api/inbounds            add a way in (WaySpec), on a free port; it starts at once
+//	PATCH  /api/inbounds/{n}        move way n to another port, or turn it off or on (ChangeWayRequest)
+//	DELETE /api/inbounds/{n}        take way n away
+//	PUT    /api/address             set where clients reach the machine ({"address": …})
+//	GET    /api/routing             the routing
+//	PUT    /api/routing             set the routing
 //	POST   /api/reload              read the configuration file again
 //
 // A failure is {"error": "…"} with a status that says what kind.
@@ -59,14 +66,23 @@ type StatusView struct {
 	Down      int64         `json:"down"`
 	Keyless   *Usage        `json:"keyless,omitempty"`
 	Inbounds  []InboundView `json:"inbounds"`
+	// Address is where clients reach the machine, as far as the file
+	// says.
+	Address string `json:"address,omitempty"`
 }
 
-// InboundView is a way in, as the API shows it.
+// InboundView is a way in that is on, as the status shows it; Ways
+// shows them all, with more of each.
 type InboundView struct {
 	Type   string `json:"type"`
 	Listen string `json:"listen"`
 	Name   string `json:"name,omitempty"`
 	Zone   string `json:"zone,omitempty"`
+	// N is its number, from 1, as /api/inbounds takes them.
+	N int `json:"n,omitempty"`
+	// State is "serving" or "failed" (Error says why).
+	State string `json:"state,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // NewUserRequest adds a user. Days, if given, is how many days from now
@@ -127,6 +143,63 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("PATCH /api/users/{name}", s.apiChangeUser)
 	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
 	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
+	mux.HandleFunc("GET /api/inbounds", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Ways(), nil)
+	})
+	mux.HandleFunc("POST /api/inbounds", func(w http.ResponseWriter, r *http.Request) {
+		var req WaySpec
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		v, err := s.AddWay(req)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(v)
+	})
+	mux.HandleFunc("PATCH /api/inbounds/{n}", func(w http.ResponseWriter, r *http.Request) {
+		n, err := wayNumber(r)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var req ChangeWayRequest
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		v, err := s.ChangeWay(n, req)
+		reply(w, v, err)
+	})
+	mux.HandleFunc("DELETE /api/inbounds/{n}", func(w http.ResponseWriter, r *http.Request) {
+		n, err := wayNumber(r)
+		if err == nil {
+			err = s.DeleteWay(n)
+		}
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("PUT /api/address", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Address string `json:"address"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetAddress(req.Address); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.Status(), nil)
+	})
 	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Routing(), nil)
 	})
@@ -315,11 +388,13 @@ func (s *Server) Status() StatusView {
 			st.Keyless = &u
 		}
 	}
-	for _, in := range s.started.Inbounds {
+	for i, in := range f.Inbounds {
 		if !in.Disabled {
-			st.Inbounds = append(st.Inbounds, InboundView{Type: in.Type, Listen: in.listen(), Name: in.Name, Zone: in.Zone})
+			w := s.wayView(f, i)
+			st.Inbounds = append(st.Inbounds, InboundView{Type: in.Type, Listen: in.listen(), Name: in.Name, Zone: in.Zone, N: w.N, State: w.State, Error: w.Error})
 		}
 	}
+	st.Address = f.Host()
 	return st
 }
 
@@ -342,7 +417,7 @@ func (s *Server) User(name string) (UserView, error) {
 	}
 	v := s.view(u, s.book.usage())
 	link, err := s.UserLink(name)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrNoWay) {
 		return UserView{}, err
 	}
 	v.Link = link

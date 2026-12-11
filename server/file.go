@@ -46,6 +46,10 @@ type File struct {
 	// Routing says where destinations are reached from: all from the
 	// server's own network if not given.
 	Routing *Routing `json:"routing,omitempty"`
+	// Address is where clients reach this machine, its public address
+	// or name: where the ways added later are reached. The ways' own
+	// addresses say it if not given.
+	Address string `json:"address,omitempty"`
 	// Inbounds are the ways in, in the order links list them.
 	Inbounds []Inbound `json:"inbounds"`
 	Users    []User    `json:"users"`
@@ -504,8 +508,18 @@ func (f *File) Validate() error {
 			listening[key] = where
 		}
 	}
-	if active == 0 {
-		return bad("no inbound: a server needs at least one way in")
+	if active == 0 && f.API == nil {
+		// Without the API, a server with no way in serves nothing; with
+		// it, the ways are added through it.
+		return bad("no inbound: a server needs at least one way in, or the management API to add them through")
+	}
+	if f.Address != "" {
+		if _, _, err := net.SplitHostPort(f.Address); err == nil {
+			return bad("address: %q is a host, without a port", f.Address)
+		}
+		if strings.ContainsAny(f.Address, "/ \t@") {
+			return bad("address: %q is not an address or a name", f.Address)
+		}
 	}
 	names := map[string]bool{}
 	keys := map[string]string{}

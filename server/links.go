@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -338,9 +340,13 @@ func withForm(c config.Chain, form string) (config.Chain, error) {
 	return c, nil
 }
 
-// serverName is what a server is called in its links: its TLS name or
-// address, or its zone.
+// serverName is what a server is called in its links: its address,
+// where the file gives one, so that it stays the same as ways come and
+// go; else its TLS name or address, or its zone.
 func serverName(f *File) string {
+	if f.Address != "" {
+		return strings.Trim(f.Address, "[]")
+	}
 	for _, in := range f.Inbounds {
 		if in.Disabled {
 			continue
@@ -447,19 +453,20 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 	return p, p.Validate()
 }
 
-// pins are the pins of the server's TLS inbounds.
-func (s *Server) pins() map[int][]byte {
+// pins are the pins of the certificates of the server's ways in, and of
+// the host key of its SSH ways, by the ways' places in f.
+func (s *Server) pins(f *File) map[int][]byte {
 	p := map[int][]byte{}
-	for i, c := range s.certs {
-		if c.pin != nil {
-			p[i] = c.pin
-		}
-	}
-	if s.sshKey != nil {
-		pin, _ := hex.DecodeString(session.SSHHostKeyPin(s.sshKey.PublicKey()))
-		for i, in := range s.File().Inbounds {
-			if in.Type == InboundSSH {
-				p[i] = pin
+	for i, in := range f.Inbounds {
+		switch {
+		case in.Disabled:
+		case in.Type == InboundSSH:
+			if key, err := s.sshHostKey(); err == nil {
+				p[i], _ = hex.DecodeString(session.SSHHostKeyPin(key.PublicKey()))
+			}
+		case in.hasCertificate():
+			if c, err := s.certFor(in); err == nil && c.pin != nil {
+				p[i] = c.pin
 			}
 		}
 	}
@@ -473,17 +480,32 @@ func (s *Server) UserLink(name string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%w: there is no user %q", ErrConfig, name)
 	}
-	p, err := UserProfile(f, s.public, s.pins(), &u)
+	if !f.hasWays() {
+		return "", errNoWays
+	}
+	p, err := UserProfile(f, s.public, s.pins(f), &u)
 	if err != nil {
 		return "", err
 	}
 	return config.EncodeLink(p)
 }
 
+// errNoWays is why a server with no way in on gives no links.
+var errNoWays = &apiError{http.StatusConflict, "the server has no way in that is on: add one, and the users' links are made", ErrNoWay}
+
+// hasWays reports whether f has a way in that is on.
+func (f *File) hasWays() bool {
+	return slices.ContainsFunc(f.Inbounds, func(in Inbound) bool { return !in.Disabled })
+}
+
 // KeylessLink returns the link of clients without keys, for a server that
 // lets them in.
 func (s *Server) KeylessLink() (string, error) {
-	p, err := UserProfile(s.File(), s.public, s.pins(), nil)
+	f := s.File()
+	if !f.hasWays() {
+		return "", errNoWays
+	}
+	p, err := UserProfile(f, s.public, s.pins(f), nil)
 	if err != nil {
 		return "", err
 	}

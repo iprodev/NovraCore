@@ -60,9 +60,9 @@ func TestTheFileGoesAndComesBack(t *testing.T) {
 func TestWhatTheFileMayNotSay(t *testing.T) {
 	other, _ := NewUser("other")
 	bad := map[string]func(f *File){
-		"no inbound":      func(f *File) { f.Inbounds = nil },
-		"all off":         func(f *File) { f.Inbounds[0].Disabled, f.Inbounds[1].Disabled = true, true },
-		"unknown inbound": func(f *File) { f.Inbounds[0].Type = "vless" },
+		"no inbound, no api": func(f *File) { f.Inbounds, f.API = nil, nil },
+		"all off, no api":    func(f *File) { f.Inbounds[0].Disabled, f.Inbounds[1].Disabled, f.API = true, true, nil },
+		"unknown inbound":    func(f *File) { f.Inbounds[0].Type = "vless" },
 		"two on one port": func(f *File) {
 			f.Inbounds[1].Type, f.Inbounds[1].Zone, f.Inbounds[1].Resolvers, f.Inbounds[1].Listen, f.Inbounds[1].Name = InboundTLS, "", nil, ":443", "b.example.com"
 		},
@@ -166,7 +166,7 @@ func TestWrittenInOneStep(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Errorf("left behind: %v", entries)
 	}
-	f.Inbounds = nil
+	f.Users[0].Name = "a b"
 	if err := f.WriteFile(path); !errors.Is(err, ErrConfig) {
 		t.Errorf("an invalid file was written: %v", err)
 	}

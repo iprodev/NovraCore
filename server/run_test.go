@@ -296,7 +296,7 @@ func TestUsersOverEveryWay(t *testing.T) {
 
 	// A user the server does not know is not answered, over either way.
 	stranger, _ := NewUser("stranger")
-	sp, err := UserProfile(ts.File(), ts.PublicKey(), ts.pins(), &stranger)
+	sp, err := UserProfile(ts.File(), ts.PublicKey(), ts.pins(ts.File()), &stranger)
 	if err != nil {
 		t.Fatal(err)
 	}
