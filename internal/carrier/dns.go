@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/tlsfrag"
@@ -53,6 +54,10 @@ type dnsOptions struct {
 	// Cover, if present, adds cover traffic: ordinary lookups of common
 	// names at random intervals.
 	Cover *coverOptions `json:"cover"`
+	// Records are the record types resolvers start in, where the wire
+	// lets the carrier choose: by resolver as written, "txt", "aaaa" or
+	// "a" (what was found for them on this network before).
+	Records map[string]string `json:"records"`
 	// Fragment, Pins, CA and ECH are read by TLSOptions.
 	Fragment json.RawMessage   `json:"fragment"`
 	Pins     []string          `json:"pins"`
@@ -126,8 +131,10 @@ func TLSOptions(raw json.RawMessage) (Options, error) {
 
 // DNS is the DNS carrier stage.
 type DNS struct {
+	mu        sync.Mutex
 	resolvers []Endpoint
 	cfg       poolConfig
+	pools     map[*pool]bool // the links open now
 }
 
 func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -157,6 +164,21 @@ func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.Ra
 	d.cfg.options = tlsOptions
 	if opts.Fanout > 0 {
 		d.cfg.fanout = opts.Fanout
+	}
+	if len(opts.Records) > 0 {
+		d.cfg.records = map[string]string{}
+		for r, t := range opts.Records {
+			e, err := ParseResolver(r)
+			if err != nil {
+				return nil, fmt.Errorf("%w: records: %v", transport.ErrBadOptions, err)
+			}
+			switch t {
+			case "txt", "aaaa", "a":
+			default:
+				return nil, fmt.Errorf("%w: records: %q is not txt, aaaa or a", transport.ErrBadOptions, t)
+			}
+			d.cfg.records[e.String()] = t
+		}
 	}
 	if opts.TimeoutMS > 0 {
 		d.cfg.timeout = time.Duration(opts.TimeoutMS) * time.Millisecond
@@ -196,5 +218,59 @@ func (d *DNS) Close() error                       { return nil }
 // resolvers and accepts only the answers that match. Resolvers that stop
 // answering are set aside and probed again later.
 func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
-	return newPool(d.resolvers, d.cfg), nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	p := newPool(d.resolvers, d.cfg)
+	if d.pools == nil {
+		d.pools = map[*pool]bool{}
+	}
+	d.pools[p] = true
+	p.onClose = func() {
+		d.mu.Lock()
+		delete(d.pools, p)
+		d.mu.Unlock()
+	}
+	return p, nil
+}
+
+// Add takes more resolvers, in any form ParseResolver reads, into the
+// carrier and the links it has open, and returns those it did not have.
+func (d *DNS) Add(resolvers []string) ([]string, error) {
+	var es []Endpoint
+	for _, r := range resolvers {
+		e, err := ParseResolver(r)
+		if err != nil {
+			return nil, err
+		}
+		es = append(es, e)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	have := make(map[Endpoint]bool, len(d.resolvers))
+	for _, e := range d.resolvers {
+		have[e] = true
+	}
+	var added []string
+	for _, e := range es {
+		if !have[e] {
+			have[e] = true
+			d.resolvers = append(d.resolvers, e)
+			added = append(added, e.String())
+		}
+	}
+	for p := range d.pools {
+		p.add(es)
+	}
+	return added, nil
+}
+
+// Stats reports the health of the resolvers of the links open now.
+func (d *DNS) Stats() []ResolverStats {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []ResolverStats
+	for p := range d.pools {
+		out = append(out, p.Stats()...)
+	}
+	return out
 }

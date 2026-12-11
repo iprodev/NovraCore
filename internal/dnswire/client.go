@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/deadline"
@@ -28,7 +30,7 @@ const (
 	maxPollDelay  = 10 * time.Second
 
 	// pollBurst caps the immediate polls owed after receiving data.
-	pollBurst = 16
+	pollBurst = 64
 
 	// maxMessageSize is the largest DNS message read from the link.
 	maxMessageSize = 4096
@@ -44,6 +46,10 @@ type ClientConfig struct {
 	Stealth bool
 	// Record is the type of record answers come in; zero means TXT.
 	Record Record
+	// Auto lets a link that can (transport.RecordChooser) ask each
+	// resolver in the roomiest type it lets through; Record is then
+	// where it starts.
+	Auto   bool
 	Logger *slog.Logger
 }
 
@@ -53,6 +59,7 @@ type ClientConfig struct {
 type ClientConn struct {
 	cfg   ClientConfig
 	link  net.PacketConn
+	idMu  sync.Mutex
 	id    ClientID
 	shape shape
 	mtu   int
@@ -60,6 +67,16 @@ type ClientConn struct {
 	out  chan []byte
 	in   chan []byte
 	poll chan struct{}
+
+	// chooser is the link, where it chooses record types; heard is set
+	// once the server has answered with data, so the session exists there
+	// with the downstream packet size the first queries told it.
+	chooser transport.RecordChooser
+	heard   atomic.Bool
+	// first is the type the queries before that went in.
+	first Record
+	// packets are those the query being made carries.
+	packets [][]byte
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -101,6 +118,22 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		readDeadline: deadline.New(),
 		closed:       make(chan struct{}),
 	}
+	if rc, ok := link.(transport.RecordChooser); ok {
+		valid := func(resp []byte) bool {
+			_, _, _, err := parseAnswer(resp, cfg.Zone)
+			return err == nil
+		}
+		if cfg.Auto {
+			var types []uint16
+			for _, r := range Records {
+				types = append(types, uint16(r))
+			}
+			rc.ChooseRecords(types, valid)
+			c.chooser = rc
+		} else {
+			rc.ChooseRecords([]uint16{uint16(cfg.Record)}, valid)
+		}
+	}
 	c.wg.Add(2)
 	go c.sendLoop()
 	go c.recvLoop()
@@ -112,7 +145,22 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 func (c *ClientConn) MaxPacketSize() int { return c.mtu }
 
 // ClientID returns the random ID routing this connection on the server.
-func (c *ClientConn) ClientID() ClientID { return c.id }
+func (c *ClientConn) ClientID() ClientID {
+	c.idMu.Lock()
+	defer c.idMu.Unlock()
+	return c.id
+}
+
+func (c *ClientConn) setID(id ClientID) {
+	c.idMu.Lock()
+	c.id = id
+	c.idMu.Unlock()
+}
+
+// roomier reports whether answers in a carry more than in b.
+func roomier(a, b Record) bool {
+	return slices.Index(Records, a) < slices.Index(Records, b)
+}
 
 // WriteTo queues p for sending. It never blocks: when the queue is full the
 // packet is dropped, like an overloaded UDP socket would.
@@ -253,17 +301,55 @@ func (c *ClientConn) sendLoop() {
 }
 
 func (c *ClientConn) send(packets [][]byte) error {
-	payload := c.cfg.Profile.AppendUpstream(nil, c.id, packets)
+	c.packets = packets
+	payload := c.cfg.Profile.AppendUpstream(nil, c.ClientID(), packets)
 	name, err := c.shape.encode(payload, c.cfg.Zone)
 	if err != nil {
 		return err
 	}
-	msg, err := buildQuery(name, c.cfg.Record)
+	rec := c.cfg.Record
+	if c.chooser != nil {
+		// Until the server has the session, its first queries are in
+		// the least roomy type in use: the server sizes the packets it
+		// sends by them, and those then fit every answer. After that,
+		// TXT, which the link puts in each resolver's own type.
+		rec = RecordTXT
+		if !c.heard.Load() {
+			if t := Record(c.chooser.SmallestRecord()); t != 0 {
+				rec = t
+			}
+			// Never roomier again than the queries before.
+			if c.first != 0 && roomier(rec, c.first) {
+				rec = c.first
+			}
+			if c.first != 0 && roomier(c.first, rec) {
+				// Resolvers turned out not to carry the type the first
+				// queries were in. Where those reached the server, it
+				// sized the packets it sends by them: begin afresh, as
+				// another client, before anything was heard.
+				c.setID(NewClientID())
+				c.cfg.Logger.Debug("starting again in a less roomy record type", "type", rec.String())
+				if payload, err = c.repack(payload); err != nil {
+					return err
+				}
+				if name, err = c.shape.encode(payload, c.cfg.Zone); err != nil {
+					return err
+				}
+			}
+			c.first = rec
+		}
+	}
+	msg, err := buildQuery(name, rec)
 	if err != nil {
 		return err
 	}
 	_, err = c.link.WriteTo(msg, transport.PeerAddr{})
 	return err
+}
+
+// repack is the payload of the query being made, under the ID now.
+func (c *ClientConn) repack([]byte) ([]byte, error) {
+	return c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.packets), nil
 }
 
 // recvLoop unpacks responses into the incoming queue. Each response that
@@ -288,7 +374,7 @@ func (c *ClientConn) recvLoop() {
 			continue
 		}
 
-		payload, err := parseResponse(buf[:n], c.cfg.Zone, c.cfg.Record)
+		payload, rec, room, err := parseAnswer(buf[:n], c.cfg.Zone)
 		if err != nil {
 			continue
 		}
@@ -296,15 +382,24 @@ func (c *ClientConn) recvLoop() {
 		if err != nil || len(packets) == 0 {
 			continue
 		}
+		c.heard.Store(true)
 		for _, p := range packets {
 			select {
 			case c.in <- append([]byte(nil), p...):
 			default:
 			}
 		}
-		select {
-		case c.poll <- struct{}{}:
-		default:
+		// One more query in flight for an answer the server filled: it
+		// has more waiting than the queries now under way carry.
+		owed := 1
+		if room > 0 && len(payload) >= rec.capacity(room)*6/10 {
+			owed = 2
+		}
+		for range owed {
+			select {
+			case c.poll <- struct{}{}:
+			default:
+			}
 		}
 	}
 }

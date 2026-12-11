@@ -190,6 +190,8 @@ func TestServerAnswersLikeAnAuthoritativeServer(t *testing.T) {
 		// name that a minimising resolver asks about first.
 		{"tunnel poll for AAAA", rawQuery(t, tunnel.String(), dnsmessage.TypeAAAA, 1232), dnsmessage.RCodeSuccess, true, 1},
 		{"not tunnel data for AAAA", rawQuery(t, "aaaa.t.example.com.", dnsmessage.TypeAAAA, 1232), dnsmessage.RCodeSuccess, true, 0},
+		{"tunnel poll for A", rawQuery(t, tunnel.String(), dnsmessage.TypeA, 1232), dnsmessage.RCodeSuccess, true, 1},
+		{"not tunnel data for A", rawQuery(t, "a.t.example.com.", dnsmessage.TypeA, 1232), dnsmessage.RCodeSuccess, true, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -305,6 +307,7 @@ func TestTunnelBothWays(t *testing.T) {
 	}{
 		{Native, false, RecordTXT}, {Native, true, RecordTXT},
 		{Native, false, RecordAAAA}, {Native, true, RecordAAAA},
+		{Native, false, RecordA}, {Native, true, RecordA},
 	} {
 		p := tc.p
 		name := p.Name() + " " + tc.record.String()
@@ -349,7 +352,7 @@ func TestTunnelBothWays(t *testing.T) {
 			// Downstream: large packets, more than one per response.
 			// The server knows what fits in this client's answers.
 			size := srv.MaxPacketSizeFor(from)
-			if (tc.record == RecordAAAA) != (size < srv.MaxPacketSize()) || size < 400 {
+			if (tc.record != RecordTXT) != (size < srv.MaxPacketSize()) || size < 150 {
 				t.Errorf("packet size for this client %d, for TXT %d", size, srv.MaxPacketSize())
 			}
 			big := bytes.Repeat([]byte("d"), size/3)

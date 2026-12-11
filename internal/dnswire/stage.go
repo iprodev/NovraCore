@@ -31,8 +31,9 @@ type stageOptions struct {
 	// Stealth makes query names shorter and their labels irregular, at
 	// the cost of most of the upstream capacity.
 	Stealth bool `json:"stealth"`
-	// Record is the type of record answers come in: txt (the default)
-	// or aaaa.
+	// Record is the type of record answers come in: txt (the default),
+	// aaaa, a, or auto: each resolver asked in the roomiest of them it
+	// lets through.
 	Record string `json:"record"`
 }
 
@@ -58,15 +59,18 @@ func newStage(_ context.Context, env transport.Env, below transport.Stage, raw j
 	if err != nil {
 		return nil, err
 	}
-	record, err := RecordByName(opts.Record)
-	if err != nil {
-		return nil, err
+	auto := opts.Record == "auto"
+	record := RecordTXT
+	if !auto {
+		if record, err = RecordByName(opts.Record); err != nil {
+			return nil, err
+		}
 	}
 	logger := env.Logger
 	if logger != nil {
 		logger = logger.With("component", "dnswire", "zone", zone.String())
 	}
-	return &stage{below: linker, cfg: ClientConfig{Zone: zone, Profile: profile, Stealth: opts.Stealth, Record: record, Logger: logger}}, nil
+	return &stage{below: linker, cfg: ClientConfig{Zone: zone, Profile: profile, Stealth: opts.Stealth, Record: record, Auto: auto, Logger: logger}}, nil
 }
 
 func (s *stage) Name() string                       { return StageName }

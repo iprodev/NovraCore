@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -126,6 +127,46 @@ func TestClientRejectsAZoneWithoutRoomForPackets(t *testing.T) {
 
 // Payloads survive the trip through AAAA records in any order, and a set
 // that lost a record, got one twice or holds a foreign one is refused.
+// Payloads survive the trip through A records in any order; every address
+// is public, and a set with an address a censor put in is refused.
+func TestARecords(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 3, 4, 100, 3*aMaxRecords - 2} {
+		payload := make([]byte, n)
+		rand.Read(payload)
+		addrs := aEncode(payload)
+		if want := (n + 2 + aChunk - 1) / aChunk; len(addrs) != want {
+			t.Errorf("%d bytes took %d records, want %d", n, len(addrs), want)
+		}
+		for i, a := range addrs {
+			ip := netip.AddrFrom4(a)
+			if int(a[0]) != aFirstOctet+i || !ip.IsGlobalUnicast() || ip.IsPrivate() || a[0] == 100 || a[0] == 127 {
+				t.Fatalf("record %d of %d bytes is %v", i, n, ip)
+			}
+		}
+		slices.Reverse(addrs)
+		got, err := aDecode(addrs)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Errorf("round trip of %d bytes: %d bytes, %v", n, len(got), err)
+		}
+	}
+	addrs := aEncode(make([]byte, 10)) // four records
+	for what, set := range map[string][][4]byte{
+		"nothing":            nil,
+		"a missing":          addrs[:3],
+		"a doubled":          {addrs[0], addrs[1], addrs[1], addrs[3]},
+		"the censor's":       {{10, 10, 34, 35}},
+		"a foreign":          {addrs[0], addrs[1], addrs[2], {8, 8, 8, 8}},
+		"one beyond the set": {addrs[0], addrs[1], addrs[2], {aFirstOctet + 7, 0, 0, 0}},
+	} {
+		if _, err := aDecode(set); err == nil {
+			t.Errorf("decoded a set with %s record", what)
+		}
+	}
+	if got := RecordA.capacity(16 * 5); got != 5*3-2 {
+		t.Errorf("A capacity of room for five records = %d", got)
+	}
+}
+
 func TestAAAARecords(t *testing.T) {
 	for _, n := range []int{0, 1, 11, 12, 13, 26, 500} {
 		payload := make([]byte, n)
@@ -170,7 +211,7 @@ func TestAAAARecords(t *testing.T) {
 	if got := RecordAAAA.capacity(27); got != 0 {
 		t.Errorf("AAAA capacity without room for a record = %d", got)
 	}
-	for _, name := range []string{"", "txt", "TXT", "aaaa", "AAAA"} {
+	for _, name := range []string{"", "txt", "TXT", "aaaa", "AAAA", "a", "A"} {
 		if _, err := RecordByName(name); err != nil {
 			t.Errorf("RecordByName(%q): %v", name, err)
 		}
@@ -321,8 +362,7 @@ func FuzzParse(f *testing.F) {
 			p.ParseDownstream(b)
 		}
 		parseQuery(b)
-		parseResponse(b, Zone{name: "t.example.com"}, RecordTXT)
-		parseResponse(b, Zone{name: "t.example.com"}, RecordAAAA)
+		parseResponse(b, Zone{name: "t.example.com"})
 		// Whatever number of whole addresses b makes must decode or be
 		// rejected, never panic.
 		addrs := make([][16]byte, len(b)/16)

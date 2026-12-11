@@ -75,6 +75,17 @@ type Warmer interface {
 	Warm(ctx context.Context) error
 }
 
+// RecordChooser is a link of DNS queries that may ask each resolver in the
+// record type it lets through. The wire above gives the types, roomiest
+// first, and how to tell an answer that carries the tunnel; it then asks
+// in types[0] where any will do.
+type RecordChooser interface {
+	ChooseRecords(types []uint16, valid func(resp []byte) bool)
+	// SmallestRecord is the least roomy type a resolver is asked in now
+	// (0 where the link does not choose): what every answer can carry.
+	SmallestRecord() uint16
+}
+
 // PacketSizer reports the largest packet a link can carry.
 type PacketSizer interface {
 	MaxPacketSize() int

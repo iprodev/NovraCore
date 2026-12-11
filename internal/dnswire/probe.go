@@ -37,6 +37,6 @@ func LongestQueryName(z Zone, stealth bool) (string, error) {
 // CheckTunnelResponse reports whether resp is a tunnel answer in z: a
 // successful response with intact records of type rec inside the zone.
 func CheckTunnelResponse(resp []byte, z Zone, rec Record) error {
-	_, err := parseResponse(resp, z, rec)
+	_, err := parseResponse(resp, z)
 	return err
 }

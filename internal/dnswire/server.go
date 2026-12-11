@@ -105,7 +105,7 @@ func NewServer(dns net.PacketConn, cfg ServerConfig) (*Server, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	mtu := make(map[Record]int)
-	for _, rec := range []Record{RecordTXT, RecordAAAA} {
+	for _, rec := range Records {
 		n, err := downstreamMTU(cfg.Profile, rec)
 		if err != nil {
 			return nil, err
@@ -401,47 +401,60 @@ func (s *Server) respondLoop(ctx context.Context) {
 
 // collect gathers downstream data for rec. It returns the payload and,
 // if one arrived while waiting, the next query to answer.
+//
+// A client may ask in records of several types (each resolver in the type
+// it lets through), so a packet that does not fit this answer is kept for
+// a roomier one, and smaller packets go first; only one that would not fit
+// even in TXT is dropped.
 func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pendingResponse) {
-	room, err := responseRoom(rec.q)
+	room, roomiest, err := responseRoom(rec.q)
 	if err != nil {
 		return []byte{}, nil
 	}
 	cq := s.sessions.queue(rec.id)
 	payload := []byte{}
+	fits := func(p []byte) bool { return len(payload)+s.cfg.Profile.FrameSize(len(p)) <= room }
 	timer := time.NewTimer(s.cfg.ResponseDelay)
 	defer timer.Stop()
 
 	for {
-		p := cq.takeStash()
-		if p == nil {
+		if p := cq.takeKept(fits); p != nil {
+			payload = s.cfg.Profile.AppendFrame(payload, p)
+			continue
+		}
+		if len(cq.kept) >= maxKept {
+			return payload, nil // what waits does not fit this answer
+		}
+		var p []byte
+		select {
+		case p = <-cq.out:
+		default:
+			if len(payload) > 0 {
+				return payload, nil // only the first packet is waited for
+			}
 			select {
 			case p = <-cq.out:
-			default:
-				if len(payload) > 0 {
-					return payload, nil // only the first packet is waited for
-				}
-				select {
-				case p = <-cq.out:
-				case <-timer.C:
-					return payload, nil
-				case r := <-s.pending:
-					return payload, &r
-				case <-ctx.Done():
-					return payload, nil
-				}
+			case <-timer.C:
+				return payload, nil
+			case r := <-s.pending:
+				return payload, &r
+			case <-ctx.Done():
+				return payload, nil
 			}
 		}
-		size := s.cfg.Profile.FrameSize(len(p))
-		if len(payload)+size > room {
-			if len(payload) == 0 {
-				continue // can never fit; drop it
-			}
-			cq.stash = p
-			return payload, nil
+		switch {
+		case fits(p):
+			payload = s.cfg.Profile.AppendFrame(payload, p)
+		case s.cfg.Profile.FrameSize(len(p)) > roomiest:
+			// It can never fit; drop it.
+		default:
+			cq.kept = append(cq.kept, p)
 		}
-		payload = s.cfg.Profile.AppendFrame(payload, p)
 	}
 }
+
+// maxKept is how many packets of a client are kept for a roomier answer.
+const maxKept = 64
 
 func (s *Server) expireLoop(ctx context.Context) {
 	t := time.NewTicker(s.cfg.IdleTimeout / 4)
@@ -457,13 +470,14 @@ func (s *Server) expireLoop(ctx context.Context) {
 }
 
 // responseRoom is the payload capacity of a response to q, in records of
-// the type q asks for.
-func responseRoom(q query) (int, error) {
+// the type q asks for, and in TXT, the roomiest.
+func responseRoom(q query) (room, roomiest int, err error) {
 	empty, err := buildResponse(q, dnsmessage.RCodeSuccess, true, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return Record(q.question.Type).capacity(ednsPayloadSize - len(empty)), nil
+	left := ednsPayloadSize - len(empty)
+	return Record(q.question.Type).capacity(left), RecordTXT.capacity(left), nil
 }
 
 // downstreamMTU is the largest packet that fits in a response, in records
@@ -474,7 +488,7 @@ func downstreamMTU(p Profile, rec Record) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	room, err := responseRoom(query{
+	room, _, err := responseRoom(query{
 		question: dnsmessage.Question{Name: name, Type: dnsmessage.Type(rec), Class: dnsmessage.ClassINET},
 		optCount: 1,
 		ednsSize: ednsPayloadSize,
@@ -504,20 +518,27 @@ type inbound struct {
 	from ClientAddr
 }
 
-// clientQueue holds downstream packets for one client. stash is only
+// clientQueue holds downstream packets for one client. kept is only
 // touched by the responder goroutine.
 type clientQueue struct {
-	out      chan []byte
-	stash    []byte
+	out chan []byte
+	// kept are packets that did not fit the answer they were taken for,
+	// oldest first.
+	kept     [][]byte
 	lastSeen time.Time
 	// record is the type of the client's latest query.
 	record Record
 }
 
-func (q *clientQueue) takeStash() []byte {
-	p := q.stash
-	q.stash = nil
-	return p
+// takeKept takes the oldest kept packet that fits.
+func (q *clientQueue) takeKept(fits func([]byte) bool) []byte {
+	for i, p := range q.kept {
+		if fits(p) {
+			q.kept = append(q.kept[:i], q.kept[i+1:]...)
+			return p
+		}
+	}
+	return nil
 }
 
 func newSessionConn() *sessionConn {

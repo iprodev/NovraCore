@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -99,7 +100,9 @@ func NewClient(e Endpoint, o Options) Client {
 	case SchemeHTTPS:
 		return newHTTPSClient(e, o)
 	}
-	return udpClient{addr: e.Addr}
+	return &udpClient{addr: e.Addr, tcp: newStreamClient(func(ctx context.Context) (net.Conn, error) {
+		return o.dial(ctx, e.Addr)
+	})}
 }
 
 // question identifies a query so that only its genuine response is taken.
@@ -135,6 +138,21 @@ func (q question) matches(resp []byte) bool {
 }
 
 // withID returns msg with its DNS message ID replaced.
+// withType returns the query msg asking for records of type t instead:
+// its question's type, after the name (which a query never compresses).
+func withType(msg []byte, t dnsmessage.Type) []byte {
+	i := 12
+	for i < len(msg) && msg[i] != 0 {
+		i += 1 + int(msg[i])
+	}
+	if i+3 > len(msg) {
+		return msg
+	}
+	out := append([]byte(nil), msg...)
+	binary.BigEndian.PutUint16(out[i+1:], uint16(t))
+	return out
+}
+
 func withID(msg []byte, id uint16) []byte {
 	out := bytes.Clone(msg)
 	out[0], out[1] = byte(id>>8), byte(id)
@@ -155,9 +173,27 @@ func contextError(ctx context.Context) error {
 // must match both the port and the ID of its query to be taken.
 type udpClient struct {
 	addr netip.AddrPort
+	// tcp asks the same resolver over TCP, for an answer that came cut
+	// short over UDP (RFC 7766): the resolver takes less over UDP than
+	// the answer needs.
+	tcp *streamClient
 }
 
-func (c udpClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+func (c *udpClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+	resp, rtt, err := c.exchangeUDP(ctx, query)
+	if err != nil || !truncated(resp) {
+		return resp, rtt, err
+	}
+	resp, more, err := c.tcp.Exchange(ctx, query)
+	return resp, rtt + more, err
+}
+
+// truncated reports whether a response has the TC bit: cut short.
+func truncated(resp []byte) bool {
+	return len(resp) > 2 && resp[2]&0x02 != 0
+}
+
+func (c *udpClient) exchangeUDP(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
 	q, err := parseQuestion(query)
 	if err != nil {
 		return nil, 0, fmt.Errorf("carrier: query: %w", err)
@@ -189,4 +225,4 @@ func (c udpClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Dur
 	}
 }
 
-func (udpClient) Close() error { return nil }
+func (c *udpClient) Close() error { return c.tcp.Close() }

@@ -48,48 +48,74 @@ func buildQuery(name dnsmessage.Name, rec Record) ([]byte, error) {
 	return b.Finish()
 }
 
-// parseResponse returns the payload of a response to a tunnel query that
-// asked for records of type rec. It rejects anything that is not a
-// successful answer, in such records, inside z.
-func parseResponse(msg []byte, z Zone, rec Record) ([]byte, error) {
+// parseResponse returns the payload of a response to a tunnel query, in
+// whatever records of the types that carry data it came (the query's type
+// may have been chosen below, for the resolver it went to). It rejects
+// anything that is not a successful answer, in one such type, inside z.
+func parseResponse(msg []byte, z Zone) ([]byte, error) {
+	payload, _, _, err := parseAnswer(msg, z)
+	return payload, err
+}
+
+// parseAnswer is parseResponse, which also says the record type the
+// payload came in and the room the server had for records in its answer.
+func parseAnswer(msg []byte, z Zone) (payload []byte, rec Record, room int, err error) {
 	var p dnsmessage.Parser
 	h, err := p.Start(msg)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	if !h.Response || h.RCode != dnsmessage.RCodeSuccess {
-		return nil, errNotResponse
+		return nil, 0, 0, errNotResponse
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, 0, 0, err
 	}
 	if err := p.SkipAllQuestions(); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
+	// Room for records: what the server had under the answer's size
+	// besides the header, the question and EDNS(0) (an OPT record of 11
+	// bytes).
+	room = ednsPayloadSize - 12 - (int(q.Name.Length) + 1 + 4) - 11
 	var addrs [][16]byte
+	var v4 [][4]byte
 	for {
 		ah, err := p.AnswerHeader()
 		if err == dnsmessage.ErrSectionDone {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
-		if ah.Type != dnsmessage.Type(rec) {
-			return nil, errNotResponse
+		if t, ok := recordOf(ah.Type); !ok || (rec != 0 && t != rec) {
+			return nil, 0, 0, errNotResponse
 		}
+		rec = Record(ah.Type)
 		if _, ok := splitName(ah.Name.String(), z); !ok {
-			return nil, errNotResponse
+			return nil, 0, 0, errNotResponse
 		}
-		if rec == RecordAAAA {
+		switch rec {
+		case RecordAAAA:
 			r, err := p.AAAAResource()
 			if err != nil {
-				return nil, err
+				return nil, 0, 0, err
 			}
 			addrs = append(addrs, r.AAAA)
+			continue
+		case RecordA:
+			r, err := p.AResource()
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			v4 = append(v4, r.A)
 			continue
 		}
 		// One TXT record carries everything.
 		txt, err := p.TXTResource()
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 		n := 0
 		for _, s := range txt.TXT {
@@ -99,9 +125,17 @@ func parseResponse(msg []byte, z Zone, rec Record) ([]byte, error) {
 		for _, s := range txt.TXT {
 			payload = append(payload, s...)
 		}
-		return payload, nil
+		return payload, rec, room, nil
 	}
-	return aaaaDecode(addrs) // fails without records, whatever the type
+	if rec == RecordA {
+		payload, err = aDecode(v4)
+	} else {
+		payload, err = aaaaDecode(addrs) // fails without records, whatever the type
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return payload, rec, room, nil
 }
 
 // query is what the server needs to know about an incoming query.

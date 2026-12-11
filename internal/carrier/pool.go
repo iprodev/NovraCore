@@ -13,6 +13,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/deadline"
 	"github.com/iprodev/novracore/internal/transport"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 const (
@@ -40,6 +41,26 @@ const (
 	// one that looked bad a while ago, gets the chance to prove better
 	// than the ones in use.
 	exploreOneIn = 32
+
+	// Record types, where the wire lets the pool choose them: a resolver
+	// is asked in the next less roomy type after typeFailAfter queries in
+	// a row that went unanswered, or came back without the tunnel's
+	// records; the roomier type is tried again with one query after
+	// betterAfter, then after twice as long each time it fails, up to
+	// betterAtMost.
+	typeFailAfter = 3
+	betterAfter   = 5 * time.Minute
+	betterAtMost  = time.Hour
+
+	// Where no rate is set, each resolver's own is found: it starts at
+	// startRate queries a second, grows while more is asked of it than
+	// it may take, and shrinks when, near it, more than its usual share
+	// of queries go unanswered (a resolver that limits drops). Looked at
+	// every rateEvery.
+	startRate = 50
+	minRate   = 3
+	maxRate   = 500
+	rateEvery = 2 * time.Second
 )
 
 // resolver is one resolver and what the pool knows about it.
@@ -59,28 +80,150 @@ type resolver struct {
 
 	tokens   float64 // queries the rate limit still allows
 	refilled time.Time
+
+	// The rate found for it, where none is set, and what was seen since
+	// it was last looked at: queries sent, unanswered, and held back by
+	// the rate.
+	limit                        float64
+	winSent, winLost, winLimited int
+	baseLoss                     float64
+
+	// rec is the record type it is asked in, as an index into the pool's
+	// types; recFails counts the queries in it in a row that came to
+	// nothing. A query in the roomier type is tried at betterAt (trying
+	// while it is under way), betterWait being the wait after that.
+	rec        int
+	recFails   int
+	betterAt   time.Time
+	betterWait time.Duration
+	trying     bool
 }
 
 // allow takes one query out of the resolver's rate limit of rate queries
 // per second, with bursts of up to a second's worth. It reports whether
 // the query may go; a rate of zero allows everything.
-func (r *resolver) allow(now time.Time, rate int) bool {
+func (r *resolver) allow(now time.Time, fixed int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rate := float64(fixed)
+	if fixed <= 0 {
+		rate = r.limit
+	}
 	if rate <= 0 {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.refilled.IsZero() {
-		r.tokens = float64(rate)
+		r.tokens = rate
 	} else {
-		r.tokens = min(float64(rate), r.tokens+now.Sub(r.refilled).Seconds()*float64(rate))
+		r.tokens = min(rate, r.tokens+now.Sub(r.refilled).Seconds()*rate)
 	}
 	r.refilled = now
 	if r.tokens < 1 {
+		r.winLimited++
 		return false
 	}
 	r.tokens--
 	return true
+}
+
+// adjust looks at what was seen since the last time and moves the rate
+// found for the resolver.
+func (r *resolver) adjust() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sent, lost, limited := r.winSent, r.winLost, r.winLimited
+	r.winSent, r.winLost, r.winLimited = 0, 0, 0
+	if r.limit <= 0 {
+		return
+	}
+	near := float64(sent) >= 0.7*r.limit*rateEvery.Seconds()
+	loss := 0.0
+	if sent > 0 {
+		loss = float64(lost) / float64(sent)
+	}
+	switch {
+	case sent >= 8 && near && loss > r.baseLoss+0.15:
+		r.limit = max(minRate, r.limit*0.7)
+	case limited > 0:
+		r.limit = min(maxRate, r.limit*1.2+1)
+		fallthrough
+	default:
+		if sent >= 8 && !near {
+			r.baseLoss = 0.8*r.baseLoss + 0.2*loss
+		}
+	}
+}
+
+// typeFor is the record type to ask the resolver in now: its own, or the
+// roomier one when it is time to try that.
+func (r *resolver) typeFor(now time.Time, types []dnsmessage.Type) dnsmessage.Type {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rec > 0 && !r.trying && !now.Before(r.betterAt) {
+		r.trying = true
+		return types[r.rec-1]
+	}
+	return types[r.rec]
+}
+
+// missed records a query in type t that came to nothing: unanswered, or
+// answered without the tunnel's records. It reports whether that counts
+// against the resolver's health: not when it was a try of a roomier type,
+// a query in a type it is no longer asked in, or the one that moves it to
+// a less roomy type.
+func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, now time.Time, log *slog.Logger) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.trying && r.rec > 0 && t == types[r.rec-1]:
+		r.trying = false
+		r.betterWait = min(max(2*r.betterWait, betterAfter), betterAtMost)
+		r.betterAt = now.Add(r.betterWait)
+		return false
+	case t != types[r.rec]:
+		return false
+	}
+	r.recFails++
+	if r.recFails < typeFailAfter || r.rec == len(types)-1 {
+		return true
+	}
+	r.rec++
+	r.recFails, r.failures = 0, 0
+	r.betterWait = betterAfter
+	r.betterAt = now.Add(r.betterWait)
+	log.Info("resolver does not carry this record type; asking it in another", "resolver", r.endpoint.String(),
+		"from", typeName(types[r.rec-1]), "to", typeName(types[r.rec]))
+	return false
+}
+
+// held records a query in type t that came back with the tunnel's records.
+func (r *resolver) held(t dnsmessage.Type, types []dnsmessage.Type, log *slog.Logger) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.trying && r.rec > 0 && t == types[r.rec-1]:
+		r.trying = false
+		r.rec--
+		r.recFails = 0
+		r.betterWait = betterAfter
+		r.betterAt = time.Now().Add(r.betterWait)
+		log.Info("resolver carries a roomier record type again", "resolver", r.endpoint.String(), "type", typeName(t))
+	case t == types[r.rec]:
+		r.recFails = 0
+	}
+}
+
+// typeName is how a record type is written in settings and logs.
+func typeName(t dnsmessage.Type) string {
+	switch t {
+	case dnsmessage.TypeTXT:
+		return "txt"
+	case dnsmessage.TypeAAAA:
+		return "aaaa"
+	case dnsmessage.TypeA:
+		return "a"
+	}
+	return t.String()
 }
 
 // score is lower for better resolvers: round trip, inflated by loss.
@@ -143,6 +286,11 @@ type ResolverStats struct {
 	// Cover counts the cover lookups sent to the resolver; they are not
 	// part of Sent.
 	Cover uint64
+	// Record is the record type it is asked in, where the pool chooses
+	// ("txt", "aaaa", "a"), and Rate the queries a second found for it
+	// (0 where a rate is set).
+	Record string
+	Rate   float64
 }
 
 // poolConfig is what a pool needs besides its resolvers.
@@ -158,13 +306,20 @@ type poolConfig struct {
 	cover   *coverConfig
 	options Options
 	log     *slog.Logger
+	// records are the record types resolvers start in, by resolver, as
+	// remembered from before ("txt", "aaaa", "a").
+	records map[string]string
 }
 
 // pool is the link returned by DNS.OpenLink: every written message is a
 // query sent to the best resolvers, each over its own transport; matching
 // answers are returned by ReadFrom in arrival order.
 type pool struct {
+	rmu        sync.Mutex
 	resolvers  []*resolver
+	hints      map[string]string
+	types      []dnsmessage.Type // nil: as the wire asks
+	valid      func([]byte) bool
 	fanout     int
 	timeout    time.Duration
 	rate       int
@@ -173,6 +328,7 @@ type pool struct {
 	maxBackoff time.Duration
 	explore    int // one query in this many explores
 	log        *slog.Logger
+	options    Options
 
 	responses chan []byte
 	slots     chan struct{}
@@ -186,6 +342,7 @@ type pool struct {
 	closeOnce    sync.Once
 	wg           sync.WaitGroup
 	readDeadline *deadline.Deadline
+	onClose      func()
 }
 
 func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
@@ -203,13 +360,128 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 		readDeadline: deadline.New(),
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
-	for _, e := range endpoints {
-		p.resolvers = append(p.resolvers, &resolver{endpoint: e, client: NewClient(e, cfg.options)})
-	}
+	p.options = cfg.options
+	p.hints = cfg.records
+	p.add(endpoints)
 	if p.cover != nil {
 		p.spawn(p.coverLoop)
 	}
+	if p.rate <= 0 {
+		p.spawn(p.rateLoop)
+	}
 	return p
+}
+
+// add takes resolvers into the pool, those it does not have already.
+func (p *pool) add(endpoints []Endpoint) []Endpoint {
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	have := make(map[Endpoint]bool, len(p.resolvers))
+	for _, r := range p.resolvers {
+		have[r.endpoint] = true
+	}
+	var added []Endpoint
+	for _, e := range endpoints {
+		if have[e] {
+			continue
+		}
+		have[e] = true
+		r := &resolver{endpoint: e, client: NewClient(e, p.options)}
+		if p.rate <= 0 {
+			r.limit = startRate
+		}
+		r.rec = p.hintFor(e)
+		p.resolvers = append(p.resolvers, r)
+		added = append(added, e)
+	}
+	return added
+}
+
+// hintFor is the index of the record type a resolver starts in: the one
+// remembered for it, among the pool's types, else the roomiest.
+func (p *pool) hintFor(e Endpoint) int {
+	name, ok := p.hints[e.String()]
+	if !ok {
+		return 0
+	}
+	for i, t := range p.types {
+		if typeName(t) == name {
+			return i
+		}
+	}
+	return 0
+}
+
+// list is the pool's resolvers as they are now.
+func (p *pool) list() []*resolver {
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	return p.resolvers
+}
+
+// ChooseRecords lets the pool choose, for each resolver, the record type a
+// query asks for: the wire asks in types[0], and each resolver is asked in
+// the roomiest of types it carries; valid tells an answer that carries the
+// tunnel from one that does not (a censor's). With one type, queries go as
+// the wire asks, and only valid answers are passed on.
+func (p *pool) ChooseRecords(types []uint16, valid func([]byte) bool) {
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	p.valid = valid
+	p.types = nil
+	for _, t := range types {
+		p.types = append(p.types, dnsmessage.Type(t))
+	}
+	for _, r := range p.resolvers {
+		r.mu.Lock()
+		r.rec = min(p.hintFor(r.endpoint), max(len(p.types)-1, 0))
+		r.mu.Unlock()
+	}
+}
+
+// SmallestRecord is the least roomy record type a usable resolver is asked
+// in now: what fits every answer. 0 where the pool does not choose.
+func (p *pool) SmallestRecord() uint16 {
+	p.rmu.Lock()
+	types := p.types
+	p.rmu.Unlock()
+	if len(types) < 2 {
+		return 0
+	}
+	now := time.Now()
+	worst, any := 0, false
+	all := p.list()
+	for _, r := range all {
+		r.mu.Lock()
+		if r.usable(now) {
+			worst, any = max(worst, r.rec), true
+		}
+		r.mu.Unlock()
+	}
+	if !any {
+		for _, r := range all {
+			r.mu.Lock()
+			worst = max(worst, r.rec)
+			r.mu.Unlock()
+		}
+	}
+	return uint16(types[worst])
+}
+
+// rateLoop moves the rates found for the resolvers.
+func (p *pool) rateLoop() {
+	t := time.NewTicker(rateEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-t.C:
+			for _, r := range p.list() {
+				r.adjust()
+			}
+		}
+	}
 }
 
 // pick chooses up to n distinct resolvers; fewer, or none, when the rate
@@ -219,8 +491,9 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 // taken at random instead, to explore. When none is usable, the one whose
 // back-off ends first is probed.
 func (p *pool) pick(n int, now time.Time) []*resolver {
+	all := p.list()
 	var cands []*resolver
-	for _, r := range p.resolvers {
+	for _, r := range all {
 		r.mu.Lock()
 		ok := r.usable(now)
 		r.mu.Unlock()
@@ -231,7 +504,7 @@ func (p *pool) pick(n int, now time.Time) []*resolver {
 	if len(cands) == 0 {
 		var soonest *resolver
 		var at time.Time
-		for _, r := range p.resolvers {
+		for _, r := range all {
 			r.mu.Lock()
 			until := r.deadUntil
 			r.mu.Unlock()
@@ -277,11 +550,22 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 	if p.ctx.Err() != nil {
 		return 0, net.ErrClosed
 	}
-	if _, err := parseQuestion(msg); err != nil {
+	q, err := parseQuestion(msg)
+	if err != nil {
 		return 0, err
 	}
-	query := append([]byte(nil), msg...)
-	for _, r := range p.pick(p.fanout, time.Now()) {
+	p.rmu.Lock()
+	types := p.types
+	p.rmu.Unlock()
+	now := time.Now()
+	for _, r := range p.pick(p.fanout, now) {
+		t := q.typ
+		query := append([]byte(nil), msg...)
+		if len(types) > 1 && t == types[0] {
+			if t = r.typeFor(now, types); t != q.typ {
+				query = withType(query, t)
+			}
+		}
 		select {
 		case p.slots <- struct{}{}:
 		default:
@@ -289,7 +573,7 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		}
 		started := p.spawn(func() {
 			defer func() { <-p.slots }()
-			p.query(r, query)
+			p.query(r, query, t, types)
 		})
 		if !started {
 			<-p.slots
@@ -315,12 +599,13 @@ func (p *pool) spawn(f func()) bool {
 	return true
 }
 
-func (p *pool) query(r *resolver, msg []byte) {
+func (p *pool) query(r *resolver, msg []byte, t dnsmessage.Type, types []dnsmessage.Type) {
 	ctx, cancel := context.WithTimeout(p.ctx, p.timeout)
 	defer cancel()
 
 	r.mu.Lock()
 	r.sent++
+	r.winSent++
 	r.mu.Unlock()
 
 	resp, rtt, err := r.client.Exchange(ctx, msg)
@@ -328,10 +613,33 @@ func (p *pool) query(r *resolver, msg []byte) {
 		if p.ctx.Err() != nil {
 			return // closed under us; not the resolver's fault
 		}
+		r.mu.Lock()
+		r.winLost++
+		r.mu.Unlock()
+		if len(types) > 1 && !r.missed(t, types, time.Now(), p.log) {
+			return
+		}
 		if r.failure(time.Now(), p.minBackoff, p.maxBackoff) {
 			p.log.Info("resolver not answering; setting it aside", "resolver", r.endpoint.String(), "err", err)
 		}
 		return
+	}
+	p.rmu.Lock()
+	valid := p.valid
+	p.rmu.Unlock()
+	if valid != nil && !valid(resp) {
+		// It answered, but not with the tunnel: a censor's answer, or
+		// the type is not let through.
+		if len(types) > 1 && !r.missed(t, types, time.Now(), p.log) {
+			return
+		}
+		if r.failure(time.Now(), p.minBackoff, p.maxBackoff) {
+			p.log.Info("resolver answers without the tunnel; setting it aside", "resolver", r.endpoint.String(), "type", typeName(t))
+		}
+		return
+	}
+	if len(types) > 1 {
+		r.held(t, types, p.log)
 	}
 	if r.success(rtt) {
 		p.log.Info("resolver answering again", "resolver", r.endpoint.String())
@@ -363,8 +671,11 @@ func (p *pool) Close() error {
 		p.mu.Unlock()
 		p.cancel()
 		p.wg.Wait()
-		for _, r := range p.resolvers {
+		for _, r := range p.list() {
 			r.client.Close()
+		}
+		if p.onClose != nil {
+			p.onClose()
 		}
 	})
 	return nil
@@ -373,14 +684,22 @@ func (p *pool) Close() error {
 // Stats reports the health of every resolver.
 func (p *pool) Stats() []ResolverStats {
 	now := time.Now()
-	out := make([]ResolverStats, 0, len(p.resolvers))
-	for _, r := range p.resolvers {
+	p.rmu.Lock()
+	types := p.types
+	p.rmu.Unlock()
+	all := p.list()
+	out := make([]ResolverStats, 0, len(all))
+	for _, r := range all {
 		r.mu.Lock()
-		out = append(out, ResolverStats{
+		st := ResolverStats{
 			Endpoint: r.endpoint, RTT: r.srtt, Loss: r.loss, Alive: r.usable(now),
-			Sent: r.sent, Answered: r.answered, Cover: r.cover,
-		})
+			Sent: r.sent, Answered: r.answered, Cover: r.cover, Rate: r.limit,
+		}
+		if len(types) > 0 {
+			st.Record = typeName(types[r.rec])
+		}
 		r.mu.Unlock()
+		out = append(out, st)
 	}
 	return out
 }
