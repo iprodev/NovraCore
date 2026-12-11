@@ -21,7 +21,7 @@ const (
 	// queueSize bounds the packets waiting in each direction. Packets
 	// beyond it are dropped, as a congested UDP socket would; the session
 	// layer retransmits.
-	queueSize = 128
+	queueSize = 256
 
 	// Idle polling: after initPollDelay without sending, poll; double the
 	// delay after each idle poll, up to maxPollDelay. Any real send resets

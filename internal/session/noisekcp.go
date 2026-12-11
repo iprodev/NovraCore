@@ -35,8 +35,14 @@ var NoiseKCPSpec = transport.Spec{
 const (
 	// handshakeTimeout bounds a handshake when the caller set no deadline.
 	handshakeTimeout = 30 * time.Second
-	// kcpWindow is KCP's send and receive window, in packets.
-	kcpWindow = 64
+	// KCP's send window is kcpWindowBytes of data, in packets of the
+	// link's size, within kcpMinWindow and kcpMaxWindow: small packets
+	// (DNS answers in A or AAAA records) still keep as much in flight.
+	// Each end receives up to kcpMaxWindow packets, so that a peer with
+	// small packets is not held back by it.
+	kcpWindowBytes = 64 << 10
+	kcpMinWindow   = 64
+	kcpMaxWindow   = 256
 	// fallbackMTU is used when the link does not report its packet size.
 	fallbackMTU = 1200
 	// kcpMaxMTU is the largest MTU kcp-go accepts.
@@ -217,9 +223,14 @@ func configureKCP(conn *kcp.UDPSession, mtu int) error {
 	}
 	conn.SetStreamMode(true)
 	conn.SetNoDelay(0, 0, 0, 1) // default timers, no congestion window
-	conn.SetWindowSize(kcpWindow, kcpWindow)
+	conn.SetWindowSize(kcpSendWindow(mtu), kcpMaxWindow)
 	if !conn.SetMtu(mtu) {
 		return fmt.Errorf("session: KCP rejected MTU %d", mtu)
 	}
 	return nil
+}
+
+// kcpSendWindow is the send window, in packets, for packets of mtu bytes.
+func kcpSendWindow(mtu int) int {
+	return min(kcpMaxWindow, max(kcpMinWindow, kcpWindowBytes/(mtu-24)))
 }

@@ -61,6 +61,10 @@ const (
 	minRate   = 3
 	maxRate   = 500
 	rateEvery = 2 * time.Second
+	// A query counts as lost for the rate when unanswered after four
+	// round trips, within these bounds.
+	lateAtLeast = 300 * time.Millisecond
+	lateAtMost  = 1500 * time.Millisecond
 )
 
 // resolver is one resolver and what the pool knows about it.
@@ -87,6 +91,9 @@ type resolver struct {
 	limit                        float64
 	winSent, winLost, winLimited int
 	baseLoss                     float64
+	// After a cut: windows to wait, and the answers in the one before.
+	cutWait     int
+	cutAnswered float64
 
 	// rec is the record type it is asked in, as an index into the pool's
 	// types; recFails counts the queries in it in a row that came to
@@ -127,7 +134,11 @@ func (r *resolver) allow(now time.Time, fixed int) bool {
 }
 
 // adjust looks at what was seen since the last time and moves the rate
-// found for the resolver.
+// found for the resolver. Near the rate, when more queries than usual go
+// unanswered, it cuts the rate; the window after next tells whether that
+// was right: a resolver that limits answers as many at the lower rate,
+// while on a lossy network the cut only cost answers, so it is undone
+// and that loss taken as the usual one.
 func (r *resolver) adjust() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -136,22 +147,57 @@ func (r *resolver) adjust() {
 	if r.limit <= 0 {
 		return
 	}
-	near := float64(sent) >= 0.7*r.limit*rateEvery.Seconds()
-	loss := 0.0
-	if sent > 0 {
-		loss = float64(lost) / float64(sent)
-	}
-	switch {
-	case sent >= 8 && near && loss > r.baseLoss+0.15:
-		r.limit = max(minRate, r.limit*0.7)
-	case limited > 0:
-		r.limit = min(maxRate, r.limit*1.2+1)
-		fallthrough
-	default:
-		if sent >= 8 && !near {
-			r.baseLoss = 0.8*r.baseLoss + 0.2*loss
+	grow := func() {
+		if limited > 0 {
+			r.limit = min(maxRate, r.limit*1.5+1)
 		}
 	}
+	lost = min(lost, sent)
+	if r.cutWait > 0 {
+		r.cutWait-- // what was sent before the cut still comes in
+		return
+	}
+	if sent < 8 {
+		grow()
+		return
+	}
+	loss := float64(lost) / float64(sent)
+	answered := float64(sent - lost)
+	if r.cutAnswered > 0 {
+		before := r.cutAnswered
+		r.cutAnswered = 0
+		if answered < 0.85*before {
+			r.baseLoss = loss
+			r.limit = min(maxRate, r.limit/0.7)
+			return
+		}
+	}
+	near := float64(sent) >= 0.7*r.limit*rateEvery.Seconds()
+	if near && loss > r.baseLoss+0.15 {
+		r.cutAnswered = answered
+		r.cutWait = 1
+		r.limit = max(minRate, r.limit*0.7)
+		return
+	}
+	switch {
+	case loss < r.baseLoss:
+		r.baseLoss = (r.baseLoss + loss) / 2
+	case !near:
+		r.baseLoss = 0.8*r.baseLoss + 0.2*loss
+	}
+	grow()
+}
+
+// lateAfter is how long an answer may take before it counts as lost for
+// the rate found: several times the resolver's round trip, so that the
+// rate hears of losses well before the query's own timeout.
+func (r *resolver) lateAfter() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.srtt == 0 {
+		return lateAtMost
+	}
+	return min(lateAtMost, max(lateAtLeast, 4*r.srtt))
 }
 
 // typeFor is the record type to ask the resolver in now: its own, or the
@@ -607,15 +653,18 @@ func (p *pool) query(r *resolver, msg []byte, t dnsmessage.Type, types []dnsmess
 	r.sent++
 	r.winSent++
 	r.mu.Unlock()
+	late := time.AfterFunc(r.lateAfter(), func() {
+		r.mu.Lock()
+		r.winLost++
+		r.mu.Unlock()
+	})
 
 	resp, rtt, err := r.client.Exchange(ctx, msg)
+	late.Stop()
 	if err != nil {
 		if p.ctx.Err() != nil {
 			return // closed under us; not the resolver's fault
 		}
-		r.mu.Lock()
-		r.winLost++
-		r.mu.Unlock()
 		if len(types) > 1 && !r.missed(t, types, time.Now(), p.log) {
 			return
 		}
