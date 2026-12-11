@@ -88,14 +88,36 @@ func pageAddress(raw string) (*url.URL, []byte, error) {
 func fetchWith(ctx context.Context, raw string, pin []byte, dial func(context.Context, string) (net.Conn, error)) (Fetched, error) {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if pin != nil {
-		tlsConfig.InsecureSkipVerify = true // the pin is checked instead
-		tlsConfig.VerifyPeerCertificate = func(certs [][]byte, _ [][]*x509.Certificate) error {
-			if len(certs) == 0 {
+		host := ""
+		if u, err := url.Parse(raw); err == nil {
+			host = u.Hostname()
+		}
+		tlsConfig.InsecureSkipVerify = true // checked below instead
+		tlsConfig.VerifyPeerCertificate = func(raws [][]byte, _ [][]*x509.Certificate) error {
+			if len(raws) == 0 {
 				return errors.New("no certificate")
 			}
-			sum := sha256.Sum256(certs[0])
-			if subtle.ConstantTimeCompare(sum[:], pin) != 1 {
-				return errors.New("the certificate is not the one pinned")
+			sum := sha256.Sum256(raws[0])
+			if subtle.ConstantTimeCompare(sum[:], pin) == 1 {
+				return nil
+			}
+			// Not the one pinned: a certificate browsers take will do
+			// too, as when a panel with one of its own gets one from
+			// Let's Encrypt.
+			certs := make([]*x509.Certificate, 0, len(raws))
+			for _, r := range raws {
+				c, err := x509.ParseCertificate(r)
+				if err != nil {
+					return err
+				}
+				certs = append(certs, c)
+			}
+			inter := x509.NewCertPool()
+			for _, c := range certs[1:] {
+				inter.AddCert(c)
+			}
+			if _, err := certs[0].Verify(x509.VerifyOptions{DNSName: host, Intermediates: inter}); err != nil {
+				return errors.New("the certificate is not the one pinned, and no one vouches for it")
 			}
 			return nil
 		}
