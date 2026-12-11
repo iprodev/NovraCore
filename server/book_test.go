@@ -43,7 +43,7 @@ func TestTheBook(t *testing.T) {
 
 	want := func(user []byte, wantReason noise.Refusal, wantKnown bool) *session.Pass {
 		t.Helper()
-		p, r, known := b.gate(user)
+		p, r, known := b.gate(user, session.Hello{})
 		if r != wantReason || known != wantKnown || (p != nil) != (wantKnown && wantReason == noise.Admitted) {
 			t.Fatalf("gate: %v, %v, %v; want %v, %v", p != nil, r, known, wantReason, wantKnown)
 		}
@@ -152,4 +152,71 @@ func TestTheBook(t *testing.T) {
 	if err := b2nd.load(filepath.Join(t.TempDir(), "none.json")); err != nil {
 		t.Errorf("a state file not there yet: %v", err)
 	}
+}
+
+// A user may have so many devices connected at once: one more is turned
+// away, told why; a device already connected comes in again; a device
+// whose ways are gone counts for a while, then not. Clients that name no
+// device are told apart by their address.
+func TestDevices(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	b := newBook(func() time.Time { return now })
+	ali, _ := NewUser("ali")
+	ali.Devices = 2
+	if err := b.set([]User{ali}, false); err != nil {
+		t.Fatal(err)
+	}
+	key := publicOf(t, ali)
+	come := func(device, from string, want noise.Refusal) *session.Pass {
+		t.Helper()
+		p, r, known := b.gate(key, session.Hello{Device: device, Way: session.Way{Kind: "tls", From: from}})
+		if !known || r != want {
+			t.Fatalf("device %q from %q: %v, want %v", device, from, r, want)
+		}
+		return p
+	}
+	phone := come("aa", "198.51.100.1:4000", noise.Admitted)
+	offPhone := phone.Attach(session.Way{Kind: "tls", From: "198.51.100.1:4000"})
+	quic := phone.Attach(session.Way{Kind: "quic", From: "198.51.100.1:4001"})
+	laptop := come("bb", "203.0.113.9:5000", noise.Admitted)
+	offLaptop := laptop.Attach(session.Way{Kind: "ssh", From: "203.0.113.9:5000"})
+	come("cc", "192.0.2.7:1", noise.TooManyDevices)
+	again := come("aa", "198.51.100.2:4000", noise.Admitted) // the phone, another way
+	again.Done()
+
+	on := b.online()["ali"]
+	if len(on) != 2 || on[0].Device == on[1].Device {
+		t.Fatalf("online: %+v", on)
+	}
+	if got := on[0]; len(got.Ways) != 2 || got.Ways[0] != "quic" || got.Ways[1] != "tls" || len(got.From) != 1 || got.From[0] != "198.51.100.1" {
+		t.Errorf("the phone online: %+v", got)
+	}
+
+	// The laptop's way is lost: for a while it still counts.
+	offLaptop()
+	come("cc", "192.0.2.7:1", noise.TooManyDevices)
+	if len(b.online()["ali"]) != 1 {
+		t.Errorf("a device with no way is not online")
+	}
+	now = now.Add(stillHere + time.Second)
+	third := come("cc", "192.0.2.7:1", noise.Admitted)
+	third.Attach(session.Way{Kind: "tls", From: "192.0.2.7:1"})
+	laptop.Done()
+
+	// Clients that name no device: one per address.
+	offPhone()
+	quic()
+	phone.Done()
+	third.Done()
+	old := come("", "198.51.100.50:1", noise.Admitted)
+	old.Attach(session.Way{Kind: "tls", From: "198.51.100.50:1"})
+	come("", "198.51.100.50:2", noise.Admitted).Done() // the same address
+	second := come("", "198.51.100.60:1", noise.Admitted)
+	second.Attach(session.Way{Kind: "tls", From: "198.51.100.60:1"})
+	come("", "198.51.100.70:1", noise.TooManyDevices)
+
+	// No limit: anyone of the user's.
+	ali.Devices = 0
+	b.set([]User{ali}, false)
+	come("dd", "192.0.2.8:1", noise.Admitted)
 }

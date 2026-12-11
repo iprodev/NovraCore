@@ -57,7 +57,7 @@ func parseKeys(server, user string) (keys, error) {
 // (noise.Ways). A client without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, bool, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientOffering(rw, k.server, k.user, noise.Ways)
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways, deviceName())
 		return conn, agreed&noise.Ways != 0, err
 	}
 	conn, err := noise.Client(rw, k.server)
@@ -599,22 +599,45 @@ func handshakeError(ctx context.Context, err error) error {
 // Pass is what an admitted session runs under: what it carries is counted,
 // and it ends when told to.
 type Pass struct {
-	// Count is told the bytes of plaintext from the client (in) and to it
-	// (out), as they go.
+	// Count is told the bytes the session carries from the client (in)
+	// and to it (out), as they go: what the client's streams send and
+	// get, once, however many ways carry it.
 	Count func(in, out int)
 	// Cut, once closed, ends the session.
 	Cut <-chan struct{}
 	// Done is called once, when the session has ended.
 	Done func()
+	// Attach, if set, is told of each way that carries the session while
+	// it does: called when the way starts carrying it, and the function
+	// it returns when the way stops.
+	Attach func(way Way) (detach func())
 	// Value is handed to the handler of every stream: PassOf(ctx).
 	Value any
+}
+
+// Way is a connection that carries a session: the kind of way in, and
+// where the client is.
+type Way struct {
+	// Kind is the server's name for the way in ("tls", "quic", …).
+	Kind string
+	// From is the client's address, "" where it is not known (a DNS
+	// way's client is behind resolvers).
+	From string
+}
+
+// Hello is what a server knows of a client when it decides about it.
+type Hello struct {
+	// Device names the device the client runs on, in hex; "" for a
+	// client that does not say.
+	Device string
+	Way
 }
 
 // Gate decides about a client by its key: nil for a client without one
 // (a link made before users existed). A client it does not know (known
 // false) hears nothing; one it knows and refuses is told the reason; one
 // it lets in gets a pass.
-type Gate func(user []byte) (pass *Pass, reason noise.Refusal, known bool)
+type Gate func(user []byte, hello Hello) (pass *Pass, reason noise.Refusal, known bool)
 
 type passKey struct{}
 
@@ -641,6 +664,9 @@ type ServerConfig struct {
 	// that a client whose way is lost takes its session up again over
 	// another; one for every way the server has. Nil: none can move.
 	Sessions *Sessions
+	// Way is the name of the way in this configuration serves, for the
+	// gate and the pass.
+	Way string
 }
 
 func (cfg *ServerConfig) logger() *slog.Logger {
@@ -656,6 +682,7 @@ type Secured struct {
 	pass   *Pass
 	user   []byte
 	resume bool // the session can move
+	way    Way
 	done   sync.Once
 }
 
@@ -683,12 +710,23 @@ func (s *Secured) release() {
 // not know, fails with noise.ErrNotHandshake and nothing sent back; a user
 // it refuses fails with a *noise.RefusedError, after being told.
 func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
+	from := ""
+	if c, ok := rw.(interface{ RemoteAddr() net.Addr }); ok && c.RemoteAddr() != nil {
+		from = c.RemoteAddr().String()
+	}
+	return HandshakeFrom(rw, cfg, from)
+}
+
+// HandshakeFrom is Handshake for a client at the address from, where rw
+// does not say it ("" where it is not known).
+func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secured, error) {
+	way := Way{Kind: cfg.Way, From: from}
 	var pass *Pass
-	admit := func(user []byte) (noise.Refusal, bool) {
+	admit := func(user, device []byte) (noise.Refusal, bool) {
 		if cfg.Gate == nil {
 			return noise.Admitted, true
 		}
-		p, reason, known := cfg.Gate(user)
+		p, reason, known := cfg.Gate(user, Hello{Device: hex.EncodeToString(device), Way: way})
 		pass = p
 		return reason, known
 	}
@@ -703,7 +741,7 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 		}
 		return nil, err
 	}
-	return &Secured{conn: conn, pass: pass, user: user, resume: agreed&noise.Ways != 0}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: agreed&noise.Ways != 0, way: way}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own
@@ -720,6 +758,7 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 		return
 	}
 	defer s.Close()
+	defer attach(s.pass, s.way)()
 	rw := passed(s.conn, s.pass)
 	mux, err := smux.Server(rw, smuxConfig())
 	if err != nil {
@@ -728,12 +767,28 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 	serve(ctx, mux, rw, s.pass, cfg.logger(), handle)
 }
 
-// passed is rw counted by pass, if it counts.
-func passed(conn *noise.Conn, pass *Pass) io.ReadWriteCloser {
-	if pass != nil && pass.Count != nil {
-		return &counted{Conn: conn, count: pass.Count, cut: pass.Cut}
+// attach tells pass of a way that carries its session, and returns what
+// tells it the way no longer does.
+func attach(pass *Pass, way Way) func() {
+	if pass == nil || pass.Attach == nil {
+		return func() {}
 	}
-	return conn
+	detach := pass.Attach(way)
+	var once sync.Once
+	return func() {
+		if detach != nil {
+			once.Do(detach)
+		}
+	}
+}
+
+// passed is rw counted by pass, if it counts, and refused once pass is
+// cut.
+func passed(rw io.ReadWriteCloser, pass *Pass) io.ReadWriteCloser {
+	if pass == nil {
+		return rw
+	}
+	return &counted{rw: rw, count: pass.Count, cut: pass.Cut}
 }
 
 // serve hands the streams of mux to handle until the session ends, its
@@ -785,8 +840,8 @@ func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, 
 // more once the pass is cut: a session whose quota was used up by what it
 // just carried stops there, not when it is next looked at.
 type counted struct {
-	*noise.Conn
-	count func(in, out int)
+	rw    io.ReadWriteCloser
+	count func(in, out int) // nil: nothing is counted
 	cut   <-chan struct{}
 }
 
@@ -806,8 +861,8 @@ func (c *counted) Read(p []byte) (int, error) {
 	if c.isCut() {
 		return 0, errCut
 	}
-	n, err := c.Conn.Read(p)
-	if n > 0 {
+	n, err := c.rw.Read(p)
+	if n > 0 && c.count != nil {
 		c.count(n, 0)
 	}
 	return n, err
@@ -817,12 +872,14 @@ func (c *counted) Write(p []byte) (int, error) {
 	if c.isCut() {
 		return 0, errCut
 	}
-	n, err := c.Conn.Write(p)
-	if n > 0 {
+	n, err := c.rw.Write(p)
+	if n > 0 && c.count != nil {
 		c.count(0, n)
 	}
 	return n, err
 }
+
+func (c *counted) Close() error { return c.rw.Close() }
 
 func smuxConfig() *smux.Config {
 	cfg := smux.DefaultConfig()

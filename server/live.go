@@ -122,7 +122,9 @@ func (w *ways) stopAll() {
 func (w *ways) start(in Inbound) *running {
 	ctx, cancel := context.WithCancel(w.ctx)
 	r := &running{in: in, cancel: cancel, done: make(chan struct{})}
-	serve, closers, err := w.s.open(ctx, in, w.cfg)
+	cfg := w.cfg
+	cfg.Way = in.Type
+	serve, closers, err := w.s.open(ctx, in, cfg)
 	if err != nil {
 		cancel()
 		close(r.done)

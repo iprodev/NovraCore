@@ -289,10 +289,22 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 		if spec.Port != 0 && spec.Port != 53 {
 			return Inbound{}, badRequest("the DNS way answers on port 53, where resolvers ask")
 		}
-		if taken["udp 53"] || !PortFree("udp", ":53") || !PortFree("tcp", ":53") {
-			return Inbound{}, &apiError{http.StatusConflict, "port 53 is taken on this machine (often by systemd-resolved)", ErrConfig}
+		if taken["udp 53"] {
+			return Inbound{}, &apiError{http.StatusConflict, "another way of the server answers on port 53", ErrConfig}
 		}
 		in = Inbound{Type: kind, Zone: strings.TrimSpace(spec.Zone), Resolvers: spec.Resolvers, Record: spec.Record}
+		if !PortFree("udp", ":53") || !PortFree("tcp", ":53") {
+			// A resolver of the machine's own has the port on the
+			// loopback (systemd-resolved, on 127.0.0.53): the way
+			// answers on the machine's own address, which that leaves
+			// free, and the machine goes on looking names up as before.
+			own := ownAddress()
+			at := net.JoinHostPort(own, "53")
+			if own == "" || !PortFree("udp", at) || !PortFree("tcp", at) {
+				return Inbound{}, &apiError{http.StatusConflict, "port 53 is taken on this machine, on its own address too: something else answers DNS here", ErrConfig}
+			}
+			in.Listen = at
+		}
 	}
 	if in.Type == InboundQUIC && in.Ports != "" {
 		for _, s := range in.sockets()[1:] {
@@ -373,6 +385,25 @@ type WayView struct {
 	// Target is a reality way's real site.
 	Target   string `json:"target,omitempty"`
 	Disabled bool   `json:"disabled"`
+	// What else the way is made with, as it can be changed (no secrets:
+	// an SSH way's password and a QUIC way's scrambling password are not
+	// shown).
+	Address     string   `json:"address,omitempty"`
+	ServerNames []string `json:"server_names,omitempty"`
+	Path        string   `json:"path,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+	Decoy       string   `json:"decoy,omitempty"`
+	Fingerprint string   `json:"fingerprint,omitempty"`
+	Forms       []string `json:"forms,omitempty"`
+	Resolvers   []string `json:"resolvers,omitempty"`
+	Record      string   `json:"record,omitempty"`
+	Stealth     bool     `json:"stealth,omitempty"`
+	Ports       string   `json:"ports,omitempty"`
+	Obfs        bool     `json:"obfs,omitempty"`
+	SSHUser     string   `json:"ssh_user,omitempty"`
+	Banner      string   `json:"banner,omitempty"`
+	// Certificate is "self", "acme" or "file", for the ways that have one.
+	Certificate string `json:"certificate,omitempty"`
 	// State is "serving", "failed" (Error says why) or "off"; "" where the
 	// server is not running.
 	State string `json:"state,omitempty"`
@@ -397,7 +428,20 @@ func (in Inbound) reach() string {
 func (s *Server) wayView(f *File, i int) WayView {
 	in := f.Inbounds[i]
 	v := WayView{N: i + 1, Type: in.Type, Listen: in.listen(), Sockets: in.sockets(), Reach: in.reach(),
-		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled}
+		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled,
+		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Decoy: in.Decoy,
+		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
+		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", SSHUser: in.User, Banner: in.Banner}
+	if in.hasCertificate() {
+		switch in.Certificate {
+		case "", CertSelf:
+			v.Certificate = CertSelf
+		case CertACME:
+			v.Certificate = CertACME
+		default:
+			v.Certificate = "file"
+		}
+	}
 	if _, p, err := net.SplitHostPort(in.listen()); err == nil {
 		v.Port, _ = strconv.Atoi(p)
 	}
@@ -463,10 +507,101 @@ func (s *Server) AddWay(spec WaySpec) (WayView, error) {
 	return s.wayView(f, len(f.Inbounds)-1), nil
 }
 
-// ChangeWayRequest changes a way in; what is left out stays as it is.
+// ChangeWayRequest changes a way in; what is left out stays as it is,
+// and "" takes a setting back to its default. A change the way cannot
+// have is refused; one it cannot start with is undone.
 type ChangeWayRequest struct {
 	Port     int   `json:"port,omitempty"`
 	Disabled *bool `json:"disabled,omitempty"`
+
+	Address     *string   `json:"address,omitempty"`
+	Name        *string   `json:"name,omitempty"`
+	Host        *string   `json:"host,omitempty"`
+	Path        *string   `json:"path,omitempty"`
+	Mode        *string   `json:"mode,omitempty"`
+	Target      *string   `json:"target,omitempty"`
+	ServerNames *[]string `json:"server_names,omitempty"`
+	Decoy       *string   `json:"decoy,omitempty"`
+	Fingerprint *string   `json:"fingerprint,omitempty"`
+	Forms       *[]string `json:"forms,omitempty"`
+	Zone        *string   `json:"zone,omitempty"`
+	Resolvers   *[]string `json:"resolvers,omitempty"`
+	Record      *string   `json:"record,omitempty"`
+	Stealth     *bool     `json:"stealth,omitempty"`
+	Ports       *string   `json:"ports,omitempty"`
+	// Obfs true scrambles a QUIC way's packets (with a new password if
+	// it had none), false stops it.
+	Obfs    *bool   `json:"obfs,omitempty"`
+	SSHUser *string `json:"ssh_user,omitempty"`
+	Banner  *string `json:"banner,omitempty"`
+	// NewSecret gives an SSH way a new password, a scrambled QUIC way a
+	// new scrambling password.
+	NewSecret bool `json:"new_secret,omitempty"`
+}
+
+// edit applies the request's settings to in.
+func (req ChangeWayRequest) edit(in *Inbound) {
+	set := func(dst *string, v *string) {
+		if v != nil {
+			*dst = strings.TrimSpace(*v)
+		}
+	}
+	list := func(dst *[]string, v *[]string) {
+		if v != nil {
+			var out []string
+			for _, x := range *v {
+				if x = strings.TrimSpace(x); x != "" {
+					out = append(out, x)
+				}
+			}
+			*dst = out
+		}
+	}
+	set(&in.Address, req.Address)
+	set(&in.Name, req.Name)
+	set(&in.Host, req.Host)
+	set(&in.Path, req.Path)
+	set(&in.Mode, req.Mode)
+	set(&in.Decoy, req.Decoy)
+	set(&in.Fingerprint, req.Fingerprint)
+	set(&in.Zone, req.Zone)
+	set(&in.Record, req.Record)
+	set(&in.Ports, req.Ports)
+	set(&in.User, req.SSHUser)
+	set(&in.Banner, req.Banner)
+	list(&in.ServerNames, req.ServerNames)
+	list(&in.Forms, req.Forms)
+	list(&in.Resolvers, req.Resolvers)
+	if req.Target != nil {
+		in.Target = strings.TrimSpace(*req.Target)
+		if _, _, err := net.SplitHostPort(in.Target); err != nil && in.Target != "" {
+			in.Target = net.JoinHostPort(in.Target, "443")
+		}
+	}
+	if req.Stealth != nil {
+		in.Stealth = *req.Stealth
+	}
+	if req.Obfs != nil {
+		switch {
+		case !*req.Obfs:
+			in.Obfs = ""
+		case in.Obfs == "":
+			in.Obfs = randomHex(16)
+		}
+	}
+	if req.NewSecret {
+		switch {
+		case in.Type == InboundSSH:
+			in.Secret = randomHex(16)
+		case in.Obfs != "":
+			in.Obfs = randomHex(16)
+		}
+	}
+	if in.Type == InboundCDN || in.Type == InboundXHTTP {
+		if in.Path != "" && !strings.HasPrefix(in.Path, "/") {
+			in.Path = "/" + in.Path
+		}
+	}
 }
 
 // ChangeWay changes way n (from 1), writes the file and starts the way
@@ -480,6 +615,10 @@ func (s *Server) ChangeWay(n int, req ChangeWayRequest) (WayView, error) {
 		}
 		in := &f.Inbounds[i]
 		before = *in
+		req.edit(in)
+		if err := in.validate(); err != nil {
+			return badRequest("%v", err)
+		}
 		if req.Port != 0 {
 			if err := MovePort(f, in, req.Port); err != nil {
 				return err
@@ -534,13 +673,55 @@ func wayNumber(r *http.Request) (int, error) {
 	return n, nil
 }
 
-// SetAddress sets where clients reach the machine, and writes the file.
-// The ways there are keep the addresses they have.
-func (s *Server) SetAddress(address string) error {
-	address = strings.TrimSpace(address)
+// SetAddress sets where clients reach the machine, and writes the file:
+// a name (that may point to IPv4 and IPv6 addresses both, and to another
+// address later) or an address. With ways, the ways there are are reached
+// there too, each on its port; else they keep the addresses they have.
+// The ways through a CDN, and DNS ways, are reached as they were.
+func (s *Server) SetAddress(address string, ways bool) error {
+	address = strings.Trim(strings.TrimSpace(address), "[]")
 	_, err := s.change(func(f *File) error {
 		f.Address = address
+		if ways && address != "" {
+			for i := range f.Inbounds {
+				readdress(&f.Inbounds[i], address)
+			}
+		}
 		return nil
 	})
 	return err
+}
+
+// readdress has clients reach a way at host, on the port they reach it on
+// now.
+func readdress(in *Inbound, host string) {
+	if in.Type == InboundDNS || in.viaCDN() {
+		return
+	}
+	port := ""
+	if in.Address != "" {
+		if _, p, err := net.SplitHostPort(in.Address); err == nil {
+			port = p
+		}
+	}
+	if port == "" {
+		if _, p, err := net.SplitHostPort(in.listen()); err == nil && p != "0" {
+			port = p
+		}
+	}
+	in.Address = net.JoinHostPort(host, port)
+}
+
+// ownAddress is the address this machine reaches the world from, as the
+// routing table says; nothing is sent.
+func ownAddress() string {
+	c, err := net.Dial("udp4", "1.1.1.1:53")
+	if err != nil {
+		return ""
+	}
+	defer c.Close()
+	if a, ok := c.LocalAddr().(*net.UDPAddr); ok {
+		return a.IP.String()
+	}
+	return ""
 }

@@ -159,7 +159,7 @@ func (x *xhttpInbound) get(id string, r *http.Request) (*xhttpSession, error) {
 	if len(x.sessions) >= xhttpSessions {
 		return nil, errors.New("too many sessions")
 	}
-	remote, _ := net.ResolveTCPAddr("tcp", r.RemoteAddr)
+	remote, _ := net.ResolveTCPAddr("tcp", clientAddr(r))
 	if remote == nil {
 		remote = &net.TCPAddr{}
 	}

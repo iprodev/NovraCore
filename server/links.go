@@ -511,3 +511,31 @@ func (s *Server) KeylessLink() (string, error) {
 	}
 	return config.EncodeLink(p)
 }
+
+// JoinLinks makes one link of several: the ways of each, in the order the
+// links are given, under one name, its ID made from it. For a user who
+// has the same key on several servers (a panel's customer): one link
+// reaches every server, and the client chooses among all their ways.
+func JoinLinks(name string, links ...string) (string, error) {
+	if len(links) == 0 {
+		return "", errors.New("server: no links to join")
+	}
+	var all config.Profile
+	for i, l := range links {
+		p, err := config.DecodeLink(l)
+		if err != nil {
+			return "", fmt.Errorf("server: link %d: %w", i+1, err)
+		}
+		if i == 0 {
+			all = p
+			all.Chains = nil
+		}
+		all.Chains = append(all.Chains, p.Chains...)
+	}
+	all.Name = name
+	all.ID = profileID(name)
+	if err := all.Validate(); err != nil {
+		return "", err
+	}
+	return config.EncodeLink(all)
+}

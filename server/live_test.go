@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/iprodev/novracore/internal/session"
 )
 
 // listening reports whether something answers on TCP address.
@@ -303,5 +307,130 @@ func TestABareFile(t *testing.T) {
 	f.Address = "203.0.113.9:443"
 	if err := f.Validate(); err == nil {
 		t.Fatal("an address with a port")
+	}
+}
+
+// A DNS way added beside a resolver of the machine's own that has port 53
+// on the loopback (as systemd-resolved does on 127.0.0.53) answers on the
+// machine's own address, and leaves that resolver alone. It needs root,
+// for port 53.
+func TestADNSWayBesideTheMachinesResolver(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("port 53 needs root")
+	}
+	udp, err := net.ListenPacket("udp", "127.0.0.53:53")
+	if err != nil {
+		t.Skipf("no stand-in for the machine's resolver: %v", err)
+	}
+	defer udp.Close()
+	tcp, err := net.Listen("tcp", "127.0.0.53:53")
+	if err != nil {
+		t.Skipf("no stand-in for the machine's resolver: %v", err)
+	}
+	defer tcp.Close()
+	own := ownAddress()
+	if own == "" {
+		t.Skip("this machine has no route out")
+	}
+	in, err := NewWay(&File{Address: "198.51.100.7"}, WaySpec{Type: "dns", Zone: "t.example.org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Listen != net.JoinHostPort(own, "53") {
+		t.Fatalf("the DNS way listens on %q, want %s:53", in.Listen, own)
+	}
+}
+
+// Through the API: a user's devices, limited, and who is online over
+// which way; a way changed whole; the address moved for every way; the
+// machine's figures; a user added with a key of the panel's.
+func TestPhaseEightAPI(t *testing.T) {
+	ts := startServer(t, func(f *File) {
+		f.Users[0].Devices = 1
+		f.Inbounds = f.Inbounds[:1] // TLS alone
+	})
+	alice, _ := ts.User("alice")
+	ch, err := connect(t, alice.Link, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	dest, body := payloadServer(t, 64<<10)
+	if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("through the tunnel: %v", err)
+	}
+	var users []UserView
+	if _, err := ts.call("GET", "/api/users", nil, &users); err != nil || len(users) != 1 {
+		t.Fatal(err)
+	}
+	u := users[0]
+	if u.Devices != 1 || len(u.Online) != 1 || len(u.Online[0].Ways) != 1 || u.Online[0].Ways[0] != "tls" || len(u.Online[0].From) != 1 || u.Online[0].From[0] != "127.0.0.1" {
+		t.Fatalf("alice online: %+v", u)
+	}
+	// What she used is what went through, give or take the protocol's
+	// own: not each way's.
+	if u.Used < int64(len(body)) || u.Used > int64(len(body))*2 {
+		t.Errorf("alice used %d for %d", u.Used, len(body))
+	}
+
+	// A second device, while the first is on: turned away, told why.
+	session.SetDevice([]byte("another-device!!"))
+	defer session.SetDevice(nil)
+	_, err = connectWithin(t, alice.Link, 0, 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "devices") {
+		t.Fatalf("a second device: %v", err)
+	}
+
+	// A user with the panel's key; a bad key is refused.
+	key, _ := NewUser("x")
+	var bob UserView
+	if code, err := ts.call("POST", "/api/users", NewUserRequest{Name: "bob", Key: key.Key, Devices: 3}, &bob); err != nil || code != http.StatusCreated || bob.Devices != 3 {
+		t.Fatalf("bob: %d %v %+v", code, err, bob)
+	}
+	if f := ts.File(); f.Users[1].Key != key.Key {
+		t.Errorf("bob's key: %s", f.Users[1].Key)
+	}
+	if code, _ := ts.call("POST", "/api/users", NewUserRequest{Name: "carol", Key: "00"}, nil); code != http.StatusBadRequest {
+		t.Errorf("a bad key: %d", code)
+	}
+	if code, _ := ts.call("POST", "/api/users", NewUserRequest{Name: "dave", Key: key.Key}, nil); code != http.StatusBadRequest {
+		t.Errorf("a key another user has: %d", code)
+	}
+	two := 2
+	if _, err := ts.call("PATCH", "/api/users/alice", ChangeUserRequest{Devices: &two}, &u); err != nil || u.Devices != 2 {
+		t.Errorf("alice's devices changed: %v %+v", err, u)
+	}
+
+	// The TLS way changed: its name, its forms, and back.
+	name, forms := "other.test", []string{"pieces"}
+	var w WayView
+	if _, err := ts.call("PATCH", "/api/inbounds/1", ChangeWayRequest{Name: &name, Forms: &forms}, &w); err != nil || w.Name != "other.test" || len(w.Forms) != 1 || w.State != "serving" || w.Certificate != CertSelf {
+		t.Fatalf("the way changed: %v %+v", err, w)
+	}
+	bad := "203.0.113.7"
+	if code, _ := ts.call("PATCH", "/api/inbounds/1", ChangeWayRequest{Name: &bad}, nil); code != http.StatusBadRequest {
+		t.Errorf("a TLS name that is an address: %d", code)
+	}
+	if ts.File().Inbounds[0].Name != "other.test" {
+		t.Error("a refused change was kept")
+	}
+
+	// The address, for every way.
+	var st StatusView
+	if _, err := ts.call("PUT", "/api/address", map[string]any{"address": "vpn.example.org", "ways": true}, &st); err != nil || st.Address != "vpn.example.org" {
+		t.Fatalf("the address: %v %+v", err, st)
+	}
+	_, port, _ := net.SplitHostPort(ts.File().Inbounds[0].Listen)
+	if a := ts.File().Inbounds[0].Address; a != "vpn.example.org:"+port {
+		t.Errorf("the way's address: %s", a)
+	}
+
+	// The machine.
+	var sys SystemView
+	if _, err := ts.call("GET", "/api/system", nil, &sys); err != nil || sys.Cores < 1 || sys.Process.Goroutines < 1 {
+		t.Fatalf("the machine: %v %+v", err, sys)
+	}
+	if runtime.GOOS == "linux" && (sys.Memory.Total == 0 || sys.Uptime == 0 || sys.Disk.Total == 0 || sys.Process.Memory == 0) {
+		t.Errorf("the machine, on Linux: %+v", sys)
 	}
 }

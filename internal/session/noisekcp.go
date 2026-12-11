@@ -193,7 +193,8 @@ func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handl
 	cfg.Logger = cfg.logger().With("conv", conn.GetConv())
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	secured, err := Handshake(conn, cfg)
+	// The client is behind resolvers: where it is, is not known.
+	secured, err := HandshakeFrom(conn, cfg, "")
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		cfg.Logger.Debug("handshake failed", "err", err)

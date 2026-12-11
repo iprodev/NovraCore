@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -101,7 +102,7 @@ func otherHandler(decoy string, log *slog.Logger) http.Handler {
 func (c *cdnInbound) conn(ctx context.Context, conn *websocket.Conn) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
-	secured, err := session.Handshake(conn, c.session)
+	secured, err := session.HandshakeFrom(conn, c.session, clientAddr(conn.Request()))
 	if err != nil {
 		var refused *noise.RefusedError
 		if errors.As(err, &refused) {
@@ -111,4 +112,20 @@ func (c *cdnInbound) conn(ctx context.Context, conn *websocket.Conn) {
 	}
 	conn.SetDeadline(time.Time{})
 	session.Run(ctx, secured, c.session, c.handle)
+}
+
+// clientAddr is where the client of a request is: as a CDN in front says
+// (Cloudflare's CF-Connecting-IP, or the first of X-Forwarded-For), else
+// the address the request came from. What a request says of itself is not
+// proof: it names devices and shows who is online, nothing more.
+func clientAddr(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, h := range []string{r.Header.Get("CF-Connecting-IP"), strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0])} {
+		if ip := net.ParseIP(strings.TrimSpace(h)); ip != nil {
+			return net.JoinHostPort(ip.String(), "0")
+		}
+	}
+	return r.RemoteAddr
 }

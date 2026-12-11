@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -146,7 +147,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		// let go, so that the user has one session and not two.
 		sec.release()
 		s.d.setSplit(h.split)
-		w, aerr := s.d.attach(passed(sec.conn, s.pass), h.received, nil)
+		w, aerr := s.d.attach(cutBy(sec.conn, s.pass), h.received, nil)
 		if aerr != nil {
 			// This way is turned away; the session goes on over the
 			// ways it has.
@@ -154,7 +155,9 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 			return
 		}
 		log.Debug("a way carries the session too")
+		detach := attach(s.pass, sec.way)
 		<-w.done
+		detach()
 		return
 	}
 	if err != nil {
@@ -183,24 +186,40 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	late.Stop()
 	s.d.onClosed = func() { ss.remove(s) }
 	ss.add(s)
-	w, err := s.d.attach(passed(sec.conn, pass), 0, nil)
+	w, err := s.d.attach(cutBy(sec.conn, pass), 0, nil)
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
 		}
 		return
 	}
-	mux, err := smux.Server(s.d, durableSmuxConfig())
+	detach := attach(pass, sec.way)
+	// What the session carries is counted once, as its streams send and
+	// get it, not on each way: what a way lost and another sends again,
+	// and what keeps the ways alive, is not the user's.
+	rw := passed(s.d, pass)
+	mux, err := smux.Server(rw, durableSmuxConfig())
 	if err != nil {
 		s.d.Close()
+		detach()
 		return
 	}
 	go func() {
-		serve(ctx, mux, s.d, pass, log, handle)
+		serve(ctx, mux, rw, pass, log, handle)
 		s.d.Close()
 		if pass != nil && pass.Done != nil {
 			pass.Done()
 		}
 	}()
 	<-w.done
+	detach()
+}
+
+// cutBy is a way's connection, refused once pass is cut; nothing on it is
+// counted.
+func cutBy(conn *noise.Conn, pass *Pass) io.ReadWriteCloser {
+	if pass == nil || pass.Cut == nil {
+		return conn
+	}
+	return &counted{rw: conn, cut: pass.Cut}
 }

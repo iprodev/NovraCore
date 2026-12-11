@@ -224,6 +224,9 @@ type User struct {
 	Expires  string `json:"expires,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
 	Note     string `json:"note,omitempty"`
+	// Devices is how many of the user's devices may be connected at
+	// once; any number if 0. One past it is turned away, told why.
+	Devices int `json:"devices,omitempty"`
 }
 
 // API is the management API.
@@ -550,6 +553,9 @@ func (f *File) Validate() error {
 		}
 		if _, err := ParseExpires(u.Expires); err != nil {
 			return bad("%s: expires: %v", where, err)
+		}
+		if u.Devices < 0 {
+			return bad("%s: devices below zero", where)
 		}
 	}
 	if f.API != nil {

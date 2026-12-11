@@ -91,7 +91,7 @@ func newBook() *book {
 	return &book{users: map[string]noise.Refusal{}, in: map[string]int{}, out: map[string]int{}, cut: make(chan struct{})}
 }
 
-func (b *book) gate(user []byte) (*session.Pass, noise.Refusal, bool) {
+func (b *book) gate(user []byte, _ session.Hello) (*session.Pass, noise.Refusal, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	name := "keyless"

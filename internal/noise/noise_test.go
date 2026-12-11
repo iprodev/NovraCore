@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -35,7 +36,7 @@ func handshake(t *testing.T, serverPriv []byte, admit Admit, dial func(net.Conn)
 	return cli, <-srv, cerr
 }
 
-func everyone(user []byte) (Refusal, bool) { return Admitted, true }
+func everyone(user, _ []byte) (Refusal, bool) { return Admitted, true }
 
 func traffic(t *testing.T, cli, srv *Conn) {
 	t.Helper()
@@ -61,7 +62,7 @@ func traffic(t *testing.T, cli, srv *Conn) {
 func TestWithoutAUserKey(t *testing.T) {
 	priv, pub, _ := GenerateKey()
 	var asked [][]byte
-	admit := func(user []byte) (Refusal, bool) { asked = append(asked, user); return Admitted, true }
+	admit := func(user, _ []byte) (Refusal, bool) { asked = append(asked, user); return Admitted, true }
 	cli, srv, cerr := handshake(t, priv, admit, func(c net.Conn) (*Conn, error) { return Client(c, pub) })
 	if cerr != nil || srv.err != nil {
 		t.Fatalf("handshake: client %v, server %v", cerr, srv.err)
@@ -92,7 +93,7 @@ func TestWhoIsTurnedAway(t *testing.T) {
 	userPriv, userPub, _ := GenerateKey()
 	_, otherPub, _ := GenerateKey()
 	only := func(want []byte, reason Refusal) Admit {
-		return func(user []byte) (Refusal, bool) {
+		return func(user, _ []byte) (Refusal, bool) {
 			if user == nil || !bytes.Equal(user, want) {
 				return Admitted, false
 			}
@@ -124,7 +125,7 @@ func TestWhoIsTurnedAway(t *testing.T) {
 	}{
 		{"unknown user", only(otherPub, Admitted), asUser(pub)},
 		{"no key", only(userPub, Admitted), func(c net.Conn) (*Conn, error) { return Client(c, pub) }},
-		{"no key, refused", func([]byte) (Refusal, bool) { return Disabled, true }, func(c net.Conn) (*Conn, error) { return Client(c, pub) }},
+		{"no key, refused", func(_, _ []byte) (Refusal, bool) { return Disabled, true }, func(c net.Conn) (*Conn, error) { return Client(c, pub) }},
 		{"another server's key", everyone, asUser(otherPub)},
 		{"another server's key, no user", everyone, func(c net.Conn) (*Conn, error) { return Client(c, otherPub) }},
 	}
@@ -228,5 +229,60 @@ func TestFeatures(t *testing.T) {
 			}
 			traffic(t, cli, srv.conn)
 		})
+	}
+}
+
+// A client names its device; the server is told it with the user, and a
+// server that reads only the flags is not put out by it. A refusal for
+// too many devices reaches the client.
+func TestADevice(t *testing.T) {
+	serverPriv, serverPub, _ := GenerateKey()
+	userPriv, _, _ := GenerateKey()
+	device := []byte("0123456789abcdef")
+	for _, c := range []struct {
+		name   string
+		device []byte
+		refuse bool
+	}{{"named", device, false}, {"unnamed", nil, false}, {"one too many", device, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			var told []byte
+			admit := func(user, dev []byte) (Refusal, bool) {
+				told = append([]byte(nil), dev...)
+				if c.refuse {
+					return TooManyDevices, true
+				}
+				return Admitted, true
+			}
+			done := make(chan error, 1)
+			var srv *Conn
+			var agreed Features
+			go func() {
+				var err error
+				srv, _, agreed, err = AcceptOffering(b, serverPriv, admit, Ways)
+				done <- err
+			}()
+			cli, got, err := ClientFrom(a, serverPub, userPriv, Ways, c.device)
+			serr := <-done
+			if c.refuse {
+				var refused *RefusedError
+				if !errors.As(err, &refused) || refused.Reason != TooManyDevices || !strings.Contains(err.Error(), "devices") {
+					t.Fatalf("a refusal for too many devices: %v", err)
+				}
+				return
+			}
+			if err != nil || serr != nil {
+				t.Fatal(err, serr)
+			}
+			if string(told) != string(c.device) || got != Ways || agreed != Ways {
+				t.Fatalf("the server was told %q, agreed %d/%d", told, got, agreed)
+			}
+			traffic(t, cli, srv)
+		})
+	}
+	if _, _, err := ClientFrom(nil, serverPub, userPriv, 0, []byte("short")); err == nil {
+		t.Error("a device named in too few bytes")
 	}
 }

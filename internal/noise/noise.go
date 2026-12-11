@@ -15,7 +15,10 @@
 // A user's client may offer the server features in its first message (one
 // byte of flags); the server answers with those it takes, after the
 // refusal byte of its own message. A server that knows of none ignores the
-// offer, and a client that offered none is answered as before.
+// offer, and a client that offered none is answered as before. After the
+// flags the client may name the device it runs on (DeviceSize bytes), so
+// that a server can count a user's devices; a server that does not count
+// them reads past it.
 //
 // Every Noise message travels with a two-byte big-endian length prefix.
 package noise
@@ -78,11 +81,15 @@ type Refusal byte
 
 // Refusals.
 const (
-	Admitted Refusal = 0
-	Expired  Refusal = 1 // the user's time has run out
-	UsedUp   Refusal = 2 // the traffic the user was given is used up
-	Disabled Refusal = 3 // the user has been turned off
+	Admitted       Refusal = 0
+	Expired        Refusal = 1 // the user's time has run out
+	UsedUp         Refusal = 2 // the traffic the user was given is used up
+	Disabled       Refusal = 3 // the user has been turned off
+	TooManyDevices Refusal = 4 // as many of the user's devices are connected as may be
 )
+
+// DeviceSize is the size of a device's name in a first message.
+const DeviceSize = 16
 
 func (r Refusal) String() string {
 	switch r {
@@ -94,6 +101,8 @@ func (r Refusal) String() string {
 		return "the traffic this user was given is used up"
 	case Disabled:
 		return "this user has been turned off"
+	case TooManyDevices:
+		return "as many of this user's devices are connected as may be"
 	}
 	return fmt.Sprintf("refused for a reason this version does not know (%d)", byte(r))
 }
@@ -209,6 +218,15 @@ func ClientUser(rw io.ReadWriteCloser, serverPublic, userPrivate []byte) (*Conn,
 // ClientOffering is ClientUser offering the server features, and returns
 // those the server agreed to: none from a server that knows of none.
 func ClientOffering(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer Features) (*Conn, Features, error) {
+	return ClientFrom(rw, serverPublic, userPrivate, offer, nil)
+}
+
+// ClientFrom is ClientOffering from the device named device (DeviceSize
+// bytes; nil names none).
+func ClientFrom(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer Features, device []byte) (*Conn, Features, error) {
+	if device != nil && len(device) != DeviceSize {
+		return nil, 0, fmt.Errorf("noise: a device is named in %d bytes", DeviceSize)
+	}
 	if len(serverPublic) != KeySize {
 		return nil, 0, ErrBadKey
 	}
@@ -228,8 +246,8 @@ func ClientOffering(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, off
 		return nil, 0, err
 	}
 	var first []byte
-	if offer != 0 {
-		first = []byte{byte(offer)}
+	if offer != 0 || device != nil {
+		first = append([]byte{byte(offer)}, device...)
 	}
 	msg, _, _, err := hs.WriteMessage(nil, first)
 	if err != nil {
@@ -261,9 +279,10 @@ func ClientOffering(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, off
 
 // Admit decides whether a client may open a session. user is the client's
 // static public key, or nil for a client that has none (the handshake of
-// links made before users existed). known false means the server answers
-// nothing; known true with a refusal sends the refusal back.
-type Admit func(user []byte) (reason Refusal, known bool)
+// links made before users existed); device is the device it names, nil if
+// none. known false means the server answers nothing; known true with a
+// refusal sends the refusal back.
+type Admit func(user, device []byte) (reason Refusal, known bool)
 
 // Accept runs the responder side of either handshake over rw and returns
 // the client's static public key, nil for a client without one. Before it
@@ -316,11 +335,14 @@ func AcceptOffering(rw io.ReadWriteCloser, private []byte, admit Admit, offer Fe
 	if err != nil {
 		return nil, nil, 0, ErrNotHandshake
 	}
-	var user []byte
+	var user, device []byte
 	if pattern.Name == noise.HandshakeIK.Name {
 		user = hs.PeerStatic()
+		if len(first) >= 1+DeviceSize {
+			device = first[1 : 1+DeviceSize]
+		}
 	}
-	reason, known := admit(user)
+	reason, known := admit(user, device)
 	if !known || (user == nil && reason != Admitted) {
 		// A client without a key learns nothing either way: the old
 		// handshake has no room for a reason.

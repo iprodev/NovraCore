@@ -60,6 +60,7 @@ type Server struct {
 	// version is the program's, for the status; since, when it ran.
 	version string
 	since   time.Time
+	sampler sampler
 }
 
 // SetVersion tells the server the version of the program it is, which its

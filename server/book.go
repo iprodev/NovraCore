@@ -3,10 +3,15 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,15 +45,52 @@ type account struct {
 	quota    atomic.Int64
 	expires  time.Time
 	disabled bool
+	devices  int // how many devices at once; any number if 0
 
 	up, down atomic.Int64
 	sessions map[*live]struct{}
 }
 
-// live is one open session.
+// live is one open session. Its other fields are under book.mu.
 type live struct {
 	cut  chan struct{}
 	once sync.Once
+
+	// device names the client's device: the name it gave, else where
+	// it came from.
+	device string
+	since  time.Time
+	// ways are the ways that carry it now; seen, when the last of them
+	// went, or when it began.
+	ways map[*wayAt]struct{}
+	seen time.Time
+}
+
+// wayAt is a way that carries a session, since when.
+type wayAt struct {
+	session.Way
+	since time.Time
+}
+
+// stillHere is how long a session whose ways are gone still counts as its
+// device's: its client is most likely finding another way.
+const stillHere = 30 * time.Second
+
+// here reports whether the session's device counts as connected.
+func (l *live) here(now time.Time) bool {
+	return len(l.ways) > 0 || now.Sub(l.seen) < stillHere
+}
+
+// deviceOf names a client's device for counting: the name it gave, or
+// else the address it came from, or else nothing that matches another.
+func deviceOf(h session.Hello) string {
+	if h.Device != "" {
+		return "d:" + h.Device
+	}
+	if host, _, err := net.SplitHostPort(h.From); err == nil && host != "" {
+		return "a:" + host
+	}
+	return ""
 }
 
 func (l *live) end() { l.once.Do(func() { close(l.cut) }) }
@@ -111,6 +153,7 @@ func (b *book) set(users []User, keyless bool) error {
 		a.quota.Store(int64(e.u.Quota))
 		a.expires = e.expires
 		a.disabled = e.u.Disabled
+		a.devices = e.u.Devices
 		byName[a.name] = a
 		byKey[a.public] = a
 	}
@@ -170,7 +213,7 @@ func (a *account) cutAll() {
 }
 
 // gate is the session.Gate of the server.
-func (b *book) gate(user []byte) (*session.Pass, noise.Refusal, bool) {
+func (b *book) gate(user []byte, hello session.Hello) (*session.Pass, noise.Refusal, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var a *account
@@ -188,10 +231,15 @@ func (b *book) gate(user []byte) (*session.Pass, noise.Refusal, bool) {
 			return nil, 0, false
 		}
 	}
-	if r := a.refusal(b.now()); r != noise.Admitted {
+	now := b.now()
+	if r := a.refusal(now); r != noise.Admitted {
 		return nil, r, true
 	}
-	l := &live{cut: make(chan struct{})}
+	device := deviceOf(hello)
+	if a.devices > 0 && !a.mayCome(device, now) {
+		return nil, noise.TooManyDevices, true
+	}
+	l := &live{cut: make(chan struct{}), device: device, since: now, seen: now, ways: map[*wayAt]struct{}{}}
 	a.sessions[l] = struct{}{}
 	return &session.Pass{
 		Count: func(in, out int) { b.count(a, in, out) },
@@ -201,8 +249,105 @@ func (b *book) gate(user []byte) (*session.Pass, noise.Refusal, bool) {
 			delete(a.sessions, l)
 			b.mu.Unlock()
 		},
+		Attach: func(w session.Way) func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			at := &wayAt{Way: w, since: b.now()}
+			l.ways[at] = struct{}{}
+			return func() {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				delete(l.ways, at)
+				l.seen = b.now()
+			}
+		},
 		Value: a,
 	}, noise.Admitted, true
+}
+
+// mayCome reports whether a client on device may come in: its device is
+// connected already, or fewer devices than the user may have are.
+// Called with b.mu held.
+func (a *account) mayCome(device string, now time.Time) bool {
+	devices := map[string]bool{}
+	others := 0 // sessions whose device is not known: one each
+	for l := range a.sessions {
+		if !l.here(now) {
+			continue
+		}
+		if l.device == "" {
+			others++
+			continue
+		}
+		if device != "" && l.device == device {
+			return true
+		}
+		devices[l.device] = true
+	}
+	return len(devices)+others < a.devices
+}
+
+// Online is one of a user's devices that is connected: over which ways,
+// from where, since when.
+type Online struct {
+	// Device is a short name for the device, the same for as long as it
+	// connects the same way: for telling devices apart.
+	Device string `json:"device"`
+	// Ways are the kinds of way that carry its sessions now.
+	Ways []string `json:"ways"`
+	// From are the addresses it comes from, without ports.
+	From  []string  `json:"from,omitempty"`
+	Since time.Time `json:"since"`
+}
+
+// online returns the devices of each user that are connected.
+func (b *book) online() map[string][]Online {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := map[string][]Online{}
+	for name, a := range b.byName {
+		byDevice := map[string]*Online{}
+		var list []*Online
+		for l := range a.sessions {
+			if len(l.ways) == 0 {
+				continue
+			}
+			key := l.device
+			if key == "" {
+				key = fmt.Sprintf("s:%p", l)
+			}
+			o := byDevice[key]
+			if o == nil {
+				o = &Online{Device: shortDevice(key), Since: l.since}
+				byDevice[key] = o
+				list = append(list, o)
+			}
+			if l.since.Before(o.Since) {
+				o.Since = l.since
+			}
+			for w := range l.ways {
+				if !slices.Contains(o.Ways, w.Kind) && w.Kind != "" {
+					o.Ways = append(o.Ways, w.Kind)
+				}
+				if host, _, err := net.SplitHostPort(w.From); err == nil && host != "" && !slices.Contains(o.From, host) {
+					o.From = append(o.From, host)
+				}
+			}
+		}
+		for _, o := range list {
+			slices.Sort(o.Ways)
+			slices.Sort(o.From)
+			out[name] = append(out[name], *o)
+		}
+		slices.SortFunc(out[name], func(x, y Online) int { return x.Since.Compare(y.Since) })
+	}
+	return out
+}
+
+// shortDevice is a short, stable name for a device's key.
+func shortDevice(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:4])
 }
 
 // count adds what a session carried to its account and cuts the account's

@@ -29,7 +29,8 @@ import (
 //	POST   /api/inbounds            add a way in (WaySpec), on a free port; it starts at once
 //	PATCH  /api/inbounds/{n}        move way n to another port, or turn it off or on (ChangeWayRequest)
 //	DELETE /api/inbounds/{n}        take way n away
-//	PUT    /api/address             set where clients reach the machine ({"address": …})
+//	PUT    /api/address             set where clients reach the machine ({"address": …, "ways": true to move every way there})
+//	GET    /api/system              the machine: processor, memory, disk, network, load, uptime (SystemView)
 //	GET    /api/routing             the routing
 //	PUT    /api/routing             set the routing
 //	POST   /api/reload              read the configuration file again
@@ -49,6 +50,10 @@ type UserView struct {
 	Disabled  bool      `json:"disabled"`
 	Note      string    `json:"note,omitempty"`
 	Sessions  int       `json:"sessions"`
+	// Devices is how many devices the user may have connected at once
+	// (any number if 0); Online, those connected now.
+	Devices int      `json:"devices,omitempty"`
+	Online  []Online `json:"online,omitempty"`
 	// State is "active", "expired", "used up" or "disabled".
 	State string `json:"state"`
 	Link  string `json:"link,omitempty"`
@@ -93,6 +98,11 @@ type NewUserRequest struct {
 	Days    int    `json:"days,omitempty"`
 	Expires string `json:"expires,omitempty"`
 	Note    string `json:"note,omitempty"`
+	Devices int    `json:"devices,omitempty"`
+	// Key is the user's private key, in hexadecimal: for a user who has
+	// the same key on several servers (a panel's), and so one link for
+	// all. A new one if not given.
+	Key string `json:"key,omitempty"`
 }
 
 // ChangeUserRequest changes a user; what is left out stays as it is.
@@ -106,8 +116,11 @@ type ChangeUserRequest struct {
 	AddDays  int     `json:"add_days,omitempty"`
 	Disabled *bool   `json:"disabled,omitempty"`
 	Note     *string `json:"note,omitempty"`
+	Devices  *int    `json:"devices,omitempty"`
 	Reset    bool    `json:"reset,omitempty"`
 	NewKey   bool    `json:"new_key,omitempty"`
+	// Key sets the user's key (hexadecimal), as NewKey does at random.
+	Key string `json:"key,omitempty"`
 }
 
 // Errors the user actions return, for callers to tell apart.
@@ -143,6 +156,9 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("PATCH /api/users/{name}", s.apiChangeUser)
 	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
 	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
+	mux.HandleFunc("GET /api/system", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.System(), nil)
+	})
 	mux.HandleFunc("GET /api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Ways(), nil)
 	})
@@ -189,12 +205,14 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("PUT /api/address", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Address string `json:"address"`
+			// Ways has the ways there are reached there too.
+			Ways bool `json:"ways,omitempty"`
 		}
 		if err := decode(r, &req); err != nil {
 			reply(w, nil, err)
 			return
 		}
-		if err := s.SetAddress(req.Address); err != nil {
+		if err := s.SetAddress(req.Address, req.Ways); err != nil {
 			reply(w, nil, err)
 			return
 		}
@@ -355,14 +373,26 @@ func (s *Server) SetRouting(r Routing) error {
 	return err
 }
 
-// view shows a user with what they have used.
-func (s *Server) view(u User, usage map[string]Usage) UserView {
+// checkKey checks a user's private key given in hexadecimal.
+func checkKey(key string) error {
+	k, err := noise.ParseKey(strings.TrimSpace(key))
+	if err != nil {
+		return badRequest("key: %v", err)
+	}
+	if _, err := noise.PublicKey(k); err != nil {
+		return badRequest("key: %v", err)
+	}
+	return nil
+}
+
+// view shows a user with what they have used, and who of theirs is on.
+func (s *Server) view(u User, usage map[string]Usage, online map[string][]Online) UserView {
 	use := usage[u.Name]
 	exp, _ := ParseExpires(u.Expires)
 	v := UserView{
 		Name: u.Name, Quota: int64(u.Quota), Up: use.Up, Down: use.Down, Used: use.Up + use.Down,
 		Expires: u.Expires, ExpiresAt: exp, Disabled: u.Disabled, Note: u.Note, Sessions: use.Sessions,
-		State: "active",
+		Devices: u.Devices, Online: online[u.Name], State: "active",
 	}
 	switch {
 	case u.Disabled:
@@ -401,10 +431,10 @@ func (s *Server) Status() StatusView {
 // Users returns every user, with what each has used.
 func (s *Server) Users() []UserView {
 	f := s.File()
-	usage := s.book.usage()
+	usage, online := s.book.usage(), s.book.online()
 	views := make([]UserView, 0, len(f.Users))
 	for _, u := range f.Users {
-		views = append(views, s.view(u, usage))
+		views = append(views, s.view(u, usage, online))
 	}
 	return views
 }
@@ -415,7 +445,7 @@ func (s *Server) User(name string) (UserView, error) {
 	if !ok {
 		return UserView{}, notFound(name)
 	}
-	v := s.view(u, s.book.usage())
+	v := s.view(u, s.book.usage(), s.book.online())
 	link, err := s.UserLink(name)
 	if err != nil && !errors.Is(err, ErrNoWay) {
 		return UserView{}, err
@@ -440,7 +470,16 @@ func (s *Server) AddUser(req NewUserRequest) (UserView, error) {
 	if req.Quota < 0 {
 		return UserView{}, badRequest("quota below zero")
 	}
-	u.Quota, u.Expires, u.Note = req.Quota, strings.TrimSpace(req.Expires), req.Note
+	if req.Devices < 0 {
+		return UserView{}, badRequest("devices below zero")
+	}
+	if req.Key != "" {
+		if err := checkKey(req.Key); err != nil {
+			return UserView{}, err
+		}
+		u.Key = strings.ToLower(strings.TrimSpace(req.Key))
+	}
+	u.Quota, u.Expires, u.Note, u.Devices = req.Quota, strings.TrimSpace(req.Expires), req.Note, req.Devices
 	if req.Days > 0 {
 		u.Expires = expiresAfter(time.Time{}, s.now(), req.Days)
 	}
@@ -510,6 +549,21 @@ func ChangeUser(u *User, req ChangeUserRequest, now time.Time) error {
 	}
 	if req.Note != nil {
 		u.Note = *req.Note
+	}
+	if req.Devices != nil {
+		if *req.Devices < 0 {
+			return badRequest("devices below zero")
+		}
+		u.Devices = *req.Devices
+	}
+	if req.Key != "" {
+		if req.NewKey {
+			return badRequest("give key or new_key, not both")
+		}
+		if err := checkKey(req.Key); err != nil {
+			return err
+		}
+		u.Key = strings.ToLower(strings.TrimSpace(req.Key))
 	}
 	if req.NewKey {
 		n, err := NewUser(u.Name)
