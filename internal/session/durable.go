@@ -168,6 +168,7 @@ type way struct {
 	rw     io.ReadWriteCloser
 	wake   chan struct{}
 	done   chan struct{}
+	read   chan struct{} // closed when its reader stops
 	once   sync.Once
 	onLost func(error)
 
@@ -199,6 +200,10 @@ func (w *way) end() {
 		w.rw.Close()
 	})
 }
+
+// byeWait is how long an ending durable connection waits for its CLOSE to
+// be sent and its ways closed by the far end.
+const byeWait = 2 * time.Second
 
 func newDurable(cfg durableConfig, log *slog.Logger) *durable {
 	if log == nil {
@@ -348,19 +353,23 @@ func (d *durable) closeWith(err error, bye bool) {
 	}
 	d.mu.Unlock()
 	if bye && len(ways) > 0 {
+		// CLOSE on every way, and then each kept until the far end, told,
+		// closes it: so the CLOSE is read, not lost with a reset.
 		var said sync.WaitGroup
 		for _, w := range ways {
 			said.Add(1)
 			go func() {
 				defer said.Done()
-				writeFrame(w.rw, frameClose, nil)
+				if writeFrame(w.rw, frameClose, nil) == nil {
+					<-w.read
+				}
 			}()
 		}
 		sent := make(chan struct{})
 		go func() { said.Wait(); close(sent) }()
 		select {
 		case <-sent:
-		case <-time.After(2 * time.Second):
+		case <-time.After(byeWait):
 		}
 	}
 	for _, w := range ways {
@@ -388,7 +397,7 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(erro
 		return nil, fmt.Errorf("%w: it has %d bytes, of %d sent and %d it read", errMismatch, peerHas, d.next, d.acked)
 	}
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), onLost: onLost, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, heard: now, progress: now}
 	if len(d.ways) == 0 && d.next > peerHas {
 		// No way carried what was under way: all that the far end has
 		// not had goes again.
@@ -671,6 +680,7 @@ func (d *durable) waitForWay() {
 }
 
 func (d *durable) readLoop(w *way) {
+	defer close(w.read)
 	buf := make([]byte, maxFrame)
 	for {
 		typ, p, err := readFrame(w.rw, buf)
@@ -684,8 +694,11 @@ func (d *durable) readLoop(w *way) {
 		// may have failed first, as when the far end closed after saying
 		// so; what it gives twice is dropped.
 		if d.closed {
+			// Ended: what still comes is read and dropped until the far
+			// end closes too. A connection closed with bytes unread is
+			// reset, and a reset can take the CLOSE said on it with it.
 			d.mu.Unlock()
-			return
+			continue
 		}
 		w.heard = now
 		ok := true

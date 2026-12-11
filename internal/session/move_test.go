@@ -518,7 +518,7 @@ func TestSessionEnds(t *testing.T) {
 	chosen.Close()
 	time.Sleep(50 * time.Millisecond)
 	if srv.sessions.Len() != 1 {
-		t.Error("the chosen chain's session did not wait")
+		t.Errorf("the chosen chain's session did not wait: %d", srv.sessions.Len())
 	}
 	next := newTestTunnel(t, srv.addr, ks, transport.Env{Keep: keep})
 	if err := next.Warm(context.Background()); err != nil {
