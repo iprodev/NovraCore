@@ -188,7 +188,13 @@ func TestDevices(t *testing.T) {
 	if len(on) != 2 || on[0].Device == on[1].Device {
 		t.Fatalf("online: %+v", on)
 	}
-	if got := on[0]; len(got.Ways) != 2 || got.Ways[0] != "quic" || got.Ways[1] != "tls" || len(got.From) != 1 || got.From[0] != "198.51.100.1" {
+	// Which comes first, of two that came at the same moment, is the
+	// order of their names: the phone is the one from its address.
+	got := on[0]
+	if len(got.From) != 1 || got.From[0] != "198.51.100.1" {
+		got = on[1]
+	}
+	if len(got.Ways) != 2 || got.Ways[0] != "quic" || got.Ways[1] != "tls" || len(got.From) != 1 || got.From[0] != "198.51.100.1" {
 		t.Errorf("the phone online: %+v", got)
 	}
 

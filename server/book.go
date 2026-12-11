@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -339,7 +340,12 @@ func (b *book) online() map[string][]Online {
 			slices.Sort(o.From)
 			out[name] = append(out[name], *o)
 		}
-		slices.SortFunc(out[name], func(x, y Online) int { return x.Since.Compare(y.Since) })
+		slices.SortFunc(out[name], func(x, y Online) int {
+			if c := x.Since.Compare(y.Since); c != 0 {
+				return c
+			}
+			return strings.Compare(x.Device, y.Device)
+		})
 	}
 	return out
 }
