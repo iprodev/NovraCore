@@ -104,13 +104,13 @@ type resolver struct {
 	// while it is under way), betterWait being the wait after that.
 	rec      int
 	recFails int
-	carried  uint8 // types (by index, as bits) it has carried
-
-	// off leaves it out: the user does not want it asked.
-	off        bool
+	carried    uint8 // types (by index, as bits) it has carried
 	betterAt   time.Time
 	betterWait time.Duration
 	trying     bool
+
+	// off leaves it out: the user does not want it asked.
+	off bool
 }
 
 // allow takes one query out of the resolver's rate limit of rate queries
