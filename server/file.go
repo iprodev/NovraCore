@@ -43,6 +43,9 @@ type File struct {
 	Keyless bool `json:"keyless,omitempty"`
 	// Exit says what is done with each stream.
 	Exit Exit `json:"exit,omitzero"`
+	// Routing says where destinations are reached from: all from the
+	// server's own network if not given.
+	Routing *Routing `json:"routing,omitempty"`
 	// Inbounds are the ways in, in the order links list them.
 	Inbounds []Inbound `json:"inbounds"`
 	Users    []User    `json:"users"`
@@ -453,6 +456,12 @@ func writeAtomic(path string, b []byte, mode os.FileMode) error {
 func (f *File) Validate() error {
 	bad := func(format string, a ...any) error {
 		return fmt.Errorf("%w: %s", ErrConfig, fmt.Sprintf(format, a...))
+	}
+	if err := f.Routing.Validate(); err != nil {
+		return bad("%v", err)
+	}
+	if f.Routing != nil && f.Exit.Mode == ModePipe {
+		return bad("routing: in pipe mode every stream goes to the upstream; routing is for relay mode")
 	}
 	switch f.Exit.Mode {
 	case "", ModeRelay:

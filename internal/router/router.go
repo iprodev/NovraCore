@@ -506,6 +506,10 @@ func (r *Router) Names() bool { return r != nil && r.names }
 // speaks.
 func (r *Router) Sniffs() bool { return r != nil && (r.names || r.sniff) }
 
+// Protocols reports whether any rule fits by what an application speaks,
+// which is read from what it sends first even where its name is given.
+func (r *Router) Protocols() bool { return r != nil && r.sniff }
+
 // Looks reports whether the router looks names up, given a way to: where
 // the domain strategy asks for it and a rule fits by address.
 func (r *Router) Looks() bool { return r != nil && r.strategy != AsIs && r.addrs }

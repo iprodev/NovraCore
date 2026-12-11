@@ -127,6 +127,21 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("PATCH /api/users/{name}", s.apiChangeUser)
 	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
 	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
+	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Routing(), nil)
+	})
+	mux.HandleFunc("PUT /api/routing", func(w http.ResponseWriter, r *http.Request) {
+		var req Routing
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetRouting(req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.Routing(), nil)
+	})
 	mux.HandleFunc("POST /api/reload", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Reload(); err != nil {
 			reply(w, nil, badRequest("%v", err))
@@ -232,6 +247,40 @@ func (s *Server) apiLink(w http.ResponseWriter, r *http.Request) {
 
 // What follows is what the API does, for the API and for a program that
 // changes a server's users where the server is not running.
+
+// Routing is the server's routing; one with no rules and no outbounds,
+// where everything is reached directly, if it has none.
+func (s *Server) Routing() Routing {
+	if r := s.File().Routing; r != nil {
+		return *r
+	}
+	return Routing{}
+}
+
+// SetRouting takes r as the server's routing, writes it to the file and
+// takes it into use; an empty routing removes it.
+func (s *Server) SetRouting(r Routing) error {
+	var next *Routing
+	if len(r.Rules) > 0 || len(r.Outbounds) > 0 || len(r.Lists) > 0 || (r.Default != "" && r.Default != OutboundDirect) || r.DomainStrategy != "" {
+		next = &r
+	}
+	if err := next.Validate(); err != nil {
+		return badRequest("%v", err)
+	}
+	if next != nil {
+		if _, err := newRoutes(next, s.dir); err != nil { // its lists can be read
+			return badRequest("%v", err)
+		}
+	}
+	_, err := s.change(func(f *File) error {
+		if next != nil && f.Exit.Mode == ModePipe {
+			return badRequest("routing: in pipe mode every stream goes to the upstream")
+		}
+		f.Routing = next
+		return nil
+	})
+	return err
+}
 
 // view shows a user with what they have used.
 func (s *Server) view(u User, usage map[string]Usage) UserView {

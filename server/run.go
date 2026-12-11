@@ -103,7 +103,9 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 		}
 	}
 	s.file, s.started = f, f
-	s.exit = s.exitFor(f)
+	if s.exit, err = s.exitFor(f); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -117,9 +119,17 @@ func (s *Server) File() *File {
 // PublicKey is the server's public key.
 func (s *Server) PublicKey() []byte { return s.public }
 
-func (s *Server) exitFor(f *File) func(context.Context, net.Conn) {
+func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 	policy := Policy{Ports: f.Exit.AllowPorts, AllowPrivate: f.Exit.AllowPrivate}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, s.accountFor, s.log)
+	var rt relay.Router
+	if f.Routing != nil {
+		r, err := newRoutes(f.Routing, s.dir)
+		if err != nil {
+			return nil, err
+		}
+		rt = r
+	}
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
@@ -151,12 +161,16 @@ func (s *Server) Reload() error {
 
 // apply makes f the server's configuration.
 func (s *Server) apply(f *File) error {
+	exit, err := s.exitFor(f)
+	if err != nil {
+		return err
+	}
 	if err := s.book.set(f.Users, f.Keyless); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.file = f
-	s.exit = s.exitFor(f)
+	s.exit = exit
 	started := s.started
 	s.mu.Unlock()
 	if !sameInbounds(started, f) {

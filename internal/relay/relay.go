@@ -37,6 +37,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -240,8 +241,34 @@ type Server struct {
 	// is; false when there is none to tell (a client without a key).
 	// Unset, account requests are answered "command not supported".
 	Account func(ctx context.Context) (Account, bool)
-	Logger  *slog.Logger
+	// Route, if set, decides where each destination is reached from:
+	// the server's own network, a proxy, or nowhere.
+	Route  Router
+	Logger *slog.Logger
 }
+
+// A Router decides where a relay's destinations are reached from.
+type Router interface {
+	// Sniffs reports whether a connection is decided by what its
+	// application sends first — the name it wants, what it speaks — for
+	// a destination known by its address (byName false) or by its name.
+	Sniffs(byName bool) bool
+	// Decide says how dst, over network ("tcp" or "udp"), is reached: by
+	// the server itself (a nil Outbound) or through an Outbound; an
+	// error refuses it. name and protocol are what the application's
+	// first bytes said, where they were read.
+	Decide(ctx context.Context, network string, dst transport.Address, name, protocol string) (Outbound, error)
+}
+
+// An Outbound reaches destinations for a relay, as a proxy does.
+type Outbound interface {
+	DialStream(ctx context.Context, dst transport.Address) (net.Conn, error)
+	DialPacket(ctx context.Context, dst transport.Address) (net.Conn, error)
+}
+
+// sniffWait is how long an application has to say whom it wants, where
+// the router asks.
+const sniffWait = 300 * time.Millisecond
 
 // Handle serves one stream: it reads the request, checks the policy,
 // connects, replies, and then copies bytes until both sides have finished
@@ -280,7 +307,7 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	if command == CmdPacket {
-		conn, err := s.dialPacket(ctx, dst)
+		conn, err := s.routePacket(ctx, dst)
 		if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {
 			if conn != nil {
 				conn.Close()
@@ -291,7 +318,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		relayPackets(ctx, stream, conn)
 		return
 	}
-	conn, err := s.dial(ctx, dst)
+	if ip, isIP := dst.IP(); s.Route != nil && s.Route.Sniffs(!isIP) && s.Policy.AllowsPort(dst.Port()) && (!isIP || s.Policy.AllowsIP(ip)) {
+		s.sniffed(ctx, stream, command, dst, log)
+		return
+	}
+	conn, err := s.routeStream(ctx, dst, "", "")
 	if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {
 		if conn != nil {
 			conn.Close()
@@ -306,9 +337,84 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 	transport.Join(ctx, stream, conn)
 }
 
+// sniffed serves a connection whose destination is decided by what its
+// application sends first: it is told the destination is reached, what it
+// sends is read, and only then is the destination reached, or the
+// connection broken off.
+func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst transport.Address, log *slog.Logger) {
+	if err := WriteReply(stream, transport.DialOK); err != nil {
+		return
+	}
+	var app net.Conn = stream
+	if command == CmdFramed {
+		app = NewFramedConn(stream)
+	}
+	first, name := router.ReadFirst(app, sniffWait)
+	conn, err := s.routeStream(ctx, dst, name, router.Protocol(first))
+	if err != nil {
+		log.Debug("relay failed", "dst", dst, "name", name, "err", err)
+		if f, ok := app.(*FramedConn); ok {
+			f.Abort()
+		} else {
+			stream.Close()
+		}
+		return
+	}
+	if len(first) > 0 {
+		if _, err := conn.Write(first); err != nil {
+			conn.Close()
+			app.Close()
+			return
+		}
+	}
+	transport.Join(ctx, app, conn)
+}
+
+// routeStream reaches dst for a connection, where the router says.
+func (s *Server) routeStream(ctx context.Context, dst transport.Address, name, protocol string) (net.Conn, error) {
+	if s.Route == nil {
+		return s.dial(ctx, dst)
+	}
+	if !s.Policy.AllowsPort(dst.Port()) {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	out, err := s.Route.Decide(ctx, "tcp", dst, name, protocol)
+	if err != nil {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: err}
+	}
+	if out == nil {
+		return s.dial(ctx, dst)
+	}
+	if ip, isIP := dst.IP(); isIP && !s.Policy.AllowsIP(ip) {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	return out.DialStream(ctx, dst)
+}
+
+// routePacket opens a flow of datagrams to dst, where the router says.
+func (s *Server) routePacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	if s.Route == nil {
+		return s.dialPacket(ctx, dst)
+	}
+	if !s.Policy.AllowsPort(dst.Port()) {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	out, err := s.Route.Decide(ctx, "udp", dst, "", "")
+	if err != nil {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: err}
+	}
+	if out == nil {
+		return s.dialPacket(ctx, dst)
+	}
+	if ip, isIP := dst.IP(); isIP && !s.Policy.AllowsIP(ip) {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	return out.DialPacket(ctx, dst)
+}
+
 // dialPacket opens a UDP socket connected to the first permitted address
 // of dst, so that only dst can answer on it.
-func (s *Server) dialPacket(ctx context.Context, dst transport.Address) (*net.UDPConn, error) {
+func (s *Server) dialPacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
 	if !s.Policy.AllowsPort(dst.Port()) {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed}
 	}
@@ -316,7 +422,11 @@ func (s *Server) dialPacket(ctx context.Context, dst transport.Address) (*net.UD
 	if err != nil {
 		return nil, err
 	}
-	return net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(candidates[0], dst.Port())))
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(candidates[0], dst.Port())))
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (s *Server) dial(ctx context.Context, dst transport.Address) (net.Conn, error) {

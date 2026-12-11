@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/iprodev/novracore/internal/geo"
+	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/router"
+	"github.com/iprodev/novracore/internal/socks5"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// Routing says where the server reaches its clients' destinations from,
+// as Xray's routing does: each rule sends what it fits to an outbound —
+// "direct" (the server's own network), "block", or one of Outbounds, a
+// proxy — and what no rule fits goes to Default.
+type Routing struct {
+	// Rules are looked at in order; the first that fits decides. They
+	// are written as the client's are (domain, domain_suffix, ip, list,
+	// port, network, protocol), with "outbound" naming where to; their
+	// "action" is not used.
+	Rules []router.Rule `json:"rules,omitempty"`
+	// Default is where a destination no rule fits goes: "direct" if not
+	// given, "block", or an outbound's tag.
+	Default string `json:"default,omitempty"`
+	// DomainStrategy is "as_is" (the default), "ip_if_non_match" or
+	// "ip_on_demand": whether a name is looked up for rules by address.
+	DomainStrategy string `json:"domain_strategy,omitempty"`
+	// Lists are lists of the operator's own: a name, and the file.
+	Lists map[string]string `json:"lists,omitempty"`
+	// Outbounds are the proxies rules may send destinations to.
+	Outbounds []Outbound `json:"outbounds,omitempty"`
+}
+
+// The outbounds every routing has.
+const (
+	OutboundDirect = "direct"
+	OutboundBlock  = "block"
+)
+
+// Kinds of outbound.
+const (
+	OutboundSOCKS5 = "socks5"
+	OutboundHTTP   = "http"
+)
+
+// Outbound is a proxy destinations can be sent through. With several
+// servers, connections are spread over them in turn, and a server that
+// does not answer is left alone for a while.
+type Outbound struct {
+	Tag string `json:"tag"`
+	// Type is "socks5" or "http" (HTTP CONNECT, which carries no UDP).
+	Type string `json:"type"`
+	// Servers are the proxy's addresses, host:port.
+	Servers  []string `json:"servers"`
+	Username string   `json:"username,omitempty"`
+	Password string   `json:"password,omitempty"`
+}
+
+// maxOutbounds and maxOutboundServers keep a file from being a way to make
+// the server slow.
+const (
+	maxOutbounds       = 64
+	maxOutboundServers = 256
+	// restAfterFailure is how long a proxy's server that did not answer
+	// is left alone.
+	restAfterFailure = 30 * time.Second
+)
+
+// Validate checks the routing without reading the files it names.
+func (r *Routing) Validate() error {
+	if r == nil {
+		return nil
+	}
+	_, err := r.config()
+	if err != nil {
+		return err
+	}
+	return r.check()
+}
+
+func (r *Routing) check() error {
+	if len(r.Outbounds) > maxOutbounds {
+		return fmt.Errorf("routing: outbounds: at most %d", maxOutbounds)
+	}
+	tags := map[string]bool{OutboundDirect: true, OutboundBlock: true}
+	for i, o := range r.Outbounds {
+		bad := func(format string, a ...any) error {
+			return fmt.Errorf("routing: outbounds[%d]: %s", i, fmt.Sprintf(format, a...))
+		}
+		if !goodTag(o.Tag) {
+			return bad("tag: 1 to 64 of a-z, 0-9, - and _")
+		}
+		if tags[o.Tag] {
+			return bad("tag %q is taken", o.Tag)
+		}
+		tags[o.Tag] = true
+		if o.Type != OutboundSOCKS5 && o.Type != OutboundHTTP {
+			return bad("type: want %s or %s", OutboundSOCKS5, OutboundHTTP)
+		}
+		if len(o.Servers) == 0 || len(o.Servers) > maxOutboundServers {
+			return bad("servers: from 1 to %d, as host:port", maxOutboundServers)
+		}
+		for _, srv := range o.Servers {
+			host, port, err := net.SplitHostPort(srv)
+			if err != nil || host == "" || port == "" {
+				return bad("servers: %q is not host:port", srv)
+			}
+		}
+		if len(o.Username) > 255 || len(o.Password) > 255 {
+			return bad("the name and password are 255 bytes at most")
+		}
+	}
+	known := func(tag string) bool { return tag == "" || tags[tag] }
+	for i, rule := range r.Rules {
+		if rule.Outbound == "" {
+			return fmt.Errorf("routing: rules[%d]: outbound: where what it fits goes (direct, block, or an outbound's tag)", i)
+		}
+		if !known(rule.Outbound) {
+			return fmt.Errorf("routing: rules[%d]: there is no outbound %q", i, rule.Outbound)
+		}
+	}
+	if !known(r.Default) {
+		return fmt.Errorf("routing: default: there is no outbound %q", r.Default)
+	}
+	return nil
+}
+
+// goodTag reports whether tag can name an outbound.
+func goodTag(tag string) bool {
+	if tag == "" || len(tag) > 64 {
+		return false
+	}
+	return strings.Trim(tag, "abcdefghijklmnopqrstuvwxyz0123456789-_") == ""
+}
+
+// config is the routing as the router takes it: outbounds become actions,
+// a proxy the action tunnel.
+func (r *Routing) config() (router.Config, error) {
+	c := router.Config{DomainStrategy: r.DomainStrategy, Lists: r.Lists, Default: router.Direct}
+	action := func(tag string) (router.Action, string) {
+		switch tag {
+		case "", OutboundDirect:
+			return router.Direct, ""
+		case OutboundBlock:
+			return router.Block, ""
+		}
+		return router.Tunnel, tag
+	}
+	for _, rule := range r.Rules {
+		rule.Action, rule.Outbound = action(rule.Outbound)
+		c.Rules = append(c.Rules, rule)
+	}
+	// A proxy by default is the router's tunnel, with no profile named.
+	c.Default, _ = action(r.Default)
+	if err := c.Validate(); err != nil {
+		return router.Config{}, fmt.Errorf("routing: %w", err)
+	}
+	return c, nil
+}
+
+// routes is a routing ready for the relay.
+type routes struct {
+	router    *router.Router
+	outbounds map[string]*pool
+	// fallback is the outbound of what no rule fits, if a proxy.
+	fallback string
+}
+
+// newRoutes makes the relay's router of r, reading the lists it names
+// from beside the file (dir).
+func newRoutes(r *Routing, dir string) (*routes, error) {
+	c, err := r.config()
+	if err != nil {
+		return nil, err
+	}
+	rt, err := router.NewWith(c, router.Options{Geo: geo.Files{Dir: dir}})
+	if err != nil {
+		return nil, fmt.Errorf("routing: %w", err)
+	}
+	rt = rt.WithResolver(func(ctx context.Context, name string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", name)
+	})
+	out := &routes{router: rt, outbounds: map[string]*pool{}}
+	if d := r.Default; d != "" && d != OutboundDirect && d != OutboundBlock {
+		out.fallback = d
+	}
+	for _, o := range r.Outbounds {
+		out.outbounds[o.Tag] = newPool(o)
+	}
+	return out, nil
+}
+
+func (r *routes) Sniffs(byName bool) bool {
+	if byName {
+		return r.router.Protocols()
+	}
+	return r.router.Sniffs()
+}
+
+// errBlocked is a destination the routing refuses.
+var errBlocked = errors.New("blocked by the routing")
+
+func (r *routes) Decide(ctx context.Context, network string, dst transport.Address, name, protocol string) (relay.Outbound, error) {
+	d := r.router.Decide(ctx, router.Query{Network: network, Dst: dst, Name: name, Protocol: protocol})
+	switch d.Action {
+	case router.Block:
+		return nil, errBlocked
+	case router.Tunnel:
+		tag := d.Outbound
+		if tag == "" {
+			tag = r.fallback
+		}
+		if p := r.outbounds[tag]; p != nil {
+			return p, nil
+		}
+		return nil, fmt.Errorf("no outbound %q", tag)
+	}
+	return nil, nil
+}
+
+// pool is an outbound: its servers, taken in turn.
+type pool struct {
+	o      Outbound
+	next   atomic.Uint64
+	mu     sync.Mutex
+	failed map[string]time.Time
+}
+
+func newPool(o Outbound) *pool {
+	return &pool{o: o, failed: map[string]time.Time{}}
+}
+
+// order is the pool's servers to try: in turn, those that failed lately
+// last.
+func (p *pool) order() []string {
+	n := len(p.o.Servers)
+	start := int(p.next.Add(1) % uint64(n))
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var good, resting []string
+	for i := range n {
+		s := p.o.Servers[(start+i)%n]
+		if t, ok := p.failed[s]; ok && now.Sub(t) < restAfterFailure {
+			resting = append(resting, s)
+		} else {
+			good = append(good, s)
+		}
+	}
+	return append(good, resting...)
+}
+
+func (p *pool) result(server string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err == nil {
+		delete(p.failed, server)
+		return
+	}
+	var de *transport.DialError
+	if !errors.As(err, &de) { // the proxy's own refusal is no failure of it
+		p.failed[server] = time.Now()
+	}
+}
+
+func (p *pool) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	var last error
+	for _, server := range p.order() {
+		var conn net.Conn
+		var err error
+		if p.o.Type == OutboundHTTP {
+			conn, err = httpConnect(ctx, server, p.o.Username, p.o.Password, dst)
+		} else {
+			conn, err = (&socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password}).DialStream(ctx, dst)
+		}
+		p.result(server, err)
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+		var de *transport.DialError
+		if errors.As(err, &de) || ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("outbound %s: %w", p.o.Tag, last)
+}
+
+func (p *pool) DialPacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	if p.o.Type == OutboundHTTP {
+		return nil, fmt.Errorf("outbound %s: an HTTP proxy carries no UDP", p.o.Tag)
+	}
+	var last error
+	for _, server := range p.order() {
+		conn, err := (&socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password}).DialPacket(ctx, dst)
+		p.result(server, err)
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, fmt.Errorf("outbound %s: %w", p.o.Tag, last)
+}
+
+// httpConnect reaches dst through an HTTP proxy with CONNECT.
+func httpConnect(ctx context.Context, server, user, password string, dst transport.Address) (net.Conn, error) {
+	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", server)
+	if err != nil {
+		return nil, err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	defer stop()
+	target := dst.String()
+	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
+	if user != "" {
+		req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+password)) + "\r\n"
+	}
+	if _, err := conn.Write([]byte(req + "\r\n")); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		conn.Close()
+		code := transport.DialConnectionRefused
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusProxyAuthRequired {
+			code = transport.DialNotAllowed
+		}
+		return nil, &transport.DialError{Code: code, Err: fmt.Errorf("the proxy answered %s", resp.Status)}
+	}
+	conn.SetDeadline(time.Time{})
+	if br.Buffered() > 0 {
+		return &buffered{Conn: conn, r: br}, nil
+	}
+	return conn, nil
+}
+
+// buffered is a connection some of whose bytes were already read into r.
+type buffered struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *buffered) Read(p []byte) (int, error) { return b.r.Read(p) }

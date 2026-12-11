@@ -5,8 +5,10 @@ package router
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // SniffLimit is how much of what an application sends first is worth
@@ -253,4 +255,30 @@ func DatagramProtocol(d []byte) string {
 		return "bittorrent"
 	}
 	return ""
+}
+
+// ReadFirst reads what an application sends first, until the name it wants is
+// found, no name can be in it, or the application has sent nothing more
+// for wait. It returns what was read, which has to be sent on.
+func ReadFirst(conn net.Conn, wait time.Duration) (first []byte, name string) {
+	buf := make([]byte, 0, 2048)
+	deadline := time.Now().Add(wait)
+	defer conn.SetReadDeadline(time.Time{})
+	for {
+		conn.SetReadDeadline(deadline)
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		n, err := conn.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if n > 0 {
+			var more bool
+			if name, more = Name(buf); !more {
+				return buf, name
+			}
+		}
+		if err != nil || len(buf) >= SniffLimit+16384 {
+			return buf, ""
+		}
+	}
 }

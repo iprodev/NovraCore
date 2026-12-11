@@ -207,7 +207,7 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 	if err != nil {
 		return
 	}
-	first, name := sniff(conn)
+	first, name := router.ReadFirst(conn, sniffTime)
 	seen := Seen{Name: name, Protocol: router.Protocol(first)}
 	upstream, err := in.dial.DialStream(ctx, dst, seen)
 	if err != nil {
@@ -224,32 +224,6 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 	}
 	cancel()
 	transport.Join(in.ctx, conn, upstream)
-}
-
-// sniff reads what an application sends first, until the name it wants is
-// found, no name can be in it, or the application has sent nothing more
-// for a while. It returns what was read, which has to be sent on.
-func sniff(conn net.Conn) (first []byte, name string) {
-	buf := make([]byte, 0, 2048)
-	deadline := time.Now().Add(sniffTime)
-	defer conn.SetReadDeadline(time.Time{})
-	for {
-		conn.SetReadDeadline(deadline)
-		if len(buf) == cap(buf) {
-			buf = append(buf, 0)[:len(buf)]
-		}
-		n, err := conn.Read(buf[len(buf):cap(buf)])
-		buf = buf[:len(buf)+n]
-		if n > 0 {
-			var more bool
-			if name, more = router.Name(buf); !more {
-				return buf, name
-			}
-		}
-		if err != nil || len(buf) >= router.SniffLimit+16384 {
-			return buf, ""
-		}
-	}
 }
 
 // dnsStream answers the queries of a DNS connection: each with two bytes

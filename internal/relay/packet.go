@@ -98,7 +98,7 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWr
 // relayPackets carries datagrams between the stream and the UDP socket
 // until either fails, ctx is cancelled, or nothing has passed for
 // packetIdleTimeout. It closes both.
-func relayPackets(ctx context.Context, stream net.Conn, conn *net.UDPConn) {
+func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 		stream.Close()
