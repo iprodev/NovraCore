@@ -250,6 +250,33 @@ func cdnChain(exit string, in Inbound, public, user []byte) (config.Chain, error
 	return directChain(exit, so, public, user)
 }
 
+// xhttpChain is the chain of an XHTTP way in: to the server itself, its
+// certificate pinned unless it is from an authority, or through a CDN.
+func xhttpChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	so := map[string]any{"type": session.XHTTPName, "server": addr.String(), "path": in.Path}
+	if in.Host != "" {
+		so["host"] = in.Host
+	} else {
+		if in.Name != "" {
+			so["name"] = in.Name
+		}
+		if pin != nil {
+			so["pins"] = []string{hex.EncodeToString(pin)}
+		}
+	}
+	if in.Mode != "" {
+		so["mode"] = in.Mode
+	}
+	if in.Fingerprint != "" {
+		so["fingerprint"] = in.Fingerprint
+	}
+	return directChain(exit, so, public, user)
+}
+
 // quicChain is the chain of a QUIC way in.
 func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
 	addr, err := in.address()
@@ -374,6 +401,8 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 			c, err = realityChain(exit, in, public, userKey)
 		case InboundCDN:
 			c, err = cdnChain(exit, in, public, userKey)
+		case InboundXHTTP:
+			c, err = xhttpChain(exit, in, pins[i], public, userKey)
 		case InboundQUIC:
 			c, err = quicChain(exit, in, pins[i], public, userKey)
 		case InboundDNS:

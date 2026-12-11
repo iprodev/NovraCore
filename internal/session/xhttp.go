@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	mrand "math/rand/v2"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/http2"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/tlsfrag"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// XHTTPName is the name of the session over plain HTTP requests in
+// profiles.
+const XHTTPName = "xhttp"
+
+// XHTTPSpec registers the session over HTTP requests: what comes down is
+// the body of one long GET, what goes up goes in POSTs, each with its
+// place in the stream (packet-up), or in the body of one POST that stays
+// open (stream-up). It goes over HTTP/2 or HTTP/1.1, to the server itself
+// or through a CDN, which sees requests of a web application.
+var XHTTPSpec = transport.Spec{
+	Kind:     transport.KindSession,
+	Name:     XHTTPName,
+	Requires: transport.CapStream,
+	Provides: transport.CapTunnel,
+	New:      newXHTTP,
+}
+
+// The ways bytes go up.
+const (
+	XHTTPPacketUp = "packet-up"
+	XHTTPStreamUp = "stream-up"
+)
+
+const (
+	// xhttpMaxPost is the most a POST of packet-up carries.
+	xhttpMaxPost = 256 << 10
+	// xhttpPosts is how many POSTs may be under way at once.
+	xhttpPosts = 4
+	// xhttpBuffer bounds what waits to go up, or to be read.
+	xhttpBuffer = 4 << 20
+	// XHTTPContentType is what the server says its long answer is: a
+	// stream of events, which CDNs pass on as it comes instead of
+	// keeping it until it ends.
+	XHTTPContentType = "text/event-stream"
+)
+
+type xhttpOptions struct {
+	// Server is where the server, or the CDN, is reached, as host:port.
+	Server string `json:"server"`
+	// Host is the name a CDN serves the server under: asked for in the
+	// handshake and the requests, and checked as a browser checks it.
+	Host string `json:"host"`
+	// Name is the name asked for in the handshake with the server itself;
+	// Pins its certificate's keys, as for tls.
+	Name string   `json:"name"`
+	Pins []string `json:"pins"`
+	// Path is the server's secret path.
+	Path string `json:"path"`
+	// Mode is how bytes go up: packet-up or stream-up; stream-up over
+	// HTTP/2 to the server itself, packet-up otherwise, if not given.
+	Mode        string          `json:"mode"`
+	Fingerprint string          `json:"fingerprint"`
+	Fragment    json.RawMessage `json:"fragment"`
+	ServerKey   string          `json:"server_key"`
+	UserKey     string          `json:"user_key"`
+	// CA, in PEM, are certificate authorities trusted beside the system's.
+	CA string `json:"ca"`
+}
+
+// XHTTP is the client side of the session over HTTP requests.
+type XHTTP struct {
+	tunnel
+	below    transport.StreamDialer
+	server   transport.Address
+	host     string // the Host of the requests
+	sni      string // the name asked for in the handshake
+	viaCDN   bool
+	path     string
+	mode     string
+	tls      carrier.Options
+	fragment *tlsfrag.Fragment
+	keys     keys
+	logger   *slog.Logger
+}
+
+func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
+	dialer, ok := below.(transport.StreamDialer)
+	if !ok || !below.Capabilities().Has(transport.CapStream) {
+		return nil, fmt.Errorf("session: stage below (%T) carries no streams", below)
+	}
+	var opts xhttpOptions
+	if err := transport.DecodeOptions(raw, &opts); err != nil {
+		return nil, err
+	}
+	bad := func(format string, a ...any) error {
+		return fmt.Errorf("%w: session xhttp: %s", transport.ErrBadOptions, fmt.Sprintf(format, a...))
+	}
+	if !strings.HasPrefix(opts.Path, "/") || strings.ContainsAny(opts.Path, " ?#") {
+		return nil, bad("path: the server's path, beginning with /")
+	}
+	switch opts.Mode {
+	case "", XHTTPPacketUp, XHTTPStreamUp:
+	default:
+		return nil, bad("mode: want %s or %s", XHTTPPacketUp, XHTTPStreamUp)
+	}
+	serverText := opts.Server
+	if serverText == "" && opts.Host != "" {
+		serverText = net.JoinHostPort(opts.Host, "443")
+	}
+	server, err := transport.ParseAddress(serverText)
+	if err != nil {
+		return nil, bad("server: %v", err)
+	}
+	fingerprint, err := carrier.ParseFingerprint(opts.Fingerprint)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	var def *tlsfrag.Fragment
+	if below.Name() == carrier.DirectName {
+		def = &tlsfrag.Default
+	}
+	fragment, err := tlsfrag.Parse(opts.Fragment, def)
+	if err != nil {
+		return nil, bad("fragment: %v", err)
+	}
+	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
+	if err != nil {
+		return nil, err
+	}
+	tlsOpts := carrier.Options{Fingerprint: fingerprint}
+	for _, p := range opts.Pins {
+		b, err := hex.DecodeString(p)
+		if err != nil || len(b) != 32 {
+			return nil, bad("pins: %q is not 64 hexadecimal digits", p)
+		}
+		tlsOpts.Pins = append(tlsOpts.Pins, [32]byte(b))
+	}
+	if opts.CA != "" {
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM([]byte(opts.CA)) {
+			return nil, bad("ca: no certificate in PEM")
+		}
+		tlsOpts.Roots = roots
+	}
+	s := &XHTTP{below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks}
+	switch {
+	case opts.Host != "":
+		if net.ParseIP(opts.Host) != nil || strings.ContainsAny(opts.Host, " /:") {
+			return nil, bad("host: the name the CDN serves the server under")
+		}
+		s.host, s.sni, s.viaCDN = opts.Host, opts.Host, true
+	default:
+		s.sni = opts.Name
+		if _, isIP := server.IP(); s.sni == "" && !isIP {
+			s.sni = server.Host()
+		}
+		if s.sni == "" && len(tlsOpts.Pins) == 0 {
+			return nil, bad("a server known by its address needs a name or pins to be checked by")
+		}
+		s.host = s.sni
+		if s.host == "" {
+			s.host = server.String()
+		}
+	}
+	logger := env.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	s.logger = logger.With("component", XHTTPName)
+	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	return s, nil
+}
+
+func (s *XHTTP) Name() string                       { return XHTTPName }
+func (s *XHTTP) Capabilities() transport.Capability { return transport.CapTunnel }
+
+// connect makes one TLS connection to the server or the CDN, offering
+// protocols.
+func (s *XHTTP) connect(ctx context.Context, protocols []string) (net.Conn, string, error) {
+	raw, err := s.below.DialStream(ctx, s.server)
+	if err != nil {
+		return nil, "", err
+	}
+	stream := raw
+	if s.fragment != nil {
+		if tcp, ok := raw.(*net.TCPConn); ok {
+			tcp.SetNoDelay(true)
+		}
+		stream = tlsfrag.Client(raw, *s.fragment)
+	}
+	conn, proto, err := s.tls.HandshakeTLS(ctx, stream, s.sni, protocols)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "", fmt.Errorf("session xhttp: TLS: %w", err)
+	}
+	return conn, proto, nil
+}
+
+// roundTripper is how one leg's requests go: over the one HTTP/2
+// connection it opened, or over HTTP/1.1 connections, the first of which
+// is the one it opened.
+func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func(), error) {
+	conn, proto, err := s.connect(ctx, []string{"h2", "http/1.1"})
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if proto == "h2" {
+		cc, err := (&http2.Transport{ReadIdleTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}).NewClientConn(conn)
+		if err != nil {
+			conn.Close()
+			return nil, false, nil, fmt.Errorf("session xhttp: HTTP/2: %w", err)
+		}
+		return cc, true, func() { cc.Close() }, nil
+	}
+	var first sync.Once
+	t := &http.Transport{
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var c net.Conn
+			first.Do(func() { c, conn = conn, nil })
+			if c != nil {
+				return c, nil
+			}
+			c, _, err := s.connect(ctx, []string{"http/1.1"})
+			return c, err
+		},
+		MaxIdleConnsPerHost: xhttpPosts + 1,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return t, false, func() {
+		first.Do(func() {})
+		if conn != nil {
+			conn.Close()
+		}
+		t.CloseIdleConnections()
+	}, nil
+}
+
+func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+		defer cancel()
+	}
+	rt, h2, closeRT, err := s.roundTripper(ctx)
+	if err != nil {
+		return nil, err
+	}
+	mode := s.mode
+	if mode == "" {
+		mode = XHTTPPacketUp
+		if h2 && !s.viaCDN {
+			mode = XHTTPStreamUp
+		}
+	}
+	if mode == XHTTPStreamUp && !h2 {
+		mode = XHTTPPacketUp // a body that never ends needs HTTP/2
+	}
+	id := make([]byte, 16)
+	rand.Read(id)
+	c := &xhttpClient{
+		s: s, rt: rt, closeRT: closeRT, base: "https://" + s.host + s.path + "/" + hex.EncodeToString(id),
+		conn: newXHTTPConn(nil, nil),
+	}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.conn.closeFn = c.close
+	// The long GET comes first: the server keeps what comes up until it
+	// has it.
+	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.base+padding(), nil)
+	if err != nil {
+		c.close()
+		return nil, err
+	}
+	c.header(req)
+	type answer struct {
+		resp *http.Response
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		resp, err := rt.RoundTrip(req)
+		answered <- answer{resp, err}
+	}()
+	var resp *http.Response
+	select {
+	case a := <-answered:
+		resp, err = a.resp, a.err
+	case <-ctx.Done():
+		c.close()
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		c.close()
+		return nil, fmt.Errorf("session xhttp: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		c.close()
+		return nil, fmt.Errorf("session xhttp: the server answered %s (is the path right?)", resp.Status)
+	}
+	c.down = resp.Body
+	go c.download()
+	if mode == XHTTPStreamUp {
+		if err := c.streamUp(); err != nil {
+			c.close()
+			return nil, err
+		}
+	} else {
+		go c.packetsUp()
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		c.conn.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() { c.conn.SetDeadline(time.Now()) })
+	secure, resume, err := s.keys.secure(c.conn)
+	stop()
+	c.conn.SetDeadline(time.Time{})
+	if err != nil {
+		c.close()
+		return nil, handshakeError(ctx, err)
+	}
+	return &leg{conn: secure, raw: c.conn, resume: resume, close: func() { c.close() }}, nil
+}
+
+// padding is a query of random length, so that requests are not all of
+// one size.
+func padding() string {
+	return "?x=" + strings.Repeat("0", 16+mrand.IntN(240))
+}
+
+// xhttpClient is one leg's requests.
+type xhttpClient struct {
+	s       *XHTTP
+	rt      http.RoundTripper
+	closeRT func()
+	base    string
+	conn    *xhttpConn
+	down    io.ReadCloser
+	once    sync.Once
+	// ctx ends when the leg does, and with it every request.
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (c *xhttpClient) header(req *http.Request) {
+	req.Header.Set("User-Agent", cdnUserAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Host = c.s.host
+}
+
+func (c *xhttpClient) close() error {
+	c.once.Do(func() {
+		c.cancel()
+		c.conn.in.closeWith(net.ErrClosed)
+		c.conn.out.closeWith(net.ErrClosed)
+		if c.down != nil {
+			c.down.Close()
+		}
+		c.closeRT()
+	})
+	return nil
+}
+
+// download gives what the long GET brings to the conn's reader.
+func (c *xhttpClient) download() {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := c.down.Read(buf)
+		if n > 0 {
+			if werr := c.conn.in.write(buf[:n]); werr != nil {
+				c.close()
+				return
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.EOF
+			}
+			c.conn.in.closeWith(err)
+			c.close()
+			return
+		}
+	}
+}
+
+// packetsUp sends what is written in POSTs, each with its place.
+func (c *xhttpClient) packetsUp() {
+	slots := make(chan struct{}, xhttpPosts)
+	var seq uint64
+	var failed sync.Once
+	for {
+		chunk, err := c.conn.out.take(xhttpMaxPost)
+		if err != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-c.ctx.Done():
+			return
+		}
+		n := seq
+		seq++
+		go func() {
+			defer func() { <-slots }()
+			if err := c.post(c.base+"/"+strconv.FormatUint(n, 10), chunk); err != nil {
+				failed.Do(func() {
+					c.s.logger.Debug("a POST failed; the leg ends", "err", err)
+					c.close()
+				})
+			}
+		}()
+	}
+}
+
+func (c *xhttpClient) post(url string, body []byte) error {
+	ctx, cancel := context.WithTimeout(c.ctx, 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+padding(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	c.header(req)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := c.rt.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the server answered %s", resp.Status)
+	}
+	return nil
+}
+
+// streamUp sends what is written in the body of one POST.
+func (c *xhttpClient) streamUp() error {
+	pr, pw := io.Pipe()
+	req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.base+padding(), pr)
+	if err != nil {
+		return err
+	}
+	c.header(req)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	context.AfterFunc(c.ctx, func() { pw.CloseWithError(net.ErrClosed) })
+	go func() {
+		for {
+			chunk, err := c.conn.out.take(xhttpMaxPost)
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			if _, err := pw.Write(chunk); err != nil {
+				c.close()
+				return
+			}
+		}
+	}()
+	go func() {
+		resp, err := c.rt.RoundTrip(req)
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		c.close()
+	}()
+	return nil
+}
+
+// xhttpConn is a connection made of what comes in (in) and what goes out
+// (out), each a buffer the requests fill and drain.
+type xhttpConn struct {
+	in, out       *halfPipe
+	closeFn       func() error
+	local, remote net.Addr
+}
+
+func newXHTTPConn(local, remote net.Addr) *xhttpConn {
+	if local == nil {
+		local = &net.TCPAddr{}
+	}
+	if remote == nil {
+		remote = &net.TCPAddr{}
+	}
+	return &xhttpConn{in: newHalfPipe(xhttpBuffer), out: newHalfPipe(xhttpBuffer), local: local, remote: remote}
+}
+
+// NewXHTTPConn returns the server's end of an XHTTP session: what Deliver
+// is given is read from it, what is written to it is Taken.
+func NewXHTTPConn(local, remote net.Addr, closeFn func() error) *XHTTPConn {
+	c := newXHTTPConn(local, remote)
+	c.closeFn = closeFn
+	return &XHTTPConn{c}
+}
+
+// XHTTPConn is the server's end of an XHTTP session.
+type XHTTPConn struct{ *xhttpConn }
+
+// Deliver gives the session bytes that came up, in order.
+func (c *XHTTPConn) Deliver(b []byte) error { return c.in.write(b) }
+
+// EndUp tells the session nothing more comes up.
+func (c *XHTTPConn) EndUp(err error) { c.in.closeWith(err) }
+
+// Take waits for bytes to send down, at most max.
+func (c *XHTTPConn) Take(max int) ([]byte, error) { return c.out.take(max) }
+
+func (c *xhttpConn) Read(b []byte) (int, error)  { return c.in.read(b) }
+func (c *xhttpConn) Write(b []byte) (int, error) { return c.out.writeAll(b) }
+func (c *xhttpConn) Close() error {
+	c.in.closeWith(net.ErrClosed)
+	c.out.closeWith(net.ErrClosed)
+	if c.closeFn != nil {
+		return c.closeFn()
+	}
+	return nil
+}
+func (c *xhttpConn) LocalAddr() net.Addr  { return c.local }
+func (c *xhttpConn) RemoteAddr() net.Addr { return c.remote }
+func (c *xhttpConn) SetDeadline(t time.Time) error {
+	c.in.setDeadline(t)
+	c.out.setDeadline(t)
+	return nil
+}
+func (c *xhttpConn) SetReadDeadline(t time.Time) error  { c.in.setDeadline(t); return nil }
+func (c *xhttpConn) SetWriteDeadline(t time.Time) error { c.out.setDeadline(t); return nil }
+
+// errDeadline is what a read or write past its deadline fails with.
+var errDeadline = fmt.Errorf("session xhttp: %w", errTimeout{})
+
+type errTimeout struct{}
+
+func (errTimeout) Error() string   { return "i/o timeout" }
+func (errTimeout) Timeout() bool   { return true }
+func (errTimeout) Temporary() bool { return true }
+
+// halfPipe is a bounded buffer of bytes between a writer and a reader,
+// with deadlines.
+type halfPipe struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	buf      []byte
+	max      int
+	err      error // once set, nothing more is written; reads end with it once the bytes are read
+	deadline time.Time
+	timer    *time.Timer
+}
+
+func newHalfPipe(max int) *halfPipe {
+	p := &halfPipe{max: max}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+func (p *halfPipe) expired() bool {
+	return !p.deadline.IsZero() && !time.Now().Before(p.deadline)
+}
+
+func (p *halfPipe) setDeadline(t time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deadline = t
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	if !t.IsZero() {
+		p.timer = time.AfterFunc(time.Until(t), func() {
+			p.mu.Lock()
+			p.cond.Broadcast()
+			p.mu.Unlock()
+		})
+	}
+	p.cond.Broadcast()
+}
+
+// write adds b, waiting while the buffer is full.
+func (p *halfPipe) write(b []byte) error {
+	_, err := p.writeAll(b)
+	return err
+}
+
+func (p *halfPipe) writeAll(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for n < len(b) {
+		for p.err == nil && len(p.buf) >= p.max && !p.expired() {
+			p.cond.Wait()
+		}
+		switch {
+		case p.err != nil:
+			return n, p.err
+		case p.expired():
+			return n, errDeadline
+		}
+		m := min(len(b)-n, p.max-len(p.buf))
+		p.buf = append(p.buf, b[n:n+m]...)
+		n += m
+		p.cond.Broadcast()
+	}
+	return n, nil
+}
+
+func (p *halfPipe) read(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for len(p.buf) == 0 && p.err == nil && !p.expired() {
+		p.cond.Wait()
+	}
+	if len(p.buf) == 0 {
+		if p.err != nil {
+			return 0, p.err
+		}
+		return 0, errDeadline
+	}
+	n := copy(b, p.buf)
+	p.buf = p.buf[n:]
+	if len(p.buf) == 0 {
+		p.buf = nil
+	}
+	p.cond.Broadcast()
+	return n, nil
+}
+
+// take waits for bytes and returns at most max of them, without regard to
+// the deadline: it is how the requests drain what was written.
+func (p *halfPipe) take(max int) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for len(p.buf) == 0 && p.err == nil {
+		p.cond.Wait()
+	}
+	if len(p.buf) == 0 {
+		return nil, p.err
+	}
+	n := min(max, len(p.buf))
+	out := append([]byte(nil), p.buf[:n]...)
+	p.buf = p.buf[n:]
+	if len(p.buf) == 0 {
+		p.buf = nil
+	}
+	p.cond.Broadcast()
+	return out, nil
+}
+
+func (p *halfPipe) closeWith(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err == nil {
+		p.err = err
+	}
+	p.cond.Broadcast()
+}

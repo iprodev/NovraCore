@@ -256,6 +256,18 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 			s.log.Info("serving CDN", "listen", ln.Addr().String(), "host", in.Host, "tls", c.tls != nil)
 			starts = append(starts, func() error { return c.serve(ctx, ln) })
+		case InboundXHTTP:
+			ln, err := net.Listen("tcp", in.listen())
+			if err != nil {
+				return fail(fmt.Errorf("xhttp inbound: %w", err))
+			}
+			opened = append(opened, ln)
+			x := &xhttpInbound{path: in.Path, decoy: in.Decoy, session: cfg, handle: s.handle, log: s.log.With("component", "xhttp")}
+			if cert := s.certs[i]; cert != nil {
+				x.tls = cert.config
+			}
+			s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "host", in.Host, "tls", x.tls != nil)
+			starts = append(starts, func() error { return x.serve(ctx, ln) })
 		case InboundQUIC:
 			socks, err := listenQUIC(ctx, in)
 			if err != nil {

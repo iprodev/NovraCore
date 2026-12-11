@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/session"
 	"math"
 	"net"
 	"os"
@@ -74,6 +75,7 @@ const (
 	InboundReality = "reality"
 	InboundCDN     = "cdn"
 	InboundQUIC    = "quic"
+	InboundXHTTP   = "xhttp"
 )
 
 // maxHopPorts bounds the ports a QUIC inbound hops over.
@@ -138,8 +140,17 @@ type Inbound struct {
 	// or one of its addresses that is not blocked). The server speaks
 	// plain HTTP to the CDN unless Certificate is given ("self" for a
 	// certificate of its own, as a CDN's "full" mode takes).
+	//
+	// For XHTTP, Path is the secret path the requests go to, and Host,
+	// if given, the name a CDN serves the server under, as for CDN;
+	// without it clients reach the server itself over TLS, as for TLS
+	// (Name, Address, Certificate). Mode is how links have clients send
+	// what goes up: "packet-up" (POSTs, through any CDN) or "stream-up"
+	// (one POST that stays open, over HTTP/2); chosen by the client if
+	// not given.
 	Host string `json:"host,omitempty"`
 	Path string `json:"path,omitempty"`
+	Mode string `json:"mode,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -161,10 +172,15 @@ type Inbound struct {
 // of their own, whose ClientHello can be cut into pieces.
 func (in Inbound) overTLS() bool {
 	switch in.Type {
-	case InboundTLS, InboundReality, InboundCDN:
+	case InboundTLS, InboundReality, InboundCDN, InboundXHTTP:
 		return true
 	}
 	return false
+}
+
+// viaCDN reports whether clients reach the inbound through a CDN.
+func (in Inbound) viaCDN() bool {
+	return in.Type == InboundCDN || in.Type == InboundXHTTP && in.Host != ""
 }
 
 // forms are the forms links give for the inbound: those it names, or all.
@@ -567,6 +583,8 @@ func (in Inbound) hasCertificate() bool {
 		return true
 	case InboundCDN:
 		return in.Certificate != ""
+	case InboundXHTTP:
+		return in.Host == "" || in.Certificate != ""
 	}
 	return false
 }
@@ -596,8 +614,11 @@ func (in Inbound) validate() error {
 	if in.Type != InboundReality && (in.Target != "" || len(in.ServerNames) > 0) {
 		return errors.New("target and server_names are for reality")
 	}
-	if in.Type != InboundCDN && (in.Host != "" || in.Path != "") {
-		return errors.New("host and path are for CDN")
+	if in.Type != InboundCDN && in.Type != InboundXHTTP && (in.Host != "" || in.Path != "") {
+		return errors.New("host and path are for CDN and XHTTP")
+	}
+	if in.Type != InboundXHTTP && in.Mode != "" {
+		return errors.New("mode is for XHTTP")
 	}
 	if in.Type != InboundQUIC && (in.Ports != "" || in.Obfs != "") {
 		return errors.New("ports and obfs are for QUIC")
@@ -735,8 +756,49 @@ func (in Inbound) validate() error {
 		if err := otherCertificate(in); err != nil {
 			return err
 		}
+	case InboundXHTTP:
+		if !strings.HasPrefix(in.Path, "/") || len(in.Path) < 2 || strings.HasSuffix(in.Path, "/") || strings.ContainsAny(in.Path, " ?#") {
+			return errors.New("path: the secret path, beginning with / (and not ending with one)")
+		}
+		switch in.Mode {
+		case "", session.XHTTPPacketUp, session.XHTTPStreamUp:
+		default:
+			return fmt.Errorf("mode: want %s or %s", session.XHTTPPacketUp, session.XHTTPStreamUp)
+		}
+		if in.Host != "" {
+			if in.Name != "" {
+				return errors.New("name is not for XHTTP through a CDN: clients ask for host")
+			}
+			if net.ParseIP(in.Host) != nil || strings.ContainsAny(in.Host, " /:") {
+				return errors.New("host: the name the CDN serves the server under")
+			}
+			if err := otherCertificate(in); err != nil {
+				return err
+			}
+		} else {
+			if in.Name == "" && in.Address == "" {
+				return errors.New("needs a name or an address that clients connect to (or host, through a CDN)")
+			}
+			if in.Name != "" && net.ParseIP(in.Name) != nil {
+				return errors.New("name is the name asked for in the handshake, not an address (put that in address)")
+			}
+			if err := otherCertificate(in); err != nil {
+				return err
+			}
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		if in.Decoy != "" {
+			if _, err := transport.ParseAddress(in.Decoy); err != nil {
+				return fmt.Errorf("decoy: %v", err)
+			}
+		}
+		if _, err := carrier.ParseFingerprint(in.Fingerprint); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundQUIC, InboundDNS)
+		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundDNS)
 	}
 	return nil
 }
@@ -763,14 +825,16 @@ func (in Inbound) address() (transport.Address, error) {
 	a := in.Address
 	if a == "" {
 		a = in.Name
-		if in.Type == InboundCDN {
+		if in.viaCDN() {
 			a = in.Host
 		}
 	}
 	if _, _, err := net.SplitHostPort(a); err != nil {
+		// Clients reach a CDN on 443, and the server itself on the port
+		// it listens on.
 		port := "443"
-		if in.Type == InboundQUIC {
-			if _, p, err := net.SplitHostPort(in.listen()); err == nil {
+		if !in.viaCDN() {
+			if _, p, err := net.SplitHostPort(in.listen()); err == nil && p != "" {
 				port = p
 			}
 		}

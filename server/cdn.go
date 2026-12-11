@@ -68,8 +68,12 @@ func (c *cdnInbound) serve(ctx context.Context, ln net.Listener) error {
 }
 
 // other answers what is not the WebSocket: the decoy, or the page.
-func (c *cdnInbound) other() http.Handler {
-	if c.decoy == "" {
+func (c *cdnInbound) other() http.Handler { return otherHandler(c.decoy, c.log) }
+
+// otherHandler answers requests that are not a client's: the decoy, or a
+// page of the server's own.
+func otherHandler(decoy string, log *slog.Logger) http.Handler {
+	if decoy == "" {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/" && r.URL.Path != "/index.html" {
 				http.NotFound(w, r)
@@ -83,11 +87,11 @@ func (c *cdnInbound) other() http.Handler {
 	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(&url.URL{Scheme: "http", Host: c.decoy})
+			r.SetURL(&url.URL{Scheme: "http", Host: decoy})
 			r.Out.Host = r.In.Host
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			c.log.Warn("the decoy does not answer", "decoy", c.decoy, "err", err)
+			log.Warn("the decoy does not answer", "decoy", decoy, "err", err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
