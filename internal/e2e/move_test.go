@@ -135,7 +135,7 @@ func newMoveBench(t *testing.T, ctx context.Context, ways config.WaysSettings) *
 	f := &server.File{
 		Exit: server.Exit{AllowPrivate: true},
 		Inbounds: []server.Inbound{
-			{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", tlsPort), Address: fmt.Sprintf("127.0.0.1:%d", tlsPort), Name: "novra.test"},
+			{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", tlsPort), Address: fmt.Sprintf("127.0.0.1:%d", tlsPort), Name: "novra.test", Forms: []string{config.FormWhole}},
 			{Type: server.InboundQUIC, Listen: fmt.Sprintf("127.0.0.1:%d", quicPort), Address: fmt.Sprintf("127.0.0.1:%d", quicPort), Name: "quic.novra.test"},
 		},
 		Users: []server.User{hemn},
@@ -168,7 +168,7 @@ func newMoveBench(t *testing.T, ctx context.Context, ways config.WaysSettings) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Chains) != 2 || p.Chains[0].Stages() != "relay > tls > direct" || p.Chains[1].Stages() != "relay > quic > direct" {
+	if len(p.Chains) != 2 || p.Chains[0].Stages() != "relay > tls:whole > direct" || p.Chains[1].Stages() != "relay > quic > direct" {
 		t.Fatalf("the link's ways: %v", p.Chains)
 	}
 	// The TLS way goes through what the censor will shut.
@@ -196,7 +196,7 @@ func newMoveBench(t *testing.T, ctx context.Context, ways config.WaysSettings) *
 		t.Fatal(err)
 	}
 	b.st = waitConnected(t, ctx, b.eng, "")
-	if b.st.Chain != "relay > tls > direct" {
+	if b.st.Chain != "relay > tls:whole > direct" {
 		t.Fatalf("connected over %s, not the first way", b.st.Chain)
 	}
 	return b
@@ -307,7 +307,7 @@ func TestSplitOverSeveralWays(t *testing.T) {
 	defer cancel()
 	b := newMoveBench(t, ctx, config.WaysSettings{Mode: config.WaysSplit, Most: 3})
 	waitStatus(t, b.eng, "two more TLS connections beside", func(st engine.Status) bool {
-		return len(st.Extra) == 2 && st.Extra[0] == "relay > tls > direct" && st.Extra[1] == "relay > tls > direct"
+		return len(st.Extra) == 2 && st.Extra[0] == "relay > tls:whole > direct" && st.Extra[1] == "relay > tls:whole > direct"
 	})
 	b.echoThrough(t, 16<<20, 0, nil)
 	if n := b.way.connections(); n < 3 {

@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/ssh"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,6 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
+	"github.com/iprodev/novracore/certs"
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/noise"
@@ -325,11 +327,11 @@ func (s *Server) Run(ctx context.Context) error {
 		srv := &http.Server{Handler: s.api(f.API.Token), ReadHeaderTimeout: 10 * time.Second}
 		over := "HTTP"
 		if f.API.TLS {
-			cert, pin, err := APICertificate(s.dir)
+			cfg, pin, err := APITLS(s.dir, f.API)
 			if err != nil {
 				return fail(fmt.Errorf("api: its certificate: %w", err))
 			}
-			ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+			ln = tls.NewListener(ln, cfg)
 			over = "HTTPS, pin " + pin
 		}
 		s.log.Info("management API", "listen", ln.Addr().String(), "over", over)
@@ -343,6 +345,13 @@ func (s *Server) Run(ctx context.Context) error {
 			if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 				return err
 			}
+			return nil
+		})
+	}
+	// Certificates the server got from Let's Encrypt are renewed by it.
+	if dir := filepath.Join(s.dir, CertsDir); hasCertificates(dir) {
+		starts = append(starts, func() error {
+			certs.Keep(ctx, dir, certs.Options{}, s.log.With("component", "certs"))
 			return nil
 		})
 	}

@@ -16,6 +16,9 @@ import (
 // Chain is a built outbound chain, top stage first.
 type Chain struct {
 	stages []transport.Stage
+	// forms are the forms of the stages' handshakes ("whole", "pieces",
+	// "sni"), where their options say, for the chain's name.
+	forms []string
 }
 
 type ref struct {
@@ -41,7 +44,12 @@ func Build(ctx context.Context, reg *transport.Registry, env transport.Env, c co
 	}
 
 	built := make([]transport.Stage, len(specs))
-	ch := &Chain{stages: built}
+	ch := &Chain{stages: built, forms: make([]string, len(specs))}
+	for i, r := range refs {
+		if r.kind == transport.KindSession {
+			ch.forms[i] = r.stage.Form()
+		}
+	}
 	var below transport.Stage
 	for i := len(specs) - 1; i >= 0; i-- {
 		st, err := specs[i].New(ctx, env, below, refs[i].stage.Options)
@@ -120,9 +128,13 @@ func (c *Chain) Stages() []transport.Stage {
 // String lists the stages from the top down, for logs.
 func (c *Chain) String() string {
 	names := make([]string, 0, len(c.stages))
-	for _, s := range c.stages {
+	for i, s := range c.stages {
 		if s != nil {
-			names = append(names, s.Name())
+			name := s.Name()
+			if i < len(c.forms) && c.forms[i] != "" {
+				name += ":" + c.forms[i]
+			}
+			names = append(names, name)
 		}
 	}
 	return strings.Join(names, " > ")

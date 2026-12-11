@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/certs"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
@@ -79,11 +80,18 @@ func loadCertificate(in Inbound, dir, state string) (*certificate, error) {
 		}
 		return withCert(base, cert)
 	default:
-		cert, err := tls.LoadX509KeyPair(resolve(dir, in.Certificate), resolve(dir, in.CertificateKey))
+		// From files, taken again as they are renewed: by the server's
+		// own renewal, or by another program's.
+		r, err := certs.NewReloader(resolve(dir, in.Certificate), resolve(dir, in.CertificateKey))
 		if err != nil {
 			return nil, err
 		}
-		return withCert(base, cert)
+		c, err := withCert(base, *r.Certificate())
+		if err != nil {
+			return nil, err
+		}
+		base.Certificates, base.GetCertificate = nil, r.GetCertificate
+		return c, nil
 	}
 }
 
@@ -103,6 +111,39 @@ const (
 	APICertFile = "api.crt"
 	APIKeyFile  = "api.key"
 )
+
+// CertsDir is where, beside the configuration, the certificates the server
+// gets from Let's Encrypt are kept, each in a directory of its name; the
+// running server renews them.
+const CertsDir = "certs"
+
+// hasCertificates reports whether dir holds certificates to renew.
+func hasCertificates(dir string) bool {
+	list, err := certs.List(dir)
+	return err == nil && len(list) > 0
+}
+
+// APITLS is the TLS configuration of the management API, and its pin: of its
+// certificate from files (taken again as they are renewed), or of the one
+// the server made for itself.
+func APITLS(dir string, a *API) (*tls.Config, string, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if a != nil && a.Certificate != "" {
+		r, err := certs.NewReloader(resolve(dir, a.Certificate), resolve(dir, a.CertificateKey))
+		if err != nil {
+			return nil, "", err
+		}
+		pin := sha256.Sum256(r.Certificate().Leaf.RawSubjectPublicKeyInfo)
+		cfg.GetCertificate = r.GetCertificate
+		return cfg, hex.EncodeToString(pin[:]), nil
+	}
+	cert, pin, err := APICertificate(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	cfg.Certificates = []tls.Certificate{cert}
+	return cfg, pin, nil
+}
 
 // APICertificate reads the management API's certificate from dir, or makes
 // it, and returns it with its pin: the SHA-256 of its public key (its

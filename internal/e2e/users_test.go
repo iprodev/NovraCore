@@ -126,7 +126,7 @@ func TestTheEngineShowsTheAccount(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if st.Chain != "relay > tls > direct" {
+	if st.Chain != "relay > tls:whole > direct" {
 		t.Errorf("connected over %s, not the first way", st.Chain)
 	}
 	a := st.Account

@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -120,7 +122,7 @@ func runServer(t *testing.T, path string) *testServer {
 	go func() { done <- s.Run(ctx) }()
 	ts := &testServer{Server: s, path: path, token: s.File().API.Token, api: "http://" + s.File().API.Listen, client: http.DefaultClient}
 	if s.File().API.TLS {
-		_, pin, err := APICertificate(filepath.Dir(path))
+		_, pin, err := APITLS(filepath.Dir(path), s.File().API)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -551,4 +553,38 @@ func TestAPIOverHTTPS(t *testing.T) {
 	if _, pin, err := APICertificate(filepath.Dir(ts.path)); err != nil || pin != ts.pin {
 		t.Errorf("the pin changed: %v", err)
 	}
+
+	// A certificate from files instead: the API serves it, by its pin.
+	_, cert := testCA(t, "api.novra.test")
+	dir := t.TempDir()
+	certPEM, keyPEM := pemOf(t, cert)
+	os.WriteFile(filepath.Join(dir, "api-le.crt"), certPEM, 0o644)
+	os.WriteFile(filepath.Join(dir, "api-le.key"), keyPEM, 0o600)
+	ts2 := startServer(t, func(f *File) {
+		f.API.TLS, f.API.Certificate, f.API.CertificateKey = true, filepath.Join(dir, "api-le.crt"), filepath.Join(dir, "api-le.key")
+	})
+	leaf, _ := x509.ParseCertificate(cert.Certificate[0])
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	if ts2.pin != hex.EncodeToString(sum[:]) {
+		t.Errorf("the pin of the file's certificate: %s", ts2.pin)
+	}
+	if _, err := ts2.call("GET", "/api/status", nil, nil); err != nil {
+		t.Error(err)
+	}
+	if err := (&File{API: &API{Listen: ":1", Token: NewToken(), Certificate: "a.crt"}}).Validate(); err == nil {
+		t.Error("a certificate without its key")
+	}
+}
+
+// pemOf is a certificate and its key in PEM.
+func pemOf(t *testing.T, cert tls.Certificate) (certPEM, keyPEM []byte) {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cert.Certificate {
+		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c})...)
+	}
+	return certPEM, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 }

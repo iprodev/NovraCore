@@ -232,8 +232,14 @@ type API struct {
 	// TLS serves the API over HTTPS, with a certificate the server makes
 	// for itself (APICertFile, APIKeyFile beside the configuration): for
 	// a panel that reaches it from elsewhere, and checks the certificate
-	// by the pin of its key (APIPin).
+	// by the pin of its key.
 	TLS bool `json:"tls,omitempty"`
+	// Certificate and CertificateKey, if given, are the files of the
+	// certificate it serves instead: one from Let's Encrypt, say. They
+	// are read again as they change; the key is best kept across
+	// renewals, as the server's own renewal does, for the panel's pin.
+	Certificate    string `json:"certificate,omitempty"`
+	CertificateKey string `json:"certificate_key,omitempty"`
 }
 
 // KeylessName is the name the traffic of clients without keys is counted
@@ -538,6 +544,12 @@ func (f *File) Validate() error {
 		}
 		if len(f.API.Token) < 16 {
 			return bad("api: the token must be at least 16 characters")
+		}
+		if (f.API.Certificate == "") != (f.API.CertificateKey == "") {
+			return bad("api: certificate and certificate_key go together")
+		}
+		if f.API.Certificate != "" && !f.API.TLS {
+			return bad("api: a certificate is for an API over HTTPS (tls)")
 		}
 	}
 	return nil
