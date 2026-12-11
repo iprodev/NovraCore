@@ -102,8 +102,8 @@ type resolver struct {
 	// types; recFails counts the queries in it in a row that came to
 	// nothing. A query in the roomier type is tried at betterAt (trying
 	// while it is under way), betterWait being the wait after that.
-	rec      int
-	recFails int
+	rec        int
+	recFails   int
 	carried    uint8 // types (by index, as bits) it has carried
 	betterAt   time.Time
 	betterWait time.Duration
