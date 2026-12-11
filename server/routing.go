@@ -32,7 +32,7 @@ type Routing struct {
 	// are written as the client's are (domain, domain_suffix, ip, list,
 	// port, network, protocol), with "outbound" naming where to; their
 	// "action" is not used.
-	Rules []router.Rule `json:"rules,omitempty"`
+	Rules []RoutingRule `json:"rules,omitempty"`
 	// Default is where a destination no rule fits goes: "direct" if not
 	// given, "block", or an outbound's tag.
 	Default string `json:"default,omitempty"`
@@ -44,6 +44,10 @@ type Routing struct {
 	// Outbounds are the proxies rules may send destinations to.
 	Outbounds []Outbound `json:"outbounds,omitempty"`
 }
+
+// RoutingRule is a rule of a routing: what it fits (domain, domain_suffix,
+// ip, list, port, network, protocol) and its outbound.
+type RoutingRule = router.Rule
 
 // The outbounds every routing has.
 const (

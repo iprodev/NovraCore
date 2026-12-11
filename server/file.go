@@ -570,6 +570,13 @@ func (in Inbound) listen() string {
 	return ":443"
 }
 
+// ListenAddress is where an inbound listens, its default filled in.
+func (in Inbound) ListenAddress() string { return in.listen() }
+
+// Sockets are what an inbound listens on, as "network address": "tcp :443",
+// "udp :443".
+func (in Inbound) Sockets() []string { return in.sockets() }
+
 // sockets are what an inbound listens on, as "network address".
 func (in Inbound) sockets() []string {
 	switch in.Type {
@@ -889,7 +896,7 @@ func (in Inbound) address() (transport.Address, error) {
 		// it listens on.
 		port := "443"
 		if !in.viaCDN() {
-			if _, p, err := net.SplitHostPort(in.listen()); err == nil && p != "" {
+			if _, p, err := net.SplitHostPort(in.listen()); err == nil && p != "" && p != "0" {
 				port = p
 			}
 		}
