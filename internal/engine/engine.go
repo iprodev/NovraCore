@@ -201,6 +201,9 @@ type Engine struct {
 	others *others
 	// dns are the DNS carriers of the chains built, for their resolvers.
 	dns []*builtDNS
+	// netChanged is told when the network changed (Check), so that a
+	// wait between two rounds of connecting ends at once.
+	netChanged chan struct{}
 
 	// raceMu keeps raced, which is closed when every attempt of the last
 	// race of chains has ended. A race starts only then: the attempts of
@@ -272,6 +275,8 @@ func New(cfg Config) *Engine {
 		events:   make(chan event),
 		stopped:  make(chan struct{}),
 		out:      newOutbound(),
+
+		netChanged: make(chan struct{}, 1),
 
 		retryFirst:   retryFirst,
 		recheckAfter: recheckAfter,
@@ -363,13 +368,19 @@ func (e *Engine) send(ctx context.Context, c command) error {
 	}
 }
 
-// Check has the connection looked at now instead of when it is next due:
-// for when something says the network changed. It does nothing unless the
-// engine is connected.
+// Check has the connection looked at now instead of when it is next due,
+// and, while connecting again, the next round made now with the waits
+// between rounds short again: for when something says the network
+// changed.
 func (e *Engine) Check() {
 	select {
 	case e.out.suspect <- struct{}{}:
 	default: // a look is due already
+	}
+	// And one that waits to try again tries now.
+	select {
+	case e.netChanged <- struct{}{}:
+	default:
 	}
 }
 
@@ -834,6 +845,11 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 // the ones before when they have had their head start, or at once when
 // one fails.
 func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveUpAfter time.Duration) event {
+	// A change of network told before this is of no wait of this.
+	select {
+	case <-e.netChanged:
+	default:
+	}
 	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
@@ -945,11 +961,16 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		e.log.Info("trying again", "in", wait.String(), "round", round)
 		select {
 		case <-time.After(wait):
+			if wait *= 2; wait > retryMax {
+				wait = retryMax
+			}
+		case <-e.netChanged:
+			// Where the network was gone or changed, what failed may
+			// work now: tried at once, and soon after again.
+			e.log.Info("the network changed: trying again now")
+			wait = e.retryFirst
 		case <-ctx.Done():
 			return event{kind: EventStopped}
-		}
-		if wait *= 2; wait > retryMax {
-			wait = retryMax
 		}
 	}
 }
@@ -1208,8 +1229,9 @@ func (e *Engine) accountTimeout() time.Duration { return accountTimeout }
 
 // monitor watches a chain until ctx is done, and returns an error when the
 // chain no longer carries traffic. Every stream that opens through the
-// tunnel is news of it, so the tunnel is only asked when there has been no
-// news for interval, or bad news several times running.
+// tunnel, and every byte that comes through it, is news of it, so the
+// tunnel is only asked when there has been no news for interval, or bad
+// news several times running.
 func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration) error {
 	return e.watch(ctx, e.out, ch, targets, interval)
 }
@@ -1237,12 +1259,20 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 			}(tr.Trouble())
 		}
 	}
+	seen := out.received.Load()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-out.suspect:
 		case <-tick.C:
+			// Bytes that came through the tunnel since the last look are
+			// news that it works, as a stream that opens is: a long
+			// download over a slow tunnel is not interrupted to ask.
+			if n := out.received.Load(); n != seen {
+				seen = n
+				out.good()
+			}
 			if out.since() < interval {
 				continue
 			}

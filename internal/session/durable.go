@@ -177,14 +177,38 @@ type way struct {
 	inflight    []span // sent on this way, not yet known to have arrived
 	inflightLen int
 	rtt         time.Duration
-	heard       time.Time
-	pingAt      time.Time // when the ping not yet answered went
-	pingToken   uint64
-	lastPing    time.Time
-	progress    time.Time // when what it carried last arrived
-	stalled     bool
-	pong        bool
-	pongToken   uint64
+	// minRTT is the shortest round trip seen within minRTTWindow, at
+	// minAt: what the way takes without the bytes queued on it.
+	minRTT    time.Duration
+	minAt     time.Time
+	heard     time.Time
+	pingAt    time.Time // when the ping not yet answered went
+	pingToken uint64
+	lastPing  time.Time
+	progress  time.Time // when what it carried last arrived
+	stalled   bool
+	pong      bool
+	pongToken uint64
+}
+
+// base is how long the way takes for a round trip of its own, queues
+// left out as far as is known; 0 before it was measured.
+func (w *way) base() time.Duration {
+	if w.minRTT > 0 {
+		return w.minRTT
+	}
+	return w.rtt
+}
+
+// minRTTWindow is how long the shortest round trip of a way stands: a way
+// whose path got longer is known by it after this.
+const minRTTWindow = 30 * time.Second
+
+// muchSooner reports whether a way of round trip a takes much less time
+// than one of b: under half, and by more than ways alike differ by, a busy
+// one's queue included, as a way over TLS beside one over DNS does.
+func muchSooner(a, b time.Duration) bool {
+	return a > 0 && 2*a < b && b-a > 100*time.Millisecond
 }
 
 func (w *way) kick() {
@@ -481,11 +505,51 @@ func (d *durable) best() *way {
 			if b.stalled {
 				b = w
 			}
-		case w.rtt > 0 && (b.rtt == 0 || w.rtt < b.rtt):
+		case w.base() > 0 && (b.base() == 0 || w.base() < b.base()):
 			b = w
 		}
 	}
 	return b
+}
+
+// reconsider moves the session's bytes to a way that takes much less time
+// (muchSooner) than the one carrying them: one that came, or came back,
+// since that one took over, as a way over TLS beside one over DNS. Ways
+// alike stay as they are. Under mu.
+func (d *durable) reconsider() {
+	p := d.primary
+	if p == nil || p.base() == 0 {
+		return
+	}
+	var to *way
+	for _, w := range d.ways {
+		if w == p || w.stalled || w.gone || !muchSooner(w.base(), p.base()) {
+			continue
+		}
+		if to == nil || w.base() < to.base() {
+			to = w
+		}
+	}
+	if to != nil {
+		d.primary = to
+		d.log.Debug("a way that answers much sooner carries the session", "rtt", to.base(), "before", p.base())
+	}
+}
+
+// slowBesides reports whether another way that answers takes much less
+// time than w (muchSooner): in split, w is then left out, as its bytes would
+// keep the others' waiting. Under mu.
+func (d *durable) slowBesides(w *way) bool {
+	b := w.base()
+	if b == 0 {
+		return false
+	}
+	for _, o := range d.ways {
+		if o != w && !o.stalled && !o.gone && muchSooner(o.base(), b) {
+			return true
+		}
+	}
+	return false
 }
 
 // usable reports whether a way other than w answers. Under mu.
@@ -506,7 +570,7 @@ func (d *durable) mayCarry(w *way) bool {
 	if w.stalled && d.usableBesides(w) {
 		return false
 	}
-	return d.split || d.primary == w || d.primary == nil
+	return d.primary == w || d.primary == nil || (d.split && !d.slowBesides(w))
 }
 
 // kickCarriers wakes the writers of the ways that may carry bytes. Under
@@ -726,13 +790,17 @@ func (d *durable) readLoop(w *way) {
 				} else {
 					w.rtt = (7*w.rtt + sample) / 8
 				}
+				if w.minRTT == 0 || sample < w.minRTT || now.Sub(w.minAt) > minRTTWindow {
+					w.minRTT, w.minAt = sample, now
+				}
 				w.pingAt = time.Time{}
 				w.progress = now
 				if w.stalled {
 					w.stalled = false
 					d.log.Debug("a way answers again", "rtt", w.rtt)
-					d.kickCarriers()
 				}
+				d.reconsider()
+				d.kickCarriers()
 			}
 			ok = d.ackFrom(binary.BigEndian.Uint64(p[8:]), binary.BigEndian.Uint64(p[16:]), now)
 		case frameClose:

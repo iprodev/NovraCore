@@ -588,3 +588,69 @@ func pemOf(t *testing.T, cert tls.Certificate) (certPEM, keyPEM []byte) {
 	}
 	return certPEM, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 }
+
+// A management API whose address something else has does not keep the
+// ways from being served; it comes up once the address is free.
+func TestAnAPIWhoseAddressIsTaken(t *testing.T) {
+	before := apiRetryEvery
+	apiRetryEvery = 100 * time.Millisecond
+	t.Cleanup(func() { apiRetryEvery = before })
+	holder, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	priv, _, _ := noise.GenerateKey()
+	os.WriteFile(filepath.Join(dir, "server.key"), []byte(noise.FormatKey(priv)+"\n"), 0o600)
+	tlsPort := freePort(t, false)
+	alice, _ := NewUser("alice")
+	f := &File{
+		Exit:     Exit{AllowPrivate: true},
+		Inbounds: []Inbound{{Type: InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", tlsPort), Address: fmt.Sprintf("127.0.0.1:%d", tlsPort), Name: "novra.test"}},
+		Users:    []User{alice},
+		API:      &API{Listen: holder.Addr().String(), Token: NewToken()},
+		State:    "state.json",
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := f.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}()
+
+	dest, body := payloadServer(t, 64<<10)
+	link, _ := s.UserLink("alice")
+	ch, err := connect(t, link, 0)
+	if err != nil {
+		t.Fatalf("the TLS way with the API's address taken: %v", err)
+	}
+	got, err := fetch(t, ch, dest.URL)
+	ch.Close()
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("through the TLS way: %v", err)
+	}
+
+	holder.Close()
+	ts := &testServer{Server: s, token: f.API.Token, api: "http://" + f.API.Listen, client: http.DefaultClient}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := ts.call("GET", "/api/status", nil, nil); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the API did not come up once its address was free")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

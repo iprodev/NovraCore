@@ -28,6 +28,10 @@ import (
 // file, and users whose time has run out are let go.
 const saveEvery = time.Minute
 
+// apiRetryEvery is how often a management API whose address something
+// else has is tried again. A variable for tests.
+var apiRetryEvery = 30 * time.Second
+
 // Server is a server run from its configuration file.
 type Server struct {
 	path string
@@ -319,23 +323,21 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 	if f.API != nil {
-		ln, err := net.Listen("tcp", f.API.Listen)
-		if err != nil {
-			return fail(fmt.Errorf("api: %w", err))
-		}
-		opened = append(opened, ln)
-		srv := &http.Server{Handler: s.api(f.API.Token), ReadHeaderTimeout: 10 * time.Second}
+		var apiTLS *tls.Config
 		over := "HTTP"
 		if f.API.TLS {
 			cfg, pin, err := APITLS(s.dir, f.API)
 			if err != nil {
 				return fail(fmt.Errorf("api: its certificate: %w", err))
 			}
-			ln = tls.NewListener(ln, cfg)
-			over = "HTTPS, pin " + pin
+			apiTLS, over = cfg, "HTTPS, pin "+pin
 		}
-		s.log.Info("management API", "listen", ln.Addr().String(), "over", over)
-		starts = append(starts, func() error {
+		srv := &http.Server{Handler: s.api(f.API.Token), ReadHeaderTimeout: 10 * time.Second}
+		serve := func(ln net.Listener) error {
+			if apiTLS != nil {
+				ln = tls.NewListener(ln, apiTLS)
+			}
+			s.log.Info("management API", "listen", ln.Addr().String(), "over", over)
 			stop := context.AfterFunc(ctx, func() {
 				shut, done := context.WithTimeout(context.Background(), 5*time.Second)
 				defer done()
@@ -346,7 +348,33 @@ func (s *Server) Run(ctx context.Context) error {
 				return err
 			}
 			return nil
-		})
+		}
+		ln, err := net.Listen("tcp", f.API.Listen)
+		switch {
+		case err == nil:
+			opened = append(opened, ln)
+			starts = append(starts, func() error { return serve(ln) })
+		default:
+			// Something else has the address: the ways are served all
+			// the same, and the API comes up once the address is free.
+			s.log.Error("the management API cannot listen; the ways are served without it, and it is tried again every 30 s: give it another address (api.listen)",
+				"listen", f.API.Listen, "err", err)
+			starts = append(starts, func() error {
+				t := time.NewTicker(apiRetryEvery)
+				defer t.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-t.C:
+					}
+					ln, err := net.Listen("tcp", f.API.Listen)
+					if err == nil {
+						return serve(ln)
+					}
+				}
+			})
+		}
 	}
 	// Certificates the server got from Let's Encrypt are renewed by it.
 	if dir := filepath.Join(s.dir, CertsDir); hasCertificates(dir) {

@@ -355,3 +355,86 @@ func TestDurableJoinsBehindWhatWasRead(t *testing.T) {
 		t.Errorf("b is taken to have %d bytes, with %d spans to send again", peerHas, resend)
 	}
 }
+
+// delayedJoin adds a way between a and b that waits delay before passing
+// each piece on, and returns what it carried: a slower way.
+func delayedJoin(t *testing.T, a, b *durable, delay time.Duration) *atomic.Int64 {
+	t.Helper()
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	var carried atomic.Int64
+	pass := func(from, to net.Conn) {
+		buf := make([]byte, 4<<10)
+		for {
+			n, err := from.Read(buf)
+			if err != nil {
+				to.Close()
+				return
+			}
+			time.Sleep(delay)
+			carried.Add(int64(n))
+			if _, err := to.Write(buf[:n]); err != nil {
+				from.Close()
+				return
+			}
+		}
+	}
+	go pass(a2, b2)
+	go pass(b2, a2)
+	ra, rb := a.hasReceived(), b.hasReceived()
+	if _, err := a.attach(a1, rb, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.attach(b1, ra, nil); err != nil {
+		t.Fatal(err)
+	}
+	return &carried
+}
+
+// A session carried by a slow way goes over to a much faster one that
+// joins it, as when the way over TLS comes back beside the one over DNS.
+func TestDurableMovesToAFasterWay(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	slow := delayedJoin(t, a, b, 80*time.Millisecond)
+	time.Sleep(500 * time.Millisecond) // its round trip is measured
+	fast := delayedJoin(t, a, b, 0)
+	time.Sleep(500 * time.Millisecond)
+	s0, f0 := slow.Load(), fast.Load()
+	start := time.Now()
+	both(t, a, b, 2<<20, nil)
+	s, f := slow.Load()-s0, fast.Load()-f0
+	t.Logf("2 MiB each way in %v: the slow way carried %d bytes, the fast %d", time.Since(start).Round(time.Millisecond), s, f)
+	if s > (f+s)/10 {
+		t.Errorf("the slow way carried %d bytes of %d", s, f+s)
+	}
+}
+
+// Split, a way much slower than the others is left out, as its bytes
+// would keep theirs waiting; ways alike all carry.
+func TestDurableSplitLeavesASlowWayOut(t *testing.T) {
+	cfg := quick()
+	cfg.wayWindow = 4 << 20
+	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
+	defer a.Close()
+	defer b.Close()
+	a.setSplit(true)
+	b.setSplit(true)
+	fast1 := delayedJoin(t, a, b, 0)
+	fast2 := delayedJoin(t, a, b, 0)
+	slow := delayedJoin(t, a, b, 80*time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
+	s0 := slow.Load()
+	start := time.Now()
+	both(t, a, b, 4<<20, nil)
+	took := time.Since(start)
+	s := slow.Load() - s0
+	t.Logf("4 MiB each way in %v: the fast ways carried %d and %d bytes, the slow %d", took.Round(time.Millisecond), fast1.Load(), fast2.Load(), s)
+	if s > 64<<10 {
+		t.Errorf("the slow way carried %d bytes", s)
+	}
+	if fast1.Load() < 1<<20 || fast2.Load() < 1<<20 {
+		t.Errorf("the fast ways did not both carry: %d and %d", fast1.Load(), fast2.Load())
+	}
+}
