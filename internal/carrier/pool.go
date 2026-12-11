@@ -5,6 +5,7 @@ package carrier
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -426,8 +427,7 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.options = cfg.options
-	p.hints = cfg.records
-	p.add(endpoints)
+	p.add(endpoints, cfg.records)
 	if p.cover != nil {
 		p.spawn(p.coverLoop)
 	}
@@ -437,10 +437,19 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 	return p
 }
 
-// add takes resolvers into the pool, those it does not have already.
-func (p *pool) add(endpoints []Endpoint) []Endpoint {
+// add takes resolvers into the pool, those it does not have already, each
+// to start in the record type hints name for it, if any.
+func (p *pool) add(endpoints []Endpoint, hints map[string]string) []Endpoint {
 	p.rmu.Lock()
 	defer p.rmu.Unlock()
+	if len(hints) > 0 {
+		merged := maps.Clone(p.hints)
+		if merged == nil {
+			merged = map[string]string{}
+		}
+		maps.Copy(merged, hints)
+		p.hints = merged
+	}
 	have := make(map[Endpoint]bool, len(p.resolvers))
 	for _, r := range p.resolvers {
 		have[r.endpoint] = true

@@ -1,6 +1,35 @@
 {
   "engine.connect": null,
   "engine.disconnect": null,
+  "engine.disconnect, over DNS": null,
+  "engine.resolvers": {
+    "resolvers": [
+      {
+        "address": "192.0.2.53:53",
+        "alive": true,
+        "answered": 39,
+        "chain": 0,
+        "loss": 0.02,
+        "rate": 75,
+        "record": "txt",
+        "rtt_ms": 12,
+        "sent": 40,
+        "share": 0.8
+      },
+      {
+        "address": "192.0.2.54:53",
+        "alive": false,
+        "answered": 0,
+        "chain": 0,
+        "loss": 0.6,
+        "rate": 50,
+        "record": "aaaa",
+        "rtt_ms": 12,
+        "sent": 10,
+        "share": 0.2
+      }
+    ]
+  },
   "engine.speed": {
     "chain": "fake-a \u003e direct",
     "colo": "FRA",
@@ -641,6 +670,16 @@
         "system",
         "iran",
         "global"
+      ]
+    },
+    "dns_tunnel": {
+      "off": [
+        "192.0.2.9"
+      ],
+      "record": "auto",
+      "resolvers": [
+        "8.8.8.8",
+        "tls://1.1.1.1"
       ]
     },
     "health": {

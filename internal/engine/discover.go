@@ -5,12 +5,14 @@ package engine
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
+	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/scan"
 )
@@ -79,6 +81,9 @@ const (
 	reachTimeout = 3 * time.Second
 	// searchTimeout bounds a search.
 	searchTimeout = 45 * time.Second
+	// searchSettle is how long a search goes on once it has found enough
+	// resolvers, for faster ones.
+	searchSettle = 2 * time.Second
 	// searchEvery is how often one chain may be searched for on one
 	// network: a search that found nothing would find nothing again a
 	// moment later, and each one shows the tunnel's zone to the
@@ -235,30 +240,49 @@ func (e *Engine) systemResolvers() []string {
 
 // resolversFor returns chain i of a session as it is to be tried. A chain
 // over DNS starts from the resolvers found for it on this network, then
-// its own; and when none of those reaches the tunnel's server and the
-// settings allow it, others are searched for, and what is found goes
-// first. Any other chain is returned as it is.
+// the user's own (settings.dns_tunnel) and its own, or the user's alone
+// when they replace its own, without those the user left out; each asked
+// in the record type the settings say, or, in auto, first in the one
+// learned for it on this network. When none of those reaches the tunnel's
+// server and the settings allow it, others are searched for, and what is
+// found goes first. Any other chain is returned as it is.
 func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network string) config.Chain {
 	c := s.profile.Chains[i]
 	t, err := discover.TunnelOf(c)
 	if err != nil {
 		return c
 	}
+	dt := s.settings.DNSTunnel
 	digest := c.Digest()
+	own := discover.Merge(dt.Resolvers, t.Resolvers)
+	if dt.Replaces() {
+		own = dt.Resolvers
+	}
 	var remembered []string
 	if m := e.foundMemory(); m != nil {
 		remembered = m.RecallFound(s.profile.ID, network, digest)
 	}
-	resolvers := discover.Merge(remembered, t.Resolvers)
+	resolvers := discover.Without(discover.Merge(remembered, own), dt.Off)
+	record := dt.RecordType()
+	t.Auto, t.Record = record == config.RecordAuto, dnswire.RecordTXT
+	if !t.Auto {
+		t.Record, _ = dnswire.RecordByName(record)
+	}
+	if len(resolvers) == 0 {
+		e.log.Warn("every resolver of the chain is left out", "chain", i)
+	}
 	if s.settings.Discovery.Enabled && !discover.Reaches(ctx, t, resolvers, reachTimeout) && ctx.Err() == nil {
-		if found := e.search(ctx, s, i, t, resolvers, network, digest); len(found) > 0 {
+		if found := e.search(ctx, s, i, t, append(slices.Clone(resolvers), dt.Off...), network, digest); len(found) > 0 {
 			resolvers = discover.Merge(found, resolvers)
 		}
 	}
-	if len(remembered) == 0 && len(resolvers) == len(t.Resolvers) {
-		return c
-	}
 	out, err := discover.WithResolvers(c, resolvers)
+	if err == nil {
+		out, err = discover.WithRecord(out, record)
+	}
+	if err == nil && t.Auto {
+		out, err = discover.WithRecordHints(out, e.recallRecords(s.profile.ID, network, digest))
+	}
 	if err != nil {
 		return c
 	}
@@ -267,7 +291,7 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 
 // search looks for resolvers that carry chain i's tunnel, among those of
 // the lists the settings name, and remembers what it finds for this
-// network.
+// network, and the record type each carries the tunnel in.
 func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunnel, tried []string, network, digest string) []string {
 	if !e.searches.may(s.profile.ID+"\x00"+network+"\x00"+digest, e.searchEvery) {
 		e.log.Debug("none of the chain's resolvers reaches the tunnel's server, and it was searched for a short while ago", "chain", i)
@@ -281,7 +305,7 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 	sctx, cancel := context.WithTimeout(ctx, e.searchTimeout)
 	defer cancel()
 	looked := 0
-	found := discover.Find(sctx, t, candidates, discover.Options{Progress: func(done, _ int, _ []scan.Result) { looked = done }})
+	found := discover.Find(sctx, t, candidates, discover.Options{Settle: searchSettle, Progress: func(done, _ int, _ []scan.Result) { looked = done }})
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -295,6 +319,9 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 		if err := m.RememberFound(s.profile.ID, network, digest, resolvers); err != nil {
 			e.log.Debug("the resolvers found could not be noted", "err", err)
 		}
+	}
+	if t.Auto {
+		e.rememberRecords(s.profile.ID, network, digest, discover.RecordHints(found))
 	}
 	return resolvers
 }

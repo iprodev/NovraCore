@@ -220,12 +220,14 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, error) {
 	ctx, cancel := context.WithTimeout(s.ctx, buildTimeout)
 	defer cancel()
-	c := e.resolversFor(ctx, s, i, e.Status().Network)
+	network := e.Status().Network
+	c := e.resolversFor(ctx, s, i, network)
 	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
 	}
+	e.noteDNS(s, i, c, ch, network)
 	if !shares(ch) || !standing(ch) {
 		ch.Close()
 		return nil, errNotShared

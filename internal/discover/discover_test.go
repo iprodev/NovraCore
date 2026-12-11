@@ -210,3 +210,65 @@ func TestWithMASQUEConnections(t *testing.T) {
 		t.Errorf("with one: %+v", one)
 	}
 }
+
+func TestRecordTypesOfAChain(t *testing.T) {
+	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: make([]byte, 32), Resolvers: []string{"192.0.2.1"}, Record: "aaaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Chains[0]
+	auto, err := WithRecord(c, config.RecordAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tun, err := TunnelOf(auto)
+	if err != nil || !tun.Auto || tun.Record != dnswire.RecordTXT {
+		t.Errorf("auto: %+v, %v", tun, err)
+	}
+	if o := tun.scanOptions(time.Second, 1, false); len(o.Records) != 3 {
+		t.Errorf("an auto tunnel's scan tries %v", o.Records)
+	}
+	a, _ := WithRecord(c, "a")
+	if tun, err := TunnelOf(a); err != nil || tun.Auto || tun.Record != dnswire.RecordA {
+		t.Errorf("a: %+v, %v", tun, err)
+	}
+	hinted, err := WithRecordHints(auto, map[string]string{"192.0.2.1:53": "aaaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o map[string]any
+	json.Unmarshal(hinted.Carrier.Options, &o)
+	if h, _ := o["records"].(map[string]any); h["192.0.2.1:53"] != "aaaa" || o["resolvers"] == nil {
+		t.Errorf("the carrier's options with hints: %s", hinted.Carrier.Options)
+	}
+	none, _ := WithRecordHints(hinted, nil)
+	if strings.Contains(string(none.Carrier.Options), "records") {
+		t.Errorf("hints not taken away: %s", none.Carrier.Options)
+	}
+	if got := Without([]string{"192.0.2.1", "192.0.2.2:53", "tls://dns.example#192.0.2.3"}, []string{"192.0.2.2", "192.0.2.1:53"}); len(got) != 1 || got[0] != "tls://dns.example#192.0.2.3" {
+		t.Errorf("without those left out: %v", got)
+	}
+}
+
+// A search that settles keeps going a while for more, faster resolvers.
+func TestFindSettles(t *testing.T) {
+	servers := []string{tunnelServer(t), tunnelServer(t), tunnelServer(t)}
+	tun, _ := profileOver(t, servers[0])
+	var candidates []carrier.Endpoint
+	for _, r := range servers {
+		e, _ := carrier.ParseResolver(r)
+		candidates = append(candidates, e)
+	}
+	found := Find(context.Background(), tun, candidates, Options{Want: 1, Concurrency: 1, Timeout: 500 * time.Millisecond, Settle: time.Second})
+	if len(found) != 2 {
+		t.Errorf("found %d settling for one, want 2", len(found))
+	}
+	for _, r := range found {
+		if r.Record != dnswire.RecordAAAA {
+			t.Errorf("%s carried in %v", r.Resolver, r.Record)
+		}
+	}
+	if h := RecordHints(found); len(h) != 2 {
+		t.Errorf("hints %v", h)
+	}
+}

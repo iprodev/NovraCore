@@ -274,7 +274,7 @@ func decode(raw json.RawMessage, v any) error {
 func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
-		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster:
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers:
 			return nil, errNoEngine
 		}
 	}
@@ -304,6 +304,12 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 	case MethodCheck:
 		s.Engine.Check()
 		return nil, nil
+
+	case MethodResolvers:
+		if err := decode(params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return ResolversResult{Resolvers: s.Engine.Resolvers()}, nil
 
 	case MethodSpeed:
 		var p SpeedParams
@@ -481,7 +487,15 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 				return nil, &Error{Code: CodeNotAllowed, Message: "routing.lists: the engine reads these files with its own rights, so only its own user or root may name them"}
 			}
 		}
-		return nil, s.Store.PutSettings(p.Settings)
+		if err := s.Store.PutSettings(p.Settings); err != nil {
+			return nil, err
+		}
+		if s.Engine != nil {
+			// The resolvers left out and the user's own are taken
+			// at once by the chains over DNS that are connected.
+			s.Engine.ApplyDNSTunnel(p.Settings.DNSTunnel)
+		}
+		return nil, nil
 	}
 	return nil, &Error{Code: CodeNoMethod, Message: fmt.Sprintf("there is no method %q", method)}
 }

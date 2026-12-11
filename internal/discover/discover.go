@@ -43,10 +43,13 @@ var ErrNoTunnel = errors.New("discover: the chain has no DNS tunnel")
 
 // Tunnel is what a search needs to know of a chain that runs over DNS.
 type Tunnel struct {
-	Zone        dnswire.Zone
-	Wire        dnswire.Profile
-	Stealth     bool
-	Record      dnswire.Record
+	Zone    dnswire.Zone
+	Wire    dnswire.Profile
+	Stealth bool
+	Record  dnswire.Record
+	// Auto is that each resolver is asked in the roomiest record type
+	// it lets through; Record is then TXT.
+	Auto        bool
 	Fingerprint carrier.Fingerprint
 	// Resolvers are the chain's own.
 	Resolvers []string
@@ -90,9 +93,12 @@ func TunnelOf(c config.Chain) (Tunnel, error) {
 	if err != nil {
 		return Tunnel{}, err
 	}
-	record, err := dnswire.RecordByName(w.Record)
-	if err != nil {
-		return Tunnel{}, err
+	auto := w.Record == config.RecordAuto
+	record := dnswire.RecordTXT
+	if !auto {
+		if record, err = dnswire.RecordByName(w.Record); err != nil {
+			return Tunnel{}, err
+		}
 	}
 	fingerprint, err := carrier.ParseFingerprint(co.Fingerprint)
 	if err != nil {
@@ -102,7 +108,7 @@ func TunnelOf(c config.Chain) (Tunnel, error) {
 	if err != nil {
 		return Tunnel{}, fmt.Errorf("discover: the carrier: %w", err)
 	}
-	return Tunnel{Zone: zone, Wire: wire, Stealth: w.Stealth, Record: record, Fingerprint: fingerprint, Resolvers: co.Resolvers, TLS: tlsOptions}, nil
+	return Tunnel{Zone: zone, Wire: wire, Stealth: w.Stealth, Record: record, Auto: auto, Fingerprint: fingerprint, Resolvers: co.Resolvers, TLS: tlsOptions}, nil
 }
 
 func orEmpty(raw json.RawMessage) json.RawMessage {
@@ -130,6 +136,81 @@ func WithResolvers(c config.Chain, resolvers []string) (config.Chain, error) {
 	}
 	c.Carrier = config.Stage{Type: c.Carrier.Type, Options: raw}
 	return c, nil
+}
+
+// WithRecord returns the chain with the record type its DNS wire's answers
+// come in set: "auto", "txt", "aaaa" or "a".
+func WithRecord(c config.Chain, record string) (config.Chain, error) {
+	if c.Wire == nil {
+		return c, ErrNoTunnel
+	}
+	wire, err := withOption(*c.Wire, "record", record)
+	if err != nil {
+		return c, err
+	}
+	c.Wire = &wire
+	return c, nil
+}
+
+// WithRecordHints returns the chain with the record type each resolver is
+// to be asked in first (by resolver, as Strings writes them) given to its
+// DNS carrier; none takes them away.
+func WithRecordHints(c config.Chain, hints map[string]string) (config.Chain, error) {
+	var value any
+	if len(hints) > 0 {
+		value = hints
+	}
+	carrierStage, err := withOption(c.Carrier, "records", value)
+	if err != nil {
+		return c, err
+	}
+	c.Carrier = carrierStage
+	return c, nil
+}
+
+// withOption returns the stage with one option set, or taken away when
+// value is nil; its other options are kept as they are.
+func withOption(st config.Stage, key string, value any) (config.Stage, error) {
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(orEmpty(st.Options), &fields); err != nil {
+		return st, err
+	}
+	if value == nil {
+		delete(fields, key)
+	} else {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return st, err
+		}
+		fields[key] = raw
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return st, err
+	}
+	return config.Stage{Type: st.Type, Options: raw}, nil
+}
+
+// Without returns resolvers without those in off; two ways of writing one
+// resolver are one.
+func Without(resolvers, off []string) []string {
+	if len(off) == 0 {
+		return resolvers
+	}
+	out := Merge(off, resolvers)[len(Merge(off, nil)):]
+	return slices.Clip(out)
+}
+
+// RecordHints returns the record type each resolver of results carried the
+// tunnel in, by resolver as Strings writes them.
+func RecordHints(results []scan.Result) map[string]string {
+	hints := map[string]string{}
+	for _, r := range results {
+		if r.Usable() && r.Record != 0 {
+			hints[r.Resolver.String()] = r.Record.String()
+		}
+	}
+	return hints
 }
 
 // Merge returns first and then rest, each resolver once, in order: two
@@ -229,6 +310,10 @@ type Options struct {
 	// Progress, if set, is told of each candidate as it is done: how many
 	// are done, of how many, and what was found so far.
 	Progress func(done, total int, found []scan.Result)
+	// Settle, if set, keeps the search going this long once it has Want
+	// resolvers, for up to twice as many: what answers faster among
+	// them goes first.
+	Settle time.Duration
 }
 
 // Find scans candidates for resolvers that carry t, and returns those it
@@ -246,20 +331,31 @@ func Find(ctx context.Context, t Tunnel, candidates []carrier.Endpoint, o Option
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+	most := o.Want
+	if o.Settle > 0 {
+		most = 2 * o.Want
+	}
 	var found []scan.Result
+	var settling *time.Timer
 	done := 0
 	scan.Scan(ctx, candidates, t.scanOptions(o.Timeout, o.Concurrency, false), func(r scan.Result) {
 		done++
-		if r.Usable() && len(found) < o.Want {
+		if r.Usable() && len(found) < most {
 			found = append(found, r)
 		}
 		if o.Progress != nil {
 			o.Progress(done, len(candidates), slices.Clone(found))
 		}
-		if len(found) >= o.Want {
+		switch {
+		case len(found) >= most:
 			stop()
+		case len(found) >= o.Want && settling == nil:
+			settling = time.AfterFunc(o.Settle, stop)
 		}
 	})
+	if settling != nil {
+		settling.Stop()
+	}
 	sort.SliceStable(found, func(i, j int) bool { return found[i].RTT < found[j].RTT })
 	return found
 }
@@ -288,10 +384,14 @@ func Reaches(ctx context.Context, t Tunnel, resolvers []string, timeout time.Dur
 }
 
 func (t Tunnel) scanOptions(timeout time.Duration, concurrency int, reachOnly bool) scan.Options {
-	return scan.Options{
+	o := scan.Options{
 		Zone: t.Zone, Profile: t.Wire, Stealth: t.Stealth, Record: t.Record, Fingerprint: t.Fingerprint,
 		Timeout: timeout, Concurrency: concurrency, ReachOnly: reachOnly, TLS: t.TLS,
 	}
+	if t.Auto {
+		o.Records = dnswire.Records
+	}
+	return o
 }
 
 // Strings returns the resolvers of results as a chain writes them.

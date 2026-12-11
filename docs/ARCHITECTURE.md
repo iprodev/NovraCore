@@ -115,7 +115,7 @@ stage below it.
 | Stage       | Question it answers                         | Implemented        | Planned                                    |
 |-------------|---------------------------------------------|--------------------|--------------------------------------------|
 | **Carrier** | How do bytes physically leave the device?   | `dns` (UDP, TCP, TLS, HTTPS), `direct` |                        |
-| **Wire**    | How are datagrams encoded on that carrier?  | `dns` (`native`, stealth names, TXT or AAAA answers) | further record types |
+| **Wire**    | How are datagrams encoded on that carrier?  | `dns` (`native`, stealth names, TXT, AAAA or A answers, or each resolver in its own) | |
 | **Session** | Reliability, encryption, multiplexing       | `noise-kcp` (over a link), `tls` (over a stream) | `reality`, `cdn`, `quic` ways (§8.5) |
 | **Exit**    | Who finally talks to the internet?          | `relay`, `socks5`, `warp-wg`, `warp-masque` (HTTP/3), `warp-masque-h2` (HTTP/2) |  |
 
@@ -494,9 +494,35 @@ Implemented:
   Duplicates are harmless because KCP drops them; the fastest answer wins.
 - At most 256 queries are in flight; beyond that, queries are dropped like
   packets on a full link and KCP retransmits.
-- **Rate limit** (optional). `"rate_limit": N` sends no resolver more than N
-  queries a second, with bursts of up to a second's worth; the rest is dropped
-  in the same way. Resolvers throttle or ban clients that ask too much.
+- **Rate limit.** `"rate_limit": N` sends no resolver more than N queries a
+  second, with bursts of up to a second's worth; the rest is dropped in the
+  same way. Resolvers throttle or ban clients that ask too much. Without it,
+  each resolver's own rate is found: it starts at 50 a second, grows by half
+  every 2 s while more is asked of it, and is cut by 30 % when, near it, more
+  queries than usual go unanswered (a query counts as lost for this after
+  four round trips, 0.3 to 1.5 s). Whether the cut was right is seen two
+  windows on: a resolver that limits answers as many at the lower rate, while
+  on a lossy network the cut only cost answers, so it is undone and that loss
+  taken as the network's. Between 3 and 500 a second.
+- **Cut-short answers.** An answer over UDP with the TC bit (the resolver
+  took less than the answer needs) is asked again of the same resolver over
+  TCP (RFC 7766).
+- **Record types** (wire `"record": "auto"`). Each resolver is asked in the
+  roomiest of TXT, AAAA and A that it lets through: after three queries in a
+  row unanswered, or one answered without the tunnel's records (a censor's
+  answer), it is asked in the next; a type it has already carried takes
+  twelve unanswered in a row, since a lossy network loses a few in a row by
+  chance. The roomier type is tried again with one query after 5 min,
+  doubling to an hour each time it fails. Before the server has answered,
+  the client asks in the least roomy type of the usable resolvers, and starts
+  again under a new client ID if that changes, so that the server sizes its
+  packets for every resolver. `"records"` on the carrier says where each
+  resolver starts (`{"8.8.8.8:53": "aaaa"}`); the engine remembers it per
+  network (§9.1).
+- **Added and left out while running.** Resolvers are added to the links open
+  (and those opened later) as they run, and left out of them, from the
+  settings (`dns_tunnel`) and from searches the engine makes when fewer than
+  two of a chain's resolvers answer (§9.1).
 - **Cover traffic** (optional). `"cover": {"every_ms": 5000, "names": [...]}`
   sends ordinary lookups (`A`, `AAAA` or `HTTPS`) of common names at random
   intervals to the resolvers in use, so that tunnel queries are not all they,
@@ -590,6 +616,8 @@ in kind without any setting:
 |--------|----------------------|-------------------------------------------------------------|
 | `txt`  | 932 bytes            | The most room. Default.                                     |
 | `aaaa` | 458 bytes            | Gets through resolvers that block or throttle TXT, which is also what rules against tunnels look at first; every device asks for AAAA all the time. |
+| `a`    | 173 bytes            | Gets through where only addresses do: the type every device asks for most. A fifth of TXT. |
+| `auto` | as each resolver lets through | Each resolver asked in the roomiest of the three it carries (§6.2). The app's default. |
 
 An AAAA record carries data as an address: a lead byte (`26`) that keeps it in
 global unicast space, where no resolver filters it out as private; the
@@ -598,6 +626,14 @@ sets and drop duplicates; and 14 bytes of data. The data of all records in
 order is a two-byte length, the payload, and zero padding. A set with a record
 missing, doubled or foreign is refused. Because clients of both kinds share a
 server, the largest downstream packet is decided per client.
+
+An A record carries data the same way in four bytes: a lead byte of 11 plus
+its position (so 11 to 99, all public unicast), and three bytes of data. A
+set of up to 89 records holds a two-byte length and the payload. The server
+keeps a packet that does not fit the answer it is building (up to 64 per
+client, oldest first) for the next answer with room for it, rather than
+dropping it, so that clients whose resolvers ask in different types are
+served by each as far as it can be.
 
 `NULL` and `CNAME` are not planned for now: `NULL` is rarer in real traffic
 than TXT, and `CNAME` answers make resolvers chase the target.
@@ -609,11 +645,11 @@ The server only ever answers like an authoritative server would:
 | Query                                         | Answer                      |
 |-----------------------------------------------|-----------------------------|
 | outside the zone                              | `REFUSED`                   |
-| inside the zone, type other than TXT and AAAA, or apex | `NOERROR`, no data |
+| inside the zone, type other than TXT, AAAA and A, or apex | `NOERROR`, no data |
 | TXT that does not decode as tunnel traffic    | `NXDOMAIN`                  |
-| AAAA that does not decode as tunnel traffic   | `NOERROR`, no data          |
+| AAAA or A that does not decode as tunnel traffic | `NOERROR`, no data       |
 | tunnel query over UDP, requester takes < 1232 bytes | truncated (`TC`), no data |
-| tunnel query                                  | `NOERROR` with TXT or AAAA records, as asked |
+| tunnel query                                  | `NOERROR` with TXT, AAAA or A records, as asked |
 
 Answering "no data" rather than `NXDOMAIN` for other types matters: resolvers
 that minimise query names (RFC 9156) first ask for the shorter names, and an
@@ -631,8 +667,9 @@ requester repeats it over TCP, where the size it advertised does not matter.
 
 A tunnel query waits up to one second for downstream data, but any newer query
 ends the wait, so answers keep flowing. Each response that carried data lets
-the client send one more query at once, so the number of queries in flight
-grows with the download rate.
+the client send one more query at once, and one that came back at least
+three fifths full two more (up to 64 owed), so the number of queries in
+flight grows with the download rate and falls as answers come back empty.
 
 ### 7.4 Why not Slipstream's format
 
@@ -653,7 +690,20 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   prologue `novra/2`, so the server knows the user (§8.5); without one, as
   in links made before users existed, `Noise_NK_25519_ChaChaPoly_BLAKE2s`
   with `novra/1`.
-- **KCP** for reliability, tuned for tiny MTUs and long RTTs.
+- **KCP** for reliability, tuned for tiny MTUs and long RTTs. Its send
+  window is 64 KB of packets of the link's size (64 to 256 packets: 72 in
+  TXT answers, 151 in AAAA, 256 in A), and each end receives up to 256, so
+  that small packets keep as much in flight; the DNS link's queues hold 256.
+  Fast retransmission stays off: resolvers with different delays reorder
+  packets, and it then resends what was not lost.
+- **Forward error correction: measured, and not built** (2026-12-11).
+  KCP's Reed-Solomon FEC (10 data and 3 parity packets, and 5 and 2), on a
+  stand-in link of 300 packets a second each way, 150 to 350 ms, against
+  none: with AAAA-sized packets, 14 % slower without loss, 10 % faster at
+  5 % loss and 36 % at 15 %; with A-sized packets, 17 to 22 % slower up to
+  5 % loss and 10 % faster at 15 %. Each parity packet costs a query, which
+  is what a resolver limits, and the gain is only at heavy loss with large
+  packets; both ends would have to agree on it. Not worth it for now.
 - **smux** multiplexes many streams over one session.
 - The same Noise and smux, without KCP, run inside TLS in the `tls` session
   (§8.5); everything above them, the exits below included, is the same.
@@ -1163,7 +1213,7 @@ probes, stopping at the first that fails:
 |--------------|--------------------------------------------------------------------------------|
 | reach        | an `A` query for a random name in the zone comes back `NOERROR`; only the tunnel server answers that way (§7.3), so the resolver reaches it |
 | long names   | the same with the longest name the tunnel will send: 253 characters, or about half with stealth names |
-| tunnel       | a real tunnel poll comes back with an answer in the record type the tunnel will use (TXT or AAAA), so answers of its type and size get through |
+| tunnel       | a real tunnel poll comes back with an answer in the record type the tunnel will use (TXT, AAAA or A; in `auto`, each in turn until one does, which is noted), so answers of its type and size get through |
 | hijacking    | informational: whether a name under `.invalid` gets invented records           |
 
 Every name is random, so caching cannot fake a pass. Input is a list of
@@ -1177,13 +1227,18 @@ chain's own resolvers reaches its server, from where the device is, the
 engine looks for others before it gives the chain up:
 
 - Each attempt at a chain over DNS starts from the resolvers found for it
-  on this network before, then its own. A quick look first (the reach probe
+  on this network before, then the user's own (`dns_tunnel.resolvers`) and
+  its own — or the user's alone, with `dns_tunnel.mode` `replace` — without
+  those the user left out (`dns_tunnel.off`), in the record type
+  `dns_tunnel.record` says (`auto` by default, each resolver starting in the
+  type learned for it on this network). A quick look first (the reach probe
   alone, 3 s, all at once, done at the first answer) says whether any of
   them reaches the server.
 - If none does and `discovery.enabled` (the default), candidates are taken
   from the lists `discovery.lists` names, in that order, and graded with
   the scan's four probes, 32 at a time, 4 s each, until four carry the
-  tunnel or 45 s have passed. The lists: `system`, the network's own
+  tunnel, then for 2 s more for up to eight, the fastest first, or until
+  45 s have passed. The lists: `system`, the network's own
   resolvers (on Android, those the phone was given); `iran`, public
   resolvers inside Iran (`internal/discover/lists/iran.txt`); `global`,
   those of the large operators over UDP, TCP, TLS and HTTPS
@@ -1193,6 +1248,12 @@ engine looks for others before it gives the chain up:
   sixteen chains), so that the next attempt there starts from it and does
   not search. Nothing found is said once in the log; one chain is not
   searched for again on one network within ten minutes.
+- While a chain over DNS is connected, the engine looks at its resolvers
+  every 30 s: it remembers for the network the record type each that
+  answered is asked in (those not in TXT, at most eight), and when fewer
+  than two answer, it makes the same search and adds what it finds to the
+  chain as it runs. `engine.resolvers` (§11) lists them, how each fares,
+  and which the user left out.
 - `scan.start` makes the same search on demand, with the chain's own
   resolvers as candidates too, and tells how it goes as it goes (§11);
   with `keep`, what it finds is written into the profile, before the
@@ -1900,7 +1961,7 @@ Novra is licensed under **AGPL-3.0-or-later**.
 | **M4c**   | TUN ingress with netstack; DNS inside the tunnel, split by the routing rules; the device and the routing into it on Linux, with the engine's own sockets marked. Tested on a real kernel with the real programs, in networks of their own. Devices on Android, Windows and macOS come with their milestones. | done |
 | **M5**    | Android: Kotlin shim (VPN service, quick-settings tile, always-on), gomobile binding, Flutter UI in Persian and English, right to left: connect, the way taken drawn stage by stage, profiles from a link or made with WARP, the domestic bypass, the log. Built and released as APKs by CI, and run on an emulator against a real server there. | done |
 | **M6**    | Connection ladder; desktop UI; OpenWrt packaging; installer script. Done so far: the chains of a profile are raced (§9.3); the server's installer is in NovraServer; the relay carries the end of sending (§8.1); OpenWrt: `install-openwrt.sh` and `novra service` under procd (§14); the engine as Linux's system service, driven by its users (§11, `packaging/linux`), for the desktop app, whose Linux packages are in the app's repository. Resolvers found where a chain's own do not reach its server, from lists that come with the program, and remembered per network; `scan.start` (§9.1). A trial of WARP endpoints through a real tunnel before they go into a link (§9.2). The status names the chains being tried, and a chain lost soon after connecting goes last for a while (§9.3). The `quic` session was measured and set aside (§8.2). Since 2026-12-10, by the owner's choice, only the Android app is built, tested and released: the core's checks (Go tests and the Android binding) run on every change and its releases are the module versions the app is built on, with no programs; the builds and the router and Linux service tests are run by hand, and so are the server's. v0.23.0 is the last release of the core with programs (every kind of machine, Android's included) and the router installer. | in progress |
-| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2 done (core v0.31.0): `reality`, `cdn`, `quic` with port hopping and scrambling; no steady rate. Phase 3 done (core v0.32.0): a session outlives its way, taken up again over the same way or another, open connections going on. Phase 4 (core v0.33.0): several ways at once, in standby (one more way kept up, taking over at once) or split; the panel in NovraPanel. | phases 1 to 4 done |
+| **M7**    | Novra's own protocol (§8.5): users with keys of their own in the handshake, their traffic counted and held to a quota and an end date; one session over many ways; the server's configuration file and management API. Phase 1 done (core v0.29.0, NovraServer on it, Novra v0.27.0): users, the file, the API, the `tls` way with its decoy, links with every way, the account and refusals in the status and the app, ways turned off, dnstt compatibility removed, the installer. Tested end to end with the real programs and the installer on real machines in CI; not yet on a VPS with a real domain, nor from Iran; Let's Encrypt never run. Phase 2 done (core v0.31.0): `reality`, `cdn`, `quic` with port hopping and scrambling; no steady rate. Phase 3 done (core v0.32.0): a session outlives its way, taken up again over the same way or another, open connections going on. Phase 4 (core v0.33.0): several ways at once, in standby (one more way kept up, taking over at once) or split; the panel in NovraPanel. Phase 5 (core v0.34.0): free ports, XHTTP and SSH ways, three TLS forms, the server's routing, Let's Encrypt. Phase 6 (core v0.35.0): the DNS tunnel — A records, each resolver in the roomiest record type it lets through, learned and remembered per network; each resolver's rate found; cut-short answers asked again over TCP; KCP's window by packet size; the user's resolvers (added or in place of a link's) and resolvers left out, in the settings, taken at once while connected; more resolvers looked for while connected when few answer; `engine.resolvers`. Forward error correction measured and not built (§8.1). | phases 1 to 6 done |
 | **M8**    | For every censored country, not one: Novra is used in China, Russia, Iran and elsewhere (decided 2026-12-10). Step 1: Xray's routing (§5.3) — names and addresses as Xray writes them, geosite and geoip from Xray's files, built in and downloaded, a list for every country, protocols sniffed, the domain strategy with lookups through the tunnel, rules that name another profile's chain, and Xray routing imported (`routing.import`, `routing.check`, `geo.info`, `geo.update`; `novra route import`, `novra geo`). Step 2: the engine builds the chains of the profiles rules name, when first needed, and watches them (`others` in the status). Step 3: the app in Chinese, Russian, Turkish and Arabic as well, English where the phone's language is none of its own, a country chosen for the domestic bypass, Xray routing imported. Then phase 2 of M7. | in progress |
 | Later     | Nested exits, Tor as an isolated module, peer-to-peer sharing.                          |        |
 

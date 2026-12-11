@@ -43,11 +43,63 @@ type Settings struct {
 	// Discovery is the search for resolvers that carry a chain's DNS
 	// tunnel when none of its own reaches the tunnel's server.
 	Discovery DiscoverySettings `json:"discovery"`
+	// DNSTunnel is how every chain over DNS is carried, whatever its
+	// profile: resolvers of the user's own, those left out, and the type
+	// of record the tunnel's answers come in.
+	DNSTunnel DNSTunnelSettings `json:"dns_tunnel,omitzero"`
 	// Ways is how many of a Novra server's ways carry a session at once,
 	// and how.
 	Ways WaysSettings `json:"ways,omitzero"`
 	// Experimental is what is being tried out, each off unless set.
 	Experimental ExperimentalSettings `json:"experimental,omitzero"`
+}
+
+// DNSTunnelSettings shape every chain over DNS.
+type DNSTunnelSettings struct {
+	// Resolvers are the user's own, written as in a link: 8.8.8.8,
+	// tcp://8.8.8.8, tls://1.1.1.1 or https://dns.google/dns-query.
+	Resolvers []string `json:"resolvers,omitempty"`
+	// Mode: "add" (the default): they are asked beside a chain's own,
+	// and go before them; "replace": they alone are asked, with what
+	// searches find.
+	Mode string `json:"mode,omitempty"`
+	// Record is the type of record the tunnel's answers come in: "auto"
+	// (the default): each resolver is asked in the roomiest of TXT, AAAA
+	// and A that it lets through, which is learned and remembered for
+	// each network; or "txt", "aaaa" or "a" for every resolver.
+	Record string `json:"record,omitempty"`
+	// Off are resolvers left out, whichever list they come from.
+	Off []string `json:"off,omitempty"`
+}
+
+// The modes and record types of DNSTunnelSettings.
+const (
+	DNSAdd     = "add"
+	DNSReplace = "replace"
+	RecordAuto = "auto"
+)
+
+// DNSRecords are the values DNSTunnelSettings.Record may have.
+var DNSRecords = []string{RecordAuto, "txt", "aaaa", "a"}
+
+// Most resolvers and resolvers left out the settings may name.
+const (
+	MaxDNSResolvers = 64
+	MaxDNSOff       = 256
+)
+
+// RecordType is the record setting, the default spelled out.
+func (d DNSTunnelSettings) RecordType() string {
+	if d.Record == "" {
+		return RecordAuto
+	}
+	return d.Record
+}
+
+// Replaces reports whether the user's resolvers take the place of a
+// chain's own.
+func (d DNSTunnelSettings) Replaces() bool {
+	return d.Mode == DNSReplace && len(d.Resolvers) > 0
 }
 
 // WaysSettings say how a session with a Novra server is carried when its
@@ -274,6 +326,9 @@ func (s *Settings) Validate() error {
 	if s.Discovery.Enabled && len(s.Discovery.Lists) == 0 {
 		return bad("discovery.lists: a search needs a list to take resolvers from")
 	}
+	if err := s.DNSTunnel.validate(); err != nil {
+		return bad("dns_tunnel.%v", err)
+	}
 	switch s.Ways.Mode {
 	case "", WaysStandby, WaysSplit, WaysOne:
 	default:
@@ -317,4 +372,36 @@ func loopback(host string) bool {
 	}
 	ip, err := netip.ParseAddr(host)
 	return err == nil && ip.IsLoopback()
+}
+
+func (d DNSTunnelSettings) validate() error {
+	if len(d.Resolvers) > MaxDNSResolvers {
+		return fmt.Errorf("resolvers: more than %d", MaxDNSResolvers)
+	}
+	for i, text := range d.Resolvers {
+		if _, err := carrier.ParseResolver(text); err != nil {
+			return fmt.Errorf("resolvers[%d]: %v", i, err)
+		}
+	}
+	switch d.Mode {
+	case "", DNSAdd:
+	case DNSReplace:
+		if len(d.Resolvers) == 0 {
+			return fmt.Errorf("mode: replace needs resolvers to take the place of a chain's own")
+		}
+	default:
+		return fmt.Errorf("mode: %q: want add or replace", d.Mode)
+	}
+	if d.Record != "" && !slices.Contains(DNSRecords, d.Record) {
+		return fmt.Errorf("record: %q: want %s", d.Record, strings.Join(DNSRecords, ", "))
+	}
+	if len(d.Off) > MaxDNSOff {
+		return fmt.Errorf("off: more than %d", MaxDNSOff)
+	}
+	for i, text := range d.Off {
+		if _, err := carrier.ParseResolver(text); err != nil {
+			return fmt.Errorf("off[%d]: %v", i, err)
+		}
+	}
+	return nil
 }

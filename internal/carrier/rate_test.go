@@ -153,11 +153,11 @@ func TestDNSAddAndStats(t *testing.T) {
 	if st := d.Stats(); len(st) != 1 || st[0].Endpoint != a.addr() {
 		t.Fatalf("stats of one resolver: %+v", st)
 	}
-	added, err := d.Add([]string{a.addr().String(), b.addr().String()})
+	added, err := d.Add([]string{a.addr().String(), b.addr().String()}, map[string]string{b.addr().String(): "aaaa"})
 	if err != nil || len(added) != 1 || added[0] != b.addr().String() {
 		t.Fatalf("Add: %v, %v", added, err)
 	}
-	if _, err := d.Add([]string{"not a resolver"}); err == nil {
+	if _, err := d.Add([]string{"not a resolver"}, nil); err == nil {
 		t.Error("Add took a bad resolver")
 	}
 	a.silent.Store(true)

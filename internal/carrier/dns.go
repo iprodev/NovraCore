@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -136,6 +137,9 @@ type DNS struct {
 	cfg       poolConfig
 	pools     map[*pool]bool // the links open now
 	off       map[Endpoint]bool
+	// learned is the record type each resolver answered in, in links
+	// that were closed.
+	learned map[string]string
 }
 
 func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -227,9 +231,14 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 		d.pools = map[*pool]bool{}
 	}
 	d.pools[p] = true
+	if d.learned == nil {
+		d.learned = map[string]string{}
+	}
 	p.onClose = func() {
+		learned := learnedOf(p.Stats())
 		d.mu.Lock()
 		delete(d.pools, p)
+		maps.Copy(d.learned, learned)
 		d.mu.Unlock()
 	}
 	return p, nil
@@ -237,7 +246,9 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 
 // Add takes more resolvers, in any form ParseResolver reads, into the
 // carrier and the links it has open, and returns those it did not have.
-func (d *DNS) Add(resolvers []string) ([]string, error) {
+// Records, if given, names the record type some are to be asked in first
+// (by resolver as Endpoint.String writes it), as the records option does.
+func (d *DNS) Add(resolvers []string, records map[string]string) ([]string, error) {
 	var es []Endpoint
 	for _, r := range resolvers {
 		e, err := ParseResolver(r)
@@ -260,8 +271,24 @@ func (d *DNS) Add(resolvers []string) ([]string, error) {
 			added = append(added, e.String())
 		}
 	}
+	hints := map[string]string{}
+	for k, v := range records {
+		e, err := ParseResolver(k)
+		if err != nil {
+			continue
+		}
+		hints[e.String()] = v
+	}
+	if len(hints) > 0 {
+		merged := maps.Clone(d.cfg.records)
+		if merged == nil {
+			merged = map[string]string{}
+		}
+		maps.Copy(merged, hints)
+		d.cfg.records = merged
+	}
 	for p := range d.pools {
-		p.add(es)
+		p.add(es, hints)
 	}
 	return added, nil
 }
@@ -285,6 +312,35 @@ func (d *DNS) SetOff(resolvers []string) error {
 		p.setOff(off)
 	}
 	return nil
+}
+
+// Records returns the record type each resolver that answered was asked
+// in, by resolver as Endpoint.String writes it, in the links open now and
+// those closed, the open ones having the last word. Links whose wire does
+// not let the pool choose types have none.
+func (d *DNS) Records() map[string]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := maps.Clone(d.learned)
+	if out == nil {
+		out = map[string]string{}
+	}
+	for p := range d.pools {
+		maps.Copy(out, learnedOf(p.Stats()))
+	}
+	return out
+}
+
+// learnedOf returns the record type each resolver that answered is asked
+// in.
+func learnedOf(stats []ResolverStats) map[string]string {
+	out := map[string]string{}
+	for _, st := range stats {
+		if st.Answered > 0 && st.Record != "" {
+			out[st.Endpoint.String()] = st.Record
+		}
+	}
+	return out
 }
 
 // Stats reports the health of the resolvers of the links open now.

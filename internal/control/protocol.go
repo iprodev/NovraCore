@@ -43,6 +43,7 @@ const (
 	MethodScanCancel     = "scan.cancel"
 	MethodSpeed          = "engine.speed"
 	MethodFaster         = "engine.faster"
+	MethodResolvers      = "engine.resolvers"
 	MethodRoutingImport  = "routing.import"
 	MethodRoutingCheck   = "routing.check"
 	MethodGeoInfo        = "geo.info"
@@ -271,6 +272,12 @@ type ScanParams struct {
 	// Keep puts what is found into the profile, before its own
 	// resolvers, once the search is over.
 	Keep bool `json:"keep,omitempty"`
+}
+
+// ResolversResult is the result of engine.resolvers: the resolvers of the
+// chains over DNS that are connected, each chain's busiest first.
+type ResolversResult struct {
+	Resolvers []engine.ResolverStatus `json:"resolvers"`
 }
 
 // SpeedParams are the parameters of engine.speed.

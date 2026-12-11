@@ -6,6 +6,7 @@ package mobile
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -15,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -123,6 +125,7 @@ func TestWhatTheAppReads(t *testing.T) {
 	changed.Routing.Direct = []string{"iran"}
 	changed.Health.Targets = []string{"health.test:443"}
 	changed.TUN.DNS = []string{"tcp://198.51.100.99"}
+	changed.DNSTunnel = config.DNSTunnelSettings{Resolvers: []string{"8.8.8.8", "tls://1.1.1.1"}, Record: "auto", Off: []string{"192.0.2.9"}}
 	ask("settings.put", "settings.put", map[string]any{"settings": changed})
 	ask("settings.get", "settings.get", nil)
 
@@ -266,6 +269,43 @@ func TestWhatTheAppReads(t *testing.T) {
 		}
 	}
 	ask("scan.cancel", "scan.cancel", nil)
+
+	// Connected over DNS, how its resolvers fare: with no health check,
+	// and none of the user's own, the server and the one that does not
+	// answer. What differs from run to run is given fixed values.
+	changed.Health.Targets = nil
+	changed.DNSTunnel = config.DNSTunnelSettings{}
+	if _, err := s.Call("settings.put", string(must(json.Marshal(map[string]any{"settings": changed})))); err != nil {
+		t.Fatal(err)
+	}
+	must(s.Call("engine.connect", `{"profile":"tunnel"}`))
+	host.await("connected")
+	var listed struct {
+		Resolvers []map[string]any `json:"resolvers"`
+	}
+	if err := json.Unmarshal([]byte(must(s.Call("engine.resolvers", ""))), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Resolvers) != 2 {
+		t.Fatalf("engine.resolvers listed %v", listed.Resolvers)
+	}
+	slices.SortFunc(listed.Resolvers, func(a, b map[string]any) int { return cmp.Compare(b["answered"].(float64), a["answered"].(float64)) })
+	if listed.Resolvers[0]["answered"].(float64) == 0 || listed.Resolvers[1]["answered"].(float64) != 0 {
+		t.Fatalf("engine.resolvers listed %v", listed.Resolvers)
+	}
+	for i, fixed := range []map[string]any{
+		{"address": "192.0.2.53:53", "record": "txt", "rtt_ms": 12, "loss": 0.02, "share": 0.8, "rate": 75, "alive": true, "sent": 40, "answered": 39},
+		{"address": "192.0.2.54:53", "record": "aaaa", "rtt_ms": 0, "loss": 0.6, "share": 0.2, "rate": 50, "alive": false, "sent": 10, "answered": 0},
+	} {
+		for key, value := range fixed {
+			if _, ok := listed.Resolvers[i][key]; !ok && key != "rate" {
+				t.Fatalf("engine.resolvers has no %q: %v", key, listed.Resolvers[i])
+			}
+			listed.Resolvers[i][key] = value
+		}
+	}
+	answers["engine.resolvers"] = steady(t, string(must(json.Marshal(listed))))
+	ask("engine.disconnect, over DNS", "engine.disconnect", nil)
 	ask("profiles.delete, searched", "profiles.delete", map[string]any{"id": "tunnel"})
 
 	got, err := json.MarshalIndent(answers, "", "  ")

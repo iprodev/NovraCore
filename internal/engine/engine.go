@@ -199,6 +199,8 @@ type Engine struct {
 	routes  routeCounters
 	// others are the current session's other chains, if any.
 	others *others
+	// dns are the DNS carriers of the chains built, for their resolvers.
+	dns []*builtDNS
 
 	// raceMu keeps raced, which is closed when every attempt of the last
 	// race of chains has ended. A race starts only then: the attempts of
@@ -223,6 +225,7 @@ type Engine struct {
 	wireGuardCandidates                        func() []netip.AddrPort
 	masqueSearchTimeout                        time.Duration
 	masqueCandidates                           func(h2 bool) []netip.AddrPort
+	dnsKeepEvery                               time.Duration
 }
 
 type command struct {
@@ -859,6 +862,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
 			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
 			cancel()
+			if err == nil {
+				e.noteDNS(s, i, c, ch, network)
+			}
 		}
 		if err == nil {
 			if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
@@ -1120,6 +1126,8 @@ func (e *Engine) monitorFor(s *session) {
 		defer s.work.Done()
 		e.watchAccount(ctx, s.gen, ch)
 	}()
+	s.work.Add(1)
+	go e.keepDNS(ctx, s)
 	targets := s.settings.Health.Targets
 	if len(targets) == 0 {
 		return
