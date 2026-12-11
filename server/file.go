@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/iprodev/novracore/internal/config"
 	"math"
 	"net"
 	"os"
@@ -147,6 +148,34 @@ type Inbound struct {
 	// with, so that it is not seen to be QUIC at all.
 	Ports string `json:"ports,omitempty"`
 	Obfs  string `json:"obfs,omitempty"`
+
+	// Forms are the forms of the TLS ClientHello that links have clients
+	// try, each as a way of its own: "whole", "pieces" (cut into pieces,
+	// a filter that reads names in one piece does not see the name) and
+	// "sni" (tiny pieces over the name alone); all three, in that order,
+	// if none are given. For the ways over TLS: tls, reality and cdn.
+	Forms []string `json:"forms,omitempty"`
+}
+
+// overTLS reports whether clients reach the inbound with a TLS handshake
+// of their own, whose ClientHello can be cut into pieces.
+func (in Inbound) overTLS() bool {
+	switch in.Type {
+	case InboundTLS, InboundReality, InboundCDN:
+		return true
+	}
+	return false
+}
+
+// forms are the forms links give for the inbound: those it names, or all.
+func (in Inbound) forms() []string {
+	if !in.overTLS() {
+		return nil
+	}
+	if len(in.Forms) > 0 {
+		return in.Forms
+	}
+	return []string{config.FormWhole, config.FormPieces, config.FormSNI}
 }
 
 // User is one of a server's users.
@@ -572,6 +601,21 @@ func (in Inbound) validate() error {
 	}
 	if in.Type != InboundQUIC && (in.Ports != "" || in.Obfs != "") {
 		return errors.New("ports and obfs are for QUIC")
+	}
+	if len(in.Forms) > 0 && !in.overTLS() {
+		return errors.New("forms are for the ways over TLS")
+	}
+	seen := map[string]bool{}
+	for _, form := range in.Forms {
+		switch form {
+		case config.FormWhole, config.FormPieces, config.FormSNI:
+		default:
+			return fmt.Errorf("forms: %q is not whole, pieces or sni", form)
+		}
+		if seen[form] {
+			return fmt.Errorf("forms: %q twice", form)
+		}
+		seen[form] = true
 	}
 	switch in.Type {
 	case InboundTLS:

@@ -177,12 +177,30 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 		}
 		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
 	}
+	// Another kind of way first (QUIC beside TLS, not TLS in another
+	// form), then the same kind in another form, then the chosen chain
+	// again.
+	kind := func(i int) string {
+		if c := at.profile.Chains[i]; c.Session != nil {
+			return c.Session.Type
+		}
+		return at.profile.Chains[i].Stages()
+	}
+	used := map[string]bool{kind(at.index): true}
+	for _, x := range extras {
+		used[kind(x.index)] = true
+	}
 	var order []int
 	if mode == config.WaysSplit {
 		order = append(order, at.index)
 	}
 	for i := range at.profile.Chains {
-		if i != at.index {
+		if i != at.index && !used[kind(i)] {
+			order = append(order, i)
+		}
+	}
+	for i := range at.profile.Chains {
+		if i != at.index && used[kind(i)] {
 			order = append(order, i)
 		}
 	}

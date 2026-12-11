@@ -152,21 +152,38 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 	for _, c := range p.Chains {
 		ways = append(ways, c.Stages())
 	}
-	want := []string{"relay > tls > direct", "relay > noise-kcp > dns > dns", "relay > reality > direct", "relay > cdn > direct", "relay > quic > direct"}
+	want := []string{
+		"relay > tls:whole > direct", "relay > tls:pieces > direct", "relay > tls:sni > direct",
+		"relay > noise-kcp > dns > dns",
+		"relay > reality:whole > direct", "relay > reality:pieces > direct", "relay > reality:sni > direct",
+		"relay > cdn:whole > direct", "relay > cdn:pieces > direct", "relay > cdn:sni > direct",
+		"relay > quic > direct",
+	}
 	if strings.Join(ways, ", ") != strings.Join(want, ", ") {
 		t.Fatalf("the ways of the link: %q", ways)
 	}
 
+	cdn := func(c config.Chain) config.Chain {
+		return withOptions(t, c, func(o map[string]any) {
+			if o["server"] != "cdn.novra.test:443" || o["host"] != "cdn.novra.test" || o["path"] != "/a-secret-path" {
+				t.Errorf("the CDN's chain: %v", o)
+			}
+			o["server"] = strings.TrimPrefix(edge.URL, "https://")
+			o["ca"] = string(caPEM)
+		})
+	}
 	chains := map[string]config.Chain{
-		"reality": p.Chains[2],
-		"cdn": withOptions(t, p.Chains[3], func(o map[string]any) {
+		"reality":                              p.Chains[4],
+		"reality in tiny pieces over the name": p.Chains[6],
+		"cdn in pieces":                        cdn(p.Chains[8]),
+		"cdn": withOptions(t, p.Chains[7], func(o map[string]any) {
 			if o["server"] != "cdn.novra.test:443" || o["host"] != "cdn.novra.test" || o["path"] != "/a-secret-path" {
 				t.Errorf("the CDN's chain: %v", o)
 			}
 			o["server"] = strings.TrimPrefix(edge.URL, "https://")
 			o["ca"] = string(caPEM)
 		}),
-		"quic hopping every second": withOptions(t, p.Chains[4], func(o map[string]any) {
+		"quic hopping every second": withOptions(t, p.Chains[10], func(o map[string]any) {
 			if o["ports"] != fmt.Sprintf("%d-%d", quicBase+1, quicBase+3) || o["name"] != "quic.novra.test" || o["pins"] == nil {
 				t.Errorf("the QUIC chain: %v", o)
 			}
@@ -227,7 +244,7 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 	// handed to the site, whose certificate it does not take.
 	other, _, _ := noise.GenerateKey()
 	otherPub, _ := noise.PublicKey(other)
-	wrong := withOptions(t, p.Chains[2], func(o map[string]any) { o["server_key"] = noise.FormatKey(otherPub) })
+	wrong := withOptions(t, p.Chains[4], func(o map[string]any) { o["server_key"] = noise.FormatKey(otherPub) })
 	if ch, err := build(t, wrong, 10*time.Second); err == nil || !strings.Contains(err.Error(), "did not answer as the link's server") {
 		if ch != nil {
 			ch.Close()

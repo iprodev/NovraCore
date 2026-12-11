@@ -74,6 +74,43 @@ type Stage struct {
 	Options json.RawMessage
 }
 
+// The forms a TLS ClientHello is sent in, as a stage's "fragment" option
+// says: whole, cut into pieces, or cut into tiny pieces over the server's
+// name alone.
+const (
+	FormWhole  = "whole"
+	FormPieces = "pieces"
+	FormSNI    = "sni"
+)
+
+// Form is the form the stage sends its TLS ClientHello in, where its
+// options say: FormWhole for "fragment": false, FormSNI for pieces over
+// the name alone, FormPieces for other pieces; "" where they say nothing.
+func (s Stage) Form() string {
+	var o struct {
+		Fragment json.RawMessage `json:"fragment"`
+	}
+	if json.Unmarshal(s.Options, &o) != nil {
+		return ""
+	}
+	raw := bytes.TrimSpace(o.Fragment)
+	switch string(raw) {
+	case "", "null":
+		return ""
+	case "false":
+		return FormWhole
+	case "true":
+		return FormPieces
+	}
+	var f struct {
+		NameOnly bool `json:"name_only"`
+	}
+	if json.Unmarshal(raw, &f) == nil && f.NameOnly {
+		return FormSNI
+	}
+	return FormPieces
+}
+
 // UnmarshalJSON reads a stage object such as {"type":"dns","zone":"t.x"}.
 // The whole object, including "type", is kept as Options. A JSON null
 // leaves the zero Stage.
@@ -175,14 +212,20 @@ func (c *Chain) validate() error {
 }
 
 // Stages names the chain's stages from the top down, as "warp-wg >
-// direct": what a built chain is called in the log and the status.
+// direct": what a built chain is called in the log and the status. A
+// session that says how it sends its TLS ClientHello is named with that
+// form, as "tls:whole" (see Stage.Form).
 func (c Chain) Stages() string {
 	names := []string{c.Exit.Type}
 	for _, via := range c.Via {
 		names = append(names, via.Type)
 	}
 	if c.Session != nil {
-		names = append(names, c.Session.Type)
+		name := c.Session.Type
+		if form := c.Session.Form(); form != "" {
+			name += ":" + form
+		}
+		names = append(names, name)
 	}
 	if c.Wire != nil {
 		names = append(names, c.Wire.Type)

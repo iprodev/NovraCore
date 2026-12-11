@@ -253,13 +253,19 @@ func TestUsersOverEveryWay(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := config.DecodeLink(link)
-	if len(p.Chains) != 2 || p.Chains[0].Stages() != "relay > tls > direct" || p.Chains[1].Stages() != "relay > noise-kcp > dns > dns" {
-		t.Fatalf("alice's link: %v", p.Chains)
+	var ways []string
+	for _, c := range p.Chains {
+		ways = append(ways, c.Stages())
+	}
+	// TLS in its three forms: whole, in pieces, in tiny pieces over the
+	// name.
+	if want := "relay > tls:whole > direct, relay > tls:pieces > direct, relay > tls:sni > direct, relay > noise-kcp > dns > dns"; strings.Join(ways, ", ") != want {
+		t.Fatalf("alice's link: %q", ways)
 	}
 	if p.Name != "novra.test (alice)" || p.ID != "novra-test" {
 		t.Errorf("profile %q, %q", p.ID, p.Name)
 	}
-	for i, name := range []string{"tls", "dns"} {
+	for i, name := range []string{"tls whole", "tls in pieces", "tls in tiny pieces over the name", "dns"} {
 		t.Run(name, func(t *testing.T) {
 			ch, err := connect(t, link, i)
 			if err != nil {

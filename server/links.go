@@ -272,6 +272,32 @@ func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain,
 	return directChain(exit, so, public, user)
 }
 
+// tinyPieces is the form "sni": pieces of one to four bytes, over the
+// server's name alone.
+var tinyPieces = map[string]any{"size": []int{1, 4}, "delay_ms": []int{5, 15}, "name_only": true}
+
+// withForm is chain c whose session sends its ClientHello in form.
+func withForm(c config.Chain, form string) (config.Chain, error) {
+	var so map[string]any
+	if err := json.Unmarshal(c.Session.Options, &so); err != nil {
+		return config.Chain{}, err
+	}
+	switch form {
+	case config.FormWhole:
+		so["fragment"] = false
+	case config.FormPieces:
+		so["fragment"] = true
+	case config.FormSNI:
+		so["fragment"] = tinyPieces
+	}
+	st, err := stage(so)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	c.Session = &st
+	return c, nil
+}
+
 // serverName is what a server is called in its links: its TLS name or
 // address, or its zone.
 func serverName(f *File) string {
@@ -340,6 +366,7 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 		}
 		var c config.Chain
 		var err error
+		forms := in.forms()
 		switch in.Type {
 		case InboundTLS:
 			c, err = tlsChain(exit, in, pins[i], public, userKey)
@@ -355,7 +382,17 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 		if err != nil {
 			return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
 		}
-		chains = append(chains, c)
+		if len(forms) == 0 {
+			chains = append(chains, c)
+			continue
+		}
+		for _, form := range forms {
+			fc, err := withForm(c, form)
+			if err != nil {
+				return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
+			}
+			chains = append(chains, fc)
+		}
 	}
 	host := serverName(f)
 	name := host
