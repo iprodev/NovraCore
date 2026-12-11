@@ -148,8 +148,9 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		s.d.setSplit(h.split)
 		w, aerr := s.d.attach(passed(sec.conn, s.pass), h.received, nil)
 		if aerr != nil {
-			log.Debug("this way does not carry the session", "err", aerr)
-			s.d.closeWith(aerr, true)
+			// This way is turned away; the session goes on over the
+			// ways it has.
+			log.Info("a way could not carry the session", "err", aerr)
 			return
 		}
 		log.Debug("a way carries the session too")

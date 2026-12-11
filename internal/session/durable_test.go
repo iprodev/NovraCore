@@ -312,3 +312,46 @@ func TestDurableMismatch(t *testing.T) {
 		t.Fatalf("attached with 10 bytes had of none sent: %v", err)
 	}
 }
+
+// A way that joins says what its end had when it set out; meanwhile that
+// end read more and said so on the way it had. The far end has at least
+// what it read: the way joins, and nothing is sent again from before it.
+func TestDurableJoinsBehindWhatWasRead(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	join(t, a, b)
+	data := bytes.Repeat([]byte("n"), 256<<10)
+	go a.Write(data)
+	got := make([]byte, len(data))
+	if _, err := io.ReadFull(b, got); err != nil {
+		t.Fatal(err)
+	}
+	// What b said it read reaches a.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.mu.Lock()
+		acked := a.acked
+		a.mu.Unlock()
+		if acked == uint64(len(data)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a heard b read %d of %d bytes", acked, len(data))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	x, y := net.Pipe()
+	defer y.Close()
+	w, err := a.attach(x, 64<<10, nil)
+	if err != nil {
+		t.Fatalf("a way that set out when b had 64 KiB, after b read all: %v", err)
+	}
+	defer a.leave(w)
+	a.mu.Lock()
+	peerHas, resend := a.peerHas, len(a.resend)
+	a.mu.Unlock()
+	if peerHas != uint64(len(data)) || resend != 0 {
+		t.Errorf("b is taken to have %d bytes, with %d spans to send again", peerHas, resend)
+	}
+}

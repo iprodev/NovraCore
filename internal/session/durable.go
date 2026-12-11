@@ -391,11 +391,14 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(erro
 		rw.Close()
 		return nil, err
 	}
-	if peerHas > d.next || peerHas < d.acked {
+	if peerHas > d.next {
 		d.mu.Unlock()
 		rw.Close()
-		return nil, fmt.Errorf("%w: it has %d bytes, of %d sent and %d it read", errMismatch, peerHas, d.next, d.acked)
+		return nil, fmt.Errorf("%w: it has %d bytes, of %d sent", errMismatch, peerHas, d.next)
 	}
+	// What the far end said it had was counted before it said so on
+	// another way that it had read more: it has at least that.
+	peerHas = max(peerHas, d.acked)
 	now := time.Now()
 	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, heard: now, progress: now}
 	if len(d.ways) == 0 && d.next > peerHas {
