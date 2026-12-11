@@ -76,6 +76,7 @@ const (
 	InboundCDN     = "cdn"
 	InboundQUIC    = "quic"
 	InboundXHTTP   = "xhttp"
+	InboundSSH     = "ssh"
 )
 
 // maxHopPorts bounds the ports a QUIC inbound hops over.
@@ -159,6 +160,15 @@ type Inbound struct {
 	// with, so that it is not seen to be QUIC at all.
 	Ports string `json:"ports,omitempty"`
 	Obfs  string `json:"obfs,omitempty"`
+
+	// For SSH. User and Secret are the name and password clients sign in
+	// with (who each user is, is checked inside, as on every way); Banner
+	// is what the server says it is (Ubuntu's OpenSSH if not given). Its
+	// host key, which links pin, is SSHHostKeyFile beside the file.
+	// Address is where clients connect (port: Listen's).
+	User   string `json:"user,omitempty"`
+	Secret string `json:"secret,omitempty"`
+	Banner string `json:"banner,omitempty"`
 
 	// Forms are the forms of the TLS ClientHello that links have clients
 	// try, each as a way of its own: "whole", "pieces" (cut into pieces,
@@ -533,6 +543,8 @@ func (in Inbound) listen() string {
 		return ":53"
 	case InboundCDN:
 		return ":80"
+	case InboundSSH:
+		return ":22"
 	}
 	return ":443"
 }
@@ -619,6 +631,9 @@ func (in Inbound) validate() error {
 	}
 	if in.Type != InboundXHTTP && in.Mode != "" {
 		return errors.New("mode is for XHTTP")
+	}
+	if in.Type != InboundSSH && (in.User != "" || in.Secret != "" || in.Banner != "") {
+		return errors.New("user, secret and banner are for SSH")
 	}
 	if in.Type != InboundQUIC && (in.Ports != "" || in.Obfs != "") {
 		return errors.New("ports and obfs are for QUIC")
@@ -797,8 +812,27 @@ func (in Inbound) validate() error {
 		if _, err := carrier.ParseFingerprint(in.Fingerprint); err != nil {
 			return err
 		}
+	case InboundSSH:
+		if in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Decoy != "" || in.Fingerprint != "" {
+			return errors.New("name, certificate, decoy and fingerprint are not for SSH")
+		}
+		if in.Address == "" {
+			return errors.New("needs the address clients connect to")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		if in.User == "" || strings.ContainsAny(in.User, " :@/") {
+			return errors.New("user: the name clients sign in with")
+		}
+		if len(in.Secret) < 16 {
+			return errors.New("secret: the password clients sign in with, 16 characters at least")
+		}
+		if in.Banner != "" && (!strings.HasPrefix(in.Banner, "SSH-2.0-") || len(in.Banner) > 200 || strings.ContainsAny(in.Banner, "\r\n")) {
+			return errors.New("banner: what the server says it is, as SSH-2.0-OpenSSH_9.6")
+		}
 	default:
-		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundDNS)
+		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundDNS)
 	}
 	return nil
 }

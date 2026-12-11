@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/ssh"
 	"log/slog"
 	"net"
 	"net/http"
@@ -36,6 +37,8 @@ type Server struct {
 	public []byte
 	book   *book
 	certs  map[int]*certificate // by inbound index
+	// sshKey is the host key of the SSH inbounds, if there are any.
+	sshKey ssh.Signer
 
 	mu   sync.Mutex
 	file *File
@@ -89,6 +92,15 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 			return nil, fmt.Errorf("inbounds[%d]: certificate: %w", i, err)
 		}
 		s.certs[i] = c
+	}
+	for _, in := range f.Inbounds {
+		if !in.Disabled && in.Type == InboundSSH && s.sshKey == nil {
+			key, err := sshHostKey(s.dir)
+			if err != nil {
+				return nil, fmt.Errorf("the SSH host key: %w", err)
+			}
+			s.sshKey = key
+		}
 	}
 	s.file, s.started = f, f
 	s.exit = s.exitFor(f)
@@ -267,6 +279,15 @@ func (s *Server) Run(ctx context.Context) error {
 				x.tls = cert.config
 			}
 			s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "host", in.Host, "tls", x.tls != nil)
+			starts = append(starts, func() error { return x.serve(ctx, ln) })
+		case InboundSSH:
+			ln, err := net.Listen("tcp", in.listen())
+			if err != nil {
+				return fail(fmt.Errorf("ssh inbound: %w", err))
+			}
+			opened = append(opened, ln)
+			x := newSSHInbound(in, s.sshKey, cfg, s.handle, s.log.With("component", "ssh"))
+			s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(s.sshKey.PublicKey()))
 			starts = append(starts, func() error { return x.serve(ctx, ln) })
 		case InboundQUIC:
 			socks, err := listenQUIC(ctx, in)

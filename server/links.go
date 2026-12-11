@@ -277,6 +277,19 @@ func xhttpChain(exit string, in Inbound, pin, public, user []byte) (config.Chain
 	return directChain(exit, so, public, user)
 }
 
+// sshChain is the chain of an SSH way in, its host key pinned.
+func sshChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	if pin == nil {
+		return config.Chain{}, errors.New("the SSH host key is not known")
+	}
+	so := map[string]any{"type": session.SSHName, "server": addr.String(), "user": in.User, "password": in.Secret, "host_key": hex.EncodeToString(pin)}
+	return directChain(exit, so, public, user)
+}
+
 // quicChain is the chain of a QUIC way in.
 func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
 	addr, err := in.address()
@@ -403,6 +416,8 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 			c, err = cdnChain(exit, in, public, userKey)
 		case InboundXHTTP:
 			c, err = xhttpChain(exit, in, pins[i], public, userKey)
+		case InboundSSH:
+			c, err = sshChain(exit, in, pins[i], public, userKey)
 		case InboundQUIC:
 			c, err = quicChain(exit, in, pins[i], public, userKey)
 		case InboundDNS:
@@ -438,6 +453,14 @@ func (s *Server) pins() map[int][]byte {
 	for i, c := range s.certs {
 		if c.pin != nil {
 			p[i] = c.pin
+		}
+	}
+	if s.sshKey != nil {
+		pin, _ := hex.DecodeString(session.SSHHostKeyPin(s.sshKey.PublicKey()))
+		for i, in := range s.File().Inbounds {
+			if in.Type == InboundSSH {
+				p[i] = pin
+			}
 		}
 	}
 	return p
