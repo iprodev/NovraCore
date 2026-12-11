@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+const (
+	fetchTimeout = 30 * time.Second
+	fetchMost    = 1 << 20
+)
+
+// Fetched is what a page gave: its body and its header.
+type Fetched struct {
+	Body   []byte
+	Header http.Header
+}
+
+// Fetch gets a page over HTTPS (or HTTP): through the tunnel while
+// connected, where a censor sees nothing of it, and else, or where that
+// fails, directly. A URL whose fragment is pin=HEX trusts the one
+// certificate whose SHA-256 that is, as a panel with a certificate of its
+// own gives its customers' pages; any other is checked as browsers do.
+func (e *Engine) Fetch(ctx context.Context, raw string) (Fetched, error) {
+	u, pin, err := pageAddress(raw)
+	if err != nil {
+		return Fetched{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	if e != nil && e.Status().State == StateConnected {
+		f, err := fetchWith(ctx, u.String(), pin, func(ctx context.Context, address string) (net.Conn, error) {
+			dst, err := transport.ParseAddress(address)
+			if err != nil {
+				return nil, err
+			}
+			return e.out.DialStream(ctx, dst)
+		})
+		if err == nil || ctx.Err() != nil {
+			return f, err
+		}
+		e.log.Debug("a page could not be fetched through the tunnel: fetching it directly", "err", err)
+	}
+	var d net.Dialer
+	return fetchWith(ctx, u.String(), pin, func(ctx context.Context, address string) (net.Conn, error) {
+		return d.DialContext(ctx, "tcp", address)
+	})
+}
+
+// FetchDirect is Fetch with no engine: directly.
+func FetchDirect(ctx context.Context, raw string) (Fetched, error) {
+	var e *Engine
+	return e.Fetch(ctx, raw)
+}
+
+// pageAddress reads a page's address, and the pin in its fragment.
+func pageAddress(raw string) (*url.URL, []byte, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, nil, fmt.Errorf("engine: %q is not a page's address", raw)
+	}
+	var pin []byte
+	if p, ok := strings.CutPrefix(u.Fragment, "pin="); ok {
+		if pin, err = hex.DecodeString(strings.ReplaceAll(p, ":", "")); err != nil || len(pin) != sha256.Size {
+			return nil, nil, errors.New("engine: the address's pin is not a SHA-256")
+		}
+	}
+	u.Fragment = ""
+	return u, pin, nil
+}
+
+func fetchWith(ctx context.Context, raw string, pin []byte, dial func(context.Context, string) (net.Conn, error)) (Fetched, error) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if pin != nil {
+		tlsConfig.InsecureSkipVerify = true // the pin is checked instead
+		tlsConfig.VerifyPeerCertificate = func(certs [][]byte, _ [][]*x509.Certificate) error {
+			if len(certs) == 0 {
+				return errors.New("no certificate")
+			}
+			sum := sha256.Sum256(certs[0])
+			if subtle.ConstantTimeCompare(sum[:], pin) != 1 {
+				return errors.New("the certificate is not the one pinned")
+			}
+			return nil
+		}
+	}
+	tr := &http.Transport{
+		Proxy:               nil,
+		DialContext:         func(ctx context.Context, _, address string) (net.Conn, error) { return dial(ctx, address) },
+		TLSClientConfig:     tlsConfig,
+		TLSHandshakeTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:   false,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return Fetched{}, err
+	}
+	req.Header.Set("Accept", "text/plain")
+	req.Header.Set("User-Agent", "Novra")
+	resp, err := client.Do(req)
+	if err != nil {
+		return Fetched{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return Fetched{}, fmt.Errorf("the page answered %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, fetchMost+1))
+	if err != nil {
+		return Fetched{}, err
+	}
+	if len(body) > fetchMost {
+		return Fetched{}, errors.New("the page is too large")
+	}
+	return Fetched{Body: body, Header: resp.Header}, nil
+}

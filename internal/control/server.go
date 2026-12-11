@@ -341,11 +341,21 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err != nil {
 			return nil, err
 		}
+		subs := s.Store.Subscriptions()
 		out := make([]ProfileSummary, 0, len(profiles))
 		for _, p := range profiles {
-			out = append(out, Summary(p))
+			sum := Summary(p)
+			sum.Subscription = viewOf(subs[p.ID])
+			out = append(out, sum)
 		}
 		return out, nil
+
+	case MethodProfilesRefresh:
+		var p IDParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.refresh(ctx, p.ID)
 
 	case MethodProfilesGet:
 		var p IDParams
@@ -375,6 +385,9 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		var p ImportParams
 		if err := decode(params, &p); err != nil {
 			return nil, err
+		}
+		if p.URL != "" {
+			return s.importURL(ctx, p)
 		}
 		profile, err := config.DecodeLink(p.Link)
 		if err != nil {

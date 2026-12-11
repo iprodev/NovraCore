@@ -25,29 +25,30 @@ import (
 
 // The methods.
 const (
-	MethodStatus         = "engine.status"
-	MethodConnect        = "engine.connect"
-	MethodDisconnect     = "engine.disconnect"
-	MethodProfilesList   = "profiles.list"
-	MethodProfilesGet    = "profiles.get"
-	MethodProfilesPut    = "profiles.put"
-	MethodProfilesDelete = "profiles.delete"
-	MethodProfilesImport = "profiles.import"
-	MethodSettingsGet    = "settings.get"
-	MethodSettingsPut    = "settings.put"
-	MethodSubscribe      = "events.subscribe"
-	MethodCheck          = "engine.check"
-	MethodProfilesLink   = "profiles.link"
-	MethodWARPRegister   = "warp.register"
-	MethodScanStart      = "scan.start"
-	MethodScanCancel     = "scan.cancel"
-	MethodSpeed          = "engine.speed"
-	MethodFaster         = "engine.faster"
-	MethodResolvers      = "engine.resolvers"
-	MethodRoutingImport  = "routing.import"
-	MethodRoutingCheck   = "routing.check"
-	MethodGeoInfo        = "geo.info"
-	MethodGeoUpdate      = "geo.update"
+	MethodStatus          = "engine.status"
+	MethodConnect         = "engine.connect"
+	MethodDisconnect      = "engine.disconnect"
+	MethodProfilesList    = "profiles.list"
+	MethodProfilesGet     = "profiles.get"
+	MethodProfilesPut     = "profiles.put"
+	MethodProfilesDelete  = "profiles.delete"
+	MethodProfilesImport  = "profiles.import"
+	MethodSettingsGet     = "settings.get"
+	MethodSettingsPut     = "settings.put"
+	MethodSubscribe       = "events.subscribe"
+	MethodCheck           = "engine.check"
+	MethodProfilesLink    = "profiles.link"
+	MethodWARPRegister    = "warp.register"
+	MethodScanStart       = "scan.start"
+	MethodScanCancel      = "scan.cancel"
+	MethodSpeed           = "engine.speed"
+	MethodFaster          = "engine.faster"
+	MethodResolvers       = "engine.resolvers"
+	MethodRoutingImport   = "routing.import"
+	MethodRoutingCheck    = "routing.check"
+	MethodGeoInfo         = "geo.info"
+	MethodGeoUpdate       = "geo.update"
+	MethodProfilesRefresh = "profiles.refresh"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -148,6 +149,8 @@ type ProfileSummary struct {
 	Chains []string `json:"chains"`
 	// Off lists the chains turned off, by their place in Chains.
 	Off []int `json:"off,omitempty"`
+	// Subscription is where the profile is fetched from again, if it is.
+	Subscription *SubscriptionView `json:"subscription,omitempty"`
 }
 
 // IDParams name a profile.
@@ -165,7 +168,10 @@ type PutParams struct {
 // ImportParams are the parameters of profiles.import.
 type ImportParams struct {
 	// Link is a novra:// link.
-	Link string `json:"link"`
+	Link string `json:"link,omitempty"`
+	// URL, in place of Link, is a page that gives the link: a
+	// subscription, fetched again now and then.
+	URL string `json:"url,omitempty"`
 	// ID, if set, is the ID to store the profile under, in place of the
 	// one in the link.
 	ID string `json:"id,omitempty"`

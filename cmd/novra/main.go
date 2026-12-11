@@ -26,6 +26,7 @@ import (
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/platform"
 	"github.com/iprodev/novracore/internal/service"
+	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/tundev"
@@ -43,11 +44,14 @@ const usage = `usage:
                                     share the tunnel with other devices,
                                     listen on a network address, which
                                     needs -auth.
-  novra profile add [-id ID] [-replace] <link|file>
+  novra profile add [-id ID] [-replace] <link|file|URL>
                                     keep a profile, under the ID in it or
                                     the one given; prints the ID it got,
                                     which is the next free one if the ID is
-                                    taken and -replace is not said.
+                                    taken and -replace is not said. A URL
+                                    is a subscription: a page that gives
+                                    the link, fetched again now and then.
+  novra profile refresh <profile>   fetch a profile's subscription again
   novra profile list                the profiles kept, and their chains
   novra profile show [-link] <profile>
                                     a profile, as JSON or as a link
@@ -311,6 +315,11 @@ func connect(ctx context.Context, args []string, stdin io.Reader, stderr io.Writ
 	geoDir := ""
 	if st != nil {
 		geoDir = filepath.Join(st.Dir(), "geo")
+	}
+	if st != nil {
+		if device, err := st.Device(); err == nil {
+			session.SetDevice(device)
+		}
 	}
 	eng := engine.New(engine.Config{
 		Registry: builtin.Registry(), Logger: log, Memory: memory, Network: platform.NetworkID,

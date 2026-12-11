@@ -23,6 +23,7 @@ import (
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/platform"
+	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/tundev"
@@ -102,6 +103,11 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 
+	if device, err := st.Device(); err == nil {
+		session.SetDevice(device)
+	} else {
+		o.Logger.Warn("the device's name could not be kept: one is made for this run", "err", err)
+	}
 	eng := engine.New(engine.Config{
 		Registry: o.Registry, Logger: o.Logger, Memory: st, Network: platform.NetworkID,
 		OpenTUN: OpenTUN, Mark: tundev.DefaultMark, GeoDir: filepath.Join(st.Dir(), "geo"),
@@ -109,16 +115,21 @@ func Run(ctx context.Context, o Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		eng.Run(ctx)
+	}()
+	cs := &control.Server{Engine: eng, Store: st, Version: o.Version, Logger: o.Logger, Admit: admit}
+	go func() {
+		defer wg.Done()
+		cs.KeepSubscriptions(ctx)
 	}()
 	var served error
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		served = (&control.Server{Engine: eng, Store: st, Version: o.Version, Logger: o.Logger, Admit: admit}).Serve(ctx, ln)
+		served = cs.Serve(ctx, ln)
 	}()
 	if o.Group != "" {
 		o.Logger.Info("the engine is running", "dir", o.Dir, "socket", socket, "group", o.Group)

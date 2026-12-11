@@ -48,7 +48,7 @@ const (
 
 	// A server that keeps accounts is asked for the user's every
 	// accountEvery while connected, each time for at most accountTimeout.
-	accountEvery   = 5 * time.Minute
+	accountEvery   = time.Minute
 	accountTimeout = 30 * time.Second
 )
 
@@ -570,8 +570,9 @@ func (e *Engine) Run(ctx context.Context) {
 				keep := transport.NewKeeper()
 				s.keep = keep
 				context.AfterFunc(s.ctx, func() { keep.Close() })
-				s.work.Add(1)
+				s.work.Add(2)
 				go e.keepWays(s)
+				go e.keepBest(s)
 				if err := e.listen(s); err != nil {
 					s.cancel()
 					s = nil
@@ -594,7 +595,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if state != StateConnected || s == nil || s.chain == nil {
 					c.look <- lookReply{err: ErrNotConnected}
 				} else {
-					c.look <- lookReply{gen: s.gen, index: s.index, profile: s.profile, settings: s.settings}
+					c.look <- lookReply{gen: s.gen, index: s.index, since: s.since, profile: s.profile, settings: s.settings}
 				}
 				c.reply <- nil
 

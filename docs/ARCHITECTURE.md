@@ -1442,6 +1442,19 @@ a tunnel come up and stops it soon after, as WireGuard is stopped in Iran,
 the chain would otherwise be tried first every time and be lost again
 every time.
 
+**The best way** (implemented). Connecting takes the first chain that
+connects, so that the connection is up soon. Once it has been up twenty
+seconds, and every thirty minutes after, the engine measures every chain
+of the profile that reaches a Novra server, one at a time: how long each
+takes to be built alone, from the first packet to the server's welcome,
+the chain in use measured the same way beside them. The fastest, where it
+takes at most four fifths of the time of the one in use and 20 ms less, is
+remembered for the network, to be tried first the next time; when it
+reaches the same server, it joins the session and takes it over at once,
+with nothing open through the tunnel lost. A chain of another server is
+taken the next time the connection is made. Nothing is measured while a
+speed test or a look for a faster way to WARP runs.
+
 A typical ladder:
 
 1. WARP over WireGuard

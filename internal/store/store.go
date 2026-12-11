@@ -256,6 +256,16 @@ func (s *Store) DeleteProfile(id string) error {
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
 	}
+	if subs := s.readSubscriptions(); subs[id].URL != "" {
+		delete(subs, id)
+		raw, err := json.MarshalIndent(subs, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := s.write(filepath.Join(s.dir, subscriptionsFile), raw); err != nil {
+			return err
+		}
+	}
 	m := s.readMemory()
 	if _, ok := m.Profiles[id]; ok {
 		delete(m.Profiles, id)

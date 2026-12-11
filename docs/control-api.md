@@ -45,11 +45,12 @@ an engine for the methods that only need the store.
 | `engine.disconnect` | none | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
-| `profiles.list` | none | an array of `{id, name, chains, off}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains` |
+| `profiles.list` | none | an array of `{id, name, chains, off, subscription}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains`; `subscription`, for a profile that came from a page, is `{url, fetched, up, down, total, expires}`: where it is fetched from, when it last was, and what the page said of the account (bytes up and down, the quota, 0 for none, and the end) |
 | `profiles.get` | `id` | the profile, keys and all |
 | `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order. A chain with `"off": true` is kept and not tried; turning a chain off or on is not a change of order, and a profile with every chain off is refused (code 4) |
 | `profiles.delete` | `id` | `{}`; what is connected stays connected |
-| `profiles.import` | `link`, `id` (optional), `replace` (optional) | `{id, name}`: the ID it was stored under, which is the next free one (`warp-2`) if the ID is taken and `replace` is not set |
+| `profiles.import` | `link` or `url`, `id` (optional), `replace` (optional) | `{id, name}`: the ID it was stored under, which is the next free one (`warp-2`) if the ID is taken and `replace` is not set. `url` is a subscription: a page (HTTPS, or HTTP) that answers `Accept: text/plain` with the link, as a panel's customer page does, fetched through the tunnel while connected and directly otherwise. A fragment `#pin=HEX` trusts the one certificate whose SHA-256 that is, for a page with a certificate of its own; without one, the certificate is checked as browsers do. The page's `Subscription-Userinfo` (`upload`, `download`, `total`, `expire`) and `Profile-Update-Interval` (hours; 6 when it says nothing, at least 1) are kept with it, and the engine fetches it again when that is due. A page imported again takes the place of the profile it gave before. Code 4 for a page that cannot be fetched or gives no link |
+| `profiles.refresh` | `id` | `{id, name, changed}` once the profile's subscription has been fetched again: the link it gives takes the profile's place (`changed`), with the ways turned off still off; it is taken the next time the profile connects. Code 4 for a profile with no subscription, or a page that cannot be fetched |
 | `profiles.link` | `id` | `{link}`: the profile as a `novra://` link, keys and all |
 | `warp.register` | `masque_first` (optional), `name` (optional) | `{id, name}` of a new profile: a WARP device is registered with Cloudflare and the profile that reaches the internet through it is stored. Registering accepts Cloudflare's terms of service for WARP; whoever calls this has told the user so |
 | `settings.get` | none | the settings |
@@ -124,7 +125,7 @@ what the user has sent (`up`) and received (`down`) through it, on every
 device that has the link, since the count was last reset; how much the user
 may move up and down together (`quota`, left out for no limit); when the
 user's access ends (`expires`, left out for never); and when the server said
-so (`checked`). The engine asks once connected and every five minutes after,
+so (`checked`). The engine asks once connected and every minute after,
 and leaves it out for servers without accounts, links without a user key,
 and other kinds of chain. `refusal` is there when the engine failed because
 the server turned the user away on every way: `expired`, `used_up` or

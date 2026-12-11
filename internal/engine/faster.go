@@ -56,6 +56,7 @@ type FasterResult struct {
 type lookReply struct {
 	gen      uint64
 	index    int
+	since    time.Time // when the chain in use took over
 	profile  config.Profile
 	settings config.Settings
 	err      error

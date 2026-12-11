@@ -137,14 +137,20 @@ func profileCmd(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		if err := cli.Parse(fs, args[1:], 1, 1, "the link"); err != nil {
 			return err
 		}
-		// A profile in a file goes the way a link goes: as a link.
-		p, err := loadProfile(fs.Arg(0), stdin)
-		if err != nil {
-			return err
-		}
-		link, err := config.EncodeLink(p)
-		if err != nil {
-			return err
+		params := control.ImportParams{ID: *id, Replace: *replace}
+		if arg := fs.Arg(0); strings.HasPrefix(arg, "https://") || strings.HasPrefix(arg, "http://") {
+			// A subscription: a page that gives the link, fetched
+			// again now and then.
+			params.URL = arg
+		} else {
+			// A profile in a file goes the way a link goes: as a link.
+			p, err := loadProfile(arg, stdin)
+			if err != nil {
+				return err
+			}
+			if params.Link, err = config.EncodeLink(p); err != nil {
+				return err
+			}
 		}
 		a, err := openAPI(ctx, *dir)
 		if err != nil {
@@ -152,7 +158,7 @@ func profileCmd(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		}
 		defer a.close()
 		var added control.ImportResult
-		if err := a.call(ctx, control.MethodProfilesImport, control.ImportParams{Link: link, ID: *id, Replace: *replace}, &added); err != nil {
+		if err := a.call(ctx, control.MethodProfilesImport, params, &added); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "%s\n", added.ID)
@@ -221,6 +227,28 @@ func profileCmd(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 		}
 		defer a.close()
 		return a.call(ctx, control.MethodProfilesDelete, control.IDParams{ID: fs.Arg(0)}, nil)
+
+	case "refresh":
+		fs := flag.NewFlagSet("profile refresh", flag.ContinueOnError)
+		dir := dirFlag(fs)
+		if err := cli.Parse(fs, args[1:], 1, 1, "the profile's ID"); err != nil {
+			return err
+		}
+		a, err := openAPI(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		defer a.close()
+		var r control.RefreshResult
+		if err := a.call(ctx, control.MethodProfilesRefresh, control.IDParams{ID: fs.Arg(0)}, &r); err != nil {
+			return err
+		}
+		if r.Changed {
+			_, err = fmt.Fprintf(stdout, "%s: a new link, taken the next time it connects\n", r.ID)
+		} else {
+			_, err = fmt.Fprintf(stdout, "%s: as it was\n", r.ID)
+		}
+		return err
 	}
 	return cli.Bad("there is no command %q", "profile "+args[0])
 }

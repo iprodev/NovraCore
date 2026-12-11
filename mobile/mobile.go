@@ -30,6 +30,7 @@ import (
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/platform"
+	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/tundev"
@@ -108,6 +109,13 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	// What the engine logs goes to the app's own log as well, where a
 	// developer's tools show it.
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// The device's name, the same from run to run, for a server that
+	// counts a user's devices.
+	if device, err := st.Device(); err == nil {
+		session.SetDevice(device)
+	} else {
+		log.Warn("the device's name could not be kept: one is made for this run", "err", err)
+	}
 	eng := engine.New(engine.Config{
 		Registry: registry, Logger: log, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo"),
 		Network: func() string {
@@ -154,10 +162,14 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 		engine: eng, cancel: cancel,
 	}
 	events := eng.Subscribe()
-	s.done.Add(2)
+	s.done.Add(3)
 	go func() {
 		defer s.done.Done()
 		eng.Run(ctx)
+	}()
+	go func() {
+		defer s.done.Done()
+		s.server.KeepSubscriptions(ctx)
 	}()
 	go func() {
 		defer s.done.Done()

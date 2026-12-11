@@ -310,3 +310,25 @@ func TestDefaultDir(t *testing.T) {
 		t.Errorf("with %s: %q, %v", DirVariable, dir, err)
 	}
 }
+
+// The device's name is made once and kept.
+func TestDevice(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Device()
+	if err != nil || len(a) != 16 {
+		t.Fatalf("the device: %x, %v", a, err)
+	}
+	again, _ := Open(dir)
+	b, err := again.Device()
+	if err != nil || string(a) != string(b) {
+		t.Errorf("the device again: %x, %v; was %x", b, err, a)
+	}
+	other, _ := Open(t.TempDir())
+	if c, _ := other.Device(); string(c) == string(a) {
+		t.Error("two stores, one device")
+	}
+}
