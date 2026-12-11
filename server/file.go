@@ -122,7 +122,7 @@ type Inbound struct {
 
 	// For DNS. Zone is the tunnel's zone; Resolvers are those links name
 	// (8.8.8.8 and 1.1.1.1 if none); Record is the record type answers
-	// come in, for links ("txt" or "aaaa"); Stealth asks clients for
+	// come in, for links ("txt", "aaaa" or "a"); Stealth asks clients for
 	// shorter, less regular names.
 	Zone      string   `json:"zone,omitempty"`
 	Resolvers []string `json:"resolvers,omitempty"`

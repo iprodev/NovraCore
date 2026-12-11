@@ -112,8 +112,13 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
-	answers, err := dnswire.RecordByName(record)
-	if err != nil {
+	var answers dnswire.Record
+	var each []dnswire.Record
+	if record == "auto" {
+		// Each type in turn, the roomiest first; the one that carried
+		// is said.
+		each = dnswire.Records
+	} else if answers, err = dnswire.RecordByName(record); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 
@@ -149,14 +154,17 @@ func scanCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 
 	var usable []scan.Result
-	scan.Scan(ctx, targets, scan.Options{Zone: zone, Profile: wire, Timeout: *timeout, Concurrency: *concurrency, Fingerprint: tlsFingerprint, Stealth: stealth, Record: answers, TLS: tlsOptions},
+	scan.Scan(ctx, targets, scan.Options{Zone: zone, Profile: wire, Timeout: *timeout, Concurrency: *concurrency, Fingerprint: tlsFingerprint, Stealth: stealth, Record: answers, Records: each, TLS: tlsOptions},
 		func(r scan.Result) {
 			switch {
 			case r.Usable():
 				usable = append(usable, r)
 				note := ""
+				if len(each) > 0 {
+					note = "  in " + r.Record.String()
+				}
 				if r.Hijacks {
-					note = "  (answers names that do not exist)"
+					note += "  (answers names that do not exist)"
 				}
 				fmt.Fprintf(stdout, "ok    %-*s %6dms%s\n", width, r.Resolver, r.RTT.Milliseconds(), note)
 			case *all:

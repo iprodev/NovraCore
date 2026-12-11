@@ -35,8 +35,8 @@ type LinkOptions struct {
 	// Stealth makes the client's query names shorter and less regular,
 	// at the cost of most of its upstream capacity.
 	Stealth bool
-	// Record is the type of record answers come in: "txt" (the default)
-	// or "aaaa".
+	// Record is the type of record answers come in: "txt" (the default),
+	// "aaaa" or "a".
 	Record string
 }
 

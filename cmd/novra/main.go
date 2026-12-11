@@ -113,7 +113,7 @@ const usage = `usage:
                                     say (routing.geo), or v2fly's
   novra scan (-link LINK | -zone ZONE)
              [-c 64] [-timeout 4s] [-fingerprint NAME] [-stealth]
-             [-record txt|aaaa] [-all] [-top N]
+             [-record txt|aaaa|a|auto] [-all] [-top N]
              [-lists system,iran,global] [file|-]
                                     find resolvers that carry the tunnel; the
                                     file lists resolvers and CIDR ranges.
