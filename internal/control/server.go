@@ -350,6 +350,13 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		}
 		return out, nil
 
+	case MethodReleasesLatest:
+		var p ReleaseParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.latest(ctx, p)
+
 	case MethodProfilesRefresh:
 		var p IDParams
 		if err := decode(params, &p); err != nil {

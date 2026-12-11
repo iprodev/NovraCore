@@ -59,13 +59,7 @@ func viewOf(sub store.Subscription) *SubscriptionView {
 // fetchProfile fetches a subscription's page: the profile its link holds,
 // and what the page says of the account.
 func (s *Server) fetchProfile(ctx context.Context, url string) (config.Profile, store.Subscription, error) {
-	var f engine.Fetched
-	var err error
-	if s.Engine != nil {
-		f, err = s.Engine.Fetch(ctx, url)
-	} else {
-		f, err = engine.FetchDirect(ctx, url)
-	}
+	f, err := s.fetch(ctx, url, "text/plain")
 	if err != nil {
 		return config.Profile{}, store.Subscription{}, &Error{Code: CodeInvalid, Message: "the subscription could not be fetched: " + err.Error()}
 	}
@@ -236,4 +230,12 @@ func (s *Server) KeepSubscriptions(ctx context.Context) {
 		case <-time.After(subscriptionsLook):
 		}
 	}
+}
+
+// fetch gets a page through the engine, or directly where there is none.
+func (s *Server) fetch(ctx context.Context, url, accept string) (engine.Fetched, error) {
+	if s.Engine != nil {
+		return s.Engine.FetchAs(ctx, url, accept)
+	}
+	return engine.FetchDirect(ctx, url, accept)
 }
