@@ -4,6 +4,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
@@ -21,13 +23,22 @@ import (
 // in use and is faster by enough, it takes the session over at once, with
 // nothing that is open through the tunnel lost. A way of another server is
 // taken the next time the connection is made.
+//
+// Ways over DNS are not measured against the others: their queries are
+// small, so they are built soon, and they carry little. Where a profile has
+// other ways, a way over DNS is never taken for being fast, and while one
+// carries the session the others are measured every few minutes: the
+// first that answers takes the session over, at once, a way of another
+// server too, though what is open through the tunnel is lost then.
 
 var (
-	bestFirst = 20 * time.Second // connected this long, the first measuring
-	bestEvery = 30 * time.Minute // and then
-	bestLook  = 5 * time.Second  // how often to look whether it is time
-	bestBusy  = time.Minute      // something else measuring: again after this
-	bestBuild = 15 * time.Second // the longest a way may take
+	bestFirst  = 20 * time.Second // connected this long, the first measuring
+	bestEvery  = 30 * time.Minute // and then
+	bestOffDNS = 2 * time.Minute  // and then, while a way over DNS is in use,
+	bestDNSMax = 8 * time.Minute  // twice as long each time, to this
+	bestLook   = 5 * time.Second  // how often to look whether it is time
+	bestBusy   = time.Minute      // something else measuring: again after this
+	bestBuild  = 15 * time.Second // the longest a way may take
 )
 
 // What came of a look at measuring the ways.
@@ -35,24 +46,32 @@ const (
 	bestDone    = iota // measured, or nothing to choose from
 	bestNotYet         // not connected, or not for long enough
 	bestBusyNow        // something else measures
+	bestOnDNS          // a way over DNS is still in use, beside others
 )
 
 // keepBest measures the ways of the session's profile, now and then, for
 // as long as the session lasts.
 func (e *Engine) keepBest(s *session) {
 	defer s.work.Done()
-	wait := bestLook
+	wait, onDNS := bestLook, time.Duration(0)
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-time.After(wait):
 		}
-		switch e.best(s) {
+		r := e.best(s)
+		if r != bestOnDNS {
+			onDNS = 0
+		}
+		switch r {
 		case bestDone:
 			wait = bestEvery
 		case bestBusyNow:
 			wait = bestBusy
+		case bestOnDNS:
+			onDNS = min(max(2*onDNS, bestOffDNS), bestDNSMax)
+			wait = onDNS
 		default:
 			wait = bestLook
 		}
@@ -76,13 +95,22 @@ func (e *Engine) best(s *session) int {
 	if at.err != nil || at.gen != s.gen || time.Since(at.since) < bestFirst {
 		return bestNotYet
 	}
-	var ways []int
+	var ways, others []int
 	for i, c := range at.profile.Chains {
 		if !c.Off && c.Peer() != "" {
 			ways = append(ways, i)
+			if !c.OverDNS() {
+				others = append(others, i)
+			}
 		}
 	}
-	if len(ways) < 2 {
+	// The ways over DNS are left out where there are others; a way over
+	// DNS in use is then given up for any of those that answers.
+	onDNS := at.profile.Chains[at.index].OverDNS() && len(others) > 0
+	if len(others) > 0 {
+		ways = others
+	}
+	if len(ways) < 2 && !onDNS {
 		return bestDone // nothing to choose from
 	}
 	if e.busy.Load() {
@@ -110,6 +138,9 @@ func (e *Engine) best(s *session) int {
 		if fastest.index < 0 || took < fastest.took {
 			fastest = measured{index: i, took: took}
 		}
+	}
+	if onDNS {
+		return e.offDNS(s, at, fastest, len(ways), answered)
 	}
 	if fastest.index < 0 {
 		return bestDone
@@ -140,6 +171,69 @@ func (e *Engine) best(s *session) int {
 		e.log.Debug("the faster way was not taken", "chain", fastest.index, "err", err)
 	}
 	return bestDone
+}
+
+// offDNS moves the session off the way over DNS in use to the fastest of
+// the other ways measured, fastest.index -1 when none answered: one of the
+// same server carries the session too and takes it over, nothing open
+// through the tunnel lost; one of another server, or one that cannot carry
+// the session beside, takes the place of the chain in use, and what is
+// open through the tunnel is lost, as when connecting again.
+func (e *Engine) offDNS(s *session, at lookReply, fastest measured, ways, answered int) int {
+	e.log.Info("the ways not over DNS measured", "ways", ways, "answered", answered, "fastest", fastest.index)
+	if fastest.index < 0 {
+		return bestOnDNS
+	}
+	if e.cfg.Memory != nil {
+		if err := e.cfg.Memory.Remember(at.profile.ID, e.Status().Network, at.profile.Chains[fastest.index].Digest()); err != nil {
+			e.log.Debug("the way found could not be noted", "err", err)
+		}
+	}
+	const why = "a way not over DNS answers"
+	if at.profile.Chains[fastest.index].Peer() == at.profile.Chains[at.index].Peer() {
+		x, err := e.addWay(s, at, fastest.index, s.settings.Ways.Kind() == config.WaysSplit)
+		switch {
+		case err == nil:
+			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: fastest.index, chain: x.ch, why: why}); err != nil {
+				e.log.Debug("the way not over DNS was not taken", "chain", fastest.index, "err", err)
+				return bestOnDNS
+			}
+			return bestDone
+		case !errors.Is(err, errNotShared):
+			e.log.Debug("the way not over DNS could not carry the session", "chain", fastest.index, "err", err)
+			return bestOnDNS
+		}
+	}
+	ch, err := e.buildWay(s, at, fastest.index)
+	if err != nil {
+		e.log.Debug("the way not over DNS could not be built", "chain", fastest.index, "err", err)
+		return bestOnDNS
+	}
+	if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: fastest.index, chain: ch, why: why + "; what was open is closed"}); err != nil {
+		e.log.Debug("the way not over DNS was not taken", "chain", fastest.index, "err", err)
+		return bestOnDNS
+	}
+	return bestDone
+}
+
+// buildWay builds chain i of the session's profile on its own, as
+// connecting does, and sees that it carries traffic.
+func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, buildTimeout)
+	defer cancel()
+	network := e.Status().Network
+	c := e.resolversFor(ctx, s, i, network)
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit}
+	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.probe(ctx, ch, at.settings.Health.Targets); err != nil {
+		ch.Close()
+		return nil, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
+	}
+	inherit(ctx, ch)
+	return ch, nil
 }
 
 // fasterBy reports whether a way that took took is faster by enough than

@@ -63,10 +63,10 @@ func join(t *testing.T, a, b *durable) *gate {
 func tryJoin(a, b *durable) (*gate, error) {
 	g := newGate()
 	ra, rb := a.hasReceived(), b.hasReceived()
-	if _, err := a.attach(g.a, rb, nil); err != nil {
+	if _, err := a.attach(g.a, rb, nil, false); err != nil {
 		return nil, err
 	}
-	if _, err := b.attach(g.b, ra, nil); err != nil {
+	if _, err := b.attach(g.b, ra, nil, false); err != nil {
 		return nil, err
 	}
 	return g, nil
@@ -223,10 +223,10 @@ func TestDurableWaitsThenEnds(t *testing.T) {
 	defer b.Close()
 	lost := make(chan struct{}, 1)
 	g := newGate()
-	if _, err := a.attach(g.a, 0, func(error) { lost <- struct{}{} }); err != nil {
+	if _, err := a.attach(g.a, 0, func(error) { lost <- struct{}{} }, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.attach(g.b, 0, nil); err != nil {
+	if _, err := b.attach(g.b, 0, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	g.a.Close()
@@ -253,7 +253,7 @@ func TestDurableGivesUpASilentWay(t *testing.T) {
 	x, y := net.Pipe()
 	defer y.Close()
 	go io.Copy(io.Discard, y) // takes everything, answers nothing
-	if _, err := a.attach(x, 0, func(error) { lost <- struct{}{} }); err != nil {
+	if _, err := a.attach(x, 0, func(error) { lost <- struct{}{} }, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -316,7 +316,7 @@ func TestDurableMismatch(t *testing.T) {
 	defer a.Close()
 	x, y := net.Pipe()
 	defer y.Close()
-	if _, err := a.attach(x, 10, nil); !errors.Is(err, errMismatch) {
+	if _, err := a.attach(x, 10, nil, false); !errors.Is(err, errMismatch) {
 		t.Fatalf("attached with 10 bytes had of none sent: %v", err)
 	}
 }
@@ -351,7 +351,7 @@ func TestDurableJoinsBehindWhatWasRead(t *testing.T) {
 	}
 	x, y := net.Pipe()
 	defer y.Close()
-	w, err := a.attach(x, 64<<10, nil)
+	w, err := a.attach(x, 64<<10, nil, false)
 	if err != nil {
 		t.Fatalf("a way that set out when b had 64 KiB, after b read all: %v", err)
 	}
@@ -390,13 +390,63 @@ func delayedJoin(t *testing.T, a, b *durable, delay time.Duration) *atomic.Int64
 	go pass(a2, b2)
 	go pass(b2, a2)
 	ra, rb := a.hasReceived(), b.hasReceived()
-	if _, err := a.attach(a1, rb, nil); err != nil {
+	if _, err := a.attach(a1, rb, nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.attach(b1, ra, nil); err != nil {
+	if _, err := b.attach(b1, ra, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	return &carried
+}
+
+// joinWay adds a way between a and b that waits delay before passing each
+// piece on, over DNS if last. It returns what the way carried, and a
+// switch that, on, holds what it carries back until it is off again, as a
+// way blocked for a while.
+func joinWay(t *testing.T, a, b *durable, delay time.Duration, last bool) (*atomic.Int64, *atomic.Bool) {
+	t.Helper()
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	var (
+		carried atomic.Int64
+		held    atomic.Bool
+	)
+	pass := func(from, to net.Conn) {
+		pieces := make(chan []byte, 1<<12)
+		go func() {
+			defer close(pieces)
+			for {
+				buf := make([]byte, 4<<10)
+				n, err := from.Read(buf)
+				if err != nil {
+					return
+				}
+				time.Sleep(delay)
+				pieces <- buf[:n]
+			}
+		}()
+		for p := range pieces {
+			for held.Load() {
+				time.Sleep(5 * time.Millisecond)
+			}
+			carried.Add(int64(len(p)))
+			if _, err := to.Write(p); err != nil {
+				from.Close()
+				return
+			}
+		}
+		to.Close()
+	}
+	go pass(a2, b2)
+	go pass(b2, a2)
+	ra, rb := a.hasReceived(), b.hasReceived()
+	if _, err := a.attach(a1, rb, nil, last); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.attach(b1, ra, nil, last); err != nil {
+		t.Fatal(err)
+	}
+	return &carried, &held
 }
 
 // A session carried by a slow way goes over to a much faster one that
@@ -444,5 +494,107 @@ func TestDurableSplitLeavesASlowWayOut(t *testing.T) {
 	}
 	if fast1.Load() < 1<<20 || fast2.Load() < 1<<20 {
 		t.Errorf("the fast ways did not both carry: %d and %d", fast1.Load(), fast2.Load())
+	}
+}
+
+// A way over DNS carries the session's bytes only while no other way
+// answers, however much sooner it answers: a way over TLS that joins it
+// takes them at once, and keeps them, though it is much slower.
+func TestDurableKeepsDNSLast(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	dns, _ := joinWay(t, a, b, 0, true)
+	time.Sleep(300 * time.Millisecond) // its round trip is measured
+	tls, _ := joinWay(t, a, b, 60*time.Millisecond, false)
+	time.Sleep(time.Second) // so is this one's, much longer
+
+	a.mu.Lock()
+	dnsRTT, tlsRTT := a.ways[0].base(), a.ways[1].base()
+	a.mu.Unlock()
+	if !muchSooner(dnsRTT, tlsRTT) {
+		t.Fatalf("DNS answers in %v and TLS in %v: not much sooner", dnsRTT, tlsRTT)
+	}
+	d0, t0 := dns.Load(), tls.Load()
+	both(t, a, b, 64<<10, nil)
+	d, tl := dns.Load()-d0, tls.Load()-t0
+	t.Logf("DNS answering in %v beside TLS in %v: TLS carried %d bytes, DNS %d", dnsRTT, tlsRTT, tl, d)
+	if d > 8<<10 {
+		t.Errorf("with TLS answering, DNS carried %d bytes", d)
+	}
+}
+
+// A way over TLS whose ping waits behind what it carries, while that
+// still arrives, is not passed over for the way over DNS beside it.
+func TestDurableKeepsABusyWayBesideDNS(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	dns, _ := joinWay(t, a, b, 0, true)
+	tls, _ := joinWay(t, a, b, 20*time.Millisecond, false)
+	time.Sleep(300 * time.Millisecond)
+	d0, t0 := dns.Load(), tls.Load()
+	start := time.Now()
+	both(t, a, b, 512<<10, nil)
+	d, tl := dns.Load()-d0, tls.Load()-t0
+	t.Logf("512 KiB each way in %v over a busy TLS: TLS carried %d bytes, DNS %d", time.Since(start).Round(time.Millisecond), tl, d)
+	if d > 32<<10 {
+		t.Errorf("DNS carried %d bytes", d)
+	}
+}
+
+// When the way over TLS is blocked, the way over DNS carries the session;
+// when TLS answers again, it takes the session's bytes back.
+func TestDurableFallsBackToDNS(t *testing.T) {
+	cfg := quick()
+	cfg.deadAfter = 30 * time.Second // the blocked way is passed over, not given up
+	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
+	defer a.Close()
+	defer b.Close()
+	tls, cut := joinWay(t, a, b, 0, false)
+	dns, _ := joinWay(t, a, b, 0, true)
+	time.Sleep(300 * time.Millisecond)
+
+	cut.Store(true)
+	d0 := dns.Load()
+	start := time.Now()
+	both(t, a, b, 256<<10, nil)
+	d := dns.Load() - d0
+	t.Logf("TLS blocked: DNS carried %d bytes in %v", d, time.Since(start).Round(time.Millisecond))
+	if d < 256<<10 {
+		t.Errorf("with TLS blocked, DNS carried only %d bytes", d)
+	}
+
+	cut.Store(false)
+	time.Sleep(500 * time.Millisecond) // TLS answers its ping again
+	d0, t0 := dns.Load(), tls.Load()
+	both(t, a, b, 1<<20, nil)
+	d, tl := dns.Load()-d0, tls.Load()-t0
+	t.Logf("TLS back: TLS carried %d bytes, DNS %d", tl, d)
+	if d > 64<<10 {
+		t.Errorf("with TLS answering again, DNS carried %d bytes", d)
+	}
+}
+
+// Split, a way over DNS is left out while another answers, however soon
+// it answers.
+func TestDurableSplitLeavesDNSOut(t *testing.T) {
+	cfg := quick()
+	cfg.wayWindow = 4 << 20
+	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
+	defer a.Close()
+	defer b.Close()
+	a.setSplit(true)
+	b.setSplit(true)
+	dns, _ := joinWay(t, a, b, 0, true)
+	tls1, _ := joinWay(t, a, b, 10*time.Millisecond, false)
+	tls2, _ := joinWay(t, a, b, 10*time.Millisecond, false)
+	time.Sleep(500 * time.Millisecond)
+	d0 := dns.Load()
+	both(t, a, b, 2<<20, nil)
+	d := dns.Load() - d0
+	t.Logf("split: the ways over TLS carried %d and %d bytes, DNS %d", tls1.Load(), tls2.Load(), d)
+	if d > 64<<10 {
+		t.Errorf("DNS carried %d bytes", d)
 	}
 }

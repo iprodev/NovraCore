@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/iprodev/novracore/internal/carrier"
 )
 
 // SchemaVersion is the profile schema this build reads and writes.
@@ -63,6 +65,32 @@ func (c Chain) Peer() string {
 		return ""
 	}
 	return keys.Server + "/" + keys.User
+}
+
+// OverDNS reports whether the chain is carried over DNS: the DNS
+// carrier, or noise-kcp, the session a Novra server speaks over DNS. Such
+// a way answers soon, its queries being small, and carries little; it is
+// taken only while no other way works.
+func (c Chain) OverDNS() bool {
+	return c.Carrier.Type == carrier.DNSName || c.Session != nil && c.Session.Type == noiseKCP
+}
+
+// noiseKCP is the session stage of a way over DNS.
+const noiseKCP = "noise-kcp"
+
+// DNSLast returns order, chain indexes of chains, with the chains over DNS
+// moved to its end, the order among the others and among those kept.
+func DNSLast(chains []Chain, order []int) []int {
+	out := make([]int, 0, len(order))
+	var dns []int
+	for _, i := range order {
+		if i >= 0 && i < len(chains) && chains[i].OverDNS() {
+			dns = append(dns, i)
+		} else {
+			out = append(out, i)
+		}
+	}
+	return append(out, dns...)
 }
 
 // Stage is one stage's configuration: its registered type name plus the

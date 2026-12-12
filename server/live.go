@@ -124,6 +124,7 @@ func (w *ways) start(in Inbound) *running {
 	r := &running{in: in, cancel: cancel, done: make(chan struct{})}
 	cfg := w.cfg
 	cfg.Way = in.Type
+	cfg.OverDNS = in.Type == InboundDNS
 	serve, closers, err := w.s.open(ctx, in, cfg)
 	if err != nil {
 		cancel()

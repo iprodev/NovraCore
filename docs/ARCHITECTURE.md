@@ -1224,6 +1224,18 @@ Noise channel:
   is let go, and not tried for 30 s. When the chosen chain's own way is down
   for 3 s (`transport.Standing`) while a chain kept carries the session,
   that chain takes its place. The status lists the chains kept as `extra`.
+- **DNS is the last resort.** A way over DNS (`config.Chain.OverDNS`: the
+  DNS carrier, or `noise-kcp`) answers pings soon, its queries being small,
+  and carries little. So it carries a session's bytes only while no other
+  way answers, however much sooner it answers: a way not over DNS that joins
+  takes them at once, on the client and the server alike
+  (`ServerConfig.OverDNS`), and one passed over takes them back as soon as
+  it answers again. Beside DNS alone, a way whose ping waits behind what it
+  carries is not passed over while what it carries still arrives. Split
+  leaves DNS out while another way answers. Connecting, the chains over DNS
+  are raced last, wherever they stand in the profile; kept beside, they come
+  after every other; and when the chain chosen is over DNS, a chain kept
+  beside it whose way is up takes its place at once.
 - The server keeps a session's pass from the connection that began it: what
   each way carries is counted under it, its cut ends the session (and tells
   the client, which does not wait), and a connection that adds a way lets
@@ -1524,7 +1536,13 @@ remembered for the network, to be tried first the next time; when it
 reaches the same server, it joins the session and takes it over at once,
 with nothing open through the tunnel lost. A chain of another server is
 taken the next time the connection is made. Nothing is measured while a
-speed test or a look for a faster way to WARP runs.
+speed test or a look for a faster way to WARP runs. The chains over DNS are
+not measured against the others, since they are built soon and carry
+little; while one is in use, the others are measured after two minutes,
+then four, then every eight, and the first that answers takes the session
+over: one of the same server joins it, one of another server (or one that
+cannot join it) takes the place of the chain in use, what is open through
+the tunnel lost as when connecting again.
 
 A typical ladder:
 

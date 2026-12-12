@@ -942,7 +942,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
 		}
-		r, ok := e.race(ctx, s, e.lastTheLost(s, orderWith(s.profile.Chains, remembered, e.hintsFor(s.profile.Chains, network))), holds, try)
+		// The ways over DNS are tried last, after the others, even
+		// those lost lately: they carry little.
+		tries := config.DNSLast(s.profile.Chains, e.lastTheLost(s, orderWith(s.profile.Chains, remembered, e.hintsFor(s.profile.Chains, network))))
+		r, ok := e.race(ctx, s, tries, holds, try)
 		if !ok {
 			return event{kind: EventStopped}
 		}

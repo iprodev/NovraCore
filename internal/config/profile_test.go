@@ -5,6 +5,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -155,5 +156,29 @@ func TestWaysTurnedOff(t *testing.T) {
 	p.Chains[1].Off = true
 	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "turned off") {
 		t.Errorf("every way off: %v", err)
+	}
+}
+
+// The chains over DNS, the DNS carrier or the session Novra servers speak
+// over it, go last; the order among the others and among those kept.
+func TestDNSLast(t *testing.T) {
+	st := func(typ string) Stage { return Stage{Type: typ, Options: json.RawMessage(`{}`)} }
+	session := func(typ string) *Stage { s := st(typ); return &s }
+	chains := []Chain{
+		{Exit: st("warp-masque"), Session: session("relay"), Carrier: st("dns")},
+		{Exit: st("relay"), Session: session("tls"), Carrier: st("direct")},
+		{Exit: st("relay"), Session: session("noise-kcp"), Carrier: st("direct")},
+		{Exit: st("relay"), Session: session("quic"), Carrier: st("direct")},
+	}
+	for i, want := range []bool{true, false, true, false} {
+		if got := chains[i].OverDNS(); got != want {
+			t.Errorf("chain %d over DNS: %v", i, got)
+		}
+	}
+	if got := DNSLast(chains, []int{2, 0, 3, 1}); !slices.Equal(got, []int{3, 1, 2, 0}) {
+		t.Errorf("DNSLast: %v", got)
+	}
+	if got := DNSLast(chains, nil); len(got) != 0 {
+		t.Errorf("DNSLast of nothing: %v", got)
 	}
 }

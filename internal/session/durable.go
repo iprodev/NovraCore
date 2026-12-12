@@ -177,6 +177,10 @@ type way struct {
 	read   chan struct{} // closed when its reader stops
 	once   sync.Once
 	onLost func(error)
+	// last is a way over DNS: it answers soon, its queries being small,
+	// and carries little, and so it carries the session's bytes only
+	// while no other way answers, however soon it answers.
+	last bool
 
 	// Under the durable's mu.
 	gone        bool
@@ -191,7 +195,8 @@ type way struct {
 	pingAt    time.Time // when the ping not yet answered went
 	pingToken uint64
 	lastPing  time.Time
-	progress  time.Time // when what it carried last arrived
+	progress  time.Time // when what it carried last arrived, or it began to carry
+	arrived   time.Time // when what it carried last arrived
 	stalled   bool
 	pong      bool
 	pongToken uint64
@@ -412,8 +417,9 @@ func (d *durable) closeWith(err error, bye bool) {
 
 // attach adds rw to the ways that carry the session, from what the far end
 // says it has received in order; onLost, if set, is told when the way is
-// lost (not when it is let go, or the session ends).
-func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(error)) (*way, error) {
+// lost (not when it is let go, or the session ends). last says that rw is
+// a way over DNS (way.last).
+func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(error), last bool) (*way, error) {
 	d.mu.Lock()
 	if d.closed {
 		err := d.err
@@ -430,7 +436,7 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(erro
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, heard: now, progress: now}
 	if len(d.ways) == 0 && d.next > peerHas {
 		// No way carried what was under way: all that the far end has
 		// not had goes again.
@@ -438,7 +444,13 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(erro
 	}
 	d.notePeerHas(peerHas, now)
 	d.ways = append(d.ways, w)
-	if d.primary == nil {
+	if d.primary == nil || d.primary.last && !last {
+		// A way that is not over DNS takes the session's bytes from
+		// one that is as soon as it comes: it was just made, and so it
+		// works. Should it stall, they go back.
+		if d.primary != nil {
+			d.log.Debug("a way not over DNS carries the session")
+		}
 		d.primary = w
 	}
 	if d.lost != nil {
@@ -500,7 +512,7 @@ func (d *durable) drop(w *way, err error, lost bool) {
 }
 
 // best is the way to carry the session's bytes in standby: of those that
-// answer, the quickest. Under mu.
+// answer, one not over DNS, and of those the quickest. Under mu.
 func (d *durable) best() *way {
 	var b *way
 	for _, w := range d.ways {
@@ -511,6 +523,10 @@ func (d *durable) best() *way {
 			if b.stalled {
 				b = w
 			}
+		case b.last != w.last:
+			if b.last {
+				b = w
+			}
 		case w.base() > 0 && (b.base() == 0 || w.base() < b.base()):
 			b = w
 		}
@@ -518,18 +534,38 @@ func (d *durable) best() *way {
 	return b
 }
 
-// reconsider moves the session's bytes to a way that takes much less time
-// (muchSooner) than the one carrying them: one that came, or came back,
-// since that one took over, as a way over TLS beside one over DNS. Ways
-// alike stay as they are. Under mu.
+// reconsider moves the session's bytes off a way over DNS to any other
+// that answers; and off any other way to one that takes much less time
+// (muchSooner) than it does, one that came, or came back, since it took
+// over, but never to a way over DNS. Ways alike stay as they are. Under
+// mu.
 func (d *durable) reconsider() {
 	p := d.primary
-	if p == nil || p.base() == 0 {
+	if p == nil {
+		return
+	}
+	if p.last {
+		var to *way
+		for _, w := range d.ways {
+			if w.last || w.stalled || w.gone {
+				continue
+			}
+			if to == nil || w.base() > 0 && (to.base() == 0 || w.base() < to.base()) {
+				to = w
+			}
+		}
+		if to != nil {
+			d.primary = to
+			d.log.Debug("a way not over DNS answers again and carries the session", "rtt", to.base())
+		}
+		return
+	}
+	if p.base() == 0 {
 		return
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.stalled || w.gone || !muchSooner(w.base(), p.base()) {
+		if w == p || w.last || w.stalled || w.gone || !muchSooner(w.base(), p.base()) {
 			continue
 		}
 		if to == nil || w.base() < to.base() {
@@ -542,20 +578,43 @@ func (d *durable) reconsider() {
 	}
 }
 
-// slowBesides reports whether another way that answers takes much less
-// time than w (muchSooner): in split, w is then left out, as its bytes would
-// keep the others' waiting. Under mu.
+// slowBesides reports whether, beside w, another way answers that w should
+// give way to: one not over DNS when w is, or one that takes much less time
+// than w (muchSooner), a way over DNS never counting against one that is
+// not. In split, w is then left out, as its bytes would keep the others'
+// waiting. Under mu.
 func (d *durable) slowBesides(w *way) bool {
 	b := w.base()
-	if b == 0 {
-		return false
-	}
 	for _, o := range d.ways {
-		if o != w && !o.stalled && !o.gone && muchSooner(o.base(), b) {
+		if o == w || o.stalled || o.gone {
+			continue
+		}
+		switch {
+		case w.last && !o.last:
+			return true
+		case o.last && !w.last:
+		case b > 0 && muchSooner(o.base(), b):
 			return true
 		}
 	}
 	return false
+}
+
+// movesBesideDNS reports whether w, not over DNS, is to be kept though its
+// ping is unanswered: only ways over DNS could take over from it, and what
+// it carries still arrives, its ping waiting behind it, something having
+// arrived since the ping went and lately. Such a way, slow as it is,
+// carries more than DNS does. Under mu.
+func (d *durable) movesBesideDNS(w *way, now time.Time) bool {
+	if w.last || !w.arrived.After(w.pingAt) || now.Sub(w.arrived) >= d.stallAfter(w) {
+		return false
+	}
+	for _, o := range d.ways {
+		if o != w && !o.stalled && !o.last {
+			return false
+		}
+	}
+	return true
 }
 
 // usable reports whether a way other than w answers. Under mu.
@@ -589,10 +648,16 @@ func (d *durable) kickCarriers() {
 	}
 }
 
-// ackWay is the way acks go on. Under mu.
+// ackWay is the way acks go on: the one carrying the bytes, or else one
+// that answers, not over DNS first. Under mu.
 func (d *durable) ackWay() *way {
 	if d.primary != nil && !d.primary.stalled {
 		return d.primary
+	}
+	for _, w := range d.ways {
+		if !w.stalled && !w.last {
+			return w
+		}
 	}
 	for _, w := range d.ways {
 		if !w.stalled {
@@ -657,7 +722,7 @@ func (d *durable) notePeerHas(has uint64, now time.Time) {
 			w.inflightLen += int(s.to - s.from)
 		}
 		if w.inflightLen != before {
-			w.progress = now
+			w.progress, w.arrived = now, now
 		}
 	}
 }
@@ -916,7 +981,7 @@ func (d *durable) writeLoop(w *way) {
 				frame = append(frame, framePing, 0, 8)
 				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)
 			}
-			if !w.pingAt.IsZero() && !w.stalled && now.Sub(w.pingAt) >= d.stallAfter(w) && d.usableBesides(w) {
+			if !w.pingAt.IsZero() && !w.stalled && now.Sub(w.pingAt) >= d.stallAfter(w) && d.usableBesides(w) && !d.movesBesideDNS(w, now) {
 				w.stalled = true
 				d.addResend(w.inflight)
 				w.inflight, w.inflightLen = nil, 0

@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -21,7 +22,9 @@ import (
 // standby they keep their ways up and take the session's bytes the moment
 // the chosen way stops; split, the bytes go over all of them. When the
 // chosen chain's own way is down while another's carries the session,
-// that other takes its place.
+// that other takes its place. A way over DNS is kept last: it is added
+// after every other, and when the chosen chain is over DNS, any other
+// kept beside it whose way is up takes its place at once.
 
 // How the ways are kept, and how soon things are done about them.
 var (
@@ -113,6 +116,26 @@ func (e *Engine) keepWays(s *session) {
 			letGo(extras[len(extras)-1], "fewer ways are asked for")
 		}
 
+		// A way not over DNS, its way up, takes the place of a chosen
+		// way over DNS at once; what was kept is looked at again the
+		// next time round.
+		if at.profile.Chains[at.index].OverDNS() && now.Sub(lastPromote) >= promoteAfter {
+			moved := false
+			for _, x := range extras {
+				if x.index >= len(at.profile.Chains) || at.profile.Chains[x.index].OverDNS() || !standing(x.ch) {
+					continue
+				}
+				if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "a way not over DNS carries the session"}); err == nil {
+					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
+					chosenDown, lastPromote, moved = time.Time{}, now, true
+				}
+				break
+			}
+			if moved {
+				continue
+			}
+		}
+
 		// The chosen way down while another carries the session: that
 		// other takes its place.
 		switch {
@@ -121,7 +144,12 @@ func (e *Engine) keepWays(s *session) {
 		case chosenDown.IsZero():
 			chosenDown = now
 		case now.Sub(chosenDown) >= promoteAfter && now.Sub(lastPromote) >= promoteAfter:
-			for _, x := range extras {
+			// One not over DNS first.
+			byDNS := slices.Clone(extras)
+			slices.SortStableFunc(byDNS, func(a, b *extra) int {
+				return cmp.Compare(e.overDNS(at, a), e.overDNS(at, b))
+			})
+			for _, x := range byDNS {
 				if !standing(x.ch) {
 					continue
 				}
@@ -163,8 +191,9 @@ func (e *Engine) keepWays(s *session) {
 
 // nextWay is the chain to add next, -1 for none: in standby the profile's
 // other ways to the same server first, then the chosen way's own again;
-// split, the chosen way's own first. Ways resting, off, or of another
-// server are left out; only the chosen way is taken twice.
+// split, the chosen way's own first, unless it is over DNS. Of the other
+// ways, those over DNS come last. Ways resting, off, or of another server
+// are left out; only the chosen way is taken twice.
 func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map[int]time.Time, now time.Time) int {
 	peer := at.profile.Chains[at.index].Peer()
 	usable := func(i int) bool {
@@ -190,22 +219,23 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 	for _, x := range extras {
 		used[kind(x.index)] = true
 	}
-	var order []int
-	if mode == config.WaysSplit {
-		order = append(order, at.index)
-	}
+	var others []int
 	for i := range at.profile.Chains {
 		if i != at.index && !used[kind(i)] {
-			order = append(order, i)
+			others = append(others, i)
 		}
 	}
 	for i := range at.profile.Chains {
 		if i != at.index && used[kind(i)] {
-			order = append(order, i)
+			others = append(others, i)
 		}
 	}
-	if mode != config.WaysSplit {
-		order = append(order, at.index)
+	others = config.DNSLast(at.profile.Chains, others)
+	var order []int
+	if ownFirst := mode == config.WaysSplit && !at.profile.Chains[at.index].OverDNS(); ownFirst {
+		order = append(append(order, at.index), others...)
+	} else {
+		order = append(others, at.index)
 	}
 	for _, i := range order {
 		if usable(i) {
@@ -213,6 +243,15 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 		}
 	}
 	return -1
+}
+
+// overDNS says, as a number to sort by, whether the chain kept as x is
+// over DNS: 1 if it is.
+func (e *Engine) overDNS(at lookReply, x *extra) int {
+	if x.index < len(at.profile.Chains) && at.profile.Chains[x.index].OverDNS() {
+		return 1
+	}
+	return 0
 }
 
 // addWay builds chain i to carry the session too: its session stage finds

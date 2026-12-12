@@ -11,8 +11,8 @@ import (
 )
 
 // The way kept ready beside the chosen one is another kind of way before
-// it is the same way in another form: QUIC beside TLS, then DNS, and TLS
-// in pieces only after those.
+// it is the same way in another form, and a way over DNS only after every
+// other: QUIC beside TLS, then TLS in pieces, then DNS.
 func TestTheNextWayIsAnotherKind(t *testing.T) {
 	chain := func(session string, more map[string]any) config.Chain {
 		o := map[string]any{"type": session, "server_key": "s", "user_key": "u"}
@@ -39,7 +39,7 @@ func TestTheNextWayIsAnotherKind(t *testing.T) {
 	at := lookReply{index: 0, profile: p}
 	now := time.Now()
 	var extras []*extra
-	for _, want := range []int{2, 3, 1, 0} {
+	for _, want := range []int{2, 1, 3, 0} {
 		got := e.nextWay(at, config.WaysStandby, extras, nil, now)
 		if got != want {
 			t.Fatalf("with %d kept ready the next is %d, not %d", len(extras), got, want)
@@ -50,5 +50,13 @@ func TestTheNextWayIsAnotherKind(t *testing.T) {
 	}
 	if got := e.nextWay(at, config.WaysSplit, nil, nil, now); got != 0 {
 		t.Errorf("split begins with the chosen chain, not %d", got)
+	}
+	// The chain chosen over DNS: the others first, in split too.
+	at.index = 3
+	if got := e.nextWay(at, config.WaysSplit, nil, nil, now); got != 0 {
+		t.Errorf("split, the chosen chain over DNS, the first kept is %d, not 0", got)
+	}
+	if got := e.nextWay(at, config.WaysStandby, nil, nil, now); got != 0 {
+		t.Errorf("standby, the chosen chain over DNS, the first kept is %d, not 0", got)
 	}
 }

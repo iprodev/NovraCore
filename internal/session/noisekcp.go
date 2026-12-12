@@ -101,6 +101,7 @@ func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, 
 		logger: logger.With("component", NoiseKCPName),
 	}
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.last = true // the session Novra servers speak over DNS
 	return s, nil
 }
 

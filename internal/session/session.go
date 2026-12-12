@@ -170,6 +170,7 @@ type tunnel struct {
 	keep  *transport.Keeper
 	key   string
 	split bool
+	last  bool // a way over DNS (way.last)
 	log   *slog.Logger
 
 	mu      sync.Mutex
@@ -466,7 +467,7 @@ func (t *tunnel) open(l *leg) (*clientSession, *way, error) {
 	d := newDurable(clientDurable, t.log)
 	d.split = t.split
 	cs := &clientSession{d: d, id: id}
-	own, err := d.attach(legConn{l}, 0, t.lost(cs))
+	own, err := d.attach(legConn{l}, 0, t.lost(cs), t.last)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -499,7 +500,7 @@ func (t *tunnel) join(cs *clientSession, l *leg) (*way, error) {
 		// The leg stays open: the server waits for a new hello on it.
 		return nil, errGone
 	}
-	return cs.d.attach(legConn{l}, peer, t.lost(cs))
+	return cs.d.attach(legConn{l}, peer, t.lost(cs), t.last)
 }
 
 // lost is what the tunnel does when its own way in cs is lost: it makes
@@ -693,6 +694,9 @@ type ServerConfig struct {
 	// Way is the name of the way in this configuration serves, for the
 	// gate and the pass.
 	Way string
+	// OverDNS says that the way is over DNS: a session it carries with
+	// other ways sends its bytes on it only while none of those answers.
+	OverDNS bool
 }
 
 func (cfg *ServerConfig) logger() *slog.Logger {
