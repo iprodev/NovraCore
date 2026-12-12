@@ -128,11 +128,7 @@ func (b *book) set(users []User, keyless bool) error {
 	}
 	entries := make([]entry, len(users))
 	for i, u := range users {
-		k, err := noise.ParseKey(u.Key)
-		if err != nil {
-			return err
-		}
-		pub, err := noise.PublicKey(k)
+		pub, err := publicKeyOf(u.Key)
 		if err != nil {
 			return err
 		}
@@ -140,7 +136,7 @@ func (b *book) set(users []User, keyless bool) error {
 		if err != nil {
 			return err
 		}
-		entries[i] = entry{u, [noise.KeySize]byte(pub), exp}
+		entries[i] = entry{u, pub, exp}
 	}
 
 	b.mu.Lock()

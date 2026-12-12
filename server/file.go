@@ -551,18 +551,14 @@ func (f *File) Validate() error {
 			return bad("%s is there twice", where)
 		}
 		names[u.Name] = true
-		k, err := noise.ParseKey(u.Key)
+		pub, err := publicKeyOf(u.Key)
 		if err != nil {
 			return bad("%s: key: %v", where, err)
 		}
-		pub, err := noise.PublicKey(k)
-		if err != nil {
-			return bad("%s: key: %v", where, err)
-		}
-		if other, ok := keys[string(pub)]; ok {
+		if other, ok := keys[string(pub[:])]; ok {
 			return bad("%s has the key of user %q", where, other)
 		}
-		keys[string(pub)] = u.Name
+		keys[string(pub[:])] = u.Name
 		if u.Quota < 0 {
 			return bad("%s: quota below zero", where)
 		}

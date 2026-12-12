@@ -49,8 +49,11 @@ type Server struct {
 	certs  map[string]*certificate
 	sshKey ssh.Signer
 
-	mu   sync.Mutex
-	file *File
+	// editing is held while the file is changed or read again, so that
+	// one change is made on the other and none is lost.
+	editing sync.Mutex
+	mu      sync.Mutex
+	file    *File
 	// live runs the ways in while Run runs.
 	live *ways
 	// exit is what is done with each stream, as the file now says.
@@ -157,6 +160,8 @@ func (s *Server) handle(ctx context.Context, stream net.Conn) {
 // the exit and the ways in take effect at once; the key, the API and the
 // state file only when the server is started again, and it says so.
 func (s *Server) Reload() error {
+	s.editing.Lock()
+	defer s.editing.Unlock()
 	f, err := ReadFile(s.path)
 	if err != nil {
 		return err
@@ -201,6 +206,8 @@ func sameStart(a, b *File) bool {
 // change applies edit to a copy of the configuration, writes it to the
 // file and takes it into use.
 func (s *Server) change(edit func(f *File) error) (*File, error) {
+	s.editing.Lock()
+	defer s.editing.Unlock()
 	s.mu.Lock()
 	cur := s.file
 	s.mu.Unlock()
