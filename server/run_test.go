@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -693,7 +694,11 @@ func TestReports(t *testing.T) {
 	if r.User != "alice" || r.Country != "" || r.Time.IsZero() || r.Operator != "432-35" || len(r.Tries) != 1 || !r.Tries[0].OK {
 		t.Errorf("report: %+v", r)
 	}
-	if _, err := ts.call("GET", "/api/reports?since="+r.Time.Add(time.Second).Format(time.RFC3339), nil, &got); err != nil || len(got.Reports) != 0 {
+	last := got.Reports[len(got.Reports)-1]
+	if _, err := ts.call("GET", "/api/reports?after="+strconv.FormatInt(r.Seq, 10), nil, &got); err != nil || len(got.Reports) != reportsPerSession-1 {
+		t.Errorf("after the first: %d, %v", len(got.Reports), err)
+	}
+	if _, err := ts.call("GET", "/api/reports?since="+last.Time.Add(time.Second).Format(time.RFC3339), nil, &got); err != nil || len(got.Reports) != 0 {
 		t.Errorf("since: %d, %v", len(got.Reports), err)
 	}
 }
