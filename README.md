@@ -65,7 +65,9 @@ next is being made waits for it instead of failing. Once connected, the
 client tells its server how the server's ways did — which it tried, which
 connected and how soon, the mobile network it is on — so that whoever runs
 the server sees which ways work where; never the device's address, and it
-can be turned off (`no_report` in the settings). Logs never hold addresses
+can be turned off (`no_report` in the settings). What all those reports
+say comes back to each client: a phone on a network it has not been on
+tries first the server's ways that worked there for others. Logs never hold addresses
 or names: each is replaced by a tag, the same within one run.
 
 **Milestone M3 — exiting through Cloudflare WARP.** `novra warp register`

@@ -697,3 +697,50 @@ func TestReports(t *testing.T) {
 		t.Errorf("since: %d, %v", len(got.Reports), err)
 	}
 }
+
+type hinter interface {
+	Hints(context.Context) (relay.Hints, error)
+}
+
+// Through a real connection: the hints the reports make, and a user on
+// several servers told what they used on all of them, as a panel says.
+func TestHintsAndSharedThroughTheTunnel(t *testing.T) {
+	ts := startServer(t, nil)
+	for range 3 {
+		ts.reports.add(Report{Time: time.Now(), Country: "IR", Report: relay.Report{Operator: "432-11", Tries: []relay.Try{{Way: "tls", Form: "whole", Port: 443, OK: true, MS: 400}}}})
+	}
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := connect(t, link, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	h, err := ch.Stages()[0].(hinter).Hints(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mci := h.Networks["432-11"]; len(mci) != 1 || mci[0].Way != "tls" || mci[0].OK != 3 || len(h.Networks["IR"]) != 1 || h.You.Country != "" {
+		t.Fatalf("hints: %+v", h)
+	}
+
+	var res SharedResult
+	if _, err := ts.call("PUT", "/api/shared", SharedRequest{Users: map[string]Shared{"alice": {UsedElsewhere: 7e9, Quota: 20e9}}}, &res); err != nil || res.Users != 1 {
+		t.Fatalf("shared: %+v, %v", res, err)
+	}
+	a, err := ch.Stages()[0].(accounter).Account(ctx)
+	if err != nil || a.Quota != 20e9 || a.Down < 7e9 {
+		t.Errorf("the account: %+v, %v", a, err)
+	}
+	var u UserView
+	if _, err := ts.call("GET", "/api/users/alice", nil, &u); err != nil || u.Shared == nil || u.Shared.UsedElsewhere != 7e9 || u.Down >= 7e9 {
+		t.Errorf("as shown: %+v, %v", u, err)
+	}
+	if code, _ := ts.call("PUT", "/api/shared", SharedRequest{TTL: -5}, nil); code != http.StatusBadRequest {
+		t.Errorf("a bad request: %d", code)
+	}
+}

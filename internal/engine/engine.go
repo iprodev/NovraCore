@@ -464,6 +464,8 @@ type session struct {
 	index int
 	since time.Time
 	lost  map[int]time.Time
+	// network is the network the chain in use was built on.
+	network string
 
 	listener net.Listener
 	chain    *chain.Chain
@@ -670,7 +672,7 @@ func (e *Engine) Run(ctx context.Context) {
 					ev.chain.Close()
 					continue
 				}
-				s.chain, s.index, s.since = ev.chain, ev.index, time.Now()
+				s.chain, s.index, s.since, s.network = ev.chain, ev.index, time.Now(), ev.net
 				if old := e.out.set(ev.chain); old != nil {
 					old.Close()
 				}
@@ -940,7 +942,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
 		}
-		r, ok := e.race(ctx, s, e.lastTheLost(s, order(s.profile.Chains, remembered)), holds, try)
+		r, ok := e.race(ctx, s, e.lastTheLost(s, orderWith(s.profile.Chains, remembered, e.hintsFor(s.profile.Chains, network))), holds, try)
 		if !ok {
 			return event{kind: EventStopped}
 		}
@@ -1169,6 +1171,14 @@ func (e *Engine) monitorFor(s *session) {
 		defer s.work.Done()
 		e.watchAccount(ctx, s.gen, ch)
 	}()
+	if s.index >= 0 && s.index < len(s.profile.Chains) {
+		peer, network := s.profile.Chains[s.index].Peer(), s.network
+		s.work.Add(1)
+		go func() {
+			defer s.work.Done()
+			e.askHints(ctx, ch, peer, network)
+		}()
+	}
 	s.work.Add(1)
 	go e.keepDNS(ctx, s)
 	targets := s.settings.Health.Targets

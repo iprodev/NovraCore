@@ -747,6 +747,9 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
     report as JSON with a two-byte length in front, and the reply says it
     was taken. A server older than it answers "command not supported", and
     the client tells it nothing more.
+  - Command 6 asks how the server's ways did for the clients that told it,
+    by network (§8.5, hints): the reply is followed by the hints as JSON
+    with a two-byte length in front.
 - A raw stream cannot say "nothing more from here" and stay open for the
   answer: smux ends a stream in both directions at once. Where a connection
   is carried raw (command 1, or the `socks5` exit) and the application has
@@ -1044,8 +1047,39 @@ for none), a date their access ends (none for never), and can be turned off.
   last 5,000, three at most from one session, in `reports.json` beside its
   state file, each with the time, the user and the country the client came
   from, told by the geoip list; the address it came from is not kept. The
-  management API serves them (`GET /api/reports?since=`), and NovraPanel
-  gathers them from its servers to show which ways work where.
+  management API serves them (`GET /api/reports?after=SEQ`, each report
+  numbered; `since=` also), and NovraPanel gathers them from its servers to
+  show which ways work where. A report also names the provider of the
+  network the client came from (its AS number and name), from IPtoASN's
+  list (public domain, PDDL), which the server downloads beside its state
+  file two minutes after it starts and again weekly (`isp_list` in the file:
+  another address, or `off`); the address is looked up and dropped.
+- **Hints.** The server works out from the last 14 days of reports how each
+  of its ways did on each network (a mobile network by its codes, a
+  provider by `AS<number>`, a country), for networks 3 reports or more came
+  from, and tells a client that asks (command 6), with the country and
+  provider it sees the client in. The engine asks once connected and keeps
+  the answer by server and user (`config.Chain.Peer`), and where the
+  network it is on is. The next time, a server's chains are tried in the
+  order their ways did on the network: the chain remembered for that
+  network still first, then the ways that worked there for others (the
+  share that connected, drawn to one half while there are few; ways with
+  fewer than 3 tries count as unknown), then the unknown ones in the
+  link's order, then those that failed there. The network is named by its
+  mobile codes on a mobile network, else by the provider and country a
+  server last saw it in, else by the country the server last saw the
+  device in.
+- **A user on several servers.** A panel that keeps a customer on several
+  servers tells each server, in one request for all its users
+  (`PUT /api/shared`), what each used on the others, their whole quota and
+  their devices connected to the others (by `Online.Device`), kept in
+  memory for 3 minutes unless said again. The account a client asks for
+  then says what they used on every server of the whole quota; their
+  devices count on every server together, a device of theirs from another
+  server is let in, and devices past the number are cut, the newest of
+  those connected here first. The panel names among the devices elsewhere
+  only those that count (the earliest connected), so that the one cut is
+  the newest everywhere.
 
 **The server's configuration** is one JSON file,
 `/etc/novra-server/config.json`, readable by its owner alone:

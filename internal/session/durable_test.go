@@ -144,10 +144,14 @@ func TestDurableCarriesAcrossWays(t *testing.T) {
 	n := 0
 	both(t, a, b, 6<<20, func(stop <-chan struct{}) {
 		for {
-			select {
-			case <-stop:
-				return
-			case <-time.After(15 * time.Millisecond):
+			// Cut every 15 ms, or each time the way has carried 256 KiB:
+			// a fast machine moves the whole in less than five times 15 ms.
+			for start := time.Now(); time.Since(start) < 15*time.Millisecond && g.carried.Load() < 256<<10; {
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Millisecond):
+				}
 			}
 			g.a.Close() // cut
 			next, err := tryJoin(a, b)
@@ -187,11 +191,15 @@ func TestDurableStandby(t *testing.T) {
 	first, second := join(t, a, b), join(t, a, b)
 	var silentAt time.Time
 	both(t, a, b, 6<<20, func(stop <-chan struct{}) {
-		select {
-		case <-stop:
-			t.Error("the bytes all arrived before the first way fell silent")
-			return
-		case <-time.After(100 * time.Millisecond):
+		// Once the first way has carried a sixth of it: by the bytes, not
+		// by the clock, which a fast machine outruns.
+		for first.carried.Load() < 2<<20 {
+			select {
+			case <-stop:
+				t.Error("the bytes all arrived before the first way fell silent")
+				return
+			case <-time.After(time.Millisecond):
+			}
 		}
 		if second.carried.Load() > 64<<10 {
 			t.Errorf("in standby the second way carried %d bytes", second.carried.Load())

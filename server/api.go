@@ -60,6 +60,9 @@ type UserView struct {
 	// State is "active", "expired", "used up" or "disabled".
 	State string `json:"state"`
 	Link  string `json:"link,omitempty"`
+	// Shared is what a panel said of the user's use on its other
+	// servers, while it is kept.
+	Shared *SharedView `json:"shared,omitempty"`
 }
 
 // StatusView is the server's totals.
@@ -165,6 +168,7 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
 	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
 	mux.HandleFunc("GET /api/reports", s.apiReports)
+	mux.HandleFunc("PUT /api/shared", s.apiShared)
 	mux.HandleFunc("GET /api/system", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.System(), nil)
 	})
@@ -475,10 +479,14 @@ func (s *Server) Status() StatusView {
 // Users returns every user, with what each has used.
 func (s *Server) Users() []UserView {
 	f := s.File()
-	usage, online := s.book.usage(), s.book.online()
+	usage, online, shared := s.book.usage(), s.book.online(), s.book.shared()
 	views := make([]UserView, 0, len(f.Users))
 	for _, u := range f.Users {
-		views = append(views, s.view(u, usage, online))
+		v := s.view(u, usage, online)
+		if sh, ok := shared[u.Name]; ok {
+			v.Shared = &sh
+		}
+		views = append(views, v)
 	}
 	return views
 }
@@ -490,6 +498,9 @@ func (s *Server) User(name string) (UserView, error) {
 		return UserView{}, notFound(name)
 	}
 	v := s.view(u, s.book.usage(), s.book.online())
+	if sh, ok := s.book.shared()[name]; ok {
+		v.Shared = &sh
+	}
 	link, err := s.UserLink(name)
 	if err != nil && !errors.Is(err, ErrNoWay) {
 		return UserView{}, err

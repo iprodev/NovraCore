@@ -68,6 +68,8 @@ type Server struct {
 	reports       reports
 	countriesOnce sync.Once
 	countriesOf   *geo.Countries
+	isps          isps
+	hints         hintsCache
 }
 
 // SetVersion tells the server the version of the program it is, which its
@@ -102,6 +104,7 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	}
 	s.certs = map[string]*certificate{}
 	s.file, s.started = f, f
+	s.isps.first = ispsFirst
 	if err := s.reports.load(s.reportsPath()); err != nil {
 		s.log.Warn("the reports kept could not be read", "err", err)
 	}
@@ -131,7 +134,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.log), nil
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.hintsFor, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
@@ -326,6 +329,11 @@ func (s *Server) Run(ctx context.Context) error {
 			return nil
 		})
 	}
+	// The list of networks, for the provider in reports and hints.
+	starts = append(starts, func() error {
+		s.keepISPs(ctx)
+		return nil
+	})
 	state := f.statePath(s.dir)
 	starts = append(starts, func() error {
 		t := time.NewTicker(saveEvery)

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/relay"
 )
 
 func profile(id string) config.Profile {
@@ -330,5 +331,42 @@ func TestDevice(t *testing.T) {
 	other, _ := Open(t.TempDir())
 	if c, _ := other.Device(); string(c) == string(a) {
 		t.Error("two stores, one device")
+	}
+}
+
+// What servers said of their ways, and where networks are, are kept, the
+// ones heard of longest ago going past their number.
+func TestHintsKept(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := relay.Hints{You: relay.Place{Country: "IR", ASN: 44244}, Networks: map[string][]relay.WayDid{"IR": {{Way: "tls", Port: 443, OK: 3}}}}
+	if err := s.RememberHints("server/user", h); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.RecallHints("server/user"); !ok || got.Networks["IR"][0].OK != 3 || got.You.ASN != 44244 {
+		t.Errorf("hints: %+v %v", got, ok)
+	}
+	if _, ok := s.RecallHints("another"); ok {
+		t.Error("hints of a server never asked")
+	}
+	for i := range maxPlaces + 3 {
+		if err := s.RememberPlace(fmt.Sprintf("net-%d", i), relay.Place{Country: "IR"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := s.RecallPlace("net-0"); ok {
+		t.Error("the oldest place is kept past the number")
+	}
+	if p, ok := s.RecallPlace(fmt.Sprintf("net-%d", maxPlaces+2)); !ok || p.Country != "IR" {
+		t.Errorf("the newest place: %+v %v", p, ok)
+	}
+	// What the engine remembers of profiles is untouched.
+	if err := s.Remember("p", "net-1", "abc"); err != nil || s.Recall("p", "net-1") != "abc" {
+		t.Errorf("profiles' memory: %v", err)
+	}
+	if _, ok := s.RecallHints("server/user"); !ok {
+		t.Error("hints lost when a chain is remembered")
 	}
 }

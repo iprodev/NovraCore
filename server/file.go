@@ -9,10 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/iprodev/novracore/internal/config"
-	"github.com/iprodev/novracore/internal/session"
 	"math"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,8 +21,10 @@ import (
 	"unicode"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -64,6 +65,10 @@ type File struct {
 	State string `json:"state,omitempty"`
 	// Log is how much to log: "debug", "info" (the default) or "warn".
 	Log string `json:"log,omitempty"`
+	// ISPList is where the list of networks and their providers is
+	// downloaded from, that tells the provider of a client's network in
+	// its reports: IPtoASN's if empty; "off", none.
+	ISPList string `json:"isp_list,omitempty"`
 }
 
 // Exit says what a server does with each stream.
@@ -473,6 +478,12 @@ func writeAtomic(path string, b []byte, mode os.FileMode) error {
 func (f *File) Validate() error {
 	bad := func(format string, a ...any) error {
 		return fmt.Errorf("%w: %s", ErrConfig, fmt.Sprintf(format, a...))
+	}
+	if l := f.ISPList; l != "" && l != ISPListOff {
+		u, err := url.Parse(l)
+		if err != nil || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname()))) || u.Host == "" {
+			return bad("isp_list is an https address, or %q", ISPListOff)
+		}
 	}
 	if err := f.Routing.Validate(); err != nil {
 		return bad("%v", err)

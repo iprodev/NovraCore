@@ -18,6 +18,7 @@ import (
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/server"
 )
 
@@ -203,7 +204,11 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			eng := engine.New(engine.Config{Registry: builtin.Registry(), Network: func() string { return "mobile 432-35" }})
+			mem, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := engine.New(engine.Config{Registry: builtin.Registry(), Network: func() string { return "mobile 432-35" }, Memory: mem})
 			ectx, stop := context.WithCancel(ctx)
 			stopped := make(chan struct{})
 			go func() { eng.Run(ectx); close(stopped) }()
@@ -225,7 +230,7 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 			}
 			var got []server.Report
 			for range 100 {
-				if got = s.Reports(time.Time{}); len(got) > 0 {
+				if got = s.Reports(0, time.Time{}); len(got) > 0 {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -247,6 +252,14 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 			if ok.Way != "tls" || ok.Form != "whole" || !ok.OK || ok.Port == 0 {
 				t.Errorf("the way that connected: %+v", ok)
 			}
+			// The server was asked how its ways did, and the answer kept.
+			for range 100 {
+				if _, kept := mem.RecallHints(p.Chains[0].Peer()); kept {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Error("no hints kept")
 		})
 	}
 }

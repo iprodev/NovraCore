@@ -174,6 +174,25 @@ func (e *tunnelExit) Report(ctx context.Context, r relay.Report) error {
 	return stream.Close()
 }
 
+// Hints asks the server how its ways did by network. Only the relay exit
+// can; a server older than hints answers "command not supported".
+func (e *tunnelExit) Hints(ctx context.Context) (relay.Hints, error) {
+	if e.name != RelayName {
+		return relay.Hints{}, errors.ErrUnsupported
+	}
+	var h relay.Hints
+	stream, err := e.open(ctx, transport.Address{}, func(rw io.ReadWriter, _ transport.Address) error {
+		var err error
+		h, err = relay.AskHints(rw)
+		return err
+	})
+	if err != nil {
+		return relay.Hints{}, err
+	}
+	stream.Close()
+	return h, nil
+}
+
 // open opens a tunnel stream and runs handshake on it for dst.
 func (e *tunnelExit) open(ctx context.Context, dst transport.Address, handshake func(io.ReadWriter, transport.Address) error) (net.Conn, error) {
 	stream, err := e.below.OpenStream(ctx)

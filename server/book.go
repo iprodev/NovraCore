@@ -51,6 +51,11 @@ type account struct {
 
 	up, down atomic.Int64
 	sessions map[*live]struct{}
+
+	// shared is what a panel said of the user's use on its other
+	// servers, kept until sharedUntil (shared.go).
+	shared      *Shared
+	sharedUntil time.Time
 }
 
 // live is one open session. Its other fields are under book.mu.
@@ -287,7 +292,17 @@ func (a *account) mayCome(device string, now time.Time) bool {
 		if device != "" && l.device == device {
 			return true
 		}
-		devices[l.device] = true
+		devices[shortDevice(l.device)] = true
+	}
+	// The devices connected to the user's other servers count too (a
+	// panel's word, shared.go); one of them is the same device.
+	if sh, ok := a.sharedOf(now); ok {
+		for _, d := range sh.DevicesElsewhere {
+			devices[d] = true
+		}
+		if device != "" && devices[shortDevice(device)] {
+			return true
+		}
 	}
 	return len(devices)+others < a.devices
 }
@@ -434,10 +449,17 @@ func (b *book) accountOf(p *session.Pass) (relay.Account, bool) {
 	a := l.account
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return relay.Account{
+	acc := relay.Account{
 		Name: a.name, Up: a.up.Load(), Down: a.down.Load(),
 		Quota: a.quota.Load(), Expires: a.expires,
-	}, true
+	}
+	// A user on several servers is told what they used on all of them,
+	// of their quota on all of them, where a panel said so.
+	if sh, ok := a.sharedOf(b.now()); ok {
+		acc.Down += sh.UsedElsewhere
+		acc.Quota = sh.Quota
+	}
+	return acc, true
 }
 
 // reportsPerSession is how many reports one session's client may send.
@@ -459,12 +481,30 @@ func (b *book) reporter(p *session.Pass) (user string, from netip.Addr, ok bool)
 	if l.account.name != KeylessName {
 		user = l.account.name
 	}
+	return user, l.from(), true
+}
+
+// fromOf returns the address a session's client comes from, where a way
+// of it says.
+func (b *book) fromOf(p *session.Pass) netip.Addr {
+	l, isLive := p.Value.(*live)
+	if !isLive {
+		return netip.Addr{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return l.from()
+}
+
+// from is the address one of the session's ways comes from. Called with
+// b.mu held.
+func (l *live) from() netip.Addr {
 	for w := range l.ways {
 		if ap, err := netip.ParseAddrPort(w.From); err == nil {
-			return user, ap.Addr(), true
+			return ap.Addr()
 		}
 	}
-	return user, netip.Addr{}, true
+	return netip.Addr{}
 }
 
 // state is what the state file holds.

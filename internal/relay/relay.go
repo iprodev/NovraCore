@@ -25,6 +25,9 @@
 //     front, after the request and before the reply; the address is not
 //     used. A server that does not keep them answers "command not
 //     supported", and the client tells it no more.
+//   - CmdHints (6): no connection, but how the server's ways did for the
+//     clients that told it, by network (Hints), as JSON with its length in
+//     front; the address is not used.
 //
 // A server older than CmdFramed answers it with "command not supported",
 // and the client asks again with CmdConnect.
@@ -59,6 +62,8 @@ const (
 	CmdAccount = 4
 	// CmdReport tells the server how the client's ways did.
 	CmdReport = 5
+	// CmdHints asks how the server's ways did, by network.
+	CmdHints = 6
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -85,7 +90,7 @@ func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
 	if hdr[0] != Version {
 		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
 	}
-	if hdr[1] < CmdConnect || hdr[1] > CmdReport {
+	if hdr[1] < CmdConnect || hdr[1] > CmdHints {
 		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
 	}
 	dst, err = transport.ReadAddress(r)
@@ -292,6 +297,77 @@ func readReport(r io.Reader) (Report, error) {
 	return rep, nil
 }
 
+// Hints are how a server's ways did for the clients that told it (their
+// reports), by network: for a client to try first the ways that worked on
+// its network for others.
+type Hints struct {
+	// You is the network the server sees the client come from.
+	You Place `json:"you"`
+	// Networks are, by network, each way's tries, the way that did best
+	// first: a mobile network by its codes ("432-11"), a provider's by its
+	// number ("AS58224"), a country by its code ("IR").
+	Networks map[string][]WayDid `json:"networks,omitempty"`
+}
+
+// Place is a network a client is on: its country and, where known, its
+// provider's network.
+type Place struct {
+	Country string `json:"country,omitempty"`
+	ASN     uint32 `json:"asn,omitempty"`
+	ISP     string `json:"isp,omitempty"`
+}
+
+// WayDid is how one of a server's ways did on a network: how many tries
+// connected and how many did not, and how soon the middle one connected.
+type WayDid struct {
+	Way    string `json:"way"`
+	Form   string `json:"form,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	OK     int    `json:"ok"`
+	Failed int    `json:"failed"`
+	MS     int    `json:"ms,omitempty"`
+}
+
+// maxHints bounds hints' JSON.
+const maxHints = 0xffff
+
+// AskHints runs the client side of the protocol on a fresh stream, asking
+// how the server's ways did by network. A server older than hints answers
+// "command not supported" (*transport.DialError).
+func AskHints(stream io.ReadWriter) (Hints, error) {
+	if err := WriteRequest(stream, CmdHints, noAddress); err != nil {
+		return Hints{}, err
+	}
+	if err := ReadReply(stream); err != nil {
+		return Hints{}, err
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
+		return Hints{}, err
+	}
+	b := make([]byte, int(hdr[0])<<8|int(hdr[1]))
+	if _, err := io.ReadFull(stream, b); err != nil {
+		return Hints{}, err
+	}
+	var h Hints
+	if err := json.Unmarshal(b, &h); err != nil {
+		return Hints{}, fmt.Errorf("relay: hints: %w", err)
+	}
+	return h, nil
+}
+
+func writeHints(w io.Writer, h Hints) error {
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxHints {
+		return fmt.Errorf("relay: hints of %d bytes", len(b))
+	}
+	_, err = w.Write(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
+	return err
+}
+
 // Policy limits where a relay connects.
 type Policy struct {
 	// AllowPrivate permits loopback, private, link-local and similar
@@ -336,6 +412,10 @@ type Server struct {
 	// Report, if set, is told each report a client sends; unset, they
 	// are answered "command not supported".
 	Report func(ctx context.Context, r Report)
+	// Hints, if set, returns how the server's ways did by network, for
+	// the client whose stream it is; unset, hints are answered "command
+	// not supported".
+	Hints func(ctx context.Context) Hints
 	// Route, if set, decides where each destination is reached from:
 	// the server's own network, a proxy, or nowhere.
 	Route  Router
@@ -398,6 +478,16 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		}
 		if err := WriteReply(stream, transport.DialOK); err == nil {
 			writeAccount(stream, a)
+		}
+		return
+	}
+	if command == CmdHints {
+		if s.Hints == nil {
+			WriteReply(stream, transport.DialCommandNotSupported)
+			return
+		}
+		if err := WriteReply(stream, transport.DialOK); err == nil {
+			writeHints(stream, s.Hints(ctx))
 		}
 		return
 	}

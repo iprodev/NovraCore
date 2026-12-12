@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/relay"
 )
 
 // Errors of the store.
@@ -346,7 +347,31 @@ func (s *Store) write(path string, data []byte) error {
 type memory struct {
 	Schema   int                       `json:"schema"`
 	Profiles map[string]*profileMemory `json:"profiles"`
+	// Hints are what Novra servers said of how their ways did by
+	// network, by the server and user they were asked as
+	// (config.Chain.Peer).
+	Hints map[string]*hintsMemory `json:"hints,omitempty"`
+	// Places are where the networks the device was on are, as a server
+	// saw them: country and provider.
+	Places map[string]*placeMemory `json:"places,omitempty"`
 }
+
+type hintsMemory struct {
+	Hints relay.Hints `json:"hints"`
+	At    time.Time   `json:"at"`
+}
+
+type placeMemory struct {
+	relay.Place
+	At time.Time `json:"at"`
+}
+
+// How many servers' hints are kept, and how many networks' places: the
+// ones heard of longest ago go.
+const (
+	maxHintPeers = 16
+	maxPlaces    = 64
+)
 
 // profileMemory is which chain of a profile connected last, anywhere and
 // on each network. A chain is named by a digest of its configuration, so
@@ -607,4 +632,75 @@ func (s *Store) pruneNetworks(p *profileMemory, network string) {
 		}
 		delete(p.Networks, oldest)
 	}
+}
+
+// RememberHints keeps what a server said of how its ways did, in the
+// place of what it said before.
+func (s *Store) RememberHints(peer string, h relay.Hints) error {
+	if peer == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	if m.Hints == nil {
+		m.Hints = map[string]*hintsMemory{}
+	}
+	m.Hints[peer] = &hintsMemory{Hints: h, At: time.Now().UTC()}
+	for len(m.Hints) > maxHintPeers {
+		delete(m.Hints, oldest(m.Hints, func(x *hintsMemory) time.Time { return x.At }, peer))
+	}
+	return s.writeMemory(m)
+}
+
+// RecallHints returns what a server said last of how its ways did.
+func (s *Store) RecallHints(peer string) (relay.Hints, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if h := s.readMemory().Hints[peer]; h != nil {
+		return h.Hints, true
+	}
+	return relay.Hints{}, false
+}
+
+// RememberPlace keeps where a network is, as a server saw it.
+func (s *Store) RememberPlace(network string, p relay.Place) error {
+	if network == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	if m.Places == nil {
+		m.Places = map[string]*placeMemory{}
+	}
+	m.Places[network] = &placeMemory{Place: p, At: time.Now().UTC()}
+	for len(m.Places) > maxPlaces {
+		delete(m.Places, oldest(m.Places, func(x *placeMemory) time.Time { return x.At }, network))
+	}
+	return s.writeMemory(m)
+}
+
+// RecallPlace returns where a network is, as a server saw it last.
+func (s *Store) RecallPlace(network string) (relay.Place, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.readMemory().Places[network]; p != nil {
+		return p.Place, true
+	}
+	return relay.Place{}, false
+}
+
+// oldest returns the key of m whose time is earliest, never keep.
+func oldest[V any](m map[string]V, at func(V) time.Time, keep string) string {
+	key, first := "", time.Time{}
+	for k, v := range m {
+		if k == keep {
+			continue
+		}
+		if t := at(v); key == "" || t.Before(first) {
+			key, first = k, t
+		}
+	}
+	return key
 }
