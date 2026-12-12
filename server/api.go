@@ -29,6 +29,7 @@ import (
 //	POST   /api/inbounds            add a way in (WaySpec), on a free port; it starts at once
 //	PATCH  /api/inbounds/{n}        move way n to another port, or turn it off or on (ChangeWayRequest)
 //	DELETE /api/inbounds/{n}        take way n away
+//	PUT    /api/inbounds/order      put the ways in another order: {"order": [n…]}, every way's number once
 //	PUT    /api/address             set where clients reach the machine ({"address": …, "ways": true to move every way there})
 //	GET    /api/system              the machine: processor, memory, disk, network, load, uptime (SystemView)
 //	PUT    /api/panel               note the panel that manages the users ({"panel": …}; "" for none)
@@ -202,6 +203,17 @@ func (s *Server) api(token string) http.Handler {
 			return
 		}
 		v, err := s.ChangeWay(n, req)
+		reply(w, v, err)
+	})
+	mux.HandleFunc("PUT /api/inbounds/order", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Order []int `json:"order"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		v, err := s.OrderWays(req.Order)
 		reply(w, v, err)
 	})
 	mux.HandleFunc("DELETE /api/inbounds/{n}", func(w http.ResponseWriter, r *http.Request) {

@@ -646,6 +646,35 @@ func (s *Server) ChangeWay(n int, req ChangeWayRequest) (WayView, error) {
 	return s.wayView(f, n-1), nil
 }
 
+// OrderWays puts the ways in another order, writes the file and gives
+// the ways as they are numbered now. order names every way once, by its
+// number now (from 1): the first named is the first way. The links list
+// the ways in this order, and the apps try them first to last. Nothing
+// stops or starts: a way runs as long as it is the same way.
+func (s *Server) OrderWays(order []int) ([]WayView, error) {
+	_, err := s.change(func(f *File) error {
+		if len(order) != len(f.Inbounds) {
+			return badRequest("the order names %d ways; there are %d", len(order), len(f.Inbounds))
+		}
+		seen := make([]bool, len(f.Inbounds))
+		next := make([]Inbound, 0, len(order))
+		for _, n := range order {
+			if n < 1 || n > len(f.Inbounds) || seen[n-1] {
+				return badRequest("the order names every way once, by its number from 1 to %d", len(f.Inbounds))
+			}
+			seen[n-1] = true
+			next = append(next, f.Inbounds[n-1])
+		}
+		f.Inbounds = next
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.log.Info("the ways were put in another order")
+	return s.Ways(), nil
+}
+
 // DeleteWay takes way n (from 1) away, writes the file and stops it.
 func (s *Server) DeleteWay(n int) error {
 	var gone Inbound

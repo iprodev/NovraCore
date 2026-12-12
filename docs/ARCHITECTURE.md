@@ -1013,7 +1013,9 @@ bytes:
   not done.
 - **One link, every way.** A user's link is one profile with a chain for
   each way the server has, in the server's order (`tls` first, `dns`
-  after), each with the server's key and the user's. The engine races the
+  after, as they were added; the operator puts them in another order with
+  `PUT /api/inbounds/order`, which NovraPanel does by dragging), each with
+  the server's key and the user's. The engine races the
   chains and remembers which one connects on which network (§9.3); the user
   can put them in another order or turn one off. A session moves from one
   way to another without a break (phase 3, below); phase 4 carries one

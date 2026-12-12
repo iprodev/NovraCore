@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/session"
 )
 
@@ -432,5 +433,44 @@ func TestPhaseEightAPI(t *testing.T) {
 	}
 	if runtime.GOOS == "linux" && (sys.Memory.Total == 0 || sys.Uptime == 0 || sys.Disk.Total == 0 || sys.Process.Memory == 0) {
 		t.Errorf("the machine, on Linux: %+v", sys)
+	}
+}
+
+// The ways are put in another order: the file, the numbers and the links
+// follow it, and no way stops.
+func TestOrderWays(t *testing.T) {
+	ts := startServer(t, nil)
+	var ways []WayView
+	if _, err := ts.call("GET", "/api/inbounds", nil, &ways); err != nil || len(ways) != 2 || ways[0].Type != "tls" || ways[1].Type != "dns" {
+		t.Fatalf("the ways: %v %+v", err, ways)
+	}
+	tlsAt := ways[0].Listen
+	for _, bad := range [][]int{{1}, {1, 1}, {2, 3}, {0, 1}, nil} {
+		if code, _ := ts.call("PUT", "/api/inbounds/order", map[string]any{"order": bad}, nil); code != http.StatusBadRequest {
+			t.Errorf("order %v: %d", bad, code)
+		}
+	}
+	if code, err := ts.call("PUT", "/api/inbounds/order", map[string]any{"order": []int{2, 1}}, &ways); err != nil || code != http.StatusOK {
+		t.Fatalf("the new order: %d %v", code, err)
+	}
+	if len(ways) != 2 || ways[0].Type != "dns" || ways[0].N != 1 || ways[1].Type != "tls" || ways[1].N != 2 {
+		t.Fatalf("after: %+v", ways)
+	}
+	if f, err := ReadFile(ts.path); err != nil || f.Inbounds[0].Type != InboundDNS {
+		t.Fatalf("the file: %v", err)
+	}
+	alice, _ := ts.User("alice")
+	p, err := config.DecodeLink(alice.Link)
+	// DNS first now, then TLS in each of its forms.
+	if err != nil || len(p.Chains) < 2 || !strings.Contains(p.Chains[0].Stages(), "dns") || !strings.Contains(p.Chains[1].Stages(), "tls") {
+		t.Fatalf("the link's chains: %v %v", err, p.Chains)
+	}
+	if !listening(tlsAt) {
+		t.Error("the TLS way stopped")
+	}
+	if ch, err := connect(t, alice.Link, 1); err != nil {
+		t.Fatalf("over TLS, second now: %v", err)
+	} else {
+		ch.Close()
 	}
 }
