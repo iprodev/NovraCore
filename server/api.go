@@ -31,6 +31,9 @@ import (
 //	DELETE /api/inbounds/{n}        take way n away
 //	PUT    /api/address             set where clients reach the machine ({"address": …, "ways": true to move every way there})
 //	GET    /api/system              the machine: processor, memory, disk, network, load, uptime (SystemView)
+//	PUT    /api/panel               note the panel that manages the users ({"panel": …}; "" for none)
+//	GET    /api/update              whether the server can be brought up to date from here, and how the last went (UpdateView)
+//	POST   /api/update              ask for it ({"version": "vX.Y.Z"}, the latest if none); the server starts again when done
 //	GET    /api/routing             the routing
 //	PUT    /api/routing             set the routing
 //	POST   /api/reload              read the configuration file again
@@ -74,6 +77,11 @@ type StatusView struct {
 	// Address is where clients reach the machine, as far as the file
 	// says.
 	Address string `json:"address,omitempty"`
+	// Panel is the panel that manages the users, if one does.
+	Panel string `json:"panel,omitempty"`
+	// Updater is whether the server can be brought up to date through
+	// the API (POST /api/update).
+	Updater bool `json:"updater,omitempty"`
 }
 
 // InboundView is a way in that is on, as the status shows it; Ways
@@ -217,6 +225,39 @@ func (s *Server) api(token string) http.Handler {
 			return
 		}
 		reply(w, s.Status(), nil)
+	})
+	mux.HandleFunc("PUT /api/panel", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Panel string `json:"panel"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetPanel(req.Panel); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.Status(), nil)
+	})
+	mux.HandleFunc("GET /api/update", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Update(), nil)
+	})
+	mux.HandleFunc("POST /api/update", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Version string `json:"version,omitempty"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.AskUpdate(req.Version); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(s.Update())
 	})
 	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Routing(), nil)
@@ -425,6 +466,8 @@ func (s *Server) Status() StatusView {
 		}
 	}
 	st.Address = f.Host()
+	st.Panel = f.Panel
+	st.Updater = s.Update().Can
 	return st
 }
 

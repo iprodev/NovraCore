@@ -50,6 +50,10 @@ type File struct {
 	// or name: where the ways added later are reached. The ways' own
 	// addresses say it if not given.
 	Address string `json:"address,omitempty"`
+	// Panel is the NovraPanel that manages the server's users, as the
+	// panel named itself when it took the server on: the command line
+	// says so before it changes a user. Empty for none.
+	Panel string `json:"panel,omitempty"`
 	// Inbounds are the ways in, in the order links list them.
 	Inbounds []Inbound `json:"inbounds"`
 	Users    []User    `json:"users"`

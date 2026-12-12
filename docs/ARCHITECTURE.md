@@ -1073,7 +1073,18 @@ for none), a date their access ends (none for never), and can be turned off.
   (its pin, logged at start); the status also says the server's version and
   since when it runs. That is how NovraPanel, in a repository of its own,
   reaches the servers it manages: `novra-server panel` turns it on and
-  prints what the panel asks for, in one line.
+  prints what the panel asks for, in one line, or `install.sh -join` hands
+  that line to the panel itself. The file notes the panel that manages its
+  users (`panel`, `PUT /api/panel`). A server is brought up to date from
+  the panel by asking (`POST /api/update`): the server, which runs as its
+  own user, writes `update-request` beside its file; a root service the
+  installer sets up (a systemd path unit, and `updater` beside the file to
+  say so) runs the installer for that version and writes
+  `update-result.json`, which `GET /api/update` gives back.
+- The public package `check` tries each way of a link from where it runs
+  (built alone, timed, then a stream out through it) and says in a word why
+  one did not connect (timeout, refused, reset, closed, tls, name, user,
+  out): a panel tries a server's ways from outside it.
 - `novra-server init` writes a first configuration (keys, certificate, a
   first user); `novra-server user add|list|show|set|del` changes users and
   has a running server reload; `novra-server user show NAME -qr` prints the
