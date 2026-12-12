@@ -166,6 +166,7 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("POST /api/users", s.apiAddUser)
 	mux.HandleFunc("GET /api/users/{name}", s.apiUser)
 	mux.HandleFunc("PATCH /api/users/{name}", s.apiChangeUser)
+	mux.HandleFunc("POST /api/users/batch", s.apiBatch)
 	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
 	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
 	mux.HandleFunc("GET /api/reports", s.apiReports)
@@ -305,7 +306,13 @@ func (s *Server) api(token string) http.Handler {
 			reply(w, nil, &apiError{http.StatusUnauthorized, "the token is missing or wrong", nil})
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		// A batch of changes, or what users have used on a panel's other
+		// servers, holds a line for each of thousands of users.
+		limit := int64(64 << 10)
+		if r.URL.Path == "/api/users/batch" || r.URL.Path == "/api/shared" {
+			limit = 32 << 20
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -524,31 +531,9 @@ func (s *Server) User(name string) (UserView, error) {
 // AddUser adds a user with a new key, writes the file, and returns the
 // user with their link.
 func (s *Server) AddUser(req NewUserRequest) (UserView, error) {
-	u, err := NewUser(req.Name)
+	u, err := s.newUser(req)
 	if err != nil {
 		return UserView{}, err
-	}
-	if req.Days < 0 || (req.Days > 0 && req.Expires != "") {
-		return UserView{}, badRequest("give days or expires, not both, and days not below zero")
-	}
-	if _, err := ParseExpires(req.Expires); err != nil {
-		return UserView{}, badRequest("expires: %v", err)
-	}
-	if req.Quota < 0 {
-		return UserView{}, badRequest("quota below zero")
-	}
-	if req.Devices < 0 {
-		return UserView{}, badRequest("devices below zero")
-	}
-	if req.Key != "" {
-		if err := checkKey(req.Key); err != nil {
-			return UserView{}, err
-		}
-		u.Key = strings.ToLower(strings.TrimSpace(req.Key))
-	}
-	u.Quota, u.Expires, u.Note, u.Devices = req.Quota, strings.TrimSpace(req.Expires), req.Note, req.Devices
-	if req.Days > 0 {
-		u.Expires = expiresAfter(time.Time{}, s.now(), req.Days)
 	}
 	_, err = s.change(func(f *File) error {
 		if _, ok := f.User(u.Name); ok {
@@ -562,6 +547,37 @@ func (s *Server) AddUser(req NewUserRequest) (UserView, error) {
 	}
 	s.log.Info("user added", "user", u.Name)
 	return s.User(u.Name)
+}
+
+// newUser is the user req asks for, checked.
+func (s *Server) newUser(req NewUserRequest) (User, error) {
+	u, err := NewUser(req.Name)
+	if err != nil {
+		return User{}, err
+	}
+	if req.Days < 0 || (req.Days > 0 && req.Expires != "") {
+		return User{}, badRequest("give days or expires, not both, and days not below zero")
+	}
+	if _, err := ParseExpires(req.Expires); err != nil {
+		return User{}, badRequest("expires: %v", err)
+	}
+	if req.Quota < 0 {
+		return User{}, badRequest("quota below zero")
+	}
+	if req.Devices < 0 {
+		return User{}, badRequest("devices below zero")
+	}
+	if req.Key != "" {
+		if err := checkKey(req.Key); err != nil {
+			return User{}, err
+		}
+		u.Key = strings.ToLower(strings.TrimSpace(req.Key))
+	}
+	u.Quota, u.Expires, u.Note, u.Devices = req.Quota, strings.TrimSpace(req.Expires), req.Note, req.Devices
+	if req.Days > 0 {
+		u.Expires = expiresAfter(time.Time{}, s.now(), req.Days)
+	}
+	return u, nil
 }
 
 // ChangeUser changes a user, writes the file, and returns the user.

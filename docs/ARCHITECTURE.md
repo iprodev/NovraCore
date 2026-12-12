@@ -1121,7 +1121,14 @@ for none), a date their access ends (none for never), and can be turned off.
   what they have used, one added (its key made, its link returned), changed
   (quota, end date, days added, turned off or on, count reset) or removed,
   a user's link, the server's totals, and a reload. Changes are written back
-  to the file in one step. With `"tls": true` it is served over HTTPS,
+  to the file in one step, one change at a time (two at once each took the
+  file as it was, and one was lost); users' public keys are worked out once
+  and kept, so that with 10,000 users a change takes about 50 ms, not a
+  second. `POST /api/users/batch` (`{add, change, delete}`, at most 20,000)
+  makes many changes on the file together and writes it once, each change
+  checked on its own and its result said (`{results: [{op, name, ok, error,
+  user}]}`); a batch with nothing it can make writes nothing. A batch and
+  `PUT /api/shared` may be 32 MB; other requests 64 kB. With `"tls": true` it is served over HTTPS,
   with a certificate the server makes for itself (`api.crt`, `api.key`
   beside the file), which a client checks by the SHA-256 of its public key
   (its pin, logged at start); the status also says the server's version and
