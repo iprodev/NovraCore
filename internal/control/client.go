@@ -123,23 +123,30 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 	if err != nil {
 		return err
 	}
+	var resp response
 	select {
-	case resp := <-answer:
-		if resp.Error != nil {
-			return resp.Error
-		}
-		if result == nil {
-			return nil
-		}
-		raw, _ := resp.Result.(json.RawMessage)
-		return json.Unmarshal(raw, result)
+	case resp = <-answer:
 	case <-c.done:
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.err
+		// The answer may have come just before the end: it is the
+		// answer, as an engine that refuses says why and closes.
+		select {
+		case resp = <-answer:
+		default:
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.err
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if resp.Error != nil {
+		return resp.Error
+	}
+	if result == nil {
+		return nil
+	}
+	got, _ := resp.Result.(json.RawMessage)
+	return json.Unmarshal(got, result)
 }
 
 // Subscribe asks for the engine's updates, which Events then delivers,
