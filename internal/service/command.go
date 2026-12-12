@@ -10,6 +10,7 @@ import (
 
 	"github.com/iprodev/novracore/cli"
 	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/store"
 )
 
@@ -41,6 +42,6 @@ func Command(ctx context.Context, args []string, log io.Writer, version string) 
 		Dir: *dir, Socket: *socket, Group: *group,
 		Registry: builtin.Registry(),
 		Version:  version,
-		Logger:   slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: level})),
+		Logger:   slog.New(redact.NewHandler(slog.NewTextHandler(log, &slog.HandlerOptions{Level: level}))),
 	})
 }

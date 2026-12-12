@@ -86,6 +86,12 @@ type durableConfig struct {
 	stallMin time.Duration
 	// deadAfter gives a way up after that long without a word.
 	deadAfter time.Duration
+	// quietDead gives a way up sooner: once a ping of it has gone
+	// unanswered and nothing at all has been heard on it for this long,
+	// or eight round trips if longer. A network that is gone is found in
+	// seconds; a way that is slow but carries goes on, since what it
+	// carries is heard. 0: never.
+	quietDead time.Duration
 	// linger ends the session after that long without a way.
 	linger time.Duration
 }
@@ -95,7 +101,7 @@ type durableConfig struct {
 var (
 	clientDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
-		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, linger: 2 * time.Minute,
+		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
 	}
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
@@ -835,6 +841,15 @@ func (d *durable) stallAfter(w *way) time.Duration {
 	return max(d.cfg.stallMin, 4*w.rtt)
 }
 
+// quietAfter is how long w may be silent with a ping unanswered before it
+// is given up; 0, never.
+func (d *durable) quietAfter(w *way) time.Duration {
+	if d.cfg.quietDead <= 0 {
+		return 0
+	}
+	return max(d.cfg.quietDead, 8*w.rtt)
+}
+
 func (d *durable) writeLoop(w *way) {
 	frame := make([]byte, 0, 3+8+dataChunk+3+24+3+8)
 	timer := time.NewTimer(time.Hour)
@@ -912,6 +927,9 @@ func (d *durable) writeLoop(w *way) {
 				d.kickCarriers()
 			}
 			dead := now.Sub(w.heard) >= d.cfg.deadAfter
+			if q := d.quietAfter(w); q > 0 && !w.pingAt.IsZero() && now.Sub(w.pingAt) >= q && now.Sub(w.heard) >= q {
+				dead = true
+			}
 			d.mu.Unlock()
 			if dead {
 				d.lose(w, errSilent)
@@ -950,6 +968,9 @@ func (d *durable) nextWake(w *way) time.Duration {
 	}
 	if !w.pingAt.IsZero() && !w.stalled {
 		next = min(next, d.stallAfter(w)-now.Sub(w.pingAt))
+	}
+	if q := d.quietAfter(w); q > 0 && !w.pingAt.IsZero() {
+		next = min(next, max(q-now.Sub(w.pingAt), q-now.Sub(w.heard)))
 	}
 	if w.inflightLen > 0 && w.pingAt.IsZero() {
 		next = min(next, d.probeAfter(w)-now.Sub(w.progress))

@@ -59,7 +59,14 @@ was open on it — a download, a call, an SSH login — goes on. **Phase 4**
 carries a session over several ways at once: in standby (the default) one
 more of the server's ways is kept up and takes over within a second or two
 when the first stops; split, the session's bytes go over several
-connections together, which helps where each connection is slowed.
+connections together, which helps where each connection is slowed. A way
+that falls silent is given up within seconds, and what is opened while the
+next is being made waits for it instead of failing. Once connected, the
+client tells its server how the server's ways did — which it tried, which
+connected and how soon, the mobile network it is on — so that whoever runs
+the server sees which ways work where; never the device's address, and it
+can be turned off (`no_report` in the settings). Logs never hold addresses
+or names: each is replaced by a tag, the same within one run.
 
 **Milestone M3 — exiting through Cloudflare WARP.** `novra warp register`
 creates a Cloudflare WARP device and gives a link that exits through WARP,

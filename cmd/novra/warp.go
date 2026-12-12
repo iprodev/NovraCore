@@ -24,6 +24,7 @@ import (
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/provision"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
 )
@@ -79,7 +80,7 @@ func warpRegister(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		}
 		// Register through the tunnel as well: where it is needed, the
 		// API is usually out of reach too.
-		ch, err := buildFirst(ctx, p, slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		ch, err := buildFirst(ctx, p, slog.New(redact.NewHandler(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))))
 		if err != nil {
 			return err
 		}
@@ -434,7 +435,7 @@ func (t trial) try(ctx context.Context, endpoint netip.AddrPort) error {
 		return err
 	}
 	fmt.Fprintf(t.stderr, "trying a tunnel through %s\n", endpoint)
-	env := transport.Env{Logger: slog.New(slog.NewTextHandler(t.stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))}
+	env := transport.Env{Logger: slog.New(redact.NewHandler(slog.NewTextHandler(t.stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))}
 	ctx, cancel := context.WithTimeout(ctx, trialTimeout)
 	defer cancel()
 	st, err := t.spec.New(ctx, env, carrier.Direct{}, options)

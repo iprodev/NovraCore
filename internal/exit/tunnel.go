@@ -158,6 +158,22 @@ func (e *tunnelExit) Account(ctx context.Context) (relay.Account, error) {
 	return a, nil
 }
 
+// Report tells the server how the client's ways did. Only the relay exit
+// can; a server that does not keep reports answers "command not
+// supported".
+func (e *tunnelExit) Report(ctx context.Context, r relay.Report) error {
+	if e.name != RelayName {
+		return errors.ErrUnsupported
+	}
+	stream, err := e.open(ctx, transport.Address{}, func(rw io.ReadWriter, _ transport.Address) error {
+		return relay.SendReport(rw, r)
+	})
+	if err != nil {
+		return err
+	}
+	return stream.Close()
+}
+
 // open opens a tunnel stream and runs handshake on it for dst.
 func (e *tunnelExit) open(ctx context.Context, dst transport.Address, handshake func(io.ReadWriter, transport.Address) error) (net.Conn, error) {
 	stream, err := e.below.OpenStream(ctx)

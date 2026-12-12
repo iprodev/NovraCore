@@ -107,9 +107,15 @@ type clientSession struct {
 	id [idSize]byte
 }
 
-// errNoWay is what a new stream fails with while its session waits for a
-// way: what is open waits, what is new does not, so that it is seen.
+// errNoWay is what a new stream fails with when its session has been
+// without a way for longer than wayWait: what is open waits on, what is
+// new no longer does, so that it is seen.
 var errNoWay = errors.New("session: the ways to the server were lost; another is being looked for")
+
+// wayWait is how long a new stream waits for a session's way to come back
+// before it fails: a way that is made again in a moment (a network that
+// changed, a connection cut) is not seen by what is opened meanwhile.
+var wayWait = 8 * time.Second
 
 // Close implements io.Closer.
 func (cs *clientSession) Close() error {
@@ -122,8 +128,7 @@ func (cs *clientSession) dead() bool {
 }
 
 // troubleAfter is how long a stage's way may be down before the engine is
-// told (transport.Troubler), and how long a session may be without any
-// way before new streams fail at once.
+// told (transport.Troubler).
 var troubleAfter = 3 * time.Second
 
 // shared is the session that the stages of one engine's chains to the same
@@ -176,8 +181,7 @@ type tunnel struct {
 	trouble chan struct{}
 	done    chan struct{}
 
-	restoring  atomic.Bool
-	troubledAt atomic.Int64 // when the engine was last told, in Unix nanoseconds
+	restoring atomic.Bool
 }
 
 // setup gives the tunnel what it dials with and what it is.
@@ -191,7 +195,6 @@ func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transpo
 func (t *tunnel) Trouble() <-chan struct{} { return t.trouble }
 
 func (t *tunnel) troubled() {
-	t.troubledAt.Store(time.Now().UnixNano())
 	select {
 	case t.trouble <- struct{}{}:
 	default:
@@ -293,12 +296,11 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if cs.d != nil {
-			// Without a way for a while, or since the engine was told:
-			// what is new fails, so that it is seen.
-			if w := cs.d.waylessFor(); w > 0 && (w > troubleAfter || time.Since(time.Unix(0, t.troubledAt.Load())) < w) {
-				return nil, errNoWay
+		if cs.d != nil && cs.d.waylessFor() > 0 && !t.waitForWay(ctx, cs) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			return nil, errNoWay
 		}
 		stream, err := cs.mux.OpenStream()
 		if err == nil {
@@ -307,6 +309,30 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 		t.discard(cs)
 		if attempt == 1 {
 			return nil, fmt.Errorf("session: open stream: %w", err)
+		}
+	}
+}
+
+// waitForWay waits for cs to have a way again, while it has been without
+// one for less than wayWait; false if it did not come back in that time,
+// or ctx, cs or the tunnel ended first.
+func (t *tunnel) waitForWay(ctx context.Context, cs *clientSession) bool {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		w := cs.d.waylessFor()
+		if w == 0 {
+			return true
+		}
+		if w >= wayWait || cs.dead() {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.done:
+			return false
+		case <-tick.C:
 		}
 	}
 }

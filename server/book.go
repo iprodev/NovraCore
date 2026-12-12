@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -54,8 +55,11 @@ type account struct {
 
 // live is one open session. Its other fields are under book.mu.
 type live struct {
-	cut  chan struct{}
-	once sync.Once
+	cut     chan struct{}
+	once    sync.Once
+	account *account
+	// reports is how many reports its client has sent.
+	reports int
 
 	// device names the client's device: the name it gave, else where
 	// it came from.
@@ -240,7 +244,7 @@ func (b *book) gate(user []byte, hello session.Hello) (*session.Pass, noise.Refu
 	if a.devices > 0 && !a.mayCome(device, now) {
 		return nil, noise.TooManyDevices, true
 	}
-	l := &live{cut: make(chan struct{}), device: device, since: now, seen: now, ways: map[*wayAt]struct{}{}}
+	l := &live{cut: make(chan struct{}), account: a, device: device, since: now, seen: now, ways: map[*wayAt]struct{}{}}
 	a.sessions[l] = struct{}{}
 	return &session.Pass{
 		Count: func(in, out int) { b.count(a, in, out) },
@@ -262,7 +266,7 @@ func (b *book) gate(user []byte, hello session.Hello) (*session.Pass, noise.Refu
 				l.seen = b.now()
 			}
 		},
-		Value: a,
+		Value: l,
 	}, noise.Admitted, true
 }
 
@@ -423,16 +427,44 @@ func (b *book) reset(name string) bool {
 
 // accountOf returns what a session's user is told of their own account.
 func (b *book) accountOf(p *session.Pass) (relay.Account, bool) {
-	a, ok := p.Value.(*account)
-	if !ok || a.name == KeylessName {
+	l, ok := p.Value.(*live)
+	if !ok || l.account.name == KeylessName {
 		return relay.Account{}, false
 	}
+	a := l.account
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return relay.Account{
 		Name: a.name, Up: a.up.Load(), Down: a.down.Load(),
 		Quota: a.quota.Load(), Expires: a.expires,
 	}, true
+}
+
+// reportsPerSession is how many reports one session's client may send.
+const reportsPerSession = 3
+
+// reporter returns who sent a report in a session, and the address it
+// came from; false for a session that has sent its reports already.
+func (b *book) reporter(p *session.Pass) (user string, from netip.Addr, ok bool) {
+	l, isLive := p.Value.(*live)
+	if !isLive {
+		return "", netip.Addr{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if l.reports >= reportsPerSession {
+		return "", netip.Addr{}, false
+	}
+	l.reports++
+	if l.account.name != KeylessName {
+		user = l.account.name
+	}
+	for w := range l.ways {
+		if ap, err := netip.ParseAddrPort(w.From); err == nil {
+			return user, ap.Addr(), true
+		}
+	}
+	return user, netip.Addr{}, true
 }
 
 // state is what the state file holds.

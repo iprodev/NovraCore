@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/iprodev/novracore/certs"
+	"github.com/iprodev/novracore/internal/geo"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
@@ -61,6 +62,12 @@ type Server struct {
 	version string
 	since   time.Time
 	sampler sampler
+
+	// reports are what clients told of how their ways did; countriesOf
+	// tells where they came from.
+	reports       reports
+	countriesOnce sync.Once
+	countriesOf   *geo.Countries
 }
 
 // SetVersion tells the server the version of the program it is, which its
@@ -95,6 +102,9 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	}
 	s.certs = map[string]*certificate{}
 	s.file, s.started = f, f
+	if err := s.reports.load(s.reportsPath()); err != nil {
+		s.log.Warn("the reports kept could not be read", "err", err)
+	}
 	if s.exit, err = s.exitFor(f); err != nil {
 		return nil, err
 	}
@@ -121,7 +131,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.log), nil
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
@@ -329,6 +339,9 @@ func (s *Server) Run(ctx context.Context) error {
 				if err := s.book.save(state); err != nil {
 					s.log.Warn("what users have used could not be written", "file", state, "err", err)
 				}
+				if err := s.reports.save(s.reportsPath()); err != nil {
+					s.log.Warn("the reports could not be written", "err", err)
+				}
 			}
 		}
 	})
@@ -354,6 +367,9 @@ func (s *Server) Run(ctx context.Context) error {
 	s.book.changed.Store(true)
 	if err := s.book.save(state); err != nil {
 		all = append(all, fmt.Errorf("state: %w", err))
+	}
+	if err := s.reports.save(s.reportsPath()); err != nil {
+		s.log.Warn("the reports could not be written", "err", err)
 	}
 	return errors.Join(all...)
 }

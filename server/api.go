@@ -164,6 +164,7 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("PATCH /api/users/{name}", s.apiChangeUser)
 	mux.HandleFunc("DELETE /api/users/{name}", s.apiDeleteUser)
 	mux.HandleFunc("GET /api/users/{name}/link", s.apiLink)
+	mux.HandleFunc("GET /api/reports", s.apiReports)
 	mux.HandleFunc("GET /api/system", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.System(), nil)
 	})

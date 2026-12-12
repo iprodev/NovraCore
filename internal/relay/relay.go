@@ -20,6 +20,11 @@
 //     connection that failed is not taken for one that ended (FramedConn);
 //   - CmdAccount (4): no connection, but the user's own account (Account),
 //     as JSON with its length in front; the address is not used.
+//   - CmdReport (5): no connection: the client tells the server how its
+//     ways did when it connected (Report), as JSON with its length in
+//     front, after the request and before the reply; the address is not
+//     used. A server that does not keep them answers "command not
+//     supported", and the client tells it no more.
 //
 // A server older than CmdFramed answers it with "command not supported",
 // and the client asks again with CmdConnect.
@@ -52,6 +57,8 @@ const (
 	CmdFramed  = 3
 	// CmdAccount asks for the user's own account.
 	CmdAccount = 4
+	// CmdReport tells the server how the client's ways did.
+	CmdReport = 5
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -78,7 +85,7 @@ func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
 	if hdr[0] != Version {
 		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
 	}
-	if hdr[1] < CmdConnect || hdr[1] > CmdAccount {
+	if hdr[1] < CmdConnect || hdr[1] > CmdReport {
 		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
 	}
 	dst, err = transport.ReadAddress(r)
@@ -200,6 +207,91 @@ func writeAccount(w io.Writer, a Account) error {
 	return err
 }
 
+// Report is what a client tells its server of how its ways did when it
+// connected: which it tried, which connected and how soon, and why the
+// others did not. It says nothing of where the client is: the server may
+// tell the country from the address the client came from, and keeps
+// neither the address nor anything else of it.
+type Report struct {
+	// Engine is the version of the client's engine; OS, the system it
+	// runs on ("android", "windows", …).
+	Engine string `json:"engine,omitempty"`
+	OS     string `json:"os,omitempty"`
+	// Operator is the mobile network the client is on, by its country
+	// and network codes ("432-11"); "" on any other network.
+	Operator string `json:"operator,omitempty"`
+	// Tries are the ways tried, in the order they ended.
+	Tries []Try `json:"tries"`
+}
+
+// Try is one way a client tried.
+type Try struct {
+	// Way is its kind, as the server names its ways in: "tls",
+	// "reality", "xhttp", "cdn", "quic", "ssh" or "dns". Form is how a
+	// TLS ClientHello was sent ("whole", "pieces"), where the way says.
+	Way  string `json:"way"`
+	Form string `json:"form,omitempty"`
+	// Port is the port it was reached on.
+	Port int `json:"port,omitempty"`
+	// OK says it connected and carried, in MS milliseconds.
+	OK bool `json:"ok,omitempty"`
+	MS int  `json:"ms,omitempty"`
+	// Why is why it did not, in a word: "timeout", "refused", "reset",
+	// "tls", "dns", "no_traffic", "account" or "other".
+	Why string `json:"why,omitempty"`
+}
+
+// maxReport bounds a report's JSON, and maxTries its tries.
+const (
+	maxReport = 8192
+	maxTries  = 32
+)
+
+// SendReport runs the client side of the protocol on a fresh stream,
+// telling the server how the client's ways did. A server that does not
+// keep reports answers "command not supported" (*transport.DialError).
+func SendReport(stream io.ReadWriter, r Report) error {
+	if len(r.Tries) > maxTries {
+		r.Tries = r.Tries[len(r.Tries)-maxTries:]
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxReport {
+		return fmt.Errorf("relay: a report of %d bytes", len(b))
+	}
+	req := transport.AppendAddress([]byte{Version, CmdReport}, noAddress)
+	req = append(req, byte(len(b)>>8), byte(len(b)))
+	if _, err := stream.Write(append(req, b...)); err != nil {
+		return err
+	}
+	return ReadReply(stream)
+}
+
+func readReport(r io.Reader) (Report, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return Report{}, err
+	}
+	n := int(hdr[0])<<8 | int(hdr[1])
+	if n > maxReport {
+		return Report{}, fmt.Errorf("relay: a report of %d bytes", n)
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return Report{}, err
+	}
+	var rep Report
+	if err := json.Unmarshal(b, &rep); err != nil {
+		return Report{}, fmt.Errorf("relay: report: %w", err)
+	}
+	if len(rep.Tries) > maxTries {
+		rep.Tries = rep.Tries[:maxTries]
+	}
+	return rep, nil
+}
+
 // Policy limits where a relay connects.
 type Policy struct {
 	// AllowPrivate permits loopback, private, link-local and similar
@@ -241,6 +333,9 @@ type Server struct {
 	// is; false when there is none to tell (a client without a key).
 	// Unset, account requests are answered "command not supported".
 	Account func(ctx context.Context) (Account, bool)
+	// Report, if set, is told each report a client sends; unset, they
+	// are answered "command not supported".
+	Report func(ctx context.Context, r Report)
 	// Route, if set, decides where each destination is reached from:
 	// the server's own network, a proxy, or nowhere.
 	Route  Router
@@ -304,6 +399,23 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		if err := WriteReply(stream, transport.DialOK); err == nil {
 			writeAccount(stream, a)
 		}
+		return
+	}
+	if command == CmdReport {
+		if s.Report == nil {
+			WriteReply(stream, transport.DialCommandNotSupported)
+			return
+		}
+		stream.SetReadDeadline(time.Now().Add(requestTimeout))
+		rep, err := readReport(stream)
+		stream.SetReadDeadline(time.Time{})
+		if err != nil {
+			WriteReply(stream, transport.DialGeneralFailure)
+			log.Debug("a report could not be read", "err", err)
+			return
+		}
+		s.Report(ctx, rep)
+		WriteReply(stream, transport.DialOK)
 		return
 	}
 	if command == CmdPacket {

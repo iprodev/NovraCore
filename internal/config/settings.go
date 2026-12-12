@@ -52,6 +52,11 @@ type Settings struct {
 	Ways WaysSettings `json:"ways,omitzero"`
 	// Experimental is what is being tried out, each off unless set.
 	Experimental ExperimentalSettings `json:"experimental,omitzero"`
+	// NoReport keeps the engine from telling a Novra server how its ways
+	// did each time it connects: which were tried, which connected and
+	// how soon, why the others did not, and the mobile network it was
+	// on. Nothing else is told, the device's address included.
+	NoReport bool `json:"no_report,omitempty"`
 }
 
 // DNSTunnelSettings shape every chain over DNS.

@@ -183,3 +183,70 @@ func TestARefusedUserIsNotTriedAgain(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// Once connected, the engine tells the server how the ways did, unless it
+// is told not to.
+func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) }))
+			defer origin.Close()
+			hemn, _ := server.NewUser("hemn")
+			s := startUsersServer(t, ctx, hemn)
+			link, err := s.UserLink("hemn")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := config.DecodeLink(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := engine.New(engine.Config{Registry: builtin.Registry(), Network: func() string { return "mobile 432-35" }})
+			ectx, stop := context.WithCancel(ctx)
+			stopped := make(chan struct{})
+			go func() { eng.Run(ectx); close(stopped) }()
+			defer func() { stop(); <-stopped }()
+
+			settings := config.DefaultSettings()
+			settings.SOCKS5.Listen = "127.0.0.1:0"
+			settings.Health.Targets = []string{strings.TrimPrefix(origin.URL, "http://")}
+			settings.Discovery.Enabled = false
+			settings.NoReport = off
+			if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for eng.Status().State != engine.StateConnected {
+				if st := eng.Status(); st.State == engine.StateFailed || ctx.Err() != nil {
+					t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			var got []server.Report
+			for range 100 {
+				if got = s.Reports(time.Time{}); len(got) > 0 {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if off {
+				if len(got) != 0 {
+					t.Errorf("reports sent when told not to: %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("%d reports", len(got))
+			}
+			r := got[0]
+			if r.User != "hemn" || r.Operator != "432-35" || r.Engine == "" || len(r.Tries) == 0 {
+				t.Fatalf("the report: %+v", r)
+			}
+			ok := r.Tries[len(r.Tries)-1]
+			if ok.Way != "tls" || ok.Form != "whole" || !ok.OK || ok.Port == 0 {
+				t.Errorf("the way that connected: %+v", ok)
+			}
+		})
+	}
+}

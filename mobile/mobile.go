@@ -30,6 +30,7 @@ import (
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/platform"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/transport"
@@ -108,7 +109,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	}
 	// What the engine logs goes to the app's own log as well, where a
 	// developer's tools show it.
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	log := slog.New(redact.NewHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	// The device's name, the same from run to run, for a server that
 	// counts a user's devices.
 	if device, err := st.Device(); err == nil {

@@ -190,7 +190,7 @@ func (e *Engine) buildAlone(ctx context.Context, c config.Chain, targets []strin
 	}
 	if err := e.probe(ctx, ch, targets); err != nil {
 		ch.Close()
-		return nil, fmt.Errorf("%s is up and carries nothing: %w", ch.String(), err)
+		return nil, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}
 	return ch, nil
 }

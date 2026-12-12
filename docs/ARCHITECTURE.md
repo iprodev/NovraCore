@@ -742,6 +742,11 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   - Command 4 asks for the user's own account (§8.5) instead of a
     connection; it names a placeholder address (`0.0.0.0:1`), and the reply
     is followed by the account as JSON with a two-byte length in front.
+  - Command 5 tells the server how the client's ways did when it connected
+    (§8.5): the request, with the placeholder address, is followed by the
+    report as JSON with a two-byte length in front, and the reply says it
+    was taken. A server older than it answers "command not supported", and
+    the client tells it nothing more.
 - A raw stream cannot say "nothing more from here" and stay open for the
   answer: smux ends a stream in both directions at once. Where a connection
   is carried raw (command 1, or the `socks5` exit) and the application has
@@ -1028,6 +1033,19 @@ for none), a date their access ends (none for never), and can be turned off.
   answers with the user's own account: name, bytes used, quota, end date.
   The engine asks for it once connected and every few minutes after, and
   puts it in its status, so the app shows what is left.
+- **Reports.** Once connected, the engine tells the server, with command
+  `5`, how that server's ways did: each way it tried (its kind, its TLS
+  form, its port), which connected and in how many milliseconds, and why
+  the others did not, in a word (`timeout`, `refused`, `reset`, `tls`,
+  `dns`, `no_traffic`, `account`, `other`), never the error's text; with
+  the engine's version, the system, and the mobile network by its codes
+  (`432-11`) when the device is on one. The setting `no_report` turns it
+  off; the app has a switch for it, on at first. The server keeps the
+  last 5,000, three at most from one session, in `reports.json` beside its
+  state file, each with the time, the user and the country the client came
+  from, told by the geoip list; the address it came from is not kept. The
+  management API serves them (`GET /api/reports?since=`), and NovraPanel
+  gathers them from its servers to show which ways work where.
 
 **The server's configuration** is one JSON file,
 `/etc/novra-server/config.json`, readable by its owner alone:
@@ -1133,8 +1151,11 @@ Noise channel:
   A way whose ping goes unanswered for four round trips, at least 1.5 s,
   while another answers, is passed over: what it had under way goes on the
   others, and it carries again when it answers. The client gives a way up
-  after 25 s without a word, the server after 70 s. smux's own keep-alive
-  is off for these sessions.
+  after 25 s without a word, the server after 70 s; the client sooner, once
+  a ping has gone unanswered and nothing at all has been heard on the way
+  for 8 s (or eight round trips, if longer), as where the network it was on
+  is gone and nothing says so. A way that is slow and carries goes on, since
+  what it carries is heard. smux's own keep-alive is off for these sessions.
 - **Standby** (the default): a session's bytes go on its best way, the first
   one, or the quickest of those that answer when it is passed over or lost;
   the others are kept up by pings and take over at once. **Split**: they go
@@ -1149,7 +1170,10 @@ Noise channel:
   it is lost (the network changed, a middlebox reset the connection). When
   that fails, the stage tells the engine (`transport.Troubler`), which
   probes now instead of at its next look; and if the session has no way at
-  all, new streams fail at once (`errNoWay`) while the open ones wait. The
+  all, a new stream waits for one, for as long as the session has been
+  without a way less than 8 s, and then fails (`errNoWay`), while the open
+  ones wait on: what is opened while a way is made again, as when the phone
+  moves from Wi-Fi to mobile data, is not seen to fail. The
   chains raced in a round add their ways too, and those not chosen take
   theirs back. A lost path makes the engine give the chain up; the session
   of a chain it had chosen (`transport.Inheritor`) does not end with the
@@ -1925,8 +1949,12 @@ Novra is licensed under **AGPL-3.0-or-later**.
 - **Go:** version pinned in `go.mod`; `gofmt` and `go vet` clean; no `panic`
   outside programming errors; errors wrapped with `%w` and matched with
   `errors.Is/As`; sentinel errors per package.
-- **Logging:** `log/slog`, structured, with a `component` attribute. Addresses
-  and domains are redacted unless debug logging is switched on by the user.
+- **Logging:** `log/slog`, structured, with a `component` attribute. Every
+  log the engine and the programs write goes through `internal/redact`:
+  addresses and names are replaced by a tag (`ip-3f2a`, `host-9c01`), the
+  same within one run, so that a log can be shared and still be followed;
+  ports stay, and so do the device's own loopback addresses and `0.0.0.0`.
+  Nothing turns it off, debug logging included.
 - **Concurrency:** every goroutine is started by an owner that cancels it via
   context and waits for it before returning.
 - **Testing:** table-driven unit tests; fuzz tests for every codec; an
@@ -1945,7 +1973,9 @@ Novra is licensed under **AGPL-3.0-or-later**.
 
 ## 18. Security and privacy
 
-- No telemetry, no analytics, no remote configuration. The routing lists are
+- No telemetry, no analytics, no remote configuration. The one thing a
+  client tells beyond what it carries is the report of how a Novra server's
+  own ways did, to that server alone, and it can be turned off (§8.5). The routing lists are
   part of the binary or files of the user's; none is fetched.
 - Profiles and keys are stored with owner-only permissions.
 - Threat model: an on-path censor with DPI, active probing, resolver
@@ -1957,7 +1987,9 @@ Novra is licensed under **AGPL-3.0-or-later**.
   a known user's gets no answer, over DNS, and the decoy, over TLS.
 - What a server operator learns: which user's key opened each session, and
   how much each user moved; not what was inside, beyond where the relay was
-  asked to connect.
+  asked to connect. With reports on (§8.5), also how the server's ways did
+  for each user, from which country and on which mobile network; not the
+  address.
 - Resolvers are reached by IP address only; the system resolver is never asked
   (§6.2). Encrypted resolvers must present a certificate that verifies.
 - What a resolver sees is the tunnel zone and opaque names under it. The

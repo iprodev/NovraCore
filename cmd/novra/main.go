@@ -25,6 +25,7 @@ import (
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/platform"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/service"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/store"
@@ -274,7 +275,7 @@ func connect(ctx context.Context, args []string, stdin io.Reader, stderr io.Writ
 	if *verbose {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	log := slog.New(redact.NewHandler(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level})))
 
 	// The store gives the settings and the memory of which chain
 	// connects where, and takes a profile's ID for the profile. A link

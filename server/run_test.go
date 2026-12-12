@@ -654,3 +654,46 @@ func TestAnAPIWhoseAddressIsTaken(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+type reporter interface {
+	Report(context.Context, relay.Report) error
+}
+
+// A client's report is kept with its user and without its address, and
+// a session may send only a few.
+func TestReports(t *testing.T) {
+	ts := startServer(t, nil)
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := connect(t, link, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	sent := relay.Report{Engine: "v0.40.0", OS: "android", Operator: "432-35", Tries: []relay.Try{
+		{Way: "tls", Form: "whole", Port: 443, OK: true, MS: 420},
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for range reportsPerSession + 2 {
+		if err := ch.Stages()[0].(reporter).Report(ctx, sent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got struct{ Reports []Report }
+	if _, err := ts.call("GET", "/api/reports", nil, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Reports) != reportsPerSession {
+		t.Fatalf("%d reports kept", len(got.Reports))
+	}
+	r := got.Reports[0]
+	if r.User != "alice" || r.Country != "" || r.Time.IsZero() || r.Operator != "432-35" || len(r.Tries) != 1 || !r.Tries[0].OK {
+		t.Errorf("report: %+v", r)
+	}
+	if _, err := ts.call("GET", "/api/reports?since="+r.Time.Add(time.Second).Format(time.RFC3339), nil, &got); err != nil || len(got.Reports) != 0 {
+		t.Errorf("since: %d, %v", len(got.Reports), err)
+	}
+}

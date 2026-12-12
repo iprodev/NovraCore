@@ -17,6 +17,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
@@ -262,6 +263,9 @@ type event struct {
 	refusal string
 	net     string       // with EventValidated: the network it was built on
 	of      *chain.Chain // with EventPathLost: the chain that was lost
+	// report, with EventValidated, is how the ways of its server did,
+	// for it to be told; nil for a chain that is not a Novra server's.
+	report *relay.Report
 }
 
 // New returns an engine. It does nothing until Run is called.
@@ -297,7 +301,8 @@ func New(cfg Config) *Engine {
 			return warp.MASQUECandidates(masqueCandidates)
 		},
 	}
-	e.log = slog.New(tee{cfg.Logger.Handler(), e.hub.handler()})
+	// What the engine logs, wherever it goes, names no address.
+	e.log = slog.New(redact.NewHandler(tee{cfg.Logger.Handler(), e.hub.handler()}))
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
 	return e
 }
@@ -681,6 +686,13 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 				e.log.Info("connected", attrs...)
 				e.monitorFor(s)
+				if ev.report != nil && !s.settings.NoReport {
+					s.work.Add(1)
+					go func() {
+						defer s.work.Done()
+						e.sendReport(s.ctx, ev.chain, ev.report)
+					}()
+				}
 
 			case EventPathLost:
 				if state != StateConnected || ev.of != s.chain {
@@ -863,8 +875,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	// connecting is over, whichever way.
 	ahead, stopAhead := context.WithCancel(ctx)
 	defer stopAhead()
+	var done tried
 	try := func(ctx context.Context, i int) (*chain.Chain, error) {
 		e.log.Debug("trying a chain", "chain", i)
+		start := time.Now()
 		e.attempting(s, i, 1)
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
@@ -886,10 +900,13 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		if err == nil {
 			if err = e.probe(ctx, ch, s.settings.Health.Targets); err != nil {
-				err = fmt.Errorf("%s is up and carries nothing: %w", ch.String(), err)
+				err = fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 				ch.Close()
 				ch = nil
 			}
+		}
+		if err == nil || ctx.Err() == nil {
+			done.add(attempt{index: i, took: time.Since(start), err: err})
 		}
 		switch {
 		case err == nil:
@@ -944,7 +961,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			e.keepPins(s.profile.ID, r.Chain)
 			inherit(ctx, r.Chain)
-			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
+			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network,
+				report: done.report(s.profile.Chains, r.Index, network)}
 		}
 		errs := make([]error, len(r.Failures))
 		for k, f := range r.Failures {

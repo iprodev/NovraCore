@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -532,4 +533,84 @@ func TestSessionEnds(t *testing.T) {
 	keep.Close()
 	next.Close()
 	emptied("after the engine stopped")
+}
+
+// A stream opened while the session's only way is being made again
+// waits for it, and goes; one opened when it has been gone for longer
+// than wayWait fails, so that it is seen.
+func TestNewStreamWaitsForTheWay(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
+	first, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+
+	w.setShut(true) // the way is cut, and cannot be made again for now
+	deadline := time.Now().Add(5 * time.Second)
+	for tn.current().d.waylessFor() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the session did not lose its way")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	go func() {
+		time.Sleep(700 * time.Millisecond)
+		w.setShut(false)
+	}()
+	start := time.Now()
+	again, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatalf("a stream opened while the way came back: %v", err)
+	}
+	defer again.Close()
+	if d := time.Since(start); d < 500*time.Millisecond {
+		t.Errorf("it did not wait for the way: %v", d)
+	}
+	transfer(t, again, 64<<10, 0, nil)
+
+	saved := wayWait
+	wayWait = 300 * time.Millisecond
+	defer func() { wayWait = saved }()
+	w.setShut(true)
+	for tn.current().d.waylessFor() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	start = time.Now()
+	if _, err := tn.OpenStream(context.Background()); !errors.Is(err, errNoWay) {
+		t.Fatalf("a stream with no way for longer than wayWait: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("it waited %v", d)
+	}
+}
+
+// A way the network has gone from (it drops everything without a word)
+// is given up once a ping goes unanswered for quietDead, not deadAfter.
+func TestQuietWayIsGivenUp(t *testing.T) {
+	saved := clientDurable
+	clientDurable.pingEvery, clientDurable.quietDead = 200*time.Millisecond, 500*time.Millisecond
+	defer func() { clientDurable = saved }()
+
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	w.silent.Store(true)
+	start := time.Now()
+	for tn.current().d.waylessFor() == 0 {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("a silent way was not given up in 10 s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("a silent way was given up after %v", d)
+	}
 }
