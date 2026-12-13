@@ -134,7 +134,16 @@ func (h *hub) publishState(status Status) {
 // handler returns a log handler that publishes every record of level at
 // least level as an update.
 func (h *hub) handler(level slog.Leveler) slog.Handler {
-	return slog.NewJSONHandler(logWriter{h}, &slog.HandlerOptions{Level: level})
+	return slog.NewJSONHandler(logWriter{h}, &slog.HandlerOptions{Level: level, ReplaceAttr: readable})
+}
+
+// readable writes a duration as people read it ("8.8s"), not as a count
+// of nanoseconds.
+func readable(_ []string, a slog.Attr) slog.Attr {
+	if a.Value.Kind() == slog.KindDuration {
+		return slog.String(a.Key, a.Value.Duration().String())
+	}
+	return a
 }
 
 // leveled is a log handler that lets through only records of level at

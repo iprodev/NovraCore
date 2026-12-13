@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -40,6 +41,30 @@ type Env struct {
 	// carries arrives in order, so a stream on a connection that carries
 	// a download waits behind it. 0 or 1: one.
 	Lanes int
+	// Ways, if set, is told by the stages that carry a session over a
+	// way of their own of each such way they make and lose: for the
+	// engine to tell ways that hold from those a network lets be made
+	// and then stops.
+	Ways func(WayNews)
+}
+
+// YoungFor is how long a stage's way to its server is young after it is
+// made: one lost sooner did not hold.
+const YoungFor = 20 * time.Second
+
+// WayNews is what a stage tells Env.Ways of one of its ways to its server.
+type WayNews struct {
+	// Lost is false when the way was made, true when it was lost.
+	Lost bool
+	// Addr is the address the way reached; zero where the stage cannot
+	// tell (through a CDN, for one).
+	Addr netip.Addr
+	// Lane is the way's lane (Env.Lanes).
+	Lane int
+	// Of a way lost: how long it lived, what it carried, and why.
+	Lived   time.Duration
+	Carried uint64
+	Err     error
 }
 
 // Renewal is when a stage that carries a session that can move, over a

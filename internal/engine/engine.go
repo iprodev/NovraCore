@@ -130,6 +130,11 @@ type Status struct {
 	Trying []string `json:"trying,omitempty"`
 	// Error is why the engine failed, or why it is reconnecting.
 	Error string `json:"error,omitempty"`
+	// Steadiness says whether the ways hold on this network: "moved",
+	// the ways to an address of the server were lost seconds after they
+	// were made, and others carry the session; "unsteady", they were and
+	// no other way carries it. "" while nothing is known amiss.
+	Steadiness string `json:"steadiness,omitempty"`
 	// Refusal, when the engine failed because the server turned the
 	// user away on every way, says why: "expired", "used_up",
 	// "disabled" or "too_many_devices". The engine does not try again on
@@ -195,6 +200,8 @@ type Engine struct {
 	cfg Config
 	log *slog.Logger
 	hub *hub
+	// steady is what is known of the ways that hold, by network.
+	steady steady
 	// logLevel is the least a line must weigh to reach the app, and
 	// logGate to be logged anywhere (SetLogLevel).
 	logLevel, logGate slog.LevelVar
@@ -481,6 +488,8 @@ type session struct {
 	lost  map[int]time.Time
 	// network is the network the chain in use was built on.
 	network string
+	// waysPoke wakes keepWays: a way's address came to rest.
+	waysPoke chan struct{}
 
 	listener net.Listener
 	// httpListener is the HTTP proxy's, if there is one.
@@ -587,7 +596,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if err := apply(ev, func(st *Status) {
 					st.Profile, st.Name = c.connect.profile.ID, c.connect.profile.Name
 					st.Chain, st.Error, st.SOCKS5, st.HTTP, st.TUN, st.Network, st.Trying = "", "", "", "", "", "", nil
-					st.Refusal, st.Account = "", nil
+					st.Refusal, st.Account, st.Steadiness = "", nil, ""
 				}); err != nil {
 					c.reply <- err
 					continue
@@ -603,7 +612,7 @@ func (e *Engine) Run(ctx context.Context) {
 				gen++
 				e.out.reset()
 				e.routes.reset()
-				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router}
+				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1)}
 				e.mu.Lock()
 				e.current, e.status.Trying = gen, nil
 				e.mu.Unlock()
@@ -782,7 +791,7 @@ func (e *Engine) Run(ctx context.Context) {
 				}()
 				e.log.Error("not connected", "err", ev.err)
 				apply(EventFailed, func(st *Status) {
-					st.Chain, st.SOCKS5, st.HTTP, st.TUN, st.Error, st.Refusal = "", "", "", "", ev.err.Error(), ev.refusal
+					st.Chain, st.SOCKS5, st.HTTP, st.TUN, st.Error, st.Refusal, st.Steadiness = "", "", "", "", ev.err.Error(), ev.refusal, ""
 				})
 
 			case EventStopped:
@@ -792,7 +801,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s = nil
 				apply(EventStopped, func(st *Status) {
 					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.HTTP, st.TUN, st.Network = "", "", "", "", "", "", "", ""
-					st.Refusal, st.Account = "", nil
+					st.Refusal, st.Account, st.Steadiness = "", nil, ""
 				})
 				for _, w := range waiting {
 					w <- nil
@@ -1003,7 +1012,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		var ch *chain.Chain
 		if err == nil {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
+			cenv := env
+			cenv.Ways = e.wayNews(s, s.profile.Chains[i])
+			ch, err = chain.Build(bctx, e.cfg.Registry, cenv, c)
 			cancel()
 			if err == nil {
 				e.noteDNS(s, i, c, ch, network)
@@ -1057,9 +1068,25 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// The ways over DNS are tried last, after the others, even
 		// those lost lately: they carry little.
 		tries := config.DNSLast(s.profile.Chains, e.lastTheLost(s, orderWith(s.profile.Chains, remembered, e.hintsFor(s.profile.Chains, network))))
-		r, ok := e.race(ctx, s, tries, holds, try)
+		// The ways that did not hold on this network lately only once
+		// the others failed: raced beside them, they would connect
+		// first, and be lost again seconds later.
+		first, later := e.steady.split(network, s.profile.Chains, tries, time.Now())
+		if len(first) == 0 {
+			first, later = later, nil
+		}
+		r, ok := e.race(ctx, s, first, holds, try)
 		if !ok {
 			return event{kind: EventStopped}
+		}
+		if r.Chain == nil && len(later) > 0 {
+			e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
+			again, ok := e.race(ctx, s, later, holds, try)
+			if !ok {
+				return event{kind: EventStopped}
+			}
+			again.Failures = append(r.Failures, again.Failures...)
+			r = again
 		}
 		if r.Chain != nil {
 			if e.cfg.Memory != nil {

@@ -207,6 +207,10 @@ func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 		}
 	}
 	r.dns = tundns.New(cfg)
-	r.dial = tunDialer{routed: &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes}, noIPv6: s.settings.TUN.IPv4Only}
+	looks := &lookups{}
+	for _, c := range cfg.Tunnel {
+		looks.clients = append(looks.clients, c)
+	}
+	r.dial = tunDialer{routed: &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes, lookup: looks.resolve}, noIPv6: s.settings.TUN.IPv4Only}
 	return r, nil
 }

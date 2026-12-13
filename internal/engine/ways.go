@@ -22,16 +22,22 @@ import (
 // standby they keep their ways up and take the session's bytes the moment
 // the chosen way stops; split, the bytes go over all of them. When the
 // chosen chain's own way is down while another's carries the session,
-// that other takes its place. A way over DNS is kept last: it is added
-// after every other, and when the chosen chain is over DNS, any other
-// kept beside it whose way is up takes its place at once.
+// that other takes its place. A way to another address than the chosen
+// one's is kept first: where a network stops the ways to an address, it
+// stops them all. A way over DNS is kept last: it is added after every
+// other, and when the chosen chain is over DNS, any other kept beside it
+// whose way is up takes its place at once. Ways that did not hold on the
+// network lately are not kept, and where the chosen one's do not, the
+// session moves (steady.go).
 
 // How the ways are kept, and how soon things are done about them.
 var (
 	waysEvery    = time.Second      // how often the ways are looked at
 	promoteAfter = 3 * time.Second  // the chosen way down this long: another takes its place
 	extraDown    = 10 * time.Second // another way down this long is let go
-	extraRest    = 30 * time.Second // a way that could not be added is not tried again for this long
+	extraRest    = 30 * time.Second // a way that could not be added is not tried again for this long, twice as long each time after
+	extraRestMax = 10 * time.Minute
+	moveBuild    = 15 * time.Second // the longest a way to move to may take to be built
 )
 
 // errNotShared is why a chain cannot carry the session of another.
@@ -51,12 +57,19 @@ func (e *Engine) keepWays(s *session) {
 	tick := time.NewTicker(waysEvery)
 	defer tick.Stop()
 	var (
-		extras      []*extra
+		extras []*extra
+		// resting are the chains not to be added before a time, and
+		// failed how often each could not be added in a row.
 		resting     = map[int]time.Time{}
+		failed      = map[int]int{}
 		chosenDown  time.Time
 		shown       []string
 		lastPromote time.Time
 	)
+	rest := func(i int, now time.Time) {
+		resting[i] = now.Add(min(extraRest<<min(failed[i], 5), extraRestMax))
+		failed[i]++
+	}
 	letGo := func(x *extra, why string) {
 		e.log.Info("another way no longer carries the session", "chain", x.ch.String(), "why", why)
 		x.ch.Close()
@@ -73,6 +86,7 @@ func (e *Engine) keepWays(s *session) {
 		case <-s.ctx.Done():
 			return
 		case <-tick.C:
+		case <-s.waysPoke:
 		}
 		look := make(chan lookReply, 1)
 		if err := e.send(s.ctx, command{look: look}); err != nil {
@@ -85,6 +99,7 @@ func (e *Engine) keepWays(s *session) {
 			chosenDown = time.Time{}
 			continue
 		}
+		network := e.netNow()
 		chosen := e.out.active()
 		if chosen == nil {
 			continue
@@ -103,17 +118,74 @@ func (e *Engine) keepWays(s *session) {
 			switch {
 			case x.index >= len(at.profile.Chains) || at.profile.Chains[x.index].Peer() != peer:
 				letGo(x, "it reaches another server")
+			case e.steady.shaky(network, at.profile.Chains[x.index], now):
+				letGo(x, "its ways do not hold on this network")
+				resting[x.index] = now.Add(steadyWindow)
 			case standing(x.ch):
 				x.down = time.Time{}
 			case x.down.IsZero():
 				x.down = now
 			case now.Sub(x.down) >= extraDown:
 				letGo(x, "its way is down")
-				resting[x.index] = now
+				rest(x.index, now)
 			}
 		}
 		for len(extras) > want {
 			letGo(extras[len(extras)-1], "fewer ways are asked for")
+		}
+
+		// The chosen chain's ways do not hold on this network: the
+		// session moves to one of another address, or of another kind,
+		// or over DNS, at once, nothing open through the tunnel lost.
+		leave := e.steady.leave(network, at.profile.Chains[at.index], now)
+		var order []int
+		if leave {
+			order = slices.DeleteFunc(e.steady.moveOrder(network, at.profile.Chains, at.index, now), func(i int) bool {
+				t, ok := resting[i]
+				return ok && now.Before(t)
+			})
+		}
+		switch {
+		case leave && len(order) == 0:
+			// Nothing else to go to: said so, and the ways are made
+			// again less and less often.
+			e.setSteadiness(SteadyNot)
+		case !leave && e.steady.rests(network, at.profile.Chains, now):
+			e.setSteadiness(SteadyMoved)
+		case !leave:
+			e.setSteadiness("")
+		}
+		if leave && len(order) > 0 {
+			i := order[0]
+			var x *extra
+			for _, k := range extras {
+				if k.index == i && standing(k.ch) {
+					x = k
+				}
+			}
+			if x == nil {
+				var err error
+				x, err = e.addWayWithin(s, at, i, ways.Kind() == config.WaysSplit, moveBuild)
+				if err != nil {
+					e.log.Info("a way to move to could not be made; the next is tried", "chain", at.profile.Chains[i].Stages(), "err", err)
+					rest(i, now)
+					continue
+				}
+				extras = append(extras, x)
+			}
+			why := "the ways it was on do not hold on this network"
+			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err == nil {
+				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
+				chosenDown, lastPromote = time.Time{}, now
+				delete(failed, i)
+				if e.cfg.Memory != nil {
+					if err := e.cfg.Memory.Remember(at.profile.ID, network, at.profile.Chains[i].Digest()); err != nil {
+						e.log.Debug("the way moved to could not be noted", "err", err)
+					}
+				}
+				e.setSteadiness(SteadyMoved)
+			}
+			continue
 		}
 
 		// A way not over DNS, its way up, takes the place of a chosen
@@ -171,9 +243,10 @@ func (e *Engine) keepWays(s *session) {
 			x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
 			if err != nil {
 				e.log.Info("another way could not carry the session; tried again later", "chain", at.profile.Chains[i].Stages(), "err", err)
-				resting[i] = now
+				rest(i, now)
 				continue
 			}
+			delete(failed, i)
 			e.log.Info("another way carries the session too", "chain", x.ch.String(), "mode", ways.Kind())
 			extras = append(extras, x)
 		}
@@ -196,12 +269,17 @@ func (e *Engine) keepWays(s *session) {
 // are left out; only the chosen way is taken twice.
 func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map[int]time.Time, now time.Time) int {
 	peer := at.profile.Chains[at.index].Peer()
+	network := e.netNow()
 	usable := func(i int) bool {
 		c := at.profile.Chains[i]
 		if c.Off || c.Peer() != peer {
 			return false
 		}
-		if t, ok := resting[i]; ok && now.Sub(t) < extraRest {
+		if t, ok := resting[i]; ok && now.Before(t) {
+			return false
+		}
+		// Ways that did not hold on this network lately are not kept.
+		if e.steady.shaky(network, c, now) || e.steady.resting(network, c, now) {
 			return false
 		}
 		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
@@ -230,6 +308,20 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 			others = append(others, i)
 		}
 	}
+	// A way to another address first: where the network stops the ways
+	// to one address, it stops them all, whatever they speak.
+	here := e.steady.key(at.profile.Chains[at.index])
+	slices.SortStableFunc(others, func(a, b int) int {
+		ea := here != "" && e.steady.key(at.profile.Chains[a]) == here
+		eb := here != "" && e.steady.key(at.profile.Chains[b]) == here
+		switch {
+		case ea == eb:
+			return 0
+		case eb:
+			return -1
+		}
+		return 1
+	})
 	others = config.DNSLast(at.profile.Chains, others)
 	var order []int
 	if ownFirst := mode == config.WaysSplit && !at.profile.Chains[at.index].OverDNS(); ownFirst {
@@ -269,11 +361,16 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 // addWay builds chain i to carry the session too: its session stage finds
 // the session the chosen chain shares and adds its own way to it.
 func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, buildTimeout)
+	return e.addWayWithin(s, at, i, split, buildTimeout)
+}
+
+// addWayWithin is addWay, the chain built within d.
+func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d time.Duration) (*extra, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, d)
 	defer cancel()
 	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount()}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i])}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err

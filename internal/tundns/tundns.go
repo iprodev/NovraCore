@@ -93,7 +93,21 @@ type Resolver struct {
 	mu       sync.Mutex
 	cache    map[key]entry
 	inflight map[key]*call
+	// said is when each name was last said not to be resolved, and how
+	// often since, for the log to say it once a while.
+	said map[string]*saidAt
 }
+
+// saidAt is when a name was said not to be resolved, and how often it
+// was not since.
+type saidAt struct {
+	at    time.Time
+	again int
+}
+
+// sayEvery is how often a name that is not resolved, again and again, is
+// said so in the log.
+const sayEvery = 10 * time.Second
 
 type key struct {
 	name  string
@@ -311,8 +325,35 @@ func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Act
 		}
 		last = err
 	}
-	r.log.Debug("a name was not resolved", "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", last)
+	if again, ok := r.sayOnce(q.key.name+" "+q.key.typ.String()+" "+where, time.Now()); ok {
+		attrs := []any{"name", q.key.name, "type", q.key.typ.String(), "through", where, "err", last}
+		if again > 0 {
+			attrs = append(attrs, "again since", again)
+		}
+		r.log.Debug("a name was not resolved", attrs...)
+	}
 	return nil
+}
+
+// sayOnce reports whether what is said of k is to be logged now, at most
+// once every sayEvery, and how often it was not since the last time.
+func (r *Resolver) sayOnce(k string, now time.Time) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.said == nil || len(r.said) >= 1024 {
+		r.said = map[string]*saidAt{}
+	}
+	s := r.said[k]
+	if s != nil && now.Sub(s.at) < sayEvery {
+		s.again++
+		return 0, false
+	}
+	again := 0
+	if s != nil {
+		again = s.again
+	}
+	r.said[k] = &saidAt{at: now}
+	return again, true
 }
 
 // usable reports whether a response is an answer: the name exists or it

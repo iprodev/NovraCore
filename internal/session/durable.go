@@ -3,7 +3,6 @@
 package session
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -16,6 +15,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // A session that can move (noise.Ways agreed in the handshake) does not
@@ -107,10 +108,13 @@ type durableConfig struct {
 	quietDead time.Duration
 	// linger ends the session after that long without a way.
 	linger time.Duration
-	// sayLosses logs each way lost, and why, where the user reads it
-	// (info); otherwise only when debugging, as a server with many users
-	// would say too much.
-	sayLosses bool
+	// A way is young for youngFor after it is made: one that does not
+	// hold, where a network lets a connection be made and then stops
+	// carrying it, is found out in its first seconds. While young it is
+	// pinged once youngPing has passed without a word, and given up once
+	// a ping is unanswered and nothing has been heard for youngQuiet, or
+	// six round trips if longer. 0: as any other way.
+	youngFor, youngPing, youngQuiet time.Duration
 }
 
 // The client gives a way up sooner than the server, which waits longer
@@ -119,7 +123,7 @@ var (
 	clientDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
-		sayLosses: true,
+		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second,
 	}
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
@@ -137,6 +141,60 @@ var (
 	errReplaced = errors.New("session: ended for a newer one of the same user")
 	errLeft     = errors.New("session: the way was let go")
 )
+
+// YoungFor is how long a way is young after it is made (durableConfig): a
+// way lost sooner did not hold.
+const YoungFor = transport.YoungFor
+
+// WayLoss is the error a way's loss is told with (wayOptions.onLost): why,
+// and how long it lived and what it carried.
+type WayLoss struct {
+	Err     error
+	Lived   time.Duration
+	Carried uint64
+	// Silent is how long nothing had come on it; Left, how many ways of
+	// the session were left.
+	Silent time.Duration
+	Left   int
+}
+
+// attrs are what a log says of the loss: why the way was lost, how long it
+// lived, what it carried and how long it had been silent, which tell a
+// network that stops ways soon after they are made, or once they carry,
+// from one that went away.
+func (l *WayLoss) attrs() []any {
+	return []any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}
+}
+
+func (l *WayLoss) Error() string { return l.Err.Error() }
+func (l *WayLoss) Unwrap() error { return l.Err }
+
+// rttOf is how soon w answered of late; 0 while not known, or once it is
+// gone.
+func (d *durable) rttOf(w *way) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if w == nil || w.gone {
+		return 0
+	}
+	return w.base()
+}
+
+// young reports whether w is young (durableConfig.youngFor).
+func (d *durable) young(w *way, now time.Time) bool {
+	return d.cfg.youngFor > 0 && now.Sub(w.began) < d.cfg.youngFor
+}
+
+// pingAfter is how long w may be silent before it is pinged; 0, never.
+func (d *durable) pingAfter(w *way, now time.Time) time.Duration {
+	if d.cfg.pingEvery <= 0 {
+		return 0
+	}
+	if d.young(w, now) && d.cfg.youngPing > 0 {
+		return min(d.cfg.youngPing, d.cfg.pingEvery)
+	}
+	return d.cfg.pingEvery
+}
 
 // lossOf says, in a few words, why a way was lost.
 func lossOf(err error) string {
@@ -652,17 +710,12 @@ func (d *durable) drop(w *way, err error, lost bool) {
 		return
 	}
 	if lost {
-		level := slog.LevelDebug
-		if d.cfg.sayLosses {
-			level = slog.LevelInfo
-		}
-		// How long it lived, what it carried and how long it had been
-		// silent tell a network that cuts ways soon after they are made,
-		// or once they carry, from one that went away.
-		d.log.Log(context.Background(), level, "a way to the server was lost", "why", lossOf(err),
-			"lived", roundTime(time.Since(w.began)), "carried", w.carried.Load(), "silent for", roundTime(quiet), "ways left", left)
+		loss := &WayLoss{Err: err, Lived: time.Since(w.began), Carried: w.carried.Load(), Silent: quiet, Left: left}
 		if w.onLost != nil {
-			go w.onLost(err)
+			// Whose way it was says it was lost, as the user reads it.
+			go w.onLost(loss)
+		} else {
+			d.log.Debug("a way was lost", loss.attrs()...)
 		}
 	} else if errors.Is(err, errLeft) {
 		d.log.Debug("a way was let go", "ways left", left)
@@ -1095,6 +1148,9 @@ func (d *durable) quietAfter(w *way) time.Duration {
 	if d.cfg.quietDead <= 0 {
 		return 0
 	}
+	if d.young(w, time.Now()) && d.cfg.youngQuiet > 0 {
+		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.rtt)
+	}
 	return max(d.cfg.quietDead, 8*w.rtt)
 }
 
@@ -1182,8 +1238,8 @@ func (d *durable) writeLoop(w *way) {
 					sent = n
 				}
 			}
-			if w.pingAt.IsZero() && (w.lastPing.IsZero() ||
-				(d.cfg.pingEvery > 0 && now.Sub(w.heard) >= d.cfg.pingEvery && now.Sub(w.lastPing) >= d.cfg.pingEvery) ||
+			if every := d.pingAfter(w, now); w.pingAt.IsZero() && (w.lastPing.IsZero() ||
+				(every > 0 && now.Sub(w.heard) >= every && now.Sub(w.lastPing) >= every) ||
 				(w.inflightLen > 0 && now.Sub(w.progress) >= d.probeAfter(w))) {
 				w.pingAt, w.lastPing, w.pingToken = now, now, uint64(now.UnixNano())
 				frame = append(frame, framePing, 0, 8)
@@ -1237,8 +1293,12 @@ func (d *durable) nextWake(w *way) time.Duration {
 	defer d.mu.Unlock()
 	now := time.Now()
 	next := d.cfg.deadAfter - now.Sub(w.heard)
-	if d.cfg.pingEvery > 0 {
-		next = min(next, d.cfg.pingEvery-now.Sub(w.heard), d.cfg.pingEvery-now.Sub(w.lastPing))
+	if every := d.pingAfter(w, now); every > 0 {
+		next = min(next, every-now.Sub(w.heard), every-now.Sub(w.lastPing))
+		if d.young(w, now) {
+			// Its youth ends: pings come less often from then on.
+			next = min(next, max(d.cfg.youngFor-now.Sub(w.began), time.Millisecond))
+		}
 	}
 	if !w.pingAt.IsZero() && !w.stalled {
 		next = min(next, d.stallAfter(w)-now.Sub(w.pingAt))

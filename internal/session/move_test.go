@@ -286,10 +286,16 @@ func TestSessionComesBack(t *testing.T) {
 	if tn.current().d == nil {
 		t.Fatal("the session cannot move")
 	}
+	// Each cut once the way is back: ways lost young, one after the
+	// other, are made again after a pause, longer each time.
 	transfer(t, stream, 8<<20, 4*time.Millisecond, func() {
 		for range 3 {
+			made := w.connections()
 			time.Sleep(200 * time.Millisecond)
 			w.cut()
+			for deadline := time.Now().Add(10 * time.Second); w.connections() == made && time.Now().Before(deadline); {
+				time.Sleep(20 * time.Millisecond)
+			}
 		}
 	})
 	if n := w.connections(); n < 4 {

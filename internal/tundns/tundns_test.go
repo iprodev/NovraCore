@@ -3,8 +3,10 @@
 package tundns
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"strings"
 	"sync"
@@ -353,5 +355,25 @@ func TestNoIPv6(t *testing.T) {
 	}
 	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 8, "example.com", dnsmessage.TypeA, 0), true)); len(addrs) != 1 {
 		t.Errorf("A: %v", addrs)
+	}
+}
+
+// failing is a resolver that never answers.
+type failing struct{}
+
+func (failing) Exchange(context.Context, []byte) ([]byte, time.Duration, error) {
+	return nil, 0, errors.New("no answer from resolver")
+}
+
+// A name not resolved again and again is said so once a while, with how
+// often it was not since.
+func TestNotResolvedSaidOnce(t *testing.T) {
+	var log bytes.Buffer
+	r := New(Config{Tunnel: []Exchanger{failing{}}, Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	for i := range 4 {
+		r.Exchange(context.Background(), query(t, uint16(i), "blocked.example", dnsmessage.TypeA, 1232), true)
+	}
+	if n := strings.Count(log.String(), "a name was not resolved"); n != 1 {
+		t.Errorf("said %d times:\n%s", n, log.String())
 	}
 }

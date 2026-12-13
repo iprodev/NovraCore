@@ -1776,3 +1776,26 @@ func TestLogLevel(t *testing.T) {
 		t.Error("an info line at the default level")
 	}
 }
+
+// TestLogDurations writes a duration in the log the app shows as people
+// read it.
+func TestLogDurations(t *testing.T) {
+	e := running(t, testpeer.NewExits(), nil)
+	sub := e.Subscribe()
+	defer sub.Cancel()
+	e.log.Info("a way lived", "lived", 8800*time.Millisecond)
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case u := <-sub.C:
+			if u.Log != nil && strings.Contains(string(u.Log), "a way lived") {
+				if !strings.Contains(string(u.Log), `"lived":"8.8s"`) {
+					t.Errorf("the duration: %s", u.Log)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("not logged")
+		}
+	}
+}

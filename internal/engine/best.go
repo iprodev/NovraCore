@@ -15,14 +15,19 @@ import (
 
 // The best way. Connecting takes the first of a profile's ways that
 // connects, the one remembered for the network first, so that the
-// connection is up soon. While connected, the engine then measures every
-// way of the profile to a Novra server: how long each takes to be built,
-// from the first packet to the server's welcome, the way in use measured
-// the same way beside them. The fastest is remembered for the network, to
-// be tried first the next time; when it reaches the same server as the way
-// in use and is faster by enough, it takes the session over at once, with
-// nothing that is open through the tunnel lost. A way of another server is
-// taken the next time the connection is made.
+// connection is up soon. While connected, where the way in use is slow
+// (bestSlow), the engine measures the other ways of the profile to a Novra
+// server: how long each takes to be built, from the first packet to the
+// server's welcome, the way in use measured the same way beside them; of
+// the others only one of each kind of way to each address, one after the
+// other, and none that did not hold on this network lately (steady.go). The
+// fastest is remembered for the network, to be tried first the next time;
+// when it reaches the same server as the way in use and is faster by
+// enough, it takes the session over at once, with nothing that is open
+// through the tunnel lost. A way of another server is taken the next time
+// the connection is made. A way that answers soon is not measured against:
+// a device that tries every way of a server, again and again, is one a
+// censor sees.
 //
 // Ways over DNS are not measured against the others: their queries are
 // small, so they are built soon, and they carry little. Where a profile has
@@ -32,13 +37,16 @@ import (
 // server too, though what is open through the tunnel is lost then.
 
 var (
-	bestFirst  = 20 * time.Second // connected this long, the first measuring
-	bestEvery  = 30 * time.Minute // and then
-	bestOffDNS = 2 * time.Minute  // and then, while a way over DNS is in use,
-	bestDNSMax = 8 * time.Minute  // twice as long each time, to this
-	bestLook   = 5 * time.Second  // how often to look whether it is time
-	bestBusy   = time.Minute      // something else measuring: again after this
-	bestBuild  = 15 * time.Second // the longest a way may take
+	bestFirst  = time.Minute            // connected this long, the first look whether the way in use is slow
+	bestSlow   = 400 * time.Millisecond // a way that answers later is slow: the others are measured
+	bestAgain  = 2 * time.Minute        // not slow: looked at again after this
+	bestSpaced = 2 * time.Second        // between two ways measured
+	bestEvery  = 30 * time.Minute       // measured: again after this, at the soonest
+	bestOffDNS = 2 * time.Minute        // and then, while a way over DNS is in use,
+	bestDNSMax = 8 * time.Minute        // twice as long each time, to this
+	bestLook   = 5 * time.Second        // how often to look whether it is time
+	bestBusy   = time.Minute            // something else measuring: again after this
+	bestBuild  = 15 * time.Second       // the longest a way may take
 )
 
 // What came of a look at measuring the ways.
@@ -47,6 +55,7 @@ const (
 	bestNotYet         // not connected, or not for long enough
 	bestBusyNow        // something else measures
 	bestOnDNS          // a way over DNS is still in use, beside others
+	bestNotSlow        // the way in use answers soon: nothing measured
 )
 
 // keepBest measures the ways of the session's profile, now and then, for
@@ -72,6 +81,8 @@ func (e *Engine) keepBest(s *session) {
 		case bestOnDNS:
 			onDNS = min(max(2*onDNS, bestOffDNS), bestDNSMax)
 			wait = onDNS
+		case bestNotSlow:
+			wait = bestAgain
 		default:
 			wait = bestLook
 		}
@@ -95,18 +106,48 @@ func (e *Engine) best(s *session) int {
 	if at.err != nil || at.gen != s.gen || time.Since(at.since) < bestFirst {
 		return bestNotYet
 	}
+	// Measured: the way in use, and of the others one of each kind of
+	// way to each address, leaving out those that did not hold on this
+	// network lately: a device that tries every way of a server, one
+	// after the other, is one a censor sees.
+	network := e.netNow()
+	now := time.Now()
 	var ways, others []int
+	seen := map[string]bool{}
 	for i, c := range at.profile.Chains {
-		if !c.Off && c.Peer() != "" {
-			ways = append(ways, i)
-			if !c.OverDNS() {
-				others = append(others, i)
+		if c.Off || c.Peer() == "" {
+			continue
+		}
+		if i != at.index {
+			if e.steady.resting(network, c, now) || e.steady.shaky(network, c, now) {
+				continue
 			}
+			k := e.steady.key(c) + " " + kindOf(c)
+			if c.OverDNS() {
+				k = c.Digest()
+			}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+		}
+		ways = append(ways, i)
+		if !c.OverDNS() {
+			others = append(others, i)
 		}
 	}
 	// The ways over DNS are left out where there are others; a way over
 	// DNS in use is then given up for any of those that answers.
 	onDNS := at.profile.Chains[at.index].OverDNS() && len(others) > 0
+	if !onDNS {
+		// Measured only where the way in use is slow.
+		rtt := chainRTT(e.out.active())
+		if rtt == 0 || rtt < bestSlow {
+			e.log.Debug("the way in use answers soon: the others are not measured", "rtt", rtt.String())
+			return bestNotSlow
+		}
+		e.log.Info("the way in use is slow: the others are measured", "rtt", rtt.Round(time.Millisecond).String())
+	}
 	if len(others) > 0 {
 		ways = others
 	}
@@ -122,7 +163,14 @@ func (e *Engine) best(s *session) int {
 	var own time.Duration
 	fastest := measured{index: -1}
 	answered := 0
-	for _, i := range ways {
+	for k, i := range ways {
+		if k > 0 {
+			select {
+			case <-time.After(bestSpaced):
+			case <-s.ctx.Done():
+				return bestDone
+			}
+		}
 		took, err := e.measureWay(s.ctx, at.profile.Chains[i])
 		if s.ctx.Err() != nil {
 			return bestDone
@@ -152,7 +200,7 @@ func (e *Engine) best(s *session) int {
 	if fastest.index == at.index || !fasterBy(fastest.took, own) {
 		return bestDone
 	}
-	network := e.Status().Network
+	network = e.Status().Network
 	if e.cfg.Memory != nil {
 		if err := e.cfg.Memory.Remember(at.profile.ID, network, at.profile.Chains[fastest.index].Digest()); err != nil {
 			e.log.Debug("the fastest way could not be noted", "err", err)
@@ -223,7 +271,7 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	defer cancel()
 	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount()}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i])}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
@@ -259,4 +307,19 @@ func (e *Engine) measureWay(ctx context.Context, c config.Chain) (time.Duration,
 	took := time.Since(start)
 	ch.Close()
 	return took, nil
+}
+
+// chainRTT is how soon the way of ch answers, as its stages know it; 0
+// while not known.
+func chainRTT(ch *chain.Chain) time.Duration {
+	if ch == nil {
+		return 0
+	}
+	var rtt time.Duration
+	for _, st := range ch.Stages() {
+		if t, ok := st.(transport.Timed); ok {
+			rtt = max(rtt, t.RTT())
+		}
+	}
+	return rtt
 }

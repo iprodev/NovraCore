@@ -85,8 +85,11 @@ func freePort(t *testing.T) int {
 // moves the session to the faster, with what is open through the tunnel
 // going on, and remembers it for the network.
 func TestTheBestWay(t *testing.T) {
-	defer func(first, look time.Duration) { bestFirst, bestLook = first, look }(bestFirst, bestLook)
-	bestFirst, bestLook = 300*time.Millisecond, 100*time.Millisecond
+	defer func(first, look, slow, again, spaced time.Duration) {
+		bestFirst, bestLook, bestSlow, bestAgain, bestSpaced = first, look, slow, again, spaced
+	}(bestFirst, bestLook, bestSlow, bestAgain, bestSpaced)
+	// The way in use, through its slow road, answers later than this.
+	bestFirst, bestLook, bestSlow, bestAgain, bestSpaced = 300*time.Millisecond, 100*time.Millisecond, 30*time.Millisecond, 100*time.Millisecond, 10*time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 

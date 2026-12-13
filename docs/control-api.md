@@ -117,6 +117,12 @@ engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
 (`mobile 432-11`).
 
+`steadiness` says whether the ways hold on this network: `moved`, the ways
+to an address of the server were lost seconds after they were made, again
+and again, and a way to another address carries the session; `unsteady`,
+they were and nothing else carries it (the engine makes them again less and
+less often). Left out while nothing is known amiss.
+
 `extra` lists the other chains that carry the session beside `chain`, in
 the form of `chain`: with a Novra server, the engine keeps more of its ways
 up beside the one it chose (`settings.ways`), which take over at once in

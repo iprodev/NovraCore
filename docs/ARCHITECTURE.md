@@ -1596,11 +1596,16 @@ the chain would otherwise be tried first every time and be lost again
 every time.
 
 **The best way** (implemented). Connecting takes the first chain that
-connects, so that the connection is up soon. Once it has been up twenty
-seconds, and every thirty minutes after, the engine measures every chain
-of the profile that reaches a Novra server, one at a time: how long each
-takes to be built alone, from the first packet to the server's welcome,
-the chain in use measured the same way beside them. The fastest, where it
+connects, so that the connection is up soon. Where the chain in use is
+slow (it answers in more than 400 ms), looked at a minute after connecting
+and every two minutes after, at most every thirty, the engine measures the
+other chains of the profile that reach a Novra server, one at a time, two
+seconds apart, one of each kind of way to each address, none that did not
+hold on this network lately (below): how long each takes to be built
+alone, from the first packet to the server's welcome, the chain in use
+measured the same way beside them. A chain that answers soon is not
+measured against: a device that tries every way of a server, again and
+again, is one a censor sees. The fastest, where it
 takes at most four fifths of the time of the one in use and 20 ms less, is
 remembered for the network, to be tried first the next time; when it
 reaches the same server, it joins the session and takes it over at once,
@@ -1613,6 +1618,37 @@ then four, then every eight, and the first that answers takes the session
 over: one of the same server joins it, one of another server (or one that
 cannot join it) takes the place of the chain in use, what is open through
 the tunnel lost as when connecting again.
+
+**Ways that hold** (implemented, core v0.49.0). A network may let a way to
+a server be made and stop carrying it a second later, every time: the
+tunnel comes up and carries nothing. Each way says when it was made, and
+when it was lost, how long it lived; a way lost within twenty seconds was
+lost young. A young way is pinged every two seconds of silence and given
+up after three of them with a ping unanswered (eight, later in its life),
+and a lane whose ways are lost young in a row makes the next after a pause,
+1 s, doubling to 30 s. The engine notes, per network, the ways lost young by
+the address they reached (a host's name is learned to be its address) and
+by chain; losses within three seconds are one incident. Two incidents
+within two minutes rest the address on that network for ten minutes,
+twice as long each time after, to two hours: ways to other addresses are
+taken first, and while connected the session moves to one at once, with
+nothing open through the tunnel lost: a way to another address whose ways
+hold (a CDN's), then one of each other kind of way to the address that
+rests, then a way over DNS. The way moved to is remembered for the network.
+Connecting, the ways that did not hold are raced only once all the others
+failed. The ways kept beside the chosen one go to another address first,
+and none that did not hold. Where nothing else is left, the status says the
+ways do not hold (`steadiness`); where the session was moved, it says so.
+Each server's connections are paced besides: twelve at once, then one more
+every three seconds.
+
+**False addresses** (implemented, core v0.49.0). A connection of the
+tunnel device's to an address of the local network, whose application sent
+a name the internet knows (one with a public suffix, which the rules send
+through the tunnel by name), is one to an address a network gave for a
+site it hides, or one an application kept from before the tunnel: the name
+is looked up through the tunnel, and where its address is not on the local
+network, the connection goes through the tunnel by the name.
 
 A typical ladder:
 
