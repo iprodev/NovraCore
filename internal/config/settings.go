@@ -26,6 +26,8 @@ type Settings struct {
 	Schema int `json:"schema"`
 	// SOCKS5 is the proxy applications reach the tunnel through.
 	SOCKS5 SOCKS5Settings `json:"socks5"`
+	// HTTP is an HTTP proxy beside it, off unless asked for.
+	HTTP HTTPSettings `json:"http,omitzero"`
 	// ConnectOnStart is the ID of the profile the service connects when
 	// it starts, and keeps trying to; empty for none.
 	ConnectOnStart string `json:"connect_on_start,omitempty"`
@@ -57,6 +59,18 @@ type Settings struct {
 	// how soon, why the others did not, and the mobile network it was
 	// on. Nothing else is told, the device's address included.
 	NoReport bool `json:"no_report,omitempty"`
+	// Subscriptions is how the pages profiles come from are fetched.
+	Subscriptions SubscriptionSettings `json:"subscriptions,omitzero"`
+}
+
+// SubscriptionSettings are how subscriptions' pages are fetched.
+type SubscriptionSettings struct {
+	// UserAgent is what the engine calls itself to them; "" Novra. Some
+	// pages give what they give by who asks.
+	UserAgent string `json:"user_agent,omitempty"`
+	// OnOpen asks an app to fetch every subscription again when it is
+	// opened; the engine itself does not read it.
+	OnOpen bool `json:"on_open,omitempty"`
 }
 
 // DNSTunnelSettings shape every chain over DNS.
@@ -218,6 +232,16 @@ type TUNSettings struct {
 	// at, through the tunnel, written as in a link: https://1.1.1.1/dns-query,
 	// tls://1.1.1.1 or tcp://1.1.1.1. They are asked in order.
 	DNS []string `json:"dns"`
+	// IPv4Only answers no question for an IPv6 address and refuses IPv6
+	// destinations, so that applications use IPv4: for servers without
+	// IPv6, and applications that do not do well with it. The device
+	// still takes IPv6, so that IPv6 does not go around the tunnel.
+	IPv4Only bool `json:"ipv4_only,omitempty"`
+	// CloseOnSwitch closes the device when another profile is connected
+	// while one is, and opens it again, as disconnecting and connecting
+	// would. By default it stays, so that nothing goes around the tunnel
+	// while the other connects.
+	CloseOnSwitch bool `json:"close_on_switch,omitempty"`
 }
 
 // SOCKS5Settings configure the SOCKS5 proxy.
@@ -229,6 +253,20 @@ type SOCKS5Settings struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 }
+
+// HTTPSettings configure the HTTP proxy the engine offers beside SOCKS5,
+// for devices and programs that know only HTTP proxies.
+type HTTPSettings struct {
+	// Listen is the address it listens on; "" or "off" for none (the
+	// default). An address other devices can reach needs a username and
+	// password.
+	Listen   string `json:"listen,omitempty"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+}
+
+// On reports whether there is an HTTP proxy.
+func (h HTTPSettings) On() bool { return h.Listen != "" && h.Listen != SOCKS5Off }
 
 // HealthSettings configure the check that a chain carries traffic to the
 // internet: a stream opened through it to one of Targets.
@@ -315,6 +353,24 @@ func (s *Settings) Validate() error {
 		}
 		if s.SOCKS5.Username == "" && !loopback(host) {
 			return bad("socks5.listen %s: an address other devices can reach needs a username and a password", s.SOCKS5.Listen)
+		}
+	}
+	if len(s.Subscriptions.UserAgent) > 200 || strings.ContainsAny(s.Subscriptions.UserAgent, "\r\n") {
+		return bad("subscriptions.user_agent: one line of at most 200 bytes")
+	}
+	if s.HTTP.On() {
+		host, _, err := splitHostPort(s.HTTP.Listen)
+		if err != nil {
+			return bad("http.listen: %v", err)
+		}
+		if (s.HTTP.Username == "") != (s.HTTP.Password == "") {
+			return bad("http: a username and a password go together")
+		}
+		if len(s.HTTP.Username) > 255 || len(s.HTTP.Password) > 255 || strings.Contains(s.HTTP.Username, ":") {
+			return bad("http: a username has no colon, and both have at most 255 bytes")
+		}
+		if s.HTTP.Username == "" && !loopback(host) {
+			return bad("http.listen %s: an address other devices can reach needs a username and a password", s.HTTP.Listen)
 		}
 	}
 	if s.ConnectOnStart != "" && !idPattern.MatchString(s.ConnectOnStart) {

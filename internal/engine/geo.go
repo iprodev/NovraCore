@@ -34,6 +34,10 @@ func (e *Engine) Router(c router.Config) (*router.Router, error) {
 // GeoFiles says which list files the routing rules are read with.
 func (e *Engine) GeoFiles() ([]geo.About, error) { return e.geoFiles().About() }
 
+// ForgetGeo takes away the list file of a kind that was downloaded, so
+// that the one built in is read again from the next connection on.
+func (e *Engine) ForgetGeo(k geo.Kind) error { return e.geoFiles().Forget(k) }
+
 // UpdateGeo downloads the list file of a kind from url, or from where the
 // routing section says, or from geo.DefaultURL, and puts it in place of the one
 // read until now. While a chain is up it is downloaded through the tunnel,

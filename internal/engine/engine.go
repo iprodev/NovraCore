@@ -16,6 +16,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
+	"github.com/iprodev/novracore/internal/httpproxy"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"
@@ -139,6 +140,8 @@ type Status struct {
 	Others []OtherStatus `json:"others,omitempty"`
 	// SOCKS5 is the address the proxy listens on.
 	SOCKS5 string `json:"socks5,omitempty"`
+	// HTTP is the address the HTTP proxy listens on, where there is one.
+	HTTP string `json:"http,omitempty"`
 	// TUN is the name of the tunnel device, if there is one.
 	TUN string `json:"tun,omitempty"`
 	// Network is the network the device was on when the chain was
@@ -468,7 +471,9 @@ type session struct {
 	network string
 
 	listener net.Listener
-	chain    *chain.Chain
+	// httpListener is the HTTP proxy's, if there is one.
+	httpListener net.Listener
+	chain        *chain.Chain
 	// router decides what goes through the tunnel; nil when everything
 	// does.
 	router *router.Router
@@ -480,6 +485,8 @@ type session struct {
 	tun *tunnelDevice
 	// others are the chains of the other profiles the rules name.
 	others *others
+	// handedOver is set when another session took the device over.
+	handedOver atomic.Bool
 }
 
 // Run runs the engine until ctx is done, then takes down whatever is up
@@ -558,13 +565,28 @@ func (e *Engine) Run(ctx context.Context) {
 		case c := <-e.commands:
 			switch {
 			case c.connect != nil:
-				if err := apply(EventConnect, func(st *Status) {
+				// Asked while a session is up or coming up, it is a
+				// switch: that session gives way to this one.
+				var before *session
+				ev := EventConnect
+				if s != nil && (state == StateConnecting || state == StateConnected || state == StateReconnecting) {
+					before, ev = s, EventSwitch
+				}
+				if err := apply(ev, func(st *Status) {
 					st.Profile, st.Name = c.connect.profile.ID, c.connect.profile.Name
-					st.Chain, st.Error, st.SOCKS5, st.Network, st.Trying = "", "", "", "", nil
+					st.Chain, st.Error, st.SOCKS5, st.HTTP, st.TUN, st.Network, st.Trying = "", "", "", "", "", "", nil
 					st.Refusal, st.Account = "", nil
 				}); err != nil {
 					c.reply <- err
 					continue
+				}
+				var kept *tunnelDevice
+				if before != nil {
+					kept = e.handOver(before, c.connect.settings)
+					// Its end is told with its own generation, which
+					// is past by then.
+					teardown(before, EventStopped)
+					e.log.Info("switching", "from", before.profile.Name, "to", c.connect.profile.Name, "device_kept", kept != nil)
 				}
 				gen++
 				e.out.reset()
@@ -580,7 +602,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s.work.Add(2)
 				go e.keepWays(s)
 				go e.keepBest(s)
-				if err := e.listen(s); err != nil {
+				if err := e.listen(s, kept); err != nil {
 					s.cancel()
 					s = nil
 					apply(EventFailed, func(st *Status) { st.Error = err.Error() })
@@ -590,6 +612,9 @@ func (e *Engine) Run(ctx context.Context) {
 				e.mu.Lock()
 				if s.listener != nil {
 					e.status.SOCKS5 = s.listener.Addr().String()
+				}
+				if s.httpListener != nil {
+					e.status.HTTP = s.httpListener.Addr().String()
 				}
 				if s.tun != nil {
 					e.status.TUN = s.tun.name
@@ -745,7 +770,7 @@ func (e *Engine) Run(ctx context.Context) {
 				}()
 				e.log.Error("not connected", "err", ev.err)
 				apply(EventFailed, func(st *Status) {
-					st.Chain, st.SOCKS5, st.TUN, st.Error, st.Refusal = "", "", "", ev.err.Error(), ev.refusal
+					st.Chain, st.SOCKS5, st.HTTP, st.TUN, st.Error, st.Refusal = "", "", "", "", ev.err.Error(), ev.refusal
 				})
 
 			case EventStopped:
@@ -754,7 +779,7 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 				s = nil
 				apply(EventStopped, func(st *Status) {
-					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.TUN, st.Network = "", "", "", "", "", "", ""
+					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.HTTP, st.TUN, st.Network = "", "", "", "", "", "", "", ""
 					st.Refusal, st.Account = "", nil
 				})
 				for _, w := range waiting {
@@ -768,30 +793,102 @@ func (e *Engine) Run(ctx context.Context) {
 
 // listen opens the session's ingress and starts serving it. Nothing can
 // be dialled through it until a chain is up.
-func (e *Engine) listen(s *session) error {
+func (e *Engine) listen(s *session, kept *tunnelDevice) error {
 	s.routes = e.routerFor(s)
 	s.others = e.othersFor(s)
 	e.keepGeoFresh(s)
-	if err := e.serveSOCKS5(s); err != nil {
+	fail := func(err error) error {
+		if s.listener != nil {
+			s.listener.Close()
+		}
+		if s.httpListener != nil {
+			s.httpListener.Close()
+		}
+		if kept != nil {
+			kept.close()
+		}
 		return err
+	}
+	if err := e.serveSOCKS5(s); err != nil {
+		return fail(err)
+	}
+	if err := e.serveHTTP(s); err != nil {
+		return fail(err)
 	}
 	if !s.settings.TUN.Enabled {
 		return nil
 	}
-	tun, err := e.openTUN(s)
-	if err != nil {
-		if s.listener != nil {
-			s.listener.Close()
+	tun := kept
+	if kept != nil {
+		// The device of the session before: what comes in is carried
+		// the way this one's rules say from now on.
+		route, err := e.tunRoute(s)
+		if err != nil {
+			return fail(err)
 		}
-		return err
+		kept.reroute(route)
+	} else {
+		var err error
+		if tun, err = e.openTUN(s); err != nil {
+			return fail(err)
+		}
 	}
 	s.tun = tun
-	// The device goes when the session does.
+	// The device goes when the session does, unless another session
+	// took it over.
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
 		<-s.ctx.Done()
-		tun.close()
+		if !s.handedOver.Load() {
+			tun.close()
+		}
+	}()
+	return nil
+}
+
+// handOver ends a session for another that takes its place, and gives
+// the other its tunnel device where the other asks for the same: what
+// applications send meanwhile stays in the device. It returns the device
+// kept, or nil. What is not kept is taken down before it returns, so that
+// the other can listen where it listened.
+func (e *Engine) handOver(old *session, settings config.Settings) *tunnelDevice {
+	var kept *tunnelDevice
+	if old.tun != nil && old.tun.fits(settings.TUN) {
+		kept = old.tun
+		old.handedOver.Store(true)
+	}
+	if old.listener != nil {
+		old.listener.Close()
+	}
+	if old.httpListener != nil {
+		old.httpListener.Close()
+	}
+	if old.tun != nil && kept == nil {
+		old.tun.close()
+	}
+	return kept
+}
+
+// serveHTTP opens the session's HTTP proxy, if the settings ask for one.
+func (e *Engine) serveHTTP(s *session) error {
+	settings := s.settings.HTTP
+	if !settings.On() {
+		return nil
+	}
+	ln, err := net.Listen("tcp", settings.Listen)
+	if err != nil {
+		return fmt.Errorf("the HTTP proxy cannot listen: %w", err)
+	}
+	s.httpListener = ln
+	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes}
+	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http")}
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		if err := proxy.Serve(s.ctx, ln); err != nil {
+			e.log.Error("the HTTP proxy stopped", "err", err)
+		}
 	}()
 	return nil
 }

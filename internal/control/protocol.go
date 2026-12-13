@@ -25,30 +25,37 @@ import (
 
 // The methods.
 const (
-	MethodStatus          = "engine.status"
-	MethodConnect         = "engine.connect"
-	MethodDisconnect      = "engine.disconnect"
-	MethodProfilesList    = "profiles.list"
-	MethodProfilesGet     = "profiles.get"
-	MethodProfilesPut     = "profiles.put"
-	MethodProfilesDelete  = "profiles.delete"
-	MethodProfilesImport  = "profiles.import"
-	MethodSettingsGet     = "settings.get"
-	MethodSettingsPut     = "settings.put"
-	MethodSubscribe       = "events.subscribe"
-	MethodCheck           = "engine.check"
-	MethodProfilesLink    = "profiles.link"
-	MethodWARPRegister    = "warp.register"
-	MethodScanStart       = "scan.start"
-	MethodScanCancel      = "scan.cancel"
-	MethodSpeed           = "engine.speed"
-	MethodFaster          = "engine.faster"
-	MethodResolvers       = "engine.resolvers"
-	MethodRoutingImport   = "routing.import"
-	MethodRoutingCheck    = "routing.check"
-	MethodGeoInfo         = "geo.info"
-	MethodGeoUpdate       = "geo.update"
-	MethodProfilesRefresh = "profiles.refresh"
+	MethodStatus              = "engine.status"
+	MethodConnect             = "engine.connect"
+	MethodDisconnect          = "engine.disconnect"
+	MethodProfilesList        = "profiles.list"
+	MethodProfilesGet         = "profiles.get"
+	MethodProfilesPut         = "profiles.put"
+	MethodProfilesDelete      = "profiles.delete"
+	MethodProfilesImport      = "profiles.import"
+	MethodSettingsGet         = "settings.get"
+	MethodSettingsPut         = "settings.put"
+	MethodSubscribe           = "events.subscribe"
+	MethodCheck               = "engine.check"
+	MethodProfilesLink        = "profiles.link"
+	MethodWARPRegister        = "warp.register"
+	MethodScanStart           = "scan.start"
+	MethodScanCancel          = "scan.cancel"
+	MethodSpeed               = "engine.speed"
+	MethodFaster              = "engine.faster"
+	MethodResolvers           = "engine.resolvers"
+	MethodRoutingImport       = "routing.import"
+	MethodRoutingCheck        = "routing.check"
+	MethodGeoInfo             = "geo.info"
+	MethodGeoUpdate           = "geo.update"
+	MethodProfilesRefresh     = "profiles.refresh"
+	MethodSubscriptionsSet    = "subscriptions.set"
+	MethodSubscriptionsDelete = "subscriptions.delete"
+	MethodProfilesPing        = "profiles.ping"
+	MethodAddress             = "engine.address"
+	MethodGeoReset            = "geo.reset"
+	MethodBackupExport        = "backup.export"
+	MethodBackupImport        = "backup.import"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -151,6 +158,9 @@ type ProfileSummary struct {
 	Off []int `json:"off,omitempty"`
 	// Subscription is where the profile is fetched from again, if it is.
 	Subscription *SubscriptionView `json:"subscription,omitempty"`
+	// Servers are the servers its ways reach (hosts, CDN names, zones),
+	// each once, in order.
+	Servers []string `json:"servers,omitempty"`
 }
 
 // IDParams name a profile.
@@ -185,6 +195,44 @@ type ImportParams struct {
 type ImportResult struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// IDs are the profiles a subscription gave, ID's first: a page may
+	// give several (a panel, one for each of a customer's servers beside
+	// the one with all of them).
+	IDs []string `json:"ids,omitempty"`
+}
+
+// PingParams are the parameters of profiles.ping.
+type PingParams struct {
+	// IDs are the profiles to ping; none, every profile.
+	IDs []string `json:"ids,omitempty"`
+	// URL is the page asked for through each; empty, a page that
+	// answers 204 (engine.DefaultPingURL).
+	URL string `json:"url,omitempty"`
+	// TimeoutMS bounds each profile: 5000 if 0, at most 30000.
+	TimeoutMS int `json:"timeout_ms,omitempty"`
+	// Parallel is how many profiles at once: 4 if 0, at most 16.
+	Parallel int `json:"parallel,omitempty"`
+}
+
+// SubscriptionParams are the parameters of subscriptions.set: how often
+// the page at URL is fetched again by itself.
+type SubscriptionParams struct {
+	URL string `json:"url"`
+	// Hours: 0, as the page asks; -1, never by itself; 1 to 168, every
+	// so many hours. Absent, unchanged.
+	Hours *int `json:"hours,omitempty"`
+	// Name is the user's name for the page's profiles; "" takes it
+	// away, so that the page's own title shows. Absent, unchanged.
+	Name *string `json:"name,omitempty"`
+	// NewURL moves the subscription to another address: the page there
+	// is fetched, and only if it gives profiles are they taken up in the
+	// place of those the old one gave.
+	NewURL string `json:"new_url,omitempty"`
+}
+
+// SubscriptionURLParams name a subscription by its page.
+type SubscriptionURLParams struct {
+	URL string `json:"url"`
 }
 
 // SettingsParams are the parameters of settings.put.
@@ -247,7 +295,13 @@ type GeoInfoResult struct {
 	Sources string `json:"sources"`
 }
 
-// GeoUpdateParams are those of geo.update.
+// GeoResetParams are those of geo.reset.
+type GeoResetParams struct {
+	// Kind is "geosite" or "geoip"; empty for both.
+	Kind string `json:"kind,omitempty"`
+}
+
+// GeoUpdateParams are the parameters of geo.update.
 type GeoUpdateParams struct {
 	// Kind is "geosite" or "geoip"; empty for both.
 	Kind string `json:"kind,omitempty"`

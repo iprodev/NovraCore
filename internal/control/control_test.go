@@ -275,9 +275,16 @@ func TestConnectOverTheAPI(t *testing.T) {
 		t.Errorf("remembered %q", got)
 	}
 
-	// Connected, it cannot be connected; a deleted profile stays up.
-	if err := c.Call(ctx, MethodConnect, ConnectParams{Profile: "warp"}, nil); codeOf(err) != CodeInvalidState {
+	// Connected, connecting again is a switch, which connects anew; a
+	// deleted profile stays up.
+	if err := c.Call(ctx, MethodConnect, ConnectParams{Profile: "warp"}, nil); err != nil {
 		t.Errorf("connecting twice: %v", err)
+	}
+	for status, _ = c.Status(ctx); status.State != engine.StateConnected; status, _ = c.Status(ctx) {
+		if ctx.Err() != nil {
+			t.Fatalf("after the switch: %+v", status)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if err := c.Call(ctx, MethodProfilesDelete, IDParams{ID: "warp"}, nil); err != nil {
 		t.Fatal(err)

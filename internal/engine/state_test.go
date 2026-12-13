@@ -17,7 +17,7 @@ var allStates = []State{
 
 var allEvents = []Event{
 	EventConnect, EventValidated, EventFailed,
-	EventPathLost, EventDisconnect, EventStopped,
+	EventPathLost, EventDisconnect, EventStopped, EventSwitch,
 }
 
 // want mirrors the table in docs/ARCHITECTURE.md, section 10. It is written
@@ -31,15 +31,18 @@ var want = map[State]map[Event]State{
 		EventValidated:  StateConnected,
 		EventFailed:     StateFailed,
 		EventDisconnect: StateDisconnecting,
+		EventSwitch:     StateConnecting,
 	},
 	StateConnected: {
 		EventPathLost:   StateReconnecting,
 		EventDisconnect: StateDisconnecting,
+		EventSwitch:     StateConnecting,
 	},
 	StateReconnecting: {
 		EventValidated:  StateConnected,
 		EventFailed:     StateFailed,
 		EventDisconnect: StateDisconnecting,
+		EventSwitch:     StateConnecting,
 	},
 	StateDisconnecting: {
 		EventStopped: StateIdle,

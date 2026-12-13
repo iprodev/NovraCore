@@ -8,6 +8,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"io"
@@ -18,6 +21,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/iprodev/novracore/internal/builtin"
@@ -63,6 +67,9 @@ func TestWhatTheAppReads(t *testing.T) {
 	defer s.Close()
 
 	answers := map[string]any{}
+	// named are what differs from run to run in answers, and what it is
+	// written as instead.
+	var named []string
 	ask := func(as, method string, params any) {
 		t.Helper()
 		raw := ""
@@ -74,6 +81,7 @@ func TestWhatTheAppReads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", method, err)
 		}
+		out = strings.NewReplacer(named...).Replace(out)
 		answers[as] = steady(t, out)
 	}
 	settings := func() config.Settings {
@@ -156,6 +164,37 @@ func TestWhatTheAppReads(t *testing.T) {
 	changed.Routing.Rules = []router.Rule{{Domain: []string{"domain:office.test"}, Outbound: "office"}}
 	ask("settings.put, back", "settings.put", map[string]any{"settings": changed})
 
+	// A subscription of two servers, as the panel gives it: under the
+	// page's title, with what is left of the account and how often to
+	// fetch it again. Named by the user, and kept in a backup, which is
+	// taken back; then taken away whole.
+	all := testpeer.ExitsProfile("novra-c1", "s1", "s2")
+	all.Name = "Ali"
+	de := testpeer.ExitsProfile("novra-c1-de", "s1")
+	de.Name = "Frankfurt"
+	page := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Subscription-Userinfo", "upload=1073741824; download=3221225472; total=10737418240; expire=1798761600")
+		w.Header().Set("Profile-Update-Interval", "6")
+		w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte("Novra")))
+		for _, p := range []config.Profile{all, de} {
+			link, _ := config.EncodeLink(p)
+			io.WriteString(w, link+"\n")
+		}
+	}))
+	defer page.Close()
+	pin := sha256.Sum256(page.Certificate().Raw)
+	subURL := page.URL + "/sub/token#pin=" + hex.EncodeToString(pin[:])
+	named = []string{subURL, "https://panel.example/sub/token#pin=00"}
+	ask("profiles.import, subscription", "profiles.import", map[string]any{"url": subURL})
+	ask("profiles.list, subscription", "profiles.list", nil)
+	ask("subscriptions.set", "subscriptions.set", map[string]any{"url": subURL, "hours": 12, "name": "Mine"})
+	ask("profiles.list, subscription named", "profiles.list", nil)
+	ask("backup.export", "backup.export", nil)
+	backup := must(s.Call("backup.export", ""))
+	ask("backup.import", "backup.import", map[string]any{"backup": json.RawMessage(backup), "no_settings": true})
+	ask("subscriptions.delete", "subscriptions.delete", map[string]any{"url": subURL})
+	ask("geo.reset", "geo.reset", nil)
+
 	// What going wrong looks like.
 	_, err = s.Call("engine.connect", `{"profile":"missing"}`)
 	if err == nil {
@@ -214,6 +253,9 @@ func TestWhatTheAppReads(t *testing.T) {
 	defer speed.Close()
 	exits.Forward("speed.test:80", speed.Listener.Addr().String())
 	ask("engine.speed", "engine.speed", map[string]any{"url": "http://speed.test"})
+	// Every profile pinged: the one connected through the tunnel, the
+	// other on its own.
+	ask("profiles.ping", "profiles.ping", map[string]any{"ids": []string{"home", "office"}, "url": "http://speed.test/ping", "timeout_ms": 5000})
 	_, err = s.Call("engine.faster", "")
 	if err == nil {
 		t.Fatal("a faster way was looked for for a chain that is not WARP over MASQUE")
@@ -357,6 +399,9 @@ func steady(t *testing.T, text string) any {
 		"up_bps":         1300000,
 		"down_bytes":     4194304,
 		"up_bytes":       1048576,
+		"ms":             120,
+		"made":           "2026-01-02T03:04:05Z",
+		"fetched":        "2026-01-02T03:04:05Z",
 	}
 	var walk func(any)
 	walk = func(v any) {

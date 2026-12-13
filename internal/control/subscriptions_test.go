@@ -5,15 +5,18 @@ package control
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/testpeer"
 )
 
@@ -110,5 +113,202 @@ func TestSubscriptions(t *testing.T) {
 	}
 	if subs := s.store.Subscriptions(); len(subs) != 0 {
 		t.Errorf("the subscriptions left: %+v", subs)
+	}
+}
+
+// A page that gives several links: each a profile, all under the page's
+// title; fetched again, one it gives again keeps its place (and its ways
+// turned off), one it no longer gives is taken away, a new one is added.
+// How often it is fetched again is the user's to say, for all of them.
+func TestSubscriptionOfSeveral(t *testing.T) {
+	ctx := context.Background()
+	s := start(t)
+	c := s.client(t)
+
+	all := testpeer.ExitsProfile("novra-c1", "a", "b")
+	all.Name = "ali"
+	de := testpeer.ExitsProfile("novra-c1-de", "a", "d")
+	de.Name = "Frankfurt"
+	se := testpeer.ExitsProfile("novra-c1-se", "b")
+	se.Name = "Stockholm"
+	nl := testpeer.ExitsProfile("novra-c1-nl", "c")
+	nl.Name = "Amsterdam"
+	var serving atomic.Pointer[[]config.Profile]
+	first := []config.Profile{all, de, se}
+	serving.Store(&first)
+	title := "base64:" + base64.StdEncoding.EncodeToString([]byte("نورا VPN"))
+	page := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Profile-Update-Interval", "12")
+		w.Header().Set("Profile-Title", title)
+		fmt.Fprintln(w, "# a comment, and a line that is no link")
+		for _, p := range *serving.Load() {
+			link, err := config.EncodeLink(p)
+			if err != nil {
+				t.Error(err)
+			}
+			fmt.Fprintln(w, link)
+		}
+	}))
+	defer page.Close()
+	sum := sha256.Sum256(page.Certificate().Raw)
+	url := page.URL + "/sub/token#pin=" + hex.EncodeToString(sum[:])
+
+	var got ImportResult
+	if err := c.Call(ctx, MethodProfilesImport, ImportParams{URL: url}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "novra-c1" || len(got.IDs) != 3 || got.IDs[1] != "novra-c1-de" || got.IDs[2] != "novra-c1-se" {
+		t.Fatalf("imported: %+v", got)
+	}
+	list := func() map[string]ProfileSummary {
+		t.Helper()
+		var l []ProfileSummary
+		if err := c.Call(ctx, MethodProfilesList, nil, &l); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]ProfileSummary{}
+		for _, p := range l {
+			out[p.ID] = p
+		}
+		return out
+	}
+	l := list()
+	if len(l) != 3 {
+		t.Fatalf("the profiles: %+v", l)
+	}
+	for _, p := range l {
+		if p.Subscription == nil || p.Subscription.Title != "نورا VPN" || p.Subscription.EveryHours != 12 || p.Subscription.Hours != 0 {
+			t.Errorf("%s's subscription: %+v", p.ID, p.Subscription)
+		}
+	}
+
+	// Every 3 hours, as the user asks; never; a choice out of bounds.
+	hours := func(n int) *int { return &n }
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: url, Hours: hours(3)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list() {
+		if p.Subscription.Hours != 3 {
+			t.Errorf("%s: hours %d, want 3", p.ID, p.Subscription.Hours)
+		}
+	}
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: url, Hours: hours(1000)}, nil); codeOf(err) != CodeInvalid {
+		t.Errorf("1000 hours: %v", err)
+	}
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: "https://elsewhere/", Hours: hours(3)}, nil); codeOf(err) != CodeNotFound {
+		t.Errorf("a page nothing came from: %v", err)
+	}
+	// A name of the user's, the hours left as they are.
+	name := "  My servers "
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: url, Name: &name}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list() {
+		if p.Subscription.Name != "My servers" || p.Subscription.Hours != 3 || p.Subscription.Title != "نورا VPN" {
+			t.Errorf("%s named: %+v", p.ID, p.Subscription)
+		}
+	}
+	long := strings.Repeat("x", 65)
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: url, Name: &long}, nil); codeOf(err) != CodeInvalid {
+		t.Errorf("a name too long: %v", err)
+	}
+
+	// Frankfurt's way turned off; the page then gives Amsterdam in
+	// Stockholm's place.
+	p, err := s.store.Profile("novra-c1-de")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Chains[0].Off = true
+	if err := s.store.PutProfile(p, true); err != nil {
+		t.Fatal(err)
+	}
+	second := []config.Profile{all, de, nl}
+	serving.Store(&second)
+	var r RefreshResult
+	if err := c.Call(ctx, MethodProfilesRefresh, IDParams{ID: "novra-c1-se"}, &r); err != nil || !r.Changed || r.ID != "novra-c1" {
+		t.Fatalf("refreshed through the one taken away: %+v, %v", r, err)
+	}
+	l = list()
+	if _, ok := l["novra-c1-se"]; ok || len(l) != 3 || l["novra-c1-nl"].Name != "Amsterdam" {
+		t.Errorf("after: %+v", l)
+	}
+	if sub := l["novra-c1-nl"].Subscription; sub.Hours != 3 || sub.Name != "My servers" {
+		t.Errorf("the new one is not as the user asked: %+v", sub)
+	}
+	if p, _ := s.store.Profile("novra-c1-de"); len(p.Chains) != 2 || !p.Chains[0].Off || p.Chains[1].Off {
+		t.Errorf("Frankfurt's way turned off came back on")
+	}
+
+	// Moved: to a page that gives nothing nothing changes; to another
+	// address of the same page, the same profiles come from there.
+	moved := page.URL + "/sub/other#pin=" + hex.EncodeToString(sum[:])
+	nowhere := page.URL + "/x#pin=" + hex.EncodeToString(sum[:])
+	none := []config.Profile{}
+	serving.Store(&none)
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: url, NewURL: nowhere}, nil); codeOf(err) != CodeInvalid {
+		t.Errorf("moved to a page with nothing: %v", err)
+	}
+	if l := list(); len(l) != 3 || l["novra-c1"].Subscription.URL != url {
+		t.Errorf("moving to nothing changed: %+v", l)
+	}
+	serving.Store(&second)
+	var moveResult ImportResult
+	if err := c.Call(ctx, MethodSubscriptionsSet, SubscriptionParams{URL: url, NewURL: moved}, &moveResult); err != nil || len(moveResult.IDs) != 3 {
+		t.Fatalf("moved: %+v, %v", moveResult, err)
+	}
+	l = list()
+	for id, p := range l {
+		if p.Subscription.URL != moved || p.Subscription.Name != "My servers" {
+			t.Errorf("%s after the move: %+v", id, p.Subscription)
+		}
+	}
+	if len(l) != 3 {
+		t.Errorf("after the move: %+v", l)
+	}
+
+	// Deleted: every profile it gave.
+	if err := c.Call(ctx, MethodSubscriptionsDelete, SubscriptionURLParams{URL: url}, nil); codeOf(err) != CodeNotFound {
+		t.Errorf("deleting the old address: %v", err)
+	}
+	if err := c.Call(ctx, MethodSubscriptionsDelete, SubscriptionURLParams{URL: moved}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if l := list(); len(l) != 0 {
+		t.Errorf("left after the delete: %+v", l)
+	}
+}
+
+// What is due: as the user asks, as the page asks, never.
+func TestSubscriptionDue(t *testing.T) {
+	for _, c := range []struct {
+		sub  store.Subscription
+		want time.Duration
+	}{
+		{store.Subscription{}, 6 * time.Hour},
+		{store.Subscription{Every: 12 * time.Hour}, 12 * time.Hour},
+		{store.Subscription{Every: time.Minute}, time.Hour},
+		{store.Subscription{Every: 12 * time.Hour, Hours: 2}, 2 * time.Hour},
+		{store.Subscription{Every: 12 * time.Hour, Hours: -1}, 0},
+	} {
+		if got := dueEvery(c.sub); got != c.want {
+			t.Errorf("%+v: due every %v, want %v", c.sub, got, c.want)
+		}
+	}
+}
+
+func TestTitleOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"":         "",
+		"Novra":    "Novra",
+		"  Novra ": "Novra",
+		"base64:" + base64.StdEncoding.EncodeToString([]byte("سرور من")): "سرور من",
+		"base64:!!":                   "",
+		"a\x00b\nc":                   "abc",
+		string(make([]byte, 3)) + "x": "x",
+	} {
+		if got := titleOf(in); got != want {
+			t.Errorf("titleOf(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

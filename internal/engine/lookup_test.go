@@ -99,7 +99,7 @@ func TestRoutedBySniffAndLookup(t *testing.T) {
 	near := &zone{names: map[string][]netip.Addr{"near.test.": {netip.MustParseAddr("198.51.100.7")}}}
 	l := &lookups{clients: []carrierClient{near}}
 	var counted routeCounters
-	dial := tunDialer{&routed{router: rules.WithResolver(l.resolve), tunnel: newOutbound(), log: slog.New(slog.DiscardHandler), c: &counted}}
+	dial := tunDialer{routed: &routed{router: rules.WithResolver(l.resolve), tunnel: newOutbound(), log: slog.New(slog.DiscardHandler), c: &counted}}
 	if !dial.Sniffs() {
 		t.Error("rules about protocols, and nothing is looked at")
 	}
@@ -119,5 +119,37 @@ func TestRoutedBySniffAndLookup(t *testing.T) {
 	}
 	if counted.blocked.Load() != 3 {
 		t.Errorf("blocked %d", counted.blocked.Load())
+	}
+}
+
+// With IPv4 only, the device's dialer refuses IPv6 destinations, IPv4
+// ones mapped into IPv6 aside, before the rules are asked.
+func TestIPv4OnlyRefusesIPv6(t *testing.T) {
+	var counted routeCounters
+	dial := tunDialer{routed: &routed{tunnel: newOutbound(), log: slog.New(slog.DiscardHandler), c: &counted}, noIPv6: true}
+	for dst, refused := range map[string]bool{
+		"[2001:db8::1]:443":    true,
+		"[::ffff:1.2.3.4]:443": false,
+		"1.2.3.4:443":          false,
+		"example.com:443":      false,
+	} {
+		a, err := transport.ParseAddress(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := dial.v6(a); got != refused {
+			t.Errorf("%s: refused %v, want %v", dst, got, refused)
+		}
+	}
+	v6, _ := transport.ParseAddress("[2001:db8::1]:443")
+	if _, err := dial.DialStream(context.Background(), v6, ingress.Seen{}); !errors.Is(err, errNoIPv6) {
+		t.Errorf("a stream: %v", err)
+	}
+	if _, err := dial.DialPacket(context.Background(), v6, ingress.Seen{}); !errors.Is(err, errNoIPv6) {
+		t.Errorf("datagrams: %v", err)
+	}
+	dial.noIPv6 = false
+	if dial.v6(v6) {
+		t.Errorf("refused without IPv4 only")
 	}
 }

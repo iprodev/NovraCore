@@ -59,6 +59,10 @@ type Config struct {
 	// case without a dot at its end. Nil, every name goes through the
 	// tunnel.
 	Route func(name string) Action
+	// NoIPv6 answers every question for an IPv6 address (AAAA) that
+	// there is none, so that applications use IPv4: the tunnel device
+	// takes no IPv6 then.
+	NoIPv6 bool
 	// Logger gets a line at debug level for each query that failed.
 	Logger *slog.Logger
 }
@@ -202,6 +206,9 @@ func (r *Resolver) Exchange(ctx context.Context, query []byte, udp bool) []byte 
 	}
 	if action == Block {
 		return q.empty(dnsmessage.RCodeNameError)
+	}
+	if r.cfg.NoIPv6 && q.key.typ == dnsmessage.TypeAAAA {
+		return q.empty(dnsmessage.RCodeSuccess)
 	}
 	response := r.answer(ctx, q, query, action)
 	if response == nil {

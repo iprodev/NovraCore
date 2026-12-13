@@ -3,8 +3,10 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -195,11 +197,6 @@ func TestConnectAndDisconnect(t *testing.T) {
 	// itself, to see that the chain carries traffic, are not counted.
 	if s.StreamsOpened != 1 || s.StreamsFailed != 1 {
 		t.Errorf("streams: %d opened, %d failed", s.StreamsOpened, s.StreamsFailed)
-	}
-
-	// What is connected cannot be connected again.
-	if err := e.Connect(ctx, profileOf("a"), settingsFor(), ConnectOptions{}); !errors.Is(err, ErrInvalidTransition) {
-		t.Errorf("connecting twice: %v", err)
 	}
 
 	proxy := s.SOCKS5
@@ -1485,4 +1482,161 @@ func TestTunnelDeviceThatCannotBeOpened(t *testing.T) {
 	}
 	await(t, refused, StateConnected)
 	refused.Disconnect(ctx)
+}
+
+// The HTTP proxy, asked for, carries a CONNECT through the tunnel beside
+// SOCKS5, asks for its credentials, and goes with the session.
+func TestHTTPProxy(t *testing.T) {
+	ctx := context.Background()
+	w := testpeer.NewExits()
+	e := running(t, w, nil)
+	settings := settingsFor()
+	settings.HTTP = config.HTTPSettings{Listen: "127.0.0.1:0", Username: "u", Password: "p"}
+	if err := e.Connect(ctx, profileOf("a"), settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := await(t, e, StateConnected)
+	if s.HTTP == "" || s.SOCKS5 == "" {
+		t.Fatalf("connected: %+v", s)
+	}
+	ask := func(auth string) (net.Conn, *bufio.Reader, string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", s.HTTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		fmt.Fprintf(conn, "CONNECT echo.test:80 HTTP/1.1\r\nHost: echo.test:80\r\n%s\r\n", auth)
+		r := bufio.NewReader(conn)
+		line, err := r.ReadString('\n')
+		if err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		return conn, r, line
+	}
+	if conn, _, line := ask(""); !strings.Contains(line, " 407 ") {
+		t.Errorf("without credentials: %q", line)
+	} else {
+		conn.Close()
+	}
+	conn, r, line := ask("Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("u:p")) + "\r\n")
+	if !strings.Contains(line, " 200 ") {
+		t.Fatalf("with them: %q", line)
+	}
+	// The answer's empty line, then the echo.
+	r.ReadString('\n')
+	conn.Write([]byte("novra"))
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(r, got); err != nil || string(got) != "novra" {
+		t.Errorf("the echo: %q, %v", got, err)
+	}
+	conn.Close()
+
+	proxy := s.HTTP
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := e.Status(); s.HTTP != "" {
+		t.Errorf("after disconnecting: %+v", s)
+	}
+	if conn, err := net.DialTimeout("tcp", proxy, time.Second); err == nil {
+		conn.Close()
+		t.Errorf("the HTTP proxy still listens")
+	}
+}
+
+// Another profile connected while one is: the device stays, and carries
+// through the new one once it is up; asked to close on a switch, it is
+// opened again. The old session's proxy is gone either way.
+func TestSwitchKeepsTheDevice(t *testing.T) {
+	ctx := context.Background()
+	var devices []*testpeer.Apps
+	for range 2 {
+		apps, err := testpeer.NewApps(netip.MustParseAddr("192.168.1.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer apps.Close()
+		devices = append(devices, apps)
+	}
+	var mu sync.Mutex
+	opened := 0
+	w := testpeer.NewExits()
+	e := running(t, w, func(cfg *Config) {
+		cfg.OpenTUN = func(o TUNOptions) (TUNDevice, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			d := devices[opened]
+			opened++
+			return named{d.Device(), fmt.Sprintf("test%d", opened-1)}, nil
+		}
+	})
+	e.healthInterval = time.Hour
+	opens := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return opened
+	}
+	echo := func(apps *testpeer.Apps) {
+		t.Helper()
+		conn, err := apps.DialContext(ctx, "tcp", "echo.test:80")
+		if err != nil {
+			t.Fatalf("through the device: %v", err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		conn.Write([]byte("GET / HTTP/1.1\r\nHost: echo.test\r\n\r\n"))
+		got := make([]byte, 14)
+		if _, err := io.ReadFull(conn, got); err != nil || string(got) != "GET / HTTP/1.1" {
+			t.Fatalf("the echo through the device: %q, %v", got, err)
+		}
+	}
+
+	settings := settingsFor()
+	settings.TUN = config.TUNSettings{Enabled: true, DNS: []string{"tcp://198.51.100.99"}}
+	if err := e.Connect(ctx, profileOf("a"), settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	first := await(t, e, StateConnected)
+	echo(devices[0])
+
+	other := testpeer.ExitsProfile("other", "b")
+	other.Name = "Other"
+	if err := e.Connect(ctx, other, settings, ConnectOptions{}); err != nil {
+		t.Fatalf("switching: %v", err)
+	}
+	s := await(t, e, StateConnected)
+	if s.Profile != "other" || s.Chain != "fake-b > direct" || s.TUN != "test0" || s.SOCKS5 == "" {
+		t.Errorf("after switching: %+v", s)
+	}
+	if n := opens(); n != 1 {
+		t.Errorf("the device was opened %d times", n)
+	}
+	echo(devices[0])
+	if conn, err := net.DialTimeout("tcp", first.SOCKS5, time.Second); err == nil && first.SOCKS5 != s.SOCKS5 {
+		conn.Close()
+		t.Errorf("the old proxy still listens")
+	}
+
+	// Closed on a switch, as asked: a device of its own, the old one
+	// gone.
+	settings.TUN.CloseOnSwitch = true
+	if err := e.Connect(ctx, profileOf("a"), settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s := await(t, e, StateConnected); s.Profile != "test" || s.TUN != "test1" {
+		t.Errorf("after switching again: %+v", s)
+	}
+	if _, err := devices[0].ReadPacket(make([]byte, 1500)); err == nil {
+		t.Error("the device closed on the switch outlived it")
+	}
+	echo(devices[1])
+
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices[1].ReadPacket(make([]byte, 1500)); err == nil {
+		t.Error("the device outlived the connection")
+	}
 }

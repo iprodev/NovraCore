@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -65,6 +67,60 @@ func (c Chain) Peer() string {
 		return ""
 	}
 	return keys.Server + "/" + keys.User
+}
+
+// Server is where the chain reaches its server, as a person knows it: the
+// host (without its port) its session stage connects to, the name of the
+// CDN it goes through, or the zone of a way over DNS; "" for a chain that
+// names none (a WARP exit).
+func (c Chain) Server() string {
+	var o struct {
+		Server string `json:"server"`
+		Host   string `json:"host"`
+		Zone   string `json:"zone"`
+	}
+	if c.Session != nil && json.Unmarshal(c.Session.Options, &o) == nil {
+		if c.Session.Type == "cdn" && o.Host != "" {
+			return o.Host
+		}
+		if o.Server != "" {
+			return hostOf(o.Server)
+		}
+	}
+	for _, s := range []*Stage{c.Wire, &c.Carrier} {
+		if s == nil {
+			continue
+		}
+		o = struct {
+			Server string `json:"server"`
+			Host   string `json:"host"`
+			Zone   string `json:"zone"`
+		}{}
+		if json.Unmarshal(s.Options, &o) == nil && o.Zone != "" {
+			return strings.TrimSuffix(o.Zone, ".")
+		}
+	}
+	return ""
+}
+
+// hostOf is an address without its port.
+func hostOf(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return strings.Trim(addr, "[]")
+}
+
+// Servers are the servers the profile's chains reach (Chain.Server), each
+// once, in order.
+func (p Profile) Servers() []string {
+	var out []string
+	for _, c := range p.Chains {
+		if s := c.Server(); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // OverDNS reports whether the chain is carried over DNS: the DNS

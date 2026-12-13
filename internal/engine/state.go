@@ -54,6 +54,9 @@ const (
 	EventPathLost
 	EventDisconnect
 	EventStopped
+	// EventSwitch is a connection to another profile asked for while
+	// one is connected or connecting: the session gives way to another.
+	EventSwitch
 )
 
 var eventNames = [...]string{
@@ -63,6 +66,7 @@ var eventNames = [...]string{
 	EventPathLost:   "path_lost",
 	EventDisconnect: "disconnect",
 	EventStopped:    "stopped",
+	EventSwitch:     "switch",
 }
 
 // String returns the event's name as used in the control API.
@@ -102,6 +106,10 @@ var transitions = map[edge]State{
 	{StateFailed, EventDisconnect}:       StateDisconnecting,
 
 	{StateDisconnecting, EventStopped}: StateIdle,
+
+	{StateConnecting, EventSwitch}:   StateConnecting,
+	{StateConnected, EventSwitch}:    StateConnecting,
+	{StateReconnecting, EventSwitch}: StateConnecting,
 }
 
 // Next returns the state that follows from applying e in state s.

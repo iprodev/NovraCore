@@ -135,6 +135,32 @@ func (s *Server) routingCall(ctx context.Context, method string, params json.Raw
 		}
 		return GeoInfoResult{Files: files, Countries: router.Countries(), Sources: geo.Sources()}, nil
 
+	case MethodGeoReset:
+		var p GeoResetParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		kinds := []geo.Kind{geo.KindSite, geo.KindIP}
+		switch geo.Kind(p.Kind) {
+		case "":
+		case geo.KindSite, geo.KindIP:
+			kinds = []geo.Kind{geo.Kind(p.Kind)}
+		default:
+			return nil, invalidParams("kind: %q is not geosite or geoip", p.Kind)
+		}
+		for _, k := range kinds {
+			var err error
+			if s.Engine != nil {
+				err = s.Engine.ForgetGeo(k)
+			} else {
+				err = s.geoFiles().Forget(k)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+
 	case MethodGeoUpdate:
 		var p GeoUpdateParams
 		if err := decode(params, &p); err != nil {

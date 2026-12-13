@@ -43,6 +43,11 @@ func (e *Engine) Fetch(ctx context.Context, raw string) (Fetched, error) {
 
 // FetchAs is Fetch asking for what accept names.
 func (e *Engine) FetchAs(ctx context.Context, raw, accept string) (Fetched, error) {
+	return e.FetchAsAgent(ctx, raw, accept, "")
+}
+
+// FetchAsAgent is FetchAs calling itself agent to the page ("" Novra).
+func (e *Engine) FetchAsAgent(ctx context.Context, raw, accept, agent string) (Fetched, error) {
 	u, pin, err := pageAddress(raw)
 	if err != nil {
 		return Fetched{}, err
@@ -50,7 +55,7 @@ func (e *Engine) FetchAs(ctx context.Context, raw, accept string) (Fetched, erro
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	if e != nil && e.Status().State == StateConnected {
-		f, err := fetchWith(ctx, u.String(), accept, pin, func(ctx context.Context, address string) (net.Conn, error) {
+		f, err := fetchWith(ctx, u.String(), accept, agent, pin, func(ctx context.Context, address string) (net.Conn, error) {
 			dst, err := transport.ParseAddress(address)
 			if err != nil {
 				return nil, err
@@ -63,15 +68,20 @@ func (e *Engine) FetchAs(ctx context.Context, raw, accept string) (Fetched, erro
 		e.log.Debug("a page could not be fetched through the tunnel: fetching it directly", "err", err)
 	}
 	var d net.Dialer
-	return fetchWith(ctx, u.String(), accept, pin, func(ctx context.Context, address string) (net.Conn, error) {
+	return fetchWith(ctx, u.String(), accept, agent, pin, func(ctx context.Context, address string) (net.Conn, error) {
 		return d.DialContext(ctx, "tcp", address)
 	})
 }
 
 // FetchDirect is FetchAs with no engine: directly.
 func FetchDirect(ctx context.Context, raw, accept string) (Fetched, error) {
+	return FetchDirectAgent(ctx, raw, accept, "")
+}
+
+// FetchDirectAgent is FetchAsAgent with no engine: directly.
+func FetchDirectAgent(ctx context.Context, raw, accept, agent string) (Fetched, error) {
 	var e *Engine
-	return e.FetchAs(ctx, raw, accept)
+	return e.FetchAsAgent(ctx, raw, accept, agent)
 }
 
 // pageAddress reads a page's address, and the pin in its fragment.
@@ -90,7 +100,10 @@ func pageAddress(raw string) (*url.URL, []byte, error) {
 	return u, pin, nil
 }
 
-func fetchWith(ctx context.Context, raw, accept string, pin []byte, dial func(context.Context, string) (net.Conn, error)) (Fetched, error) {
+func fetchWith(ctx context.Context, raw, accept, agent string, pin []byte, dial func(context.Context, string) (net.Conn, error)) (Fetched, error) {
+	if agent == "" {
+		agent = "Novra"
+	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if pin != nil {
 		host := ""
@@ -141,7 +154,7 @@ func fetchWith(ctx context.Context, raw, accept string, pin []byte, dial func(co
 		return Fetched{}, err
 	}
 	req.Header.Set("Accept", accept)
-	req.Header.Set("User-Agent", "Novra")
+	req.Header.Set("User-Agent", agent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return Fetched{}, err

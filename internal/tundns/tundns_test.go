@@ -337,3 +337,21 @@ func FuzzExchange(f *testing.F) {
 		}
 	})
 }
+
+// With NoIPv6 a question for an IPv6 address is answered at once, with no
+// address and no error, so that applications use IPv4; the rest as ever.
+func TestNoIPv6(t *testing.T) {
+	ctx := context.Background()
+	tunnel := &server{addr: netip.MustParseAddr("192.0.2.1"), ttl: 60}
+	r := New(Config{Tunnel: []Exchanger{tunnel}, NoIPv6: true})
+	h, name, addrs := read(t, r.Exchange(ctx, query(t, 7, "example.com", dnsmessage.TypeAAAA, 0), true))
+	if h.RCode != dnsmessage.RCodeSuccess || !h.Response || h.ID != 7 || name != "example.com." || len(addrs) != 0 {
+		t.Errorf("AAAA: %+v %q %v", h, name, addrs)
+	}
+	if tunnel.asked.Load() != 0 {
+		t.Errorf("the resolver was asked for an IPv6 address")
+	}
+	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 8, "example.com", dnsmessage.TypeA, 0), true)); len(addrs) != 1 {
+		t.Errorf("A: %v", addrs)
+	}
+}

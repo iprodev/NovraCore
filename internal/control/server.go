@@ -364,6 +364,50 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		}
 		return s.refresh(ctx, p.ID)
 
+	case MethodProfilesPing:
+		var p PingParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.ping(ctx, p)
+
+	case MethodAddress:
+		if err := decode(params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		a, err := s.Engine.Address(ctx)
+		if errors.Is(err, engine.ErrNotConnected) {
+			return nil, &Error{Code: CodeInvalidState, Message: "not connected"}
+		}
+		return a, err
+
+	case MethodSubscriptionsSet:
+		var p SubscriptionParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.setSubscription(ctx, p)
+
+	case MethodBackupExport:
+		if err := decode(params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return s.exportBackup()
+
+	case MethodBackupImport:
+		var p BackupImportParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.importBackup(access, p)
+
+	case MethodSubscriptionsDelete:
+		var p SubscriptionURLParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return nil, s.deleteSubscription(p)
+
 	case MethodProfilesGet:
 		var p IDParams
 		if err := decode(params, &p); err != nil {
@@ -484,7 +528,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		s.Engine.CancelScan()
 		return nil, nil
 
-	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate:
+	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate, MethodGeoReset:
 		return s.routingCall(ctx, method, params)
 
 	case MethodSettingsGet:
@@ -572,7 +616,7 @@ func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
 
 // Summary returns what a profile is called and made of.
 func Summary(p config.Profile) ProfileSummary {
-	out := ProfileSummary{ID: p.ID, Name: p.Name}
+	out := ProfileSummary{ID: p.ID, Name: p.Name, Servers: p.Servers()}
 	for i, c := range p.Chains {
 		out.Chains = append(out.Chains, c.Stages())
 		if c.Off {

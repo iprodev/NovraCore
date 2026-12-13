@@ -59,6 +59,19 @@ type Subscription struct {
 	Expires time.Time `json:"expires,omitzero"`
 	// Every is how often to fetch it, as the page asks; zero: the default.
 	Every time.Duration `json:"every,omitempty"`
+	// Title is the name the page gives what it gives (Profile-Title),
+	// which an app shows the page's profiles under.
+	Title string `json:"title,omitempty"`
+	// Origin is the ID the page gave the profile, by which it is known
+	// among the page's profiles when the page is fetched again.
+	Origin string `json:"origin,omitempty"`
+	// Hours is how often the user asks the page to be fetched again: 0,
+	// as the page asks (Every); -1, never by itself; else every so many
+	// hours.
+	Hours int `json:"hours,omitempty"`
+	// Name is the name the user gives the page's profiles, in the place
+	// of Title; "" none.
+	Name string `json:"name,omitempty"`
 }
 
 // Subscriptions returns the profiles' subscriptions, by profile ID.

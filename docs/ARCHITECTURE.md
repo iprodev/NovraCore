@@ -1635,6 +1635,7 @@ events on channels. Nothing else mutates state.
 | Connected                                     | `path_lost`  | Reconnecting  |
 | Connecting, Connected, Reconnecting, Failed   | `disconnect` | Disconnecting |
 | Disconnecting                                 | `stopped`    | Idle          |
+| Connecting, Connected, Reconnecting           | `switch`     | Connecting    |
 
 This table is implemented verbatim in `internal/engine`; any other
 transition is rejected as a programming error.
@@ -1657,6 +1658,13 @@ What the events mean in practice (implemented):
   there has been none for `health.interval_s` (60 s by default), or when
   three dials in a row failed in the way a dead tunnel fails. A check that
   fails is made once more before the path counts as lost.
+- **`switch`**: another profile was asked to connect while one is up or
+  coming up. That session is taken down, as a disconnect would, but for
+  its tunnel device, which the new session takes over when it asks for the
+  same device and `tun.close_on_switch` is not set: what applications send
+  meanwhile stays in the device, carried by the new session's rules and
+  resolvers from then on, and refused until its chain is up, instead of
+  going around the tunnel while the device is closed and opened again.
 
 The ingress (the SOCKS5 listener) belongs to the connection, not to the
 chain: it stays where it is while chains are replaced under it, and what

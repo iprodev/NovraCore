@@ -41,16 +41,22 @@ an engine for the methods that only need the store.
 | Method | Parameters | Result |
 |---|---|---|
 | `engine.status` | none | the status, below, and `version` |
-| `engine.connect` | `profile` (ID), `keep_trying` (optional) | `{}` once the request is taken; how it went is told by the status and to subscribers |
+| `engine.connect` | `profile` (ID), `keep_trying` (optional) | `{}` once the request is taken; how it went is told by the status and to subscribers. Asked while connected, connecting or reconnecting, it is a switch (`switch` in the table of states): the session up gives way, and the engine connects the profile asked for. The tunnel device stays, so that nothing goes around the tunnel meanwhile, unless `tun.close_on_switch` is set or the device asked for is another (name, MTU); the proxies listen anew |
 | `engine.disconnect` | none | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
-| `profiles.list` | none | an array of `{id, name, chains, off, subscription}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains`; `subscription`, for a profile that came from a page, is `{url, fetched, up, down, total, expires}`: where it is fetched from, when it last was, and what the page said of the account (bytes up and down, the quota, 0 for none, and the end) |
+| `profiles.list` | none | an array of `{id, name, chains, off, subscription, servers}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains`; `subscription`, for a profile that came from a page, is `{url, fetched, up, down, total, expires, title, name, hours, every_h}`: where it is fetched from, when it last was, what the page said of the account (bytes up and down, the quota, 0 for none, and the end), the name the page gives its profiles (`Profile-Title`) and the user's for them (`name`, to show in its place), how often the user asked it to be fetched again (`hours`: left out for as the page asks, -1 for never by itself) and how often the page asks (`every_h`); `servers`, the servers its ways reach (hosts without ports, a CDN's name, the zone of a way over DNS), each once, in order, left out for none (WARP) |
 | `profiles.get` | `id` | the profile, keys and all |
 | `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order. A chain with `"off": true` is kept and not tried; turning a chain off or on is not a change of order, and a profile with every chain off is refused (code 4) |
 | `profiles.delete` | `id` | `{}`; what is connected stays connected |
-| `profiles.import` | `link` or `url`, `id` (optional), `replace` (optional) | `{id, name}`: the ID it was stored under, which is the next free one (`warp-2`) if the ID is taken and `replace` is not set. `url` is a subscription: a page (HTTPS, or HTTP) that answers `Accept: text/plain` with the link, as a panel's customer page does, fetched through the tunnel while connected and directly otherwise. A fragment `#pin=HEX` trusts the one certificate whose SHA-256 that is, for a page with a certificate of its own; without one, the certificate is checked as browsers do. The page's `Subscription-Userinfo` (`upload`, `download`, `total`, `expire`) and `Profile-Update-Interval` (hours; 6 when it says nothing, at least 1) are kept with it, and the engine fetches it again when that is due. A page imported again takes the place of the profile it gave before. Code 4 for a page that cannot be fetched or gives no link |
-| `profiles.refresh` | `id` | `{id, name, changed}` once the profile's subscription has been fetched again: the link it gives takes the profile's place (`changed`), with the ways turned off still off; it is taken the next time the profile connects. Code 4 for a profile with no subscription, or a page that cannot be fetched |
+| `profiles.import` | `link` or `url`, `id` (optional), `replace` (optional) | `{id, name}`: the ID it was stored under, which is the next free one (`warp-2`) if the ID is taken and `replace` is not set. `url` is a subscription: a page (HTTPS, or HTTP) that answers `Accept: text/plain` with the link, as a panel's customer page does, fetched through the tunnel while connected and directly otherwise. A fragment `#pin=HEX` trusts the one certificate whose SHA-256 that is, for a page with a certificate of its own; without one, the certificate is checked as browsers do. The page's `Subscription-Userinfo` (`upload`, `download`, `total`, `expire`) and `Profile-Update-Interval` (hours; 6 when it says nothing, at least 1) are kept with it, and the engine fetches it again when that is due. A page may give several links, one a line (a panel: the one with all of a customer's servers, then one for each): each is a profile, and `ids` lists them, `id` the first's. `Profile-Title` (plain, or `base64:` and its base64) names them together. A page imported or fetched again takes the places of the profiles it gave before, known by the IDs it gives them: one it gives again keeps its place and its ways turned off, one it no longer gives is taken away. Code 4 for a page that cannot be fetched or gives no link |
+| `profiles.refresh` | `id` | `{id, name, changed}` once the page the profile came from has been fetched again: what it gives takes the places of what it gave (`changed` if any profile is not what it was), with the ways turned off still off; a profile is taken the next time it connects. `id` is the profile's, or the page's first's if the page no longer gives it. Code 4 for a profile with no subscription, or a page that cannot be fetched |
+| `subscriptions.set` | `url`, and any of `hours`, `name`, `new_url` | what the user asks of the page at `url`, kept for every profile it gave: `hours` how often it is fetched again (0 as the page asks, `Profile-Update-Interval`, 6 when it says nothing; -1 never by itself; 1 to 168 every so many hours); `name` the user's name for its profiles (at most 64 letters on one line; "" takes it away); `new_url` another address for it, fetched at once: only if it gives profiles do they take the places of those the old address gave, and the result is then that of `profiles.import`, else null. What is left out stays as it is. Code 1 when no profile came from that page, 2 when profiles from `new_url` are kept already, 4 for other hours or names, or a new page that cannot be fetched or gives no link |
+| `subscriptions.delete` | `url` | null once every profile the page at `url` gave is taken away; what is connected stays connected. Code 1 when none came from it |
+| `profiles.ping` | `ids` (optional; none for every profile), `url` (optional), `timeout_ms` (optional, 5000; at most 30000), `parallel` (optional, 4; at most 16) | `[{id, ms, reason, error}]`, in the order asked, once each profile has been tried: how long a `GET` of `url` (by default `http://connectivitycheck.gstatic.com/generate_204`) took through it, from the start of the connection to the answer's head. The connected profile is asked through the tunnel in use; another is connected on its own, by its first way that answers, and closed again. Where it did not answer, `ms` is left out and `reason` says why in a word: `timeout`, `in_use` (it holds what the tunnel in use holds, as WARP's ways of one device do, and cannot be tried beside it), `no_way` (every way off) or `other`, with `error`. Code 4 for options out of bounds |
+| `engine.address` | none | `{ipv4, ipv6, asn, org, country, country_code, region, city, lat, lon, source}`: where the tunnel comes out, as public pages see it, asked through the tunnel: ipinfo.io, then ip-api.com, then ifconfig.co, until one answers; `ipv6` from a page reached over IPv6 only, left out when there is none. Remembered for a minute for the chain in use. Code 3 while not connected |
+| `backup.export` | none | `{novra_backup, made, profiles: [{profile, subscription}], settings}`: every profile, keys and all, with the page it came from, and the settings. As secret as the links it holds |
+| `backup.import` | `backup`, `replace` (optional), `no_settings` (optional) | `{profiles, settings}` once the backup is taken: its profiles in the places of those with the same IDs, the others staying unless `replace`; its settings in the place of these unless `no_settings`. Nothing changes unless all of it can be used: code 4 for a version this engine does not read, a profile twice or one or settings that cannot be used, code 6 for settings that name files for the engine to read from a peer that may not |
 | `profiles.link` | `id` | `{link}`: the profile as a `novra://` link, keys and all |
 | `releases.latest` | `repo` (`owner/name` on GitHub) | `{tag, name, url, published, notes, assets: [{name, url, size}]}`: the repository's newest release, asked of GitHub through the tunnel while connected and directly otherwise, for an app to say whether there is a newer one. Code 4 when GitHub cannot be asked, code -32602 for a name that is not a repository's |
 | `warp.register` | `masque_first` (optional), `name` (optional) | `{id, name}` of a new profile: a WARP device is registered with Cloudflare and the profile that reaches the internet through it is stored. Registering accepts Cloudflare's terms of service for WARP; whoever calls this has told the user so |
@@ -64,6 +70,7 @@ an engine for the methods that only need the store.
 | `routing.import` | `xray` (an Xray configuration, whole or its routing section: JSON, or a string holding it), `outbounds` (optional: Xray outbound tags to profile IDs), `apply` (optional) | `{routing, warnings}`: the routing section Novra makes of it, and what it cannot do as Xray would (rules left out and why, balancers, names and addresses together). With `apply` it takes the place of the settings' routing, keeping `lists` and `geo`; it takes effect with the next connection. Code -32602 for what is not an Xray configuration, a profile in `outbounds` that is not there, or a `geosite:` or `geoip:` tag the lists do not have |
 | `routing.check` | `destinations` (names or addresses, with or without a port; 443 then; at most 256), `udp`, `protocol` (`tls`, `http`, `quic`, `bittorrent`), `routing` (optional: a routing section to check instead of the settings') | `{decisions: [{destination, network, action, outbound, why}]}`: what the rules make of each, without connecting anything, with the lists the engine reads. `why` is `rule N`, `list CC` or `default`; `outbound` is the profile whose chain a rule names. Code -32602 for rules that cannot be used or what is no destination |
 | `geo.info` | none | `{files: [{kind, origin, size, tags, modified}], countries, sources}`: the geosite and geoip files the rules read (`origin` is `built in`, or the path of a downloaded file), the codes of the countries there is a list for, and where the built-in lists were taken from |
+| `geo.reset` | `kind` (`geosite` or `geoip`; empty for both) | null once the downloaded file is taken away, so that the built-in one is read from the next connection on; nothing to take away is no error |
 | `geo.update` | `kind` (`geosite` or `geoip`; empty for both), `url` (optional, with `kind`) | `{updated: [{kind, url, size, tags, taken}]}` once downloaded: from `url`, or the settings' `routing.geo`, or v2fly's releases; through the tunnel while a chain is up, directly otherwise. A file is read whole before it takes the place of the one before; the rules read it from the next connection on. Up to five minutes; code -32602 for a kind or address that will not do |
 
 ## Status
@@ -76,6 +83,7 @@ an engine for the methods that only need the store.
   "name": "WARP",
   "chain": "warp-wg > direct",
   "socks5": "127.0.0.1:1080",
+  "http": "127.0.0.1:10809",
   "network": "192.168.1.0/24",
   "streams_opened": 12,
   "streams_failed": 1,
@@ -102,7 +110,8 @@ being tried, in the form of `chain` and the profile's order, for instance
 get in each other's way are tried side by side. Fields that have nothing to say are left out. The counters are
 of what applications sent through the tunnel since the engine left `idle`;
 `direct` and `blocked` count the destinations the routing rules had reached
-directly, or refused. `tun` is the name of the tunnel device, when the
+directly, or refused. `socks5` and `http` are where the proxies listen, when
+the settings ask for them. `tun` is the name of the tunnel device, when the
 settings ask for one. `network` is the network the device is on, as the
 engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
@@ -155,6 +164,23 @@ list they come from (at most 256). A resolver in A records carries a
 fifth of what one in TXT does; a server older than this version answers
 no A queries.
 
+`http` is an HTTP proxy beside the SOCKS5 one, off unless asked for:
+`listen` (an address, or `off`), and `username` and `password`, needed
+when it listens where other devices can reach it, as for SOCKS5. It
+carries `CONNECT` for any port and plain `http://` requests, by the same
+routing rules.
+
+`tun.ipv4_only` answers every question for an IPv6 address with none and
+refuses IPv6 destinations inside the device, so that applications use
+IPv4; the device still takes IPv6, so that it does not go around the
+tunnel. `tun.close_on_switch` closes the device when another profile is
+connected while one is (`engine.connect`); by default it stays.
+
+`subscriptions` is how subscriptions' pages are fetched: `user_agent`,
+what the engine calls itself to them (`Novra` when unset; one line, at
+most 200 bytes), and `on_open`, for an app to fetch them all again when it
+is opened, which the engine itself does not read.
+
 `experimental` holds what is being tried out, each off unless set, and is
 left out of what `settings.get` answers while all of it is:
 `masque_connections` (0 to 8) is how many TCP connections WARP over MASQUE
@@ -190,7 +216,7 @@ with the connection.
 | -32700, -32600, -32601, -32602, -32603 | as in JSON-RPC 2.0: not JSON, not a request, no such method, bad parameters, internal error |
 | 1 | no such profile |
 | 2 | a profile with this ID is there already |
-| 3 | the engine is in no state for this (connecting what is connected) |
+| 3 | the engine is in no state for this (disconnecting what is idle, measuring what is not connected) |
 | 4 | not a valid profile, link or settings |
 | 5 | the engine is stopping, or there is none |
 | 6 | not allowed: the peer may not use this engine, or may not do this |

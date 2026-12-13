@@ -119,7 +119,20 @@ func (r *routed) dialPacket(ctx context.Context, q router.Query) (net.PacketConn
 // tunDialer is the routed dialer as a tunnel device's ingress asks for it:
 // with what the application was seen to want and to speak, where the rules
 // ask for either.
-type tunDialer struct{ *routed }
+type tunDialer struct {
+	*routed
+	// noIPv6 refuses every IPv6 destination (TUNSettings.IPv4Only).
+	noIPv6 bool
+}
+
+// errNoIPv6 is what an IPv6 destination gets with IPv4 only.
+var errNoIPv6 = &transport.DialError{Code: transport.DialNetworkUnreachable, Err: errors.New("IPv4 only: no IPv6 through the tunnel")}
+
+// v6 reports whether dst is an IPv6 address.
+func (t tunDialer) v6(dst transport.Address) bool {
+	ip, ok := dst.IP()
+	return t.noIPv6 && ok && ip.Unmap().Is6()
+}
 
 // Sniffs reports whether any rule fits destinations by name or by
 // protocol.
@@ -128,10 +141,16 @@ func (t tunDialer) Sniffs() bool { return t.router.Sniffs() }
 // DialStream opens a stream to dst, of which seen says what the
 // application wants and speaks, the way the rules say.
 func (t tunDialer) DialStream(ctx context.Context, dst transport.Address, seen ingress.Seen) (net.Conn, error) {
+	if t.v6(dst) {
+		return nil, errNoIPv6
+	}
 	return t.dialStream(ctx, router.Query{Network: "tcp", Dst: dst, Name: seen.Name, Protocol: seen.Protocol})
 }
 
 // DialPacket opens a datagram socket to dst the way the rules say.
 func (t tunDialer) DialPacket(ctx context.Context, dst transport.Address, seen ingress.Seen) (net.PacketConn, error) {
+	if t.v6(dst) {
+		return nil, errNoIPv6
+	}
 	return t.dialPacket(ctx, router.Query{Network: "udp", Dst: dst, Protocol: seen.Protocol})
 }

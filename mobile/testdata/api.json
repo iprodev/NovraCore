@@ -1,4 +1,183 @@
 {
+  "backup.export": {
+    "made": "2026-01-02T03:04:05Z",
+    "novra_backup": 1,
+    "profiles": [
+      {
+        "profile": {
+          "chains": [
+            {
+              "carrier": {
+                "type": "direct"
+              },
+              "exit": {
+                "name": "a",
+                "type": "fake"
+              }
+            },
+            {
+              "carrier": {
+                "type": "direct"
+              },
+              "exit": {
+                "name": "b",
+                "type": "fake"
+              }
+            }
+          ],
+          "id": "home",
+          "name": "Home",
+          "schema": 1
+        }
+      },
+      {
+        "profile": {
+          "chains": [
+            {
+              "carrier": {
+                "type": "direct"
+              },
+              "exit": {
+                "name": "s1",
+                "type": "fake"
+              }
+            },
+            {
+              "carrier": {
+                "type": "direct"
+              },
+              "exit": {
+                "name": "s2",
+                "type": "fake"
+              }
+            }
+          ],
+          "id": "novra-c1",
+          "name": "Ali",
+          "schema": 1
+        },
+        "subscription": {
+          "down": 3221225472,
+          "every": 21600000000000,
+          "expires": "2027-01-01T00:00:00Z",
+          "fetched": "2026-01-02T03:04:05Z",
+          "hours": 12,
+          "name": "Mine",
+          "origin": "novra-c1",
+          "title": "Novra",
+          "total": 10737418240,
+          "up": 1073741824,
+          "url": "https://panel.example/sub/token#pin=00"
+        }
+      },
+      {
+        "profile": {
+          "chains": [
+            {
+              "carrier": {
+                "type": "direct"
+              },
+              "exit": {
+                "name": "s1",
+                "type": "fake"
+              }
+            }
+          ],
+          "id": "novra-c1-de",
+          "name": "Frankfurt",
+          "schema": 1
+        },
+        "subscription": {
+          "down": 3221225472,
+          "every": 21600000000000,
+          "expires": "2027-01-01T00:00:00Z",
+          "fetched": "2026-01-02T03:04:05Z",
+          "hours": 12,
+          "name": "Mine",
+          "origin": "novra-c1-de",
+          "title": "Novra",
+          "total": 10737418240,
+          "up": 1073741824,
+          "url": "https://panel.example/sub/token#pin=00"
+        }
+      },
+      {
+        "profile": {
+          "chains": [
+            {
+              "carrier": {
+                "type": "direct"
+              },
+              "exit": {
+                "name": "o",
+                "type": "fake"
+              }
+            }
+          ],
+          "id": "office",
+          "name": "Office",
+          "schema": 1
+        }
+      }
+    ],
+    "settings": {
+      "connect_on_start": "home",
+      "discovery": {
+        "enabled": true,
+        "lists": [
+          "system",
+          "iran",
+          "global"
+        ]
+      },
+      "dns_tunnel": {
+        "off": [
+          "192.0.2.9"
+        ],
+        "record": "auto",
+        "resolvers": [
+          "8.8.8.8",
+          "tls://1.1.1.1"
+        ]
+      },
+      "health": {
+        "interval_s": 60,
+        "targets": [
+          "health.test:443"
+        ]
+      },
+      "reconnect": {
+        "give_up_after_s": 0
+      },
+      "routing": {
+        "direct": [
+          "iran"
+        ],
+        "rules": [
+          {
+            "domain": [
+              "domain:office.test"
+            ],
+            "outbound": "office"
+          }
+        ]
+      },
+      "schema": 1,
+      "socks5": {
+        "listen": "off"
+      },
+      "tun": {
+        "dns": [
+          "tcp://198.51.100.99"
+        ],
+        "enabled": true
+      }
+    }
+  },
+  "backup.import": {
+    "profiles": 4,
+    "settings": false
+  },
   "engine.connect": null,
   "engine.disconnect": null,
   "engine.disconnect, over DNS": null,
@@ -446,6 +625,7 @@
     ],
     "sources": "site.dat.gz: v2fly/domain-list-community, release 20261210040053 (dlc.dat as it is, sha256 acd4b662cda2127a2053473461a81cdc5c0ab0e3e1bfdb131707b2b08fb458fd), MIT licence (LICENSE-v2fly)\nip.dat.gz: ipverse/country-ip-blocks, master as of 2026-12-10, 238 countries, CC0 1.0 (sha256 of the file unpacked e1c1b91be0c4ed1aec6f32636d6fbffabbc10fbbc847e146dcb5c336abf985b6)\nmade by: go run ./gen (in internal/geo)\n"
   },
+  "geo.reset": null,
   "profiles.delete": null,
   "profiles.delete, reordered": null,
   "profiles.delete, searched": null,
@@ -481,6 +661,14 @@
   "profiles.import, again": {
     "id": "home-2",
     "name": "Home"
+  },
+  "profiles.import, subscription": {
+    "id": "novra-c1",
+    "ids": [
+      "novra-c1",
+      "novra-c1-de"
+    ],
+    "name": "Ali"
   },
   "profiles.link": {
     "link": "novra://a-link"
@@ -533,6 +721,124 @@
       ],
       "id": "home-2",
       "name": "Home"
+    }
+  ],
+  "profiles.list, subscription": [
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home",
+      "name": "Home"
+    },
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "novra-c1",
+      "name": "Ali",
+      "subscription": {
+        "down": 3221225472,
+        "every_h": 6,
+        "expires": "2027-01-01T00:00:00Z",
+        "fetched": "2026-01-02T03:04:05Z",
+        "title": "Novra",
+        "total": 10737418240,
+        "up": 1073741824,
+        "url": "https://panel.example/sub/token#pin=00"
+      }
+    },
+    {
+      "chains": [
+        "fake \u003e direct"
+      ],
+      "id": "novra-c1-de",
+      "name": "Frankfurt",
+      "subscription": {
+        "down": 3221225472,
+        "every_h": 6,
+        "expires": "2027-01-01T00:00:00Z",
+        "fetched": "2026-01-02T03:04:05Z",
+        "title": "Novra",
+        "total": 10737418240,
+        "up": 1073741824,
+        "url": "https://panel.example/sub/token#pin=00"
+      }
+    },
+    {
+      "chains": [
+        "fake \u003e direct"
+      ],
+      "id": "office",
+      "name": "Office"
+    }
+  ],
+  "profiles.list, subscription named": [
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "home",
+      "name": "Home"
+    },
+    {
+      "chains": [
+        "fake \u003e direct",
+        "fake \u003e direct"
+      ],
+      "id": "novra-c1",
+      "name": "Ali",
+      "subscription": {
+        "down": 3221225472,
+        "every_h": 6,
+        "expires": "2027-01-01T00:00:00Z",
+        "fetched": "2026-01-02T03:04:05Z",
+        "hours": 12,
+        "name": "Mine",
+        "title": "Novra",
+        "total": 10737418240,
+        "up": 1073741824,
+        "url": "https://panel.example/sub/token#pin=00"
+      }
+    },
+    {
+      "chains": [
+        "fake \u003e direct"
+      ],
+      "id": "novra-c1-de",
+      "name": "Frankfurt",
+      "subscription": {
+        "down": 3221225472,
+        "every_h": 6,
+        "expires": "2027-01-01T00:00:00Z",
+        "fetched": "2026-01-02T03:04:05Z",
+        "hours": 12,
+        "name": "Mine",
+        "title": "Novra",
+        "total": 10737418240,
+        "up": 1073741824,
+        "url": "https://panel.example/sub/token#pin=00"
+      }
+    },
+    {
+      "chains": [
+        "fake \u003e direct"
+      ],
+      "id": "office",
+      "name": "Office"
+    }
+  ],
+  "profiles.ping": [
+    {
+      "id": "home",
+      "ms": 120
+    },
+    {
+      "id": "office",
+      "ms": 120
     }
   ],
   "profiles.put": {
@@ -740,5 +1046,7 @@
     }
   },
   "settings.put": null,
-  "settings.put, back": null
+  "settings.put, back": null,
+  "subscriptions.delete": null,
+  "subscriptions.set": null
 }
