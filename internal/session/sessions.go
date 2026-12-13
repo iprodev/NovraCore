@@ -139,6 +139,8 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 			}
 			continue
 		}
+		// The welcome goes with the first answers, in one piece.
+		sec.conn.Cork(corkFor)
 		if err = writeWelcome(sec.conn, welcomeJoined, s.d.hasReceived()); err != nil {
 			break
 		}
@@ -175,6 +177,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	sec.pass = nil
 	s := &serverSession{name: name, d: newDurable(serverDurable, log), pass: pass}
 	s.d.split = h.split
+	sec.conn.Cork(corkFor)
 	if err := writeWelcome(sec.conn, welcomeNew, 0); err != nil {
 		late.Stop()
 		sec.Close()

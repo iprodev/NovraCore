@@ -1650,6 +1650,32 @@ site it hides, or one an application kept from before the tunnel: the name
 is looked up through the tunnel, and where its address is not on the local
 network, the connection goes through the tunnel by the name.
 
+**A start like a web page** (implemented, core v0.51.0). A filter that
+cannot read a way can still look at its shape: what the server answers
+in the clear, how many records go each way in the first moments, how big
+they are, and how regularly they come. Measured beside Xray's reality on
+loopback, Novra's way was told apart by all four, and a friend's ways in
+Iran died some 0.6 s after they began while Xray's to the same server
+held. Now: a reality server asks its site, as a browser would, which key
+exchange and protocol (ALPN) it answers with, for each name, again every
+30 minutes, and answers its clients the same way (the ServerHello's group
+is in the clear; it had always been X25519MLKEM768 and h2, whatever the
+site did); each end's first things go in one piece (the Noise channel is
+corked from its first write to its second, or 5 ms: the hello with the
+first frames, the welcome with the first answers); a Noise write goes
+below in one write, and a way's writer puts what is ready, up to 64 kB,
+in one, so that TLS makes records of its own size (up to 16 kB) and not
+one of 4131 bytes per 4 kB message and one per small frame; the server's
+first ping waits 1 to 4 s (at once in a split session, which shares by
+round trips) and every interval between pings is 40 % longer or shorter
+at random; a tunnel's other lanes open 2 to 6 s after the first, and the
+ways kept beside the chosen one 8 to 16 s after it took over. A reality
+way's first second is now: from the client its Finished, the Noise
+handshake and one record with the hello and the first ping; from the
+server its encrypted handshake, a ticket, the Noise handshake and one
+record with the welcome and the pong. Nothing of the protocol changed:
+either end works with the other's older versions. Not verified from Iran.
+
 **XHTTP without TLS** (implemented, core v0.50.0). A network may let
 through plain web requests where it stops TLS to the same server: SSH and
 plain HTTP pass where every way that begins with a ClientHello is cut

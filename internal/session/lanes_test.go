@@ -324,6 +324,15 @@ func TestLossesSaidInTheLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Close()
+	// The server has the session once a byte came back through it.
+	stream.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := stream.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(stream, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	stream.SetDeadline(time.Time{})
 	w.silent.Store(true)
 	deadline := time.Now().Add(10 * time.Second)
 	for !strings.Contains(log.String(), "it went silent") {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	mrand "math/rand/v2"
 	"slices"
 	"sort"
 	"sync"
@@ -73,7 +74,9 @@ const (
 	welcomeGone   = 2 // the session named is not known (any more)
 
 	dataChunk = 16 << 10
-	maxFrame  = 1<<16 - 1
+	// writeBatch is the most a way's writer puts in one write.
+	writeBatch = 64 << 10
+	maxFrame   = 1<<16 - 1
 )
 
 // durableConfig sets how a durable connection waits and keeps.
@@ -115,6 +118,16 @@ type durableConfig struct {
 	// a ping is unanswered and nothing has been heard for youngQuiet, or
 	// six round trips if longer. 0: as any other way.
 	youngFor, youngPing, youngQuiet time.Duration
+	// pingJitter spreads the time between pings, each by up to this
+	// share more or less, so that a way's quiet pings do not come like
+	// a clock's ticks. 0: none.
+	pingJitter float64
+	// firstPing: a way's first ping goes between the two after it is
+	// made, at random; at once if zero. The client's goes at once, with
+	// its first frames; the server's later, so that the two ends do not
+	// ping each other in the first moment, which a web site and its
+	// visitor do not.
+	firstPing [2]time.Duration
 }
 
 // The client gives a way up sooner than the server, which waits longer
@@ -123,11 +136,12 @@ var (
 	clientDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
-		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second,
+		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second, pingJitter: 0.4,
 	}
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
-		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 70 * time.Second, linger: 3 * time.Minute,
+		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 70 * time.Second, linger: 3 * time.Minute, pingJitter: 0.4,
+		firstPing: [2]time.Duration{time.Second, 4 * time.Second},
 	}
 )
 
@@ -190,10 +204,22 @@ func (d *durable) pingAfter(w *way, now time.Time) time.Duration {
 	if d.cfg.pingEvery <= 0 {
 		return 0
 	}
+	every := d.cfg.pingEvery
 	if d.young(w, now) && d.cfg.youngPing > 0 {
-		return min(d.cfg.youngPing, d.cfg.pingEvery)
+		every = min(d.cfg.youngPing, d.cfg.pingEvery)
 	}
-	return d.cfg.pingEvery
+	if w.spread > 0 {
+		every = time.Duration(float64(every) * w.spread)
+	}
+	return every
+}
+
+// spreadPing picks how much longer or shorter than the interval the next
+// ping of w waits. Under d.mu.
+func (d *durable) spreadPing(w *way) {
+	if j := d.cfg.pingJitter; j > 0 {
+		w.spread = 1 - j + 2*j*mrand.Float64()
+	}
 }
 
 // lossOf says, in a few words, why a way was lost.
@@ -309,6 +335,10 @@ type way struct {
 	pingAt    time.Time // when the ping not yet answered went
 	pingToken uint64
 	lastPing  time.Time
+	// spread is how much longer (or shorter) than the interval the next
+	// ping waits: 1 for none (pingJitter).
+	spread    float64
+	firstPing time.Time // not pinged before it (firstPing)
 	progress  time.Time // when what it carried last arrived, or it began to carry
 	arrived   time.Time // when what it carried last arrived
 	stalled   bool
@@ -573,6 +603,16 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
 	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, began: now, heard: now, progress: now}
+	// Split between its ways, the session needs each way's round trip
+	// from the start, to share its bytes between them by it.
+	switch lo, hi := d.cfg.firstPing[0], d.cfg.firstPing[1]; {
+	case d.split:
+		w.firstPing = now
+	case hi > lo:
+		w.firstPing = now.Add(lo + time.Duration(mrand.Int64N(int64(hi-lo))))
+	default:
+		w.firstPing = now.Add(lo)
+	}
 	if len(d.ways) == 0 && d.next > peerHas {
 		// No way carried what was under way: all that the far end has
 		// not had goes again.
@@ -1156,6 +1196,24 @@ func (d *durable) quietAfter(w *way) time.Duration {
 
 func (d *durable) writeLoop(w *way) {
 	frame := make([]byte, 0, 3+8+dataChunk+3+24+3+8)
+	// What is ready goes in one write, as many frames as there are up to
+	// writeBatch bytes: a way below that speaks TLS sends it in records
+	// of its own size, as a web server's answer goes, and not a small
+	// record for each frame.
+	batch := make([]byte, 0, writeBatch+cap(frame))
+	flush := func() bool {
+		if len(batch) == 0 {
+			return true
+		}
+		_, err := w.rw.Write(batch)
+		if err != nil {
+			d.lose(w, err)
+			return false
+		}
+		w.carried.Add(uint64(len(batch)))
+		batch = batch[:0]
+		return true
+	}
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
@@ -1176,8 +1234,9 @@ func (d *durable) writeLoop(w *way) {
 				frame = binary.BigEndian.AppendUint64(frame, d.received)
 				d.toldRead, d.toldHas, d.since = d.consumed, d.received, time.Time{}
 				d.mu.Unlock()
-				if _, err := w.rw.Write(frame); err == nil {
-					w.carried.Add(uint64(len(frame)))
+				batch = append(batch, frame...)
+				if _, err := w.rw.Write(batch); err == nil {
+					w.carried.Add(uint64(len(batch)))
 				}
 				d.drop(w, errLeft, false)
 				return
@@ -1238,10 +1297,11 @@ func (d *durable) writeLoop(w *way) {
 					sent = n
 				}
 			}
-			if every := d.pingAfter(w, now); w.pingAt.IsZero() && (w.lastPing.IsZero() ||
+			if every := d.pingAfter(w, now); w.pingAt.IsZero() && (w.lastPing.IsZero() && !now.Before(w.firstPing) ||
 				(every > 0 && now.Sub(w.heard) >= every && now.Sub(w.lastPing) >= every) ||
 				(w.inflightLen > 0 && now.Sub(w.progress) >= d.probeAfter(w))) {
 				w.pingAt, w.lastPing, w.pingToken = now, now, uint64(now.UnixNano())
+				d.spreadPing(w)
 				frame = append(frame, framePing, 0, 8)
 				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)
 			}
@@ -1267,14 +1327,16 @@ func (d *durable) writeLoop(w *way) {
 			if len(frame) == 0 {
 				break
 			}
-			if _, err := w.rw.Write(frame); err != nil {
-				d.lose(w, err)
-				return
-			}
-			w.carried.Add(uint64(len(frame)))
+			batch = append(batch, frame...)
 			if sent == 0 {
 				break
 			}
+			if len(batch) >= writeBatch && !flush() {
+				return
+			}
+		}
+		if !flush() {
+			return
 		}
 		timer.Reset(d.nextWake(w))
 		select {
@@ -1293,7 +1355,10 @@ func (d *durable) nextWake(w *way) time.Duration {
 	defer d.mu.Unlock()
 	now := time.Now()
 	next := d.cfg.deadAfter - now.Sub(w.heard)
-	if every := d.pingAfter(w, now); every > 0 {
+	if w.lastPing.IsZero() {
+		next = min(next, w.firstPing.Sub(now))
+	}
+	if every := d.pingAfter(w, now); every > 0 && !w.lastPing.IsZero() {
 		next = min(next, every-now.Sub(w.heard), every-now.Sub(w.lastPing))
 		if d.young(w, now) {
 			// Its youth ends: pings come less often from then on.

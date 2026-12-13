@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -597,4 +598,54 @@ func TestDurableSplitLeavesDNSOut(t *testing.T) {
 	if d > 64<<10 {
 		t.Errorf("DNS carried %d bytes", d)
 	}
+}
+
+// A way's quiet pings do not come like a clock's ticks: each waits
+// somewhat more or less than the interval. The server's first ping waits
+// a moment, unless the session is split; the client's goes at once.
+func TestPingsAreSpread(t *testing.T) {
+	d := newDurable(clientDurable, slog.New(slog.DiscardHandler))
+	w := &way{}
+	now := time.Now()
+	w.began = now.Add(-time.Hour) // no longer young
+	seen := map[time.Duration]bool{}
+	for range 50 {
+		d.spreadPing(w)
+		every := d.pingAfter(w, now)
+		if every < 6*time.Second || every > 14*time.Second {
+			t.Fatalf("a ping after %v, of every %v", every, clientDurable.pingEvery)
+		}
+		seen[every.Round(100*time.Millisecond)] = true
+	}
+	if len(seen) < 10 {
+		t.Errorf("the pings wait %d different times, of 50", len(seen))
+	}
+
+	srv := newDurable(serverDurable, slog.New(slog.DiscardHandler))
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go io.Copy(io.Discard, b)
+	sw, err := srv.attachWay(a, 0, wayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wait := time.Until(sw.firstPing); wait < 900*time.Millisecond || wait > 4*time.Second {
+		t.Errorf("the server's first ping waits %v", wait)
+	}
+	split := newDurable(serverDurable, slog.New(slog.DiscardHandler))
+	split.split = true
+	c, e := net.Pipe()
+	defer c.Close()
+	defer e.Close()
+	go io.Copy(io.Discard, e)
+	pw, err := split.attachWay(c, 0, wayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wait := time.Until(pw.firstPing); wait > 0 {
+		t.Errorf("split, the server's first ping waits %v", wait)
+	}
+	srv.Close()
+	split.Close()
 }

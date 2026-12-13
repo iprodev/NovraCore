@@ -33,6 +33,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/flynn/noise"
 )
@@ -173,6 +174,51 @@ type Conn struct {
 	pending []byte // decrypted bytes not yet returned by Read
 
 	wmu sync.Mutex
+	// While corked, what is written is held, to go in one piece: when
+	// the cork ends, or when corkMax bytes are held. werr is a failure
+	// of a write made when the cork ended, said by the next Write.
+	corked bool
+	corkN  uint64 // which cork is on: a later one outlasts an earlier one's end
+	held   []byte
+	werr   error
+}
+
+// corkMax is the most a cork holds before it lets what it holds go.
+const corkMax = 16 << 10
+
+// Cork holds what is written next until one more write comes, or for d,
+// so that the two go in one piece: the first things said on the channel,
+// written one after another (a hello and the frames after it), go as a web
+// page's request does, and not as small messages one after another. The
+// second write is not held: what it says (a ping, say) goes at once.
+func (c *Conn) Cork(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.wmu.Lock()
+	c.corked = true
+	c.corkN++
+	n := c.corkN
+	c.wmu.Unlock()
+	time.AfterFunc(d, func() {
+		c.wmu.Lock()
+		defer c.wmu.Unlock()
+		if c.corkN == n {
+			c.uncorkLocked()
+		}
+	})
+}
+
+// uncorkLocked ends the cork, sending what it held. Under c.wmu.
+func (c *Conn) uncorkLocked() {
+	if !c.corked {
+		return
+	}
+	c.corked = false
+	if len(c.held) > 0 && c.werr == nil {
+		_, c.werr = c.sealLocked(c.held)
+	}
+	c.held = nil
 }
 
 // Client runs the initiator side of the handshake without a user key (NK)
@@ -396,24 +442,53 @@ func (c *Conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// Write encrypts p in messages of at most maxPlaintext bytes.
+// Write encrypts p in messages of at most maxPlaintext bytes, all of them
+// written to the stream at once: a TLS stream below sends them in records
+// of its own size, not one small record for each.
 func (c *Conn) Write(p []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	total := 0
-	for len(p) > 0 {
-		n := min(len(p), maxPlaintext)
-		msg, err := c.send.Encrypt(nil, nil, p[:n])
-		if err != nil {
-			return total, err
-		}
-		if err := writeFrame(c.rw, msg); err != nil {
-			return total, err
-		}
-		total += n
-		p = p[n:]
+	if c.werr != nil {
+		return 0, c.werr
 	}
-	return total, nil
+	if c.corked {
+		first := len(c.held) == 0
+		c.held = append(c.held, p...)
+		if first && len(c.held) < corkMax {
+			return len(p), nil
+		}
+		c.uncorkLocked()
+		if c.werr != nil {
+			return 0, c.werr
+		}
+		return len(p), nil
+	}
+	return c.sealLocked(p)
+}
+
+// sealLocked encrypts p and writes it in one piece. Under c.wmu.
+func (c *Conn) sealLocked(p []byte) (int, error) {
+	out := make([]byte, 0, len(p)+(len(p)/maxPlaintext+1)*(2+16))
+	for rest := p; len(rest) > 0; {
+		n := min(len(rest), maxPlaintext)
+		at := len(out)
+		out = append(out, 0, 0)
+		var err error
+		out, err = c.send.Encrypt(out, nil, rest[:n])
+		if err != nil {
+			return 0, err
+		}
+		size := len(out) - at - 2
+		if size > 0xffff {
+			return 0, errors.New("noise: message too long")
+		}
+		binary.BigEndian.PutUint16(out[at:], uint16(size))
+		rest = rest[n:]
+	}
+	if _, err := c.rw.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // Close closes the underlying stream.

@@ -45,7 +45,37 @@ type realityInbound struct {
 	seen    *replays
 	log     *slog.Logger
 	now     func() time.Time
+
+	// What the site answers with, by name (siteShape).
+	shapesMu sync.Mutex
+	shapes   map[string]*siteShape
 }
+
+// siteShape is what the real site answers a browser with, where anyone on
+// the way sees it: the key exchange of its ServerHello, which is not
+// encrypted, and what it speaks over the connection (ALPN). The server
+// answers its clients the same way, so that it is not a site that answers
+// as the real one never does. Learned by asking the site, as a browser
+// would, and asked again after shapeFresh.
+type siteShape struct {
+	curve   tls.CurveID // 0: not known
+	alpn    string      // "": the site names none
+	known   bool
+	at      time.Time
+	tried   time.Time // when it was last asked
+	asking  bool
+	waiters chan struct{}
+}
+
+const (
+	shapeFresh = 30 * time.Minute
+	// shapeRetry: a site that could not be asked is not asked again for
+	// this long.
+	shapeRetry = time.Minute
+	// shapeWait is the longest a client's handshake waits for the site
+	// to be asked the first time.
+	shapeWait = 3 * time.Second
+)
 
 func newRealityInbound(in Inbound, key []byte, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) (*realityInbound, error) {
 	priv, err := ecdh.X25519().NewPrivateKey(key)
@@ -62,11 +92,15 @@ func newRealityInbound(in Inbound, key []byte, cfg session.ServerConfig, handle 
 	}
 	return &realityInbound{
 		key: priv, names: names, target: in.Target, cert: cert, session: cfg, handle: handle,
-		seen: newReplays(realityKept), log: log, now: time.Now,
+		seen: newReplays(realityKept), log: log, now: time.Now, shapes: map[string]*siteShape{},
 	}, nil
 }
 
 func (r *realityInbound) serve(ctx context.Context, ln net.Listener) error {
+	// The site is asked before the first client comes.
+	for name := range r.names {
+		go r.shapeOf(ctx, name)
+	}
 	return acceptLoop(ctx, ln, r.conn)
 }
 
@@ -114,7 +148,7 @@ func (r *realityInbound) conn(ctx context.Context, raw net.Conn) {
 		return
 	}
 	front := &prefixed{Conn: raw, r: io.MultiReader(bytes.NewReader(read), raw)}
-	conn := tls.Server(front, r.tlsConfig(authKey, hello.ServerName))
+	conn := tls.Server(front, r.tlsConfig(authKey, hello.ServerName, r.shapeOf(ctx, hello.ServerName)))
 	if err := conn.HandshakeContext(ctx); err != nil {
 		r.log.Debug("TLS handshake", "err", err)
 		return
@@ -169,11 +203,25 @@ func (r *realityInbound) authenticate(h *reality.Hello) []byte {
 }
 
 // tlsConfig answers a client whose hello opened: with a certificate for
-// the name it asked, whose serial only the server could make.
-func (r *realityInbound) tlsConfig(authKey []byte, name string) *tls.Config {
+// the name it asked, whose serial only the server could make, and with the
+// key exchange and the protocol the site answers with, where they are
+// known.
+func (r *realityInbound) tlsConfig(authKey []byte, name string, shape siteShape) *tls.Config {
+	protos := []string{"h2", "http/1.1"}
+	var curves []tls.CurveID
+	if shape.known {
+		protos = nil
+		if shape.alpn != "" {
+			protos = []string{shape.alpn}
+		}
+		if shape.curve != 0 {
+			curves = []tls.CurveID{shape.curve}
+		}
+	}
 	return &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		NextProtos: []string{"h2", "http/1.1"},
+		MinVersion:       tls.VersionTLS13,
+		NextProtos:       protos,
+		CurvePreferences: curves,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			spki, err := x509.MarshalPKIXPublicKey(&r.cert.PublicKey)
 			if err != nil {
@@ -196,6 +244,72 @@ func (r *realityInbound) tlsConfig(authKey []byte, name string) *tls.Config {
 			return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: r.cert}, nil
 		},
 	}
+}
+
+// shapeOf is what the site answers with for name: as last learned, asked
+// again in the background once it is old; the first time, asked now, for
+// at most shapeWait. Not known where the site could not be asked.
+func (r *realityInbound) shapeOf(ctx context.Context, name string) siteShape {
+	r.shapesMu.Lock()
+	sh, ok := r.shapes[name]
+	if !ok {
+		sh = &siteShape{}
+		r.shapes[name] = sh
+	}
+	now := r.now()
+	fresh := sh.known && now.Sub(sh.at) < shapeFresh
+	if !fresh && !sh.asking && (sh.tried.IsZero() || now.Sub(sh.tried) >= shapeRetry) {
+		sh.asking, sh.waiters, sh.tried = true, make(chan struct{}), now
+		go r.askSite(name, sh)
+	}
+	known, waiters := sh.known, sh.waiters
+	r.shapesMu.Unlock()
+	if !known && waiters != nil {
+		select {
+		case <-waiters:
+		case <-time.After(shapeWait):
+		case <-ctx.Done():
+		}
+	}
+	r.shapesMu.Lock()
+	defer r.shapesMu.Unlock()
+	return *sh
+}
+
+// askSite connects to the site as a browser does, for name, and keeps the
+// key exchange and protocol it answered with.
+func (r *realityInbound) askSite(name string, sh *siteShape) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var curve tls.CurveID
+	var alpn string
+	d := net.Dialer{Timeout: 10 * time.Second}
+	raw, err := d.DialContext(ctx, "tcp", r.target)
+	if err == nil {
+		c := tls.Client(raw, &tls.Config{ServerName: name, NextProtos: []string{"h2", "http/1.1"}, InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+		if err = c.HandshakeContext(ctx); err == nil {
+			st := c.ConnectionState()
+			curve, alpn = st.CurveID, st.NegotiatedProtocol
+		}
+		c.Close()
+	}
+	r.shapesMu.Lock()
+	defer r.shapesMu.Unlock()
+	if err == nil {
+		was := *sh
+		sh.curve, sh.alpn, sh.known, sh.at = curve, alpn, true, r.now()
+		if !was.known || was.curve != curve || was.alpn != alpn {
+			r.log.Info("the real site's answer, which the way answers with too", "name", name, "key exchange", curve.String(), "protocol", alpn)
+		}
+	} else {
+		r.log.Warn("the real site could not be asked how it answers; the way answers as it does by default", "name", name, "target", r.target, "err", err)
+		if sh.known {
+			sh.at = r.now() // what it said last stands a while longer
+		}
+	}
+	sh.asking = false
+	close(sh.waiters)
+	sh.waiters = nil
 }
 
 // toTarget hands a connection, and what was read from it, to the target.

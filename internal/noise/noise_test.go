@@ -7,8 +7,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type result struct {
@@ -284,5 +287,99 @@ func TestADevice(t *testing.T) {
 	}
 	if _, _, err := ClientFrom(nil, serverPub, userPriv, 0, []byte("short")); err == nil {
 		t.Error("a device named in too few bytes")
+	}
+}
+
+// writes records each Write to the stream below, and passes it on.
+type writes struct {
+	io.ReadWriteCloser
+	mu    sync.Mutex
+	sizes []int
+}
+
+func (w *writes) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.sizes = append(w.sizes, len(p))
+	w.mu.Unlock()
+	return w.ReadWriteCloser.Write(p)
+}
+
+func (w *writes) seen() []int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.sizes)
+}
+
+// What is written goes below in one piece: many Noise messages in one
+// write, and, corked, the first write with the next.
+func TestWritesInOnePiece(t *testing.T) {
+	priv, pub, _ := GenerateKey()
+	a, b := net.Pipe()
+	below := &writes{ReadWriteCloser: a}
+	srv := make(chan *Conn, 1)
+	go func() {
+		c, _, err := Accept(b, priv, everyone)
+		if err != nil {
+			t.Error(err)
+		}
+		srv <- c
+	}()
+	cli, err := Client(below, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := <-srv
+	got := make(chan []byte, 1)
+	read := func(n int) {
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(s, buf); err != nil {
+			t.Error(err)
+		}
+		got <- buf
+	}
+	start := len(below.seen())
+
+	// Many messages, one write.
+	big := bytes.Repeat([]byte("n"), 3*maxPlaintext+100)
+	go read(len(big))
+	if _, err := cli.Write(big); err != nil {
+		t.Fatal(err)
+	}
+	if b := <-got; !bytes.Equal(b, big) {
+		t.Fatal("other bytes arrived")
+	}
+	if w := below.seen()[start:]; len(w) != 1 {
+		t.Fatalf("writes below of %d bytes: %v", len(big), w)
+	}
+
+	// Corked: the first write waits for the second, and both go as one.
+	start = len(below.seen())
+	cli.Cork(time.Second)
+	go read(8)
+	cli.Write([]byte("hello"))
+	if w := below.seen()[start:]; len(w) != 0 {
+		t.Fatalf("the first write went at once: %v", w)
+	}
+	cli.Write([]byte("abc"))
+	if b := <-got; string(b) != "helloabc" {
+		t.Fatalf("got %q", b)
+	}
+	if w := below.seen()[start:]; len(w) != 1 {
+		t.Fatalf("the two writes went as %v", w)
+	}
+	// Then writes go at once.
+	go read(3)
+	cli.Write([]byte("xyz"))
+	if b := <-got; string(b) != "xyz" {
+		t.Fatalf("got %q", b)
+	}
+
+	// Corked, and nothing more written: it goes when the cork ends.
+	cli.Cork(30 * time.Millisecond)
+	go read(4)
+	began := time.Now()
+	cli.Write([]byte("lone"))
+	if b := <-got; string(b) != "lone" || time.Since(began) < 25*time.Millisecond {
+		t.Fatalf("got %q after %v", b, time.Since(began))
 	}
 }

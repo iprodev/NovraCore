@@ -527,8 +527,20 @@ func connectionOf(n, of int) string {
 	return strconv.Itoa(n+1) + " of " + strconv.Itoa(of)
 }
 
+// laneAfter is how long after the first lane has its session the others
+// are opened: between the two, at random.
+var laneAfter = [2]time.Duration{2 * time.Second, 6 * time.Second}
+
+func laneWait() time.Duration {
+	lo, hi := laneAfter[0], laneAfter[1]
+	if hi <= lo {
+		return lo
+	}
+	return lo + time.Duration(rand.Int64N(int64(hi-lo)))
+}
+
 // startLanesLocked opens, beside, the lanes after the first that have no
-// session, once the first has one. Under t.mu.
+// session, once the first has one, a few seconds later. Under t.mu.
 func (t *tunnel) startLanesLocked() {
 	if t.closed || len(t.lanes) < 2 {
 		return
@@ -542,6 +554,19 @@ func (t *tunnel) startLanesLocked() {
 		}
 		ln.starting = true
 		go func() {
+			// Not at once beside the first: a browser opens its next
+			// connections to a site as the page asks for them, not all in
+			// the same moment.
+			if wait := laneWait(); wait > 0 {
+				select {
+				case <-time.After(wait):
+				case <-t.done:
+					t.mu.Lock()
+					ln.starting = false
+					t.mu.Unlock()
+					return
+				}
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 			defer cancel()
 			go func() {

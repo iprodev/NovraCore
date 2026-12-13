@@ -60,11 +60,24 @@ func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error)
 		if agreed&noise.Ways == 0 {
 			agreed = 0
 		}
+		if err == nil {
+			conn.Cork(corkFor)
+		}
 		return conn, agreed, err
 	}
 	conn, err := noise.Client(rw, k.server)
+	if err == nil {
+		conn.Cork(corkFor)
+	}
 	return conn, 0, err
 }
+
+// corkFor is how long the first things said on a way are held, to go in
+// one piece: the hello and the session's first frames from a client, the
+// welcome and the first answers from a server. A web page's first request
+// is one piece; many small ones, one after another at once, are not what
+// a web site sees.
+var corkFor = 5 * time.Millisecond
 
 // id names the server and the user, so that a session is taken up only
 // by a way to the same server for the same user.
@@ -309,6 +322,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		}
 		return nil, err
 	}
+	conn.Cork(corkFor)
 	resume := agreed&noise.Ways != 0
 	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, way: way}, nil
 }

@@ -152,7 +152,8 @@ func TestWaysAreRenewed(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		// The lane is opened a few seconds after the first (laneAfter).
+		deadline := time.Now().Add(10 * time.Second)
 		for made.Load()-before < 2 && time.Now().Before(deadline) {
 			time.Sleep(20 * time.Millisecond)
 		}

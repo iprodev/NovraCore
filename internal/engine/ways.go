@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -52,8 +53,22 @@ type extra struct {
 
 // keepWays keeps the other ways of the session for as long as the engine
 // is connected, and lets them go when it is not.
+// extraAfter is how long after the chain in use took over the ways kept
+// beside it are added: between the two, at random. A browser does not
+// open a second site's connections in the moment it opens the first.
+var extraAfter = [2]time.Duration{8 * time.Second, 16 * time.Second}
+
+func extraWait() time.Duration {
+	lo, hi := extraAfter[0], extraAfter[1]
+	if hi <= lo {
+		return lo
+	}
+	return lo + time.Duration(rand.Int64N(int64(hi-lo)))
+}
+
 func (e *Engine) keepWays(s *session) {
 	defer s.work.Done()
+	wait := extraWait()
 	tick := time.NewTicker(waysEvery)
 	defer tick.Stop()
 	var (
@@ -234,8 +249,9 @@ func (e *Engine) keepWays(s *session) {
 			}
 		}
 
-		// More ways, if more are asked for.
-		for len(extras) < want {
+		// More ways, if more are asked for, once the chain in use has
+		// carried the session a while.
+		for len(extras) < want && now.Sub(at.since) >= wait {
 			i := e.nextWay(at, ways.Kind(), extras, resting, now)
 			if i < 0 {
 				break
