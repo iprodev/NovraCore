@@ -61,7 +61,30 @@ type Settings struct {
 	NoReport bool `json:"no_report,omitempty"`
 	// Subscriptions is how the pages profiles come from are fetched.
 	Subscriptions SubscriptionSettings `json:"subscriptions,omitzero"`
+	// Log is how much the engine says of what it does.
+	Log LogSettings `json:"log,omitzero"`
 }
+
+// LogSettings are how much the engine logs.
+type LogSettings struct {
+	// Level is the least a line must weigh to be logged: "debug" (all
+	// there is, for finding out why), "info" (what happens; the
+	// default, also for ""), "warn" (what goes wrong), "error" (what
+	// fails) or "none". Addresses are hidden at every level.
+	Level string `json:"level,omitempty"`
+}
+
+// The levels a log may be kept at.
+const (
+	LogDebug = "debug"
+	LogInfo  = "info"
+	LogWarn  = "warn"
+	LogError = "error"
+	LogNone  = "none"
+)
+
+// LogLevels are the levels LogSettings.Level may name, "" aside.
+var LogLevels = []string{LogDebug, LogInfo, LogWarn, LogError, LogNone}
 
 // SubscriptionSettings are how subscriptions' pages are fetched.
 type SubscriptionSettings struct {
@@ -356,6 +379,9 @@ func (s *Settings) Validate() error {
 		if s.SOCKS5.Username == "" && !loopback(host) {
 			return bad("socks5.listen %s: an address other devices can reach needs a username and a password", s.SOCKS5.Listen)
 		}
+	}
+	if s.Log.Level != "" && !slices.Contains(LogLevels, s.Log.Level) {
+		return bad("log.level: %q: want debug, info, warn, error or none", s.Log.Level)
 	}
 	if len(s.Subscriptions.UserAgent) > 200 || strings.ContainsAny(s.Subscriptions.UserAgent, "\r\n") {
 		return bad("subscriptions.user_agent: one line of at most 200 bytes")

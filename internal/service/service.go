@@ -112,6 +112,7 @@ func Run(ctx context.Context, o Options) error {
 		Registry: o.Registry, Logger: o.Logger, Memory: st, Network: platform.NetworkID,
 		OpenTUN: OpenTUN, Mark: tundev.DefaultMark, GeoDir: filepath.Join(st.Dir(), "geo"),
 	})
+	eng.SetLogLevel(settings.Log.Level)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup

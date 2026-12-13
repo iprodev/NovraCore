@@ -46,6 +46,8 @@ func TestSettings(t *testing.T) {
 		"resolvers of the user's own":    `{"dns_tunnel": {"resolvers": ["8.8.8.8", "tls://1.1.1.1"], "record": "aaaa", "off": ["9.9.9.9:53"]}}`,
 		"resolvers in place of a link's": `{"dns_tunnel": {"resolvers": ["8.8.8.8"], "mode": "replace", "record": "auto"}}`,
 		"A records":                      `{"dns_tunnel": {"record": "a"}}`,
+		"a log for finding out why":      `{"log": {"level": "debug"}}`,
+		"no log":                         `{"log": {"level": "none"}}`,
 	} {
 		if _, err := DecodeSettings([]byte(in)); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -55,6 +57,7 @@ func TestSettings(t *testing.T) {
 		"not JSON":                       `{`,
 		"another schema":                 `{"schema": 2}`,
 		"a field nobody knows":           `{"socks": {}}`,
+		"a log level nobody knows":       `{"log": {"level": "verbose"}}`,
 		"a proxy for everyone, open":     `{"socks5": {"listen": "0.0.0.0:1080"}}`,
 		"a proxy on a LAN address, open": `{"socks5": {"listen": "192.168.1.5:1080"}}`,
 		"a username alone":               `{"socks5": {"listen": "127.0.0.1:1080", "username": "me"}}`,

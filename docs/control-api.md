@@ -183,6 +183,13 @@ what the engine calls itself to them (`Novra` when unset; one line, at
 most 200 bytes), and `on_open`, for an app to fetch them all again when it
 is opened, which the engine itself does not read.
 
+`log.level` is how much the engine logs, from the moment it is put:
+`debug` (everything, for finding out why), `info` (what happens; the
+default, also when unset), `warn`, `error` or `none`. The log the app shows
+(`events.subscribe`) follows it. At `info` the client says each way to the
+server it loses, why (silent, closed, reset), how long it lived and what it
+carried, and each try to make it again that failed.
+
 `experimental` holds what is being tried out, each off unless set, and is
 left out of what `settings.get` answers while all of it is:
 `masque_connections` (0 to 8) is how many TCP connections WARP over MASQUE

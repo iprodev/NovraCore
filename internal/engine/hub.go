@@ -4,10 +4,13 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"sync"
+
+	"github.com/iprodev/novracore/internal/config"
 )
 
 // Update is one thing the engine tells its subscribers: a change of state,
@@ -128,10 +131,73 @@ func (h *hub) publishState(status Status) {
 	h.publish(Update{Status: &status})
 }
 
-// handler returns a log handler that publishes every record of level info
-// and above as an update.
-func (h *hub) handler() slog.Handler {
-	return slog.NewJSONHandler(logWriter{h}, &slog.HandlerOptions{Level: slog.LevelInfo})
+// handler returns a log handler that publishes every record of level at
+// least level as an update.
+func (h *hub) handler(level slog.Leveler) slog.Handler {
+	return slog.NewJSONHandler(logWriter{h}, &slog.HandlerOptions{Level: level})
+}
+
+// leveled is a log handler that lets through only records of level at
+// least level, whatever the handler it hands them to would take.
+type leveled struct {
+	h     slog.Handler
+	level slog.Leveler
+}
+
+func (l leveled) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= l.level.Level() && l.h.Enabled(ctx, level)
+}
+
+func (l leveled) Handle(ctx context.Context, r slog.Record) error { return l.h.Handle(ctx, r) }
+
+func (l leveled) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return leveled{l.h.WithAttrs(attrs), l.level}
+}
+
+func (l leveled) WithGroup(name string) slog.Handler {
+	return leveled{l.h.WithGroup(name), l.level}
+}
+
+// levelOf is the level a log kept at name lets through: "" is info; none
+// lets nothing through.
+func levelOf(name string) slog.Level {
+	switch name {
+	case config.LogDebug:
+		return slog.LevelDebug
+	case config.LogWarn:
+		return slog.LevelWarn
+	case config.LogError:
+		return slog.LevelError
+	case config.LogNone:
+		return slog.LevelError + 100
+	}
+	return slog.LevelInfo
+}
+
+// noGate is the gate of a log that the settings say nothing of: every
+// line goes on, to be taken or not by the handlers given (a command line's
+// -v sees debug lines).
+const noGate = slog.LevelDebug - 100
+
+// SetLogLevel keeps the engine's log at the level settings name
+// (config.LogSettings), from now on: what the app is shown, and, where
+// the settings say, what is logged anywhere. Lines logged before stay as
+// they were. "" is info for the app, and leaves the rest to the handlers
+// the engine was given.
+func (e *Engine) SetLogLevel(name string) {
+	level := levelOf(name)
+	gate := level
+	if name == "" {
+		gate = noGate
+	}
+	if e.logLevel.Level() == level && e.logGate.Level() == gate {
+		return
+	}
+	e.logLevel.Set(level)
+	e.logGate.Set(gate)
+	if level <= slog.LevelInfo {
+		e.log.Info("the log is kept at a new level", "level", cmp.Or(name, config.LogInfo))
+	}
 }
 
 // logWriter turns what the JSON handler writes, one record at a time, into

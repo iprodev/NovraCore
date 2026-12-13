@@ -3,6 +3,7 @@
 package session
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -105,6 +107,10 @@ type durableConfig struct {
 	quietDead time.Duration
 	// linger ends the session after that long without a way.
 	linger time.Duration
+	// sayLosses logs each way lost, and why, where the user reads it
+	// (info); otherwise only when debugging, as a server with many users
+	// would say too much.
+	sayLosses bool
 }
 
 // The client gives a way up sooner than the server, which waits longer
@@ -113,6 +119,7 @@ var (
 	clientDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
+		sayLosses: true,
 	}
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
@@ -130,6 +137,33 @@ var (
 	errReplaced = errors.New("session: ended for a newer one of the same user")
 	errLeft     = errors.New("session: the way was let go")
 )
+
+// lossOf says, in a few words, why a way was lost.
+func lossOf(err error) string {
+	switch {
+	case errors.Is(err, errSilent):
+		return "it went silent: a ping was not answered and nothing came"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "the other end closed it (or something on the way did)"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "it was reset (by the server, or something on the way)"
+	case errors.Is(err, syscall.ETIMEDOUT):
+		return "the network did not carry it any more (timed out)"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "the network went away"
+	case err == nil:
+		return "it ended"
+	}
+	return err.Error()
+}
+
+// roundTime rounds d for a log: to 100 ms under 10 s, to seconds above.
+func roundTime(d time.Duration) time.Duration {
+	if d < 10*time.Second {
+		return d.Round(100 * time.Millisecond)
+	}
+	return d.Round(time.Second)
+}
 
 // leaveWait is how long an end that asked to let a way go waits for the
 // far end's answer before it closes the way all the same, sending again
@@ -599,6 +633,7 @@ func (d *durable) drop(w *way, err error, lost bool) {
 		return
 	}
 	w.gone = true
+	quiet := time.Since(w.heard)
 	d.ways = slices.DeleteFunc(d.ways, func(o *way) bool { return o == w })
 	d.addResend(w.inflight)
 	w.inflight, w.inflightLen = nil, 0
@@ -617,7 +652,15 @@ func (d *durable) drop(w *way, err error, lost bool) {
 		return
 	}
 	if lost {
-		d.log.Debug("a way carrying the session was lost", "err", err, "ways left", left)
+		level := slog.LevelDebug
+		if d.cfg.sayLosses {
+			level = slog.LevelInfo
+		}
+		// How long it lived, what it carried and how long it had been
+		// silent tell a network that cuts ways soon after they are made,
+		// or once they carry, from one that went away.
+		d.log.Log(context.Background(), level, "a way to the server was lost", "why", lossOf(err),
+			"lived", roundTime(time.Since(w.began)), "carried", w.carried.Load(), "silent for", roundTime(quiet), "ways left", left)
 		if w.onLost != nil {
 			go w.onLost(err)
 		}

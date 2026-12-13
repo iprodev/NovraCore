@@ -170,7 +170,7 @@ func (e *Engine) keepWays(s *session) {
 			}
 			x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
 			if err != nil {
-				e.log.Debug("another way could not carry the session", "chain", i, "err", err)
+				e.log.Info("another way could not carry the session; tried again later", "chain", at.profile.Chains[i].Stages(), "err", err)
 				resting[i] = now
 				continue
 			}

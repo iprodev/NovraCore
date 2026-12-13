@@ -157,6 +157,10 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 			return out
 		},
 	})
+	// The log is kept at the level the settings ask for.
+	if settings, err := st.Settings(); err == nil {
+		eng.SetLogLevel(settings.Log.Level)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{
 		server: &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log},

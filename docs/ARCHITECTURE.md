@@ -2086,7 +2086,9 @@ Novra is licensed under **AGPL-3.0-or-later**.
   addresses and names are replaced by a tag (`ip-3f2a`, `host-9c01`), the
   same within one run, so that a log can be shared and still be followed;
   ports stay, and so do the device's own loopback addresses and `0.0.0.0`.
-  Nothing turns it off, debug logging included.
+  Nothing turns it off, debug logging included. How much is logged is a
+  setting (`log.level`: debug, info, warn, error, none), changed while
+  the engine runs.
 - **Concurrency:** every goroutine is started by an owner that cancels it via
   context and waits for it before returning.
 - **Testing:** table-driven unit tests; fuzz tests for every codec; an

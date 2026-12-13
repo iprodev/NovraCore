@@ -195,6 +195,9 @@ type Engine struct {
 	cfg Config
 	log *slog.Logger
 	hub *hub
+	// logLevel is the least a line must weigh to reach the app, and
+	// logGate to be logged anywhere (SetLogLevel).
+	logLevel, logGate slog.LevelVar
 
 	commands chan command
 	events   chan event
@@ -310,8 +313,11 @@ func New(cfg Config) *Engine {
 			return warp.MASQUECandidates(masqueCandidates)
 		},
 	}
-	// What the engine logs, wherever it goes, names no address.
-	e.log = slog.New(redact.NewHandler(tee{cfg.Logger.Handler(), e.hub.handler()}))
+	// What the engine logs, wherever it goes, names no address, and is
+	// as much as the settings ask (SetLogLevel).
+	e.logLevel.Set(slog.LevelInfo)
+	e.logGate.Set(noGate)
+	e.log = slog.New(redact.NewHandler(leveled{tee{cfg.Logger.Handler(), e.hub.handler(&e.logLevel)}, &e.logGate}))
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
 	return e
 }

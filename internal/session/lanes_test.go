@@ -306,3 +306,51 @@ func TestLanesSaidInTheLog(t *testing.T) {
 		t.Errorf("the log of a server without sessions that move:\n%s", said.String())
 	}
 }
+
+// The log says, where the user reads it, why a way was lost and how long
+// it lived: silent, or closed.
+func TestLossesSaidInTheLog(t *testing.T) {
+	saved := clientDurable
+	clientDurable.pingEvery, clientDurable.quietDead = 200*time.Millisecond, 500*time.Millisecond
+	defer func() { clientDurable = saved }()
+
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
+	var log lockedBuffer
+	tn.log = slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	w.silent.Store(true)
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(log.String(), "it went silent") {
+		if time.Now().After(deadline) {
+			t.Fatalf("a silent way's loss was not said:\n%s", log.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// A try made while it was silent is cut short.
+	w.silent.Store(false)
+	w.cut()
+	deadline = time.Now().Add(20 * time.Second)
+	for !strings.Contains(log.String(), "the way came back") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the way did not come back:\n%s", log.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	w.cut()
+	deadline = time.Now().Add(10 * time.Second)
+	for !strings.Contains(log.String(), "closed it") && !strings.Contains(log.String(), "was reset") {
+		if time.Now().After(deadline) {
+			t.Fatalf("a closed way's loss was not said:\n%s", log.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(log.String(), "lived=") || !strings.Contains(log.String(), "carried=") {
+		t.Errorf("how long it lived and what it carried:\n%s", log.String())
+	}
+}

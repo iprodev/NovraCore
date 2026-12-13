@@ -676,7 +676,7 @@ func (t *tunnel) restore(ln *lane, cs *clientSession) {
 			cs.close()
 			return
 		}
-		t.log.Debug("the way is not back yet", "attempt", attempt, "lane", ln.n, "err", err)
+		t.log.Info("the way is not back yet; tried again", "attempt", attempt, "connection", connectionOf(ln.n, t.wantLanes), "in", min(wait, 8*time.Second), "err", err)
 		if attempt == 1 && ln.n == 0 {
 			t.troubled()
 		}

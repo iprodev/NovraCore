@@ -1721,3 +1721,58 @@ func TestTunnelResolverOverDatagrams(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestLogLevel keeps the log at the level the settings ask: debug lines
+// reach the app when asked for, lighter lines stop at a heavier level, and
+// none stops everything.
+func TestLogLevel(t *testing.T) {
+	e := running(t, testpeer.NewExits(), nil)
+	sub := e.Subscribe()
+	defer sub.Cancel()
+	said := func(want string, within time.Duration) bool {
+		t.Helper()
+		deadline := time.After(within)
+		for {
+			select {
+			case u := <-sub.C:
+				if u.Log != nil && strings.Contains(string(u.Log), want) {
+					return true
+				}
+			case <-deadline:
+				return false
+			}
+		}
+	}
+	e.log.Debug("debug one")
+	if said("debug one", 200*time.Millisecond) {
+		t.Error("a debug line at the info level")
+	}
+	e.SetLogLevel("debug")
+	if !said("the log is kept at a new level", time.Second) {
+		t.Error("the new level was not said")
+	}
+	e.log.Debug("debug two")
+	if !said("debug two", time.Second) {
+		t.Error("a debug line at the debug level")
+	}
+	e.SetLogLevel("warn")
+	e.log.Info("info three")
+	e.log.Warn("warn three")
+	if !said("warn three", time.Second) {
+		t.Error("a warning at the warn level")
+	}
+	e.log.Info("info four")
+	if said("info four", 200*time.Millisecond) {
+		t.Error("an info line at the warn level")
+	}
+	e.SetLogLevel("none")
+	e.log.Error("error five")
+	if said("error five", 200*time.Millisecond) {
+		t.Error("an error at none")
+	}
+	e.SetLogLevel("")
+	e.log.Info("info six")
+	if !said("info six", time.Second) {
+		t.Error("an info line at the default level")
+	}
+}
