@@ -134,8 +134,10 @@ built anew by the next connection through it. `engine.connect` refuses
 what the user has sent (`up`) and received (`down`) through it, on every
 device that has the link, since the count was last reset; how much the user
 may move up and down together (`quota`, left out for no limit); when the
-user's access ends (`expires`, left out for never); and when the server said
-so (`checked`). The engine asks once connected and every minute after,
+user's access ends (`expires`, left out for never); what the server's
+operator does not want the app to show of what is left (`hide`, left out
+for nothing: `volume` for the bytes, which are then not told either, and
+`days` for the end, likewise); and when the server said so (`checked`). The engine asks once connected and every minute after,
 and leaves it out for servers without accounts, links without a user key,
 and other kinds of chain. `refusal` is there when the engine failed because
 the server turned the user away on every way: `expired`, `used_up` or

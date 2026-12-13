@@ -5,7 +5,10 @@ package session
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,4 +254,55 @@ func TestLanesShared(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 		first.silent.Store(true)
 	})
+}
+
+// lockedBuffer is a log written to from several goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// The log says, at the level a user reads it at, each connection to the
+// server that is up, and how many are; and where the server keeps no
+// sessions that move, that there is one alone.
+func TestLanesSaidInTheLog(t *testing.T) {
+	srv := startEchoServer(t, true)
+	tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), transport.Env{Lanes: 3})
+	var log lockedBuffer
+	tn.log = slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := tn.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	laneSessions(t, tn, 3)
+	for _, want := range []string{`connection="1 of 3"`, `connection="2 of 3"`, `connection="3 of 3"`} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("the log does not say %s:\n%s", want, log.String())
+		}
+	}
+	if !strings.Contains(log.String(), "up=3") {
+		t.Errorf("the log does not say three are up:\n%s", log.String())
+	}
+
+	still := startEchoServer(t, false)
+	one := newTestTunnel(t, still.addr, userKeys(t, still.public), transport.Env{Lanes: 3})
+	var said lockedBuffer
+	one.log = slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := one.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(said.String(), "one connection to the server, not more: the server keeps no sessions that move") {
+		t.Errorf("the log of a server without sessions that move:\n%s", said.String())
+	}
 }

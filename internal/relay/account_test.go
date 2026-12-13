@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -22,6 +23,9 @@ func TestAccount(t *testing.T) {
 		{"kept", func(context.Context) (Account, bool) {
 			return Account{Name: "hemn", Up: 1, Down: 2, Quota: 50e9, Expires: exp}, true
 		}, Account{Name: "hemn", Up: 1, Down: 2, Quota: 50e9, Expires: exp}, transport.DialOK},
+		{"what the app is not to show", func(context.Context) (Account, bool) {
+			return Account{Name: "hemn", Expires: exp, Hide: []string{HideVolume}}, true
+		}, Account{Name: "hemn", Expires: exp, Hide: []string{HideVolume}}, transport.DialOK},
 		{"none to tell", func(context.Context) (Account, bool) { return Account{}, false }, Account{}, transport.DialNotAllowed},
 		{"no accounts", nil, Account{}, transport.DialCommandNotSupported},
 	} {
@@ -31,7 +35,7 @@ func TestAccount(t *testing.T) {
 		a.SetDeadline(time.Now().Add(5 * time.Second))
 		got, err := AskAccount(a)
 		a.Close()
-		if transport.CodeOf(err) != tc.code || got != tc.want {
+		if transport.CodeOf(err) != tc.code || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %+v, %v", tc.name, got, err)
 		}
 	}

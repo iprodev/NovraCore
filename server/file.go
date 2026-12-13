@@ -24,6 +24,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -236,6 +237,27 @@ type User struct {
 	// Devices is how many of the user's devices may be connected at
 	// once; any number if 0. One past it is turned away, told why.
 	Devices int `json:"devices,omitempty"`
+	// Hide is what the user's app is not shown of what is left of the
+	// account: "volume" (what they may still move) and "days" (until
+	// when). Neither is told it.
+	Hide []string `json:"hide,omitempty"`
+}
+
+// checkHide checks what an account hides from its user's app, and gives
+// it in order, each once; nil for nothing.
+func checkHide(list []string) ([]string, error) {
+	var out []string
+	for _, h := range []string{relay.HideVolume, relay.HideDays} {
+		if slices.Contains(list, h) {
+			out = append(out, h)
+		}
+	}
+	for _, h := range list {
+		if h != relay.HideVolume && h != relay.HideDays {
+			return nil, fmt.Errorf("hide: %q: want %q or %q", h, relay.HideVolume, relay.HideDays)
+		}
+	}
+	return out, nil
 }
 
 // API is the management API.
@@ -567,6 +589,9 @@ func (f *File) Validate() error {
 		}
 		if u.Devices < 0 {
 			return bad("%s: devices below zero", where)
+		}
+		if _, err := checkHide(u.Hide); err != nil {
+			return bad("%s: %v", where, err)
 		}
 	}
 	if f.API != nil {

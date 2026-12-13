@@ -162,7 +162,17 @@ type Account struct {
 	Quota int64 `json:"quota,omitempty"`
 	// Expires is when the user's access ends; zero for never.
 	Expires time.Time `json:"expires,omitzero"`
+	// Hide is what the user's app is not to show of what is left:
+	// HideVolume, HideDays. What is hidden is not told either.
+	Hide []string `json:"hide,omitempty"`
 }
+
+// What an account may keep from its user's app: what they may still move,
+// and until when.
+const (
+	HideVolume = "volume"
+	HideDays   = "days"
+)
 
 // noAddress is what an account request names, since it needs none: an
 // address must have a port, so it has port 1.

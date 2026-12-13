@@ -402,6 +402,32 @@ func TestPhaseEightAPI(t *testing.T) {
 		t.Errorf("alice's devices changed: %v %+v", err, u)
 	}
 
+	// What her app is not shown of what is left: kept in order, each
+	// once; told nothing else; and shown again.
+	hide := []string{"days", "volume", "days"}
+	if _, err := ts.call("PATCH", "/api/users/alice", ChangeUserRequest{Hide: &hide}, &u); err != nil || strings.Join(u.Hide, " ") != "volume days" {
+		t.Errorf("alice's app hides: %v %+v", err, u)
+	}
+	if f := ts.File(); strings.Join(f.Users[0].Hide, " ") != "volume days" {
+		t.Errorf("the file keeps %v", f.Users[0].Hide)
+	}
+	wrong := []string{"name"}
+	if code, _ := ts.call("PATCH", "/api/users/alice", ChangeUserRequest{Hide: &wrong}, nil); code != http.StatusBadRequest {
+		t.Errorf("hiding the name: %d", code)
+	}
+	var erin UserView
+	if code, err := ts.call("POST", "/api/users", NewUserRequest{Name: "erin", Hide: []string{"days"}}, &erin); err != nil || code != http.StatusCreated || strings.Join(erin.Hide, " ") != "days" {
+		t.Errorf("erin: %d %v %+v", code, err, erin)
+	}
+	none := []string{}
+	var shown UserView
+	if _, err := ts.call("PATCH", "/api/users/alice", ChangeUserRequest{Hide: &none}, &shown); err != nil || shown.Name != "alice" || len(shown.Hide) != 0 {
+		t.Errorf("alice's app shows it all again: %v %+v", err, shown)
+	}
+	if f := ts.File(); f.Users[0].Hide != nil {
+		t.Errorf("the file keeps %v", f.Users[0].Hide)
+	}
+
 	// The TLS way changed: its name, its forms, and back.
 	name, forms := "other.test", []string{"pieces"}
 	var w WayView

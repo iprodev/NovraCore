@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -37,6 +38,15 @@ func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, er
 			Fingerprint: carrier.FingerprintGo,
 			Dial: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
 				return e.out.DialStream(ctx, transport.AddressFromAddrPort(addr))
+			},
+			// A resolver asked over UDP is asked over the way's datagrams;
+			// over TCP where the way carries none.
+			DialPacket: func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error) {
+				conn, err := e.out.DialPacket(ctx, transport.AddressFromAddrPort(addr))
+				if transport.CodeOf(err) == transport.DialCommandNotSupported {
+					return nil, fmt.Errorf("%w: %w", errors.ErrUnsupported, err)
+				}
+				return conn, err
 			},
 		}))
 	}

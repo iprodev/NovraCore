@@ -81,6 +81,7 @@ func TestWhatTheFileMayNotSay(t *testing.T) {
 		"same key twice":        func(f *File) { other.Key = f.Users[0].Key; f.Users = append(f.Users, other) },
 		"bad key":               func(f *File) { f.Users[0].Key = "00" },
 		"bad expiry":            func(f *File) { f.Users[0].Expires = "next week" },
+		"hiding the name":       func(f *File) { f.Users[0].Hide = []string{"name"} },
 		"short token":           func(f *File) { f.API.Token = "short" },
 		"api without a port":    func(f *File) { f.API.Listen = "127.0.0.1" },
 		"pipe without upstream": func(f *File) { f.Exit.Mode = ModePipe },

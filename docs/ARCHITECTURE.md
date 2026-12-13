@@ -229,7 +229,9 @@ With a tunnel device, every DNS query an application sends, whomever it is
 sent to, over UDP or TCP, is answered by the engine's own resolver
 (`internal/tundns`, implemented). A name is asked **through the active
 chain**, at the resolvers of `tun.dns` — DNS over HTTPS at `1.1.1.1` and
-`8.8.8.8` unless set otherwise; `tls://` and `tcp://` resolvers work too —
+`8.8.8.8` unless set otherwise; `tls://`, `tcp://` and `udp://` resolvers
+work too, the last over the way's datagrams, and over TCP where it carries
+none —
 and the answer is remembered for as long as it allows, between five seconds
 and five minutes. No name is asked of the local network while connected.
 

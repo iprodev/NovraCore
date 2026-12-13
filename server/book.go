@@ -48,6 +48,7 @@ type account struct {
 	expires  time.Time
 	disabled bool
 	devices  int // how many devices at once; any number if 0
+	hide     []string
 
 	up, down atomic.Int64
 	sessions map[*live]struct{}
@@ -160,6 +161,7 @@ func (b *book) set(users []User, keyless bool) error {
 		a.expires = e.expires
 		a.disabled = e.u.Disabled
 		a.devices = e.u.Devices
+		a.hide = slices.Clone(e.u.Hide)
 		byName[a.name] = a
 		byKey[a.public] = a
 	}
@@ -455,6 +457,14 @@ func (b *book) accountOf(p *session.Pass) (relay.Account, bool) {
 		acc.Down += sh.UsedElsewhere
 		acc.Quota = sh.Quota
 	}
+	// What the user's app is not to show, it is not told.
+	if slices.Contains(a.hide, relay.HideVolume) {
+		acc.Up, acc.Down, acc.Quota = 0, 0, 0
+	}
+	if slices.Contains(a.hide, relay.HideDays) {
+		acc.Expires = time.Time{}
+	}
+	acc.Hide = slices.Clone(a.hide)
 	return acc, true
 }
 

@@ -1640,3 +1640,84 @@ func TestSwitchKeepsTheDevice(t *testing.T) {
 		t.Error("the device outlived the connection")
 	}
 }
+
+// TestTunnelResolverOverDatagrams asks the names of the device's
+// applications of a resolver over UDP: over the way's datagrams where it
+// carries them, over TCP where it does not.
+func TestTunnelResolverOverDatagrams(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var devices []*testpeer.Apps
+	for range 2 {
+		apps, err := testpeer.NewApps(netip.MustParseAddr("192.168.1.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer apps.Close()
+		devices = append(devices, apps)
+	}
+	opened := 0
+	w := testpeer.NewExits()
+	e := running(t, w, func(cfg *Config) {
+		cfg.OpenTUN = func(o TUNOptions) (TUNDevice, error) {
+			d := devices[opened]
+			opened++
+			return named{d.Device(), fmt.Sprintf("test%d", opened-1)}, nil
+		}
+	})
+	e.healthInterval = time.Hour
+	echo := func(apps *testpeer.Apps) {
+		t.Helper()
+		conn, err := apps.DialContext(ctx, "tcp", "echo.test:80")
+		if err != nil {
+			t.Fatalf("a destination by name: %v", err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		conn.Write([]byte("GET / HTTP/1.1\r\nHost: echo.test\r\n\r\n"))
+		got := make([]byte, 14)
+		if _, err := io.ReadFull(conn, got); err != nil || string(got) != "GET / HTTP/1.1" {
+			t.Fatalf("the echo through the device: %q, %v", got, err)
+		}
+	}
+
+	settings := settingsFor()
+	settings.SOCKS5.Listen = config.SOCKS5Off
+	settings.TUN = config.TUNSettings{Enabled: true, DNS: []string{"udp://198.51.100.99"}, CloseOnSwitch: true}
+
+	// A way that carries datagrams: the resolver is asked over them.
+	options, _ := json.Marshal(map[string]any{"type": "fake", "name": "a", "packets": true})
+	packets := config.Profile{Schema: config.SchemaVersion, ID: "packets", Name: "Packets", Chains: []config.Chain{{
+		Exit: config.Stage{Type: "fake", Options: options}, Carrier: config.Stage{Type: "direct"},
+	}}}
+	if err := e.Connect(ctx, packets, settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, e, StateConnected)
+	w.Reached()
+	w.Datagrams()
+	echo(devices[0])
+	if got := strings.Join(w.Datagrams(), " "); !strings.Contains(got, "198.51.100.99:53") {
+		t.Errorf("datagrams went to %v", got)
+	}
+	if reached := strings.Join(w.Reached(), " "); strings.Contains(reached, "198.51.100.99") {
+		t.Errorf("the resolver was asked over a stream: %s", reached)
+	}
+
+	// A way that carries none: over TCP, through it.
+	if err := e.Connect(ctx, profileOf("b"), settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, e, StateConnected)
+	w.Reached()
+	echo(devices[1])
+	if reached := strings.Join(w.Reached(), " "); !strings.Contains(reached, "198.51.100.99:53") {
+		t.Errorf("asked of the exit: %s", reached)
+	}
+	if got := w.Datagrams(); len(got) != 0 {
+		t.Errorf("datagrams went to %v through a way that carries none", got)
+	}
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

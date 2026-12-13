@@ -58,6 +58,8 @@ type UserView struct {
 	// (any number if 0); Online, those connected now.
 	Devices int      `json:"devices,omitempty"`
 	Online  []Online `json:"online,omitempty"`
+	// Hide is what the user's app is not shown of what is left.
+	Hide []string `json:"hide,omitempty"`
 	// State is "active", "expired", "used up" or "disabled".
 	State string `json:"state"`
 	Link  string `json:"link,omitempty"`
@@ -111,6 +113,9 @@ type NewUserRequest struct {
 	Expires string `json:"expires,omitempty"`
 	Note    string `json:"note,omitempty"`
 	Devices int    `json:"devices,omitempty"`
+	// Hide is what the user's app is not shown of what is left: "volume",
+	// "days".
+	Hide []string `json:"hide,omitempty"`
 	// Key is the user's private key, in hexadecimal: for a user who has
 	// the same key on several servers (a panel's), and so one link for
 	// all. A new one if not given.
@@ -129,8 +134,10 @@ type ChangeUserRequest struct {
 	Disabled *bool   `json:"disabled,omitempty"`
 	Note     *string `json:"note,omitempty"`
 	Devices  *int    `json:"devices,omitempty"`
-	Reset    bool    `json:"reset,omitempty"`
-	NewKey   bool    `json:"new_key,omitempty"`
+	// Hide replaces what the user's app is not shown; [] shows it all.
+	Hide   *[]string `json:"hide,omitempty"`
+	Reset  bool      `json:"reset,omitempty"`
+	NewKey bool      `json:"new_key,omitempty"`
 	// Key sets the user's key (hexadecimal), as NewKey does at random.
 	Key string `json:"key,omitempty"`
 }
@@ -457,7 +464,7 @@ func (s *Server) view(u User, usage map[string]Usage, online map[string][]Online
 	v := UserView{
 		Name: u.Name, Quota: int64(u.Quota), Up: use.Up, Down: use.Down, Used: use.Up + use.Down,
 		Expires: u.Expires, ExpiresAt: exp, Disabled: u.Disabled, Note: u.Note, Sessions: use.Sessions,
-		Devices: u.Devices, Online: online[u.Name], State: "active",
+		Devices: u.Devices, Online: online[u.Name], Hide: u.Hide, State: "active",
 	}
 	switch {
 	case u.Disabled:
@@ -567,6 +574,11 @@ func (s *Server) newUser(req NewUserRequest) (User, error) {
 	if req.Devices < 0 {
 		return User{}, badRequest("devices below zero")
 	}
+	hide, err := checkHide(req.Hide)
+	if err != nil {
+		return User{}, badRequest("%v", err)
+	}
+	u.Hide = hide
 	if req.Key != "" {
 		if err := checkKey(req.Key); err != nil {
 			return User{}, err
@@ -638,6 +650,13 @@ func ChangeUser(u *User, req ChangeUserRequest, now time.Time) error {
 			return badRequest("devices below zero")
 		}
 		u.Devices = *req.Devices
+	}
+	if req.Hide != nil {
+		hide, err := checkHide(*req.Hide)
+		if err != nil {
+			return badRequest("%v", err)
+		}
+		u.Hide = hide
 	}
 	if req.Key != "" {
 		if req.NewKey {

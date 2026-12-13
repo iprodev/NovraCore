@@ -4,10 +4,12 @@ package server
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/session"
 )
 
@@ -57,7 +59,7 @@ func TestTheBook(t *testing.T) {
 	// sessions are ended and she is refused.
 	a1 := want(publicOf(t, alice), noise.Admitted, true)
 	a2 := want(publicOf(t, alice), noise.Admitted, true)
-	if a, ok := b.accountOf(a1); !ok || a.Name != "alice" || a.Quota != 1000 {
+	if a, ok := b.accountOf(a1); !ok || a.Name != "alice" || a.Quota != 1000 || a.Hide != nil {
 		t.Errorf("alice's account: %+v, %v", a, ok)
 	}
 	a1.Count(300, 0)
@@ -225,4 +227,36 @@ func TestDevices(t *testing.T) {
 	ali.Devices = 0
 	b.set([]User{ali}, false)
 	come("dd", "192.0.2.8:1", noise.Admitted)
+}
+
+// What an account hides from its user's app, the app is told it does, and
+// is not told.
+func TestTheAccountHidesWhatIsLeft(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	b := newBook(func() time.Time { return now })
+	alice, _ := NewUser("alice")
+	alice.Quota, alice.Expires = 1000, "2027-01-10"
+	if err := b.set([]User{alice}, false); err != nil {
+		t.Fatal(err)
+	}
+	p, _, _ := b.gate(publicOf(t, alice), session.Hello{})
+	p.Count(100, 200)
+	for _, tc := range []struct {
+		hide []string
+		want relay.Account
+	}{
+		{nil, relay.Account{Name: "alice", Up: 100, Down: 200, Quota: 1000, Expires: time.Date(2027, 1, 11, 0, 0, 0, 0, time.UTC)}},
+		{[]string{"volume"}, relay.Account{Name: "alice", Expires: time.Date(2027, 1, 11, 0, 0, 0, 0, time.UTC), Hide: []string{"volume"}}},
+		{[]string{"days"}, relay.Account{Name: "alice", Up: 100, Down: 200, Quota: 1000, Hide: []string{"days"}}},
+		{[]string{"volume", "days"}, relay.Account{Name: "alice", Hide: []string{"volume", "days"}}},
+	} {
+		alice.Hide = tc.hide
+		if err := b.set([]User{alice}, false); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := b.accountOf(p)
+		if !ok || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("hiding %v: %+v", tc.hide, got)
+		}
+	}
 }

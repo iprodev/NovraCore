@@ -230,7 +230,9 @@ type TUNSettings struct {
 	MTU int `json:"mtu,omitempty"`
 	// DNS are the resolvers the names applications ask for are looked up
 	// at, through the tunnel, written as in a link: https://1.1.1.1/dns-query,
-	// tls://1.1.1.1 or tcp://1.1.1.1. They are asked in order.
+	// tls://1.1.1.1, tcp://1.1.1.1, or udp://1.1.1.1 (or the address
+	// alone), asked over the way's datagrams, and over TCP where the way
+	// carries none. They are asked in order.
 	DNS []string `json:"dns"`
 	// IPv4Only answers no question for an IPv6 address and refuses IPv6
 	// destinations, so that applications use IPv4: for servers without
@@ -440,12 +442,8 @@ func (s *Settings) Validate() error {
 		return bad("experimental.masque_connections: want 0 to %d", MaxMASQUEConnections)
 	}
 	for i, text := range s.TUN.DNS {
-		resolver, err := carrier.ParseResolver(text)
-		if err != nil {
+		if _, err := carrier.ParseResolver(text); err != nil {
 			return bad("tun.dns[%d]: %v", i, err)
-		}
-		if resolver.Scheme == carrier.SchemeUDP {
-			return bad("tun.dns[%d]: %s: the tunnel's resolvers are asked over a stream: https://, tls:// or tcp://", i, text)
 		}
 	}
 	return nil

@@ -174,6 +174,9 @@ type Account struct {
 	Quota int64 `json:"quota,omitempty"`
 	// Expires is when the user's access ends; zero for never.
 	Expires time.Time `json:"expires,omitzero"`
+	// Hide is what the app is not to show of what is left: "volume" (what
+	// the user may still move, and has moved) and "days" (until when).
+	Hide []string `json:"hide,omitempty"`
 	// Checked is when the server said so.
 	Checked time.Time `json:"checked"`
 }
@@ -1330,7 +1333,7 @@ func (e *Engine) watchAccount(ctx context.Context, gen uint64, ch *chain.Chain) 
 		cancel()
 		switch {
 		case err == nil:
-			acc := &Account{Name: a.Name, Up: a.Up, Down: a.Down, Quota: a.Quota, Expires: a.Expires, Checked: time.Now()}
+			acc := &Account{Name: a.Name, Up: a.Up, Down: a.Down, Quota: a.Quota, Expires: a.Expires, Hide: a.Hide, Checked: time.Now()}
 			e.mu.Lock()
 			current := e.current == gen
 			if current {

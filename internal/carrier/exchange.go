@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -59,6 +61,12 @@ type Options struct {
 	// Dial, if set, makes the streams to TCP, TLS and HTTPS resolvers,
 	// for example through a tunnel. Nil means from this device.
 	Dial func(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
+	// DialPacket, if set, makes the datagram sockets to UDP resolvers,
+	// for example through a tunnel; packets are written to them with the
+	// resolver's address. An error that is errors.ErrUnsupported (a
+	// tunnel that carries no datagrams) has the resolver asked over TCP,
+	// through Dial. Nil means from this device.
+	DialPacket func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error)
 	// Fragment, if set, cuts the ClientHello to TLS and HTTPS resolvers
 	// into pieces (internal/tlsfrag), where they are reached from this
 	// device: a censor that reads the name a resolver is asked by from
@@ -100,7 +108,7 @@ func NewClient(e Endpoint, o Options) Client {
 	case SchemeHTTPS:
 		return newHTTPSClient(e, o)
 	}
-	return &udpClient{addr: e.Addr, tcp: newStreamClient(func(ctx context.Context) (net.Conn, error) {
+	return &udpClient{addr: e.Addr, packet: o.DialPacket, tcp: newStreamClient(func(ctx context.Context) (net.Conn, error) {
 		return o.dial(ctx, e.Addr)
 	})}
 }
@@ -173,6 +181,10 @@ func contextError(ctx context.Context) error {
 // must match both the port and the ID of its query to be taken.
 type udpClient struct {
 	addr netip.AddrPort
+	// packet, if set, opens the datagram socket a query goes over: through
+	// a tunnel, where a packet may be lost, so the query is sent again
+	// every udpResend until an answer comes.
+	packet func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error)
 	// tcp asks the same resolver over TCP, for an answer that came cut
 	// short over UDP (RFC 7766): the resolver takes less over UDP than
 	// the answer needs.
@@ -181,6 +193,10 @@ type udpClient struct {
 
 func (c *udpClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
 	resp, rtt, err := c.exchangeUDP(ctx, query)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// Nothing carries datagrams to the resolver: it is asked over TCP.
+		return c.tcp.Exchange(ctx, query)
+	}
 	if err != nil || !truncated(resp) {
 		return resp, rtt, err
 	}
@@ -198,24 +214,46 @@ func (c *udpClient) exchangeUDP(ctx context.Context, query []byte) ([]byte, time
 	if err != nil {
 		return nil, 0, fmt.Errorf("carrier: query: %w", err)
 	}
-	conn, err := sockmark.DialUDP(ctx, c.addr)
+	conn, write, err := c.open(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Now()) })
+	var mu sync.Mutex
+	done := false
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		done = true
+		conn.SetReadDeadline(time.Now())
+		mu.Unlock()
+	})
 	defer stop()
 
 	start := time.Now()
-	if _, err := conn.Write(query); err != nil {
+	sent := start
+	if err := write(query); err != nil {
 		return nil, 0, err
 	}
 	buf := make([]byte, udpBufferSize)
 	for {
-		n, err := conn.Read(buf)
+		if c.packet != nil {
+			mu.Lock()
+			if !done {
+				conn.SetReadDeadline(sent.Add(udpResend))
+			}
+			mu.Unlock()
+		}
+		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, 0, contextError(ctx)
+			}
+			if c.packet != nil && timedOut(err) {
+				sent = time.Now()
+				if err := write(query); err != nil {
+					return nil, 0, err
+				}
+				continue
 			}
 			return nil, 0, err
 		}
@@ -223,6 +261,35 @@ func (c *udpClient) exchangeUDP(ctx context.Context, query []byte) ([]byte, time
 			return bytes.Clone(buf[:n]), time.Since(start), nil
 		}
 	}
+}
+
+// timedOut reports whether a read ended at its deadline.
+func timedOut(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
+}
+
+// udpResend is how long a query sent through a tunnel is waited on before
+// it is sent again.
+const udpResend = time.Second
+
+// open opens the datagram socket a query goes over, and says how a packet
+// is written on it: from this device, a socket connected to the resolver;
+// otherwise one the caller's dialer opened.
+func (c *udpClient) open(ctx context.Context) (net.PacketConn, func([]byte) error, error) {
+	if c.packet == nil {
+		conn, err := sockmark.DialUDP(ctx, c.addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		return conn, func(b []byte) error { _, err := conn.Write(b); return err }, nil
+	}
+	conn, err := c.packet(ctx, c.addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	to := net.UDPAddrFromAddrPort(c.addr)
+	return conn, func(b []byte) error { _, err := conn.WriteTo(b, to); return err }, nil
 }
 
 func (c *udpClient) Close() error { return c.tcp.Close() }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,7 @@ type Exits struct {
 	open    int
 	dials   int
 	reached []string       // where streams were dialled to
+	packets []string       // where datagram sockets were opened to
 	through []string       // the same, as "exit>destination"
 	holding map[string]int // by the exits that are open
 	clashes []string
@@ -139,9 +141,19 @@ type exitOptions struct {
 	Holds   []string `json:"holds"`
 }
 
+// Datagrams returns where datagram sockets were opened to, since it was
+// last asked.
+func (x *Exits) Datagrams() []string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	got := x.packets
+	x.packets = nil
+	return got
+}
+
 // Spec returns the exit to register. It runs on any carrier that carries
-// streams. Its options are name, packets for whether it says it carries
-// datagrams (it carries none), and holds for the names it holds.
+// streams. Its options are name, packets for whether it carries datagrams
+// (to resolvers, on port 53, alone), and holds for the names it holds.
 func (x *Exits) Spec() transport.Spec {
 	return transport.Spec{
 		Kind: transport.KindExit, Name: "fake",
@@ -278,23 +290,7 @@ func answerDNS(conn net.Conn) {
 		if _, err := io.ReadFull(conn, query); err != nil {
 			return
 		}
-		var p dnsmessage.Parser
-		h, err := p.Start(query)
-		if err != nil {
-			return
-		}
-		q, err := p.Question()
-		if err != nil {
-			return
-		}
-		b := dnsmessage.NewBuilder(make([]byte, 2, 514), dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true})
-		b.StartQuestions()
-		b.Question(q)
-		b.StartAnswers()
-		if q.Type == dnsmessage.TypeA {
-			b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: ExitsAddress.As4()})
-		}
-		msg, err := b.Finish()
+		msg, err := answerOf(query, make([]byte, 2, 514))
 		if err != nil {
 			return
 		}
@@ -305,6 +301,110 @@ func answerDNS(conn net.Conn) {
 	}
 }
 
-func (f *fakeExit) DialPacket(context.Context, transport.Address) (net.PacketConn, error) {
-	return nil, errors.New("the stand-in exits carry no datagrams")
+// answerOf answers a query after the bytes of buf: ExitsAddress if it
+// asks for an IPv4 address, no records otherwise.
+func answerOf(query, buf []byte) ([]byte, error) {
+	var p dnsmessage.Parser
+	h, err := p.Start(query)
+	if err != nil {
+		return nil, err
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, err
+	}
+	b := dnsmessage.NewBuilder(buf, dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true})
+	b.StartQuestions()
+	b.Question(q)
+	b.StartAnswers()
+	if q.Type == dnsmessage.TypeA {
+		b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: ExitsAddress.As4()})
+	}
+	return b.Finish()
+}
+
+func (f *fakeExit) DialPacket(_ context.Context, dst transport.Address) (net.PacketConn, error) {
+	if !f.packets {
+		return nil, errors.New("the stand-in exit carries no datagrams")
+	}
+	if dst.Port() != 53 {
+		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: errors.New("the stand-in exits carry datagrams to resolvers alone")}
+	}
+	f.exits.mu.Lock()
+	f.exits.packets = append(f.exits.packets, dst.String())
+	f.exits.mu.Unlock()
+	return newResolverPackets(), nil
+}
+
+// resolverPackets is a datagram socket to a resolver that answers as
+// answerDNS does, a packet for each query.
+type resolverPackets struct {
+	answers chan []byte
+	done    chan struct{}
+	once    sync.Once
+
+	mu       sync.Mutex
+	deadline time.Time
+	changed  chan struct{}
+}
+
+func newResolverPackets() *resolverPackets {
+	return &resolverPackets{answers: make(chan []byte, 16), done: make(chan struct{}), changed: make(chan struct{})}
+}
+
+func (r *resolverPackets) WriteTo(b []byte, _ net.Addr) (int, error) {
+	select {
+	case <-r.done:
+		return 0, net.ErrClosed
+	default:
+	}
+	answer, err := answerOf(b, nil)
+	if err != nil {
+		return len(b), nil // not a query: nothing comes back
+	}
+	select {
+	case r.answers <- answer:
+	default:
+	}
+	return len(b), nil
+}
+
+func (r *resolverPackets) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		r.mu.Lock()
+		deadline, changed := r.deadline, r.changed
+		r.mu.Unlock()
+		var expired <-chan time.Time
+		if !deadline.IsZero() {
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			expired = timer.C
+		}
+		select {
+		case answer := <-r.answers:
+			return copy(b, answer), &net.UDPAddr{}, nil
+		case <-r.done:
+			return 0, nil, net.ErrClosed
+		case <-expired:
+			return 0, nil, os.ErrDeadlineExceeded
+		case <-changed:
+		}
+	}
+}
+
+func (r *resolverPackets) SetReadDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.deadline = t
+	close(r.changed)
+	r.changed = make(chan struct{})
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *resolverPackets) SetDeadline(t time.Time) error    { return r.SetReadDeadline(t) }
+func (r *resolverPackets) SetWriteDeadline(time.Time) error { return nil }
+func (r *resolverPackets) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (r *resolverPackets) Close() error {
+	r.once.Do(func() { close(r.done) })
+	return nil
 }

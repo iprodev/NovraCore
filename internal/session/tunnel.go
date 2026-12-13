@@ -423,11 +423,40 @@ func (t *tunnel) took(ln *lane, cs *clientSession, own *way, sh *shared, l *leg)
 		for n := len(t.lanes); n < t.wantLanes; n++ {
 			t.lanes = append(t.lanes, &lane{n: n})
 		}
-		t.log.Debug("the session has lanes", "lanes", t.wantLanes)
 	}
+	t.saidUpLocked(ln, cs)
 	t.startLanesLocked()
 	t.mu.Unlock()
 	return cs, nil
+}
+
+// saidUpLocked says, where more than one connection to the server was asked
+// for, that one of them is up, and how many are; or, of the first, that the
+// way carries no more than it. Under t.mu.
+func (t *tunnel) saidUpLocked(ln *lane, cs *clientSession) {
+	if t.wantLanes < 2 {
+		return
+	}
+	if ln.n == 0 && (cs.d == nil || t.last) {
+		why := "the server keeps no sessions that move"
+		if t.last {
+			why = "a way over DNS carries one"
+		}
+		t.log.Info("one connection to the server, not more: "+why, "asked", t.wantLanes)
+		return
+	}
+	up := 0
+	for _, other := range t.lanes {
+		if other.cs != nil && !other.cs.dead() {
+			up++
+		}
+	}
+	t.log.Info("a connection to the server is up", "connection", connectionOf(ln.n, t.wantLanes), "up", up)
+}
+
+// connectionOf names a lane as the user counts connections: "2 of 3".
+func connectionOf(n, of int) string {
+	return strconv.Itoa(n+1) + " of " + strconv.Itoa(of)
 }
 
 // startLanesLocked opens, beside, the lanes after the first that have no
@@ -456,7 +485,7 @@ func (t *tunnel) startLanesLocked() {
 			}()
 			_, err := t.session(ctx, ln)
 			if err != nil && !errors.Is(err, net.ErrClosed) {
-				t.log.Debug("a lane could not be opened", "lane", ln.n, "err", err)
+				t.log.Info("a connection to the server could not be opened; tried again later", "connection", connectionOf(ln.n, t.wantLanes), "again in", laneRetry, "err", err)
 				// Tried again by the next stream, after a while.
 				time.AfterFunc(laneRetry, func() {
 					t.mu.Lock()
@@ -625,7 +654,7 @@ func (t *tunnel) restore(ln *lane, cs *clientSession) {
 				if ln.cs == cs && !t.closed {
 					ln.own = own
 					t.mu.Unlock()
-					t.log.Info("the way came back; it carries the session again", "attempt", attempt, "lane", ln.n)
+					t.log.Info("the way came back; it carries the session again", "attempt", attempt, "connection", connectionOf(ln.n, t.wantLanes))
 					return
 				}
 				t.mu.Unlock()
@@ -729,7 +758,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		}
 		err := t.renewWay(ln, cs, own)
 		if err == nil {
-			t.log.Info("the way's connection was made anew", "after", lived.Round(time.Second), "carried", carried, "lane", ln.n)
+			t.log.Info("the way's connection was made anew", "after", lived.Round(time.Second), "carried", carried, "connection", connectionOf(ln.n, t.wantLanes))
 			continue
 		}
 		if errors.Is(err, errNoRenewal) {
