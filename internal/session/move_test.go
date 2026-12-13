@@ -205,10 +205,11 @@ func newTestTunnel(t *testing.T, way string, ks keys, env transport.Env) *tunnel
 	return tn
 }
 
+// current is the tunnel's first lane's session.
 func (t *tunnel) current() *clientSession {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.cs
+	return t.lane0().cs
 }
 
 func userKeys(t *testing.T, server []byte) keys {

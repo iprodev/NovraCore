@@ -565,6 +565,14 @@ func (d *durable) stopCarrying(w *way) {
 	}
 }
 
+// load is what the session has moved, both ways, and what it has written
+// that the far end has not yet read.
+func (d *durable) load() (moved, backlog uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.received + d.written, d.written - d.acked
+}
+
 // wayUse is how long w has carried the session, and the bytes of the
 // frames read and written on it.
 func (d *durable) wayUse(w *way) (time.Duration, uint64) {

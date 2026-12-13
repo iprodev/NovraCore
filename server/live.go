@@ -211,15 +211,15 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		s.log.Info("serving DNS", "zone", zone.String(), "listen", conn.LocalAddr().String())
 		return func() error { return serveDNS(ctx, zone, conn, ln, cfg, s.handle, s.log) }, []io.Closer{conn, ln}, nil
 	case InboundTLS:
-		ln, err := net.Listen("tcp", in.listen())
+		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {
 			return nil, nil, err
 		}
 		t := &tlsInbound{config: cert.config, session: cfg, handle: s.handle, decoy: in.Decoy, log: s.log.With("component", "tls")}
-		s.log.Info("serving TLS", "listen", ln.Addr().String(), "name", in.Name)
+		s.log.Info("serving TLS", "listen", ln.Addr().String(), "name", in.Name, "congestion", ccName(cc))
 		return func() error { return t.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundReality:
-		ln, err := net.Listen("tcp", in.listen())
+		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -228,10 +228,10 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 			ln.Close()
 			return nil, nil, err
 		}
-		s.log.Info("serving reality", "listen", ln.Addr().String(), "target", in.Target, "names", in.realityNames())
+		s.log.Info("serving reality", "listen", ln.Addr().String(), "target", in.Target, "names", in.realityNames(), "congestion", ccName(cc))
 		return func() error { return r.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundCDN:
-		ln, err := net.Listen("tcp", in.listen())
+		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -239,10 +239,10 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if cert != nil {
 			c.tls = cert.config
 		}
-		s.log.Info("serving CDN", "listen", ln.Addr().String(), "host", in.Host, "tls", c.tls != nil)
+		s.log.Info("serving CDN", "listen", ln.Addr().String(), "host", in.Host, "tls", c.tls != nil, "congestion", ccName(cc))
 		return func() error { return c.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundXHTTP:
-		ln, err := net.Listen("tcp", in.listen())
+		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -250,19 +250,19 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if cert != nil {
 			x.tls = cert.config
 		}
-		s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "path", in.Path, "tls", x.tls != nil)
+		s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "path", in.Path, "tls", x.tls != nil, "congestion", ccName(cc))
 		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundSSH:
 		key, err := s.sshHostKey()
 		if err != nil {
 			return nil, nil, fmt.Errorf("the SSH host key: %w", err)
 		}
-		ln, err := net.Listen("tcp", in.listen())
+		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {
 			return nil, nil, err
 		}
 		x := newSSHInbound(in, key, cfg, s.handle, s.log.With("component", "ssh"))
-		s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(key.PublicKey()))
+		s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(key.PublicKey()), "congestion", ccName(cc))
 		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundQUIC:
 		socks, err := listenQUIC(ctx, in)

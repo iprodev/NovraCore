@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"math/rand/v2"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/xtaci/smux"
+
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// shared is the session that the stages of one engine's chains to the same
+// server, for the same user, have together in one lane: each carries it
+// over its own way. It ends when the last of them lets it go, unless one of
+// them was chosen by the engine; then it waits a while for a chain to take
+// it up.
+type shared struct {
+	mu      sync.Mutex
+	cs      *clientSession
+	holders int
+	serving bool
+	waiting *time.Timer
+}
+
+// Close implements io.Closer: the keeper's end ends the session.
+func (sh *shared) Close() error {
+	sh.mu.Lock()
+	cs := sh.cs
+	sh.cs = nil
+	if sh.waiting != nil {
+		sh.waiting.Stop()
+		sh.waiting = nil
+	}
+	sh.mu.Unlock()
+	if cs != nil {
+		cs.close()
+	}
+	return nil
+}
+
+// tunnel keeps a session open for a client stage, opening it on first use
+// and again whenever the last one died. A session that can move is shared
+// with the engine's other stages to the same server and user, each of
+// which carries it over its own way and makes its way again when it is
+// lost: the session goes on as long as one way carries it, and waits for
+// one, for a while, when none does.
+//
+// Where the server keeps sessions that can move, a stage not over DNS has
+// several of them, its lanes (transport.Env.Lanes), each over a connection
+// of its own: what one connection carries arrives in order, so a byte of
+// one stream waits behind every byte sent before it on the connection, a
+// download's among them, and behind any of them lost and sent again. Each
+// new stream goes on the lane least busy: what it moved lately and has
+// under way, and its streams. Lane 0 is opened first, the others beside
+// it, without holding anything up; each lane is shared with the other
+// stages' lane of the same place, and renewed and made again on its own.
+type tunnel struct {
+	dial      func(ctx context.Context) (*leg, error)
+	keep      *transport.Keeper
+	key       string
+	split     bool
+	last      bool // a way over DNS (way.last)
+	renew     transport.Renewal
+	wantLanes int // lanes asked for, at least 1
+	log       *slog.Logger
+
+	mu      sync.Mutex
+	lanes   []*lane
+	closed  bool
+	serving bool
+	trouble chan struct{}
+	done    chan struct{}
+}
+
+// lane is one of a tunnel's sessions.
+type lane struct {
+	n int // its place among the tunnel's lanes
+
+	// opening is held while the lane's session is made, so that one is
+	// made at a time.
+	opening sync.Mutex
+
+	// Under tunnel.mu.
+	cs        *clientSession
+	own       *way // the stage's own way in cs
+	sh        *shared
+	renewsFor *clientSession // the session renewing runs for
+	starting  bool           // being opened beside lane 0
+	moved     uint64         // what cs had moved at movedAt
+	movedAt   time.Time
+	rate      float64 // bytes a second it moved lately, smoothed
+
+	restoring atomic.Bool
+}
+
+// MaxLanes is the most lanes a tunnel has.
+const MaxLanes = 4
+
+// setup gives the tunnel what it dials with and what it is.
+func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
+	t.dial, t.keep, t.key, t.split, t.renew, t.log = dial, env.Keep, ks.id(), env.Split, env.Renew, log
+	t.wantLanes = min(max(env.Lanes, 1), MaxLanes)
+	t.lanes = []*lane{{n: 0}}
+	t.trouble = make(chan struct{}, 1)
+	t.done = make(chan struct{})
+}
+
+// lane0 is the tunnel's first lane, the one the engine judges it by.
+func (t *tunnel) lane0() *lane { return t.lanes[0] }
+
+// Trouble implements transport.Troubler.
+func (t *tunnel) Trouble() <-chan struct{} { return t.trouble }
+
+func (t *tunnel) troubled() {
+	select {
+	case t.trouble <- struct{}{}:
+	default:
+	}
+}
+
+// Standing implements transport.Standing: the stage's own way carries its
+// first lane's session and answers.
+func (t *tunnel) Standing() bool {
+	t.mu.Lock()
+	ln := t.lane0()
+	cs, own := ln.cs, ln.own
+	t.mu.Unlock()
+	if cs == nil || cs.dead() {
+		return false
+	}
+	if cs.d == nil {
+		return true
+	}
+	return cs.d.answers(own)
+}
+
+// Shares implements transport.Standing.
+func (t *tunnel) Shares() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lane0().sh != nil
+}
+
+// Close lets the sessions go: the stage's ways no longer carry them, and a
+// session ends if no other stage has it and none was chosen.
+func (t *tunnel) Close() error {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil
+	}
+	t.closed = true
+	close(t.done)
+	type held struct {
+		cs  *clientSession
+		own *way
+		sh  *shared
+	}
+	var all []held
+	for _, ln := range t.lanes {
+		if ln.cs != nil {
+			all = append(all, held{ln.cs, ln.own, ln.sh})
+		}
+		ln.cs, ln.own, ln.sh = nil, nil, nil
+	}
+	t.mu.Unlock()
+	for _, h := range all {
+		t.letGo(h.cs, h.own, h.sh)
+	}
+	return nil
+}
+
+// letGo lets cs go: own no longer carries it, and it ends if no other
+// stage holds it (sh) and none was chosen; one chosen waits for the chain
+// that takes over.
+func (t *tunnel) letGo(cs *clientSession, own *way, sh *shared) {
+	leave := func() {
+		if cs.d != nil && own != nil {
+			cs.d.leave(own)
+		}
+	}
+	if sh == nil {
+		cs.close()
+		return
+	}
+	sh.mu.Lock()
+	sh.holders--
+	if sh.holders > 0 || sh.cs != cs {
+		sh.mu.Unlock()
+		leave()
+		return
+	}
+	if !sh.serving || cs.dead() {
+		// Ended over the way there is, which tells the server.
+		sh.cs = nil
+		sh.mu.Unlock()
+		cs.close()
+		return
+	}
+	// Chosen once: it waits for the chain that takes over.
+	leave()
+	t.log.Debug("session left for the way that takes over")
+	var timer *time.Timer
+	timer = time.AfterFunc(cs.d.cfg.linger, func() {
+		sh.mu.Lock()
+		mine := sh.waiting == timer && sh.holders == 0 && sh.cs == cs
+		if mine {
+			sh.cs, sh.waiting = nil, nil
+		}
+		sh.mu.Unlock()
+		if mine {
+			cs.close()
+		}
+	})
+	sh.waiting = timer
+	sh.mu.Unlock()
+}
+
+// Warm establishes the first lane's session now instead of on the first
+// stream; the other lanes are opened beside it.
+func (t *tunnel) Warm(ctx context.Context) error {
+	_, err := t.session(ctx, t.lane0())
+	return err
+}
+
+// OpenStream opens a stream to the server on the least busy lane,
+// establishing a session first if there is none or the last one died.
+func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
+	for attempt := 0; ; attempt++ {
+		ln := t.pick()
+		cs, err := t.session(ctx, ln)
+		if err != nil {
+			return nil, err
+		}
+		if cs.d != nil && cs.d.waylessFor() > 0 && !t.waitForWay(ctx, cs) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errNoWay
+		}
+		stream, err := cs.mux.OpenStream()
+		if err == nil {
+			return stream, nil
+		}
+		t.discard(ln, cs)
+		if attempt == 1 {
+			return nil, fmt.Errorf("session: open stream: %w", err)
+		}
+	}
+}
+
+// streamWeight is what an open stream adds to how busy its lane is, in
+// bytes a second: of lanes that moved alike, the one with fewer streams.
+const streamWeight = 16 << 10
+
+// pick is the lane a new stream goes on: of the lanes whose session is up
+// and has a way, the least busy; the first lane while it is the only one.
+func (t *tunnel) pick() *lane {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	best, least := t.lane0(), math.Inf(1)
+	for _, ln := range t.lanes {
+		cs := ln.cs
+		if cs == nil || cs.dead() || cs.d == nil || cs.d.waylessFor() > 0 {
+			continue
+		}
+		moved, backlog := cs.d.load()
+		if ln.movedAt.IsZero() || moved < ln.moved {
+			ln.moved, ln.movedAt = moved, now
+		} else if dt := now.Sub(ln.movedAt).Seconds(); dt >= 0.05 {
+			a := math.Exp(-dt)
+			ln.rate = a*ln.rate + (1-a)*float64(moved-ln.moved)/dt
+			ln.moved, ln.movedAt = moved, now
+		}
+		busy := ln.rate + float64(backlog) + float64(cs.mux.NumStreams()*streamWeight)
+		if busy < least {
+			best, least = ln, busy
+		}
+	}
+	t.startLanesLocked()
+	return best
+}
+
+// waitForWay waits for cs to have a way again, while it has been without
+// one for less than wayWait; false if it did not come back in that time,
+// or ctx, cs or the tunnel ended first.
+func (t *tunnel) waitForWay(ctx context.Context, cs *clientSession) bool {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		w := cs.d.waylessFor()
+		if w == 0 {
+			return true
+		}
+		if w >= wayWait || cs.dead() {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.done:
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
+// keeperKey names a lane's session in the engine's keeper: the first
+// lane's as before lanes were.
+func (t *tunnel) keeperKey(ln *lane) string {
+	if ln.n == 0 {
+		return "session " + t.key
+	}
+	return "session " + t.key + " lane " + strconv.Itoa(ln.n)
+}
+
+// session returns the lane's session: the one it has, the one another
+// stage has with the server and user in the same lane, which its way then
+// carries too, or a new one.
+func (t *tunnel) session(ctx context.Context, ln *lane) (*clientSession, error) {
+	ln.opening.Lock()
+	defer ln.opening.Unlock()
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if ln.cs != nil && !ln.cs.dead() {
+		cs := ln.cs
+		t.mu.Unlock()
+		return cs, nil
+	}
+	dead, deadSh := ln.cs, ln.sh
+	ln.cs, ln.own, ln.sh = nil, nil, nil
+	t.mu.Unlock()
+	if dead != nil {
+		if deadSh != nil {
+			release(deadSh)
+		}
+		dead.close()
+	}
+	l, err := t.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !l.resume || t.keep == nil {
+		cs, own, err := t.open(ln, l)
+		if err != nil {
+			return nil, err
+		}
+		return t.took(ln, cs, own, nil, l)
+	}
+	sh := t.keep.Get(t.keeperKey(ln), func() io.Closer { return &shared{} }).(*shared)
+	for {
+		sh.mu.Lock()
+		cs := sh.cs
+		if cs != nil && cs.dead() {
+			sh.cs, cs = nil, nil
+		}
+		if cs == nil {
+			cs, own, err := t.open(ln, l)
+			if err != nil {
+				sh.mu.Unlock()
+				return nil, err
+			}
+			sh.cs = cs
+			t.hold(sh)
+			sh.mu.Unlock()
+			return t.took(ln, cs, own, sh, l)
+		}
+		t.hold(sh)
+		sh.mu.Unlock()
+		own, err := t.join(ln, cs, l)
+		if err == nil {
+			t.log.Debug("this way carries the session too", "lane", ln.n)
+			return t.took(ln, cs, own, sh, l)
+		}
+		release(sh)
+		if !errors.Is(err, errGone) {
+			return nil, err
+		}
+		// The server no longer has it: it ends for everyone, and a new
+		// one begins over this leg, which the server keeps listening on.
+		t.log.Info("the server no longer has the session; a new one begins", "err", err)
+		sh.mu.Lock()
+		if sh.cs == cs {
+			sh.cs = nil
+		}
+		sh.mu.Unlock()
+		cs.close()
+		l.resume = true
+	}
+}
+
+// took makes cs, carried by own, the lane's session, unless the tunnel was
+// closed meanwhile; then it is let go. The tunnel's other lanes are opened
+// once the first has a session that can move.
+func (t *tunnel) took(ln *lane, cs *clientSession, own *way, sh *shared, l *leg) (*clientSession, error) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		t.letGo(cs, own, sh)
+		return nil, net.ErrClosed
+	}
+	ln.cs, ln.own, ln.sh = cs, own, sh
+	ln.moved, ln.movedAt, ln.rate = 0, time.Time{}, 0
+	t.renewForLocked(ln, cs, l)
+	if ln.n == 0 && cs.d != nil && !t.last && len(t.lanes) < t.wantLanes {
+		for n := len(t.lanes); n < t.wantLanes; n++ {
+			t.lanes = append(t.lanes, &lane{n: n})
+		}
+		t.log.Debug("the session has lanes", "lanes", t.wantLanes)
+	}
+	t.startLanesLocked()
+	t.mu.Unlock()
+	return cs, nil
+}
+
+// startLanesLocked opens, beside, the lanes after the first that have no
+// session, once the first has one. Under t.mu.
+func (t *tunnel) startLanesLocked() {
+	if t.closed || len(t.lanes) < 2 {
+		return
+	}
+	if cs := t.lane0().cs; cs == nil || cs.dead() {
+		return
+	}
+	for _, ln := range t.lanes[1:] {
+		if ln.starting || ln.cs != nil && !ln.cs.dead() {
+			continue
+		}
+		ln.starting = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+			defer cancel()
+			go func() {
+				select {
+				case <-t.done:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			_, err := t.session(ctx, ln)
+			if err != nil && !errors.Is(err, net.ErrClosed) {
+				t.log.Debug("a lane could not be opened", "lane", ln.n, "err", err)
+				// Tried again by the next stream, after a while.
+				time.AfterFunc(laneRetry, func() {
+					t.mu.Lock()
+					ln.starting = false
+					t.mu.Unlock()
+				})
+				return
+			}
+			t.mu.Lock()
+			ln.starting = false
+			t.mu.Unlock()
+		}()
+	}
+}
+
+// laneRetry is how long a lane that could not be opened waits before it is
+// tried again.
+var laneRetry = 10 * time.Second
+
+// hold counts the tunnel among the holders of sh. Under sh.mu.
+func (t *tunnel) hold(sh *shared) {
+	sh.holders++
+	if t.isServing() {
+		sh.serving = true
+	}
+	if sh.waiting != nil {
+		sh.waiting.Stop()
+		sh.waiting = nil
+	}
+}
+
+func (t *tunnel) isServing() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.serving
+}
+
+func release(sh *shared) {
+	sh.mu.Lock()
+	sh.holders--
+	sh.mu.Unlock()
+}
+
+// open starts a session over l: one that can move if the server keeps
+// them, else smux over the leg itself.
+func (t *tunnel) open(ln *lane, l *leg) (*clientSession, *way, error) {
+	if !l.resume {
+		mux, err := smux.Client(l.conn, smuxConfig())
+		if err != nil {
+			l.close()
+			return nil, nil, err
+		}
+		t.log.Debug("session established")
+		return &clientSession{mux: mux, close: func() {
+			mux.Close()
+			l.close()
+		}}, nil, nil
+	}
+	id, err := newID()
+	if err != nil {
+		l.close()
+		return nil, nil, err
+	}
+	// The hello goes first and the session's bytes after it, without
+	// waiting for the welcome: a new session has nothing to send again.
+	if err := writeHello(l.conn, hello{id: id, split: t.split}); err != nil {
+		l.close()
+		return nil, nil, err
+	}
+	d := newDurable(clientDurable, t.log)
+	d.split = t.split
+	cs := &clientSession{d: d, id: id}
+	own, err := d.attachWay(legConn{l}, 0, wayOptions{onLost: t.lost(ln, cs), last: t.last, leaves: l.leaves})
+	if err != nil {
+		return nil, nil, err
+	}
+	mux, err := smux.Client(d, durableSmuxConfig())
+	if err != nil {
+		d.Close()
+		return nil, nil, err
+	}
+	cs.mux = mux
+	cs.close = func() { closeMux(mux, d) }
+	t.log.Debug("session established; it can move", "lane", ln.n)
+	return cs, own, nil
+}
+
+// join makes l carry cs too.
+func (t *tunnel) join(ln *lane, cs *clientSession, l *leg) (*way, error) {
+	l.raw.SetDeadline(time.Now().Add(handshakeTimeout))
+	err := writeHello(l.conn, hello{join: true, split: t.split, id: cs.id, received: cs.d.hasReceived()})
+	var status byte
+	var peer uint64
+	if err == nil {
+		status, peer, err = readWelcome(l.conn)
+	}
+	l.raw.SetDeadline(time.Time{})
+	if err != nil {
+		l.close()
+		return nil, err
+	}
+	if status != welcomeJoined {
+		// The leg stays open: the server waits for a new hello on it.
+		return nil, errGone
+	}
+	return cs.d.attachWay(legConn{l}, peer, wayOptions{onLost: t.lost(ln, cs), last: t.last, leaves: l.leaves})
+}
+
+// lost is what the tunnel does when its own way in a lane's cs is lost: it
+// makes the way again.
+func (t *tunnel) lost(ln *lane, cs *clientSession) func(error) {
+	return func(error) { t.restore(ln, cs) }
+}
+
+// restore makes the lane's way again when it was lost, until it carries
+// cs again, cs ends, or the tunnel is closed. The engine is told of
+// trouble only for the first lane: the others follow it.
+func (t *tunnel) restore(ln *lane, cs *clientSession) {
+	if !ln.restoring.CompareAndSwap(false, true) {
+		return
+	}
+	defer ln.restoring.Store(false)
+	if ln.n == 0 {
+		warn := time.AfterFunc(troubleAfter, func() {
+			if !t.Standing() {
+				t.troubled()
+			}
+		})
+		defer warn.Stop()
+	}
+	wait := 250 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		t.mu.Lock()
+		mine := ln.cs == cs && !t.closed
+		own := ln.own
+		t.mu.Unlock()
+		if !mine || cs.dead() {
+			return
+		}
+		if attempt == 1 && own != nil && cs.d.carries(own) {
+			// A way the tunnel had and let go (renewed) was lost: its
+			// own carries the session.
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+		dialled := make(chan struct{})
+		go func() {
+			select {
+			case <-t.done:
+				cancel()
+			case <-dialled:
+			}
+		}()
+		l, err := t.dial(ctx)
+		close(dialled)
+		cancel()
+		if err == nil && !l.resume {
+			l.close()
+			err = errors.New("the server no longer keeps sessions that can move")
+		}
+		if err == nil {
+			var own *way
+			own, err = t.join(ln, cs, l)
+			if err == nil {
+				t.mu.Lock()
+				if ln.cs == cs && !t.closed {
+					ln.own = own
+					t.mu.Unlock()
+					t.log.Info("the way came back; it carries the session again", "attempt", attempt, "lane", ln.n)
+					return
+				}
+				t.mu.Unlock()
+				cs.d.leave(own)
+				return
+			}
+			if errors.Is(err, errGone) {
+				l.close()
+				t.log.Info("the server no longer has the session; it ends", "err", err)
+				cs.close()
+				return
+			}
+		}
+		var refused *noise.RefusedError
+		if errors.As(err, &refused) {
+			// The user's time or traffic ran out meanwhile, or they
+			// were turned off: there is nothing to come back to.
+			t.log.Info("the server turns the user away; the session ends", "err", err)
+			cs.close()
+			return
+		}
+		t.log.Debug("the way is not back yet", "attempt", attempt, "lane", ln.n, "err", err)
+		if attempt == 1 && ln.n == 0 {
+			t.troubled()
+		}
+		select {
+		case <-time.After(wait):
+		case <-t.done:
+			return
+		}
+		wait = min(2*wait, 8*time.Second)
+	}
+}
+
+// renewCheck is how often a tunnel looks whether its way is due to be
+// renewed.
+var renewCheck = 10 * time.Second
+
+// errNoRenewal says that the server cannot be asked to let a way go
+// (noise.Leave): its ways are not renewed.
+var errNoRenewal = errors.New("session: the server is of an older version and cannot let a way go; ways are not renewed")
+
+// renewForLocked starts renewing the lane's way in cs, where asked to and
+// the server, by l, can let a way go. Under t.mu.
+func (t *tunnel) renewForLocked(ln *lane, cs *clientSession, l *leg) {
+	if !t.renew.On() || t.last || cs.d == nil || !l.leaves || ln.renewsFor == cs {
+		return
+	}
+	ln.renewsFor = cs
+	go t.renewing(ln, cs)
+}
+
+// pick is a value between r[0] and r[1], at random; 0 when r[1] is 0.
+func pick[T ~int64 | ~uint64](r [2]T) T {
+	if r[1] <= 0 {
+		return 0
+	}
+	if r[1] <= r[0] {
+		return r[1]
+	}
+	return r[0] + T(rand.Int64N(int64(r[1]-r[0])+1))
+}
+
+// renewing makes the lane's way anew when it is due (tunnel.renew), until
+// cs ends or is no longer the lane's.
+func (t *tunnel) renewing(ln *lane, cs *clientSession) {
+	every := renewCheck
+	if a := t.renew.After[0]; a > 0 && a/4 < every {
+		every = max(a/4, 10*time.Millisecond)
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	var (
+		of       *way
+		age      time.Duration
+		carry    uint64
+		failures int
+	)
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-tick.C:
+		}
+		t.mu.Lock()
+		own, mine := ln.own, ln.cs == cs && !t.closed
+		t.mu.Unlock()
+		if !mine || cs.dead() {
+			return
+		}
+		if own == nil || !cs.d.carries(own) {
+			continue // being restored
+		}
+		if own != of {
+			of, failures = own, 0
+			age, carry = pick(t.renew.After), pick(t.renew.Bytes)
+		}
+		lived, carried := cs.d.wayUse(own)
+		if (age == 0 || lived < age) && (carry == 0 || carried < carry) {
+			continue
+		}
+		err := t.renewWay(ln, cs, own)
+		if err == nil {
+			t.log.Info("the way's connection was made anew", "after", lived.Round(time.Second), "carried", carried, "lane", ln.n)
+			continue
+		}
+		if errors.Is(err, errNoRenewal) {
+			t.log.Info(err.Error())
+			return
+		}
+		// Not now: the old connection carries on, and a new one is
+		// tried again a while later.
+		failures++
+		wait := min(time.Minute<<min(failures-1, 4), 15*time.Minute)
+		if age > 0 {
+			age = lived + wait
+		}
+		if carry > 0 {
+			carry = carried + 64<<20
+		}
+		t.log.Debug("the way's connection could not be made anew", "err", err, "again in", wait)
+	}
+}
+
+// renewWay makes a new connection over the lane's way, joins it to cs,
+// and lets old go once the new one carries the session.
+func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way) error {
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-t.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	l, err := t.dial(ctx)
+	if err != nil {
+		return err
+	}
+	if !l.resume || !l.leaves {
+		l.close()
+		return errNoRenewal
+	}
+	own, err := t.join(ln, cs, l)
+	if err != nil {
+		if errors.Is(err, errGone) {
+			l.close()
+		}
+		return err
+	}
+	t.mu.Lock()
+	if ln.cs != cs || t.closed || ln.own != old {
+		t.mu.Unlock()
+		cs.d.retire(own)
+		return nil
+	}
+	ln.own = own
+	t.mu.Unlock()
+	cs.d.retire(old)
+	return nil
+}
+
+// Inherit implements transport.Inheritor: the engine chose this stage's
+// chain, so the sessions it shares are kept for a while when the last
+// stage lets them go, for the chain that takes over.
+func (t *tunnel) Inherit(context.Context) {
+	t.mu.Lock()
+	t.serving = true
+	var shs []*shared
+	for _, ln := range t.lanes {
+		if ln.sh != nil {
+			shs = append(shs, ln.sh)
+		}
+	}
+	t.mu.Unlock()
+	for _, sh := range shs {
+		sh.mu.Lock()
+		sh.serving = true
+		sh.mu.Unlock()
+	}
+}
+
+// discard forgets the lane's session cs, which failed to open a stream.
+func (t *tunnel) discard(ln *lane, cs *clientSession) {
+	t.mu.Lock()
+	if ln.cs != cs {
+		t.mu.Unlock()
+		return
+	}
+	sh := ln.sh
+	ln.cs, ln.own, ln.sh = nil, nil, nil
+	t.mu.Unlock()
+	if sh != nil {
+		release(sh)
+	}
+	cs.close()
+}

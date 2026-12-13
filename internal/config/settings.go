@@ -121,6 +121,25 @@ type WaysSettings struct {
 	// then, without a break (transport.Renewal); "off", it lasts as long
 	// as it works.
 	Renew string `json:"renew,omitempty"`
+	// Lanes is how many sessions, each over a connection of its own, a
+	// way not over DNS carries to a server that keeps sessions that can
+	// move, a new stream going on the least busy (transport.Env.Lanes):
+	// 1 to MaxLanes; 0 is DefaultLanes.
+	Lanes int `json:"lanes,omitempty"`
+}
+
+// MaxLanes is the most ways.lanes may be; DefaultLanes, what 0 is.
+const (
+	MaxLanes     = 4
+	DefaultLanes = 2
+)
+
+// LaneCount is how many lanes a way carries.
+func (w WaysSettings) LaneCount() int {
+	if w.Lanes == 0 {
+		return DefaultLanes
+	}
+	return w.Lanes
 }
 
 // RenewOff is WaysSettings.Renew for ways' connections that are never
@@ -352,6 +371,9 @@ func (s *Settings) Validate() error {
 	}
 	if n := s.Ways.Most; n != 0 && (n < 2 || n > MaxWays) {
 		return bad("ways.most: want 2 to %d", MaxWays)
+	}
+	if n := s.Ways.Lanes; n < 0 || n > MaxLanes {
+		return bad("ways.lanes: want 1 to %d", MaxLanes)
 	}
 	switch s.Ways.Renew {
 	case "", RenewOff:

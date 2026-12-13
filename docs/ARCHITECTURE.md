@@ -1247,6 +1247,40 @@ Noise channel:
   each way carries is counted under it, its cut ends the session (and tells
   the client, which does not wait), and a connection that adds a way lets
   its own pass go, so the user has one session, not two.
+- **Lanes** (core v0.45.0). What one connection carries arrives in order:
+  a byte of one stream waits behind every byte sent before it on the
+  connection, a download's among them, and behind any of them lost and
+  sent again. Measured through a link of 20 Mbit/s and 100 ms that lost 1 %
+  of packets at random, small requests beside a long download, both in one
+  session over the TLS way, took 367 ms at the median and 468 at the 90th
+  percentile, against 101 ms with nothing beside them; over the QUIC way,
+  whose one stream carries the session, seconds. So where the server keeps
+  sessions that can move, a way not over DNS carries several sessions,
+  each over a connection of its own (`transport.Env.Lanes`,
+  `settings.ways.lanes`, 1 to 4, 2 by default), and a new stream goes on
+  the lane least busy: what it moved lately (smoothed over a second), what
+  it has written and not yet had read, and its streams. With two lanes, the
+  same requests beside the download took 103 and 122 ms; beside two
+  downloads they need three. The first lane is opened first; the others
+  beside it, holding nothing up, and again after 10 s when one could not
+  be. Each lane is shared, as the first was, with the other stages' lane of
+  the same place (its own name in the engine's keeper), and is made again,
+  renewed and let go on its own; the engine judges a stage by its first
+  lane. A stream stays on the lane it opened on. On the server a lane is a
+  session like any other: the user's sessions are counted together, and
+  their devices by name.
+- **The server's ways over TCP ask for BBR** (core v0.45.0) for their
+  connections where the system lets a program choose it: on Linux, with the
+  module `tcp_bbr` loaded and `bbr` among
+  `net.ipv4.tcp_allowed_congestion_control`, which NovraServer's installer
+  sets, changing nothing else on the machine (`NOVRA_TCP_CONGESTION`
+  names another, or `system`). Where packets are lost, CUBIC, Linux's own,
+  takes each loss for a full path; through the same link, a download over
+  the TLS way carried 0.8 to 1.9 Mbit/s with CUBIC and 16.8 to 17.2 with
+  BBR at 1 % loss and 100 ms, and 0.5 against 11.1 at 2 % and 150 ms. The
+  QUIC way's congestion control is quic-go's own, which does as CUBIC
+  does (1.5 to 2.2 Mbit/s at 1 % loss): QUIC is not the way for a network
+  that loses packets.
 - **Ways let go, and connections renewed** (core v0.45.0). Where the
   handshake also agreed on `noise.Leave` (a client offers it with
   `noise.Ways`; a server from v0.45.0 takes it), either end can let one of

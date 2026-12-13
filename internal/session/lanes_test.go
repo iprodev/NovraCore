@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"context"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// laneSessions waits until the tunnel's lanes all have a session, and
+// returns them, lane by lane.
+func laneSessions(t *testing.T, tn *tunnel, want int) []*clientSession {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tn.mu.Lock()
+		var css []*clientSession
+		for _, ln := range tn.lanes {
+			if ln.cs != nil && !ln.cs.dead() {
+				css = append(css, ln.cs)
+			}
+		}
+		n := len(tn.lanes)
+		tn.mu.Unlock()
+		if n == want && len(css) == want {
+			return css
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d lanes, %d with a session; want %d", n, len(css), want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// laneOf is the lane whose session has the stream count changed by open.
+func streamsOf(css []*clientSession) []int {
+	n := make([]int, len(css))
+	for i, cs := range css {
+		n[i] = cs.mux.NumStreams()
+	}
+	return n
+}
+
+// pump keeps a stream busy, echoing big writes back, until stop.
+func pump(stream net.Conn, stop <-chan struct{}) {
+	go io.Copy(io.Discard, stream)
+	buf := make([]byte, 32<<10)
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if _, err := stream.Write(buf); err != nil {
+			return
+		}
+	}
+}
+
+// A tunnel with lanes opens them beside the first, each a session of its
+// own on the server; a stream opened while one lane carries a download
+// goes on another, and streams spread over the lanes that are idle.
+func TestLanesSpreadStreams(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{Lanes: 3})
+	busy, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	css := laneSessions(t, tn, 3)
+	if n := srv.sessions.Len(); n != 3 {
+		t.Errorf("the server has %d sessions, want 3", n)
+	}
+	if got := streamsOf(css); got[0] != 1 || got[1] != 0 || got[2] != 0 {
+		t.Fatalf("streams by lane %v; the first stream is not on the first lane", got)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go pump(busy, stop)
+	time.Sleep(300 * time.Millisecond)
+	var opened []net.Conn
+	defer func() {
+		for _, s := range opened {
+			s.Close()
+		}
+	}()
+	for range 2 {
+		s, err := tn.OpenStream(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened = append(opened, s)
+		if err := echoBack(s, "hello"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := streamsOf(css); got[0] != 1 || got[1] != 1 || got[2] != 1 {
+		t.Errorf("streams by lane %v, want one each: the busy lane took a new stream, or two went on one", got)
+	}
+}
+
+func echoBack(c net.Conn, msg string) error {
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	defer c.SetDeadline(time.Time{})
+	if _, err := c.Write([]byte(msg)); err != nil {
+		return err
+	}
+	got := make([]byte, len(msg))
+	_, err := io.ReadFull(c, got)
+	if err == nil && string(got) != msg {
+		err = io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// Every lane's way comes back when the connections are cut, and a stream
+// open on a lane after the first carries every byte across.
+func TestLanesComeBack(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{Lanes: 2})
+	first, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	laneSessions(t, tn, 2)
+	stop := make(chan struct{})
+	go pump(first, stop)
+	defer close(stop)
+	time.Sleep(200 * time.Millisecond)
+	second, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	transfer(t, second, 4<<20, 3*time.Millisecond, func() {
+		for range 2 {
+			time.Sleep(200 * time.Millisecond)
+			w.cut()
+		}
+	})
+	if n := srv.sessions.Len(); n != 2 {
+		t.Errorf("the server has %d sessions, want the 2", n)
+	}
+}
+
+// A server that keeps no sessions that can move: one lane, one
+// connection.
+func TestLanesNeedSessionsThatMove(t *testing.T) {
+	srv := startEchoServer(t, false)
+	w := newCutWay(t, srv.addr)
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{Lanes: 3})
+	s, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := echoBack(s, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	tn.mu.Lock()
+	n := len(tn.lanes)
+	tn.mu.Unlock()
+	if n != 1 || w.connections() != 1 {
+		t.Errorf("%d lanes, %d connections; want 1 and 1", n, w.connections())
+	}
+}
+
+// A way over DNS has one lane.
+func TestLanesNotOverDNS(t *testing.T) {
+	srv := startEchoServer(t, true)
+	tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), transport.Env{Lanes: 3})
+	tn.last = true
+	if err := tn.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	tn.mu.Lock()
+	n := len(tn.lanes)
+	tn.mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d lanes over DNS, want 1", n)
+	}
+}
+
+// Closed, the tunnel ends every lane's session; one opened beside that
+// comes after is let go.
+func TestLanesClose(t *testing.T) {
+	srv := startEchoServer(t, true)
+	tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), transport.Env{Lanes: 3})
+	if err := tn.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	laneSessions(t, tn, 3)
+	tn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.sessions.Len() > 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := srv.sessions.Len(); n != 0 {
+		t.Errorf("the server still has %d sessions", n)
+	}
+}
+
+// Two stages to the same server and user, each with lanes, share them
+// lane by lane: each lane is one session on the server, carried by both
+// stages' ways; when the first stage's ways fall silent, every lane goes
+// on over the second's.
+func TestLanesShared(t *testing.T) {
+	srv := startEchoServer(t, true)
+	first, second := newCutWay(t, srv.addr), newCutWay(t, srv.addr)
+	keep := transport.NewKeeper()
+	defer keep.Close()
+	ks := userKeys(t, srv.public)
+	a := newTestTunnel(t, first.addr(), ks, transport.Env{Keep: keep, Lanes: 2})
+	b := newTestTunnel(t, second.addr(), ks, transport.Env{Keep: keep, Lanes: 2})
+	if err := a.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ca := laneSessions(t, a, 2)
+	if err := b.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cb := laneSessions(t, b, 2)
+	for i := range ca {
+		if ca[i] != cb[i] {
+			t.Errorf("lane %d: the stages have sessions of their own", i)
+		}
+	}
+	if n := srv.sessions.Len(); n != 2 {
+		t.Errorf("the server has %d sessions, want 2", n)
+	}
+	if n := second.connections(); n != 2 {
+		t.Errorf("the second stage made %d connections, want one a lane", n)
+	}
+	stream, err := a.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	transfer(t, stream, 2<<20, 3*time.Millisecond, func() {
+		time.Sleep(150 * time.Millisecond)
+		first.silent.Store(true)
+	})
+}

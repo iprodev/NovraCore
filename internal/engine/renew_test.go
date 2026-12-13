@@ -126,6 +126,61 @@ func TestWaysAreRenewed(t *testing.T) {
 		}
 	}()
 
+	t.Run("lanes", func(t *testing.T) {
+		// Two lanes by default: two connections, each a session.
+		mem, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := New(Config{Registry: builtin.Registry(), Memory: mem, Network: func() string { return "wifi:home" }})
+		ectx, stopEngine := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() { e.Run(ectx); close(stopped) }()
+		defer func() { stopEngine(); <-stopped }()
+		settings := config.DefaultSettings()
+		settings.SOCKS5.Listen = "127.0.0.1:0"
+		settings.Health.Targets = []string{echo.Addr().String()}
+		settings.Discovery.Enabled = false
+		settings.Ways = config.WaysSettings{Mode: config.WaysOne, Renew: config.RenewOff}
+		before := made.Load()
+		if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for st := e.Status(); st.State != StateConnected; st = e.Status() {
+			if st.State == StateFailed || ctx.Err() != nil {
+				t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for made.Load()-before < 2 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		var conns []net.Conn
+		for i := range 4 {
+			conn, err := net.Dial("tcp", e.Status().SOCKS5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns = append(conns, conn)
+			if err := socksConnect(conn, echo.Addr().String()); err != nil {
+				t.Fatal(err)
+			}
+			if err := echoOnce(conn, fmt.Sprintf("stream %d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, c := range conns {
+			c.Close()
+		}
+		if n := made.Load() - before; n != 2 {
+			t.Errorf("%d connections over the way, want 2: one a lane", n)
+		}
+		if err := e.Disconnect(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	for _, renew := range []string{"", config.RenewOff} {
 		t.Run("renew="+renew, func(t *testing.T) {
 			mem, err := store.Open(t.TempDir())
@@ -141,7 +196,7 @@ func TestWaysAreRenewed(t *testing.T) {
 			settings.SOCKS5.Listen = "127.0.0.1:0"
 			settings.Health.Targets = []string{echo.Addr().String()}
 			settings.Discovery.Enabled = false
-			settings.Ways = config.WaysSettings{Mode: config.WaysOne, Renew: renew}
+			settings.Ways = config.WaysSettings{Mode: config.WaysOne, Renew: renew, Lanes: 1}
 			before := made.Load()
 			if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
 				t.Fatal(err)

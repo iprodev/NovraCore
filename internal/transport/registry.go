@@ -34,6 +34,12 @@ type Env struct {
 	// Renew asks the stages that carry a session that can move to make
 	// their connection anew now and then (Renewal).
 	Renew Renewal
+	// Lanes asks the stages that carry sessions that can move, over a
+	// way not over DNS, for that many of them, each over a connection of
+	// its own, a new stream going on the least busy: what one connection
+	// carries arrives in order, so a stream on a connection that carries
+	// a download waits behind it. 0 or 1: one.
+	Lanes int
 }
 
 // Renewal is when a stage that carries a session that can move, over a
