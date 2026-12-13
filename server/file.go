@@ -165,10 +165,15 @@ type Inbound struct {
 	// (Name, Address, Certificate). Mode is how links have clients send
 	// what goes up: "packet-up" (POSTs, through any CDN) or "stream-up"
 	// (one POST that stays open, over HTTP/2); chosen by the client if
-	// not given.
-	Host string `json:"host,omitempty"`
-	Path string `json:"path,omitempty"`
-	Mode string `json:"mode,omitempty"`
+	// not given. Plain has clients reach the server itself over plain
+	// HTTP/1.1, without TLS (Address; no Name, Certificate, Forms or
+	// stream-up): a filter sees web requests, not a TLS handshake, and
+	// what they carry is sealed all the same. It listens on port 80
+	// unless Listen says otherwise.
+	Host  string `json:"host,omitempty"`
+	Path  string `json:"path,omitempty"`
+	Mode  string `json:"mode,omitempty"`
+	Plain bool   `json:"plain,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -199,8 +204,10 @@ type Inbound struct {
 // of their own, whose ClientHello can be cut into pieces.
 func (in Inbound) overTLS() bool {
 	switch in.Type {
-	case InboundTLS, InboundReality, InboundCDN, InboundXHTTP:
+	case InboundTLS, InboundReality, InboundCDN:
 		return true
+	case InboundXHTTP:
+		return !in.Plain
 	}
 	return false
 }
@@ -620,6 +627,10 @@ func (in Inbound) listen() string {
 		return ":53"
 	case InboundCDN:
 		return ":80"
+	case InboundXHTTP:
+		if in.Plain {
+			return ":80"
+		}
 	case InboundSSH:
 		return ":22"
 	}
@@ -680,7 +691,7 @@ func (in Inbound) hasCertificate() bool {
 	case InboundCDN:
 		return in.Certificate != ""
 	case InboundXHTTP:
-		return in.Host == "" || in.Certificate != ""
+		return in.Host == "" && !in.Plain || in.Certificate != ""
 	}
 	return false
 }
@@ -713,8 +724,8 @@ func (in Inbound) validate() error {
 	if in.Type != InboundCDN && in.Type != InboundXHTTP && (in.Host != "" || in.Path != "") {
 		return errors.New("host and path are for CDN and XHTTP")
 	}
-	if in.Type != InboundXHTTP && in.Mode != "" {
-		return errors.New("mode is for XHTTP")
+	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain) {
+		return errors.New("mode and plain are for XHTTP")
 	}
 	if in.Type != InboundSSH && (in.User != "" || in.Secret != "" || in.Banner != "") {
 		return errors.New("user, secret and banner are for SSH")
@@ -864,7 +875,20 @@ func (in Inbound) validate() error {
 		default:
 			return fmt.Errorf("mode: want %s or %s", session.XHTTPPacketUp, session.XHTTPStreamUp)
 		}
-		if in.Host != "" {
+		switch {
+		case in.Plain && in.Host != "":
+			return errors.New("plain is for XHTTP to the server itself: clients reach a CDN over TLS (host)")
+		case in.Plain:
+			if in.Address == "" {
+				return errors.New("needs the address clients connect to")
+			}
+			if in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Fingerprint != "" {
+				return errors.New("name, certificate and fingerprint are for TLS, and plain has none")
+			}
+			if in.Mode == session.XHTTPStreamUp {
+				return fmt.Errorf("mode: %s needs HTTP/2, which goes over TLS; plain sends %s", session.XHTTPStreamUp, session.XHTTPPacketUp)
+			}
+		case in.Host != "":
 			if in.Name != "" {
 				return errors.New("name is not for XHTTP through a CDN: clients ask for host")
 			}
@@ -874,7 +898,7 @@ func (in Inbound) validate() error {
 			if err := otherCertificate(in); err != nil {
 				return err
 			}
-		} else {
+		default:
 			if in.Name == "" && in.Address == "" {
 				return errors.New("needs a name or an address that clients connect to (or host, through a CDN)")
 			}

@@ -253,13 +253,21 @@ func cdnChain(exit string, in Inbound, public, user []byte) (config.Chain, error
 }
 
 // xhttpChain is the chain of an XHTTP way in: to the server itself, its
-// certificate pinned unless it is from an authority, or through a CDN.
+// certificate pinned unless it is from an authority, or over plain HTTP
+// (the server known by its key alone), or through a CDN.
 func xhttpChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
 	addr, err := in.address()
 	if err != nil {
 		return config.Chain{}, err
 	}
 	so := map[string]any{"type": session.XHTTPName, "server": addr.String(), "path": in.Path}
+	if in.Plain {
+		so["plain"] = true
+		if in.Mode != "" {
+			so["mode"] = in.Mode
+		}
+		return directChain(exit, so, public, user)
+	}
 	if in.Host != "" {
 		so["host"] = in.Host
 	} else {

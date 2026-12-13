@@ -287,6 +287,18 @@ func TestNewWay(t *testing.T) {
 	if _, err := NewWay(&File{}, WaySpec{Type: "tls"}); err == nil {
 		t.Fatal("a TLS way with no address to give it")
 	}
+	// A plain XHTTP way: no name, no certificate, a port of web sites
+	// without TLS; not through a CDN, and of no other type.
+	x, err := NewWay(f, WaySpec{Type: "xhttp", Plain: true, Port: 8880})
+	if err != nil || !x.Plain || x.Name != "" || x.Certificate != "" || x.Address != "198.51.100.7:8880" || x.hasCertificate() || x.overTLS() {
+		t.Fatalf("xhttp, plain: %+v %v", x, err)
+	}
+	if _, err := NewWay(f, WaySpec{Type: "xhttp", Plain: true, Host: "cdn.example.org"}); err == nil {
+		t.Fatal("a plain XHTTP way through a CDN")
+	}
+	if _, err := NewWay(f, WaySpec{Type: "tls", Plain: true}); err == nil {
+		t.Fatal("a plain TLS way")
+	}
 	// A certificate from files goes to the new way too.
 	h := &File{Inbounds: []Inbound{{Type: InboundTLS, Name: "vpn.example.org", Certificate: "/etc/c.pem", CertificateKey: "/etc/k.pem"}}}
 	in, err = NewWay(h, WaySpec{Type: "xhttp"})

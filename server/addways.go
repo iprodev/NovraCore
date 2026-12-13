@@ -34,6 +34,9 @@ type WaySpec struct {
 	// Host is the name a CDN serves the server under: for a CDN way, and
 	// for an XHTTP way that is reached through a CDN.
 	Host string `json:"host,omitempty"`
+	// Plain has an XHTTP way reached over plain HTTP, without TLS (on
+	// port 80, if free).
+	Plain bool `json:"plain,omitempty"`
 	// Zone, Resolvers and Record are a DNS way's.
 	Zone      string   `json:"zone,omitempty"`
 	Resolvers []string `json:"resolvers,omitempty"`
@@ -57,6 +60,10 @@ var usualPorts = map[string][]int{
 	// The ports a CDN such as Cloudflare speaks plain HTTP to.
 	InboundCDN: {80, 8080, 8880, 2052, 2082, 2086, 2095},
 }
+
+// plainPorts are the ports a plain XHTTP way is put on: those of web
+// sites without TLS.
+var plainPorts = []int{80, 8080, 8880, 2052, 2082, 2086, 2095}
 
 // Host is where clients reach this machine: the file's address, or else
 // where its ways say; "" if nothing says.
@@ -194,6 +201,9 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 	if spec.Port < 0 || spec.Port > 65535 {
 		return Inbound{}, badRequest("%d is not a port", spec.Port)
 	}
+	if spec.Plain && (kind != InboundXHTTP || spec.Host != "") {
+		return Inbound{}, badRequest("plain is for an XHTTP way to the server itself (clients reach a CDN over TLS)")
+	}
 	host := f.Host()
 	needsHost := kind != InboundDNS && kind != InboundCDN && !(kind == InboundXHTTP && spec.Host != "")
 	if needsHost && host == "" {
@@ -211,8 +221,11 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 			return spec.Port, nil
 		}
 		ports := usualPorts[kind]
-		if kind == InboundXHTTP && spec.Host != "" {
+		switch {
+		case kind == InboundXHTTP && spec.Host != "":
 			ports = usualPorts[InboundCDN]
+		case spec.Plain:
+			ports = plainPorts
 		}
 		p := freePortBut(network, taken, ports...)
 		if p == 0 {
@@ -236,9 +249,12 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 			return Inbound{}, err
 		}
 		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Path: "/" + randomHex(8)}
-		if spec.Host != "" {
+		switch {
+		case spec.Plain:
+			in.Plain, in.Address = true, at(p)
+		case spec.Host != "":
 			in.Host = strings.TrimSpace(spec.Host)
-		} else {
+		default:
 			in.Name, in.Address = name, at(p)
 		}
 	case InboundCDN:
@@ -392,6 +408,7 @@ type WayView struct {
 	ServerNames []string `json:"server_names,omitempty"`
 	Path        string   `json:"path,omitempty"`
 	Mode        string   `json:"mode,omitempty"`
+	Plain       bool     `json:"plain,omitempty"`
 	Decoy       string   `json:"decoy,omitempty"`
 	Fingerprint string   `json:"fingerprint,omitempty"`
 	Forms       []string `json:"forms,omitempty"`
@@ -429,7 +446,7 @@ func (s *Server) wayView(f *File, i int) WayView {
 	in := f.Inbounds[i]
 	v := WayView{N: i + 1, Type: in.Type, Listen: in.listen(), Sockets: in.sockets(), Reach: in.reach(),
 		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled,
-		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Decoy: in.Decoy,
+		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", SSHUser: in.User, Banner: in.Banner}
 	if in.hasCertificate() {

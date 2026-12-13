@@ -1650,6 +1650,20 @@ site it hides, or one an application kept from before the tunnel: the name
 is looked up through the tunnel, and where its address is not on the local
 network, the connection goes through the tunnel by the name.
 
+**XHTTP without TLS** (implemented, core v0.50.0). A network may let
+through plain web requests where it stops TLS to the same server: SSH and
+plain HTTP pass where every way that begins with a ClientHello is cut
+after a few kilobytes. An XHTTP way can be plain (`"plain": true`): its
+requests go to the server itself as HTTP/1.1, by default on port 80,
+packet-up (stream-up needs HTTP/2, which goes over TLS). A filter sees a
+GET whose answer is a stream of events and POSTs, to the server's secret
+path and a random session id; what they carry is the session's own
+Noise encryption, so the user, where they go and what comes back are not
+seen, and the server is known by its key alone. Names, pins, CAs,
+fingerprints, fragments and CDNs are for TLS and are refused with it.
+The server's `plain` inbounds listen on port 80 unless told otherwise,
+have no certificate and no forms; their chains are named `xhttp:plain`.
+
 A typical ladder:
 
 1. WARP over WireGuard

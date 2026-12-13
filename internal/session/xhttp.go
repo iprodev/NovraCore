@@ -85,6 +85,13 @@ type xhttpOptions struct {
 	UserKey     string          `json:"user_key"`
 	// CA, in PEM, are certificate authorities trusted beside the system's.
 	CA string `json:"ca"`
+	// Plain has the requests go to the server itself as plain HTTP/1.1,
+	// without TLS: a filter sees web requests and their answers, not a
+	// TLS handshake. What they carry is sealed all the same, and the
+	// server is known by its key (server_key), as on every way. Host,
+	// Name, Pins, CA, Fingerprint and Fragment are for TLS, and stream-up
+	// for HTTP/2: they are not taken with it.
+	Plain bool `json:"plain"`
 }
 
 // XHTTP is the client side of the session over HTTP requests.
@@ -95,6 +102,7 @@ type XHTTP struct {
 	host     string // the Host of the requests
 	sni      string // the name asked for in the handshake
 	viaCDN   bool
+	plain    bool // plain HTTP/1.1, without TLS
 	path     string
 	mode     string
 	tls      carrier.Options
@@ -131,12 +139,24 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	if err != nil {
 		return nil, bad("server: %v", err)
 	}
+	if opts.Plain {
+		switch {
+		case opts.Host != "":
+			return nil, bad("plain is for the server itself: a CDN is reached over TLS (host)")
+		case opts.Name != "" || len(opts.Pins) > 0 || opts.CA != "" || opts.Fingerprint != "":
+			return nil, bad("name, pins, ca and fingerprint are for TLS, and plain has none")
+		case len(opts.Fragment) > 0 && string(opts.Fragment) != "null":
+			return nil, bad("fragment cuts a TLS ClientHello, and plain has none")
+		case opts.Mode == XHTTPStreamUp:
+			return nil, bad("mode: %s needs HTTP/2, which goes over TLS; plain sends %s", XHTTPStreamUp, XHTTPPacketUp)
+		}
+	}
 	fingerprint, err := carrier.ParseFingerprint(opts.Fingerprint)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName {
+	if below.Name() == carrier.DirectName && !opts.Plain {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
@@ -167,6 +187,16 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	}
 	s := &XHTTP{below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks}
 	switch {
+	case opts.Plain:
+		// The server is known by its key; the requests name it as a
+		// browser does, without port 80.
+		s.plain, s.host = true, server.String()
+		if server.Port() == 80 {
+			s.host = server.Host()
+			if strings.Contains(s.host, ":") {
+				s.host = "[" + s.host + "]"
+			}
+		}
 	case opts.Host != "":
 		if net.ParseIP(opts.Host) != nil || strings.ContainsAny(opts.Host, " /:") {
 			return nil, bad("host: the name the CDN serves the server under")
@@ -198,11 +228,14 @@ func (s *XHTTP) Name() string                       { return XHTTPName }
 func (s *XHTTP) Capabilities() transport.Capability { return transport.CapTunnel }
 
 // connect makes one TLS connection to the server or the CDN, offering
-// protocols.
+// protocols; a plain connection, of HTTP/1.1, where the way is plain.
 func (s *XHTTP) connect(ctx context.Context, protocols []string) (net.Conn, string, error) {
 	raw, err := s.below.DialStream(ctx, s.server)
 	if err != nil {
 		return nil, "", err
+	}
+	if s.plain {
+		return raw, "http/1.1", nil
 	}
 	stream := raw
 	if s.fragment != nil {
@@ -238,18 +271,23 @@ func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func
 		return cc, true, func() { cc.Close() }, nil
 	}
 	var first sync.Once
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var c net.Conn
+		first.Do(func() { c, conn = conn, nil })
+		if c != nil {
+			return c, nil
+		}
+		c, _, err := s.connect(ctx, []string{"http/1.1"})
+		return c, err
+	}
 	t := &http.Transport{
-		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var c net.Conn
-			first.Do(func() { c, conn = conn, nil })
-			if c != nil {
-				return c, nil
-			}
-			c, _, err := s.connect(ctx, []string{"http/1.1"})
-			return c, err
-		},
 		MaxIdleConnsPerHost: xhttpPosts + 1,
 		IdleConnTimeout:     90 * time.Second,
+	}
+	if s.plain {
+		t.DialContext = dial
+	} else {
+		t.DialTLSContext = dial
 	}
 	return t, false, func() {
 		first.Do(func() {})
@@ -283,7 +321,7 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 	id := make([]byte, 16)
 	rand.Read(id)
 	c := &xhttpClient{
-		s: s, rt: rt, closeRT: closeRT, base: "https://" + s.host + s.path + "/" + hex.EncodeToString(id),
+		s: s, rt: rt, closeRT: closeRT, base: s.scheme() + s.host + s.path + "/" + hex.EncodeToString(id),
 		conn: newXHTTPConn(nil, nil),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
@@ -344,6 +382,14 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 		return nil, handshakeError(ctx, err)
 	}
 	return (&leg{conn: secure, raw: c.conn, close: func() { c.close() }}).agreedOn(agreed), nil
+}
+
+// scheme is what the requests' addresses begin with.
+func (s *XHTTP) scheme() string {
+	if s.plain {
+		return "http://"
+	}
+	return "https://"
 }
 
 // padding is a query of random length, so that requests are not all of

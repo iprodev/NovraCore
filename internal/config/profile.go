@@ -167,15 +167,25 @@ const (
 	FormSNI    = "sni"
 )
 
+// FormPlain is the form of a session that speaks plain HTTP, without TLS
+// ("plain": true): there is no ClientHello, what it carries being sealed
+// by the session's own encryption.
+const FormPlain = "plain"
+
 // Form is the form the stage sends its TLS ClientHello in, where its
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
-// the name alone, FormPieces for other pieces; "" where they say nothing.
+// the name alone, FormPieces for other pieces; FormPlain where it has no
+// TLS at all; "" where they say nothing.
 func (s Stage) Form() string {
 	var o struct {
 		Fragment json.RawMessage `json:"fragment"`
+		Plain    bool            `json:"plain"`
 	}
 	if json.Unmarshal(s.Options, &o) != nil {
 		return ""
+	}
+	if o.Plain {
+		return FormPlain
 	}
 	raw := bytes.TrimSpace(o.Fragment)
 	switch string(raw) {
