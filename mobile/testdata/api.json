@@ -57,6 +57,7 @@
           "schema": 1
         },
         "subscription": {
+          "customer": "ali",
           "down": 3221225472,
           "every": 21600000000000,
           "expires": "2027-01-01T00:00:00Z",
@@ -88,6 +89,7 @@
           "schema": 1
         },
         "subscription": {
+          "customer": "ali",
           "down": 3221225472,
           "every": 21600000000000,
           "expires": "2027-01-01T00:00:00Z",
@@ -740,6 +742,7 @@
       "id": "novra-c1",
       "name": "Ali",
       "subscription": {
+        "customer": "ali",
         "down": 3221225472,
         "every_h": 6,
         "expires": "2027-01-01T00:00:00Z",
@@ -757,6 +760,7 @@
       "id": "novra-c1-de",
       "name": "Frankfurt",
       "subscription": {
+        "customer": "ali",
         "down": 3221225472,
         "every_h": 6,
         "expires": "2027-01-01T00:00:00Z",
@@ -792,6 +796,7 @@
       "id": "novra-c1",
       "name": "Ali",
       "subscription": {
+        "customer": "ali",
         "down": 3221225472,
         "every_h": 6,
         "expires": "2027-01-01T00:00:00Z",
@@ -811,6 +816,7 @@
       "id": "novra-c1-de",
       "name": "Frankfurt",
       "subscription": {
+        "customer": "ali",
         "down": 3221225472,
         "every_h": 6,
         "expires": "2027-01-01T00:00:00Z",
@@ -839,6 +845,19 @@
     {
       "id": "office",
       "ms": 120
+    }
+  ],
+  "profiles.ping, ways": [
+    {
+      "id": "office",
+      "ms": 120,
+      "way": 0,
+      "ways": [
+        {
+          "ms": 120,
+          "way": 0
+        }
+      ]
     }
   ],
   "profiles.put": {

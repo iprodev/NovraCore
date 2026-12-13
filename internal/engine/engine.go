@@ -103,6 +103,9 @@ type ConnectOptions struct {
 	// gathers them). Their chains are built when something is first sent
 	// through them.
 	Others map[string]config.Profile
+	// First is the digest of the chain tried first in the first round,
+	// in the place of the one remembered: a way a ping found soonest.
+	First string
 }
 
 // Status is the engine's state and what goes with it.
@@ -1038,6 +1041,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		remembered := ""
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
+		}
+		if round == 1 && s.options.First != "" {
+			remembered = s.options.First
 		}
 		// The ways over DNS are tried last, after the others, even
 		// those lost lately: they carry little.

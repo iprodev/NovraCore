@@ -38,6 +38,10 @@ type PingOptions struct {
 	Timeout time.Duration
 	// Parallel is how many profiles at once: 4 if 0.
 	Parallel int
+	// Ways times each way of a profile on its own, instead of the first
+	// that is built, and says which answered soonest: the way to connect
+	// over. Ways over DNS are the soonest only when no other answered.
+	Ways bool
 }
 
 // DefaultPingURL is a page that answers 204 at once, for the asking.
@@ -58,6 +62,17 @@ type PingResult struct {
 	// the tunnel in use holds), refused, no_way (every way off), other.
 	Reason string `json:"reason,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// Way, with PingOptions.Ways, is the index of the way that answered
+	// soonest, which MS is of; Ways how each did, in the profile's order.
+	Way  *int      `json:"way,omitempty"`
+	Ways []WayPing `json:"ways,omitempty"`
+}
+
+// WayPing is how soon one way of a profile answered.
+type WayPing struct {
+	Way    int    `json:"way"`
+	MS     int64  `json:"ms,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ErrPingOptions is returned for options out of bounds.
@@ -84,13 +99,23 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 
 	st := e.Status()
 	connected := ""
-	var inUse []string
+	current := -1
+	var inUse, inUseWay []string
 	if st.State == StateConnected {
 		connected = st.Profile
 		for _, p := range profiles {
 			if p.ID == connected {
 				for _, c := range p.Chains {
 					inUse = append(inUse, chain.Holds(e.cfg.Registry, c)...)
+				}
+			}
+		}
+		if o.Ways {
+			look := make(chan lookReply, 1)
+			if err := e.send(ctx, command{look: look}); err == nil {
+				if at := <-look; at.err == nil && at.profile.ID == connected && at.index < len(at.profile.Chains) {
+					current = at.index
+					inUseWay = chain.Holds(e.cfg.Registry, at.profile.Chains[at.index])
 				}
 			}
 		}
@@ -138,6 +163,14 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 			}
 			defer func() { <-slots }()
 			r := &out[i]
+			if o.Ways {
+				way, held := -1, inUse
+				if p.ID == connected {
+					way, held = current, inUseWay
+				}
+				e.pingWays(ctx, p, o, r, way, held, lockAll)
+				return
+			}
 			if p.ID == connected {
 				e.pingThrough(ctx, o, r)
 				return
@@ -159,6 +192,111 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 	}
 	wg.Wait()
 	return out, nil
+}
+
+// pingWays times each way of p on its own: the way in use (current)
+// through the tunnel, the others built alone, at once unless they hold
+// what another being built holds, and never one that holds what the way
+// in use holds (held). The soonest answer is p's, ways over DNS only when
+// no other answered.
+func (e *Engine) pingWays(ctx context.Context, p config.Profile, o PingOptions, r *PingResult, current int, held []string, lockAll func([]string) func()) {
+	var ways []int
+	for i, c := range p.Chains {
+		if !c.Off {
+			ways = append(ways, i)
+		}
+	}
+	if len(ways) == 0 {
+		r.Reason = "no_way"
+		return
+	}
+	r.Ways = make([]WayPing, len(ways))
+	errs := make([]string, len(ways))
+	var wg sync.WaitGroup
+	for k, i := range ways {
+		wg.Go(func() {
+			w := PingResult{}
+			switch {
+			case i == current:
+				e.pingThrough(ctx, o, &w)
+			default:
+				holds := chain.Holds(e.cfg.Registry, p.Chains[i])
+				if slices.ContainsFunc(holds, func(h string) bool { return slices.Contains(held, h) }) {
+					w.Reason = "in_use"
+					break
+				}
+				unlock := lockAll(holds)
+				e.pingChain(ctx, p.Chains[i], o, &w)
+				unlock()
+			}
+			r.Ways[k] = WayPing{Way: i, MS: w.MS, Reason: w.Reason}
+			errs[k] = w.Error
+		})
+	}
+	wg.Wait()
+	best := soonest(p.Chains, r.Ways)
+	if best < 0 {
+		// Why none answered: in use if each was, else the first way's
+		// reason that is not.
+		r.Reason = "in_use"
+		for k, w := range r.Ways {
+			if w.Reason != "in_use" {
+				r.Reason, r.Error = w.Reason, errs[k]
+				break
+			}
+		}
+		return
+	}
+	r.MS = r.Ways[best].MS
+	way := r.Ways[best].Way
+	r.Way = &way
+}
+
+// soonest returns the place in ways of the way that answered soonest, one
+// over DNS only when no other answered; -1 when none did.
+func soonest(chains []config.Chain, ways []WayPing) int {
+	best := -1
+	for k, w := range ways {
+		if w.MS == 0 {
+			continue
+		}
+		if best < 0 {
+			best = k
+			continue
+		}
+		b := ways[best]
+		dnsW, dnsB := chains[w.Way].OverDNS(), chains[b.Way].OverDNS()
+		if (dnsB && !dnsW) || (dnsW == dnsB && w.MS < b.MS) {
+			best = k
+		}
+	}
+	return best
+}
+
+// pingChain builds one way alone and asks for the page through it.
+func (e *Engine) pingChain(ctx context.Context, c config.Chain, o PingOptions, r *PingResult) {
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	start := time.Now()
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log}, c)
+	if err != nil {
+		r.took(start, err)
+		return
+	}
+	defer ch.Close()
+	d, err := ch.Dialer()
+	if err != nil {
+		r.took(start, err)
+		return
+	}
+	err = askPage(ctx, o.URL, func(ctx context.Context, address string) (net.Conn, error) {
+		dst, err := transport.ParseAddress(address)
+		if err != nil {
+			return nil, err
+		}
+		return d.DialStream(ctx, dst)
+	})
+	r.took(start, err)
 }
 
 // pingThrough asks for the page through the tunnel in use.

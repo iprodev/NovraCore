@@ -140,6 +140,7 @@ func TestSubscriptionOfSeveral(t *testing.T) {
 	page := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Profile-Update-Interval", "12")
 		w.Header().Set("Profile-Title", title)
+		w.Header().Set("Novra-Customer", "base64:"+base64.StdEncoding.EncodeToString([]byte("علی")))
 		fmt.Fprintln(w, "# a comment, and a line that is no link")
 		for _, p := range *serving.Load() {
 			link, err := config.EncodeLink(p)
@@ -177,7 +178,7 @@ func TestSubscriptionOfSeveral(t *testing.T) {
 		t.Fatalf("the profiles: %+v", l)
 	}
 	for _, p := range l {
-		if p.Subscription == nil || p.Subscription.Title != "نورا VPN" || p.Subscription.EveryHours != 12 || p.Subscription.Hours != 0 {
+		if p.Subscription == nil || p.Subscription.Title != "نورا VPN" || p.Subscription.Customer != "علی" || p.Subscription.EveryHours != 12 || p.Subscription.Hours != 0 {
 			t.Errorf("%s's subscription: %+v", p.ID, p.Subscription)
 		}
 	}

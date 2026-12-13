@@ -534,3 +534,25 @@ func TestWARPRegisterAndLink(t *testing.T) {
 		t.Errorf("engine.check without an engine: %v", err)
 	}
 }
+
+// A way asked for is one the profile has, and on.
+func TestConnectOverAWay(t *testing.T) {
+	ctx := context.Background()
+	s := start(t)
+	c := s.client(t)
+	p := testpeer.ExitsProfile("two", "a", "b")
+	p.Chains[1].Off = true
+	if err := s.store.PutProfile(p, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, way := range []int{-1, 1, 2} {
+		if err := c.Call(ctx, MethodConnect, ConnectParams{Profile: "two", Way: &way}, nil); codeOf(err) != CodeInvalidParams {
+			t.Errorf("way %d: %v", way, err)
+		}
+	}
+	way := 0
+	if err := c.Call(ctx, MethodConnect, ConnectParams{Profile: "two", Way: &way}, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.Call(ctx, MethodDisconnect, nil, nil)
+}

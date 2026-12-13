@@ -176,6 +176,7 @@ func TestWhatTheAppReads(t *testing.T) {
 		w.Header().Set("Subscription-Userinfo", "upload=1073741824; download=3221225472; total=10737418240; expire=1798761600")
 		w.Header().Set("Profile-Update-Interval", "6")
 		w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte("Novra")))
+		w.Header().Set("Novra-Customer", "base64:"+base64.StdEncoding.EncodeToString([]byte("ali")))
 		for _, p := range []config.Profile{all, de} {
 			link, _ := config.EncodeLink(p)
 			io.WriteString(w, link+"\n")
@@ -256,6 +257,7 @@ func TestWhatTheAppReads(t *testing.T) {
 	// Every profile pinged: the one connected through the tunnel, the
 	// other on its own.
 	ask("profiles.ping", "profiles.ping", map[string]any{"ids": []string{"home", "office"}, "url": "http://speed.test/ping", "timeout_ms": 5000})
+	ask("profiles.ping, ways", "profiles.ping", map[string]any{"ids": []string{"office"}, "url": "http://speed.test/ping", "timeout_ms": 5000, "ways": true})
 	_, err = s.Call("engine.faster", "")
 	if err == nil {
 		t.Fatal("a faster way was looked for for a chain that is not WARP over MASQUE")

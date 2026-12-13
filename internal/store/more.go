@@ -72,6 +72,8 @@ type Subscription struct {
 	// Name is the name the user gives the page's profiles, in the place
 	// of Title; "" none.
 	Name string `json:"name,omitempty"`
+	// Customer is whose account it is, as the page says (Novra-Customer).
+	Customer string `json:"customer,omitempty"`
 }
 
 // Subscriptions returns the profiles' subscriptions, by profile ID.

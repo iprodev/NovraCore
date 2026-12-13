@@ -299,7 +299,14 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err != nil {
 			return nil, config.InvalidSettings("routing: %v", err)
 		}
-		return nil, s.Engine.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: p.KeepTrying, Others: others})
+		first := ""
+		if p.Way != nil {
+			if *p.Way < 0 || *p.Way >= len(profile.Chains) || profile.Chains[*p.Way].Off {
+				return nil, invalidParams("way: the profile has no way %d that is on", *p.Way)
+			}
+			first = profile.Chains[*p.Way].Digest()
+		}
+		return nil, s.Engine.Connect(ctx, profile, settings, engine.ConnectOptions{KeepTrying: p.KeepTrying, Others: others, First: first})
 
 	case MethodCheck:
 		s.Engine.Check()

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/transport"
@@ -30,6 +31,7 @@ type Exits struct {
 	mu      sync.Mutex
 	broken  map[string]bool
 	silent  map[string]bool
+	slow    map[string]time.Duration
 	built   []string
 	open    int
 	dials   int
@@ -42,7 +44,7 @@ type Exits struct {
 
 // NewExits returns a set of exits that all work.
 func NewExits() *Exits {
-	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, holding: map[string]int{}}
+	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, slow: map[string]time.Duration{}, holding: map[string]int{}}
 }
 
 // Clashes returns the names two open exits held at the same time, once
@@ -78,6 +80,13 @@ func (x *Exits) Silence(name string, on bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.silent[name] = on
+}
+
+// Slow makes every stream through the named exit take d longer to open.
+func (x *Exits) Slow(name string, d time.Duration) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.slow[name] = d
 }
 
 // Builds returns the names of the exits built since it was last asked, in
@@ -214,10 +223,18 @@ func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.C
 	f.exits.mu.Lock()
 	f.exits.dials++
 	silent := f.exits.silent[f.name]
+	slow := f.exits.slow[f.name]
 	f.exits.reached = append(f.exits.reached, dst.String())
 	f.exits.through = append(f.exits.through, f.name+">"+dst.String())
 	forward, forwarded := f.exits.forward[dst.String()]
 	f.exits.mu.Unlock()
+	if slow > 0 {
+		select {
+		case <-time.After(slow):
+		case <-ctx.Done():
+			return nil, &transport.DialError{Code: transport.DialTimeout, Err: ctx.Err()}
+		}
+	}
 	switch {
 	case silent:
 		<-ctx.Done()

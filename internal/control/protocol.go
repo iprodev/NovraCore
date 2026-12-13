@@ -146,6 +146,9 @@ type ConnectParams struct {
 	// KeepTrying has the chains tried round after round until one
 	// connects, instead of failing after one round.
 	KeepTrying bool `json:"keep_trying,omitempty"`
+	// Way is the index of the profile's way tried first, alone for a
+	// while, before the others: one a ping found soonest.
+	Way *int `json:"way,omitempty"`
 }
 
 // ProfileSummary is a profile as profiles.list gives it: what it is called
@@ -212,6 +215,9 @@ type PingParams struct {
 	TimeoutMS int `json:"timeout_ms,omitempty"`
 	// Parallel is how many profiles at once: 4 if 0, at most 16.
 	Parallel int `json:"parallel,omitempty"`
+	// Ways times every way of each profile on its own and says which
+	// answered soonest (engine.PingOptions.Ways).
+	Ways bool `json:"ways,omitempty"`
 }
 
 // SubscriptionParams are the parameters of subscriptions.set: how often

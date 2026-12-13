@@ -59,6 +59,8 @@ type SubscriptionView struct {
 	// user's, which an app shows in its place.
 	Title string `json:"title,omitempty"`
 	Name  string `json:"name,omitempty"`
+	// Customer is whose account it is, as a panel says.
+	Customer string `json:"customer,omitempty"`
 	// Hours is how often the user asked it to be fetched again: 0 as the
 	// page asks, -1 never by itself.
 	Hours int `json:"hours,omitempty"`
@@ -79,7 +81,7 @@ func viewOf(sub store.Subscription) *SubscriptionView {
 		return nil
 	}
 	return &SubscriptionView{URL: sub.URL, Fetched: sub.Fetched, Up: sub.Up, Down: sub.Down, Total: sub.Total, Expires: sub.Expires,
-		Title: sub.Title, Name: sub.Name, Hours: sub.Hours, EveryHours: sub.Every.Hours()}
+		Title: sub.Title, Name: sub.Name, Customer: sub.Customer, Hours: sub.Hours, EveryHours: sub.Every.Hours()}
 }
 
 // fetchProfiles fetches a subscription's page: the profiles its links
@@ -154,6 +156,7 @@ func userinfo(h http.Header, sub *store.Subscription) {
 		sub.Every = time.Duration(hours * float64(time.Hour))
 	}
 	sub.Title = titleOf(h.Get("Profile-Title"))
+	sub.Customer = titleOf(h.Get("Novra-Customer"))
 }
 
 // titleOf reads a Profile-Title: plain, or "base64:" and its base64, as
@@ -517,7 +520,7 @@ func (s *Server) ping(ctx context.Context, p PingParams) ([]engine.PingResult, e
 			profiles = append(profiles, profile)
 		}
 	}
-	r, err := s.Engine.Ping(ctx, profiles, engine.PingOptions{URL: p.URL, Timeout: time.Duration(p.TimeoutMS) * time.Millisecond, Parallel: p.Parallel})
+	r, err := s.Engine.Ping(ctx, profiles, engine.PingOptions{URL: p.URL, Timeout: time.Duration(p.TimeoutMS) * time.Millisecond, Parallel: p.Parallel, Ways: p.Ways})
 	if errors.Is(err, engine.ErrPingOptions) {
 		return nil, &Error{Code: CodeInvalid, Message: err.Error()}
 	}
