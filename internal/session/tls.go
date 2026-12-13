@@ -157,12 +157,12 @@ func (s *TLS) dial(ctx context.Context) (*leg, error) {
 		conn.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, resume, err := s.keys.secure(conn)
+	secure, agreed, err := s.keys.secure(conn)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		return nil, handshakeError(ctx, err)
 	}
-	return &leg{conn: secure, raw: conn, resume: resume, close: func() { conn.Close() }}, nil
+	return (&leg{conn: secure, raw: conn, close: func() { conn.Close() }}).agreedOn(agreed), nil
 }

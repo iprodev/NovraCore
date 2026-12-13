@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -52,16 +53,20 @@ func parseKeys(server, user string) (keys, error) {
 	return ks, nil
 }
 
-// secure runs the client's handshake over rw, and says whether the server
-// keeps sessions that can move and be carried by several ways
-// (noise.Ways). A client without a user key cannot ask.
-func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, bool, error) {
+// secure runs the client's handshake over rw, and says what the server
+// takes of what the client offers: sessions that can move and be carried
+// by several ways (noise.Ways), and ways let go (noise.Leave). A client
+// without a user key cannot ask.
+func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways, deviceName())
-		return conn, agreed&noise.Ways != 0, err
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave, deviceName())
+		if agreed&noise.Ways == 0 {
+			agreed = 0
+		}
+		return conn, agreed, err
 	}
 	conn, err := noise.Client(rw, k.server)
-	return conn, false, err
+	return conn, 0, err
 }
 
 // id names the server and the user, so that a session is taken up only
@@ -88,6 +93,14 @@ type leg struct {
 	raw    net.Conn // what the handshake ran over, for deadlines
 	close  func()
 	resume bool // the server keeps sessions that can move
+	leaves bool // and lets their ways go when asked (noise.Leave)
+}
+
+// agreedOn sets what l's handshake agreed on, and returns l.
+func (l *leg) agreedOn(agreed noise.Features) *leg {
+	l.resume = agreed&noise.Ways != 0
+	l.leaves = l.resume && agreed&noise.Leave != 0
+	return l
 }
 
 // legConn is a leg as the stream a session runs over.
@@ -171,6 +184,7 @@ type tunnel struct {
 	key   string
 	split bool
 	last  bool // a way over DNS (way.last)
+	renew transport.Renewal
 	log   *slog.Logger
 
 	mu      sync.Mutex
@@ -183,11 +197,12 @@ type tunnel struct {
 	done    chan struct{}
 
 	restoring atomic.Bool
+	renewsFor *clientSession // the session renewing runs for, under mu
 }
 
 // setup gives the tunnel what it dials with and what it is.
 func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
-	t.dial, t.keep, t.key, t.split, t.log = dial, env.Keep, ks.id(), env.Split, log
+	t.dial, t.keep, t.key, t.split, t.renew, t.log = dial, env.Keep, ks.id(), env.Split, env.Renew, log
 	t.trouble = make(chan struct{}, 1)
 	t.done = make(chan struct{})
 }
@@ -361,6 +376,7 @@ func (t *tunnel) session(ctx context.Context) (*clientSession, error) {
 			return nil, err
 		}
 		t.cs, t.own = cs, own
+		t.renewFor(cs, l)
 		return cs, nil
 	}
 	sh := t.keep.Get("session "+t.key, func() io.Closer { return &shared{} }).(*shared)
@@ -380,6 +396,7 @@ func (t *tunnel) session(ctx context.Context) (*clientSession, error) {
 			t.hold(sh)
 			sh.mu.Unlock()
 			t.cs, t.own, t.sh = cs, own, sh
+			t.renewFor(cs, l)
 			return cs, nil
 		}
 		t.hold(sh)
@@ -388,6 +405,7 @@ func (t *tunnel) session(ctx context.Context) (*clientSession, error) {
 		if err == nil {
 			t.cs, t.own, t.sh = cs, own, sh
 			t.log.Debug("this way carries the session too")
+			t.renewFor(cs, l)
 			return cs, nil
 		}
 		t.release(sh)
@@ -467,7 +485,7 @@ func (t *tunnel) open(l *leg) (*clientSession, *way, error) {
 	d := newDurable(clientDurable, t.log)
 	d.split = t.split
 	cs := &clientSession{d: d, id: id}
-	own, err := d.attach(legConn{l}, 0, t.lost(cs), t.last)
+	own, err := d.attachWay(legConn{l}, 0, wayOptions{onLost: t.lost(cs), last: t.last, leaves: l.leaves})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -500,7 +518,7 @@ func (t *tunnel) join(cs *clientSession, l *leg) (*way, error) {
 		// The leg stays open: the server waits for a new hello on it.
 		return nil, errGone
 	}
-	return cs.d.attach(legConn{l}, peer, t.lost(cs), t.last)
+	return cs.d.attachWay(legConn{l}, peer, wayOptions{onLost: t.lost(cs), last: t.last, leaves: l.leaves})
 }
 
 // lost is what the tunnel does when its own way in cs is lost: it makes
@@ -526,8 +544,14 @@ func (t *tunnel) restore(cs *clientSession) {
 	for attempt := 1; ; attempt++ {
 		t.mu.Lock()
 		mine := t.cs == cs && !t.closed
+		own := t.own
 		t.mu.Unlock()
 		if !mine || cs.dead() {
+			return
+		}
+		if attempt == 1 && own != nil && cs.d.carries(own) {
+			// A way the tunnel had and let go (renewed) was lost: its
+			// own carries the session.
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
@@ -587,6 +611,135 @@ func (t *tunnel) restore(cs *clientSession) {
 		}
 		wait = min(2*wait, 8*time.Second)
 	}
+}
+
+// renewCheck is how often a tunnel looks whether its way is due to be
+// renewed.
+var renewCheck = 10 * time.Second
+
+// errNoRenewal says that the server cannot be asked to let a way go
+// (noise.Leave): its ways are not renewed.
+var errNoRenewal = errors.New("session: the server is of an older version and cannot let a way go; ways are not renewed")
+
+// renewFor starts renewing the tunnel's way in cs, where asked to and the
+// server, by l, can let a way go. Under t.mu.
+func (t *tunnel) renewFor(cs *clientSession, l *leg) {
+	if !t.renew.On() || t.last || cs.d == nil || !l.leaves || t.renewsFor == cs {
+		return
+	}
+	t.renewsFor = cs
+	go t.renewing(cs)
+}
+
+// pick is a value between r[0] and r[1], at random; 0 when r[1] is 0.
+func pick[T ~int64 | ~uint64](r [2]T) T {
+	if r[1] <= 0 {
+		return 0
+	}
+	if r[1] <= r[0] {
+		return r[1]
+	}
+	return r[0] + T(rand.Int64N(int64(r[1]-r[0])+1))
+}
+
+// renewing makes the tunnel's way anew when it is due (tunnel.renew),
+// until cs ends or is no longer the tunnel's.
+func (t *tunnel) renewing(cs *clientSession) {
+	every := renewCheck
+	if a := t.renew.After[0]; a > 0 && a/4 < every {
+		every = max(a/4, 10*time.Millisecond)
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	var (
+		of       *way
+		age      time.Duration
+		carry    uint64
+		failures int
+	)
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-tick.C:
+		}
+		t.mu.Lock()
+		own, mine := t.own, t.cs == cs && !t.closed
+		t.mu.Unlock()
+		if !mine || cs.dead() {
+			return
+		}
+		if own == nil || !cs.d.carries(own) {
+			continue // being restored
+		}
+		if own != of {
+			of, failures = own, 0
+			age, carry = pick(t.renew.After), pick(t.renew.Bytes)
+		}
+		lived, carried := cs.d.wayUse(own)
+		if (age == 0 || lived < age) && (carry == 0 || carried < carry) {
+			continue
+		}
+		err := t.renewWay(cs, own)
+		if err == nil {
+			t.log.Info("the way's connection was made anew", "after", lived.Round(time.Second), "carried", carried)
+			continue
+		}
+		if errors.Is(err, errNoRenewal) {
+			t.log.Info(err.Error())
+			return
+		}
+		// Not now: the old connection carries on, and a new one is
+		// tried again a while later.
+		failures++
+		wait := min(time.Minute<<min(failures-1, 4), 15*time.Minute)
+		if age > 0 {
+			age = lived + wait
+		}
+		if carry > 0 {
+			carry = carried + 64<<20
+		}
+		t.log.Debug("the way's connection could not be made anew", "err", err, "again in", wait)
+	}
+}
+
+// renewWay makes a new connection over the tunnel's way, joins it to cs,
+// and lets old go once the new one carries the session.
+func (t *tunnel) renewWay(cs *clientSession, old *way) error {
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-t.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	l, err := t.dial(ctx)
+	if err != nil {
+		return err
+	}
+	if !l.resume || !l.leaves {
+		l.close()
+		return errNoRenewal
+	}
+	own, err := t.join(cs, l)
+	if err != nil {
+		if errors.Is(err, errGone) {
+			l.close()
+		}
+		return err
+	}
+	t.mu.Lock()
+	if t.cs != cs || t.closed || t.own != old {
+		t.mu.Unlock()
+		cs.d.retire(own)
+		return nil
+	}
+	t.own = own
+	t.mu.Unlock()
+	cs.d.retire(old)
+	return nil
 }
 
 // Inherit implements transport.Inheritor: the engine chose this stage's
@@ -706,12 +859,17 @@ func (cfg *ServerConfig) logger() *slog.Logger {
 	return cfg.Logger
 }
 
+// serverLeaves says that a server lets ways go when asked (noise.Leave);
+// false only in tests, for a server from before.
+var serverLeaves = true
+
 // Secured is a connection whose handshake is done, ready to Run.
 type Secured struct {
 	conn   *noise.Conn
 	pass   *Pass
 	user   []byte
 	resume bool // the session can move
+	leaves bool // and its ways be let go (noise.Leave)
 	way    Way
 	done   sync.Once
 }
@@ -763,6 +921,9 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 	var offer noise.Features
 	if cfg.Sessions != nil {
 		offer = noise.Ways
+		if serverLeaves {
+			offer |= noise.Leave
+		}
 	}
 	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
@@ -771,7 +932,8 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		}
 		return nil, err
 	}
-	return &Secured{conn: conn, pass: pass, user: user, resume: agreed&noise.Ways != 0, way: way}, nil
+	resume := agreed&noise.Ways != 0
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, way: way}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

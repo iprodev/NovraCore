@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// leavingWay adds a way between a and b that each end can let go, and
+// returns it on each end, and how many times either was lost.
+func leavingWay(t *testing.T, a, b *durable) (*gate, *way, *way, *atomic.Int32) {
+	t.Helper()
+	g := newGate()
+	var lost atomic.Int32
+	onLost := func(error) { lost.Add(1) }
+	ra, rb := a.hasReceived(), b.hasReceived()
+	wa, err := a.attachWay(g.a, rb, wayOptions{onLost: onLost, leaves: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb, err := b.attachWay(g.b, ra, wayOptions{onLost: onLost, leaves: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, wa, wb, &lost
+}
+
+func waysOf(d *durable) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.ways)
+}
+
+func resentBy(d *durable) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.resent
+}
+
+func gone(w *way) bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// A way let go while bytes stream both ways: the next way carries on with
+// nothing lost and nothing sent twice, the way is closed at both ends, and
+// neither takes it for lost. Either end may ask.
+func TestDurableLetsAWayGo(t *testing.T) {
+	for _, asker := range []string{"client", "server"} {
+		t.Run(asker, func(t *testing.T) {
+			a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+			defer a.Close()
+			defer b.Close()
+			_, oldA, oldB, lost := leavingWay(t, a, b)
+			both(t, a, b, 8<<20, func(stop <-chan struct{}) {
+				time.Sleep(100 * time.Millisecond)
+				_, _, _, lostNew := leavingWay(t, a, b)
+				defer func() {
+					if n := lostNew.Load(); n != 0 {
+						t.Errorf("the new way was lost %d times", n)
+					}
+				}()
+				if asker == "client" {
+					a.retire(oldA)
+				} else {
+					b.retire(oldB)
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for !gone(oldA) || !gone(oldB) {
+					if time.Now().After(deadline) {
+						t.Error("the way let go is still open")
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			})
+			if n := lost.Load(); n != 0 {
+				t.Errorf("the way let go was taken for lost %d times", n)
+			}
+			if na, nb := waysOf(a), waysOf(b); na != 1 || nb != 1 {
+				t.Errorf("ways left: %d and %d, want 1 and 1", na, nb)
+			}
+			if ra, rb := resentBy(a), resentBy(b); ra != 0 || rb != 0 {
+				t.Errorf("bytes sent again: %d and %d, want none", ra, rb)
+			}
+		})
+	}
+}
+
+// A far end that does not answer: the way is let go after leaveWait all
+// the same, and what it had under way goes on the other.
+func TestDurableLetsAWayGoUnanswered(t *testing.T) {
+	defer func(w time.Duration) { leaveWait = w }(leaveWait)
+	leaveWait = 300 * time.Millisecond
+	a, b := newDurable(quick(), testLogger("a")), newDurable(quick(), testLogger("b"))
+	defer a.Close()
+	defer b.Close()
+	g := newGate()
+	var lost atomic.Int32
+	oldA, err := a.attachWay(g.a, 0, wayOptions{onLost: func(error) { lost.Add(1) }, leaves: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.attachWay(g.b, 0, wayOptions{leaves: true}); err != nil {
+		t.Fatal(err)
+	}
+	both(t, a, b, 4<<20, func(stop <-chan struct{}) {
+		time.Sleep(100 * time.Millisecond)
+		leavingWay(t, a, b)
+		g.silent.Store(true)
+		a.retire(oldA)
+		deadline := time.Now().Add(5 * time.Second)
+		for !gone(oldA) {
+			if time.Now().After(deadline) {
+				t.Error("the way was not let go")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	if n := lost.Load(); n != 0 {
+		t.Errorf("the way let go was taken for lost %d times", n)
+	}
+}
+
+// A way that cannot be asked (the far end is older) is let go at once.
+func TestDurableLetsGoAWayThatCannotBeAsked(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	defer a.Close()
+	defer b.Close()
+	join(t, a, b)
+	join(t, a, b)
+	a.mu.Lock()
+	first := a.ways[0]
+	a.mu.Unlock()
+	both(t, a, b, 1<<20, func(stop <-chan struct{}) {
+		a.retire(first)
+	})
+	if !gone(first) {
+		t.Error("the way was not let go")
+	}
+}
+
+// A session renews its way's connection when due: new connections take it
+// up, the old ones are closed, and a stream open across carries every
+// byte once; the server keeps the one session.
+func TestSessionRenewsItsWay(t *testing.T) {
+	defer func(c time.Duration) { renewCheck = c }(renewCheck)
+	renewCheck = 50 * time.Millisecond
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	env := transport.Env{Renew: transport.Renewal{After: [2]time.Duration{300 * time.Millisecond, 400 * time.Millisecond}}}
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	transfer(t, stream, 8<<20, 5*time.Millisecond, nil)
+	if n := w.connections(); n < 3 {
+		t.Errorf("%d connections over the way; it was not renewed", n)
+	}
+	if n := srv.sessions.Len(); n != 1 {
+		t.Errorf("the server has %d sessions, want the one", n)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for w.open.Load() > 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := w.open.Load(); n > 1 {
+		t.Errorf("%d connections open; the old ones were not closed", n)
+	}
+	if d := tn.current().d; d != nil && resentBy(d) != 0 {
+		t.Errorf("the client sent %d bytes again", resentBy(d))
+	}
+}
+
+// By bytes: a connection is renewed once it has carried its share.
+func TestSessionRenewsItsWayByBytes(t *testing.T) {
+	defer func(c time.Duration) { renewCheck = c }(renewCheck)
+	renewCheck = 20 * time.Millisecond
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	env := transport.Env{Renew: transport.Renewal{Bytes: [2]uint64{2 << 20, 3 << 20}}}
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	transfer(t, stream, 8<<20, 2*time.Millisecond, nil)
+	if n := w.connections(); n < 3 {
+		t.Errorf("%d connections over the way; it was not renewed by what it carried", n)
+	}
+}
+
+// A server that cannot let a way go: the connection is kept, not renewed.
+func TestSessionDoesNotRenewWithAnOlderServer(t *testing.T) {
+	defer func(c time.Duration) { renewCheck = c }(renewCheck)
+	renewCheck = 20 * time.Millisecond
+	serverLeaves = false
+	defer func() { serverLeaves = true }()
+	srv := startEchoServer(t, true)
+	w := newCutWay(t, srv.addr)
+	env := transport.Env{Renew: transport.Renewal{After: [2]time.Duration{50 * time.Millisecond, 50 * time.Millisecond}}}
+	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	transfer(t, stream, 1<<20, 3*time.Millisecond, nil)
+	if n := w.connections(); n != 1 {
+		t.Errorf("%d connections over the way, want the one", n)
+	}
+}
+
+func TestPick(t *testing.T) {
+	r := [2]time.Duration{time.Second, 2 * time.Second}
+	for range 200 {
+		if v := pick(r); v < r[0] || v > r[1] {
+			t.Fatalf("pick(%v) = %v", r, v)
+		}
+	}
+	if v := pick([2]uint64{}); v != 0 {
+		t.Errorf("pick of nothing = %d", v)
+	}
+	if v := pick([2]uint64{5, 5}); v != 5 {
+		t.Errorf("pick(5, 5) = %d", v)
+	}
+}
+
+// In split, a way that falls silent with bytes under way, beside one whose
+// window is full of what came after them: what it had goes again on the
+// other, though that one's window is full, and everything arrives. (Before,
+// the other's window never emptied: the far end could not say it had what
+// came after the gap until the gap came.)
+func TestDurableSplitWayFallsSilent(t *testing.T) {
+	for range 3 {
+		a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+		a.split, b.split = true, true
+		g1 := join(t, a, b)
+		join(t, a, b)
+		both(t, a, b, 4<<20, func(stop <-chan struct{}) {
+			time.Sleep(50 * time.Millisecond)
+			g1.silent.Store(true)
+		})
+		a.Close()
+		b.Close()
+	}
+}

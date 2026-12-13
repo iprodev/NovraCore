@@ -866,7 +866,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways)}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)

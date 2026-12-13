@@ -186,17 +186,17 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 		}
 		return nil, err
 	}
-	secure, resume, err := s.keys.secure(ws)
+	secure, agreed, err := s.keys.secure(ws)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		return nil, handshakeError(ctx, err)
 	}
-	return &leg{conn: secure, raw: conn, resume: resume, close: func() {
+	return (&leg{conn: secure, raw: conn, close: func() {
 		ws.Close()
 		conn.Close()
-	}}, nil
+	}}).agreedOn(agreed), nil
 }
 
 // open opens the WebSocket on conn.

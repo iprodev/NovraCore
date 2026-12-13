@@ -135,7 +135,7 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 	}
 	conn.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, resume, err := s.keys.secure(conn)
+	secure, agreed, err := s.keys.secure(conn)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
@@ -144,10 +144,10 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		return nil, handshakeError(ctx, err)
 	}
 	s.logger.Debug("handshake made", "conv", conn.GetConv(), "mtu", mtu)
-	return &leg{conn: secure, raw: conn, resume: resume, close: func() {
+	return (&leg{conn: secure, raw: conn, close: func() {
 		conn.Close()
 		link.Close()
-	}}, nil
+	}}).agreedOn(agreed), nil
 }
 
 // Serve accepts sessions arriving over KCP on pc and calls handle, in its

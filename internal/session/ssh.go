@@ -197,17 +197,17 @@ func (s *SSH) dial(ctx context.Context) (*leg, error) {
 	}
 	go ssh.DiscardRequests(chReqs)
 	c := &SSHChannelConn{Channel: ch, Raw: raw}
-	secure, resume, err := s.keys.secure(c)
+	secure, agreed, err := s.keys.secure(c)
 	stop()
 	raw.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
 		return nil, handshakeError(ctx, err)
 	}
-	return &leg{conn: secure, raw: c, resume: resume, close: func() {
+	return (&leg{conn: secure, raw: c, close: func() {
 		ch.Close()
 		conn.Close()
-	}}, nil
+	}}).agreedOn(agreed), nil
 }
 
 // SSHChannelConn is an SSH channel as a connection: its deadlines are

@@ -72,6 +72,11 @@ const (
 	// up again over another, and can be carried by several at once (see
 	// the session package).
 	Ways Features = 1 << 1
+	// Leave: with Ways, either end may let one of a session's ways go
+	// without losing what it carries: it says so on the way, the far end
+	// answers, and the one that asked closes it (see the session
+	// package). A client renews its ways so, now and then.
+	Leave Features = 1 << 2
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in

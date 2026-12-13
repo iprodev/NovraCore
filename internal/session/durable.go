@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +36,15 @@ import (
 // way that does not answer while another does is passed over. In standby
 // a session's bytes go on its best way, the others kept up by pings and
 // taking over at once; split, they go on all its ways.
+//
+// Where the handshake agreed on noise.Leave, either end may let a way go
+// without losing anything it carries: it stops sending the session's bytes
+// on it and says LEAVE there, with an ack; the far end does the same and
+// answers LEAVE, after which nothing more of the session comes on the way;
+// the end that asked then sends its last ack on the way and closes it.
+// What either sent on it has then arrived, and is known to have. A client
+// renews its ways so: a new connection takes the session up, and the old
+// one is let go.
 const (
 	frameData    = 1 // 8 bytes: where in the session; then its bytes
 	frameAck     = 2 // 8 bytes read; 8 bytes received in order
@@ -43,6 +53,7 @@ const (
 	frameClose   = 5 // the session is over
 	frameHello   = 6 // the client's first on a way: helloSize bytes
 	frameWelcome = 7 // the server's answer: welcomeSize bytes
+	frameLeave   = 8 // the way is let go: an ack's 16 bytes (noise.Leave)
 )
 
 const (
@@ -120,6 +131,11 @@ var (
 	errLeft     = errors.New("session: the way was let go")
 )
 
+// leaveWait is how long an end that asked to let a way go waits for the
+// far end's answer before it closes the way all the same, sending again
+// on the others what the way had under way.
+var leaveWait = 10 * time.Second
+
 // span is the bytes of a session from one place to the next.
 type span struct{ from, to uint64 }
 
@@ -145,6 +161,7 @@ type durable struct {
 	written uint64
 	next    uint64 // the first byte not yet sent on any way
 	resend  []span // to send again, in order
+	resent  uint64 // bytes sent again, for what tests see
 	peerHas uint64 // received in order by the far end, as it said
 
 	// Received: in order and not yet read, and ahead of the order.
@@ -181,6 +198,11 @@ type way struct {
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
 	last bool
+	// leaves: the far end lets the way go when asked (noise.Leave).
+	leaves bool
+	began  time.Time
+	// carried counts the bytes of the frames read and written on it.
+	carried atomic.Uint64
 
 	// Under the durable's mu.
 	gone        bool
@@ -200,6 +222,14 @@ type way struct {
 	stalled   bool
 	pong      bool
 	pongToken uint64
+	// Letting it go (frameLeave): leaving, it carries none of the
+	// session's bytes; asked, this end began it; sayLeave, LEAVE is to be
+	// sent; finish, the far end answered: the last ack goes, and the way
+	// is closed.
+	leaving  bool
+	asked    bool
+	sayLeave bool
+	finish   bool
 }
 
 // base is how long the way takes for a round trip of its own, queues
@@ -415,11 +445,25 @@ func (d *durable) closeWith(err error, bye bool) {
 	}
 }
 
-// attach adds rw to the ways that carry the session, from what the far end
-// says it has received in order; onLost, if set, is told when the way is
-// lost (not when it is let go, or the session ends). last says that rw is
-// a way over DNS (way.last).
+// wayOptions says what a way is: onLost, if set, is told when the way is
+// lost (not when it is let go, or the session ends); last, that it is a way
+// over DNS (way.last); leaves, that the far end lets it go when asked
+// (noise.Leave).
+type wayOptions struct {
+	onLost func(error)
+	last   bool
+	leaves bool
+}
+
+// attach is attachWay with the options of a way that cannot be let go.
 func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(error), last bool) (*way, error) {
+	return d.attachWay(rw, peerHas, wayOptions{onLost: onLost, last: last})
+}
+
+// attachWay adds rw to the ways that carry the session, from what the far
+// end says it has received in order.
+func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions) (*way, error) {
+	onLost, last := o.onLost, o.last
 	d.mu.Lock()
 	if d.closed {
 		err := d.err
@@ -436,7 +480,7 @@ func (d *durable) attach(rw io.ReadWriteCloser, peerHas uint64, onLost func(erro
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, began: now, heard: now, progress: now}
 	if len(d.ways) == 0 && d.next > peerHas {
 		// No way carried what was under way: all that the far end has
 		// not had goes again.
@@ -473,8 +517,69 @@ func (d *durable) leave(w *way) {
 	d.drop(w, errLeft, false)
 }
 
-// lose gives w up as lost.
+// retire lets w go without losing what it carries, where the far end can
+// be asked (way.leaves): w carries no more of the session's bytes, and is
+// closed once the far end answers, or after leaveWait. Without, it is let
+// go at once (leave). The session goes on over its other ways, or waits
+// for one.
+func (d *durable) retire(w *way) {
+	d.mu.Lock()
+	if w.gone || d.closed {
+		d.mu.Unlock()
+		return
+	}
+	if !w.leaves {
+		d.mu.Unlock()
+		d.leave(w)
+		return
+	}
+	if w.leaving {
+		d.mu.Unlock()
+		return
+	}
+	w.asked, w.sayLeave = true, true
+	d.stopCarrying(w)
+	d.mu.Unlock()
+	w.kick()
+	time.AfterFunc(leaveWait, func() {
+		d.mu.Lock()
+		late := !w.gone
+		d.mu.Unlock()
+		if late {
+			d.log.Debug("the far end did not answer in time; the way is let go all the same")
+			d.leave(w)
+		}
+	})
+}
+
+// stopCarrying marks w as being let go: the session's bytes go on the
+// other ways from now on. Under mu.
+func (d *durable) stopCarrying(w *way) {
+	w.leaving = true
+	if d.primary == w {
+		d.primary = d.best()
+	}
+	d.kickCarriers()
+	if a := d.ackWay(); a != nil && a != w {
+		a.kick()
+	}
+}
+
+// wayUse is how long w has carried the session, and the bytes of the
+// frames read and written on it.
+func (d *durable) wayUse(w *way) (time.Duration, uint64) {
+	return time.Since(w.began), w.carried.Load()
+}
+
+// lose gives w up as lost; a way being let go is let go.
 func (d *durable) lose(w *way, err error) {
+	d.mu.Lock()
+	leaving := w.leaving
+	d.mu.Unlock()
+	if leaving {
+		d.drop(w, errLeft, false)
+		return
+	}
 	d.drop(w, err, true)
 }
 
@@ -508,6 +613,8 @@ func (d *durable) drop(w *way, err error, lost bool) {
 		if w.onLost != nil {
 			go w.onLost(err)
 		}
+	} else if errors.Is(err, errLeft) {
+		d.log.Debug("a way was let go", "ways left", left)
 	}
 }
 
@@ -517,6 +624,7 @@ func (d *durable) best() *way {
 	var b *way
 	for _, w := range d.ways {
 		switch {
+		case w.leaving:
 		case b == nil:
 			b = w
 		case b.stalled != w.stalled:
@@ -547,7 +655,7 @@ func (d *durable) reconsider() {
 	if p.last {
 		var to *way
 		for _, w := range d.ways {
-			if w.last || w.stalled || w.gone {
+			if w.last || w.stalled || w.gone || w.leaving {
 				continue
 			}
 			if to == nil || w.base() > 0 && (to.base() == 0 || w.base() < to.base()) {
@@ -565,7 +673,7 @@ func (d *durable) reconsider() {
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.last || w.stalled || w.gone || !muchSooner(w.base(), p.base()) {
+		if w == p || w.last || w.stalled || w.gone || w.leaving || !muchSooner(w.base(), p.base()) {
 			continue
 		}
 		if to == nil || w.base() < to.base() {
@@ -586,7 +694,7 @@ func (d *durable) reconsider() {
 func (d *durable) slowBesides(w *way) bool {
 	b := w.base()
 	for _, o := range d.ways {
-		if o == w || o.stalled || o.gone {
+		if o == w || o.stalled || o.gone || o.leaving {
 			continue
 		}
 		switch {
@@ -610,7 +718,7 @@ func (d *durable) movesBesideDNS(w *way, now time.Time) bool {
 		return false
 	}
 	for _, o := range d.ways {
-		if o != w && !o.stalled && !o.last {
+		if o != w && !o.stalled && !o.last && !o.leaving {
 			return false
 		}
 	}
@@ -620,7 +728,7 @@ func (d *durable) movesBesideDNS(w *way, now time.Time) bool {
 // usable reports whether a way other than w answers. Under mu.
 func (d *durable) usableBesides(w *way) bool {
 	for _, o := range d.ways {
-		if o != w && !o.stalled {
+		if o != w && !o.stalled && !o.leaving {
 			return true
 		}
 	}
@@ -629,7 +737,7 @@ func (d *durable) usableBesides(w *way) bool {
 
 // mayCarry reports whether w may carry the session's bytes. Under mu.
 func (d *durable) mayCarry(w *way) bool {
-	if w.gone {
+	if w.gone || w.leaving {
 		return false
 	}
 	if w.stalled && d.usableBesides(w) {
@@ -651,20 +759,28 @@ func (d *durable) kickCarriers() {
 // ackWay is the way acks go on: the one carrying the bytes, or else one
 // that answers, not over DNS first. Under mu.
 func (d *durable) ackWay() *way {
-	if d.primary != nil && !d.primary.stalled {
+	if d.primary != nil && !d.primary.stalled && !d.primary.leaving {
 		return d.primary
 	}
 	for _, w := range d.ways {
-		if !w.stalled && !w.last {
+		if !w.stalled && !w.last && !w.leaving {
 			return w
 		}
 	}
 	for _, w := range d.ways {
-		if !w.stalled {
+		if !w.stalled && !w.leaving {
 			return w
 		}
 	}
-	return d.primary
+	if d.primary != nil {
+		return d.primary
+	}
+	for _, w := range d.ways {
+		if !w.gone {
+			return w
+		}
+	}
+	return nil
 }
 
 // toTell notes that there is something to acknowledge. Under mu.
@@ -826,6 +942,7 @@ func (d *durable) readLoop(w *way) {
 			d.lose(w, err)
 			return
 		}
+		w.carried.Add(uint64(3 + len(p)))
 		now := time.Now()
 		d.mu.Lock()
 		// A way that was lost still gives what it had read: its writer
@@ -880,6 +997,21 @@ func (d *durable) readLoop(w *way) {
 		case frameWelcome:
 			// A new session's answer, which comes before its bytes.
 			ok = len(p) == welcomeSize && p[0] == welcomeNew
+		case frameLeave:
+			if ok = w.leaves && len(p) == 16 && d.ackFrom(binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), now); !ok || w.gone {
+				break
+			}
+			if w.asked {
+				// The far end answered: all it sent on the way is here.
+				w.finish = true
+			} else {
+				// The far end asks: this end stops too, and answers.
+				if !w.leaving {
+					d.stopCarrying(w)
+				}
+				w.sayLeave = true
+			}
+			w.kick()
 		default:
 			ok = false
 		}
@@ -928,6 +1060,21 @@ func (d *durable) writeLoop(w *way) {
 			}
 			now := time.Now()
 			frame = frame[:0]
+			if w.finish {
+				// The far end has said all it will on the way: the last
+				// ack, so that it knows what arrived, then the way is
+				// closed.
+				frame = append(frame, frameAck, 0, 16)
+				frame = binary.BigEndian.AppendUint64(frame, d.consumed)
+				frame = binary.BigEndian.AppendUint64(frame, d.received)
+				d.toldRead, d.toldHas, d.since = d.consumed, d.received, time.Time{}
+				d.mu.Unlock()
+				if _, err := w.rw.Write(frame); err == nil {
+					w.carried.Add(uint64(len(frame)))
+				}
+				d.drop(w, errLeft, false)
+				return
+			}
 			ack := func(typ byte, token uint64) {
 				size := 16
 				if typ == framePong {
@@ -941,6 +1088,10 @@ func (d *durable) writeLoop(w *way) {
 				frame = binary.BigEndian.AppendUint64(frame, d.received)
 				d.toldRead, d.toldHas, d.since = d.consumed, d.received, time.Time{}
 			}
+			if w.sayLeave {
+				ack(frameLeave, 0)
+				w.sayLeave = false
+			}
 			if w.pong {
 				ack(framePong, w.pongToken)
 				w.pong = false
@@ -949,7 +1100,12 @@ func (d *durable) writeLoop(w *way) {
 				ack(frameAck, 0)
 			}
 			sent := 0
-			if d.mayCarry(w) && w.inflightLen < d.cfg.wayWindow {
+			// What is to go again goes first, whatever the way has under
+			// way: the far end holds what came after it and cannot say it
+			// has that until this comes, and so what the way has under
+			// way would not get less while this waited (a way let go, or
+			// one of two in split, that had bytes before the other's).
+			if d.mayCarry(w) {
 				var s span
 				switch {
 				case len(d.resend) > 0:
@@ -958,7 +1114,8 @@ func (d *durable) writeLoop(w *way) {
 					if d.resend[0].from = s.to; d.resend[0].from == d.resend[0].to {
 						d.resend = d.resend[1:]
 					}
-				case d.next < d.written:
+					d.resent += s.to - s.from
+				case d.next < d.written && w.inflightLen < d.cfg.wayWindow:
 					s = span{d.next, min(d.written, d.next+dataChunk)}
 					d.next = s.to
 				}
@@ -1007,6 +1164,7 @@ func (d *durable) writeLoop(w *way) {
 				d.lose(w, err)
 				return
 			}
+			w.carried.Add(uint64(len(frame)))
 			if sent == 0 {
 				break
 			}

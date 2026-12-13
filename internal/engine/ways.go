@@ -254,6 +254,18 @@ func (e *Engine) overDNS(at lookReply, x *extra) int {
 	return 0
 }
 
+// renewal is what the engine asks of its sessions' ways' connections
+// where they are renewed (a variable for tests).
+var renewal = transport.DefaultRenewal
+
+// renewalOf is the renewal the settings ask for.
+func renewalOf(w config.WaysSettings) transport.Renewal {
+	if !w.Renews() {
+		return transport.Renewal{}
+	}
+	return renewal
+}
+
 // addWay builds chain i to carry the session too: its session stage finds
 // the session the chosen chain shares and adds its own way to it.
 func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, error) {
@@ -261,7 +273,7 @@ func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, er
 	defer cancel()
 	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways)}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err

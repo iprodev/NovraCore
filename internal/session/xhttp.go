@@ -336,14 +336,14 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 		c.conn.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { c.conn.SetDeadline(time.Now()) })
-	secure, resume, err := s.keys.secure(c.conn)
+	secure, agreed, err := s.keys.secure(c.conn)
 	stop()
 	c.conn.SetDeadline(time.Time{})
 	if err != nil {
 		c.close()
 		return nil, handshakeError(ctx, err)
 	}
-	return &leg{conn: secure, raw: c.conn, resume: resume, close: func() { c.close() }}, nil
+	return (&leg{conn: secure, raw: c.conn, close: func() { c.close() }}).agreedOn(agreed), nil
 }
 
 // padding is a query of random length, so that requests are not all of

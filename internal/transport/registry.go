@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Errors returned by Registry and DecodeOptions.
@@ -30,7 +31,36 @@ type Env struct {
 	// Split asks the stages that carry a session over several ways to
 	// send its bytes over all of them, not only the best.
 	Split bool
+	// Renew asks the stages that carry a session that can move to make
+	// their connection anew now and then (Renewal).
+	Renew Renewal
 }
+
+// Renewal is when a stage that carries a session that can move, over a
+// connection that is not over DNS, makes that connection anew: once it is
+// older than a time between After[0] and After[1], or has carried between
+// Bytes[0] and Bytes[1], each picked at random for each connection. The
+// new connection takes the session up, and the old one is let go without
+// losing anything it carried (where the server can be asked to; with
+// another, nothing is renewed). A connection that carries one session for
+// hours, and gigabytes of it, is one a censor may single out; one that
+// lasts a while and is followed by another is what browsers make.
+//
+// The zero Renewal renews nothing.
+type Renewal struct {
+	After [2]time.Duration
+	Bytes [2]uint64
+}
+
+// DefaultRenewal is the renewal the engine asks for unless told not to:
+// a judgement, not a measurement.
+var DefaultRenewal = Renewal{
+	After: [2]time.Duration{20 * time.Minute, 40 * time.Minute},
+	Bytes: [2]uint64{512 << 20, 1536 << 20},
+}
+
+// On reports whether r renews anything.
+func (r Renewal) On() bool { return r.After[1] > 0 || r.Bytes[1] > 0 }
 
 // Factory builds a stage on top of below, which is nil for carriers.
 // options is the stage's JSON object from the profile.

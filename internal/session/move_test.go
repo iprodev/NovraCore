@@ -33,6 +33,7 @@ type cutWay struct {
 	made    int
 	silent  atomic.Bool
 	carried atomic.Int64
+	open    atomic.Int32 // connections carried now
 }
 
 func newCutWay(t *testing.T, target string) *cutWay {
@@ -67,8 +68,12 @@ func newCutWay(t *testing.T, target string) *cutWay {
 			w.mu.Lock()
 			w.conns = append(w.conns, c, s)
 			w.mu.Unlock()
-			go w.pass(c, s)
-			go w.pass(s, c)
+			w.open.Add(1)
+			var both sync.WaitGroup
+			both.Add(2)
+			go func() { w.pass(c, s); both.Done() }()
+			go func() { w.pass(s, c); both.Done() }()
+			go func() { both.Wait(); w.open.Add(-1) }()
 		}
 	}()
 	return w
@@ -188,13 +193,13 @@ func newTestTunnel(t *testing.T, way string, ks keys, env transport.Env) *tunnel
 		if dl, ok := ctx.Deadline(); ok {
 			c.SetDeadline(dl)
 		}
-		secure, resume, err := ks.secure(c)
+		secure, agreed, err := ks.secure(c)
 		c.SetDeadline(time.Time{})
 		if err != nil {
 			c.Close()
 			return nil, err
 		}
-		return &leg{conn: secure, raw: c, resume: resume, close: func() { c.Close() }}, nil
+		return (&leg{conn: secure, raw: c, close: func() { c.Close() }}).agreedOn(agreed), nil
 	}, env, ks, testLogger("client "+way))
 	t.Cleanup(func() { tn.Close() })
 	return tn

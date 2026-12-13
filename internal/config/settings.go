@@ -117,7 +117,18 @@ type WaysSettings struct {
 	// Most is how many ways carry a session at once, 2 to MaxWays;
 	// 0 is 2. With "one" it is 1.
 	Most int `json:"most,omitempty"`
+	// Renew: "" (the default), a way's connection is made anew now and
+	// then, without a break (transport.Renewal); "off", it lasts as long
+	// as it works.
+	Renew string `json:"renew,omitempty"`
 }
+
+// RenewOff is WaysSettings.Renew for ways' connections that are never
+// renewed.
+const RenewOff = "off"
+
+// Renews reports whether ways' connections are renewed now and then.
+func (w WaysSettings) Renews() bool { return w.Renew != RenewOff }
 
 // The modes of WaysSettings.
 const (
@@ -341,6 +352,11 @@ func (s *Settings) Validate() error {
 	}
 	if n := s.Ways.Most; n != 0 && (n < 2 || n > MaxWays) {
 		return bad("ways.most: want 2 to %d", MaxWays)
+	}
+	switch s.Ways.Renew {
+	case "", RenewOff:
+	default:
+		return bad("ways.renew: %q: want \"\" (renewed now and then) or off", s.Ways.Renew)
 	}
 	if n := s.Experimental.MASQUEConnections; n < 0 || n > MaxMASQUEConnections {
 		return bad("experimental.masque_connections: want 0 to %d", MaxMASQUEConnections)

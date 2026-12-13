@@ -223,7 +223,7 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	defer cancel()
 	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(at.settings.Ways)}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err

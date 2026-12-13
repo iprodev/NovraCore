@@ -292,17 +292,17 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		sc.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { sc.SetDeadline(time.Now()) })
-	secure, resume, err := s.keys.secure(sc)
+	secure, agreed, err := s.keys.secure(sc)
 	stop()
 	sc.SetDeadline(time.Time{})
 	if err != nil {
 		closeAll()
 		return nil, handshakeError(ctx, err)
 	}
-	return &leg{conn: secure, raw: sc, resume: resume, close: func() {
+	return (&leg{conn: secure, raw: sc, close: func() {
 		sc.Close()
 		closeAll()
-	}}, nil
+	}}).agreedOn(agreed), nil
 }
 
 // peerFixed reports every packet as from the one peer.

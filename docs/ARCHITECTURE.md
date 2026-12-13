@@ -1247,6 +1247,33 @@ Noise channel:
   each way carries is counted under it, its cut ends the session (and tells
   the client, which does not wait), and a connection that adds a way lets
   its own pass go, so the user has one session, not two.
+- **Ways let go, and connections renewed** (core v0.45.0). Where the
+  handshake also agreed on `noise.Leave` (a client offers it with
+  `noise.Ways`; a server from v0.45.0 takes it), either end can let one of
+  a session's ways go without losing or sending again anything it carried:
+  it stops sending the session's bytes on it and says LEAVE there (type 8,
+  with an ack); the far end stops too and answers LEAVE, after which
+  nothing more of the session comes on the way; the end that asked sends
+  its last ack there and closes it. What either sent on the way has then
+  arrived, and is known to have; neither takes the way for lost. Without an
+  answer in 10 s the way is closed all the same, and what it had under way
+  goes on the others. A client renews its ways' connections so
+  (`transport.Renewal`, `settings.ways.renew`, on unless `"off"`): each
+  session stage, for its own way not over DNS, makes a new connection once
+  the one it has is older than a time picked at random between 20 and 40
+  minutes, or has carried between 512 MiB and 1.5 GiB, joins it to the
+  session, and lets the old one go. A connection that carries one session
+  for hours, and gigabytes of it, is one a censor may single out, and one
+  that a censor who slows each connection slows the longer it lasts; a
+  connection that lasts a while and is followed by another is what browsers
+  make. The figures are a judgement, not a measurement. A new connection
+  that cannot be made leaves the old one carrying, and is tried again a
+  minute later, doubling to 15. With a server from before, nothing is
+  renewed. What is to be sent again goes before anything else on a way,
+  whatever the way already has under way (before v0.45.0 it waited for
+  room, and a way that fell silent in split beside another whose window was
+  full of later bytes left the session stuck: the far end could not say it
+  had those until the gap came).
 
 Phase 4's ways are in core v0.33.0. What is known of them: the durable
 connection carrying megabytes both ways at once while its way is cut every
