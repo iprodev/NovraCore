@@ -69,6 +69,9 @@ type WayCert struct {
 	// browsers trust signed it for it, so links do not pin it.
 	Fits    bool `json:"fits"`
 	Trusted bool `json:"trusted"`
+	// Fingerprint is the SHA-256 of the certificate, in hex: which one it
+	// is, for whoever gave it (a panel giving its own) to know it again.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // certFor is what clients check a way's certificate against: its name, or
@@ -149,6 +152,8 @@ func (s *Server) wayCert(in Inbound) *WayCert {
 	leaf := chain[0]
 	v.Names = append(slices.Clone(leaf.DNSNames), ipStrings(leaf.IPAddresses)...)
 	v.Issuer, v.NotAfter = leaf.Issuer.CommonName, leaf.NotAfter
+	sum := sha256.Sum256(leaf.Raw)
+	v.Fingerprint = hex.EncodeToString(sum[:])
 	v.Fits = v.For != "" && leaf.VerifyHostname(v.For) == nil
 	v.Trusted = !c.self && trustedFor(chain, v.For, time.Now())
 	return v

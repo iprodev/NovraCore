@@ -8,9 +8,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -132,7 +134,9 @@ func TestWayCertificates(t *testing.T) {
 		t.Fatalf("own certificate: %s", resp.Status)
 	}
 	v := views[0].Cert
-	if v == nil || v.Source != "file" || !v.Fits || !v.Trusted || v.Issuer != "Test Authority" || !strings.Contains(strings.Join(v.Names, " "), "127.0.0.1") {
+	block, _ := pem.Decode([]byte(certPEM))
+	sum := sha256.Sum256(block.Bytes)
+	if v == nil || v.Source != "file" || !v.Fits || !v.Trusted || v.Issuer != "Test Authority" || !strings.Contains(strings.Join(v.Names, " "), "127.0.0.1") || v.Fingerprint != hex.EncodeToString(sum[:]) {
 		t.Errorf("the owner's certificate: %+v", v)
 	}
 	f := ts.File()

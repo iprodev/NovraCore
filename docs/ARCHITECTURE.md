@@ -1711,9 +1711,10 @@ readable by the server only), asked of Let's Encrypt (`{"use":
 "letsencrypt","name","email"}`, the address's six-day certificate when
 the name is an address, renewed by the server), or the server's own
 again (`{"use":"self"}`); `"all": true` gives it to every way that takes
-one. The certificate is checked before it is used: its key, its dates,
-and the way's name or address; a way that does not start with it is put
-back as it was. Let's Encrypt is answered on port 80 by the server's own
+one. The certificate is checked before it is used, its key and its
+dates; whether it is for the way's name or address is shown (`fits`),
+and one that is not is pinned in the links. A way that does not start
+with it is put back as it was. Let's Encrypt is answered on port 80 by the server's own
 plain XHTTP way where there is one, else on 80 or 443 where they are
 free. A certificate an authority signed for what the client checks is
 not pinned in the links, so the client checks it as a browser would,
