@@ -1774,6 +1774,29 @@ datagrams), though the handshake that follows is DTLS 1.2, as with any
 server that has no 1.3. `ways.browser: "off"` keeps WebRTC ways on the
 engine's own too.
 
+**TURN relays** (implemented, core v0.55.0). A WebRTC way can be reached
+through TURN relays (`relays`), each a way of its own in the links beside
+the way straight to it (`webrtc:relay`, its session's `relays` given as a
+browser's ICE servers, used alone). A relay is one of: this server's own
+TURN way (`own`); URLs with credentials of their own, as a TURN service
+gives them; URLs and a secret each user's credentials are made with (TURN
+REST, as coturn's static-auth-secret and another Novra server's TURN way
+take them), lasting as long as the user, a year at most; or a Cloudflare
+Realtime TURN key, with which the server asks Cloudflare for each user's
+credentials (kept a day, so that a link asked for again is the same), its
+TURN URLs ordered UDP first, then TLS on 443. A `turn` way is pion's TURN
+server on one port, over UDP and TCP (3478 unless told), taking the
+credentials its secret makes, and relaying only to this machine's own
+public addresses, the addresses its WebRTC ways are reached at, and the
+peers it names (`peers`: the servers whose WebRTC ways name it, for a
+server that only relays). On a phone the WebView is given the relays and
+uses them alone; elsewhere the engine's own TURN client (`internal/turnc`)
+allocates as Chrome does (a binding first; an allocation asked without
+credentials, then with them; no FINGERPRINT; indications until the channel
+is bound; the allocation, the permission and the channel kept up; TLS as
+Chrome's), trying each URL for a few seconds, and opens the channel
+through it.
+
 A typical ladder:
 
 1. WARP over WireGuard
