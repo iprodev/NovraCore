@@ -19,6 +19,8 @@ import (
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
 	"github.com/pion/sctp"
+
+	"github.com/iprodev/novracore/internal/stunmsg"
 )
 
 // Peer is what a client knows of a server: its ICE credentials and the
@@ -166,14 +168,14 @@ func (c *client) read() {
 			c.pc.WriteTo(resp, c.raddr)
 			continue
 		}
-		m, ok := parseSTUN(p)
+		m, ok := stunmsg.Parse(p)
 		if !ok {
 			continue
 		}
 		c.mu.Lock()
-		ch := c.waiting[m.id]
+		ch := c.waiting[m.ID]
 		c.mu.Unlock()
-		if ch != nil && c.checks.answered(p, m.id) {
+		if ch != nil && c.checks.answered(p, m.ID) {
 			c.heard.Store(time.Now().UnixNano())
 			select {
 			case ch <- struct{}{}:

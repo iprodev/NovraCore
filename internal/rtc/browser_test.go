@@ -25,7 +25,7 @@ const browserPage = `<!doctype html><script>
 (async () => {
   const report = (s) => fetch('/result', {method: 'POST', body: s});
   try {
-    const pc = new RTCPeerConnection();
+    const pc = new RTCPeerConnection(await (await fetch('/config')).json());
     const dc = pc.createDataChannel('data');
     dc.binaryType = 'arraybuffer';
     const offer = await pc.createOffer();
@@ -86,6 +86,23 @@ func TestABrowserReachesTheServer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts Chrome")
 	}
+	pc := browserTo(t, "{}", nil)
+	if os.Getenv("NOVRA_CAPTURE") != "" {
+		pc.mu.Lock()
+		t.Logf("check: %s", hex.EncodeToString(pc.stun))
+		for _, d := range pc.dtls {
+			t.Logf("dtls: %s", hex.EncodeToString(d))
+		}
+		pc.mu.Unlock()
+	}
+}
+
+// browserTo has Chrome open a data channel to a server, its peer
+// connection made with config (RTCConfiguration as JSON), and send 256
+// KiB through it and back. Where serve is given, the server's socket
+// is given to it, its address known, before Chrome starts.
+func browserTo(t *testing.T, config string, serve func(net.Addr)) *capturing {
+	t.Helper()
 	chrome := chromePath(t)
 	cert, err := NewCertificate(365 * 24 * time.Hour)
 	if err != nil {
@@ -105,12 +122,16 @@ func TestABrowserReachesTheServer(t *testing.T) {
 		io.Copy(c, c)
 	}}
 	go srv.Serve(ctx, pc)
-	defer raw.Close()
+	t.Cleanup(func() { raw.Close() })
+	if serve != nil {
+		serve(raw.LocalAddr())
+	}
 	at := netip.MustParseAddrPort(raw.LocalAddr().String())
 
 	result := make(chan string, 4)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, browserPage) })
+	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, config) })
 	mux.HandleFunc("/answer", func(w http.ResponseWriter, r *http.Request) {
 		offer, _ := io.ReadAll(r.Body)
 		io.WriteString(w, Answer(creds, fp, at, OfferMid(string(offer))))
@@ -151,12 +172,5 @@ func TestABrowserReachesTheServer(t *testing.T) {
 	case <-time.After(40 * time.Second):
 		t.Fatal("the browser said nothing")
 	}
-	if os.Getenv("NOVRA_CAPTURE") != "" {
-		pc.mu.Lock()
-		t.Logf("check: %s", hex.EncodeToString(pc.stun))
-		for _, d := range pc.dtls {
-			t.Logf("dtls: %s", hex.EncodeToString(d))
-		}
-		pc.mu.Unlock()
-	}
+	return pc
 }

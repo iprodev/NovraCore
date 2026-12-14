@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/iprodev/novracore/internal/stunmsg"
 )
 
 // Credentials are an ICE agent's name and password (ice-ufrag, ice-pwd).
@@ -60,23 +62,23 @@ func iceString(n int) string {
 // this agent's and that is signed with its password. Anything else gets
 // no answer.
 func (c Credentials) Answer(b []byte, from net.Addr) ([]byte, bool) {
-	m, ok := parseSTUN(b)
-	if !ok || m.kind != stunBindingRequest {
+	m, ok := stunmsg.Parse(b)
+	if !ok || m.Kind != stunmsg.BindingRequest {
 		return nil, false
 	}
-	u, ok := m.get(attrUsername)
-	if !ok || !strings.HasPrefix(string(u.val), c.Ufrag+":") {
+	u, ok := m.Get(stunmsg.AttrUsername)
+	if !ok || !strings.HasPrefix(string(u.Value), c.Ufrag+":") {
 		return nil, false
 	}
-	if !m.integrityOK(c.Pwd) || !m.fingerprintOK() {
+	if !m.IntegrityOK(c.Pwd) || !m.FingerprintOK() {
 		return nil, false
 	}
 	ip, port := addrOf(from)
-	r := newSTUN(stunBindingSuccess, m.id)
-	r.add(attrXORMappedAddress, xorAddress(ip, port, m.id))
-	r.integrity(c.Pwd)
-	r.fingerprint()
-	return r.b, true
+	r := stunmsg.New(stunmsg.BindingSuccess, m.ID)
+	r.Add(stunmsg.AttrXORMappedAddress, stunmsg.XORAddress(ip, port, m.ID))
+	r.Integrity(c.Pwd)
+	r.Fingerprint()
+	return r.B, true
 }
 
 func addrOf(a net.Addr) (net.IP, int) {
@@ -91,6 +93,9 @@ func addrOf(a net.Addr) (net.IP, int) {
 	fmt.Sscan(port, &p)
 	return net.ParseIP(host), p
 }
+
+// IsSTUN says whether a packet is STUN, not DTLS (RFC 7983).
+func IsSTUN(b []byte) bool { return stunmsg.Is(b) }
 
 // isDTLS says whether a packet may be DTLS (RFC 7983: a first byte of 20
 // to 63).
@@ -132,24 +137,24 @@ const (
 func (c *checks) request(nominate bool) ([]byte, [12]byte) {
 	var id [12]byte
 	rand.Read(id[:])
-	m := newSTUN(stunBindingRequest, id)
-	m.add(attrUsername, []byte(c.remote.Ufrag+":"+c.local.Ufrag))
-	m.add(attrNetworkInfo, binary.BigEndian.AppendUint32(nil, c.network))
-	m.add(attrControlling, binary.BigEndian.AppendUint64(nil, c.tiebreaker))
+	m := stunmsg.New(stunmsg.BindingRequest, id)
+	m.Add(stunmsg.AttrUsername, []byte(c.remote.Ufrag+":"+c.local.Ufrag))
+	m.Add(attrNetworkInfo, binary.BigEndian.AppendUint32(nil, c.network))
+	m.Add(attrControlling, binary.BigEndian.AppendUint64(nil, c.tiebreaker))
 	if nominate {
-		m.add(attrUseCandidate, nil)
+		m.Add(attrUseCandidate, nil)
 	}
-	m.add(attrPriority, binary.BigEndian.AppendUint32(nil, c.priority))
-	m.integrity(c.remote.Pwd)
-	m.fingerprint()
-	return m.b, id
+	m.Add(attrPriority, binary.BigEndian.AppendUint32(nil, c.priority))
+	m.Integrity(c.remote.Pwd)
+	m.Fingerprint()
+	return m.B, id
 }
 
 // answered says whether b answers the check with transaction id, signed
 // with the remote agent's password.
 func (c *checks) answered(b []byte, id [12]byte) bool {
-	m, ok := parseSTUN(b)
-	return ok && m.id == id && m.kind == stunBindingSuccess && m.integrityOK(c.remote.Pwd)
+	m, ok := stunmsg.Parse(b)
+	return ok && m.ID == id && m.Kind == stunmsg.BindingSuccess && m.IntegrityOK(c.remote.Pwd)
 }
 
 // answer answers a check the remote agent sends this one (it may check
