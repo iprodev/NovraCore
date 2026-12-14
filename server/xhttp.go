@@ -40,6 +40,7 @@ type xhttpInbound struct {
 	path    string      // without a trailing slash
 	tls     *tls.Config // nil: plain HTTP, from a CDN
 	decoy   string
+	acme    string // Let's Encrypt's challenges, answered (AcmeWebroot)
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
 	log     *slog.Logger
@@ -63,7 +64,7 @@ func (x *xhttpInbound) serve(ctx context.Context, ln net.Listener) error {
 	x.ctx, x.sessions = ctx, map[string]*xhttpSession{}
 	mux := http.NewServeMux()
 	mux.HandleFunc(x.path+"/", x.request)
-	mux.Handle("/", otherHandler(x.decoy, x.log))
+	mux.Handle("/", withACME(x.acme, otherHandler(x.decoy, x.log)))
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 15 * time.Second,

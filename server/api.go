@@ -213,6 +213,20 @@ func (s *Server) api(token string) http.Handler {
 		v, err := s.ChangeWay(n, req)
 		reply(w, v, err)
 	})
+	mux.HandleFunc("PUT /api/inbounds/{n}/certificate", func(w http.ResponseWriter, r *http.Request) {
+		n, err := wayNumber(r)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var req CertRequest
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		views, err := s.SetWayCertificate(r.Context(), n, req)
+		reply(w, views, err)
+	})
 	mux.HandleFunc("PUT /api/inbounds/order", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Order []int `json:"order"`

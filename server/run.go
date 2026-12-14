@@ -73,6 +73,13 @@ type Server struct {
 	countriesOf   *geo.Countries
 	isps          isps
 	hints         hintsCache
+
+	// Let's Encrypt as the server asks it for a way's certificate: its
+	// directory, the ports it proves the machine on (HTTP, TLS), and what
+	// tests need; Let's Encrypt's own when zero.
+	acmeCA      string
+	acmePorts   []int
+	acmeOptions certs.Options
 }
 
 // SetVersion tells the server the version of the program it is, which its
@@ -329,13 +336,12 @@ func (s *Server) Run(ctx context.Context) error {
 			})
 		}
 	}
-	// Certificates the server got from Let's Encrypt are renewed by it.
-	if dir := filepath.Join(s.dir, CertsDir); hasCertificates(dir) {
-		starts = append(starts, func() error {
-			certs.Keep(ctx, dir, certs.Options{}, s.log.With("component", "certs"))
-			return nil
-		})
-	}
+	// Certificates the server got from Let's Encrypt are renewed by it,
+	// those it gets while it runs too.
+	starts = append(starts, func() error {
+		certs.Keep(ctx, filepath.Join(s.dir, CertsDir), s.acmeOptions, s.log.With("component", "certs"))
+		return nil
+	})
 	// The list of networks, for the provider in reports and hints.
 	starts = append(starts, func() error {
 		s.keepISPs(ctx)

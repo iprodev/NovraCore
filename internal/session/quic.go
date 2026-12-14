@@ -124,7 +124,9 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 		copy(pins[i][:], b)
 	}
 	if name == "" && len(pins) == 0 {
-		return nil, fmt.Errorf("%w: session quic: a server known by its address needs a name or pins to be checked by", transport.ErrBadOptions)
+		// Checked against the address, with no name sent (an IP
+		// certificate).
+		name = server.Host()
 	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {

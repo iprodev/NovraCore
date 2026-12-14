@@ -95,7 +95,10 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		copy(pins[i][:], b)
 	}
 	if name == "" && len(pins) == 0 {
-		return nil, fmt.Errorf("%w: session tls: a server known by its address needs a name or pins to be checked by", transport.ErrBadOptions)
+		// A server known by its address alone, with no pins: its
+		// certificate is checked against the address, as a browser does
+		// one for an address (an IP certificate), and no name is sent.
+		name = server.Host()
 	}
 	var def *tlsfrag.Fragment
 	if below.Name() == carrier.DirectName {

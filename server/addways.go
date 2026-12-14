@@ -409,6 +409,8 @@ type WayView struct {
 	Path        string   `json:"path,omitempty"`
 	Mode        string   `json:"mode,omitempty"`
 	Plain       bool     `json:"plain,omitempty"`
+	// Cert is what the way's certificate is, where it has one.
+	Cert        *WayCert `json:"cert,omitempty"`
 	Decoy       string   `json:"decoy,omitempty"`
 	Fingerprint string   `json:"fingerprint,omitempty"`
 	Forms       []string `json:"forms,omitempty"`
@@ -463,6 +465,7 @@ func (s *Server) wayView(f *File, i int) WayView {
 		v.Port, _ = strconv.Atoi(p)
 	}
 	v.State, v.Error = s.wayState(in)
+	v.Cert = s.wayCert(in)
 	return v
 }
 

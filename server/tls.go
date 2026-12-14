@@ -55,6 +55,10 @@ const (
 type certificate struct {
 	config *tls.Config
 	pin    []byte
+	// chain is the certificate as it is now (renewed files are read
+	// again): leaf first; nil for one from Let's Encrypt's own manager.
+	chain func() []*x509.Certificate
+	self  bool // made by the server
 }
 
 // loadCertificate gets the certificate of a TLS inbound. dir is the
@@ -78,7 +82,11 @@ func loadCertificate(in Inbound, dir, state string) (*certificate, error) {
 		if err != nil {
 			return nil, err
 		}
-		return withCert(base, cert)
+		c, err := withCert(base, cert)
+		if err == nil {
+			c.self = true
+		}
+		return c, err
 	default:
 		// From files, taken again as they are renewed: by the server's
 		// own renewal, or by another program's.
@@ -91,6 +99,7 @@ func loadCertificate(in Inbound, dir, state string) (*certificate, error) {
 			return nil, err
 		}
 		base.Certificates, base.GetCertificate = nil, r.GetCertificate
+		c.chain = func() []*x509.Certificate { return parsedChain(*r.Certificate()) }
 		return c, nil
 	}
 }
@@ -102,7 +111,19 @@ func withCert(base *tls.Config, cert tls.Certificate) (*certificate, error) {
 	}
 	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	base.Certificates = []tls.Certificate{cert}
-	return &certificate{config: base, pin: pin[:]}, nil
+	chain := parsedChain(cert)
+	return &certificate{config: base, pin: pin[:], chain: func() []*x509.Certificate { return chain }}, nil
+}
+
+// parsedChain is cert's chain, parsed; what does not parse is left out.
+func parsedChain(cert tls.Certificate) []*x509.Certificate {
+	var out []*x509.Certificate
+	for _, der := range cert.Certificate {
+		if c, err := x509.ParseCertificate(der); err == nil {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // The management API's own certificate and key, beside the configuration

@@ -207,10 +207,12 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		if _, isIP := server.IP(); s.sni == "" && !isIP {
 			s.sni = server.Host()
 		}
-		if s.sni == "" && len(tlsOpts.Pins) == 0 {
-			return nil, bad("a server known by its address needs a name or pins to be checked by")
-		}
 		s.host = s.sni
+		if s.sni == "" && len(tlsOpts.Pins) == 0 {
+			// Checked against the address, with no name sent (an IP
+			// certificate); the requests name the address.
+			s.sni = server.Host()
+		}
 		if s.host == "" {
 			s.host = server.String()
 		}

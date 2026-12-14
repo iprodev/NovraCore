@@ -3,10 +3,20 @@
 package carrier
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
+	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // isGREASE reports whether v is one of the reserved values browsers put in
@@ -103,5 +113,64 @@ func TestParseFingerprint(t *testing.T) {
 	defer c.Close()
 	if _, _, err := c.Exchange(t.Context(), namedQuery("x.t.example.com.", 1)); err == nil {
 		t.Error("connected with an unknown fingerprint")
+	}
+}
+
+// A server known by its address alone, with a certificate an authority
+// signed for that address: no name is sent, as a browser sends none to an
+// address, and the certificate is checked against the address; another
+// address fails.
+func TestAnAddressCertificate(t *testing.T) {
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Test Authority"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	ca, _ := x509.ParseCertificate(caDER)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+
+	var named atomic.Value
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			named.Store(h.ServerName)
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { c.(*tls.Conn).Handshake(); c.Close() }()
+		}
+	}()
+	for _, f := range []Fingerprint{FingerprintChrome, FingerprintFirefox, FingerprintGo} {
+		for _, name := range []string{"127.0.0.1", "127.0.0.2"} {
+			raw, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			named.Store("unseen")
+			conn, _, err := Options{Roots: roots, Fingerprint: f}.HandshakeTLS(context.Background(), raw, name, nil)
+			if (err == nil) != (name == "127.0.0.1") {
+				t.Errorf("%s checked against %s: %v", f, name, err)
+			}
+			if conn != nil {
+				conn.Close()
+			}
+			if got := named.Load(); got != "" {
+				t.Errorf("%s named %q", f, got)
+			}
+		}
 	}
 }

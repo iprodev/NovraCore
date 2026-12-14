@@ -1690,6 +1690,38 @@ fingerprints, fragments and CDNs are for TLS and are refused with it.
 The server's `plain` inbounds listen on port 80 unless told otherwise,
 have no certificate and no forms; their chains are named `xhttp:plain`.
 
+**Padding** (implemented, core v0.52.0). The sizes of the first records
+of a way, and those of a TLS handshake carried inside a session (a
+browser's, to the site the user opens), are what a filter can tell a
+tunnel by when everything else is a web page's: a ClientHello of about
+1.5 kB inside, a certificate chain of 2 to 4 kB back. Both ends offer
+`noise.Pad` in the handshake; when both have it, the first 4 writes of a
+way, and the next 6 after a ClientHello or ServerHello is seen going
+through any stream (either way), carry a pad frame of random bytes: a
+write under 900 bytes becomes one of 900 to 2,200, a bigger one grows by
+64 to 1,364. What is sent is never held back for it. An end without
+`Pad` gets none, so old and new clients and servers work together.
+
+**A way's own certificate** (implemented, core v0.52.0). A `tls`, `xhttp`
+over TLS, `quic` or `cdn` way can be given a certificate an authority
+signed, for a name or for the server's IP address: pasted or uploaded
+(`PUT /api/inbounds/{n}/certificate` with `{"use":"files","certificate",
+"key"}`; kept under `own-certs/` beside the configuration, the key
+readable by the server only), asked of Let's Encrypt (`{"use":
+"letsencrypt","name","email"}`, the address's six-day certificate when
+the name is an address, renewed by the server), or the server's own
+again (`{"use":"self"}`); `"all": true` gives it to every way that takes
+one. The certificate is checked before it is used: its key, its dates,
+and the way's name or address; a way that does not start with it is put
+back as it was. Let's Encrypt is answered on port 80 by the server's own
+plain XHTTP way where there is one, else on 80 or 443 where they are
+free. A certificate an authority signed for what the client checks is
+not pinned in the links, so the client checks it as a browser would,
+and through a CDN as well. A way known by its IP address and no name
+sends no name at all (a browser sends none to an address); its
+certificate is checked against the address, and its chains have no
+`sni` form, there being no name to cut the hello around.
+
 A typical ladder:
 
 1. WARP over WireGuard

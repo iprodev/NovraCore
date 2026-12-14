@@ -28,6 +28,7 @@ type cdnInbound struct {
 	path    string
 	tls     *tls.Config // nil: plain HTTP to the CDN
 	decoy   string
+	acme    string // Let's Encrypt's challenges, answered (AcmeWebroot)
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
 	log     *slog.Logger
@@ -69,7 +70,7 @@ func (c *cdnInbound) serve(ctx context.Context, ln net.Listener) error {
 }
 
 // other answers what is not the WebSocket: the decoy, or the page.
-func (c *cdnInbound) other() http.Handler { return otherHandler(c.decoy, c.log) }
+func (c *cdnInbound) other() http.Handler { return withACME(c.acme, otherHandler(c.decoy, c.log)) }
 
 // otherHandler answers requests that are not a client's: the decoy, or a
 // page of the server's own.

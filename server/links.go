@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
@@ -473,7 +474,10 @@ func (s *Server) pins(f *File) map[int][]byte {
 				p[i], _ = hex.DecodeString(session.SSHHostKeyPin(key.PublicKey()))
 			}
 		case in.hasCertificate():
-			if c, err := s.certFor(in); err == nil && c.pin != nil {
+			// A certificate an authority signed for the way is checked
+			// as a browser checks it, not pinned.
+			if c, err := s.certFor(in); err == nil && c.pin != nil &&
+				(c.self || c.chain == nil || !trustedFor(c.chain(), in.certCheckedFor(), time.Now())) {
 				p[i] = c.pin
 			}
 		}

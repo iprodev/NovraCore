@@ -222,10 +222,15 @@ func (in Inbound) forms() []string {
 	if !in.overTLS() {
 		return nil
 	}
-	if len(in.Forms) > 0 {
-		return in.Forms
+	forms := in.Forms
+	if len(forms) == 0 {
+		forms = []string{config.FormWhole, config.FormPieces, config.FormSNI}
 	}
-	return []string{config.FormWhole, config.FormPieces, config.FormSNI}
+	if !in.sendsName() {
+		// No name is sent to cut the hello around.
+		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormSNI })
+	}
+	return forms
 }
 
 // User is one of a server's users.

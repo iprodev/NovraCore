@@ -235,7 +235,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if err != nil {
 			return nil, nil, err
 		}
-		c := &cdnInbound{path: in.Path, decoy: in.Decoy, session: cfg, handle: s.handle, log: s.log.With("component", "cdn")}
+		c := &cdnInbound{path: in.Path, decoy: in.Decoy, acme: filepath.Join(s.dir, AcmeWebroot), session: cfg, handle: s.handle, log: s.log.With("component", "cdn")}
 		if cert != nil {
 			c.tls = cert.config
 		}
@@ -246,7 +246,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if err != nil {
 			return nil, nil, err
 		}
-		x := &xhttpInbound{path: in.Path, decoy: in.Decoy, session: cfg, handle: s.handle, log: s.log.With("component", "xhttp")}
+		x := &xhttpInbound{path: in.Path, decoy: in.Decoy, acme: filepath.Join(s.dir, AcmeWebroot), session: cfg, handle: s.handle, log: s.log.With("component", "xhttp")}
 		if cert != nil {
 			x.tls = cert.config
 		}
