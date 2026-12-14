@@ -125,7 +125,9 @@ func (s *Service) WebResponse(id int64, status int, headers string) {
 // than it is used.
 func (s *Service) WebData(id int64, data []byte) {
 	if b := s.web.Load(); b != nil {
-		b.Data(id, data)
+		// What gomobile gives is the app's own array, good only for the
+		// call: the engine reads it after.
+		b.Data(id, append([]byte(nil), data...))
 	}
 }
 
