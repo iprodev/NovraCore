@@ -126,7 +126,13 @@ func TestABrowserReachesTheServer(t *testing.T) {
 	go http.Serve(ln, mux)
 	defer ln.Close()
 
-	dir := t.TempDir()
+	// Chrome may still be writing its profile as it is stopped: removed
+	// after, as far as it can be.
+	dir, err := os.MkdirTemp("", "chrome")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
 	cmd := exec.Command(chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
 		"--allow-loopback-in-peer-connection", "--user-data-dir="+dir, fmt.Sprintf("http://%s/", ln.Addr()))
 	cmd.Env = append(os.Environ(), "NO_PROXY=*", "no_proxy=*")

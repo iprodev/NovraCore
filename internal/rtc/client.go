@@ -19,7 +19,6 @@ import (
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
 	"github.com/pion/sctp"
-	"github.com/pion/stun/v3"
 )
 
 // Peer is what a client knows of a server: its ICE credentials and the
@@ -37,7 +36,7 @@ var ErrNotTheServer = errors.New("rtc: the server's certificate is not the one t
 // does: ICE checks, DTLS, SCTP, then the channel. The stream owns pc.
 func Dial(ctx context.Context, pc net.PacketConn, raddr net.Addr, p Peer) (*Stream, error) {
 	c := &client{pc: pc, raddr: raddr, checks: newChecks(NewCredentials(), p.Credentials),
-		waiting: map[[stun.TransactionIDSize]byte]chan struct{}{}, done: make(chan struct{})}
+		waiting: map[[12]byte]chan struct{}{}, done: make(chan struct{})}
 	c.q = newQueueConn(c.send, raddr)
 	c.heard.Store(time.Now().UnixNano())
 	go c.read()
@@ -118,7 +117,7 @@ type client struct {
 	heard  atomic.Int64 // when an answer last came, in Unix nanoseconds
 
 	mu      sync.Mutex
-	waiting map[[stun.TransactionIDSize]byte]chan struct{}
+	waiting map[[12]byte]chan struct{}
 	once    sync.Once
 	done    chan struct{}
 }
@@ -167,14 +166,14 @@ func (c *client) read() {
 			c.pc.WriteTo(resp, c.raddr)
 			continue
 		}
-		m := &stun.Message{Raw: append([]byte(nil), p...)}
-		if m.Decode() != nil {
+		m, ok := parseSTUN(p)
+		if !ok {
 			continue
 		}
 		c.mu.Lock()
-		ch := c.waiting[m.TransactionID]
+		ch := c.waiting[m.id]
 		c.mu.Unlock()
-		if ch != nil && c.checks.answered(p, m.TransactionID) {
+		if ch != nil && c.checks.answered(p, m.id) {
 			c.heard.Store(time.Now().UnixNano())
 			select {
 			case ch <- struct{}{}:
@@ -187,22 +186,19 @@ func (c *client) read() {
 // check sends a check, again as an answer does not come, until one does
 // or ctx is done.
 func (c *client) check(ctx context.Context, nominate bool) error {
-	m, err := c.checks.request(nominate)
-	if err != nil {
-		return err
-	}
+	m, id := c.checks.request(nominate)
 	ch := make(chan struct{}, 1)
 	c.mu.Lock()
-	c.waiting[m.TransactionID] = ch
+	c.waiting[id] = ch
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
-		delete(c.waiting, m.TransactionID)
+		delete(c.waiting, id)
 		c.mu.Unlock()
 	}()
 	wait := 250 * time.Millisecond
 	for {
-		if _, err := c.pc.WriteTo(m.Raw, c.raddr); err != nil {
+		if _, err := c.pc.WriteTo(m, c.raddr); err != nil {
 			return err
 		}
 		t := time.NewTimer(wait)
@@ -243,16 +239,13 @@ func (c *client) consent() {
 			c.close()
 			return
 		}
-		m, err := c.checks.request(true)
-		if err != nil {
-			continue
-		}
+		m, id := c.checks.request(true)
 		ch := make(chan struct{}, 1)
 		c.mu.Lock()
-		c.waiting[m.TransactionID] = ch
+		c.waiting[id] = ch
 		c.mu.Unlock()
-		c.pc.WriteTo(m.Raw, c.raddr)
-		go func(id [stun.TransactionIDSize]byte) {
+		c.pc.WriteTo(m, c.raddr)
+		go func(id [12]byte) {
 			t := time.NewTimer(10 * time.Second)
 			select {
 			case <-ch:
@@ -263,6 +256,6 @@ func (c *client) consent() {
 			c.mu.Lock()
 			delete(c.waiting, id)
 			c.mu.Unlock()
-		}(m.TransactionID)
+		}(id)
 	}
 }

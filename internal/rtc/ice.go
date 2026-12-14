@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-
-	"github.com/pion/stun/v3"
 )
 
 // Credentials are an ICE agent's name and password (ice-ufrag, ice-pwd).
@@ -62,31 +60,23 @@ func iceString(n int) string {
 // this agent's and that is signed with its password. Anything else gets
 // no answer.
 func (c Credentials) Answer(b []byte, from net.Addr) ([]byte, bool) {
-	if !stun.IsMessage(b) {
+	m, ok := parseSTUN(b)
+	if !ok || m.kind != stunBindingRequest {
 		return nil, false
 	}
-	m := &stun.Message{Raw: append([]byte(nil), b...)}
-	if m.Decode() != nil || m.Type != stun.BindingRequest {
+	u, ok := m.get(attrUsername)
+	if !ok || !strings.HasPrefix(string(u.val), c.Ufrag+":") {
 		return nil, false
 	}
-	var u stun.Username
-	if u.GetFrom(m) != nil || !strings.HasPrefix(string(u), c.Ufrag+":") {
-		return nil, false
-	}
-	if stun.NewShortTermIntegrity(c.Pwd).Check(m) != nil {
-		return nil, false
-	}
-	if m.Contains(stun.AttrFingerprint) && stun.Fingerprint.Check(m) != nil {
+	if !m.integrityOK(c.Pwd) || !m.fingerprintOK() {
 		return nil, false
 	}
 	ip, port := addrOf(from)
-	r, err := stun.Build(stun.NewTransactionIDSetter(m.TransactionID), stun.BindingSuccess,
-		&stun.XORMappedAddress{IP: ip, Port: port},
-		stun.NewShortTermIntegrity(c.Pwd), stun.Fingerprint)
-	if err != nil {
-		return nil, false
-	}
-	return r.Raw, true
+	r := newSTUN(stunBindingSuccess, m.id)
+	r.add(attrXORMappedAddress, xorAddress(ip, port, m.id))
+	r.integrity(c.Pwd)
+	r.fingerprint()
+	return r.b, true
 }
 
 func addrOf(a net.Addr) (net.IP, int) {
@@ -101,9 +91,6 @@ func addrOf(a net.Addr) (net.IP, int) {
 	fmt.Sscan(port, &p)
 	return net.ParseIP(host), p
 }
-
-// IsSTUN says whether a packet is STUN, not DTLS.
-func IsSTUN(b []byte) bool { return stun.IsMessage(b) }
 
 // isDTLS says whether a packet may be DTLS (RFC 7983: a first byte of 20
 // to 63).
@@ -134,54 +121,46 @@ func newChecks(local, remote Credentials) *checks {
 
 // Attributes of ICE checks (RFC 8445, 7.1.1), and Chrome's own.
 const (
-	attrPriority     = stun.AttrType(0x0024)
-	attrUseCandidate = stun.AttrType(0x0025)
-	attrControlling  = stun.AttrType(0x802A)
-	attrNetworkInfo  = stun.AttrType(0xC057)
+	attrPriority     = 0x0024
+	attrUseCandidate = 0x0025
+	attrControlling  = 0x802A
+	attrNetworkInfo  = 0xC057
 )
 
-// request is a check, nominating the pair if nominate.
-func (c *checks) request(nominate bool) (*stun.Message, error) {
-	m := stun.New()
-	m.Type = stun.BindingRequest
-	if err := m.NewTransactionID(); err != nil {
-		return nil, err
-	}
-	m.WriteHeader()
-	stun.NewUsername(c.remote.Ufrag + ":" + c.local.Ufrag).AddTo(m)
-	var net4 [4]byte
-	binary.BigEndian.PutUint32(net4[:], c.network)
-	m.Add(attrNetworkInfo, net4[:])
-	var tb [8]byte
-	binary.BigEndian.PutUint64(tb[:], c.tiebreaker)
-	m.Add(attrControlling, tb[:])
+// request is a check, nominating the pair if nominate, as Chrome writes
+// it, and its transaction id.
+func (c *checks) request(nominate bool) ([]byte, [12]byte) {
+	var id [12]byte
+	rand.Read(id[:])
+	m := newSTUN(stunBindingRequest, id)
+	m.add(attrUsername, []byte(c.remote.Ufrag+":"+c.local.Ufrag))
+	m.add(attrNetworkInfo, binary.BigEndian.AppendUint32(nil, c.network))
+	m.add(attrControlling, binary.BigEndian.AppendUint64(nil, c.tiebreaker))
 	if nominate {
-		m.Add(attrUseCandidate, nil)
+		m.add(attrUseCandidate, nil)
 	}
-	var pr [4]byte
-	binary.BigEndian.PutUint32(pr[:], c.priority)
-	m.Add(attrPriority, pr[:])
-	if err := stun.NewShortTermIntegrity(c.remote.Pwd).AddTo(m); err != nil {
-		return nil, err
-	}
-	if err := stun.Fingerprint.AddTo(m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	m.add(attrPriority, binary.BigEndian.AppendUint32(nil, c.priority))
+	m.integrity(c.remote.Pwd)
+	m.fingerprint()
+	return m.b, id
 }
 
 // answered says whether b answers the check with transaction id, signed
 // with the remote agent's password.
-func (c *checks) answered(b []byte, id [stun.TransactionIDSize]byte) bool {
-	m := &stun.Message{Raw: append([]byte(nil), b...)}
-	if m.Decode() != nil || m.TransactionID != id || m.Type != stun.BindingSuccess {
-		return false
-	}
-	return stun.NewShortTermIntegrity(c.remote.Pwd).Check(m) == nil
+func (c *checks) answered(b []byte, id [12]byte) bool {
+	m, ok := parseSTUN(b)
+	return ok && m.id == id && m.kind == stunBindingSuccess && m.integrityOK(c.remote.Pwd)
 }
 
 // answer answers a check the remote agent sends this one (it may check
 // the pair too), and whether b was one.
 func (c *checks) answer(b []byte, from net.Addr) ([]byte, bool) {
 	return c.local.Answer(b, from)
+}
+
+// CheckFor is a check of a server with these credentials, as a client
+// would send it first.
+func CheckFor(server Credentials) []byte {
+	b, _ := newChecks(NewCredentials(), server).request(false)
+	return b
 }

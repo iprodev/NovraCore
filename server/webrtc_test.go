@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/stun/v3"
-
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
@@ -101,9 +99,7 @@ func TestWebRTC(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pc.Close()
-	m := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("abcd:wxyz"),
-		stun.NewShortTermIntegrity("not-the-ice-password-at-all"), stun.Fingerprint)
-	pc.WriteTo(m.Raw, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	pc.WriteTo(rtc.CheckFor(rtc.Credentials{Ufrag: "abcd", Pwd: "notTheIcePasswordAtAll0"}), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 	pc.SetReadDeadline(time.Now().Add(time.Second))
 	if n, _, err := pc.ReadFrom(make([]byte, 1500)); err == nil {
 		t.Errorf("a check without the password got %d bytes", n)
