@@ -29,7 +29,7 @@ const (
 const notCurrent = ^uint64(0)
 
 // publishOthers tells subscribers how the other chains are.
-func (e *Engine) publishOthers() { e.hub.publishState(e.Status()) }
+func (e *Engine) publishOthers() { e.publishStatus() }
 
 // Others gathers the profiles the rules of a routing section send
 // destinations through, other than the one that connects, with lookup.

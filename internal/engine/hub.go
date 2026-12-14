@@ -131,6 +131,16 @@ func (h *hub) publishState(status Status) {
 	h.publish(Update{Status: &status})
 }
 
+// publishStatus tells subscribers the engine's status as it is now. The
+// status is taken and handed on under one lock: two goroutines that
+// publish at once cannot cross, so that one taken earlier (connecting)
+// arrives after one taken later (failed) and is the last word.
+func (e *Engine) publishStatus() {
+	e.publishing.Lock()
+	defer e.publishing.Unlock()
+	e.hub.publishState(e.Status())
+}
+
 // handler returns a log handler that publishes every record of level at
 // least level as an update.
 func (h *hub) handler(level slog.Leveler) slog.Handler {

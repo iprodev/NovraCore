@@ -426,7 +426,7 @@ func (e *Engine) showExtras(names []string) {
 	e.mu.Lock()
 	e.status.Extra = names
 	e.mu.Unlock()
-	e.hub.publishState(e.Status())
+	e.publishStatus()
 }
 
 // active is the chain dials go through, nil while there is none.

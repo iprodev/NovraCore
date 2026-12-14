@@ -236,6 +236,8 @@ type Engine struct {
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
 	hub        *hub
+	// publishing orders the status updates (publishStatus).
+	publishing sync.Mutex
 	// steady is what is known of the ways that hold, by network.
 	steady steady
 	// logLevel is the least a line must weigh to reach the app, and
@@ -485,7 +487,7 @@ func (e *Engine) attempting(s *session, i int, by int) {
 	}
 	e.status.Trying = trying
 	e.mu.Unlock()
-	e.hub.publishState(e.Status())
+	e.publishStatus()
 }
 
 // Subscribe returns the engine's updates from now on: every change of
@@ -573,7 +575,7 @@ func (e *Engine) Run(ctx context.Context) {
 			change(&e.status)
 		}
 		e.mu.Unlock()
-		e.hub.publishState(e.Status())
+		e.publishStatus()
 		return nil
 	}
 	// teardown ends a session's work and reports when it has all ended.
@@ -614,7 +616,7 @@ func (e *Engine) Run(ctx context.Context) {
 			e.mu.Lock()
 			e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
 			e.mu.Unlock()
-			e.hub.publishState(e.Status())
+			e.publishStatus()
 			for _, w := range waiting {
 				w <- nil
 			}
@@ -711,7 +713,7 @@ func (e *Engine) Run(ctx context.Context) {
 				e.mu.Lock()
 				e.status.Chain = sw.chain.String()
 				e.mu.Unlock()
-				e.hub.publishState(e.Status())
+				e.publishStatus()
 				if sw.why != "" {
 					e.log.Info("moved to another way", "profile", s.profile.Name, "chain", sw.chain.String(), "why", sw.why)
 				} else {
@@ -1411,7 +1413,7 @@ func (e *Engine) watchAccount(ctx context.Context, gen uint64, ch *chain.Chain) 
 			}
 			e.mu.Unlock()
 			if current {
-				e.hub.publishState(e.Status())
+				e.publishStatus()
 			}
 		case ctx.Err() != nil:
 			return

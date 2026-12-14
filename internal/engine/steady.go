@@ -326,7 +326,7 @@ func (e *Engine) setSteadiness(v string) {
 	e.status.Steadiness = v
 	e.mu.Unlock()
 	if changed {
-		e.hub.publishState(e.Status())
+		e.publishStatus()
 	}
 }
 
