@@ -368,6 +368,21 @@ func withForm(c config.Chain, form string) (config.Chain, error) {
 	return c, nil
 }
 
+// withRelays is chain c whose WebRTC session goes through relays alone.
+func withRelays(c config.Chain, relays []session.Relay) (config.Chain, error) {
+	var so map[string]any
+	if err := json.Unmarshal(c.Session.Options, &so); err != nil {
+		return config.Chain{}, err
+	}
+	so["relays"] = relays
+	st, err := stage(so)
+	if err != nil {
+		return config.Chain{}, err
+	}
+	c.Session = &st
+	return c, nil
+}
+
 // serverName is what a server is called in its links: its address,
 // where the file gives one, so that it stays the same as ways come and
 // go; else its TLS name or address, or its zone.
@@ -435,7 +450,9 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 	}
 	var chains []config.Chain
 	for i, in := range f.Inbounds {
-		if in.Disabled {
+		// A TURN way is not a way to the server: the WebRTC ways that
+		// name it go through it.
+		if in.Disabled || in.Type == InboundTURN {
 			continue
 		}
 		var c config.Chain
@@ -464,6 +481,16 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 		}
 		if len(forms) == 0 {
 			chains = append(chains, c)
+			if in.Type == InboundWebRTC {
+				// And a way through each relay.
+				for _, rs := range relaysOf(f, in, u, nil) {
+					rc, err := withRelays(c, rs)
+					if err != nil {
+						return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
+					}
+					chains = append(chains, rc)
+				}
+			}
 			continue
 		}
 		for _, form := range forms {

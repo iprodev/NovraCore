@@ -96,6 +96,7 @@ const (
 	InboundXHTTP   = "xhttp"
 	InboundSSH     = "ssh"
 	InboundWebRTC  = "webrtc"
+	InboundTURN    = "turn"
 )
 
 // maxHopPorts bounds the ports a QUIC inbound hops over.
@@ -200,9 +201,21 @@ type Inbound struct {
 	// clients from the link; its DTLS certificate, whose fingerprint links
 	// carry, is WebRTCCertificateFile beside the file. Address is where
 	// clients send to (UDP; port: Listen's).
-	User   string `json:"user,omitempty"`
-	Secret string `json:"secret,omitempty"`
-	Banner string `json:"banner,omitempty"`
+	//
+	// For TURN, Secret is what users' credentials are made with (TURN
+	// REST); Ports, if given, the range the relay's own ports are taken
+	// from; Peers, the addresses (or networks, or names) it may relay to
+	// besides this machine's own: those of other servers whose WebRTC
+	// ways name it. Address is where clients reach it (UDP and TCP; port:
+	// Listen's).
+	User   string   `json:"user,omitempty"`
+	Secret string   `json:"secret,omitempty"`
+	Banner string   `json:"banner,omitempty"`
+	Peers  []string `json:"peers,omitempty"`
+
+	// Relays, for WebRTC, are TURN relays it can be reached through:
+	// links give a way through each beside the way straight to it.
+	Relays []Relay `json:"relays,omitempty"`
 
 	// Forms are the forms of the TLS ClientHello that links have clients
 	// try, each as a way of its own: "whole", "pieces" (cut into pieces,
@@ -652,6 +665,8 @@ func (in Inbound) listen() string {
 		return ":22"
 	case InboundWebRTC:
 		return ":" + strconv.Itoa(WebRTCPort)
+	case InboundTURN:
+		return ":" + strconv.Itoa(TURNPort)
 	}
 	return ":443"
 }
@@ -670,6 +685,8 @@ func (in Inbound) sockets() []string {
 		return []string{"udp " + in.listen(), "tcp " + in.listen()}
 	case InboundWebRTC:
 		return []string{"udp " + in.listen()}
+	case InboundTURN:
+		return in.turnSockets()
 	case InboundQUIC:
 		out := []string{"udp " + in.listen()}
 		host, _, _ := net.SplitHostPort(in.listen())
@@ -760,14 +777,26 @@ func (in Inbound) validate() error {
 	if in.Plain && in.HTTP3 {
 		return errors.New("http3 goes over QUIC, which has TLS; plain has none")
 	}
-	if in.Type != InboundSSH && in.Type != InboundWebRTC && (in.User != "" || in.Secret != "") {
-		return errors.New("user and secret are for SSH and WebRTC")
+	if in.Type != InboundSSH && in.Type != InboundWebRTC && in.User != "" {
+		return errors.New("user is for SSH and WebRTC")
+	}
+	if in.Type != InboundSSH && in.Type != InboundWebRTC && in.Type != InboundTURN && in.Secret != "" {
+		return errors.New("secret is for SSH, WebRTC and TURN")
+	}
+	if in.Type != InboundTURN && len(in.Peers) > 0 {
+		return errors.New("peers are for TURN")
+	}
+	if in.Type != InboundWebRTC && len(in.Relays) > 0 {
+		return errors.New("relays are for WebRTC")
 	}
 	if in.Type != InboundSSH && in.Banner != "" {
 		return errors.New("banner is for SSH")
 	}
-	if in.Type != InboundQUIC && (in.Ports != "" || in.Obfs != "") {
-		return errors.New("ports and obfs are for QUIC")
+	if in.Type != InboundQUIC && in.Type != InboundTURN && in.Ports != "" {
+		return errors.New("ports are for QUIC and TURN")
+	}
+	if in.Type != InboundQUIC && in.Obfs != "" {
+		return errors.New("obfs is for QUIC")
 	}
 	if len(in.Forms) > 0 && !in.overTLS() {
 		return errors.New("forms are for the ways over TLS")
@@ -988,8 +1017,15 @@ func (in Inbound) validate() error {
 		if err := (rtc.Credentials{Ufrag: in.User, Pwd: in.Secret}).Check(); err != nil {
 			return fmt.Errorf("user and secret: %v", err)
 		}
+		for i, r := range in.Relays {
+			if err := r.check(); err != nil {
+				return fmt.Errorf("relays[%d]: %v", i, err)
+			}
+		}
+	case InboundTURN:
+		return in.checkTURN()
 	default:
-		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundWebRTC, InboundDNS)
+		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundWebRTC, InboundTURN, InboundDNS)
 	}
 	return nil
 }

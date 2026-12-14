@@ -8,6 +8,7 @@ require (
 	github.com/pion/dtls/v3 v3.1.16
 	github.com/pion/logging v0.2.4
 	github.com/pion/sctp v1.12.3
+	github.com/pion/turn/v4 v4.1.4
 	github.com/quic-go/qpack v0.6.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/refraction-networking/utls v1.8.2
@@ -34,7 +35,6 @@ require (
 	github.com/pion/transport/v3 v3.0.8 // indirect
 	github.com/pion/transport/v4 v4.0.1 // indirect
 	github.com/pion/transport/v5 v5.1.6 // indirect
-	github.com/pion/turn/v4 v4.1.4 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/tjfoc/gmsm v1.4.1 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect

@@ -49,10 +49,16 @@ type WaySpec struct {
 	// Obfs has its packets scrambled.
 	Ports string `json:"ports,omitempty"`
 	Obfs  bool   `json:"obfs,omitempty"`
+
+	// For TURN: where else it may relay to (Peers), besides this
+	// machine; Ports, as for QUIC, is the range its relays take ports
+	// from. For WebRTC: the relays it can be reached through.
+	Peers  []string `json:"peers,omitempty"`
+	Relays []Relay  `json:"relays,omitempty"`
 }
 
 // WayTypes are the types of ways in, in the order they are offered.
-var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundWebRTC, InboundSSH, InboundCDN, InboundDNS}
+var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundWebRTC, InboundSSH, InboundCDN, InboundDNS, InboundTURN}
 
 // WebRTCPort is where a WebRTC way listens unless told: a media server's
 // (LiveKit's) one UDP port.
@@ -67,6 +73,8 @@ var usualPorts = map[string][]int{
 	InboundSSH:     {2222, 22222, 2022},
 	// Media servers' UDP ports: LiveKit's, Jitsi's, and of a range.
 	InboundWebRTC: {WebRTCPort, 10000, 50000},
+	// TURN's own ports, and those of its other servers.
+	InboundTURN: {TURNPort, 3479, 5349},
 	// The ports a CDN such as Cloudflare speaks plain HTTP to.
 	InboundCDN: {80, 8080, 8880, 2052, 2082, 2086, 2095},
 }
@@ -325,7 +333,13 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 			return Inbound{}, err
 		}
 		c := rtc.NewCredentials()
-		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), User: c.Ufrag, Secret: c.Pwd}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), User: c.Ufrag, Secret: c.Pwd, Relays: spec.Relays}
+	case InboundTURN:
+		p, err := pick("udp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), Secret: randomHex(16), Ports: spec.Ports, Peers: spec.Peers}
 	case InboundQUIC:
 		p, err := pick("udp")
 		if err != nil {
@@ -472,6 +486,12 @@ type WayView struct {
 	Obfs        bool     `json:"obfs,omitempty"`
 	SSHUser     string   `json:"ssh_user,omitempty"`
 	Banner      string   `json:"banner,omitempty"`
+	// Peers and Secret are a TURN way's: where it may relay to besides
+	// this machine, and what its users' credentials are made with (for
+	// another server's WebRTC way to name it). Relays are a WebRTC way's.
+	Peers  []string `json:"peers,omitempty"`
+	Secret string   `json:"secret,omitempty"`
+	Relays []Relay  `json:"relays,omitempty"`
 	// Certificate is "self", "acme" or "file", for the ways that have one.
 	Certificate string `json:"certificate,omitempty"`
 	// State is "serving", "failed" (Error says why) or "off"; "" where the
@@ -502,8 +522,13 @@ func (s *Server) wayView(f *File, i int) WayView {
 		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, HTTP3: in.HTTP3, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
-	if in.Type == InboundSSH {
+	switch in.Type {
+	case InboundSSH:
 		v.SSHUser = in.User
+	case InboundTURN:
+		v.Peers, v.Secret = in.Peers, in.Secret
+	case InboundWebRTC:
+		v.Relays = in.Relays
 	}
 	if in.hasCertificate() {
 		switch in.Certificate {
@@ -610,8 +635,13 @@ type ChangeWayRequest struct {
 	HTTP3   *bool   `json:"http3,omitempty"`
 	SSHUser *string `json:"ssh_user,omitempty"`
 	Banner  *string `json:"banner,omitempty"`
-	// NewSecret gives an SSH way a new password, a scrambled QUIC way a
-	// new scrambling password.
+	// Peers are where a TURN way may relay to besides this machine;
+	// Relays, the relays a WebRTC way is reached through (all of them).
+	Peers  *[]string `json:"peers,omitempty"`
+	Relays *[]Relay  `json:"relays,omitempty"`
+	// NewSecret gives an SSH way a new password, a WebRTC way a new ICE
+	// name and password, a TURN way a new secret (its users'
+	// credentials change), a scrambled QUIC way a new scrambling password.
 	NewSecret bool `json:"new_secret,omitempty"`
 }
 
@@ -648,6 +678,10 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	list(&in.ServerNames, req.ServerNames)
 	list(&in.Forms, req.Forms)
 	list(&in.Resolvers, req.Resolvers)
+	list(&in.Peers, req.Peers)
+	if req.Relays != nil {
+		in.Relays = append([]Relay(nil), (*req.Relays)...)
+	}
 	if req.Target != nil {
 		in.Target = strings.TrimSpace(*req.Target)
 		if _, _, err := net.SplitHostPort(in.Target); err != nil && in.Target != "" {
@@ -675,6 +709,8 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 		case in.Type == InboundWebRTC:
 			c := rtc.NewCredentials()
 			in.User, in.Secret = c.Ufrag, c.Pwd
+		case in.Type == InboundTURN:
+			in.Secret = randomHex(16)
 		case in.Obfs != "":
 			in.Obfs = randomHex(16)
 		}

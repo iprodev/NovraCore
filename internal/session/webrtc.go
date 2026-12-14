@@ -10,12 +10,16 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/turnc"
 )
 
 // WebRTCName is the name of the session over WebRTC in profiles.
@@ -42,9 +46,67 @@ type webrtcOptions struct {
 	Pwd   string `json:"pwd"`
 	// DTLS is the SHA-256 of the server's DTLS certificate, 64
 	// hexadecimal digits.
-	DTLS      string `json:"dtls"`
-	ServerKey string `json:"server_key"`
-	UserKey   string `json:"user_key"`
+	DTLS string `json:"dtls"`
+	// Relays, if any, are TURN relays the server is reached through, and
+	// only through them, as a browser's ICE servers.
+	Relays    []Relay `json:"relays"`
+	ServerKey string  `json:"server_key"`
+	UserKey   string  `json:"user_key"`
+}
+
+// Relay is a TURN relay, as a browser's RTCIceServer: its URLs
+// (turn:host:port?transport=udp, turns:host:443?transport=tcp) and its
+// credentials.
+type Relay struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+// relayURL is one of a relay's URLs, read.
+type relayURL struct {
+	addr      transport.Address
+	transport string // udp or tcp
+	tls       bool
+}
+
+// parseRelayURL reads turn:host:port?transport=udp (or tcp), and turns:,
+// over TLS; the port is 3478, or 5349 for turns, unless given.
+func parseRelayURL(u string) (relayURL, error) {
+	var r relayURL
+	rest, ok := strings.CutPrefix(u, "turns:")
+	if ok {
+		r.tls, r.transport = true, "tcp"
+	} else if rest, ok = strings.CutPrefix(u, "turn:"); ok {
+		r.transport = "udp"
+	} else {
+		return r, fmt.Errorf("%q is not a TURN URL (turn: or turns:)", u)
+	}
+	hostport, query, _ := strings.Cut(rest, "?")
+	for _, kv := range strings.Split(query, "&") {
+		if k, v, _ := strings.Cut(kv, "="); k == "transport" {
+			if v != "udp" && v != "tcp" {
+				return r, fmt.Errorf("%q: transport is udp or tcp", u)
+			}
+			r.transport = v
+		}
+	}
+	if r.tls && r.transport != "tcp" {
+		return r, fmt.Errorf("%q: turns goes over tcp", u)
+	}
+	if _, _, err := net.SplitHostPort(hostport); err != nil {
+		port := "3478"
+		if r.tls {
+			port = "5349"
+		}
+		hostport = net.JoinHostPort(strings.Trim(hostport, "[]"), port)
+	}
+	a, err := transport.ParseAddress(hostport)
+	if err != nil {
+		return r, fmt.Errorf("%q: %v", u, err)
+	}
+	r.addr = a
+	return r, nil
 }
 
 // WebRTC is the client side of the session over WebRTC.
@@ -53,6 +115,8 @@ type WebRTC struct {
 	below    transport.Stage
 	server   transport.Address
 	peer     rtc.Peer
+	relays   []Relay
+	servers  string // the relays as a browser's RTCIceServers, in JSON
 	host     func(ctx context.Context, answer, servers string) (net.Conn, error)
 	hostOnce sync.Once
 	keys     keys
@@ -79,6 +143,16 @@ func newWebRTC(ctx context.Context, env transport.Env, below transport.Stage, ra
 	if err != nil {
 		return nil, fmt.Errorf("%w: session webrtc: dtls: %v", transport.ErrBadOptions, err)
 	}
+	for _, r := range opts.Relays {
+		if len(r.URLs) == 0 {
+			return nil, fmt.Errorf("%w: session webrtc: a relay without URLs", transport.ErrBadOptions)
+		}
+		for _, u := range r.URLs {
+			if _, err := parseRelayURL(u); err != nil {
+				return nil, fmt.Errorf("%w: session webrtc: relays: %v", transport.ErrBadOptions, err)
+			}
+		}
+	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
 		return nil, err
@@ -88,7 +162,14 @@ func newWebRTC(ctx context.Context, env transport.Env, below transport.Stage, ra
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &WebRTC{below: below, server: server, peer: rtc.Peer{Credentials: creds, Fingerprint: fp},
-		keys: ks, logger: logger.With("component", WebRTCName)}
+		relays: opts.Relays, keys: ks, logger: logger.With("component", WebRTCName)}
+	if len(opts.Relays) > 0 {
+		b, err := json.Marshal(opts.Relays)
+		if err != nil {
+			return nil, err
+		}
+		s.servers = string(b)
+	}
 	// The host's own WebRTC reaches the server straight, not through
 	// another stage.
 	if below.Name() == carrier.DirectName {
@@ -115,12 +196,18 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 			return nil, err
 		}
 		answer := rtc.Answer(s.peer.Credentials, s.peer.Fingerprint, netip.AddrPortFrom(ip, s.server.Port()), "")
-		if conn, err = s.host(ctx, answer, ""); err != nil {
+		if conn, err = s.host(ctx, answer, s.servers); err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, fmt.Errorf("session webrtc: the device's WebRTC: %w", err)
 		}
+	} else if len(s.relays) > 0 {
+		st, err := s.throughRelays(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn = st
 	} else {
 		pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
 		if err != nil {
@@ -173,4 +260,89 @@ func resolveOne(ctx context.Context, a transport.Address) (netip.Addr, error) {
 		return netip.Addr{}, fmt.Errorf("%s has no address", a.Host())
 	}
 	return ips[0], nil
+}
+
+// throughRelays opens the channel through the first relay, and the first
+// of its URLs, that takes the allocation: as a browser given relays alone.
+func (s *WebRTC) throughRelays(ctx context.Context) (net.Conn, error) {
+	ip, err := resolveOne(ctx, s.server)
+	if err != nil {
+		return nil, err
+	}
+	peer := &net.UDPAddr{IP: ip.AsSlice(), Port: int(s.server.Port())}
+	var errs []error
+	for _, r := range s.relays {
+		for _, u := range r.URLs {
+			ru, _ := parseRelayURL(u)
+			st, err := s.throughRelay(ctx, ru, turnc.Credentials{Username: r.Username, Password: r.Credential}, peer)
+			if err == nil {
+				return st, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, rtc.ErrNotTheServer) {
+				return nil, fmt.Errorf("session webrtc: %w", err)
+			}
+			s.logger.Debug("a relay did not carry", "relay", ru.addr.String(), "transport", ru.transport, "tls", ru.tls, "err", err)
+			errs = append(errs, fmt.Errorf("%s over %s: %w", ru.addr, ru.transport, err))
+		}
+	}
+	return nil, fmt.Errorf("session webrtc: no relay carried: %w", errors.Join(errs...))
+}
+
+// relayTry is how long one relay's URL is given to make an allocation.
+const relayTry = 6 * time.Second
+
+func (s *WebRTC) throughRelay(ctx context.Context, ru relayURL, creds turnc.Credentials, peer *net.UDPAddr) (net.Conn, error) {
+	actx, cancel := context.WithTimeout(ctx, relayTry)
+	defer cancel()
+	relay, err := s.allocate(actx, ru, creds, peer)
+	if err != nil {
+		return nil, err
+	}
+	return rtc.Dial(ctx, relay, peer, s.peer)
+}
+
+// allocate makes an allocation for peer on the relay at ru.
+func (s *WebRTC) allocate(ctx context.Context, ru relayURL, creds turnc.Credentials, peer *net.UDPAddr) (*turnc.Conn, error) {
+	var car turnc.Carrier
+	if ru.transport == "udp" {
+		pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, ru.addr)
+		if err != nil {
+			return nil, err
+		}
+		at := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(ru.addr.Port())}
+		car = turnc.OverUDP(peerFixed{pc, at}, at)
+	} else {
+		sd, ok := s.below.(transport.StreamDialer)
+		if !ok {
+			return nil, fmt.Errorf("the stage below (%T) carries no streams", s.below)
+		}
+		raw, err := sd.DialStream(ctx, ru.addr)
+		if err != nil {
+			return nil, err
+		}
+		if ru.tls {
+			// Checked as a browser checks it: for the name, or for the
+			// address (whose name is then not sent).
+			cfg := &utls.Config{ServerName: ru.addr.Host()}
+			tc, err := carrier.BrowserConn(raw, cfg, carrier.FingerprintChrome, nil)
+			if err != nil {
+				raw.Close()
+				return nil, err
+			}
+			if dl, ok := ctx.Deadline(); ok {
+				raw.SetDeadline(dl)
+			}
+			if err := tc.HandshakeContext(ctx); err != nil {
+				raw.Close()
+				return nil, err
+			}
+			raw.SetDeadline(time.Time{})
+			raw = tc
+		}
+		car = turnc.OverStream(raw)
+	}
+	return turnc.Dial(ctx, car, creds, peer)
 }

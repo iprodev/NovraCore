@@ -291,6 +291,27 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		w := newWebRTCInbound(in, rc, cfg, s.handle, s.log.With("component", "webrtc"))
 		s.log.Info("serving WebRTC", "listen", pc.LocalAddr().String(), "fingerprint", rtc.Fingerprint(rc.Certificate[0]))
 		return func() error { return w.serve(ctx, pc) }, []io.Closer{pc}, nil
+	case InboundTURN:
+		pc, err := net.ListenPacket("udp", in.listen())
+		if err != nil {
+			return nil, nil, err
+		}
+		ln, err := net.Listen("tcp", in.listen())
+		if err != nil {
+			pc.Close()
+			return nil, nil, err
+		}
+		t, err := newTURNInbound(in, s.File(), pc, ln, s.log.With("component", "turn"))
+		if err != nil {
+			pc.Close()
+			ln.Close()
+			return nil, nil, err
+		}
+		s.log.Info("serving TURN", "listen", pc.LocalAddr().String(), "relay ports", in.Ports, "peers", in.Peers)
+		return func() error {
+			<-ctx.Done()
+			return nil
+		}, []io.Closer{t.server}, nil
 	case InboundQUIC:
 		socks, err := listenQUIC(ctx, in)
 		if err != nil {

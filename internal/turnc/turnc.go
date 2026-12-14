@@ -377,7 +377,9 @@ func (c *Conn) keep(life time.Duration) {
 		now := time.Now()
 		if now.Sub(lastRefresh) >= refreshAt {
 			lastRefresh = now
-			add := func(b *stunmsg.Builder) { b.Add(attrLifetime, binary.BigEndian.AppendUint32(nil, uint32(lifetime/time.Second))) }
+			add := func(b *stunmsg.Builder) {
+				b.Add(attrLifetime, binary.BigEndian.AppendUint32(nil, uint32(lifetime/time.Second)))
+			}
 			if m, err := c.transact(ctx, refresh, true, add); err == nil {
 				c.authenticated(ctx, m, refresh, add)
 			}
