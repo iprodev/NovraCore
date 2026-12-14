@@ -158,4 +158,10 @@ func TestThePageInChrome(t *testing.T) {
 		t.Fatal("what came back is not what went")
 	}
 	t.Logf("4 MiB there and back in %v", time.Since(start))
+
+	// When the page is gone, so is every channel it had.
+	host.Bridge.Gone("gone")
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Error("a channel was read from after the page was gone")
+	}
 }

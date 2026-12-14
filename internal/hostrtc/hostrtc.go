@@ -135,6 +135,20 @@ func (b *Bridge) Closed(id int64, failure string) {
 	c.end(err)
 }
 
+// Gone tells that the host's WebRTC is gone, and every channel with it:
+// they end.
+func (b *Bridge) Gone(why string) {
+	b.mu.Lock()
+	conns := make([]*conn, 0, len(b.conns))
+	for _, c := range b.conns {
+		conns = append(conns, c)
+	}
+	b.mu.Unlock()
+	for _, c := range conns {
+		c.end(errors.New(why))
+	}
+}
+
 // conn is one data channel.
 type conn struct {
 	b        *Bridge

@@ -131,6 +131,14 @@ func (s *Service) SetWebRTC(rtc WebRTC) {
 	s.rtc.Store(hostrtc.NewPort(rtc.Post))
 }
 
+// WebRTCGone tells that the WebRTC page is gone (its WebView's renderer
+// ended): the channels it had end.
+func (s *Service) WebRTCGone() {
+	if p := s.rtc.Load(); p != nil {
+		p.Bridge.Gone("the WebView's WebRTC is gone")
+	}
+}
+
 // WebRTCTold takes a message the WebRTC page posted.
 func (s *Service) WebRTCTold(message string) {
 	if p := s.rtc.Load(); p != nil {
