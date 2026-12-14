@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/internal/noise"
@@ -44,6 +47,10 @@ type xhttpInbound struct {
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
 	log     *slog.Logger
+	// h3 is the UDP socket HTTP/3 is served on, if the way offers it;
+	// altPort, the port its TCP answers tell browsers to find it on.
+	h3      net.PacketConn
+	altPort int
 
 	mu       sync.Mutex
 	sessions map[string]*xhttpSession
@@ -65,8 +72,31 @@ func (x *xhttpInbound) serve(ctx context.Context, ln net.Listener) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc(x.path+"/", x.request)
 	mux.Handle("/", withACME(x.acme, otherHandler(x.decoy, x.log)))
+	var handler http.Handler = mux
+	var h3 *http3.Server
+	if x.h3 != nil && x.tls != nil {
+		// As a site that offers HTTP/3 does: said in every answer over
+		// TCP, and served on the same port over UDP.
+		alt := fmt.Sprintf(`h3=":%d"; ma=86400`, x.altPort)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Alt-Svc", alt)
+			mux.ServeHTTP(w, r)
+		})
+		h3 = &http3.Server{
+			Handler:     mux,
+			TLSConfig:   http3.ConfigureTLSConfig(x.tls.Clone()),
+			QUICConfig:  session.QUICConfig(false),
+			IdleTimeout: 2 * time.Minute,
+			Logger:      x.log,
+		}
+		go func() {
+			if err := h3.Serve(x.h3); err != nil && ctx.Err() == nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, quic.ErrServerClosed) {
+				x.log.Warn("HTTP/3 stopped", "err", err)
+			}
+		}()
+	}
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -85,6 +115,10 @@ func (x *xhttpInbound) serve(ctx context.Context, ln net.Listener) error {
 		defer done()
 		srv.Shutdown(shut)
 		srv.Close()
+		if h3 != nil {
+			h3.Close()
+			x.h3.Close()
+		}
 		x.mu.Lock()
 		all := make([]*xhttpSession, 0, len(x.sessions))
 		for _, s := range x.sessions {

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -16,11 +18,14 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -92,6 +97,12 @@ type xhttpOptions struct {
 	// Name, Pins, CA, Fingerprint and Fragment are for TLS, and stream-up
 	// for HTTP/2: they are not taken with it.
 	Plain bool `json:"plain"`
+	// HTTP3 has the requests go over HTTP/3, QUIC over UDP, as a
+	// browser's go to a site that offers it: to the server itself, which
+	// listens on UDP as well, or to a CDN. A browser's stack of the
+	// device's (transport.Env.Web) takes TCP where UDP does not get
+	// through; the engine's own does not. Not with Plain.
+	HTTP3 bool `json:"http3"`
 }
 
 // XHTTP is the client side of the session over HTTP requests.
@@ -111,8 +122,12 @@ type XHTTP struct {
 	logger   *slog.Logger
 	// web is the host's web stack (transport.Env.Web); direct, that the
 	// way reaches its server straight.
-	web    func(address string) http.RoundTripper
+	web    func(address string, http3 bool) http.RoundTripper
 	direct bool
+	// http3: the requests go over HTTP/3, with h3 as the TLS of the
+	// engine's own QUIC.
+	http3 bool
+	h3    *tls.Config
 }
 
 func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -153,6 +168,8 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 			return nil, bad("fragment cuts a TLS ClientHello, and plain has none")
 		case opts.Mode == XHTTPStreamUp:
 			return nil, bad("mode: %s needs HTTP/2, which goes over TLS; plain sends %s", XHTTPStreamUp, XHTTPPacketUp)
+		case opts.HTTP3:
+			return nil, bad("http3 goes over QUIC, which has TLS; plain has none")
 		}
 	}
 	fingerprint, err := carrier.ParseFingerprint(opts.Fingerprint)
@@ -160,12 +177,15 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		return nil, bad("%v", err)
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName && !opts.Plain {
+	if below.Name() == carrier.DirectName && !opts.Plain && !opts.HTTP3 {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
 	if err != nil {
 		return nil, bad("fragment: %v", err)
+	}
+	if opts.HTTP3 && fragment != nil {
+		return nil, bad("fragment cuts the ClientHello of TCP; http3's goes in QUIC")
 	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
@@ -190,7 +210,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		tlsOpts.Roots = roots
 	}
 	s := &XHTTP{below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks,
-		web: env.Web, direct: below.Name() == carrier.DirectName}
+		web: env.Web, direct: below.Name() == carrier.DirectName, http3: opts.HTTP3}
 	switch {
 	case opts.Plain:
 		// The server is known by its key; the requests name it as a
@@ -222,6 +242,12 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 			s.host = server.String()
 		}
 	}
+	if s.http3 {
+		if _, ok := below.(transport.PacketDialer); !ok && !s.usesWeb() {
+			return nil, fmt.Errorf("session xhttp: http3: the stage below (%T) carries no datagrams", below)
+		}
+		s.h3 = h3TLS(s.sni, tlsOpts)
+	}
 	logger := env.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -229,6 +255,36 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	s.logger = logger.With("component", XHTTPName)
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
+}
+
+// h3TLS is the TLS of the engine's own QUIC for HTTP/3 to name: checked
+// as a browser checks it, or by its key's pin.
+func h3TLS(name string, o carrier.Options) *tls.Config {
+	cfg := &tls.Config{ServerName: name, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13, RootCAs: o.Roots}
+	if len(o.Pins) == 0 {
+		return cfg
+	}
+	// A leaf whose key is pinned passes; any other must be signed for
+	// the name by an authority, as without pins.
+	cfg.InsecureSkipVerify = true
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("session xhttp: the server showed no certificate")
+		}
+		pin := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		if slices.Contains(o.Pins, pin) {
+			return nil
+		}
+		inter := x509.NewCertPool()
+		for _, c := range cs.PeerCertificates[1:] {
+			inter.AddCert(c)
+		}
+		if _, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: o.Roots, Intermediates: inter, DNSName: name}); err != nil {
+			return fmt.Errorf("session xhttp: the server's certificate is not the one the link names, and %w", err)
+		}
+		return nil
+	}
+	return cfg
 }
 
 func (s *XHTTP) Name() string                       { return XHTTPName }
@@ -269,6 +325,43 @@ func (s *XHTTP) usesWeb() bool {
 	return s.web != nil && s.direct && len(s.tls.Pins) == 0 && s.tls.Roots == nil && s.fragment == nil
 }
 
+// roundTripperH3 is the engine's own HTTP/3: one QUIC connection over
+// UDP to the server, or the CDN, for the leg's requests.
+func (s *XHTTP) roundTripperH3() (http.RoundTripper, func()) {
+	var mu sync.Mutex
+	var opened []io.Closer
+	t := &http3.Transport{
+		TLSClientConfig: s.h3,
+		QUICConfig:      quicConfig(false),
+		Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
+			pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
+			if err != nil {
+				return nil, err
+			}
+			// QUIC needs an address for its peer; the socket has only
+			// the one.
+			peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
+			tr := &quic.Transport{Conn: peerFixed{pc, peer}}
+			mu.Lock()
+			opened = append(opened, tr, pc)
+			mu.Unlock()
+			conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
+			if err != nil {
+				return nil, fmt.Errorf("session xhttp: QUIC: %w", err)
+			}
+			return conn, nil
+		},
+	}
+	return t, func() {
+		t.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range opened {
+			c.Close()
+		}
+	}
+}
+
 // webHost is the requests' host with the host's web stack: the port
 // in the address when it is not the scheme's own, as a browser has it.
 func (s *XHTTP) webHost() string {
@@ -296,7 +389,11 @@ func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func
 	if s.usesWeb() {
 		// Packet-up: a body that is sent as it is written is not a
 		// browser's.
-		return s.web(s.server.String()), false, func() {}, nil
+		return s.web(s.server.String(), s.http3), false, func() {}, nil
+	}
+	if s.http3 {
+		rt, closeRT := s.roundTripperH3()
+		return rt, true, closeRT, nil
 	}
 	conn, proto, err := s.connect(ctx, []string{"h2", "http/1.1"})
 	if err != nil {

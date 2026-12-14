@@ -52,7 +52,7 @@ func New(roots *x509.CertPool) *Host {
 
 type addressKey struct{}
 
-func (h *Host) Request(id int64, method, url, address, headers string, body []byte) error {
+func (h *Host) Request(id int64, method, url, address, headers string, body []byte, http3 bool) error {
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), addressKey{}, address))
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
@@ -66,7 +66,11 @@ func (h *Host) Request(id int64, method, url, address, headers string, body []by
 	req.Header = http.Header(hdr)
 	h.mu.Lock()
 	h.stop[id] = cancel
-	h.Asked = append(h.Asked, method+" "+url+" "+address)
+	asked := method + " " + url + " " + address
+	if http3 {
+		asked += " h3"
+	}
+	h.Asked = append(h.Asked, asked)
 	h.mu.Unlock()
 	go func() {
 		defer func() {

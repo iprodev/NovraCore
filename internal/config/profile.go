@@ -172,20 +172,28 @@ const (
 // by the session's own encryption.
 const FormPlain = "plain"
 
+// FormH3 is the form of a session over HTTP/3 ("http3": true): QUIC over
+// UDP, whose ClientHello goes in QUIC's own packets.
+const FormH3 = "h3"
+
 // Form is the form the stage sends its TLS ClientHello in, where its
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
-// TLS at all; "" where they say nothing.
+// TLS at all, FormH3 where it goes over HTTP/3; "" where they say nothing.
 func (s Stage) Form() string {
 	var o struct {
 		Fragment json.RawMessage `json:"fragment"`
 		Plain    bool            `json:"plain"`
+		HTTP3    bool            `json:"http3"`
 	}
 	if json.Unmarshal(s.Options, &o) != nil {
 		return ""
 	}
 	if o.Plain {
 		return FormPlain
+	}
+	if o.HTTP3 {
+		return FormH3
 	}
 	raw := bytes.TrimSpace(o.Fragment)
 	switch string(raw) {

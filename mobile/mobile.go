@@ -86,9 +86,10 @@ type Web interface {
 	// whole url, its headers as lines "Name: value", and its body (empty
 	// for none). Address, if not empty, is where to connect, host:port,
 	// in place of where the url's name resolves to; the certificate is
-	// still checked for the url's name, or its address. It must not
-	// block.
-	Request(id int64, method, url, address, headers string, body []byte) error
+	// still checked for the url's name, or its address. HTTP3 asks for
+	// HTTP/3, where UDP gets through, TCP where not, as the browser does
+	// with a site that offers it. It must not block.
+	Request(id int64, method, url, address, headers string, body []byte, http3 bool) error
 	// Cancel stops a request that has not ended.
 	Cancel(id int64)
 }
@@ -179,7 +180,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	s := &Service{}
 	eng := engine.New(engine.Config{
 		Registry: registry, Logger: log, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo"),
-		Web: func() func(address string) http.RoundTripper {
+		Web: func() func(address string, http3 bool) http.RoundTripper {
 			if b := s.web.Load(); b != nil {
 				return b.For
 			}

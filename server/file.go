@@ -169,11 +169,15 @@ type Inbound struct {
 	// HTTP/1.1, without TLS (Address; no Name, Certificate, Forms or
 	// stream-up): a filter sees web requests, not a TLS handshake, and
 	// what they carry is sealed all the same. It listens on port 80
-	// unless Listen says otherwise.
+	// unless Listen says otherwise. HTTP3 gives links a way over HTTP/3
+	// as well, QUIC over UDP: to the server itself, which then listens
+	// on Listen's UDP port too and says so to its TCP clients (Alt-Svc),
+	// as a site that offers it does; or, through a CDN, to the CDN.
 	Host  string `json:"host,omitempty"`
 	Path  string `json:"path,omitempty"`
 	Mode  string `json:"mode,omitempty"`
 	Plain bool   `json:"plain,omitempty"`
+	HTTP3 bool   `json:"http3,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -663,7 +667,16 @@ func (in Inbound) sockets() []string {
 		}
 		return out
 	}
+	if in.servesH3() {
+		return []string{"tcp " + in.listen(), "udp " + in.listen()}
+	}
 	return []string{"tcp " + in.listen()}
+}
+
+// servesH3 reports whether the inbound listens for HTTP/3 itself: an
+// XHTTP way over HTTP/3 to the server itself, not through a CDN.
+func (in Inbound) servesH3() bool {
+	return in.Type == InboundXHTTP && in.HTTP3 && in.Host == "" && !in.Plain
 }
 
 // parsePorts reads a range of ports, "first-last" or one port; none if
@@ -729,8 +742,11 @@ func (in Inbound) validate() error {
 	if in.Type != InboundCDN && in.Type != InboundXHTTP && (in.Host != "" || in.Path != "") {
 		return errors.New("host and path are for CDN and XHTTP")
 	}
-	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain) {
-		return errors.New("mode and plain are for XHTTP")
+	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain || in.HTTP3) {
+		return errors.New("mode, plain and http3 are for XHTTP")
+	}
+	if in.Plain && in.HTTP3 {
+		return errors.New("http3 goes over QUIC, which has TLS; plain has none")
 	}
 	if in.Type != InboundSSH && (in.User != "" || in.Secret != "" || in.Banner != "") {
 		return errors.New("user, secret and banner are for SSH")

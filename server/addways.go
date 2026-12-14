@@ -35,8 +35,10 @@ type WaySpec struct {
 	// for an XHTTP way that is reached through a CDN.
 	Host string `json:"host,omitempty"`
 	// Plain has an XHTTP way reached over plain HTTP, without TLS (on
-	// port 80, if free).
+	// port 80, if free). HTTP3 has an XHTTP way over TLS offer HTTP/3 too
+	// (its port free over UDP as well).
 	Plain bool `json:"plain,omitempty"`
+	HTTP3 bool `json:"http3,omitempty"`
 	// Zone, Resolvers and Record are a DNS way's.
 	Zone      string   `json:"zone,omitempty"`
 	Resolvers []string `json:"resolvers,omitempty"`
@@ -168,6 +170,25 @@ func freePortBut(network string, taken map[string]bool, ports ...int) int {
 	return 0
 }
 
+// freeBothBut is freePortBut for a port free over TCP and UDP both.
+func freeBothBut(taken map[string]bool, ports ...int) int {
+	ok := func(p int) bool {
+		s := strconv.Itoa(p)
+		return !taken["tcp "+s] && !taken["udp "+s] && PortFree("tcp", ":"+s) && PortFree("udp", ":"+s)
+	}
+	for _, p := range ports {
+		if p > 0 && ok(p) {
+			return p
+		}
+	}
+	for range 200 {
+		if p := 20000 + mrand.IntN(40000); ok(p) {
+			return p
+		}
+	}
+	return 0
+}
+
 // portsOf are the ports f's ways, on or off, listen on, as "network
 // port".
 func (f *File) portsOf() map[string]bool {
@@ -204,6 +225,9 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 	if spec.Plain && (kind != InboundXHTTP || spec.Host != "") {
 		return Inbound{}, badRequest("plain is for an XHTTP way to the server itself (clients reach a CDN over TLS)")
 	}
+	if spec.HTTP3 && (kind != InboundXHTTP || spec.Plain) {
+		return Inbound{}, badRequest("http3 is for an XHTTP way over TLS")
+	}
 	host := f.Host()
 	needsHost := kind != InboundDNS && kind != InboundCDN && !(kind == InboundXHTTP && spec.Host != "")
 	if needsHost && host == "" {
@@ -212,11 +236,17 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 	taken := f.portsOf()
 	pick := func(network string) (int, error) {
 		if spec.Port != 0 {
-			if taken[network+" "+strconv.Itoa(spec.Port)] {
-				return 0, &apiError{http.StatusConflict, fmt.Sprintf("another way of the server is on %s port %d", strings.ToUpper(network), spec.Port), ErrConfig}
+			networks := []string{network}
+			if kind == InboundXHTTP && spec.HTTP3 && spec.Host == "" {
+				networks = append(networks, "udp")
 			}
-			if !PortFree(network, ":"+strconv.Itoa(spec.Port)) {
-				return 0, &apiError{http.StatusConflict, fmt.Sprintf("%s port %d is taken on this machine", strings.ToUpper(network), spec.Port), ErrConfig}
+			for _, network := range networks {
+				if taken[network+" "+strconv.Itoa(spec.Port)] {
+					return 0, &apiError{http.StatusConflict, fmt.Sprintf("another way of the server is on %s port %d", strings.ToUpper(network), spec.Port), ErrConfig}
+				}
+				if !PortFree(network, ":"+strconv.Itoa(spec.Port)) {
+					return 0, &apiError{http.StatusConflict, fmt.Sprintf("%s port %d is taken on this machine", strings.ToUpper(network), spec.Port), ErrConfig}
+				}
 			}
 			return spec.Port, nil
 		}
@@ -227,7 +257,12 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 		case spec.Plain:
 			ports = plainPorts
 		}
-		p := freePortBut(network, taken, ports...)
+		var p int
+		if kind == InboundXHTTP && spec.HTTP3 && spec.Host == "" {
+			p = freeBothBut(taken, ports...)
+		} else {
+			p = freePortBut(network, taken, ports...)
+		}
 		if p == 0 {
 			return 0, &apiError{http.StatusConflict, "no free port was found", ErrConfig}
 		}
@@ -248,7 +283,7 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 		if err != nil {
 			return Inbound{}, err
 		}
-		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Path: "/" + randomHex(8)}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Path: "/" + randomHex(8), HTTP3: spec.HTTP3}
 		switch {
 		case spec.Plain:
 			in.Plain, in.Address = true, at(p)
@@ -409,6 +444,7 @@ type WayView struct {
 	Path        string   `json:"path,omitempty"`
 	Mode        string   `json:"mode,omitempty"`
 	Plain       bool     `json:"plain,omitempty"`
+	HTTP3       bool     `json:"http3,omitempty"`
 	// Cert is what the way's certificate is, where it has one.
 	Cert        *WayCert `json:"cert,omitempty"`
 	Decoy       string   `json:"decoy,omitempty"`
@@ -448,7 +484,7 @@ func (s *Server) wayView(f *File, i int) WayView {
 	in := f.Inbounds[i]
 	v := WayView{N: i + 1, Type: in.Type, Listen: in.listen(), Sockets: in.sockets(), Reach: in.reach(),
 		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled,
-		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, Decoy: in.Decoy,
+		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, HTTP3: in.HTTP3, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", SSHUser: in.User, Banner: in.Banner}
 	if in.hasCertificate() {
@@ -551,7 +587,9 @@ type ChangeWayRequest struct {
 	Ports       *string   `json:"ports,omitempty"`
 	// Obfs true scrambles a QUIC way's packets (with a new password if
 	// it had none), false stops it.
-	Obfs    *bool   `json:"obfs,omitempty"`
+	Obfs *bool `json:"obfs,omitempty"`
+	// HTTP3 has an XHTTP way over TLS offer HTTP/3 as well, or not.
+	HTTP3   *bool   `json:"http3,omitempty"`
 	SSHUser *string `json:"ssh_user,omitempty"`
 	Banner  *string `json:"banner,omitempty"`
 	// NewSecret gives an SSH way a new password, a scrambled QUIC way a
@@ -600,6 +638,9 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	}
 	if req.Stealth != nil {
 		in.Stealth = *req.Stealth
+	}
+	if req.HTTP3 != nil {
+		in.HTTP3 = *req.HTTP3
 	}
 	if req.Obfs != nil {
 		switch {

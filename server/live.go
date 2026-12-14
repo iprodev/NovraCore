@@ -250,8 +250,22 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if cert != nil {
 			x.tls = cert.config
 		}
-		s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "path", in.Path, "tls", x.tls != nil, "congestion", ccName(cc))
-		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
+		closers := []io.Closer{ln}
+		if in.servesH3() && x.tls != nil {
+			// HTTP/3 on the same port, over UDP.
+			pc, err := net.ListenPacket("udp", in.listen())
+			if err != nil {
+				ln.Close()
+				return nil, nil, fmt.Errorf("HTTP/3: %w", err)
+			}
+			x.h3, x.altPort = pc, ln.Addr().(*net.TCPAddr).Port
+			if a, err := in.address(); err == nil && a.Port() != 0 {
+				x.altPort = int(a.Port())
+			}
+			closers = append(closers, pc)
+		}
+		s.log.Info("serving XHTTP", "listen", ln.Addr().String(), "path", in.Path, "tls", x.tls != nil, "http3", x.h3 != nil, "congestion", ccName(cc))
+		return func() error { return x.serve(ctx, ln) }, closers, nil
 	case InboundSSH:
 		key, err := s.sshHostKey()
 		if err != nil {

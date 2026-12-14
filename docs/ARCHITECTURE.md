@@ -1738,6 +1738,18 @@ checked. A self-signed certificate cannot be trusted by such a stack, so
 pinned ways, and the forms that cut the hello, keep the engine's own.
 `settings.ways.browser: "off"` keeps every way on the engine's own.
 
+**XHTTP over HTTP/3** (implemented, core v0.53.0). An XHTTP way over TLS
+can offer HTTP/3 too (`"http3": true`): the server listens on the way's
+port over UDP as well, with `h3` as its ALPN and the way's certificate,
+and says so in every answer over TCP (`Alt-Svc: h3=":443"; ma=86400`), as
+a site that offers HTTP/3 does; through a CDN, it is the CDN that is
+reached over HTTP/3. Links give such a way one more chain, `xhttp:h3`
+(`"http3": true`, no fragment, QUIC's ClientHello going whole in its own
+packets). The engine's own client takes it over QUIC (quic-go's HTTP/3,
+pins or an authority as for TLS), stream-up to the server itself; the
+device's browser stack, where it has one, is asked for HTTP/3 and goes as
+the browser goes, over UDP where it gets through and over TCP where not.
+
 A typical ladder:
 
 1. WARP over WireGuard

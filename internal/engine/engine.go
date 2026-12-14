@@ -94,12 +94,12 @@ type Config struct {
 	// Web, if set, returns the device's own browser stack while the app
 	// has one (transport.Env.Web), nil while not; the ways.browser
 	// setting can leave it unused.
-	Web func() func(address string) http.RoundTripper
+	Web func() func(address string, http3 bool) http.RoundTripper
 }
 
 // web is the browser stack the chains are given, while the settings
 // last given let it be used (ApplyBrowser).
-func (e *Engine) web() func(address string) http.RoundTripper {
+func (e *Engine) web() func(address string, http3 bool) http.RoundTripper {
 	if e.cfg.Web == nil || e.browserOff.Load() {
 		return nil
 	}

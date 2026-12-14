@@ -51,8 +51,10 @@ type Env struct {
 	// (Chrome's, in the Android app): the stages whose server needs no
 	// pin, reached straight, make their HTTP requests with it, connecting
 	// to address (host:port) instead of where the requests' name resolves
-	// to, so that what goes on the wire is the browser's in every byte.
-	Web func(address string) http.RoundTripper
+	// to, so that what goes on the wire is the browser's in every byte;
+	// http3, over HTTP/3 where UDP gets through, as the browser does with
+	// a site that offers it.
+	Web func(address string, http3 bool) http.RoundTripper
 }
 
 // YoungFor is how long a stage's way to its server is young after it is

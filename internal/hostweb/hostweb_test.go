@@ -45,7 +45,7 @@ func TestBridge(t *testing.T) {
 	defer close(stop)
 	host := hostwebtest.New(nil)
 	// Where the url names somewhere else, the host connects to address.
-	rt := host.Bridge.For(strings.TrimPrefix(srv.URL, "http://"))
+	rt := host.Bridge.For(strings.TrimPrefix(srv.URL, "http://"), false)
 	url := "http://example.invalid:" + srv.URL[strings.LastIndex(srv.URL, ":")+1:]
 
 	req, _ := http.NewRequest(http.MethodPost, url+"/echo", strings.NewReader("hello"))
@@ -92,7 +92,7 @@ func TestBridge(t *testing.T) {
 	}
 
 	req, _ = http.NewRequest(http.MethodGet, "http://127.0.0.1:1/", nil)
-	if _, err := host.Bridge.For("").RoundTrip(req); err == nil {
+	if _, err := host.Bridge.For("", false).RoundTrip(req); err == nil {
 		t.Error("a request nobody answers did not fail")
 	}
 }

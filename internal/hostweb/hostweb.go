@@ -28,8 +28,9 @@ type Host interface {
 	// address and port) instead of where the url's name resolves to; the
 	// name is still the one the certificate is checked for. It must not
 	// block: the answer comes to the Bridge, through Response, Data and
-	// End.
-	Request(id int64, method, url, address, headers string, body []byte) error
+	// End. HTTP3 asks for HTTP/3 where UDP gets through, as a browser
+	// goes to a site that offers it.
+	Request(id int64, method, url, address, headers string, body []byte, http3 bool) error
 	// Cancel stops a request that has not ended.
 	Cancel(id int64)
 }
@@ -60,14 +61,16 @@ type call struct {
 }
 
 // For returns a RoundTripper whose requests connect to address (host:port;
-// "" for the name's own).
-func (b *Bridge) For(address string) http.RoundTripper {
-	return roundTripper{b: b, address: address}
+// "" for the name's own), over HTTP/3 where http3 asks for it and UDP
+// gets through.
+func (b *Bridge) For(address string, http3 bool) http.RoundTripper {
+	return roundTripper{b: b, address: address, http3: http3}
 }
 
 type roundTripper struct {
 	b       *Bridge
 	address string
+	http3   bool
 }
 
 func (rt roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -93,7 +96,7 @@ func (rt roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.id = b.next
 	b.pending[c.id] = c
 	b.mu.Unlock()
-	if err := b.host.Request(c.id, req.Method, req.URL.String(), rt.address, headers.String(), body); err != nil {
+	if err := b.host.Request(c.id, req.Method, req.URL.String(), rt.address, headers.String(), body, rt.http3); err != nil {
 		c.end(err)
 		return nil, fmt.Errorf("hostweb: %w", err)
 	}

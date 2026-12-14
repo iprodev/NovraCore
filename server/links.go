@@ -340,6 +340,10 @@ func withForm(c config.Chain, form string) (config.Chain, error) {
 		so["fragment"] = true
 	case config.FormSNI:
 		so["fragment"] = tinyPieces
+	case config.FormH3:
+		// QUIC's ClientHello goes whole, in QUIC's own packets.
+		so["http3"] = true
+		delete(so, "fragment")
 	}
 	st, err := stage(so)
 	if err != nil {
@@ -447,6 +451,13 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 		}
 		for _, form := range forms {
 			fc, err := withForm(c, form)
+			if err != nil {
+				return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
+			}
+			chains = append(chains, fc)
+		}
+		if in.Type == InboundXHTTP && in.HTTP3 {
+			fc, err := withForm(c, config.FormH3)
 			if err != nil {
 				return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
 			}
