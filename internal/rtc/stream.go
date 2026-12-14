@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package rtc
+
+import (
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/pion/datachannel"
+)
+
+const (
+	// chunk is the most a message carries: what every browser takes.
+	chunk = 16 << 10
+	// buffered is how much may wait to go before a write waits;
+	// lowWater is where it goes on again.
+	buffered = 1 << 20
+	lowWater = 256 << 10
+)
+
+// Stream is a data channel as a stream: what is written goes in messages
+// of at most 16 KiB, and a write waits while much is waiting to go.
+type Stream struct {
+	dc            *datachannel.DataChannel
+	local, remote net.Addr
+	end           func()
+	rest          []byte
+	buf           []byte
+
+	mu   sync.Mutex
+	wd   time.Time
+	wake chan struct{} // closed when the buffer drains or the deadline moves
+	once sync.Once
+	done chan struct{}
+}
+
+// NewStream makes a stream of a data channel; end is called once when it
+// is closed.
+func NewStream(dc *datachannel.DataChannel, local, remote net.Addr, end func()) *Stream {
+	s := &Stream{dc: dc, local: local, remote: remote, end: end, buf: make([]byte, 64<<10),
+		wake: make(chan struct{}), done: make(chan struct{})}
+	dc.SetBufferedAmountLowThreshold(lowWater)
+	dc.OnBufferedAmountLow(s.poke)
+	return s
+}
+
+func (s *Stream) poke() {
+	s.mu.Lock()
+	close(s.wake)
+	s.wake = make(chan struct{})
+	s.mu.Unlock()
+}
+
+func (s *Stream) Read(p []byte) (int, error) {
+	for len(s.rest) == 0 {
+		n, _, err := s.dc.ReadDataChannel(s.buf)
+		if err != nil {
+			if err == io.EOF {
+				return 0, io.EOF
+			}
+			select {
+			case <-s.done:
+				return 0, net.ErrClosed
+			default:
+			}
+			return 0, err
+		}
+		s.rest = s.buf[:n]
+	}
+	n := copy(p, s.rest)
+	s.rest = s.rest[n:]
+	return n, nil
+}
+
+func (s *Stream) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		if err := s.room(); err != nil {
+			return written, err
+		}
+		n := min(len(p), chunk)
+		if _, err := s.dc.WriteDataChannel(p[:n], false); err != nil {
+			return written, err
+		}
+		written += n
+		p = p[n:]
+	}
+	return written, nil
+}
+
+// room waits until little waits to go, the deadline passes or the stream
+// is closed.
+func (s *Stream) room() error {
+	for {
+		s.mu.Lock()
+		wake, wd := s.wake, s.wd
+		s.mu.Unlock()
+		if s.dc.BufferedAmount() < buffered {
+			return nil
+		}
+		var timeout <-chan time.Time
+		var t *time.Timer
+		if !wd.IsZero() {
+			d := time.Until(wd)
+			if d <= 0 {
+				return os.ErrDeadlineExceeded
+			}
+			t = time.NewTimer(d)
+			timeout = t.C
+		}
+		var err error
+		select {
+		case <-wake:
+		case <-timeout:
+			err = os.ErrDeadlineExceeded
+		case <-s.done:
+			err = net.ErrClosed
+		}
+		if t != nil {
+			t.Stop()
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Stream) Close() error {
+	s.once.Do(func() {
+		close(s.done)
+		s.dc.Close()
+		if s.end != nil {
+			s.end()
+		}
+	})
+	return nil
+}
+
+func (s *Stream) LocalAddr() net.Addr  { return s.local }
+func (s *Stream) RemoteAddr() net.Addr { return s.remote }
+
+func (s *Stream) SetDeadline(t time.Time) error {
+	s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
+}
+
+func (s *Stream) SetReadDeadline(t time.Time) error { return s.dc.SetReadDeadline(t) }
+
+func (s *Stream) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.wd = t
+	close(s.wake)
+	s.wake = make(chan struct{})
+	s.mu.Unlock()
+	return nil
+}

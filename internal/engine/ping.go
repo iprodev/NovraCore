@@ -278,7 +278,7 @@ func (e *Engine) pingChain(ctx context.Context, c config.Chain, o PingOptions, r
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web()}, c)
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web(), RTC: e.rtc()}, c)
 	if err != nil {
 		r.took(start, err)
 		return
@@ -333,7 +333,7 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 	holds := make([][]string, len(p.Chains))
 	start := time.Now()
 	result := chain.Race(ctx, order, holds, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
-		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web()}, p.Chains[i])
+		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web(), RTC: e.rtc()}, p.Chains[i])
 	})
 	if result.Chain == nil {
 		err := ctx.Err()

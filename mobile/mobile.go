@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/hostrtc"
 	"github.com/iprodev/novracore/internal/hostweb"
 	"github.com/iprodev/novracore/internal/platform"
 	"github.com/iprodev/novracore/internal/redact"
@@ -94,6 +96,21 @@ type Web interface {
 	Cancel(id int64)
 }
 
+// RTC is a WebRTC of the app's own, a browser's: a WebView that has
+// loaded RTCPage, on Android. The WebRTC ways open their data channels
+// with it (settings ways.browser), so that every packet is the browser's,
+// not an imitation of it. The app gives it with Service.SetRTC, hands the
+// page a port (by posting it "novra" with the port), and passes messages
+// on: what Post is given to the page's port, what the page posts to
+// Service.RTCTold.
+type RTC interface {
+	// Post posts a message to the page. It must not block.
+	Post(message string) error
+}
+
+// RTCPage is the page the app's WebView loads for RTC.
+func RTCPage() string { return hostrtc.Page() }
+
 // Service is a running engine with its store.
 type Service struct {
 	server *control.Server
@@ -101,6 +118,24 @@ type Service struct {
 	cancel context.CancelFunc
 	done   sync.WaitGroup
 	web    atomic.Pointer[hostweb.Bridge]
+	rtc    atomic.Pointer[hostrtc.Port]
+}
+
+// SetRTC gives the engine the app's WebRTC, for the ways built from now
+// on; nil takes it away.
+func (s *Service) SetRTC(rtc RTC) {
+	if rtc == nil {
+		s.rtc.Store(nil)
+		return
+	}
+	s.rtc.Store(hostrtc.NewPort(rtc.Post))
+}
+
+// RTCTold takes a message the RTC page posted.
+func (s *Service) RTCTold(message string) {
+	if p := s.rtc.Load(); p != nil {
+		p.Told(message)
+	}
 }
 
 // SetWeb gives the engine the app's web stack, for the ways built from
@@ -183,6 +218,12 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 		Web: func() func(address string, http3 bool) http.RoundTripper {
 			if b := s.web.Load(); b != nil {
 				return b.For
+			}
+			return nil
+		},
+		RTC: func() func(ctx context.Context, answer, servers string) (net.Conn, error) {
+			if p := s.rtc.Load(); p != nil {
+				return p.Bridge.Dial
 			}
 			return nil
 		},

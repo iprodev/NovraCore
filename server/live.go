@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/session"
 )
 
@@ -278,6 +279,18 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		x := newSSHInbound(in, key, cfg, s.handle, s.log.With("component", "ssh"))
 		s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(key.PublicKey()), "congestion", ccName(cc))
 		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
+	case InboundWebRTC:
+		rc, err := s.webrtcCertificate()
+		if err != nil {
+			return nil, nil, fmt.Errorf("the WebRTC certificate: %w", err)
+		}
+		pc, err := net.ListenPacket("udp", in.listen())
+		if err != nil {
+			return nil, nil, err
+		}
+		w := newWebRTCInbound(in, rc, cfg, s.handle, s.log.With("component", "webrtc"))
+		s.log.Info("serving WebRTC", "listen", pc.LocalAddr().String(), "fingerprint", rtc.Fingerprint(rc.Certificate[0]))
+		return func() error { return w.serve(ctx, pc) }, []io.Closer{pc}, nil
 	case InboundQUIC:
 		socks, err := listenQUIC(ctx, in)
 		if err != nil {

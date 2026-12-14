@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"sort"
@@ -55,6 +56,14 @@ type Env struct {
 	// http3, over HTTP/3 where UDP gets through, as the browser does with
 	// a site that offers it.
 	Web func(address string, http3 bool) http.RoundTripper
+	// RTC, if set, is the host's own WebRTC, a browser's (the Android
+	// app's WebView): it opens a data channel with a peer connection of
+	// its own, whose offer it answers with answer (an SDP answer; the
+	// host sets its mid to its offer's), through the relays servers
+	// names, if not empty (RTCIceServers as JSON, used alone). The stages
+	// that reach their server straight over WebRTC use it, so that every
+	// packet is the browser's.
+	RTC func(ctx context.Context, answer, servers string) (net.Conn, error)
 }
 
 // YoungFor is how long a stage's way to its server is young after it is

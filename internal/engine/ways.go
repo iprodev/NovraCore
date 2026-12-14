@@ -386,7 +386,7 @@ func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d tim
 	defer cancel()
 	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i]), Web: e.web()}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i]), Web: e.web(), RTC: e.rtc()}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err

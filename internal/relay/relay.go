@@ -242,7 +242,7 @@ type Report struct {
 // Try is one way a client tried.
 type Try struct {
 	// Way is its kind, as the server names its ways in: "tls",
-	// "reality", "xhttp", "cdn", "quic", "ssh" or "dns". Form is how a
+	// "reality", "xhttp", "cdn", "quic", "webrtc", "ssh" or "dns". Form is how a
 	// TLS ClientHello was sent ("whole", "pieces"), where the way says.
 	Way  string `json:"way"`
 	Form string `json:"form,omitempty"`

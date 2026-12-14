@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/iprodev/novracore/internal/rtc"
 )
 
 // Ways in are added, moved, turned on and off and taken away here: for
@@ -50,7 +52,11 @@ type WaySpec struct {
 }
 
 // WayTypes are the types of ways in, in the order they are offered.
-var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundSSH, InboundCDN, InboundDNS}
+var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundWebRTC, InboundSSH, InboundCDN, InboundDNS}
+
+// WebRTCPort is where a WebRTC way listens unless told: a media server's
+// (LiveKit's) one UDP port.
+const WebRTCPort = 7882
 
 // The ports each type of way is put on, if free, before one at random.
 var usualPorts = map[string][]int{
@@ -59,6 +65,8 @@ var usualPorts = map[string][]int{
 	InboundXHTTP:   {2053, 2083, 8443, 2096},
 	InboundQUIC:    {443, 8443, 2053},
 	InboundSSH:     {2222, 22222, 2022},
+	// Media servers' UDP ports: LiveKit's, Jitsi's, and of a range.
+	InboundWebRTC: {WebRTCPort, 10000, 50000},
 	// The ports a CDN such as Cloudflare speaks plain HTTP to.
 	InboundCDN: {80, 8080, 8880, 2052, 2082, 2086, 2095},
 }
@@ -311,6 +319,13 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 			user = "ubuntu"
 		}
 		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), User: user, Secret: randomHex(16)}
+	case InboundWebRTC:
+		p, err := pick("udp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		c := rtc.NewCredentials()
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), User: c.Ufrag, Secret: c.Pwd}
 	case InboundQUIC:
 		p, err := pick("udp")
 		if err != nil {
@@ -486,7 +501,10 @@ func (s *Server) wayView(f *File, i int) WayView {
 		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled,
 		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, HTTP3: in.HTTP3, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
-		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", SSHUser: in.User, Banner: in.Banner}
+		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
+	if in.Type == InboundSSH {
+		v.SSHUser = in.User
+	}
 	if in.hasCertificate() {
 		switch in.Certificate {
 		case "", CertSelf:
@@ -654,6 +672,9 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 		switch {
 		case in.Type == InboundSSH:
 			in.Secret = randomHex(16)
+		case in.Type == InboundWebRTC:
+			c := rtc.NewCredentials()
+			in.User, in.Secret = c.Ufrag, c.Pwd
 		case in.Obfs != "":
 			in.Obfs = randomHex(16)
 		}

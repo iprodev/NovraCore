@@ -1750,6 +1750,30 @@ pins or an authority as for TLS), stream-up to the server itself; the
 device's browser stack, where it has one, is asked for HTTP/3 and goes as
 the browser goes, over UDP where it gets through and over TCP where not.
 
+**WebRTC** (implemented, core v0.54.0). A `webrtc` way answers on one UDP
+port as a media server does (LiveKit's 7882 unless told): ICE-lite,
+DTLS, SCTP and data channels (pion's, as LiveKit's are), with no
+signaling. What a browser would learn from an offer and an answer, the
+link carries: the server's address, its ICE name and password (`ufrag`,
+`pwd`; the way's `user` and `secret`) and the SHA-256 of its DTLS
+certificate (`dtls`; `webrtc.pem` beside the configuration, made once).
+The server answers only checks signed with its password, from addresses
+it has not heard from too: a check without it, or DTLS from an address
+that has not passed one, gets nothing back. Each data channel carries a
+session, checked inside as on every way (`internal/rtc`). On a phone the
+channel is the browser's own: the app's WebView runs a page
+(`mobile.RTCPage`, `internal/hostrtc`) that opens a peer connection,
+answers its offer with an answer the engine writes (ice-lite, passive,
+one host candidate) and passes data over a port; every packet is
+Chrome's. Elsewhere the engine sets the channel up itself as Chrome 158
+does: its checks (their attributes and their pace, GOOG-NETWORK-INFO,
+nomination at once, a check every 2.6 s after), and its DTLS hello (its
+suites, its extensions in an order of each connection's own, a key share
+of X25519MLKEM768 and one of X25519, records marked DTLS 1.0, 1200-byte
+datagrams), though the handshake that follows is DTLS 1.2, as with any
+server that has no 1.3. `ways.browser: "off"` keeps WebRTC ways on the
+engine's own too.
+
 A typical ladder:
 
 1. WARP over WireGuard

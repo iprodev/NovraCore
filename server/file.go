@@ -25,6 +25,7 @@ import (
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -94,6 +95,7 @@ const (
 	InboundQUIC    = "quic"
 	InboundXHTTP   = "xhttp"
 	InboundSSH     = "ssh"
+	InboundWebRTC  = "webrtc"
 )
 
 // maxHopPorts bounds the ports a QUIC inbound hops over.
@@ -192,6 +194,12 @@ type Inbound struct {
 	// is what the server says it is (Ubuntu's OpenSSH if not given). Its
 	// host key, which links pin, is SSHHostKeyFile beside the file.
 	// Address is where clients connect (port: Listen's).
+	//
+	// For WebRTC, User and Secret are the server's ICE name and password
+	// (ice-ufrag, ice-pwd), which a browser learns from an answer and
+	// clients from the link; its DTLS certificate, whose fingerprint links
+	// carry, is WebRTCCertificateFile beside the file. Address is where
+	// clients send to (UDP; port: Listen's).
 	User   string `json:"user,omitempty"`
 	Secret string `json:"secret,omitempty"`
 	Banner string `json:"banner,omitempty"`
@@ -642,6 +650,8 @@ func (in Inbound) listen() string {
 		}
 	case InboundSSH:
 		return ":22"
+	case InboundWebRTC:
+		return ":" + strconv.Itoa(WebRTCPort)
 	}
 	return ":443"
 }
@@ -658,6 +668,8 @@ func (in Inbound) sockets() []string {
 	switch in.Type {
 	case InboundDNS:
 		return []string{"udp " + in.listen(), "tcp " + in.listen()}
+	case InboundWebRTC:
+		return []string{"udp " + in.listen()}
 	case InboundQUIC:
 		out := []string{"udp " + in.listen()}
 		host, _, _ := net.SplitHostPort(in.listen())
@@ -748,8 +760,11 @@ func (in Inbound) validate() error {
 	if in.Plain && in.HTTP3 {
 		return errors.New("http3 goes over QUIC, which has TLS; plain has none")
 	}
-	if in.Type != InboundSSH && (in.User != "" || in.Secret != "" || in.Banner != "") {
-		return errors.New("user, secret and banner are for SSH")
+	if in.Type != InboundSSH && in.Type != InboundWebRTC && (in.User != "" || in.Secret != "") {
+		return errors.New("user and secret are for SSH and WebRTC")
+	}
+	if in.Type != InboundSSH && in.Banner != "" {
+		return errors.New("banner is for SSH")
 	}
 	if in.Type != InboundQUIC && (in.Ports != "" || in.Obfs != "") {
 		return errors.New("ports and obfs are for QUIC")
@@ -960,8 +975,21 @@ func (in Inbound) validate() error {
 		if in.Banner != "" && (!strings.HasPrefix(in.Banner, "SSH-2.0-") || len(in.Banner) > 200 || strings.ContainsAny(in.Banner, "\r\n")) {
 			return errors.New("banner: what the server says it is, as SSH-2.0-OpenSSH_9.6")
 		}
+	case InboundWebRTC:
+		if in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Decoy != "" || in.Fingerprint != "" {
+			return errors.New("name, certificate, decoy and fingerprint are not for WebRTC")
+		}
+		if in.Address == "" {
+			return errors.New("needs the address clients send to")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		if err := (rtc.Credentials{Ufrag: in.User, Pwd: in.Secret}).Check(); err != nil {
+			return fmt.Errorf("user and secret: %v", err)
+		}
 	default:
-		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundDNS)
+		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundWebRTC, InboundDNS)
 	}
 	return nil
 }

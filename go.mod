@@ -4,6 +4,11 @@ go 1.26.2
 
 require (
 	github.com/flynn/noise v1.1.0
+	github.com/pion/datachannel v1.6.4
+	github.com/pion/dtls/v3 v3.1.16
+	github.com/pion/logging v0.2.4
+	github.com/pion/sctp v1.12.3
+	github.com/pion/stun/v3 v3.1.7
 	github.com/quic-go/qpack v0.6.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/refraction-networking/utls v1.8.2
@@ -25,8 +30,12 @@ require (
 	github.com/klauspost/compress v1.17.4 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/klauspost/reedsolomon v1.14.2 // indirect
+	github.com/pion/randutil v0.1.0 // indirect
+	github.com/pion/transport/v4 v4.1.0 // indirect
+	github.com/pion/transport/v5 v5.1.6 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/tjfoc/gmsm v1.4.1 // indirect
+	github.com/wlynxg/anet v0.0.5 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

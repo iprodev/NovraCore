@@ -16,6 +16,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/session"
 )
 
@@ -301,6 +302,20 @@ func sshChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, 
 	return directChain(exit, so, public, user)
 }
 
+// webrtcChain is the chain of a WebRTC way in, its DTLS certificate's
+// fingerprint named.
+func webrtcChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	if pin == nil {
+		return config.Chain{}, errors.New("the WebRTC certificate is not known")
+	}
+	so := map[string]any{"type": session.WebRTCName, "server": addr.String(), "ufrag": in.User, "pwd": in.Secret, "dtls": hex.EncodeToString(pin)}
+	return directChain(exit, so, public, user)
+}
+
 // quicChain is the chain of a QUIC way in.
 func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
 	addr, err := in.address()
@@ -437,6 +452,8 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 			c, err = xhttpChain(exit, in, pins[i], public, userKey)
 		case InboundSSH:
 			c, err = sshChain(exit, in, pins[i], public, userKey)
+		case InboundWebRTC:
+			c, err = webrtcChain(exit, in, pins[i], public, userKey)
 		case InboundQUIC:
 			c, err = quicChain(exit, in, pins[i], public, userKey)
 		case InboundDNS:
@@ -473,8 +490,9 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 	return p, p.Validate()
 }
 
-// pins are the pins of the certificates of the server's ways in, and of
-// the host key of its SSH ways, by the ways' places in f.
+// pins are the pins of the certificates of the server's ways in, of the
+// host key of its SSH ways and of its WebRTC certificate, by the ways'
+// places in f.
 func (s *Server) pins(f *File) map[int][]byte {
 	p := map[int][]byte{}
 	for i, in := range f.Inbounds {
@@ -483,6 +501,10 @@ func (s *Server) pins(f *File) map[int][]byte {
 		case in.Type == InboundSSH:
 			if key, err := s.sshHostKey(); err == nil {
 				p[i], _ = hex.DecodeString(session.SSHHostKeyPin(key.PublicKey()))
+			}
+		case in.Type == InboundWebRTC:
+			if c, err := s.webrtcCertificate(); err == nil {
+				p[i], _ = hex.DecodeString(rtc.Fingerprint(c.Certificate[0]))
 			}
 		case in.hasCertificate():
 			// A certificate an authority signed for the way is checked

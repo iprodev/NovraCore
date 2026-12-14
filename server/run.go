@@ -44,10 +44,12 @@ type Server struct {
 	book   *book
 
 	// The certificates of the ways in, by what they are made from, and
-	// the host key of the SSH ways: made or read when first needed.
-	certMu sync.Mutex
-	certs  map[string]*certificate
-	sshKey ssh.Signer
+	// the host key of the SSH ways and the WebRTC ways' certificate: made
+	// or read when first needed.
+	certMu  sync.Mutex
+	certs   map[string]*certificate
+	sshKey  ssh.Signer
+	rtcCert *tls.Certificate
 
 	// editing is held while the file is changed or read again, so that
 	// one change is made on the other and none is lost.

@@ -95,6 +95,10 @@ type Config struct {
 	// has one (transport.Env.Web), nil while not; the ways.browser
 	// setting can leave it unused.
 	Web func() func(address string, http3 bool) http.RoundTripper
+	// RTC, if set, returns the device's own WebRTC while the app has one
+	// (transport.Env.RTC), nil while not; the ways.browser setting can
+	// leave it unused too.
+	RTC func() func(ctx context.Context, answer, servers string) (net.Conn, error)
 }
 
 // web is the browser stack the chains are given, while the settings
@@ -104,6 +108,15 @@ func (e *Engine) web() func(address string, http3 bool) http.RoundTripper {
 		return nil
 	}
 	return e.cfg.Web()
+}
+
+// rtc is the device's WebRTC the chains are given, while the settings
+// last given let the browser be used (ApplyBrowser).
+func (e *Engine) rtc() func(ctx context.Context, answer, servers string) (net.Conn, error) {
+	if e.cfg.RTC == nil || e.browserOff.Load() {
+		return nil
+	}
+	return e.cfg.RTC()
 }
 
 // ApplyBrowser takes whether the ways may use the device's browser stack
@@ -1008,7 +1021,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web()}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web(), RTC: e.rtc()}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
