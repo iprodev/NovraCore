@@ -49,9 +49,17 @@ func padded(batch []byte) []byte {
 	return batch
 }
 
-// tlsHello says whether p starts with a TLS record of a ClientHello or a
-// ServerHello: a connection carried by the session begins its handshake.
+// tlsHello says whether p begins with a TLS ClientHello or ServerHello
+// record: as a stream carries it, or in the relay's frame (a length of two
+// bytes before it), as a connection through a Novra server goes.
 func tlsHello(p []byte) bool {
+	if len(p) >= 8 && int(p[0])<<8|int(p[1]) >= 6 && helloRecord(p[2:]) {
+		return true
+	}
+	return helloRecord(p)
+}
+
+func helloRecord(p []byte) bool {
 	return len(p) >= 6 && p[0] == 0x16 && p[1] == 3 && p[2] <= 4 && (p[5] == 1 || p[5] == 2)
 }
 

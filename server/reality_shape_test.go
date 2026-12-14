@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -430,54 +431,93 @@ func TestHandshakesInsideArePadded(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := site.Client().Transport.(*http.Transport).Clone()
+	hello := make(chan int, 3)
 	tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		a, err := transport.ParseAddress(addr)
 		if err != nil {
 			return nil, err
 		}
-		return d.DialStream(ctx, a)
+		c, err := d.DialStream(ctx, a)
+		if err != nil {
+			return nil, err
+		}
+		return &firstWrite{Conn: c, n: hello}, nil
 	}
 	tr.DisableKeepAlives = true
-	resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: tr}).Get(site.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if string(got) != "inside" {
-		t.Fatalf("fetched %q", got)
-	}
-	after := rec.seen()[0]
-	up := after.up[len(before.up):]
-	down := after.down[len(before.down):]
-	var ups, downs []int
-	for _, r := range up {
-		if r.typ == 23 {
-			ups = append(ups, r.size)
+	client := &http.Client{Timeout: 30 * time.Second, Transport: tr}
+	// Three connections, one after the other: a padded record has a size
+	// drawn at random, which may now and then be any one size, the
+	// unpadded ClientHello's too, but not three times.
+	unpadded := 0
+	for i := range 3 {
+		resp, err := client.Get(site.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(got) != "inside" {
+			t.Fatalf("fetched %q", got)
+		}
+		after := rec.seen()[0]
+		up := after.up[len(before.up):]
+		down := after.down[len(before.down):]
+		before = after
+		var ups, downs []int
+		for _, r := range up {
+			if r.typ == 23 {
+				ups = append(ups, r.size)
+			}
+		}
+		for _, r := range down {
+			if r.typ == 23 {
+				downs = append(downs, r.size)
+			}
+		}
+		h := <-hello
+		t.Logf("a TLS connection inside: up %v, down %v; its ClientHello %d bytes", ups, downs, h)
+		// The ClientHello sealed but not padded: the relay's frame, the
+		// session's and the stream's, Noise's and TLS's, 56 bytes.
+		if slices.Contains(ups, h+56) {
+			unpadded++
+		}
+		if i > 0 {
+			continue
+		}
+		small := 0
+		for _, s := range ups[:min(len(ups), 4)] {
+			if s < 900 {
+				small++
+			}
+		}
+		// One small write may go before the hello: an ack of the
+		// relay's answer, once the way's first writes are behind it.
+		if len(ups) == 0 || small > 1 {
+			t.Errorf("the client's first writes of a handshake inside went unpadded: %v", ups)
+		}
+		small = 0
+		for _, s := range downs[:min(len(downs), 3)] {
+			if s < 900 {
+				small++
+			}
+		}
+		if len(downs) == 0 || small > 0 {
+			t.Errorf("the server's first writes of a handshake inside went unpadded: %v", downs)
 		}
 	}
-	for _, r := range down {
-		if r.typ == 23 {
-			downs = append(downs, r.size)
-		}
+	if unpadded == 3 {
+		t.Error("the ClientHello inside went at its own size")
 	}
-	t.Logf("a TLS connection inside: up %v, down %v", ups, downs)
-	small := 0
-	for _, s := range ups[:min(len(ups), 4)] {
-		if s < 900 {
-			small++
-		}
-	}
-	if len(ups) == 0 || small > 0 {
-		t.Errorf("the client's first writes of a handshake inside went unpadded: %v", ups)
-	}
-	small = 0
-	for _, s := range downs[:min(len(downs), 3)] {
-		if s < 900 {
-			small++
-		}
-	}
-	if len(downs) == 0 || small > 0 {
-		t.Errorf("the server's first writes of a handshake inside went unpadded: %v", downs)
-	}
+}
+
+// firstWrite tells the size of a connection's first write.
+type firstWrite struct {
+	net.Conn
+	n    chan int
+	once sync.Once
+}
+
+func (c *firstWrite) Write(p []byte) (int, error) {
+	c.once.Do(func() { c.n <- len(p) })
+	return c.Conn.Write(p)
 }
