@@ -96,20 +96,20 @@ type Web interface {
 	Cancel(id int64)
 }
 
-// RTC is a WebRTC of the app's own, a browser's: a WebView that has
-// loaded RTCPage, on Android. The WebRTC ways open their data channels
+// WebRTC is a WebRTC of the app's own, a browser's: a WebView that has
+// loaded WebRTCPage, on Android. The WebRTC ways open their data channels
 // with it (settings ways.browser), so that every packet is the browser's,
-// not an imitation of it. The app gives it with Service.SetRTC, hands the
-// page a port (by posting it "novra" with the port), and passes messages
-// on: what Post is given to the page's port, what the page posts to
-// Service.RTCTold.
-type RTC interface {
+// not an imitation of it. The app hands the page a port (by posting it
+// "novra" with the port), gives it with Service.SetWebRTC, and passes
+// messages on: what Post is given to the page's port, what the page
+// posts to Service.WebRTCTold.
+type WebRTC interface {
 	// Post posts a message to the page. It must not block.
 	Post(message string) error
 }
 
-// RTCPage is the page the app's WebView loads for RTC.
-func RTCPage() string { return hostrtc.Page() }
+// WebRTCPage is the page the app's WebView loads for WebRTC.
+func WebRTCPage() string { return hostrtc.Page() }
 
 // Service is a running engine with its store.
 type Service struct {
@@ -121,9 +121,9 @@ type Service struct {
 	rtc    atomic.Pointer[hostrtc.Port]
 }
 
-// SetRTC gives the engine the app's WebRTC, for the ways built from now
-// on; nil takes it away.
-func (s *Service) SetRTC(rtc RTC) {
+// SetWebRTC gives the engine the app's WebRTC, for the ways built from
+// now on; nil takes it away.
+func (s *Service) SetWebRTC(rtc WebRTC) {
 	if rtc == nil {
 		s.rtc.Store(nil)
 		return
@@ -131,8 +131,8 @@ func (s *Service) SetRTC(rtc RTC) {
 	s.rtc.Store(hostrtc.NewPort(rtc.Post))
 }
 
-// RTCTold takes a message the RTC page posted.
-func (s *Service) RTCTold(message string) {
+// WebRTCTold takes a message the WebRTC page posted.
+func (s *Service) WebRTCTold(message string) {
 	if p := s.rtc.Load(); p != nil {
 		p.Told(message)
 	}

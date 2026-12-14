@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -49,12 +50,13 @@ type webrtcOptions struct {
 // WebRTC is the client side of the session over WebRTC.
 type WebRTC struct {
 	tunnel
-	below  transport.Stage
-	server transport.Address
-	peer   rtc.Peer
-	host   func(ctx context.Context, answer, servers string) (net.Conn, error)
-	keys   keys
-	logger *slog.Logger
+	below    transport.Stage
+	server   transport.Address
+	peer     rtc.Peer
+	host     func(ctx context.Context, answer, servers string) (net.Conn, error)
+	hostOnce sync.Once
+	keys     keys
+	logger   *slog.Logger
 }
 
 func newWebRTC(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -107,6 +109,7 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 	}
 	var conn net.Conn
 	if s.host != nil {
+		s.hostOnce.Do(func() { s.logger.Info("the device's own WebRTC opens the data channels") })
 		ip, err := resolveOne(ctx, s.server)
 		if err != nil {
 			return nil, err

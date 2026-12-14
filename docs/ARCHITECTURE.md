@@ -1762,7 +1762,7 @@ it has not heard from too: a check without it, or DTLS from an address
 that has not passed one, gets nothing back. Each data channel carries a
 session, checked inside as on every way (`internal/rtc`). On a phone the
 channel is the browser's own: the app's WebView runs a page
-(`mobile.RTCPage`, `internal/hostrtc`) that opens a peer connection,
+(`mobile.WebRTCPage`, `internal/hostrtc`) that opens a peer connection,
 answers its offer with an answer the engine writes (ice-lite, passive,
 one host candidate) and passes data over a port; every packet is
 Chrome's. Elsewhere the engine sets the channel up itself as Chrome 158
