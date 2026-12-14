@@ -102,3 +102,10 @@ func (w *webrtcInbound) channel(ctx context.Context, c net.Conn) {
 	c.SetDeadline(time.Time{})
 	session.Run(ctx, secured, w.session, w.handle)
 }
+
+// NewWebRTCCredentials makes a WebRTC way's ICE name and password (its
+// user and secret), as a browser makes its own.
+func NewWebRTCCredentials() (user, secret string) {
+	c := rtc.NewCredentials()
+	return c.Ufrag, c.Pwd
+}

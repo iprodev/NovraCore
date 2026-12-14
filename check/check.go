@@ -22,6 +22,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -29,8 +30,8 @@ import (
 type Way struct {
 	// Index is the way's place among the link's chains.
 	Index int `json:"index"`
-	// Kind is the way's session (tls, reality, cdn, xhttp, quic, ssh,
-	// dns), and Form, for ways over TLS, the form of the handshake.
+	// Kind is the way's session (tls, reality, cdn, xhttp, quic, webrtc,
+	// ssh, dns), and Form, for ways over TLS, the form of the handshake.
 	Kind string `json:"kind"`
 	Form string `json:"form,omitempty"`
 	// Stages is the chain, as the engine writes it.
@@ -204,7 +205,7 @@ func reasonOf(err error) string {
 		return "reset"
 	case errors.As(err, &dnsErr):
 		return "name"
-	case errors.As(err, &certErr), errors.As(err, &unknown), errors.As(err, &hostErr), strings.Contains(err.Error(), "tls:"):
+	case errors.As(err, &certErr), errors.As(err, &unknown), errors.As(err, &hostErr), errors.Is(err, rtc.ErrNotTheServer), strings.Contains(err.Error(), "tls:"):
 		return "tls"
 	case errors.Is(err, net.ErrClosed), strings.Contains(err.Error(), "EOF"):
 		return "closed"
