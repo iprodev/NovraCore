@@ -109,6 +109,10 @@ type XHTTP struct {
 	fragment *tlsfrag.Fragment
 	keys     keys
 	logger   *slog.Logger
+	// web is the host's web stack (transport.Env.Web); direct, that the
+	// way reaches its server straight.
+	web    func(address string) http.RoundTripper
+	direct bool
 }
 
 func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -185,7 +189,8 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		}
 		tlsOpts.Roots = roots
 	}
-	s := &XHTTP{below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks}
+	s := &XHTTP{below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks,
+		web: env.Web, direct: below.Name() == carrier.DirectName}
 	switch {
 	case opts.Plain:
 		// The server is known by its key; the requests name it as a
@@ -256,10 +261,43 @@ func (s *XHTTP) connect(ctx context.Context, protocols []string) (net.Conn, stri
 	return conn, proto, nil
 }
 
+// usesWeb says whether the host's web stack makes the way's requests: a
+// browser's, where the server is reached straight, needs no pin or
+// authority of the link's own (a browser trusts its certificate, or it
+// is plain HTTP), and its hello is sent whole.
+func (s *XHTTP) usesWeb() bool {
+	return s.web != nil && s.direct && len(s.tls.Pins) == 0 && s.tls.Roots == nil && s.fragment == nil
+}
+
+// webHost is the requests' host with the host's web stack: the port
+// in the address when it is not the scheme's own, as a browser has it.
+func (s *XHTTP) webHost() string {
+	host := s.host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+	}
+	usual := uint16(443)
+	if s.plain {
+		usual = 80
+	}
+	if s.server.Port() != usual {
+		host += ":" + strconv.Itoa(int(s.server.Port()))
+	}
+	return host
+}
+
 // roundTripper is how one leg's requests go: over the one HTTP/2
 // connection it opened, or over HTTP/1.1 connections, the first of which
-// is the one it opened.
+// is the one it opened; or by the host's web stack, which makes its own.
 func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func(), error) {
+	if s.usesWeb() {
+		// Packet-up: a body that is sent as it is written is not a
+		// browser's.
+		return s.web(s.server.String()), false, func() {}, nil
+	}
 	conn, proto, err := s.connect(ctx, []string{"h2", "http/1.1"})
 	if err != nil {
 		return nil, false, nil, err
@@ -322,9 +360,14 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 	}
 	id := make([]byte, 16)
 	rand.Read(id)
+	host := s.host
+	web := s.usesWeb()
+	if web {
+		host = s.webHost()
+	}
 	c := &xhttpClient{
-		s: s, rt: rt, closeRT: closeRT, base: s.scheme() + s.host + s.path + "/" + hex.EncodeToString(id),
-		conn: newXHTTPConn(nil, nil),
+		s: s, rt: rt, closeRT: closeRT, base: s.scheme() + host + s.path + "/" + hex.EncodeToString(id),
+		conn: newXHTTPConn(nil, nil), web: web,
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.conn.closeFn = c.close
@@ -412,12 +455,18 @@ type xhttpClient struct {
 	// ctx ends when the leg does, and with it every request.
 	ctx    context.Context
 	cancel context.CancelFunc
+	// web: the host's web stack makes the requests, with its own
+	// User-Agent and Host.
+	web bool
 }
 
 func (c *xhttpClient) header(req *http.Request) {
-	req.Header.Set("User-Agent", cdnUserAgent)
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Cache-Control", "no-cache")
+	if c.web {
+		return
+	}
+	req.Header.Set("User-Agent", cdnUserAgent)
 	req.Host = c.s.host
 }
 

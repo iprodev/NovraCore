@@ -565,6 +565,8 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 			// The resolvers left out and the user's own are taken
 			// at once by the chains over DNS that are connected.
 			s.Engine.ApplyDNSTunnel(p.Settings.DNSTunnel)
+			// The browser's stack, for the ways built from now on.
+			s.Engine.ApplyBrowser(p.Settings.Ways)
 			// And the log is kept at the level asked for from now on.
 			s.Engine.SetLogLevel(p.Settings.Log.Level)
 		}

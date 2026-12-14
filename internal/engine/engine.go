@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,25 @@ type Config struct {
 	// geosite.dat and geoip.dat that take the place of those that come
 	// with Novra, and the files rules name with ext:.
 	GeoDir string
+	// Web, if set, returns the device's own browser stack while the app
+	// has one (transport.Env.Web), nil while not; the ways.browser
+	// setting can leave it unused.
+	Web func() func(address string) http.RoundTripper
+}
+
+// web is the browser stack the chains are given, while the settings
+// last given let it be used (ApplyBrowser).
+func (e *Engine) web() func(address string) http.RoundTripper {
+	if e.cfg.Web == nil || e.browserOff.Load() {
+		return nil
+	}
+	return e.cfg.Web()
+}
+
+// ApplyBrowser takes whether the ways may use the device's browser stack
+// (ways.browser): for the chains built from now on.
+func (e *Engine) ApplyBrowser(w config.WaysSettings) {
+	e.browserOff.Store(w.Browser == config.BrowserOff)
 }
 
 // ConnectOptions say how a connection is made.
@@ -199,7 +219,10 @@ type accounter interface {
 type Engine struct {
 	cfg Config
 	log *slog.Logger
-	hub *hub
+	// browserOff: the settings last given keep the ways off the device's
+	// browser stack (ApplyBrowser).
+	browserOff atomic.Bool
+	hub        *hub
 	// steady is what is known of the ways that hold, by network.
 	steady steady
 	// logLevel is the least a line must weigh to reach the app, and
@@ -338,6 +361,7 @@ var ErrStopped = errors.New("engine: not running")
 // not, for instance because it is connected already. How connecting went
 // is told by Status and to subscribers.
 func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Settings, o ConnectOptions) error {
+	e.ApplyBrowser(s.Ways)
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -984,7 +1008,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount()}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web()}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)

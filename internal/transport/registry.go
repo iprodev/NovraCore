@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"sort"
 	"sync"
@@ -46,6 +47,12 @@ type Env struct {
 	// engine to tell ways that hold from those a network lets be made
 	// and then stops.
 	Ways func(WayNews)
+	// Web, if set, is a web stack of the host's own, a browser's
+	// (Chrome's, in the Android app): the stages whose server needs no
+	// pin, reached straight, make their HTTP requests with it, connecting
+	// to address (host:port) instead of where the requests' name resolves
+	// to, so that what goes on the wire is the browser's in every byte.
+	Web func(address string) http.RoundTripper
 }
 
 // YoungFor is how long a stage's way to its server is young after it is

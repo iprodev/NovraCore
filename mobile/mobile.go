@@ -18,17 +18,20 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/control"
 	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/hostweb"
 	"github.com/iprodev/novracore/internal/platform"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/session"
@@ -72,12 +75,66 @@ const (
 	tunResolver = "198.18.110.2"
 )
 
+// Web is a web stack of the app's own, a browser's: Chrome's network
+// stack (Cronet), on Android. The XHTTP ways whose server needs no pin
+// make their requests with it (settings ways.browser), so that what goes
+// on the wire is the browser's in every byte, not an imitation of it.
+// The app gives it with Service.SetWeb, and tells what comes back with
+// Service.WebResponse, WebData and WebEnd.
+type Web interface {
+	// Request starts a request, named id in what follows: method, the
+	// whole url, its headers as lines "Name: value", and its body (empty
+	// for none). Address, if not empty, is where to connect, host:port,
+	// in place of where the url's name resolves to; the certificate is
+	// still checked for the url's name, or its address. It must not
+	// block.
+	Request(id int64, method, url, address, headers string, body []byte) error
+	// Cancel stops a request that has not ended.
+	Cancel(id int64)
+}
+
 // Service is a running engine with its store.
 type Service struct {
 	server *control.Server
 	engine *engine.Engine
 	cancel context.CancelFunc
 	done   sync.WaitGroup
+	web    atomic.Pointer[hostweb.Bridge]
+}
+
+// SetWeb gives the engine the app's web stack, for the ways built from
+// now on; nil takes it away.
+func (s *Service) SetWeb(web Web) {
+	if web == nil {
+		s.web.Store(nil)
+		return
+	}
+	s.web.Store(hostweb.New(web))
+}
+
+// WebResponse tells the answer to request id: its status, and its
+// headers as lines "Name: value".
+func (s *Service) WebResponse(id int64, status int, headers string) {
+	if b := s.web.Load(); b != nil {
+		b.Response(id, status, headers)
+	}
+}
+
+// WebData gives what came of request id's body. It returns once the
+// engine has taken it: the app reads on then, so a body comes no faster
+// than it is used.
+func (s *Service) WebData(id int64, data []byte) {
+	if b := s.web.Load(); b != nil {
+		b.Data(id, data)
+	}
+}
+
+// WebEnd tells that request id ended: whole, if failure is empty, else
+// why not.
+func (s *Service) WebEnd(id int64, failure string) {
+	if b := s.web.Load(); b != nil {
+		b.End(id, failure)
+	}
 }
 
 // Version returns the version of the engine.
@@ -117,8 +174,15 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	} else {
 		log.Warn("the device's name could not be kept: one is made for this run", "err", err)
 	}
+	s := &Service{}
 	eng := engine.New(engine.Config{
 		Registry: registry, Logger: log, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo"),
+		Web: func() func(address string) http.RoundTripper {
+			if b := s.web.Load(); b != nil {
+				return b.For
+			}
+			return nil
+		},
 		Network: func() string {
 			if name := strings.TrimSpace(host.Network()); name != "" {
 				return name
@@ -160,12 +224,11 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	// The log is kept at the level the settings ask for.
 	if settings, err := st.Settings(); err == nil {
 		eng.SetLogLevel(settings.Log.Level)
+		eng.ApplyBrowser(settings.Ways)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Service{
-		server: &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log},
-		engine: eng, cancel: cancel,
-	}
+	s.server = &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log}
+	s.engine, s.cancel = eng, cancel
 	events := eng.Subscribe()
 	s.done.Add(3)
 	go func() {

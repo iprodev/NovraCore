@@ -1723,6 +1723,21 @@ sends no name at all (a browser sends none to an address); its
 certificate is checked against the address, and its chains have no
 `sni` form, there being no name to cut the hello around.
 
+**A browser's own stack** (implemented, core v0.52.0). uTLS imitates a
+browser's ClientHello; what follows (the HTTP/2 settings, the order of
+headers and frames, the window updates) is still Go's. Where the app has a
+browser's network stack of its own (Chrome's, as Cronet, in the Android
+app), an XHTTP way that needs nothing a browser would not do (no pin, no
+authority of the link's own, a hello sent whole, the server reached
+straight) makes its requests with it: `transport.Env.Web` turns the
+app's stack (`mobile.Web`: the app starts each request, and gives back the
+answer, its body as it is read, and its end) into an `http.RoundTripper`
+(`internal/hostweb`), and the way goes packet-up, as a page's requests do.
+The address in the link is where the app connects, the name still the one
+checked. A self-signed certificate cannot be trusted by such a stack, so
+pinned ways, and the forms that cut the hello, keep the engine's own.
+`settings.ways.browser: "off"` keeps every way on the engine's own.
+
 A typical ladder:
 
 1. WARP over WireGuard

@@ -163,7 +163,17 @@ type WaysSettings struct {
 	// move, a new stream going on the least busy (transport.Env.Lanes):
 	// 1 to MaxLanes; 0 is DefaultLanes.
 	Lanes int `json:"lanes,omitempty"`
+	// Browser: "" (the default), the XHTTP ways whose server needs no pin
+	// make their requests with the device's own browser stack where the
+	// app has one (transport.Env.Web: Chrome's, on Android), so that what
+	// they send is a browser's in every byte; "off", always the engine's
+	// own.
+	Browser string `json:"browser,omitempty"`
 }
+
+// BrowserOff is WaysSettings.Browser for ways that never use the
+// device's browser stack.
+const BrowserOff = "off"
 
 // MaxLanes is the most ways.lanes may be; DefaultLanes, what 0 is.
 const (
@@ -463,6 +473,11 @@ func (s *Settings) Validate() error {
 	case "", RenewOff:
 	default:
 		return bad("ways.renew: %q: want \"\" (renewed now and then) or off", s.Ways.Renew)
+	}
+	switch s.Ways.Browser {
+	case "", BrowserOff:
+	default:
+		return bad("ways.browser: %q: want \"\" (the browser's stack where there is one) or off", s.Ways.Browser)
 	}
 	if n := s.Experimental.MASQUEConnections; n < 0 || n > MaxMASQUEConnections {
 		return bad("experimental.masque_connections: want 0 to %d", MaxMASQUEConnections)

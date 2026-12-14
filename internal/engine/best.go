@@ -271,7 +271,7 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	defer cancel()
 	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i])}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: at.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i]), Web: e.web()}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
@@ -300,7 +300,7 @@ func (e *Engine) measureWay(ctx context.Context, c config.Chain) (time.Duration,
 	ctx, cancel := context.WithTimeout(ctx, bestBuild)
 	defer cancel()
 	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log}, c)
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web()}, c)
 	if err != nil {
 		return 0, err
 	}
