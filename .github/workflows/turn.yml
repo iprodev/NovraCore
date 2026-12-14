@@ -1,0 +1,47 @@
+name: turn
+
+# The TURN client against a relay of the world's (Cloudflare's), by hand:
+# its URLs and short-lived credentials asked for just before, revoked just
+# after. Each URL is tried, a resolver asked through it, and a WebRTC
+# channel opened through the first to a server on this runner.
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: The relay's TURN URLs, comma separated
+        required: true
+      username:
+        description: Short-lived credentials' username
+        required: true
+      credential:
+        description: Short-lived credentials' password
+        required: true
+      stun:
+        description: A STUN server, host:port, to learn where the runner is seen
+        default: stun.cloudflare.com:3478
+
+permissions:
+  contents: read
+
+jobs:
+  turn:
+    runs-on: ubuntu-latest
+    steps:
+      - name: the credentials kept out of the log
+        env:
+          USERNAME: ${{ inputs.username }}
+          CREDENTIAL: ${{ inputs.credential }}
+        run: |
+          echo "::add-mask::$USERNAME"
+          echo "::add-mask::$CREDENTIAL"
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: through the relay
+        env:
+          NOVRA_TURN_URLS: ${{ inputs.urls }}
+          NOVRA_TURN_USERNAME: ${{ inputs.username }}
+          NOVRA_TURN_CREDENTIAL: ${{ inputs.credential }}
+          NOVRA_STUN: ${{ inputs.stun }}
+        run: go test -count=1 -v -run 'TestARealRelay|TestAServerThroughARealRelay' ./internal/turnc
