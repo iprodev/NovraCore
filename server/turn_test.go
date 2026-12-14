@@ -5,8 +5,10 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/pion/turn/v4"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // A WebRTC way through relays: this server's own TURN way, the same
@@ -112,4 +115,34 @@ func TestWebRTCThroughRelays(t *testing.T) {
 		}
 	}
 	_ = io.Discard
+}
+
+// TestRelayAddressOf: a TURN way named by a name tells its relays at the
+// name's IPv4 address, whatever order the addresses come in.
+func TestRelayAddressOf(t *testing.T) {
+	both := func(string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("2001:db8::7"), net.ParseIP("192.0.2.7")}, nil
+	}
+	only6 := func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("2001:db8::7")}, nil }
+	none := func(string) ([]net.IP, error) { return nil, errors.New("no such name") }
+	for _, c := range []struct {
+		address string
+		lookup  func(string) ([]net.IP, error)
+		ip, on  string
+	}{
+		{"relay.example:3478", both, "192.0.2.7", "0.0.0.0"},
+		{"relay.example:3478", only6, "2001:db8::7", "::"},
+		{"relay.example:3478", none, "0.0.0.0", "0.0.0.0"},
+		{"198.51.100.4:3478", none, "198.51.100.4", "0.0.0.0"},
+		{"[2001:db8::9]:3478", both, "2001:db8::9", "::"},
+	} {
+		a, err := transport.ParseAddress(c.address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ip, on := relayAddressOf(a, c.lookup)
+		if ip.String() != c.ip || on != c.on {
+			t.Errorf("%s: %s on %s, want %s on %s", c.address, ip, on, c.ip, c.on)
+		}
+	}
 }

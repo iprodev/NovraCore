@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"sync"
@@ -42,6 +43,10 @@ const (
 
 // Bridge is a Host's data channels, as streams.
 type Bridge struct {
+	// Logger, if set, is told how the host's connections go (Note), at
+	// debug.
+	Logger *slog.Logger
+
 	host  Host
 	mu    sync.Mutex
 	next  int64
@@ -133,6 +138,13 @@ func (b *Bridge) Closed(id int64, failure string) {
 		err = errors.New(failure)
 	}
 	c.end(err)
+}
+
+// Note tells how id's connection goes, for the log.
+func (b *Bridge) Note(id int64, text string) {
+	if b.Logger != nil && text != "" {
+		b.Logger.Debug("the device's WebRTC", "channel", id, "says", text)
+	}
 }
 
 // Gone tells that the host's WebRTC is gone, and every channel with it:

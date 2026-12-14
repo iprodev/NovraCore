@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // TURNPort is where a TURN way listens unless told: TURN's own port.
@@ -293,6 +294,31 @@ func orderRelayURLs(urls []string) []string {
 		}
 	}
 	return out
+}
+
+// relayAddressOf is the address a TURN way's relays are told at, and the
+// address they listen on: the way's own address if it is one, else the
+// first IPv4 its name has, else its first IPv6. IPv4 first, whatever
+// order the name's addresses come in (IPv6 first on a machine that has
+// IPv6): WebRTC ways answer at an IPv4 address, and a browser pairs a
+// relay's address only with a server's of the same family. Told an IPv6
+// relay for an IPv4 server, it tries nothing and waits.
+func relayAddressOf(a transport.Address, lookup func(host string) ([]net.IP, error)) (net.IP, string) {
+	var ips []net.IP
+	if ip, ok := a.IP(); ok {
+		ips = []net.IP{ip.Unmap().AsSlice()}
+	} else if got, err := lookup(a.Host()); err == nil {
+		ips = got
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			return v4, "0.0.0.0"
+		}
+	}
+	if len(ips) > 0 {
+		return ips[0], "::"
+	}
+	return net.IPv4zero, "0.0.0.0"
 }
 
 // peersOf are where a TURN way may relay to: this machine's own public

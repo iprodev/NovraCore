@@ -128,7 +128,11 @@ func (s *Service) SetWebRTC(rtc WebRTC) {
 		s.rtc.Store(nil)
 		return
 	}
-	s.rtc.Store(hostrtc.NewPort(rtc.Post))
+	p := hostrtc.NewPort(rtc.Post)
+	if s.engine != nil {
+		p.Bridge.Logger = s.engine.Logger().With("component", "webrtc")
+	}
+	s.rtc.Store(p)
 }
 
 // WebRTCGone tells that the WebRTC page is gone (its WebView's renderer

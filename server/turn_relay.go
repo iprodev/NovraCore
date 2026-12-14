@@ -26,12 +26,7 @@ func newTURNInbound(in Inbound, f *File, pc net.PacketConn, ln net.Listener, log
 	if err != nil {
 		return nil, err
 	}
-	relayIP := net.IPv4zero
-	if ip, ok := a.IP(); ok {
-		relayIP = ip.AsSlice()
-	} else if ips, err := net.LookupIP(a.Host()); err == nil && len(ips) > 0 {
-		relayIP = ips[0]
-	}
+	relayIP, relayOn := relayAddressOf(a, net.LookupIP)
 	allowed := peersOf(in, f)
 	permit := func(_ net.Addr, peer net.IP) bool {
 		ip, ok := netip.AddrFromSlice(peer)
@@ -50,9 +45,9 @@ func newTURNInbound(in Inbound, f *File, pc net.PacketConn, ln net.Listener, log
 	gen := func() turn.RelayAddressGenerator {
 		first, last, _ := parseRelayPorts(in.Ports)
 		if first != 0 {
-			return &turn.RelayAddressGeneratorPortRange{RelayAddress: relayIP, Address: "0.0.0.0", MinPort: first, MaxPort: last}
+			return &turn.RelayAddressGeneratorPortRange{RelayAddress: relayIP, Address: relayOn, MinPort: first, MaxPort: last}
 		}
-		return &turn.RelayAddressGeneratorStatic{RelayAddress: relayIP, Address: "0.0.0.0"}
+		return &turn.RelayAddressGeneratorStatic{RelayAddress: relayIP, Address: relayOn}
 	}
 	lf := logging.NewDefaultLoggerFactory()
 	lf.DefaultLogLevel = logging.LogLevelDisabled

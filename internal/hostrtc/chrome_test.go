@@ -14,9 +14,12 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pion/turn/v4"
 
 	"github.com/iprodev/novracore/internal/rtc"
 )
@@ -53,35 +56,15 @@ func chromePath(t *testing.T) string {
 	return ""
 }
 
-// TestThePageInChrome runs the page the app's WebView loads in Chrome: a
-// stream through it goes to a server and back.
-func TestThePageInChrome(t *testing.T) {
+// pageInChrome runs the page the app's WebView loads in Chrome, as in the
+// app: what the app would post to its port goes as server-sent events,
+// and what the page posts comes back as POSTs. It returns the app's side.
+func pageInChrome(t *testing.T) *Port {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("starts Chrome")
 	}
 	chrome := chromePath(t)
-	cert, err := rtc.NewCertificate(time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fp, _ := rtc.ParseFingerprint(rtc.Fingerprint(cert.Certificate[0]))
-	creds := rtc.NewCredentials()
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	srv := &rtc.Server{Credentials: creds, Certificate: cert, Handle: func(_ context.Context, c net.Conn) {
-		defer c.Close()
-		io.Copy(c, c)
-	}}
-	go srv.Serve(ctx, pc)
-
-	// The page is in Chrome, as in the app's WebView: what the app would
-	// post to its port goes as server-sent events, and what it posts comes
-	// back as POSTs.
 	out := make(chan string, 1024)
 	host := NewPort(func(m string) error {
 		out <- m
@@ -117,7 +100,7 @@ func TestThePageInChrome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	go http.Serve(ln, mux)
 	// Chrome may still be writing its profile as it is stopped: removed
 	// after, as far as it can be.
@@ -125,21 +108,54 @@ func TestThePageInChrome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
 	cmd := exec.Command(chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
 		"--allow-loopback-in-peer-connection", "--user-data-dir="+dir, fmt.Sprintf("http://%s/", ln.Addr()))
 	cmd.Env = append(os.Environ(), "NO_PROXY=*", "no_proxy=*")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		cmd.Process.Kill()
 		cmd.Wait()
-	}()
+		os.RemoveAll(dir)
+	})
+	return host
+}
+
+// echoServer is a WebRTC server on 127.0.0.1 that echoes, and its answer.
+func echoServer(t *testing.T) string {
+	t.Helper()
+	cert, err := rtc.NewCertificate(time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, _ := rtc.ParseFingerprint(rtc.Fingerprint(cert.Certificate[0]))
+	creds := rtc.NewCredentials()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		pc.Close()
+	})
+	srv := &rtc.Server{Credentials: creds, Certificate: cert, Handle: func(_ context.Context, c net.Conn) {
+		defer c.Close()
+		io.Copy(c, c)
+	}}
+	go srv.Serve(ctx, pc)
+	return rtc.Answer(creds, fp, netip.MustParseAddrPort(pc.LocalAddr().String()), "")
+}
+
+// TestThePageInChrome runs the page the app's WebView loads in Chrome: a
+// stream through it goes to a server and back.
+func TestThePageInChrome(t *testing.T) {
+	host := pageInChrome(t)
+	answer := echoServer(t)
 
 	dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer dcancel()
-	answer := rtc.Answer(creds, fp, netip.MustParseAddrPort(pc.LocalAddr().String()), "")
 	c, err := host.Bridge.Dial(dctx, answer, "")
 	if err != nil {
 		t.Fatal(err)
@@ -163,5 +179,93 @@ func TestThePageInChrome(t *testing.T) {
 	host.Bridge.Gone("gone")
 	if _, err := c.Read(make([]byte, 1)); err == nil {
 		t.Error("a channel was read from after the page was gone")
+	}
+}
+
+// relayOn is a TURN relay on 127.0.0.1 that tells its relays at told, and
+// RTCIceServers for it, with the right credentials or not.
+func relayOn(t *testing.T, told net.IP, right bool) string {
+	t.Helper()
+	raw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := turn.NewServer(turn.ServerConfig{
+		Realm:       "novra",
+		AuthHandler: turn.LongTermTURNRESTAuthHandler("a-shared-secret", nil),
+		PacketConnConfigs: []turn.PacketConnConfig{{
+			PacketConn:            raw,
+			RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{RelayAddress: told, Address: "127.0.0.1"},
+			PermissionHandler:     func(_ net.Addr, peer net.IP) bool { return peer.IsLoopback() },
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	user, pass, err := turn.GenerateLongTermTURNRESTCredentials("a-shared-secret", "novra", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !right {
+		pass = "not-the-credential"
+	}
+	b, _ := json.Marshal([]map[string]any{{"urls": []string{fmt.Sprintf("turn:%s?transport=udp", raw.LocalAddr())}, "username": user, "credential": pass}})
+	return string(b)
+}
+
+// TestThePageThroughARelay: the page opens a channel through a relay; and
+// where it cannot, it says why within seconds, not when the engine gives
+// up: no relay gave an address (the relay refused the credentials), or no
+// pair of addresses could be tried (the relay told an IPv6 address, the
+// server is at an IPv4 one: ICE would wait for ever).
+func TestThePageThroughARelay(t *testing.T) {
+	host := pageInChrome(t)
+	for _, c := range []struct {
+		name    string
+		told    net.IP
+		right   bool
+		failure []string
+	}{
+		{"carries", net.IPv4(127, 0, 0, 1), true, nil},
+		{"refused", net.IPv4(127, 0, 0, 1), false, []string{"no relay gave an address", "answered 400"}},
+		{"another family", net.ParseIP("2001:db8::1"), true, []string{"no pair of addresses could be tried", "IPv6 2001:db8::1", "IPv4 127.0.0.1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			answer := echoServer(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			start := time.Now()
+			conn, err := host.Bridge.Dial(ctx, answer, relayOn(t, c.told, c.right))
+			took := time.Since(start)
+			if c.failure == nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				if _, err := conn.Write([]byte("through the relay")); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, 17)
+				if _, err := io.ReadFull(conn, got); err != nil || string(got) != "through the relay" {
+					t.Fatalf("%q, %v", got, err)
+				}
+				return
+			}
+			if err == nil {
+				conn.Close()
+				t.Fatal("a channel opened")
+			}
+			t.Logf("after %v: %v", took.Round(100*time.Millisecond), err)
+			for _, f := range c.failure {
+				if !strings.Contains(err.Error(), f) {
+					t.Errorf("the failure does not say %q", f)
+				}
+			}
+			if took > 20*time.Second {
+				t.Errorf("said after %v", took)
+			}
+		})
 	}
 }

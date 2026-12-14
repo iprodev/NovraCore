@@ -326,6 +326,10 @@ type event struct {
 }
 
 // New returns an engine. It does nothing until Run is called.
+// Logger is the engine's log: what is told to it reaches the log the
+// engine keeps, at the level set.
+func (e *Engine) Logger() *slog.Logger { return e.log }
+
 func New(cfg Config) *Engine {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)

@@ -48,6 +48,7 @@ func (p *Port) Told(message string) {
 		Seq     int64  `json:"seq"`
 		Data    string `json:"data"`
 		Failure string `json:"failure"`
+		Text    string `json:"text"`
 	}
 	if json.Unmarshal([]byte(message), &m) != nil {
 		return
@@ -63,5 +64,7 @@ func (p *Port) Told(message string) {
 		p.Bridge.Sent(m.ID, m.Seq)
 	case "closed":
 		p.Bridge.Closed(m.ID, m.Failure)
+	case "note":
+		p.Bridge.Note(m.ID, m.Text)
 	}
 }
