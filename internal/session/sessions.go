@@ -149,7 +149,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		// let go, so that the user has one session and not two.
 		sec.release()
 		s.d.setSplit(h.split)
-		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves})
+		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads})
 		if aerr != nil {
 			// This way is turned away; the session goes on over the
 			// ways it has.
@@ -189,7 +189,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	late.Stop()
 	s.d.onClosed = func() { ss.remove(s) }
 	ss.add(s)
-	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves})
+	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads})
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
@@ -208,7 +208,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		return
 	}
 	go func() {
-		serve(ctx, mux, rw, pass, log, handle)
+		serve(ctx, mux, rw, pass, log, s.d.watch, handle)
 		s.d.Close()
 		if pass != nil && pass.Done != nil {
 			pass.Done()

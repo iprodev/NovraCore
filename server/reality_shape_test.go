@@ -4,9 +4,11 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // tap passes connections to to, and keeps what came back from it.
@@ -373,5 +376,108 @@ func TestAWayStartsAsAWebPage(t *testing.T) {
 		if n > 64 && size < 16<<10 {
 			t.Errorf("%d records of %d bytes each, of 2 MB carried: all alike", n, size)
 		}
+	}
+}
+
+// The handshakes of what a session carries are padded: a TLS connection
+// made through the way to a site shows, in the first records after it
+// begins, writes of padded sizes, not its ClientHello's and Finished's
+// own; and the far end that does not take pad frames gets none.
+func TestHandshakesInsideArePadded(t *testing.T) {
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "inside") }))
+	site.StartTLS()
+	t.Cleanup(site.Close)
+	port := freePort(t, false)
+	ts := startServer(t, func(f *File) {
+		for i := range f.Inbounds {
+			if f.Inbounds[i].Type == InboundTLS {
+				f.Inbounds[i].Listen = fmt.Sprintf("127.0.0.1:%d", port)
+				f.Inbounds[i].Address = fmt.Sprintf("127.0.0.1:%d", port)
+				f.Inbounds[i].Forms = []string{"whole"}
+			}
+		}
+	})
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := config.DecodeLink(link)
+	var chain *config.Chain
+	for i, ch := range p.Chains {
+		if ch.Stages() == "relay > tls:whole > direct" {
+			chain = &p.Chains[i]
+		}
+	}
+	rec := newRecorder(t, fmt.Sprintf("127.0.0.1:%d", port))
+	ch, err := build(t, withOptions(t, *chain, func(o map[string]any) { o["server"] = rec.ln.Addr().String() }), 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	time.Sleep(1200 * time.Millisecond)
+	before := rec.seen()[0]
+	// The way's first writes, the hello's and the welcome's, are padded.
+	_, upFirst := appData(before.up, time.Second)
+	_, downFirst := appData(before.down, time.Second)
+	t.Logf("first second: up %v, down %v", upFirst, downFirst)
+	if len(upFirst) < 3 || upFirst[2] < 900 {
+		t.Errorf("the client's hello went unpadded: %v", upFirst)
+	}
+
+	// A TLS connection through the session.
+	d, err := ch.Dialer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := site.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		a, err := transport.ParseAddress(addr)
+		if err != nil {
+			return nil, err
+		}
+		return d.DialStream(ctx, a)
+	}
+	tr.DisableKeepAlives = true
+	resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: tr}).Get(site.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(got) != "inside" {
+		t.Fatalf("fetched %q", got)
+	}
+	after := rec.seen()[0]
+	up := after.up[len(before.up):]
+	down := after.down[len(before.down):]
+	var ups, downs []int
+	for _, r := range up {
+		if r.typ == 23 {
+			ups = append(ups, r.size)
+		}
+	}
+	for _, r := range down {
+		if r.typ == 23 {
+			downs = append(downs, r.size)
+		}
+	}
+	t.Logf("a TLS connection inside: up %v, down %v", ups, downs)
+	small := 0
+	for _, s := range ups[:min(len(ups), 4)] {
+		if s < 900 {
+			small++
+		}
+	}
+	if len(ups) == 0 || small > 0 {
+		t.Errorf("the client's first writes of a handshake inside went unpadded: %v", ups)
+	}
+	small = 0
+	for _, s := range downs[:min(len(downs), 3)] {
+		if s < 900 {
+			small++
+		}
+	}
+	if len(downs) == 0 || small > 0 {
+		t.Errorf("the server's first writes of a handshake inside went unpadded: %v", downs)
 	}
 }

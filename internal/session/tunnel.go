@@ -318,6 +318,9 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 		}
 		stream, err := cs.mux.OpenStream()
 		if err == nil {
+			if cs.d != nil {
+				return cs.d.watch(stream), nil
+			}
 			return stream, nil
 		}
 		t.discard(ln, cs)
@@ -651,7 +654,7 @@ func (t *tunnel) open(ln *lane, l *leg) (*clientSession, *way, error) {
 	d := newDurable(clientDurable, t.log)
 	d.split = t.split
 	cs := &clientSession{d: d, id: id}
-	own, err := d.attachWay(legConn{l}, 0, wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves})
+	own, err := d.attachWay(legConn{l}, 0, wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves, pads: l.pads})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -684,7 +687,7 @@ func (t *tunnel) join(ln *lane, cs *clientSession, l *leg) (*way, error) {
 		// The leg stays open: the server waits for a new hello on it.
 		return nil, errGone
 	}
-	return cs.d.attachWay(legConn{l}, peer, wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves})
+	return cs.d.attachWay(legConn{l}, peer, wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves, pads: l.pads})
 }
 
 // lost is what the tunnel does when its own way in a lane's cs, which

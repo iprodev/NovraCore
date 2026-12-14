@@ -78,6 +78,11 @@ const (
 	// answers, and the one that asked closes it (see the session
 	// package). A client renews its ways so, now and then.
 	Leave Features = 1 << 2
+	// Pad: with Ways, either end may put pad frames on its ways, which
+	// the far end reads and throws away: what the session's first
+	// writes, and the handshakes of the connections it carries, would
+	// show of their sizes is blurred (see the session package).
+	Pad Features = 1 << 3
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in

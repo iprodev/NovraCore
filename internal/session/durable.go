@@ -58,6 +58,7 @@ const (
 	frameHello   = 6 // the client's first on a way: helloSize bytes
 	frameWelcome = 7 // the server's answer: welcomeSize bytes
 	frameLeave   = 8 // the way is let go: an ack's 16 bytes (noise.Leave)
+	framePad     = 9 // nothing: bytes to be thrown away (noise.Pad)
 )
 
 const (
@@ -268,6 +269,11 @@ type durable struct {
 	cfg durableConfig
 	log *slog.Logger
 
+	// padLeft is how many writes, on whichever ways write next, are still
+	// to be padded since a connection the session carries began its TLS
+	// handshake (pad.go).
+	padLeft atomic.Int32
+
 	mu   sync.Mutex
 	cond *sync.Cond
 
@@ -339,6 +345,10 @@ type way struct {
 	// ping waits: 1 for none (pingJitter).
 	spread    float64
 	firstPing time.Time // not pinged before it (firstPing)
+	// pads: the far end takes pad frames (noise.Pad); padFirst is how
+	// many of the way's first writes are still to be padded.
+	pads      bool
+	padFirst  int
 	progress  time.Time // when what it carried last arrived, or it began to carry
 	arrived   time.Time // when what it carried last arrived
 	stalled   bool
@@ -575,6 +585,7 @@ type wayOptions struct {
 	onLost func(error)
 	last   bool
 	leaves bool
+	pads   bool
 }
 
 // attach is attachWay with the options of a way that cannot be let go.
@@ -602,7 +613,10 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, pads: o.pads, began: now, heard: now, progress: now}
+	if w.pads {
+		w.padFirst = padFirst
+	}
 	// Split between its ways, the session needs each way's round trip
 	// from the start, to share its bytes between them by it.
 	switch lo, hi := d.cfg.firstPing[0], d.cfg.firstPing[1]; {
@@ -1138,6 +1152,8 @@ func (d *durable) readLoop(w *way) {
 		case frameClose:
 			d.peerEnd = true
 			d.cond.Broadcast()
+		case framePad:
+			ok = w.pads
 		case frameWelcome:
 			// A new session's answer, which comes before its bytes.
 			ok = len(p) == welcomeSize && p[0] == welcomeNew
@@ -1204,6 +1220,14 @@ func (d *durable) writeLoop(w *way) {
 	flush := func() bool {
 		if len(batch) == 0 {
 			return true
+		}
+		if w.pads && (w.padFirst > 0 || d.padLeft.Load() > 0) {
+			if w.padFirst > 0 {
+				w.padFirst--
+			} else {
+				d.padLeft.Add(-1)
+			}
+			batch = padded(batch)
 		}
 		_, err := w.rw.Write(batch)
 		if err != nil {

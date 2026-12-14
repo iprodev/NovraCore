@@ -56,7 +56,7 @@ func parseKeys(server, user string) (keys, error) {
 // without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave, deviceName())
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad, deviceName())
 		if agreed&noise.Ways == 0 {
 			agreed = 0
 		}
@@ -104,12 +104,14 @@ type leg struct {
 	close  func()
 	resume bool // the server keeps sessions that can move
 	leaves bool // and lets their ways go when asked (noise.Leave)
+	pads   bool // and takes pad frames (noise.Pad)
 }
 
 // agreedOn sets what l's handshake agreed on, and returns l.
 func (l *leg) agreedOn(agreed noise.Features) *leg {
 	l.resume = agreed&noise.Ways != 0
 	l.leaves = l.resume && agreed&noise.Leave != 0
+	l.pads = l.resume && agreed&noise.Pad != 0
 	return l
 }
 
@@ -260,6 +262,7 @@ type Secured struct {
 	user   []byte
 	resume bool // the session can move
 	leaves bool // and its ways be let go (noise.Leave)
+	pads   bool // and its ways take pad frames (noise.Pad)
 	way    Way
 	done   sync.Once
 }
@@ -314,6 +317,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		if serverLeaves {
 			offer |= noise.Leave
 		}
+		offer |= noise.Pad
 	}
 	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
@@ -324,7 +328,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 	}
 	conn.Cork(corkFor)
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, way: way}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, way: way}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own
@@ -347,7 +351,7 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 	if err != nil {
 		return
 	}
-	serve(ctx, mux, rw, s.pass, cfg.logger(), handle)
+	serve(ctx, mux, rw, s.pass, cfg.logger(), nil, handle)
 }
 
 // attach tells pass of a way that carries its session, and returns what
@@ -377,7 +381,8 @@ func passed(rw io.ReadWriteCloser, pass *Pass) io.ReadWriteCloser {
 // serve hands the streams of mux to handle until the session ends, its
 // pass is cut or ctx is cancelled, and returns once every handler has
 // finished. under is what mux runs over, closed before it.
-func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, log *slog.Logger, handle func(context.Context, net.Conn)) {
+// wrap, if not nil, is put around each stream before handle has it.
+func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, log *slog.Logger, wrap func(net.Conn) net.Conn, handle func(context.Context, net.Conn)) {
 	shut := func() { closeMux(mux, under) }
 	defer shut()
 	if pass != nil {
@@ -414,6 +419,10 @@ func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, 
 		go func() {
 			defer wg.Done()
 			defer stream.Close()
+			if wrap != nil {
+				handle(ctx, wrap(stream))
+				return
+			}
 			handle(ctx, stream)
 		}()
 	}
