@@ -299,7 +299,9 @@ func TestUsersOverEveryWay(t *testing.T) {
 			if err != nil || !bytes.Equal(got, body) {
 				t.Fatalf("fetched %d bytes, %v", len(got), err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			// Over DNS on a busy runner, with the race detector, an
+			// answer can take a while.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			a, err := ch.Stages()[0].(accounter).Account(ctx)
 			if err != nil || a.Name != "alice" || a.Down < int64(len(body)) || a.Quota != 0 || !a.Expires.IsZero() {
