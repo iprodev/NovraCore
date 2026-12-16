@@ -1139,6 +1139,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// The ways over DNS are tried last, after the others, even
 		// those lost lately: they carry little.
 		// What the ways did here lately decides their order (fresh.go).
+		e.userOrdered(s.profile, network)
 		tries := config.DNSLast(s.profile.Chains, e.lastTheLost(s, e.orderFresh(s.profile.Chains, remembered, network, time.Now())))
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect

@@ -182,16 +182,37 @@ func (s *Store) PutProfile(p config.Profile, replace bool) error {
 		return err
 	}
 	if oldErr == nil && reordered(old.Chains, p.Chains) {
+		// The user's order is tried from now on: what connected before,
+		// and what the ways did before (engine.OrderMemory), do not
+		// stand before it.
 		m := s.readMemory()
-		if pm := m.Profiles[p.ID]; pm != nil {
-			pm.Last = ""
-			for _, r := range pm.Networks {
-				r.Chain = ""
+		pm := m.Profiles[p.ID]
+		if pm == nil {
+			if m.Profiles == nil {
+				m.Profiles = map[string]*profileMemory{}
 			}
-			return s.writeMemory(m)
+			pm = &profileMemory{}
+			m.Profiles[p.ID] = pm
 		}
+		pm.Last = ""
+		for _, r := range pm.Networks {
+			r.Chain = ""
+		}
+		pm.Ordered = time.Now().UTC()
+		return s.writeMemory(m)
 	}
 	return nil
+}
+
+// OrderedAt returns when the user last put a profile's ways in another
+// order, or the zero time.
+func (s *Store) OrderedAt(profile string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.readMemory().Profiles[profile]; p != nil {
+		return p.Ordered
+	}
+	return time.Time{}
 }
 
 // reordered reports whether two lists of chains hold the same chains in
@@ -397,6 +418,9 @@ type profileMemory struct {
 	// Pins are keys WARP's MASQUE endpoints present that the API named,
 	// in hex, the latest last.
 	Pins []string `json:"pins,omitempty"`
+	// Ordered is when the user last put the profile's ways in another
+	// order.
+	Ordered time.Time `json:"ordered,omitzero"`
 }
 
 // maxPins is how many keys of WARP's endpoints are kept for a profile.

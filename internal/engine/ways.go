@@ -338,6 +338,7 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 		used[kind(x.index)] = true
 	}
 	// In the order what the ways did here lately gives (fresh.go).
+	e.userOrdered(at.profile, network)
 	byFresh := e.orderFresh(at.profile.Chains, "", network, now)
 	var others []int
 	for _, i := range byFresh {

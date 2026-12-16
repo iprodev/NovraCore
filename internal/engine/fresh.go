@@ -78,6 +78,37 @@ func (t Tally) score(prior float64) float64 {
 	return (good + believed*prior) / (t.weight() + believed)
 }
 
+// OrderMemory says when the user last put a profile's ways in another
+// order: what the ways did before that does not stand before it.
+type OrderMemory interface {
+	OrderedAt(profile string) time.Time
+}
+
+// userOrdered forgets what profile's chains did on network before the
+// user last put them in another order, so that the order the user set is
+// what is tried until the ways do something again.
+func (e *Engine) userOrdered(profile config.Profile, network string) {
+	m, ok := e.cfg.Memory.(OrderMemory)
+	if !ok {
+		return
+	}
+	ordered := m.OrderedAt(profile.ID)
+	if ordered.IsZero() {
+		return
+	}
+	f := &e.freshTallies
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	chains := e.freshLocked()[network]
+	for _, c := range profile.Chains {
+		d := c.Digest()
+		if t := chains[d]; t != nil && t.At.Before(ordered) {
+			delete(chains, d)
+			f.dirty = true
+		}
+	}
+}
+
 // FreshMemory keeps the tallies between runs, as JSON.
 type FreshMemory interface {
 	RememberFresh(json.RawMessage) error
