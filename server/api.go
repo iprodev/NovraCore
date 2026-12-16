@@ -27,7 +27,7 @@ import (
 //	DELETE /api/users/{name}        remove a user
 //	GET    /api/users/{name}/link   a user's link
 //	GET    /api/inbounds            the ways in, with how each fares (WayView)
-//	POST   /api/inbounds            add a way in (WaySpec), on a free port; it starts at once
+//	POST   /api/inbounds            add a way in (WaySpec, with settings as PATCH takes them), on a free port; it starts at once
 //	PATCH  /api/inbounds/{n}        move way n to another port, or turn it off or on (ChangeWayRequest)
 //	DELETE /api/inbounds/{n}        take way n away
 //	PUT    /api/inbounds/order      put the ways in another order: {"order": [n…]}, every way's number once

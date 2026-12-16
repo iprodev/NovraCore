@@ -57,6 +57,11 @@ type WaySpec struct {
 	// from. For WebRTC: the relays it can be reached through.
 	Peers  []string `json:"peers,omitempty"`
 	Relays []Relay  `json:"relays,omitempty"`
+
+	// Settings are the rest of what a way can be changed in
+	// (ChangeWayRequest, but for its port and whether it is off), given
+	// it as it is added: one form can add a way and change it alike.
+	Settings *ChangeWayRequest `json:"settings,omitempty"`
 }
 
 // WayTypes are the types of ways in, in the order they are offered.
@@ -594,6 +599,14 @@ func (s *Server) AddWay(spec WaySpec) (WayView, error) {
 		in, err := NewWay(f, spec)
 		if err != nil {
 			return err
+		}
+		if spec.Settings != nil {
+			req := *spec.Settings
+			req.Port, req.Disabled = 0, nil
+			req.edit(&in)
+			if err := in.validate(); err != nil {
+				return badRequest("%v", err)
+			}
 		}
 		added = in
 		f.Inbounds = append(f.Inbounds, in)
