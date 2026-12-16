@@ -525,11 +525,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 	}
 	if command == CmdPacket {
 		conn, err := s.routePacket(ctx, dst)
-		if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {
+		if werr := WriteReply(stream, transport.CodeOf(err)); werr != nil || conn == nil {
 			if conn != nil {
 				conn.Close()
 			}
-			log.Debug("relay failed", "dst", dst, "err", err)
+			logFailed(log, dst, err, werr)
 			return
 		}
 		relayPackets(ctx, stream, conn)
@@ -540,11 +540,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	conn, err := s.routeStream(ctx, dst, "", "")
-	if err := WriteReply(stream, transport.CodeOf(err)); err != nil || conn == nil {
+	if werr := WriteReply(stream, transport.CodeOf(err)); werr != nil || conn == nil {
 		if conn != nil {
 			conn.Close()
 		}
-		log.Debug("relay failed", "dst", dst, "err", err)
+		logFailed(log, dst, err, werr)
 		return
 	}
 	if command == CmdFramed {
@@ -552,6 +552,16 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	transport.Join(ctx, stream, conn)
+}
+
+// logFailed says why a destination was not reached (err), or, where it
+// was, that the client had gone before it was told so (told).
+func logFailed(log *slog.Logger, dst transport.Address, err, told error) {
+	if err != nil {
+		log.Debug("relay failed", "dst", dst, "err", err)
+		return
+	}
+	log.Debug("the client was gone before it was told its destination was reached", "dst", dst, "err", told)
 }
 
 // sniffed serves a connection whose destination is decided by what its

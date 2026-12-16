@@ -19,6 +19,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,25 @@ const (
 	// maxDatagram is the largest datagram carried.
 	maxDatagram = 65535
 )
+
+// Own are the device's own networks, as the phone's VPN and the Linux
+// device are given them (mobile, tundev): the device and its resolver.
+// Nothing there is anywhere else, so what is sent there, but to the
+// resolver's port 53, is refused at once and not carried through the
+// tunnel to be tried far away: Android's private DNS asks the resolver
+// over TLS on 853, and is to hear at once that it cannot.
+var Own = []netip.Prefix{netip.MustParsePrefix("198.18.110.0/30"), netip.MustParsePrefix("fd6e:6f76:7261::/126")}
+
+// own reports whether a is in the device's own networks.
+func own(a netip.Addr) bool {
+	a = a.Unmap()
+	for _, p := range Own {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
 
 // serverFirst are the ports on which the side that was called speaks
 // first: mail, file transfer and remote shells. An application there sends
@@ -173,6 +193,11 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 			return
 		}
 		in.dnsStream(conn)
+		return
+	}
+	if own(flow.Dst.Addr()) {
+		in.log.Debug("refused: the device's own address", "dst", flow.Dst.String())
+		refuse()
 		return
 	}
 	dst := transport.AddressFromAddrPort(flow.Dst)
@@ -270,6 +295,9 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 
 	if in.resolver != nil && flow.Dst.Port() == 53 {
 		in.dnsFlow(conn)
+		return
+	}
+	if own(flow.Dst.Addr()) {
 		return
 	}
 	dst := transport.AddressFromAddrPort(flow.Dst)

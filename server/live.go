@@ -126,6 +126,7 @@ func (w *ways) start(in Inbound) *running {
 	r := &running{in: in, cancel: cancel, done: make(chan struct{})}
 	cfg := w.cfg
 	cfg.Way = in.Type
+	cfg.Name = wayName(in)
 	cfg.OverDNS = in.Type == InboundDNS
 	serve, closers, err := w.s.open(ctx, in, cfg)
 	if err != nil {
@@ -378,4 +379,13 @@ func (s *Server) wayState(in Inbound) (string, string) {
 		return "", ""
 	}
 	return live.state(in)
+}
+
+// wayName is how the log names a way in: its kind and port, as
+// "reality:8443", which tells two ways of one kind apart.
+func wayName(in Inbound) string {
+	if _, port, err := net.SplitHostPort(in.listen()); err == nil && port != "" {
+		return in.Type + ":" + port
+	}
+	return in.Type
 }

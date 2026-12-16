@@ -324,7 +324,10 @@ type way struct {
 	last bool
 	// leaves: the far end lets the way go when asked (noise.Leave).
 	leaves bool
-	began  time.Time
+	// name and from say which way it is in the log (wayOptions).
+	name  string
+	from  string
+	began time.Time
 	// carried counts the bytes of the frames read and written on it.
 	carried atomic.Uint64
 
@@ -586,6 +589,10 @@ type wayOptions struct {
 	last   bool
 	leaves bool
 	pads   bool
+	// name and from, for the log: the way in, as "reality:8443", and the
+	// client's address; "" where not known.
+	name string
+	from string
 }
 
 // attach is attachWay with the options of a way that cannot be let go.
@@ -613,7 +620,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, pads: o.pads, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, pads: o.pads, name: o.name, from: o.from, began: now, heard: now, progress: now}
 	if w.pads {
 		w.padFirst = padFirst
 	}
@@ -769,11 +776,22 @@ func (d *durable) drop(w *way, err error, lost bool) {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
 		} else {
-			d.log.Debug("a way was lost", loss.attrs()...)
+			d.log.Debug("a way was lost", w.said(loss.attrs()...)...)
 		}
 	} else if errors.Is(err, errLeft) {
-		d.log.Debug("a way was let go", "ways left", left)
+		d.log.Debug("a way was let go", w.said("ways left", left)...)
 	}
+}
+
+// said is what the log says of w: which way it is and whose, where known.
+func (w *way) said(attrs ...any) []any {
+	if w.name != "" {
+		attrs = append(attrs, "way", w.name)
+	}
+	if w.from != "" {
+		attrs = append(attrs, "from", w.from)
+	}
+	return attrs
 }
 
 // best is the way to carry the session's bytes in standby: of those that
@@ -840,7 +858,7 @@ func (d *durable) reconsider() {
 	}
 	if to != nil {
 		d.primary = to
-		d.log.Debug("a way that answers much sooner carries the session", "rtt", to.base(), "before", p.base())
+		d.log.Debug("a way that answers much sooner carries the session", to.said("rtt", to.base(), "before", p.base(), "the way before", p.name)...)
 	}
 }
 
@@ -1143,7 +1161,7 @@ func (d *durable) readLoop(w *way) {
 				w.progress = now
 				if w.stalled {
 					w.stalled = false
-					d.log.Debug("a way answers again", "rtt", w.rtt)
+					d.log.Debug("a way answers again", w.said("rtt", w.rtt)...)
 				}
 				d.reconsider()
 				d.kickCarriers()
@@ -1336,7 +1354,7 @@ func (d *durable) writeLoop(w *way) {
 				if d.primary == w {
 					d.primary = d.best()
 				}
-				d.log.Debug("a way does not answer; the others carry the session", "rtt", w.rtt)
+				d.log.Debug("a way does not answer; the others carry the session", w.said("rtt", w.rtt)...)
 				d.kickCarriers()
 			}
 			dead := now.Sub(w.heard) >= d.cfg.deadAfter

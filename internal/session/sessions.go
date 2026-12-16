@@ -149,14 +149,14 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		// let go, so that the user has one session and not two.
 		sec.release()
 		s.d.setSplit(h.split)
-		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads})
+		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, name: cfg.name(), from: sec.way.From})
 		if aerr != nil {
 			// This way is turned away; the session goes on over the
 			// ways it has.
-			log.Info("a way could not carry the session", "err", aerr)
+			log.Info("a way could not carry the session", w0(cfg, sec, "err", aerr)...)
 			return
 		}
-		log.Debug("a way carries the session too")
+		log.Debug("a way carries the session too", w.said()...)
 		detach := attach(s.pass, sec.way)
 		<-w.done
 		detach()
@@ -189,13 +189,14 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	late.Stop()
 	s.d.onClosed = func() { ss.remove(s) }
 	ss.add(s)
-	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads})
+	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, name: cfg.name(), from: sec.way.From})
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
 		}
 		return
 	}
+	log.Debug("a session begins", w.said()...)
 	detach := attach(pass, sec.way)
 	// What the session carries is counted once, as its streams send and
 	// get it, not on each way: what a way lost and another sends again,
@@ -216,6 +217,11 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	}()
 	<-w.done
 	detach()
+}
+
+// w0 is what the log says of a way that is not one yet.
+func w0(cfg ServerConfig, sec *Secured, attrs ...any) []any {
+	return (&way{name: cfg.name(), from: sec.way.From}).said(attrs...)
 }
 
 // cutBy is a way's connection, refused once pass is cut; nothing on it is

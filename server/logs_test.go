@@ -129,6 +129,30 @@ func TestTheLogOverTheAPI(t *testing.T) {
 	}
 	s.log.Debug("a debug line")
 	after := got.Last
+	// A session's lines say which way in and whose.
+	link, err := s.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := connectWithin(t, link, 0, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Close()
+	tlsPort := s.File().Inbounds[0].Listen[strings.LastIndex(s.File().Inbounds[0].Listen, ":")+1:]
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(out.String(), "way=tls:"+tlsPort); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no session's line names its way: %s", out.String())
+		}
+	}
+	if !strings.Contains(out.String(), `msg="a session begins" component=session way=tls:`+tlsPort+" from=127.0.0.1:") {
+		t.Errorf("the session's beginning: %s", out.String())
+	}
+	s.log.Debug("a debug line")
+	if code, err := ts.call("GET", fmt.Sprintf("/api/logs?after=%d", after), nil, &got); code != 200 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	after = got.Last - 1
 	if code, err := ts.call("GET", fmt.Sprintf("/api/logs?after=%d", after), nil, &got); code != 200 || err != nil {
 		t.Fatalf("%d %v", code, err)
 	}

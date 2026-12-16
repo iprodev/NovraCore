@@ -242,6 +242,17 @@ type ServerConfig struct {
 	// OverDNS says that the way is over DNS: a session it carries with
 	// other ways sends its bytes on it only while none of those answers.
 	OverDNS bool
+	// Name is the way in as the log names it, as "reality:8443"; Way if
+	// not set.
+	Name string
+}
+
+// name is how the log names the way in.
+func (cfg *ServerConfig) name() string {
+	if cfg.Name != "" {
+		return cfg.Name
+	}
+	return cfg.Way
 }
 
 func (cfg *ServerConfig) logger() *slog.Logger {

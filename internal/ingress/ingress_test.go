@@ -484,3 +484,37 @@ func TestClose(t *testing.T) {
 	}
 	in.Close()
 }
+
+// The device's own networks are nowhere else: what is sent there, but to
+// the resolver's port 53, is refused at once and never asked of the
+// tunnel, as Android's private DNS asks the resolver over TLS on 853.
+func TestTheDevicesOwnAddresses(t *testing.T) {
+	w := &world{}
+	apps := started(t, w, answers{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, dst := range []string{"198.18.110.2:853", "198.18.110.1:443", "[fd6e:6f76:7261::2]:853"} {
+		start := time.Now()
+		if conn, err := apps.DialContext(ctx, "tcp", dst); err == nil {
+			conn.Close()
+			t.Errorf("%s: connected", dst)
+		} else if time.Since(start) > 3*time.Second {
+			t.Errorf("%s: refused only after %v", dst, time.Since(start))
+		}
+	}
+	// The resolver still answers on 53.
+	conn, err := apps.DialContext(ctx, "udp", "198.18.110.2:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte{1, 2, 3})
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got := make([]byte, 16)
+	if n, err := conn.Read(got); err != nil || string(got[:n]) != "U\x01\x02\x03" {
+		t.Errorf("the resolver: %q %v", got[:n], err)
+	}
+	conn.Close()
+	if streams, flows := w.asked(); len(streams)+len(flows) != 0 {
+		t.Errorf("asked of the tunnel: %q %q", streams, flows)
+	}
+}
