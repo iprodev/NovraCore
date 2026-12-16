@@ -637,7 +637,6 @@ func TestQuietWayIsGivenUp(t *testing.T) {
 	}
 }
 
-
 // A session has at most as many streams open as its server says: more
 // are refused at once, and once some are closed, new ones are taken.
 func TestMostStreams(t *testing.T) {
