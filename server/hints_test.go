@@ -31,8 +31,14 @@ func try(way string, port int, ok bool, ms int) relay.Try {
 // its country.
 func TestHintsOf(t *testing.T) {
 	var reports []Report
+	now := time.Now()
 	for i := range 4 {
-		reports = append(reports, Report{Country: "IR", ASN: 44244, Report: relay.Report{Operator: "432-35", Tries: []relay.Try{
+		// Two days ago, and two in the last hours.
+		at := now.Add(-48 * time.Hour)
+		if i >= 2 {
+			at = now.Add(-time.Hour)
+		}
+		reports = append(reports, Report{Time: at, Country: "IR", ASN: 44244, Report: relay.Report{Operator: "432-35", Tries: []relay.Try{
 			try("quic", 443, false, 0), try("tls", 443, true, 300+i*100),
 		}}})
 	}
@@ -40,10 +46,13 @@ func TestHintsOf(t *testing.T) {
 		Report{Country: "IR", ASN: 58224, Report: relay.Report{Tries: []relay.Try{try("quic", 443, true, 200)}}},
 		Report{Country: "CN", Report: relay.Report{Tries: []relay.Try{try("dns", 0, true, 2000)}}},
 	)
-	h := hintsOf(reports)
+	h := hintsOf(reports, now.Add(-hintsRecent))
 	irancell := h["432-35"]
 	if len(irancell) != 2 || irancell[0].Way != "tls" || irancell[0].OK != 4 || irancell[0].MS != 500 || irancell[1].Way != "quic" || irancell[1].Failed != 4 {
 		t.Fatalf("Irancell: %+v", irancell)
+	}
+	if irancell[0].RecentOK != 2 || irancell[1].RecentFailed != 2 || irancell[0].RecentFailed != 0 {
+		t.Errorf("Irancell, lately: %+v", irancell)
 	}
 	if len(h["AS44244"]) != 2 || len(h["IR"]) != 2 {
 		t.Errorf("by provider and country: %+v / %+v", h["AS44244"], h["IR"])

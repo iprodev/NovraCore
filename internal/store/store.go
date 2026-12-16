@@ -358,6 +358,9 @@ type memory struct {
 	// Names are the last good addresses of the servers' names, for when
 	// a lookup fails (names.Resolver).
 	Names map[string]*namesMemory `json:"names,omitempty"`
+	// Fresh is what the ways did lately, by network, as the engine keeps
+	// it (engine.FreshMemory).
+	Fresh json.RawMessage `json:"fresh,omitempty"`
 }
 
 type namesMemory struct {
@@ -738,6 +741,22 @@ func (s *Store) RecallNames(host string) []netip.Addr {
 		}
 	}
 	return out
+}
+
+// RememberFresh keeps what the ways did lately.
+func (s *Store) RememberFresh(raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	m.Fresh = raw
+	return s.writeMemory(m)
+}
+
+// RecallFresh returns what the ways did lately, as kept.
+func (s *Store) RecallFresh() json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readMemory().Fresh
 }
 
 // oldest returns the key of m whose time is earliest, never keep.

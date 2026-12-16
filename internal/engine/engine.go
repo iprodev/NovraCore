@@ -236,6 +236,8 @@ type Engine struct {
 	// names looks up the servers' names for every chain: one lookup at a
 	// time, and the last good addresses where a lookup fails.
 	names *names.Resolver
+	// freshTallies is what the ways did lately, by network (fresh.go).
+	freshTallies freshTallies
 	// browserOff: the settings last given keep the ways off the device's
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
@@ -571,6 +573,8 @@ type session struct {
 // and returns. It is called once.
 func (e *Engine) Run(ctx context.Context) {
 	defer close(e.stopped)
+	// What the ways did lately outlives the run.
+	defer e.keepFresh()
 	var (
 		state   = StateIdle
 		gen     uint64
@@ -1124,7 +1128,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		// The ways over DNS are tried last, after the others, even
 		// those lost lately: they carry little.
-		tries := config.DNSLast(s.profile.Chains, e.lastTheLost(s, orderWith(s.profile.Chains, remembered, e.hintsFor(s.profile.Chains, network))))
+		// What the ways did here lately decides their order (fresh.go).
+		tries := config.DNSLast(s.profile.Chains, e.lastTheLost(s, e.orderFresh(s.profile.Chains, remembered, network, time.Now())))
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
@@ -1145,6 +1150,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			again.Failures = append(r.Failures, again.Failures...)
 			r = again
 		}
+		won, failed := -1, make([]failureOf, 0, len(r.Failures))
+		if r.Chain != nil {
+			won = r.Index
+		}
+		for _, f := range r.Failures {
+			failed = append(failed, failureOf{f.Index, f.Err})
+		}
+		e.noteRace(network, s.profile.Chains, won, failed, time.Now())
 		if r.Chain != nil {
 			if e.cfg.Memory != nil {
 				if err := e.cfg.Memory.Remember(s.profile.ID, network, s.profile.Chains[r.Index].Digest()); err != nil {

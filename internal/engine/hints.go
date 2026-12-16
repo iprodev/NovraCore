@@ -142,7 +142,12 @@ func (e *Engine) hintsFor(chains []config.Chain, network string) map[int]hint {
 			if d.OK+d.Failed < minTries {
 				continue
 			}
-			out[i] = hint{score: float64(d.OK+1) / float64(d.OK+d.Failed+2), ms: d.MS}
+			// The last hours' first, where there are enough of them.
+			ok, failed := d.OK, d.Failed
+			if d.RecentOK+d.RecentFailed >= minTries {
+				ok, failed = d.RecentOK, d.RecentFailed
+			}
+			out[i] = hint{score: float64(ok+1) / float64(ok+failed+2), ms: d.MS}
 			break
 		}
 	}

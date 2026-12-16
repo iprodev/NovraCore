@@ -389,8 +389,12 @@ func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d tim
 	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i]), Web: e.web(), RTC: e.rtc(), Names: e.names}
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
+		if s.ctx.Err() == nil {
+			e.noteRace(network, at.profile.Chains, -1, []failureOf{{i, err}}, time.Now())
+		}
 		return nil, err
 	}
+	e.note(network, at.profile.Chains[i], connectedOnce, time.Now())
 	e.noteDNS(s, i, c, ch, network)
 	if !shares(ch) || !standing(ch) {
 		ch.Close()

@@ -334,6 +334,7 @@ func (e *Engine) setSteadiness(v string) {
 // (transport.Env.Ways).
 func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 	return func(n transport.WayNews) {
+		e.noteWay(e.netNow(), c, n, time.Now())
 		r, ok := e.steady.news(e.netNow(), c, n, time.Now())
 		if !ok {
 			return

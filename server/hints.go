@@ -27,6 +27,8 @@ const (
 	// what they say is worked out again.
 	hintsOver  = 14 * 24 * time.Hour
 	hintsEvery = 10 * time.Minute
+	// hintsRecent is how far back the recent counts go.
+	hintsRecent = 6 * time.Hour
 	// A network is told when this many reports came from it; at most
 	// hintsNetworks are, those most reports came from, with at most
 	// hintsWays ways each.
@@ -64,14 +66,14 @@ func (s *Server) hintNetworks() map[string][]relay.WayDid {
 	if s.hints.networks != nil && now.Sub(s.hints.at) < hintsEvery {
 		return s.hints.networks
 	}
-	s.hints.networks = hintsOf(s.reports.recent(now.Add(-hintsOver)))
+	s.hints.networks = hintsOf(s.reports.recent(now.Add(-hintsOver)), now.Add(-hintsRecent))
 	s.hints.at = now
 	return s.hints.networks
 }
 
 // hintsOf works out how each way did on each network the reports came
-// from.
-func hintsOf(reports []Report) map[string][]relay.WayDid {
+// from, and how it did since recent.
+func hintsOf(reports []Report, recent time.Time) map[string][]relay.WayDid {
 	type tally struct {
 		did   relay.WayDid
 		times []int
@@ -106,11 +108,18 @@ func hintsOf(reports []Report) map[string][]relay.WayDid {
 					w = &tally{did: relay.WayDid{Way: t.Way, Form: t.Form, Port: t.Port}}
 					n.ways[id] = w
 				}
+				lately := !r.Time.Before(recent)
 				if t.OK {
 					w.did.OK++
 					w.times = append(w.times, t.MS)
+					if lately {
+						w.did.RecentOK++
+					}
 				} else {
 					w.did.Failed++
+					if lately {
+						w.did.RecentFailed++
+					}
 				}
 			}
 		}

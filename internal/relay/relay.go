@@ -336,6 +336,11 @@ type WayDid struct {
 	OK     int    `json:"ok"`
 	Failed int    `json:"failed"`
 	MS     int    `json:"ms,omitempty"`
+	// RecentOK and RecentFailed are those of the last hours (servers of
+	// core 0.57 on): where what gets through changes by the hour, they
+	// are believed first.
+	RecentOK     int `json:"recent_ok,omitempty"`
+	RecentFailed int `json:"recent_failed,omitempty"`
 }
 
 // maxHints bounds hints' JSON.
