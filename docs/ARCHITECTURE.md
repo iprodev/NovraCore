@@ -2277,7 +2277,8 @@ Novra is licensed under **AGPL-3.0-or-later**.
   its level at once and in the file. A panel shows it with addresses
   hidden until asked. The server also keeps the machine every two
   seconds for an hour and every minute for a day
-  (`GET /api/system/history?window=SECONDS`), and under systemd can be
+  (`GET /api/system/history?window=SECONDS&points=N`, at most N points,
+  300 by default, each keeping its peaks), and under systemd can be
   started again from the API (`POST /api/restart`).
 - **Concurrency:** every goroutine is started by an owner that cancels it via
   context and waits for it before returning.

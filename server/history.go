@@ -93,7 +93,9 @@ func (h *history) add(p HistoryPoint) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if len(h.minute) > 0 && !p.Time.Truncate(time.Minute).Equal(h.minute[0].Time.Truncate(time.Minute)) {
-		h.minutes = appendCapped(h.minutes, summary(h.minute), historyMinute)
+		m := summary(h.minute)
+		m.Time = m.Time.Truncate(time.Minute)
+		h.minutes = appendCapped(h.minutes, m, historyMinute)
 		h.minute = h.minute[:0]
 	}
 	h.minute = append(h.minute, p)
@@ -102,7 +104,7 @@ func (h *history) add(p HistoryPoint) {
 
 // summary is a minute's points as one: their averages, and their peaks.
 func summary(ps []HistoryPoint) HistoryPoint {
-	s := HistoryPoint{Time: ps[0].Time.Truncate(time.Minute)}
+	s := HistoryPoint{Time: ps[0].Time}
 	var cpu float64
 	var mem, swap, up, down int64
 	var tcp, udp, online int
@@ -110,9 +112,9 @@ func summary(ps []HistoryPoint) HistoryPoint {
 		cpu += p.CPU
 		mem, swap, up, down = mem+p.Memory, swap+p.Swap, up+p.Up, down+p.Down
 		tcp, udp, online = tcp+p.TCP, udp+p.UDP, online+p.Online
-		s.CPUMax = max(s.CPUMax, p.CPU)
-		s.UpMax = max(s.UpMax, p.Up)
-		s.DownMax = max(s.DownMax, p.Down)
+		s.CPUMax = max(s.CPUMax, p.CPU, p.CPUMax)
+		s.UpMax = max(s.UpMax, p.Up, p.UpMax)
+		s.DownMax = max(s.DownMax, p.Down, p.DownMax)
 	}
 	n := len(ps)
 	s.CPU = float64(int(cpu/float64(n)*10)) / 10
@@ -130,8 +132,9 @@ func appendCapped(ps []HistoryPoint, p HistoryPoint, most int) []HistoryPoint {
 }
 
 // window returns the points of the last seconds: every two seconds for an
-// hour or less, else every minute.
-func (h *history) window(seconds int, now time.Time) History {
+// hour or less, else every minute; and at most most of them (each then
+// the averages, and the peaks, of the points it stands for).
+func (h *history) window(seconds int, now time.Time, most int) History {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	seconds = min(max(seconds, 60), HistoryLongest)
@@ -142,14 +145,26 @@ func (h *history) window(seconds int, now time.Time) History {
 		out.Step = 60
 		src = h.minutes
 		if len(h.minute) > 0 {
-			src = append(append([]HistoryPoint(nil), h.minutes...), summary(h.minute))
+			m := summary(h.minute)
+			m.Time = m.Time.Truncate(time.Minute)
+			src = append(append([]HistoryPoint(nil), h.minutes...), m)
+		}
+	}
+	var in []HistoryPoint
+	for _, p := range src {
+		if !p.Time.Before(from) {
+			in = append(in, p)
 		}
 	}
 	out.Points = []HistoryPoint{}
-	for _, p := range src {
-		if !p.Time.Before(from) {
-			out.Points = append(out.Points, p)
-		}
+	if most <= 0 || len(in) <= most {
+		out.Points = append(out.Points, in...)
+		return out
+	}
+	each := (len(in) + most - 1) / most
+	out.Step *= each
+	for i := 0; i < len(in); i += each {
+		out.Points = append(out.Points, summary(in[i:min(i+each, len(in))]))
 	}
 	return out
 }

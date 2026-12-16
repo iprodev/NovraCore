@@ -178,15 +178,15 @@ func TestHistory(t *testing.T) {
 		h.add(HistoryPoint{Time: at, CPU: cpu, Up: 1000, Down: int64(2000 + i%30), Online: 3})
 	}
 	now := start.Add(3 * time.Hour)
-	short := h.window(120, now)
+	short := h.window(120, now, 0)
 	if short.Step != 2 || len(short.Points) < 58 || len(short.Points) > 61 {
 		t.Errorf("two minutes: step %d, %d points", short.Step, len(short.Points))
 	}
-	hour := h.window(3600, now)
+	hour := h.window(3600, now, 0)
 	if hour.Step != 2 || len(hour.Points) != historyFine {
 		t.Errorf("an hour: step %d, %d points", hour.Step, len(hour.Points))
 	}
-	day := h.window(86400, now)
+	day := h.window(86400, now, 0)
 	if day.Step != 60 || len(day.Points) < 179 || len(day.Points) > 181 {
 		t.Fatalf("a day: step %d, %d points", day.Step, len(day.Points))
 	}
@@ -194,7 +194,19 @@ func TestHistory(t *testing.T) {
 	if m.CPUMax != 90 || m.CPU < 12 || m.CPU > 13 || m.Online != 3 || m.DownMax != 2029 {
 		t.Errorf("a minute: %+v", m)
 	}
-	if h.window(0, now).Step != 2 || h.window(10*86400, now).Step != 60 {
+	if h.window(0, now, 0).Step != 2 || h.window(10*86400, now, 0).Step != 60 {
 		t.Error("windows outside the bounds")
+	}
+	// At most 300: each point is six, with their peaks.
+	thin := h.window(3600, now, 300)
+	if thin.Step != 12 || len(thin.Points) != 300 {
+		t.Fatalf("an hour in 300: step %d, %d points", thin.Step, len(thin.Points))
+	}
+	var peak float64
+	for _, p := range thin.Points {
+		peak = max(peak, p.CPUMax)
+	}
+	if peak != 90 {
+		t.Errorf("the peak, thinned: %v", peak)
 	}
 }

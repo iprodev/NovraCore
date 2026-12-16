@@ -187,7 +187,11 @@ func (s *Server) api(token string) http.Handler {
 		if window == 0 {
 			window = 120
 		}
-		reply(w, s.hist.window(window, s.now()), nil)
+		points, err := strconv.Atoi(r.URL.Query().Get("points"))
+		if err != nil || points <= 0 {
+			points = 300
+		}
+		reply(w, s.hist.window(window, s.now(), min(points, historyFine)), nil)
 	})
 	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
 		if s.logs == nil {
