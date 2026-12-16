@@ -17,6 +17,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/turnc"
@@ -112,6 +113,7 @@ func parseRelayURL(u string) (relayURL, error) {
 // WebRTC is the client side of the session over WebRTC.
 type WebRTC struct {
 	tunnel
+	names    *names.Resolver
 	below    transport.Stage
 	server   transport.Address
 	peer     rtc.Peer
@@ -161,7 +163,7 @@ func newWebRTC(ctx context.Context, env transport.Env, below transport.Stage, ra
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &WebRTC{below: below, server: server, peer: rtc.Peer{Credentials: creds, Fingerprint: fp},
+	s := &WebRTC{names: env.Names, below: below, server: server, peer: rtc.Peer{Credentials: creds, Fingerprint: fp},
 		relays: opts.Relays, keys: ks, logger: logger.With("component", WebRTCName)}
 	if len(opts.Relays) > 0 {
 		b, err := json.Marshal(opts.Relays)
@@ -191,7 +193,7 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 	var conn net.Conn
 	if s.host != nil {
 		s.hostOnce.Do(func() { s.logger.Info("the device's own WebRTC opens the data channels") })
-		ip, err := resolveOne(ctx, s.server)
+		ip, err := resolveOne(ctx, s.names, s.server)
 		if err != nil {
 			return nil, err
 		}
@@ -243,11 +245,11 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 
 // resolveOne is an address's IP: itself, or the first IPv4 its name
 // resolves to (else the first).
-func resolveOne(ctx context.Context, a transport.Address) (netip.Addr, error) {
+func resolveOne(ctx context.Context, r *names.Resolver, a transport.Address) (netip.Addr, error) {
 	if ip, ok := a.IP(); ok {
 		return ip, nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", a.Host())
+	ips, err := r.Lookup(ctx, a.Host())
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -265,7 +267,7 @@ func resolveOne(ctx context.Context, a transport.Address) (netip.Addr, error) {
 // throughRelays opens the channel through the first relay, and the first
 // of its URLs, that takes the allocation: as a browser given relays alone.
 func (s *WebRTC) throughRelays(ctx context.Context) (net.Conn, error) {
-	ip, err := resolveOne(ctx, s.server)
+	ip, err := resolveOne(ctx, s.names, s.server)
 	if err != nil {
 		return nil, err
 	}

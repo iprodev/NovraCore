@@ -18,6 +18,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/httpproxy"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"
@@ -232,6 +233,9 @@ type accounter interface {
 type Engine struct {
 	cfg Config
 	log *slog.Logger
+	// names looks up the servers' names for every chain: one lookup at a
+	// time, and the last good addresses where a lookup fails.
+	names *names.Resolver
 	// browserOff: the settings last given keep the ways off the device's
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
@@ -326,6 +330,10 @@ type event struct {
 }
 
 // New returns an engine. It does nothing until Run is called.
+// Names is how the engine looks up its servers' names (tests give it
+// their own lookup and memory, before it runs).
+func (e *Engine) Names() *names.Resolver { return e.names }
+
 // Logger is the engine's log: what is told to it reaches the log the
 // engine keeps, at the level set.
 func (e *Engine) Logger() *slog.Logger { return e.log }
@@ -367,6 +375,10 @@ func New(cfg Config) *Engine {
 	e.logLevel.Set(slog.LevelInfo)
 	e.logGate.Set(noGate)
 	e.log = slog.New(redact.NewHandler(leveled{tee{cfg.Logger.Handler(), e.hub.handler(&e.logLevel)}, &e.logGate}))
+	e.names = &names.Resolver{Logger: e.log.With("component", "names")}
+	if m, ok := cfg.Memory.(names.Memory); ok {
+		e.names.Memory = m
+	}
 	e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
 	return e
 }
@@ -444,6 +456,8 @@ func (e *Engine) send(ctx context.Context, c command) error {
 // between rounds short again: for when something says the network
 // changed.
 func (e *Engine) Check() {
+	// On another network, names are asked again.
+	e.names.Forget()
 	select {
 	case e.out.suspect <- struct{}{}:
 	default: // a look is due already
@@ -1027,7 +1041,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web(), RTC: e.rtc()}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web(), RTC: e.rtc(), Names: e.names}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)

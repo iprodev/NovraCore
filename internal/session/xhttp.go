@@ -18,6 +18,7 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -108,6 +110,7 @@ type xhttpOptions struct {
 // XHTTP is the client side of the session over HTTP requests.
 type XHTTP struct {
 	tunnel
+	names    *names.Resolver
 	below    transport.StreamDialer
 	server   transport.Address
 	host     string // the Host of the requests
@@ -209,7 +212,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		}
 		tlsOpts.Roots = roots
 	}
-	s := &XHTTP{below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks,
+	s := &XHTTP{names: env.Names, below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks,
 		web: env.Web, direct: below.Name() == carrier.DirectName, http3: opts.HTTP3}
 	switch {
 	case opts.Plain:
@@ -388,8 +391,15 @@ func (s *XHTTP) webHost() string {
 func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func(), error) {
 	if s.usesWeb() {
 		// Packet-up: a body that is sent as it is written is not a
-		// browser's.
-		return s.web(s.server.String(), s.http3), false, func() {}, nil
+		// browser's. The web stack connects to the address it is given:
+		// the server's name looked up here, as every way's is.
+		at := s.server.String()
+		if _, ok := s.server.IP(); !ok && s.names != nil {
+			if ip, err := resolveOne(ctx, s.names, s.server); err == nil {
+				at = netip.AddrPortFrom(ip, s.server.Port()).String()
+			}
+		}
+		return s.web(at, s.http3), false, func() {}, nil
 	}
 	if s.http3 {
 		rt, closeRT := s.roundTripperH3()

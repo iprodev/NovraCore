@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/iprodev/novracore/internal/names"
 	"log/slog"
 	"net"
 	"net/http"
@@ -28,6 +29,10 @@ var (
 // Env carries what every stage may need from its surroundings.
 type Env struct {
 	Logger *slog.Logger
+	// Names, if set, looks up the names of servers: one lookup for all
+	// the ways that ask at once, and a name's last good addresses where
+	// its lookup fails (names.Resolver). Unset, the system looks up.
+	Names *names.Resolver
 	// Keep, if set, holds what the stages of the engine's chains have
 	// together (Keeper).
 	Keep *Keeper

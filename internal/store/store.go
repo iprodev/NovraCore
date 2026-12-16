@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -354,6 +355,14 @@ type memory struct {
 	// Places are where the networks the device was on are, as a server
 	// saw them: country and provider.
 	Places map[string]*placeMemory `json:"places,omitempty"`
+	// Names are the last good addresses of the servers' names, for when
+	// a lookup fails (names.Resolver).
+	Names map[string]*namesMemory `json:"names,omitempty"`
+}
+
+type namesMemory struct {
+	Addrs []string  `json:"addrs"`
+	At    time.Time `json:"at"`
 }
 
 type hintsMemory struct {
@@ -371,6 +380,7 @@ type placeMemory struct {
 const (
 	maxHintPeers = 16
 	maxPlaces    = 64
+	maxNames     = 32
 )
 
 // profileMemory is which chain of a profile connected last, anywhere and
@@ -689,6 +699,45 @@ func (s *Store) RecallPlace(network string) (relay.Place, bool) {
 		return p.Place, true
 	}
 	return relay.Place{}, false
+}
+
+// RememberNames keeps a server name's last good addresses.
+func (s *Store) RememberNames(host string, addrs []netip.Addr) error {
+	if host == "" || len(addrs) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	if m.Names == nil {
+		m.Names = map[string]*namesMemory{}
+	}
+	n := &namesMemory{At: time.Now().UTC()}
+	for _, a := range addrs {
+		n.Addrs = append(n.Addrs, a.String())
+	}
+	m.Names[host] = n
+	for len(m.Names) > maxNames {
+		delete(m.Names, oldest(m.Names, func(x *namesMemory) time.Time { return x.At }, host))
+	}
+	return s.writeMemory(m)
+}
+
+// RecallNames returns a server name's last good addresses.
+func (s *Store) RecallNames(host string) []netip.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.readMemory().Names[host]
+	if n == nil {
+		return nil
+	}
+	var out []netip.Addr
+	for _, a := range n.Addrs {
+		if ip, err := netip.ParseAddr(a); err == nil {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 // oldest returns the key of m whose time is earliest, never keep.

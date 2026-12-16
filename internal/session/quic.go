@@ -20,6 +20,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
@@ -72,6 +73,7 @@ type quicOptions struct {
 // QUIC is the client side of the session over QUIC.
 type QUIC struct {
 	tunnel
+	names     *names.Resolver
 	below     transport.Stage
 	server    transport.Address
 	ports     []uint16
@@ -155,7 +157,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &QUIC{
+	s := &QUIC{names: env.Names,
 		below: below, server: server, ports: ports, every: every, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
@@ -217,7 +219,7 @@ func (s *QUIC) resolve(ctx context.Context) (netip.Addr, error) {
 	if ip, ok := s.server.IP(); ok {
 		return ip, nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", s.server.Host())
+	ips, err := s.names.Lookup(ctx, s.server.Host())
 	if err != nil {
 		return netip.Addr{}, err
 	}

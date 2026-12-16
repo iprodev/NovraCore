@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -23,15 +24,18 @@ var DirectSpec = transport.Spec{
 	New:      newDirect,
 }
 
-// Direct is the direct carrier stage.
-type Direct struct{}
+// Direct is the direct carrier stage. A server named by a name is looked
+// up with the Env's Names, where it has one.
+type Direct struct {
+	names *names.Resolver
+}
 
-func newDirect(_ context.Context, _ transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
+func newDirect(_ context.Context, env transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 	var none struct{}
 	if err := transport.DecodeOptions(raw, &none); err != nil {
 		return nil, err
 	}
-	return Direct{}, nil
+	return Direct{names: env.Names}, nil
 }
 
 func (Direct) Name() string { return DirectName }
@@ -42,13 +46,13 @@ func (Direct) Capabilities() transport.Capability {
 }
 
 // DialStream connects to dst over TCP.
-func (Direct) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	return sockmark.Dialer().DialContext(ctx, "tcp", dst.String())
+func (d Direct) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	return d.names.Dial(ctx, sockmark.Dialer(), "tcp", dst.String())
 }
 
 // DialPacket opens a UDP socket connected to dst.
-func (Direct) DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error) {
-	conn, err := sockmark.Dialer().DialContext(ctx, "udp", dst.String())
+func (d Direct) DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error) {
+	conn, err := d.names.Dial(ctx, sockmark.Dialer(), "udp", dst.String())
 	if err != nil {
 		return nil, err
 	}
