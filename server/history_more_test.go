@@ -70,4 +70,10 @@ func TestReadingsOfTheMachine(t *testing.T) {
 	if l := loadNow(); l[0] < 0 {
 		t.Errorf("load %v", l)
 	}
+	// And as the API gives them.
+	ts := startServer(t, nil)
+	var v SystemView
+	if _, err := ts.call("GET", "/api/system", nil, &v); err != nil || v.DiskIO.ReadRate < 0 || v.Net.RecvPackets < 0 {
+		t.Errorf("%+v %v", v, err)
+	}
 }

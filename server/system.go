@@ -28,6 +28,8 @@ type SystemView struct {
 	Swap   Amounts    `json:"swap"`
 	// Disk is the file system the configuration is on.
 	Disk Amounts `json:"disk"`
+	// DiskIO is what the disks read and write now.
+	DiskIO DiskIO `json:"disk_io"`
 	// Uptime is how long the machine has run, in seconds.
 	Uptime int64 `json:"uptime"`
 	// Net is what the machine's network interfaces (not the loopback)
@@ -58,6 +60,15 @@ type Traffic struct {
 	Received int64 `json:"received"`
 	SendRate int64 `json:"send_rate"`
 	RecvRate int64 `json:"recv_rate"`
+	// Packets a second, out and in.
+	SendPackets int64 `json:"send_pps"`
+	RecvPackets int64 `json:"recv_pps"`
+}
+
+// DiskIO is what the disks read and write now, in bytes a second.
+type DiskIO struct {
+	ReadRate  int64 `json:"read_rate"`
+	WriteRate int64 `json:"write_rate"`
 }
 
 // ProcessView is the server's own process.
@@ -199,7 +210,8 @@ func (s *Server) System() SystemView {
 	v := SystemView{Time: s.now(), Cores: runtime.NumCPU()}
 	rt := s.sampler.rates()
 	v.CPU = float64(int(rt.cpu*10)) / 10
-	v.Net = Traffic{Sent: rt.now.sent, Received: rt.now.recv, SendRate: rt.send, RecvRate: rt.recv}
+	v.Net = Traffic{Sent: rt.now.sent, Received: rt.now.recv, SendRate: rt.send, RecvRate: rt.recv, SendPackets: rt.pktOut, RecvPackets: rt.pktIn}
+	v.DiskIO = DiskIO{ReadRate: rt.diskRead, WriteRate: rt.diskWrite}
 	v.Load = loadNow()
 	v.Memory, v.Swap = memoryNow()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
