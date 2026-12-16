@@ -248,6 +248,9 @@ func cdnChain(exit string, in Inbound, public, user []byte) (config.Chain, error
 		return config.Chain{}, err
 	}
 	so := map[string]any{"type": session.CDNName, "server": addr.String(), "host": in.Host, "path": in.Path}
+	if len(in.Clean) > 0 {
+		so["servers"] = in.Clean
+	}
 	if in.Fingerprint != "" {
 		so["fingerprint"] = in.Fingerprint
 	}

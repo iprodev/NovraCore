@@ -64,6 +64,8 @@ an engine for the methods that only need the store.
 | `settings.put` | `settings` | `{}`; they take effect with the next connection, but for `dns_tunnel.off` and `dns_tunnel.resolvers`, which the chains over DNS that are connected take at once: a resolver left out is no longer asked, and the user's own are asked too |
 | `scan.start` | `profile`, `chain` (optional), `keep` (optional) | `{}` once the search has begun; how it goes is told to subscribers (`scan`, below). It looks for resolvers that carry the DNS tunnel of the profile's chain `chain`, or of its first chain over DNS: among the chain's own resolvers, then those of the lists `discovery.lists` names. What it finds is remembered for the network the device is on, so that the chain starts from it there; with `keep`, it is also written into the profile, before the chain's own, and at most 24 resolvers stay (more only if the profile came with more): those earlier searches put in go, the oldest first, and the profile's own stay; what was remembered of the chain goes over to it as it now is. Code 4 for a profile or chain with no DNS tunnel, code 3 while another search runs |
 | `scan.cancel` | none | `{}`; the search under way, if there is one, ends as `cancelled` |
+| `cdn.scan` | `profile`, `chain` (optional), `ranges` (optional), `tries` (optional, 400; at most 4096), `want` (optional, 8; at most 32), `keep` (optional) | `{}` once the search has begun; how it goes is told to subscribers (`cdn_scan`, below). It looks for addresses of the CDN that the profile's way `chain` through a CDN (or its first) goes through, that answer where the CDN's name does not (clean IPs): `tries` addresses in `ranges` (prefixes; Cloudflare's by default), each in another /24 while there are enough, are asked for the way's name as the way asks for it, 32 at once; then the way itself is carried, 4 at once, through the `want` that answered soonest. With `keep`, those that carried it go first into the settings' `cdn.addresses`, which at most 64 stay in. Code 4 for a profile or chain not through a CDN, or for options out of bounds; code 3 while another search of a CDN runs |
+| `cdn.cancel` | none | `{}`; the search of a CDN under way, if there is one, ends as `cancelled` |
 | `engine.speed` | `url` (optional) | `{url, colo, chain, network, latency_ms, jitter_ms, down_bps, up_bps, down_bytes, up_bytes, down_error, up_error}` once the connection has been measured, through the tunnel itself (not the routing rules), against Cloudflare's speed test or `url`, a server that answers `GET /__down?bytes=N` and `POST /__up` as it does. `latency_ms` is the median of five small requests on one connection, less what the server says it spent on each (`Server-Timing`), and `jitter_ms` how much one differed from the next; then a download for up to 8 s and an upload for up to 6 s, each over four connections at once, at most 60 MB down and 30 MB up, in bits a second from the first byte to the last (for the upload, to the last answer). `colo` is the data centre that answered, where the server names it; `down_error` or `up_error` is why one of the two moved nothing. About twenty seconds. Code 3 while not connected, while another speed test or a search for a faster way runs, or when the connection changed during the test; code -32602 for a `url` that is not an `http` or `https` address with no query |
 | `engine.resolvers` | none | `{resolvers: [{chain, address, record, rtt_ms, loss, share, rate, alive, off, sent, answered}]}`: the resolvers of the chains over DNS that are connected, each chain's busiest first; empty when none is. `chain` is the chain's index in its profile; `record` the type of record the resolver is asked in (`txt`, `aaaa` or `a`; left out where the settings fix it); `rtt_ms` its round trip, smoothed (0 until it has answered); `loss` the share of queries it did not answer, smoothed; `share` its share of the chain's queries; `rate` the queries a second it was found to take; `alive` that it is asked (one that stops answering is set aside a while); `off` that the user left it out (`dns_tunnel.off`) |
 | `engine.faster` | none | `{chain, way, way_ms, fastest, fastest_ms, tried, answered, moved, error}` once a faster way for the chain that is connected has been looked for. Only for WARP over MASQUE straight over the network: it measures how long the endpoint takes to present its key the way the chain reaches it (`way`, the best of three, `way_ms`; 0 for no answer), and the same for the ways a search tries (its endpoint in the other ways, and other endpoints in its way; `tried` and `answered` count them), the fastest few asked again (`fastest`, `fastest_ms`). One that takes at most four fifths of the time, and 20 ms less, is built; once it carries traffic it takes the place of the chain in use (`moved`), and it is remembered for the network. What was open through the tunnel is closed then. An endpoint keeps one session for a key, so the chain in use stops as the other is built: if that fails (`error`), the connection is looked at at once and made again if it carries nothing. Up to about half a minute. Code 4 for a chain of another kind, code 3 while not connected, while a speed test or another search runs, or when the connection changed meanwhile |
@@ -204,6 +206,15 @@ default, also when unset), `warn`, `error` or `none`. The log the app shows
 server it loses, why (silent, closed, reset), how long it lived and what it
 carried, and each try to make it again that failed.
 
+`cdn.addresses` are the user's own addresses of a CDN that work on their
+network (clean IPs), at most 64: an IP alone (the way's port) or with its
+port. Every way through a CDN tries them first, before those its link
+names and the CDN's name, the name it is for sent as before; each is given
+1.2 s alone before the next is tried beside it (less when there are many:
+all are under way within 6 s), and the first to answer is
+remembered for the name, and tried first next time. They are taken at
+once, for the ways built from then on.
+
 `experimental` holds what is being tried out, each off unless set, and is
 left out of what `settings.get` answers while all of it is:
 `masque_connections` (0 to 8) is how many TCP connections WARP over MASQUE
@@ -228,7 +239,13 @@ search asked for with `scan.start` goes: `searching` when it begins and at
 most every 300 ms after, then once `done`, `cancelled` or `failed` (with
 `error`). `done` of `total` candidates have been tried; `found` are the
 resolvers found so far, fastest first at the end, as a chain writes them,
-with the round trip of the first probe. A subscriber that reads slowly
+with the round trip of the first probe. `cdn_scan` for how a search
+asked for with `cdn.scan` goes, in the same way: `searching` while the
+CDN's addresses are tried, then `checking` while the way is carried
+through the soonest (`done` of `total` of them), then `done`, `cancelled`
+or `failed`; `found` are `[{address, rtt_ms, works}]`, the soonest
+handshake first, and at the end only those that carried the way. A
+subscriber that reads slowly
 loses log records before it loses anything else. The subscription ends
 with the connection.
 

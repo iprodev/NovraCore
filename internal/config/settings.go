@@ -63,6 +63,35 @@ type Settings struct {
 	Subscriptions SubscriptionSettings `json:"subscriptions,omitzero"`
 	// Log is how much the engine says of what it does.
 	Log LogSettings `json:"log,omitzero"`
+	// CDN is how ways through a CDN reach it.
+	CDN CDNSettings `json:"cdn,omitzero"`
+}
+
+// CDNSettings are how ways through a CDN reach it.
+type CDNSettings struct {
+	// Addresses are the user's own addresses of the CDN that work on
+	// their network (clean IPs): a way through a CDN tries them first,
+	// sending the name it is for as before. An address alone, port 443,
+	// or with its port. At most MaxCDNAddresses.
+	Addresses []string `json:"addresses,omitempty"`
+}
+
+// MaxCDNAddresses is how many addresses of the CDN may be given.
+const MaxCDNAddresses = 64
+
+// CheckCDNAddress says what is wrong with a for an address of the CDN.
+func CheckCDNAddress(a string) error {
+	host := a
+	if h, port, err := net.SplitHostPort(a); err == nil {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("%q: the port is from 1 to 65535", a)
+		}
+		host = h
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		return fmt.Errorf("%q is not an IP address, or one with a port", a)
+	}
+	return nil
 }
 
 // LogSettings are how much the engine logs.
@@ -385,6 +414,14 @@ func (s *Settings) Validate() error {
 	bad := InvalidSettings
 	if s.Schema != SettingsVersion {
 		return bad("schema %d, this build supports %d", s.Schema, SettingsVersion)
+	}
+	if len(s.CDN.Addresses) > MaxCDNAddresses {
+		return bad("cdn.addresses: at most %d", MaxCDNAddresses)
+	}
+	for _, a := range s.CDN.Addresses {
+		if err := CheckCDNAddress(a); err != nil {
+			return bad("cdn.addresses: %v", err)
+		}
 	}
 	if s.SOCKS5.Listen != SOCKS5Off {
 		host, _, err := splitHostPort(s.SOCKS5.Listen)

@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -274,7 +275,7 @@ func decode(raw json.RawMessage, v any) error {
 func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
-		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers:
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers, MethodCDNScan, MethodCDNCancel:
 			return nil, errNoEngine
 		}
 	}
@@ -535,6 +536,39 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		s.Engine.CancelScan()
 		return nil, nil
 
+	case MethodCDNScan:
+		var p CDNScanParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if p.Tries < 0 || p.Tries > engine.MaxCDNTries || p.Want < 0 || p.Want > 32 || len(p.Ranges) > 64 {
+			return nil, &Error{Code: CodeInvalid, Message: fmt.Sprintf("tries: 0 to %d; want: 0 to 32; ranges: at most 64", engine.MaxCDNTries)}
+		}
+		profile, err := s.Store.Profile(p.Profile)
+		if err != nil {
+			return nil, err
+		}
+		o := engine.CDNScanOptions{Chain: -1, Ranges: p.Ranges, Tries: p.Tries, Want: p.Want}
+		if p.Chain != nil {
+			o.Chain = *p.Chain
+		}
+		if p.Keep {
+			o.Done = func(_ int, found []string) { s.keepCDN(found) }
+		}
+		switch err := s.Engine.ScanCDN(profile, o); {
+		case errors.Is(err, engine.ErrNoCDN):
+			return nil, &Error{Code: CodeInvalid, Message: err.Error()}
+		case errors.Is(err, engine.ErrCDNScanning):
+			return nil, &Error{Code: CodeInvalidState, Message: err.Error()}
+		case err != nil:
+			return nil, &Error{Code: CodeInvalid, Message: err.Error()}
+		}
+		return nil, nil
+
+	case MethodCDNCancel:
+		s.Engine.CancelCDNScan()
+		return nil, nil
+
 	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate, MethodGeoReset:
 		return s.routingCall(ctx, method, params)
 
@@ -567,6 +601,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 			s.Engine.ApplyDNSTunnel(p.Settings.DNSTunnel)
 			// The browser's stack, for the ways built from now on.
 			s.Engine.ApplyBrowser(p.Settings.Ways)
+			s.Engine.ApplyCDN(p.Settings.CDN)
 			// And the log is kept at the level asked for from now on.
 			s.Engine.SetLogLevel(p.Settings.Log.Level)
 		}
@@ -583,6 +618,26 @@ const maxKept = 24
 // profile, before the chain's own, at most maxKept in all, and carries
 // what was remembered of the chain over to it. A profile whose chain was
 // changed since the search began, or that was removed, is left as it is.
+// keepCDN puts addresses a search of a CDN found first in the user's own
+// (cdn.addresses), and has the engine take them.
+func (s *Server) keepCDN(found []string) {
+	settings, err := s.Store.Settings()
+	if err != nil {
+		return
+	}
+	list := slices.Clone(found)
+	for _, a := range settings.CDN.Addresses {
+		if !slices.Contains(list, a) {
+			list = append(list, a)
+		}
+	}
+	settings.CDN.Addresses = list[:min(len(list), config.MaxCDNAddresses)]
+	if err := s.Store.PutSettings(settings); err != nil {
+		return
+	}
+	s.Engine.ApplyCDN(settings.CDN)
+}
+
 func (s *Server) keepFound(searched config.Profile, chain int, found []string) {
 	id := searched.ID
 	p, err := s.Store.Profile(id)

@@ -281,6 +281,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	if settings, err := st.Settings(); err == nil {
 		eng.SetLogLevel(settings.Log.Level)
 		eng.ApplyBrowser(settings.Ways)
+		eng.ApplyCDN(settings.CDN)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.server = &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log}

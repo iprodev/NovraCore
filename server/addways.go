@@ -36,6 +36,8 @@ type WaySpec struct {
 	// Host is the name a CDN serves the server under: for a CDN way, and
 	// for an XHTTP way that is reached through a CDN.
 	Host string `json:"host,omitempty"`
+	// Clean are a CDN way's clean addresses of the CDN (Inbound.Clean).
+	Clean []string `json:"clean,omitempty"`
 	// Plain has an XHTTP way reached over plain HTTP, without TLS (on
 	// port 80, if free). HTTP3 has an XHTTP way over TLS offer HTTP/3 too
 	// (its port free over UDP as well).
@@ -317,6 +319,11 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 			return Inbound{}, err
 		}
 		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Host: strings.TrimSpace(spec.Host), Path: "/" + randomHex(8)}
+		for _, a := range spec.Clean {
+			if a = strings.TrimSpace(a); a != "" {
+				in.Clean = append(in.Clean, a)
+			}
+		}
 	case InboundSSH:
 		p, err := pick("tcp")
 		if err != nil {
@@ -462,6 +469,8 @@ type WayView struct {
 	Name  string `json:"name,omitempty"`
 	Zone  string `json:"zone,omitempty"`
 	Host  string `json:"host,omitempty"`
+	// Clean are a CDN way's clean addresses of the CDN.
+	Clean []string `json:"clean,omitempty"`
 	// Target is a reality way's real site.
 	Target   string `json:"target,omitempty"`
 	Disabled bool   `json:"disabled"`
@@ -518,7 +527,7 @@ func (in Inbound) reach() string {
 func (s *Server) wayView(f *File, i int) WayView {
 	in := f.Inbounds[i]
 	v := WayView{N: i + 1, Type: in.Type, Listen: in.listen(), Sockets: in.sockets(), Reach: in.reach(),
-		Name: in.Name, Zone: in.Zone, Host: in.Host, Target: in.Target, Disabled: in.Disabled,
+		Name: in.Name, Zone: in.Zone, Host: in.Host, Clean: in.Clean, Target: in.Target, Disabled: in.Disabled,
 		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, HTTP3: in.HTTP3, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
@@ -616,6 +625,7 @@ type ChangeWayRequest struct {
 	Address     *string   `json:"address,omitempty"`
 	Name        *string   `json:"name,omitempty"`
 	Host        *string   `json:"host,omitempty"`
+	Clean       *[]string `json:"clean,omitempty"`
 	Path        *string   `json:"path,omitempty"`
 	Mode        *string   `json:"mode,omitempty"`
 	Target      *string   `json:"target,omitempty"`
@@ -679,6 +689,7 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	list(&in.Forms, req.Forms)
 	list(&in.Resolvers, req.Resolvers)
 	list(&in.Peers, req.Peers)
+	list(&in.Clean, req.Clean)
 	if req.Relays != nil {
 		in.Relays = append([]Relay(nil), (*req.Relays)...)
 	}

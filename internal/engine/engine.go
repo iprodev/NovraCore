@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,6 +125,21 @@ func (e *Engine) rtc() func(ctx context.Context, answer, servers string) (net.Co
 // (ways.browser): for the chains built from now on.
 func (e *Engine) ApplyBrowser(w config.WaysSettings) {
 	e.browserOff.Store(w.Browser == config.BrowserOff)
+}
+
+// ApplyCDN takes the user's own addresses of the CDN, which ways through
+// a CDN try first from now on.
+func (e *Engine) ApplyCDN(c config.CDNSettings) {
+	list := slices.Clone(c.Addresses)
+	e.cdnAddrs.Store(&list)
+}
+
+// cdnAddresses are the user's own addresses of the CDN (ApplyCDN).
+func (e *Engine) cdnAddresses() []string {
+	if p := e.cdnAddrs.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // ConnectOptions say how a connection is made.
@@ -250,7 +266,9 @@ type Engine struct {
 	// browserOff: the settings last given keep the ways off the device's
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
-	hub        *hub
+	// cdnAddrs are the user's own addresses of the CDN (ApplyCDN).
+	cdnAddrs atomic.Pointer[[]string]
+	hub      *hub
 	// publishing orders the status updates (publishStatus).
 	publishing sync.Mutex
 	// steady is what is known of the ways that hold, by network.
@@ -290,6 +308,7 @@ type Engine struct {
 	// scan the search asked for through Scan.
 	searches searches
 	scan     scanning
+	cdnScan  scanning
 	// busy is set while a speed test, or a search for a faster way, is
 	// under way.
 	busy atomic.Bool
@@ -404,6 +423,7 @@ var ErrStopped = errors.New("engine: not running")
 // is told by Status and to subscribers.
 func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Settings, o ConnectOptions) error {
 	e.ApplyBrowser(s.Ways)
+	e.ApplyCDN(s.CDN)
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -1055,7 +1075,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web(), RTC: e.rtc(), Names: e.names}
+	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)

@@ -33,6 +33,9 @@ type Env struct {
 	// the ways that ask at once, and a name's last good addresses where
 	// its lookup fails (names.Resolver). Unset, the system looks up.
 	Names *names.Resolver
+	// CDN, if set, returns the user's own addresses of a CDN that work on
+	// their network (clean IPs), which a way through a CDN tries first.
+	CDN func() []string
 	// Keep, if set, holds what the stages of the engine's chains have
 	// together (Keeper).
 	Keep *Keeper

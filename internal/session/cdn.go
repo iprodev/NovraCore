@@ -6,12 +6,15 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -44,6 +47,14 @@ type cdnOptions struct {
 	// Server is where the CDN is reached, as host:port: its address for
 	// Host, or another of its addresses.
 	Server string `json:"server"`
+	// Servers are more of the CDN's addresses that work where the
+	// server's own name does not (clean IPs): an address alone (Server's
+	// port) or with its port. They and the user's own (transport.Env's
+	// CDN) are tried before Server.
+	Servers []string `json:"servers,omitempty"`
+	// Only has Server alone tried: not the address that answered last,
+	// Servers or the user's own (to check one address).
+	Only bool `json:"only,omitempty"`
 	// Host is the name the CDN serves the server under.
 	Host string `json:"host"`
 	// Path is the WebSocket's path.
@@ -65,6 +76,9 @@ type CDN struct {
 	tunnel
 	below    transport.StreamDialer
 	server   transport.Address
+	servers  []transport.Address // the link's other addresses
+	own      func() []string     // the user's (transport.Env's CDN)
+	only     bool                // Server alone (cdnOptions.Only)
 	host     string
 	location *url.URL
 	tls      carrier.Options
@@ -95,6 +109,14 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	server, err := transport.ParseAddress(serverText)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: server: %v", transport.ErrBadOptions, err)
+	}
+	var servers []transport.Address
+	for _, a := range opts.Servers {
+		at, err := cdnAddress(a, server.Port())
+		if err != nil {
+			return nil, fmt.Errorf("%w: session cdn: servers: %v", transport.ErrBadOptions, err)
+		}
+		servers = append(servers, at)
 	}
 	location, err := url.Parse("wss://" + opts.Host + opts.Path)
 	if err != nil {
@@ -134,6 +156,9 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	s := &CDN{
 		below:    dialer,
 		server:   server,
+		servers:  servers,
+		own:      env.CDN,
+		only:     opts.Only,
 		host:     opts.Host,
 		location: location,
 		tls:      tlsOpts,
@@ -145,16 +170,177 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	return s, nil
 }
 
-func (s *CDN) Name() string                       { return CDNName }
-func (s *CDN) Capabilities() transport.Capability { return transport.CapTunnel }
-
-func (s *CDN) dial(ctx context.Context) (*leg, error) {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
-		defer cancel()
+// cdnAddress reads an address of the CDN: an IP alone (port given), or
+// with its port.
+func cdnAddress(a string, port uint16) (transport.Address, error) {
+	if _, _, err := net.SplitHostPort(a); err != nil {
+		a = net.JoinHostPort(a, strconv.Itoa(int(port)))
 	}
-	raw, err := s.below.DialStream(ctx, s.server)
+	at, err := transport.ParseAddress(a)
+	if err != nil {
+		return transport.Address{}, err
+	}
+	if _, ok := at.IP(); !ok {
+		return transport.Address{}, fmt.Errorf("%q is not an IP address", a)
+	}
+	return at, nil
+}
+
+// cdnGood is, by the name a CDN serves a server under, the address of it
+// that last answered: tried first next time.
+var cdnGood sync.Map
+
+// cdnStagger is how long an address is given alone before the next is
+// tried beside it; cdnSpread, within how long all are under way, however
+// many there are.
+var (
+	cdnStagger = 1200 * time.Millisecond
+	cdnSpread  = 6 * time.Second
+)
+
+// addresses are where the CDN is tried, in turn: the one that answered
+// last, the user's own, the link's, and the server's name.
+func (s *CDN) addresses() []transport.Address {
+	if s.only {
+		return []transport.Address{s.server}
+	}
+	var list []transport.Address
+	seen := map[string]bool{}
+	add := func(a transport.Address) {
+		if k := a.String(); !seen[k] {
+			seen[k] = true
+			list = append(list, a)
+		}
+	}
+	if v, ok := cdnGood.Load(s.host); ok {
+		add(v.(transport.Address))
+	}
+	if s.own != nil {
+		for _, a := range s.own() {
+			if at, err := cdnAddress(a, s.server.Port()); err == nil {
+				add(at)
+			}
+		}
+	}
+	for _, a := range s.servers {
+		add(a)
+	}
+	add(s.server)
+	return list
+}
+
+// reach makes TLS to the CDN for the server's name: at one of its
+// addresses, each given a while alone (cdnStagger, less when there are
+// many, so that all are under way within cdnSpread) before the next is
+// tried beside it, the first to finish the handshake taken and
+// remembered.
+func (s *CDN) reach(ctx context.Context) (net.Conn, error) {
+	list := s.addresses()
+	if len(list) == 1 {
+		return s.handshake(ctx, list[0])
+	}
+	stagger := min(cdnStagger, cdnSpread/time.Duration(len(list)))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		at   transport.Address
+		err  error
+	}
+	results := make(chan result, len(list))
+	started, failed := 0, 0
+	// The others that finish anyway are let go.
+	letGo := func(left int) {
+		go func() {
+			for range left {
+				if o := <-results; o.conn != nil {
+					o.conn.Close()
+				}
+			}
+		}()
+	}
+	var errs []error
+	next := time.NewTimer(0)
+	defer next.Stop()
+	for {
+		select {
+		case <-next.C:
+			if started < len(list) {
+				at := list[started]
+				started++
+				go func() {
+					c, err := s.handshake(ctx, at)
+					results <- result{c, at, err}
+				}()
+				next.Reset(stagger)
+			}
+		case r := <-results:
+			if r.err == nil {
+				cancel()
+				letGo(started - failed - 1)
+				if r.at != s.server {
+					s.logger.Debug("the CDN answered at another of its addresses", "address", r.at.String())
+				}
+				cdnGood.Store(s.host, r.at)
+				return r.conn, nil
+			}
+			failed++
+			errs = append(errs, r.err)
+			if failed == len(list) {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, errors.Join(errs...)
+			}
+			if failed == started && started < len(list) {
+				// None is on its way: the next at once.
+				next.Reset(0)
+			}
+		case <-ctx.Done():
+			letGo(started - failed)
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// CDNProbe makes TLS to the CDN of a CDN way at at, as the way does and
+// for the name it is for, through below (raw is the way's session stage's
+// options), and says how long it took. Nothing is sent through it.
+func CDNProbe(ctx context.Context, below transport.Stage, raw json.RawMessage, at transport.Address) (time.Duration, error) {
+	st, err := newCDN(ctx, transport.Env{}, below, raw)
+	if err != nil {
+		return 0, err
+	}
+	s := st.(*CDN)
+	defer s.Close()
+	start := time.Now()
+	conn, err := s.handshake(ctx, at)
+	if err != nil {
+		return 0, err
+	}
+	took := time.Since(start)
+	conn.Close()
+	return took, nil
+}
+
+// CDNWay reads a CDN way's session stage's options: the name it is for,
+// and where it reaches the CDN.
+func CDNWay(raw json.RawMessage) (host string, server transport.Address, err error) {
+	var opts cdnOptions
+	if err := transport.DecodeOptions(raw, &opts); err != nil {
+		return "", transport.Address{}, err
+	}
+	text := opts.Server
+	if text == "" {
+		text = net.JoinHostPort(opts.Host, "443")
+	}
+	server, err = transport.ParseAddress(text)
+	return opts.Host, server, err
+}
+
+// handshake makes TLS to the CDN at at, for the server's name.
+func (s *CDN) handshake(ctx context.Context, at transport.Address) (net.Conn, error) {
+	raw, err := s.below.DialStream(ctx, at)
 	if err != nil {
 		return nil, err
 	}
@@ -168,10 +354,27 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 	// A WebSocket is opened over HTTP/1.1.
 	conn, _, err := s.tls.HandshakeTLS(ctx, stream, s.host, []string{"http/1.1"})
 	if err != nil {
+		raw.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("session cdn: TLS: %w", err)
+		return nil, fmt.Errorf("session cdn: TLS at %s: %w", at.String(), err)
+	}
+	return conn, nil
+}
+
+func (s *CDN) Name() string                       { return CDNName }
+func (s *CDN) Capabilities() transport.Capability { return transport.CapTunnel }
+
+func (s *CDN) dial(ctx context.Context) (*leg, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+		defer cancel()
+	}
+	conn, err := s.reach(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(dl)

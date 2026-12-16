@@ -31,6 +31,7 @@ type service struct {
 	socket string
 	store  *store.Store
 	exits  *testpeer.Exits
+	srv    *Server
 }
 
 // socketDir returns a directory for a socket with a short path: a test's
@@ -80,8 +81,9 @@ func startWith(t *testing.T, admit func(net.Conn) (Access, error)) *service {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
 	go func() { eng.Run(ctx); done <- struct{}{} }()
+	srv := &Server{Engine: eng, Store: st, Version: "novrad test", Admit: admit}
 	go func() {
-		(&Server{Engine: eng, Store: st, Version: "novrad test", Admit: admit}).Serve(ctx, ln)
+		srv.Serve(ctx, ln)
 		done <- struct{}{}
 	}()
 	t.Cleanup(func() {
@@ -94,7 +96,7 @@ func startWith(t *testing.T, admit func(net.Conn) (Access, error)) *service {
 			}
 		}
 	})
-	return &service{socket: socket, store: st, exits: exits}
+	return &service{socket: socket, store: st, exits: exits, srv: srv}
 }
 
 func (s *service) client(t *testing.T) *Client {

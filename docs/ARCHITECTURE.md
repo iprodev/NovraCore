@@ -1000,6 +1000,17 @@ bytes:
   carried in binary messages. Every other request gets the decoy, or the
   server's page. The CDN sees what the client sends only as encrypted
   Noise; the network sees a site of the CDN's.
+  Where the CDN's own addresses for the name are blocked and others of
+  its are not (clean IPs), the way's `clean` addresses go into links as
+  the session's `servers`, and the user's own (the settings'
+  `cdn.addresses`) are tried before them: the client tries the address
+  that answered last, then the user's, then the link's, then the CDN's
+  name, each given 1.2 s alone before the next is tried beside it (less
+  when there are many: all are under way within 6 s), the name it asks
+  for always the server's. `cdn.scan` looks for such
+  addresses in the CDN's ranges (Cloudflare's by default): a handshake
+  for the name at each of a few hundred, in as many /24s, then the way
+  itself carried through the soonest.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for
@@ -1116,8 +1127,8 @@ for none), a date their access ends (none for never), and can be turned off.
 
 - An inbound is a way in: its type, where it listens, and what a link needs
   to reach it (`address` and `name` for `tls` and `quic`, `address`,
-  `target` and `server_names` for `reality`, `host`, `path` and `address`
-  for `cdn`, `zone` and `resolvers` for `dns`).
+  `target` and `server_names` for `reality`, `host`, `path`, `address`
+  and its `clean` addresses for `cdn`, `zone` and `resolvers` for `dns`).
 - **The management API** listens on the machine's loopback unless told
   otherwise, and asks for the token as a bearer token: users listed with
   what they have used, one added (its key made, its link returned), changed

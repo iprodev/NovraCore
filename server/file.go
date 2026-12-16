@@ -182,11 +182,15 @@ type Inbound struct {
 	// as well, QUIC over UDP: to the server itself, which then listens
 	// on Listen's UDP port too and says so to its TCP clients (Alt-Svc),
 	// as a site that offers it does; or, through a CDN, to the CDN.
-	Host  string `json:"host,omitempty"`
-	Path  string `json:"path,omitempty"`
-	Mode  string `json:"mode,omitempty"`
-	Plain bool   `json:"plain,omitempty"`
-	HTTP3 bool   `json:"http3,omitempty"`
+	Host string `json:"host,omitempty"`
+	// Clean, for a CDN way, are addresses of the CDN that work where its
+	// name does not (clean IPs): links have clients try them before the
+	// name, sending the name as before.
+	Clean []string `json:"clean,omitempty"`
+	Path  string   `json:"path,omitempty"`
+	Mode  string   `json:"mode,omitempty"`
+	Plain bool     `json:"plain,omitempty"`
+	HTTP3 bool     `json:"http3,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -915,6 +919,14 @@ func (in Inbound) validate() error {
 		}
 		if _, err := in.address(); err != nil {
 			return fmt.Errorf("address: %v", err)
+		}
+		if len(in.Clean) > config.MaxCDNAddresses {
+			return fmt.Errorf("clean: at most %d addresses", config.MaxCDNAddresses)
+		}
+		for _, a := range in.Clean {
+			if err := config.CheckCDNAddress(a); err != nil {
+				return fmt.Errorf("clean: %v", err)
+			}
 		}
 		if err := otherCertificate(in); err != nil {
 			return err

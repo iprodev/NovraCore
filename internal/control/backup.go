@@ -133,6 +133,7 @@ func (s *Server) importBackup(access Access, p BackupImportParams) (BackupImport
 		if s.Engine != nil {
 			s.Engine.ApplyDNSTunnel(b.Settings.DNSTunnel)
 			s.Engine.ApplyBrowser(b.Settings.Ways)
+			s.Engine.ApplyCDN(b.Settings.CDN)
 		}
 	}
 	return BackupImportResult{Profiles: len(b.Profiles), Settings: settings}, nil

@@ -24,6 +24,8 @@ type Update struct {
 	Log json.RawMessage `json:"log,omitempty"`
 	// Scan is set for how a search for resolvers goes (Engine.Scan).
 	Scan *ScanUpdate `json:"scan,omitempty"`
+	// CDNScan tells how a search of a CDN goes (ScanCDN).
+	CDNScan *CDNScanUpdate `json:"cdn_scan,omitempty"`
 }
 
 // maxBacklog is how many updates wait for a subscriber that is slow. Log

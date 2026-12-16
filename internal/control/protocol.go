@@ -56,6 +56,8 @@ const (
 	MethodGeoReset            = "geo.reset"
 	MethodBackupExport        = "backup.export"
 	MethodBackupImport        = "backup.import"
+	MethodCDNScan             = "cdn.scan"
+	MethodCDNCancel           = "cdn.cancel"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -342,6 +344,25 @@ type ScanParams struct {
 	Chain *int `json:"chain,omitempty"`
 	// Keep puts what is found into the profile, before its own
 	// resolvers, once the search is over.
+	Keep bool `json:"keep,omitempty"`
+}
+
+// CDNScanParams are the parameters of cdn.scan.
+type CDNScanParams struct {
+	// Profile is the ID of the profile to search addresses of its CDN
+	// for.
+	Profile string `json:"profile"`
+	// Chain is the index of its way through a CDN; absent, its first.
+	Chain *int `json:"chain,omitempty"`
+	// Ranges are where to search, as prefixes (CIDR); Cloudflare's if
+	// absent.
+	Ranges []string `json:"ranges,omitempty"`
+	// Tries is how many addresses are tried (400 if absent, at most
+	// 4096); Want, how many of the soonest are checked whole (8).
+	Tries int `json:"tries,omitempty"`
+	Want  int `json:"want,omitempty"`
+	// Keep puts the addresses that carried the way into the settings'
+	// cdn.addresses, first, once the search is over.
 	Keep bool `json:"keep,omitempty"`
 }
 
