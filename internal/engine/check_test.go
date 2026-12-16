@@ -23,9 +23,9 @@ import (
 // answers does not. Not while the device saves (SetSaving), and not with
 // ways.check off.
 func TestCheckTheOtherWays(t *testing.T) {
-	defer func(first time.Duration, every [2]time.Duration) {
-		checkFirst, checkEvery = first, every
-	}(checkFirst, checkEvery)
+	// Put back after the engines stopped (cleanups run last first).
+	first, every := checkFirst, checkEvery
+	t.Cleanup(func() { checkFirst, checkEvery = first, every })
 	checkFirst, checkEvery = 200*time.Millisecond, [2]time.Duration{300 * time.Millisecond, 400 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

@@ -281,13 +281,14 @@ func TestTheChainThatConnectedIsTriedFirst(t *testing.T) {
 	if got := w.Builds(); got != "b" {
 		t.Errorf("built %q", got)
 	}
-	// When what is remembered fails, the others in their order; and
+	// When what is remembered fails, the others: c, nothing known of
+	// it, before a, which failed on this network lately (fresh.go); and
 	// what connects then is what is remembered.
 	again()
 	w.Break("b", true)
 	w.Break("a", true)
 	connect("c")
-	if got := w.Builds(); got != "b a c" {
+	if got := w.Builds(); got != "b c" {
 		t.Errorf("built %q", got)
 	}
 	again()
@@ -458,7 +459,9 @@ func TestChainsThatHoldTheSameAreNotRaced(t *testing.T) {
 	}
 
 	// When every chain fails, the reasons are in the order the chains
-	// were to be tried: b, which connected last, first.
+	// were to be tried: b, which connected last, first; then c, nothing
+	// known of it (its attempt was called off when b connected), before
+	// a, which failed here lately (fresh.go).
 	if err := e.Disconnect(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +471,7 @@ func TestChainsThatHoldTheSameAreNotRaced(t *testing.T) {
 	}
 	s := await(t, e, StateFailed)
 	reasons := regexp.MustCompile(`chain \d`).FindAllString(s.Error, -1)
-	if !reflect.DeepEqual(reasons, []string{"chain 1", "chain 0", "chain 2"}) {
+	if !reflect.DeepEqual(reasons, []string{"chain 1", "chain 2", "chain 0"}) {
 		t.Errorf("the reasons: %s", s.Error)
 	}
 	if clashes := w.Clashes(); len(clashes) != 0 {
