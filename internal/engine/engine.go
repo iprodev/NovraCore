@@ -245,6 +245,8 @@ type Engine struct {
 	// forcedAt is when the session last had to leave a way (its way
 	// down, or not holding): a faster way is not looked for soon after.
 	forcedAt atomic.Int64
+	// saving: the device saves its battery or data (SetSaving).
+	saving atomic.Bool
 	// browserOff: the settings last given keep the ways off the device's
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
@@ -688,9 +690,10 @@ func (e *Engine) Run(ctx context.Context) {
 				keep := transport.NewKeeper()
 				s.keep = keep
 				context.AfterFunc(s.ctx, func() { keep.Close() })
-				s.work.Add(2)
+				s.work.Add(3)
 				go e.keepWays(s)
 				go e.keepBest(s)
+				go e.keepChecking(s)
 				if err := e.listen(s, kept); err != nil {
 					s.cancel()
 					s = nil

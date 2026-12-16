@@ -169,7 +169,18 @@ type WaysSettings struct {
 	// they send is a browser's in every byte; "off", always the engine's
 	// own.
 	Browser string `json:"browser,omitempty"`
+	// Check: "" (the default), while connected and calm, another way or
+	// two is tried now and then, for a moment and a few kilobytes, so that
+	// what the engine knows of the ways here is fresh when the one in use
+	// is lost (not in a battery or data saver); "off", never.
+	Check string `json:"check,omitempty"`
 }
+
+// CheckOff is WaysSettings.Check for no checks of the other ways.
+const CheckOff = "off"
+
+// Checks reports whether the other ways are checked now and then.
+func (w WaysSettings) Checks() bool { return w.Check != CheckOff }
 
 // BrowserOff is WaysSettings.Browser for ways that never use the
 // device's browser stack.
@@ -478,6 +489,11 @@ func (s *Settings) Validate() error {
 	case "", BrowserOff:
 	default:
 		return bad("ways.browser: %q: want \"\" (the browser's stack where there is one) or off", s.Ways.Browser)
+	}
+	switch s.Ways.Check {
+	case "", CheckOff:
+	default:
+		return bad("ways.check: %q: want \"\" (now and then) or off", s.Ways.Check)
 	}
 	if n := s.Experimental.MASQUEConnections; n < 0 || n > MaxMASQUEConnections {
 		return bad("experimental.masque_connections: want 0 to %d", MaxMASQUEConnections)

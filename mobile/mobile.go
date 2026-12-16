@@ -357,6 +357,11 @@ func failure(err error) error {
 // connection is looked at now instead of when it is next due.
 func (s *Service) NetworkChanged() { s.engine.Check() }
 
+// SetSaving tells the engine whether the device saves its battery or data
+// (Android's battery saver, Data Saver): it checks no other ways
+// meanwhile.
+func (s *Service) SetSaving(on bool) { s.engine.SetSaving(on) }
+
 // Close takes the connection down and stops the engine.
 func (s *Service) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
