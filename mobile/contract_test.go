@@ -276,6 +276,13 @@ func TestWhatTheAppReads(t *testing.T) {
 		t.Fatal("a search began for a profile with no DNS tunnel")
 	}
 	answers["error, scan of a profile with no DNS tunnel"] = steady(t, err.Error())
+	// And a search of a CDN, for one with a way through a CDN.
+	_, err = s.Call("cdn.scan", `{"profile":"home"}`)
+	if err == nil {
+		t.Fatal("a search of a CDN began for a profile with no way through one")
+	}
+	answers["error, cdn scan of a profile with no CDN way"] = steady(t, err.Error())
+	ask("cdn.cancel", "cdn.cancel", nil)
 	ask("profiles.delete", "profiles.delete", map[string]any{"id": "home"})
 
 	// One that does: of its two resolvers one is the tunnel's server and
