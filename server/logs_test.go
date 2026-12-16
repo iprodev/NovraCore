@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -77,7 +78,7 @@ func TestTheLogOverTheAPI(t *testing.T) {
 	first.stop()
 
 	logs := NewLogs(slog.LevelInfo)
-	var out bytes.Buffer
+	var out lockedBuffer // the server's goroutines write as the test reads
 	s, err := Open(path, slog.New(logs.Handler(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug}))))
 	if err != nil {
 		t.Fatal(err)
@@ -281,4 +282,22 @@ func TestTheLogInAFile(t *testing.T) {
 	if logs.FileMax() != 1<<20 {
 		t.Errorf("the most: %d", logs.FileMax())
 	}
+}
+
+// lockedBuffer is a buffer written and read from several goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
