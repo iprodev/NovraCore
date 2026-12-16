@@ -38,6 +38,12 @@ type SystemView struct {
 	UDP int `json:"udp"`
 	// Process is novra-server itself.
 	Process ProcessView `json:"process"`
+	// Addresses are the machine's own (not loopback or link-local).
+	Addresses []string `json:"addresses,omitempty"`
+	// Online is how many devices are connected now, and how many by
+	// each kind of way (a device on two ways counts in both).
+	Online      int            `json:"online"`
+	OnlineByWay map[string]int `json:"online_by_way"`
 }
 
 // Amounts are a total and how much of it is used, in bytes.
@@ -58,8 +64,14 @@ type Traffic struct {
 type ProcessView struct {
 	Memory     int64 `json:"memory"`
 	Goroutines int   `json:"goroutines"`
+	Threads    int   `json:"threads"`
 	// Uptime is how long the server has run, in seconds.
-	Uptime int64 `json:"uptime"`
+	Uptime  int64  `json:"uptime"`
+	Version string `json:"version,omitempty"`
+	// CanRestart: the API can start the program again.
+	CanRestart bool `json:"can_restart"`
+	// Log is the level the log is kept at, where the API shows it.
+	Log string `json:"log,omitempty"`
 }
 
 // sampler keeps the last two readings of what moves (the processors'
@@ -146,23 +158,7 @@ func (s *Server) System() SystemView {
 			v.Load[i], _ = strconv.ParseFloat(f[i], 64)
 		}
 	}
-	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
-		m := map[string]int64{}
-		sc := bufio.NewScanner(bytes.NewReader(b))
-		for sc.Scan() {
-			k, rest, ok := strings.Cut(sc.Text(), ":")
-			if !ok {
-				continue
-			}
-			f := strings.Fields(rest)
-			if len(f) > 0 {
-				n, _ := strconv.ParseInt(f[0], 10, 64)
-				m[k] = n * 1024
-			}
-		}
-		v.Memory = Amounts{Total: m["MemTotal"], Used: m["MemTotal"] - m["MemAvailable"]}
-		v.Swap = Amounts{Total: m["SwapTotal"], Used: m["SwapTotal"] - m["SwapFree"]}
-	}
+	v.Memory, v.Swap = memoryNow()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		f := strings.Fields(string(b))
 		if len(f) > 0 {
@@ -189,7 +185,36 @@ func (s *Server) System() SystemView {
 	if !s.since.IsZero() {
 		v.Process.Uptime = int64(s.now().Sub(s.since).Seconds())
 	}
+	v.Process.Threads = threadsNow()
+	v.Process.Version = s.version
+	v.Process.CanRestart = s.restart != nil
+	if s.logs != nil {
+		v.Process.Log = levelName(s.logs.Level())
+	}
+	v.Addresses = machineAddresses()
+	v.Online, v.OnlineByWay = s.onlineByWay()
 	return v
+}
+
+// onlineByWay counts the devices connected, in all and by kind of way.
+func (s *Server) onlineByWay() (int, map[string]int) {
+	by := map[string]int{}
+	n := 0
+	for _, devices := range s.book.online() {
+		for _, d := range devices {
+			n++
+			for _, w := range d.Ways {
+				by[w]++
+			}
+		}
+	}
+	return n, by
+}
+
+// onlineDevices is how many devices are connected now.
+func (s *Server) onlineDevices() int {
+	n, _ := s.onlineByWay()
+	return n
 }
 
 // countLines is how many entries a /proc/net table has: its lines but the

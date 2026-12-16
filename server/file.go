@@ -65,7 +65,8 @@ type File struct {
 	// State is the file where what each user has used is kept. Default
 	// "/var/lib/novra-server/state.json".
 	State string `json:"state,omitempty"`
-	// Log is how much to log: "debug", "info" (the default) or "warn".
+	// Log is how much to log: "debug", "info" (the default), "warn" or
+	// "error".
 	Log string `json:"log,omitempty"`
 	// ISPList is where the list of networks and their providers is
 	// downloaded from, that tells the provider of a client's network in
@@ -563,9 +564,9 @@ func (f *File) Validate() error {
 		return bad("exit: unknown mode %q", f.Exit.Mode)
 	}
 	switch f.Log {
-	case "", "debug", "info", "warn":
+	case "", "debug", "info", "warn", "error":
 	default:
-		return bad("log: %q is not debug, info or warn", f.Log)
+		return bad("log: %q is not debug, info, warn or error", f.Log)
 	}
 	listening := map[string]string{}
 	active := 0

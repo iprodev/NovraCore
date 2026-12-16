@@ -69,6 +69,12 @@ type Server struct {
 	version string
 	since   time.Time
 	sampler sampler
+	// logs, if given (UseLogs), are the log's last lines and its level,
+	// for the API; hist, the machine over the last day; restart, if set,
+	// starts the program again.
+	logs    *Logs
+	hist    history
+	restart func()
 
 	// reports are what clients told of how their ways did; countriesOf
 	// tells where they came from.
@@ -190,6 +196,9 @@ func (s *Server) apply(f *File) error {
 		return err
 	}
 	s.mu.Lock()
+	if s.logs != nil && s.file != nil && f.Log != s.file.Log {
+		s.logs.SetLevel(f.LogLevel())
+	}
 	s.file = f
 	s.exit = exit
 	started := s.started
@@ -272,6 +281,7 @@ func (s *Server) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		live.stopAll()
 	}()
+	go s.hist.run(ctx, s.onlineDevices)
 	live.apply(f)
 	var starts []func() error
 	starts = append(starts, func() error {
@@ -401,11 +411,14 @@ func (s *Server) Run(ctx context.Context) error {
 
 // LogLevel is the level the file's "log" names.
 func (f *File) LogLevel() slog.Level {
-	switch f.Log {
-	case "debug":
-		return slog.LevelDebug
-	case "warn":
-		return slog.LevelWarn
-	}
-	return slog.LevelInfo
+	level, _ := levelOf(f.Log)
+	return level
 }
+
+// UseLogs gives the server the log's keeper its logger writes through:
+// the API then shows the log, and changes its level.
+func (s *Server) UseLogs(l *Logs) { s.logs = l }
+
+// SetRestart gives the server a way to start its program again (as
+// systemd does when the program ends): the API then offers it.
+func (s *Server) SetRestart(restart func()) { s.restart = restart }

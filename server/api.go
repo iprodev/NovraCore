@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -180,6 +181,54 @@ func (s *Server) api(token string) http.Handler {
 	mux.HandleFunc("PUT /api/shared", s.apiShared)
 	mux.HandleFunc("GET /api/system", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.System(), nil)
+	})
+	mux.HandleFunc("GET /api/system/history", func(w http.ResponseWriter, r *http.Request) {
+		window, _ := strconv.Atoi(r.URL.Query().Get("window"))
+		if window == 0 {
+			window = 120
+		}
+		reply(w, s.hist.window(window, s.now()), nil)
+	})
+	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
+		if s.logs == nil {
+			reply(w, nil, &apiError{http.StatusNotFound, "this server keeps no log for the API", ErrConfig})
+			return
+		}
+		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		lines, last := s.logs.After(after, limit)
+		if lines == nil {
+			lines = []LogLine{}
+		}
+		reply(w, map[string]any{"level": levelName(s.logs.Level()), "lines": lines, "last": last}, nil)
+	})
+	mux.HandleFunc("PUT /api/log", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Level string `json:"level"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetLogLevel(req.Level); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, map[string]string{"level": req.Level}, nil)
+	})
+	mux.HandleFunc("POST /api/restart", func(w http.ResponseWriter, r *http.Request) {
+		if s.restart == nil {
+			reply(w, nil, &apiError{http.StatusConflict, "this server cannot start itself again: it is not run by systemd", ErrConfig})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]bool{"restarting": true})
+		s.log.Info("starting again, as the API asked")
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			s.restart()
+		}()
 	})
 	mux.HandleFunc("GET /api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Ways(), nil)

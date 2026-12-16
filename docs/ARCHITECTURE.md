@@ -2271,7 +2271,14 @@ Novra is licensed under **AGPL-3.0-or-later**.
   ports stay, and so do the device's own loopback addresses and `0.0.0.0`.
   Nothing turns it off, debug logging included. How much is logged is a
   setting (`log.level`: debug, info, warn, error, none), changed while
-  the engine runs.
+  the engine runs. A server's log is its operator's and keeps addresses;
+  `server.Logs` keeps its last 5,000 lines (at most 2 MB) for the
+  management API (`GET /api/logs?after=SEQ`), and `PUT /api/log` changes
+  its level at once and in the file. A panel shows it with addresses
+  hidden until asked. The server also keeps the machine every two
+  seconds for an hour and every minute for a day
+  (`GET /api/system/history?window=SECONDS`), and under systemd can be
+  started again from the API (`POST /api/restart`).
 - **Concurrency:** every goroutine is started by an owner that cancels it via
   context and waits for it before returning.
 - **Testing:** table-driven unit tests; fuzz tests for every codec; an
