@@ -52,6 +52,10 @@ func startUsersServer(t *testing.T, ctx context.Context, users ...server.User) *
 		t.Fatal(err)
 	}
 	tlsPort, dnsPort := loopbackPort(t), loopbackPort(t)
+	for dnsPort == tlsPort {
+		// The first was let go, and could be had again.
+		dnsPort = loopbackPort(t)
+	}
 	f := &server.File{
 		Exit: server.Exit{AllowPrivate: true},
 		Inbounds: []server.Inbound{
