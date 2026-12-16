@@ -476,6 +476,12 @@ type WayView struct {
 	Host  string `json:"host,omitempty"`
 	// Clean are a CDN way's clean addresses of the CDN.
 	Clean []string `json:"clean,omitempty"`
+	// Hosts are more ways to reach the way (Inbound.Hosts).
+	Hosts []WayHost `json:"hosts,omitempty"`
+	// Spares and Watch are a reality way's spare targets and whether it
+	// moves to one on its own.
+	Spares []string `json:"spares,omitempty"`
+	Watch  bool     `json:"watch,omitempty"`
 	// Target is a reality way's real site.
 	Target   string `json:"target,omitempty"`
 	Disabled bool   `json:"disabled"`
@@ -532,7 +538,7 @@ func (in Inbound) reach() string {
 func (s *Server) wayView(f *File, i int) WayView {
 	in := f.Inbounds[i]
 	v := WayView{N: i + 1, Type: in.Type, Listen: in.listen(), Sockets: in.sockets(), Reach: in.reach(),
-		Name: in.Name, Zone: in.Zone, Host: in.Host, Clean: in.Clean, Target: in.Target, Disabled: in.Disabled,
+		Name: in.Name, Zone: in.Zone, Host: in.Host, Clean: in.Clean, Hosts: in.Hosts, Spares: in.Spares, Watch: in.Watch, Target: in.Target, Disabled: in.Disabled,
 		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, HTTP3: in.HTTP3, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
@@ -635,10 +641,16 @@ type ChangeWayRequest struct {
 	Port     int   `json:"port,omitempty"`
 	Disabled *bool `json:"disabled,omitempty"`
 
-	Address     *string   `json:"address,omitempty"`
-	Name        *string   `json:"name,omitempty"`
-	Host        *string   `json:"host,omitempty"`
-	Clean       *[]string `json:"clean,omitempty"`
+	Address *string   `json:"address,omitempty"`
+	Name    *string   `json:"name,omitempty"`
+	Host    *string   `json:"host,omitempty"`
+	Clean   *[]string `json:"clean,omitempty"`
+	// Hosts replaces the way's hosts; [] takes them away.
+	Hosts *[]WayHost `json:"hosts,omitempty"`
+	// Spares replaces a reality way's spare targets (host or host:port);
+	// Watch turns its moving on its own on or off.
+	Spares      *[]string `json:"spares,omitempty"`
+	Watch       *bool     `json:"watch,omitempty"`
 	Path        *string   `json:"path,omitempty"`
 	Mode        *string   `json:"mode,omitempty"`
 	Target      *string   `json:"target,omitempty"`
@@ -703,6 +715,27 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	list(&in.Resolvers, req.Resolvers)
 	list(&in.Peers, req.Peers)
 	list(&in.Clean, req.Clean)
+	if req.Spares != nil {
+		in.Spares = nil
+		for _, sp := range *req.Spares {
+			if n, err := normalTarget(sp); err == nil {
+				sp = n
+			}
+			if !slices.Contains(in.Spares, sp) {
+				in.Spares = append(in.Spares, sp)
+			}
+		}
+	}
+	if req.Watch != nil {
+		in.Watch = *req.Watch
+	}
+	if req.Hosts != nil {
+		in.Hosts = nil
+		for _, h := range *req.Hosts {
+			h.Address, h.Name, h.Note = strings.TrimSpace(h.Address), strings.TrimSpace(h.Name), strings.TrimSpace(h.Note)
+			in.Hosts = append(in.Hosts, h)
+		}
+	}
 	if req.Relays != nil {
 		in.Relays = append([]Relay(nil), (*req.Relays)...)
 	}

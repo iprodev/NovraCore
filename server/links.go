@@ -452,63 +452,25 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 		exit = ExitSOCKS5
 	}
 	var chains []config.Chain
-	for i, in := range f.Inbounds {
+	for i, way := range f.Inbounds {
 		// A TURN way is not a way to the server: the WebRTC ways that
 		// name it go through it.
-		if in.Disabled || in.Type == InboundTURN {
+		if way.Disabled || way.Type == InboundTURN {
 			continue
 		}
-		var c config.Chain
-		var err error
-		forms := in.forms()
-		switch in.Type {
-		case InboundTLS:
-			c, err = tlsChain(exit, in, pins[i], public, userKey)
-		case InboundReality:
-			c, err = realityChain(exit, in, public, userKey)
-		case InboundCDN:
-			c, err = cdnChain(exit, in, public, userKey)
-		case InboundXHTTP:
-			c, err = xhttpChain(exit, in, pins[i], public, userKey)
-		case InboundSSH:
-			c, err = sshChain(exit, in, pins[i], public, userKey)
-		case InboundWebRTC:
-			c, err = webrtcChain(exit, in, pins[i], public, userKey)
-		case InboundQUIC:
-			c, err = quicChain(exit, in, pins[i], public, userKey)
-		case InboundDNS:
-			c, err = dnsChain(exit, in, public, userKey)
-		}
-		if err != nil {
-			return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
-		}
-		if len(forms) == 0 {
-			chains = append(chains, c)
-			if in.Type == InboundWebRTC {
-				// And a way through each relay.
-				for _, rs := range relaysOf(f, in, u, nil) {
-					rc, err := withRelays(c, rs)
-					if err != nil {
-						return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
-					}
-					chains = append(chains, rc)
-				}
+		// The way itself, then each of its hosts.
+		reaches := []Inbound{way}
+		for _, h := range way.Hosts {
+			if !h.Off {
+				reaches = append(reaches, way.asHost(h))
 			}
-			continue
 		}
-		for _, form := range forms {
-			fc, err := withForm(c, form)
+		for _, in := range reaches {
+			cs, err := wayChains(f, i, in, exit, pins[i], public, userKey, u)
 			if err != nil {
 				return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
 			}
-			chains = append(chains, fc)
-		}
-		if in.Type == InboundXHTTP && in.HTTP3 {
-			fc, err := withForm(c, config.FormH3)
-			if err != nil {
-				return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
-			}
-			chains = append(chains, fc)
+			chains = append(chains, cs...)
 		}
 	}
 	host := serverName(f)
@@ -518,6 +480,65 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 	}
 	p := config.Profile{Schema: config.SchemaVersion, ID: profileID(host), Name: name, Chains: chains}
 	return p, p.Validate()
+}
+
+// wayChains are the chains of way in i, as in reaches it: one for each of
+// its forms, and through each of its relays.
+func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []byte, u *User) ([]config.Chain, error) {
+	var c config.Chain
+	var err error
+	forms := in.forms()
+	switch in.Type {
+	case InboundTLS:
+		c, err = tlsChain(exit, in, pin, public, userKey)
+	case InboundReality:
+		c, err = realityChain(exit, in, public, userKey)
+	case InboundCDN:
+		c, err = cdnChain(exit, in, public, userKey)
+	case InboundXHTTP:
+		c, err = xhttpChain(exit, in, pin, public, userKey)
+	case InboundSSH:
+		c, err = sshChain(exit, in, pin, public, userKey)
+	case InboundWebRTC:
+		c, err = webrtcChain(exit, in, pin, public, userKey)
+	case InboundQUIC:
+		c, err = quicChain(exit, in, pin, public, userKey)
+	case InboundDNS:
+		c, err = dnsChain(exit, in, public, userKey)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var chains []config.Chain
+	if len(forms) == 0 {
+		chains = append(chains, c)
+		if in.Type == InboundWebRTC {
+			// And a way through each relay.
+			for _, rs := range relaysOf(f, f.Inbounds[i], u, nil) {
+				rc, err := withRelays(c, rs)
+				if err != nil {
+					return nil, err
+				}
+				chains = append(chains, rc)
+			}
+		}
+		return chains, nil
+	}
+	for _, form := range forms {
+		fc, err := withForm(c, form)
+		if err != nil {
+			return nil, err
+		}
+		chains = append(chains, fc)
+	}
+	if in.Type == InboundXHTTP && in.HTTP3 {
+		fc, err := withForm(c, config.FormH3)
+		if err != nil {
+			return nil, err
+		}
+		chains = append(chains, fc)
+	}
+	return chains, nil
 }
 
 // pins are the pins of the certificates of the server's ways in, of the

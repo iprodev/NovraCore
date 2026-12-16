@@ -74,7 +74,12 @@ type Server struct {
 	// starts the program again.
 	logs    *Logs
 	hist    history
-	restart func()
+	reality realityWatch
+	geo     geoState
+	// lwRenewed is when a LightWarp tunnel last got a new account.
+	lwMu      sync.Mutex
+	lwRenewed time.Time
+	restart   func()
 
 	// reports are what clients told of how their ways did; countriesOf
 	// tells where they came from.
@@ -284,7 +289,19 @@ func (s *Server) Run(ctx context.Context) error {
 		s.mu.Unlock()
 		live.stopAll()
 	}()
-	go s.hist.run(ctx, s.onlineDevices)
+	histPath := filepath.Join(filepath.Dir(f.statePath(s.dir)), HistoryFile)
+	if err := s.hist.load(histPath, s.now()); err != nil {
+		s.log.Warn("the machine's history could not be read", "file", histPath, "err", err)
+	}
+	histDone := make(chan struct{})
+	go func() {
+		defer close(histDone)
+		s.hist.run(ctx, s.onlineDevices, histPath)
+	}()
+	defer func() {
+		cancel()
+		<-histDone
+	}()
 	// The log in a file beside the state, of a size the file says.
 	if s.logs != nil {
 		path := filepath.Join(filepath.Dir(f.statePath(s.dir)), "novra-server.log")
@@ -366,6 +383,21 @@ func (s *Server) Run(ctx context.Context) error {
 	// those it gets while it runs too.
 	starts = append(starts, func() error {
 		certs.Keep(ctx, filepath.Join(s.dir, CertsDir), s.acmeOptions, s.log.With("component", "certs"))
+		return nil
+	})
+	// LightWarp's tunnels, given new accounts when due.
+	starts = append(starts, func() error {
+		s.keepLightWarp(ctx)
+		return nil
+	})
+	// The routing's lists, downloaded again when due.
+	starts = append(starts, func() error {
+		s.keepGeo(ctx)
+		return nil
+	})
+	// The reality ways' targets, checked now and then.
+	starts = append(starts, func() error {
+		s.keepRealityWatch(ctx)
 		return nil
 	})
 	// The list of networks, for the provider in reports and hints.

@@ -234,7 +234,7 @@ func TestHistory(t *testing.T) {
 	if m.CPUMax != 90 || m.CPU < 12 || m.CPU > 13 || m.Online != 3 || m.DownMax != 2029 {
 		t.Errorf("a minute: %+v", m)
 	}
-	if h.window(0, now, 0).Step != 2 || h.window(10*86400, now, 0).Step != 60 {
+	if h.window(0, now, 0).Step != 2 || h.window(10*86400, now, 0).Step != 600 {
 		t.Error("windows outside the bounds")
 	}
 	// At most 300: each point is six, with their peaks.

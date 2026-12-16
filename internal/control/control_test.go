@@ -81,7 +81,7 @@ func startWith(t *testing.T, admit func(net.Conn) (Access, error)) *service {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
 	go func() { eng.Run(ctx); done <- struct{}{} }()
-	srv := &Server{Engine: eng, Store: st, Version: "novrad test", Admit: admit}
+	srv := &Server{Engine: eng, Store: st, Version: "novrad test", Admit: admit, Agent: "Novra/9.9.9 (test)"}
 	go func() {
 		srv.Serve(ctx, ln)
 		done <- struct{}{}

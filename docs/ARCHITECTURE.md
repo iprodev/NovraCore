@@ -1095,6 +1095,45 @@ for none), a date their access ends (none for never), and can be turned off.
   those connected here first. The panel names among the devices elsewhere
   only those that count (the earliest connected), so that the one cut is
   the newest everywhere.
+- **A device turned away.** A user's `blocked` names devices of theirs by
+  the server's short name for them (`Online.Device`: the first 4 bytes of
+  the SHA-256 of the device's key, in hex). Their sessions end at once,
+  and they are refused with reason 5, which the app shows as
+  `device_blocked`. When each user was last online (`last_online`) is kept
+  in the state file.
+- **Hosts.** A way may be reached at more addresses than its own: each of
+  its `hosts` gives another address, a CDN's name for a CDN way (any name
+  the CDN serves the server's under; the server reads only the path), or
+  clean addresses, and the link has one more chain for each that is on.
+- **Reality targets.** `POST /api/reality/scan` sees which sites could stand
+  behind a reality way (TLS 1.3, X25519, a certificate browsers take, h2,
+  how fast) among the ones given, well-known ones, or those near the
+  server's own address. A way's target is checked every 10 minutes
+  (`GET /api/reality`); with `watch` on and `spares` given, after three
+  failures in a row the way moves to the first spare that fits, keeping
+  the names it had, so that the links clients have go on.
+- **History.** The machine's figures (CPU, memory, load, the network in
+  bytes and packets, the disks' reads and writes, who is online) are kept
+  every 2 seconds for half an hour, every minute for 2 days, and every 10
+  minutes for 7 days; the last two are written to `history.json.gz` beside
+  the state every 5 minutes, and read back when the server starts.
+- **The route tester.** `POST /api/routing/test` says where a destination
+  goes by the server's routing, or by one not saved yet: the outbound, the
+  rule that sent it there (or `default`), and the addresses looked up.
+- **Lists from addresses.** `PUT /api/geo` names where the routing's
+  `geosite.dat` and `geoip.dat` come from, and more lists that rules name as
+  `ext:FILE:TAG` (Iran's, for one, from Chocolate4U/Iran-v2ray-rules). They
+  are downloaded at once and every `every_h` hours (a day if not said),
+  each checked as the routing reads it before it takes the place of the old
+  one, and the routing reads them without the server starting again.
+- **LightWarp.** The LightWarp on the same machine (iprodev/LightWarp, a
+  pool of WARP tunnels served as SOCKS5 on `127.0.0.1:40000`) is an
+  outbound like any other for the routing, for sites that refuse the
+  server's own address. `GET /api/lightwarp` reads its status over its API
+  (`127.0.0.1:9090`), its tunnels can be checked, rotated and given new
+  accounts from there, and `renew_h` gives them new accounts one by one,
+  spread over that many hours. `POST /api/lightwarp/install` asks the root
+  helper to install it with a number of tunnels, or remove it.
 
 **The server's configuration** is one JSON file,
 `/etc/novra-server/config.json`, readable by its owner alone:

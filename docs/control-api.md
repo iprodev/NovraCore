@@ -45,7 +45,7 @@ an engine for the methods that only need the store.
 | `engine.disconnect` | none | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
-| `profiles.list` | none | an array of `{id, name, chains, off, subscription, servers}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains`; `subscription`, for a profile that came from a page, is `{url, fetched, up, down, total, expires, title, name, customer, hours, every_h}`: where it is fetched from, when it last was, what the page said of the account (bytes up and down, the quota, 0 for none, and the end), the name the page gives its profiles (`Profile-Title`) and the user's for them (`name`, to show in its place), whose account it is (`Novra-Customer`, plain or `base64:`), how often the user asked it to be fetched again (`hours`: left out for as the page asks, -1 for never by itself) and how often the page asks (`every_h`); `servers`, the servers its ways reach (hosts without ports, a CDN's name, the zone of a way over DNS), each once, in order, left out for none (WARP) |
+| `profiles.list` | none | an array of `{id, name, chains, off, subscription, servers}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains`; `subscription`, for a profile that came from a page, is `{url, fetched, up, down, total, expires, title, name, customer, hours, every_h}`: where it is fetched from, when it last was, what the page said of the account (bytes up and down, the quota, 0 for none, and the end), the name the page gives its profiles (`Profile-Title`) and the user's for them (`name`, to show in its place), whose account it is (`Novra-Customer`, plain or `base64:`), where its users are helped (`support`, the page's `Support-Url`: an https, http or tg address, or a mailto) and what the page has to tell them (`announce`, its `Announce`, plain or `base64:`, lines kept, at most 500 letters), how often the user asked it to be fetched again (`hours`: left out for as the page asks, -1 for never by itself) and how often the page asks (`every_h`); `servers`, the servers its ways reach (hosts without ports, a CDN's name, the zone of a way over DNS), each once, in order, left out for none (WARP) |
 | `profiles.get` | `id` | the profile, keys and all |
 | `profiles.put` | `profile`, `replace` (optional) | `{id, name}`; a profile that replaces one with the same chains in another order also forgets which of them connected, anywhere and on every network, so that they are tried in the new order. A chain with `"off": true` is kept and not tried; turning a chain off or on is not a change of order, and a profile with every chain off is refused (code 4) |
 | `profiles.delete` | `id` | `{}`; what is connected stays connected |
@@ -148,8 +148,8 @@ for nothing: `volume` for the bytes, which are then not told either, and
 `days` for the end, likewise); and when the server said so (`checked`). The engine asks once connected and every minute after,
 and leaves it out for servers without accounts, links without a user key,
 and other kinds of chain. `refusal` is there when the engine failed because
-the server turned the user away on every way: `expired`, `used_up` or
-`disabled` (and `refused` for a reason this version does not know). The
+the server turned the user away on every way: `expired`, `used_up`,
+`disabled` or `device_blocked` (and `refused` for a reason this version does not know). The
 engine does not try again by itself then, even with `keep_trying`.
 
 ## Settings

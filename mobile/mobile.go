@@ -190,6 +190,20 @@ func (s *Service) WebEnd(id int64, failure string) {
 // Version returns the version of the engine.
 func Version() string { return version.String("novra") }
 
+var agent struct {
+	sync.Mutex
+	name string
+}
+
+// SetAgent sets what the engine calls itself when it fetches a page, as
+// "Novra/1.2.3 (android)", for a panel to see which app fetches: called
+// before Start.
+func SetAgent(name string) {
+	agent.Lock()
+	agent.name = strings.TrimSpace(name)
+	agent.Unlock()
+}
+
 // Start runs an engine whose profiles, settings and memory are kept in
 // dir, a directory of the app's own.
 func Start(dir string, host Host) (*Service, error) {
@@ -284,7 +298,10 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 		eng.ApplyCDN(settings.CDN)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.server = &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log}
+	agent.Lock()
+	name := agent.name
+	agent.Unlock()
+	s.server = &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log, Agent: name}
 	s.engine, s.cancel = eng, cancel
 	events := eng.Subscribe()
 	s.done.Add(3)

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -372,3 +373,97 @@ type buffered struct {
 }
 
 func (b *buffered) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+// RouteTest asks where the routing sends a destination.
+type RouteTest struct {
+	// Destination is a name or an address, with a port or not (443).
+	Destination string `json:"destination"`
+	// Network is "tcp" (if empty) or "udp".
+	Network string `json:"network,omitempty"`
+	// Routing, if given, is asked instead of the server's own: a routing
+	// not saved yet.
+	Routing *Routing `json:"routing,omitempty"`
+}
+
+// RouteResult is where a destination goes.
+type RouteResult struct {
+	// Outbound is "direct", "block", or the tag of a proxy.
+	Outbound string `json:"outbound"`
+	// Why names what decided: "rule 2", "default".
+	Why string `json:"why"`
+	// Rule is the number of the rule that decided, from 1; 0 for none.
+	Rule int `json:"rule,omitempty"`
+	// Addresses are those the name was looked up as, where a rule asked
+	// for addresses.
+	Addresses []string `json:"addresses,omitempty"`
+}
+
+// TestRoute says where the routing sends a destination, by the same rules
+// the relay goes by (a name is matched as a name, as the client sent it).
+func (s *Server) TestRoute(ctx context.Context, req RouteTest) (RouteResult, error) {
+	dest := strings.TrimSpace(req.Destination)
+	dest = strings.TrimPrefix(strings.TrimPrefix(dest, "https://"), "http://")
+	if i := strings.IndexAny(dest, "/?#"); i >= 0 {
+		dest = dest[:i]
+	}
+	if dest == "" {
+		return RouteResult{}, badRequest("destination: a name or an address")
+	}
+	if _, _, err := net.SplitHostPort(dest); err != nil {
+		dest = net.JoinHostPort(strings.Trim(dest, "[]"), "443")
+	}
+	dst, err := transport.ParseAddress(dest)
+	if err != nil {
+		return RouteResult{}, badRequest("destination: %v", err)
+	}
+	network := req.Network
+	if network == "" {
+		network = "tcp"
+	}
+	if network != "tcp" && network != "udp" {
+		return RouteResult{}, badRequest("network: tcp or udp")
+	}
+	routing := req.Routing
+	if routing == nil {
+		own := s.Routing()
+		routing = &own
+	}
+	if routing == nil || (len(routing.Rules) == 0 && routing.Default == "") {
+		return RouteResult{Outbound: OutboundDirect, Why: "no routing"}, nil
+	}
+	if err := routing.Validate(); err != nil {
+		return RouteResult{}, badRequest("%v", err)
+	}
+	rt, err := newRoutes(routing, s.dir)
+	if err != nil {
+		return RouteResult{}, badRequest("%v", err)
+	}
+	var looked []netip.Addr
+	r := rt.router.WithResolver(func(ctx context.Context, name string) ([]netip.Addr, error) {
+		a, err := net.DefaultResolver.LookupNetIP(ctx, "ip", name)
+		looked = a
+		return a, err
+	})
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	d := r.Decide(ctx, router.Query{Network: network, Dst: dst})
+	res := RouteResult{Why: d.Why}
+	switch d.Action {
+	case router.Block:
+		res.Outbound = OutboundBlock
+	case router.Direct:
+		res.Outbound = OutboundDirect
+	default:
+		res.Outbound = d.Outbound
+		if res.Outbound == "" {
+			res.Outbound = rt.fallback
+		}
+	}
+	if n, ok := strings.CutPrefix(d.Why, "rule "); ok {
+		res.Rule, _ = strconv.Atoi(n)
+	}
+	for _, a := range looked {
+		res.Addresses = append(res.Addresses, a.String())
+	}
+	return res, nil
+}

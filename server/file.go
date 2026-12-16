@@ -49,6 +49,13 @@ type File struct {
 	// Routing says where destinations are reached from: all from the
 	// server's own network if not given.
 	Routing *Routing `json:"routing,omitempty"`
+	// Geo is where the routing's lists of sites and addresses come from,
+	// and how often they are downloaded again; none, those that come
+	// with Novra.
+	Geo *GeoLists `json:"geo,omitempty"`
+	// LightWarp is how the LightWarp on this machine is reached, for the
+	// routing to send sites to its pool of WARP tunnels.
+	LightWarp *LightWarp `json:"lightwarp,omitempty"`
 	// Address is where clients reach this machine, its public address
 	// or name: where the ways added later are reached. The ways' own
 	// addresses say it if not given.
@@ -158,6 +165,11 @@ type Inbound struct {
 	// links name. Address is where clients connect, as for TLS.
 	Target      string   `json:"target,omitempty"`
 	ServerNames []string `json:"server_names,omitempty"`
+	// Spares are other sites, as host:port, the way may move to; with
+	// Watch, it moves to the first that answers well once its target has
+	// failed three checks in a row (every ten minutes).
+	Spares []string `json:"spares,omitempty"`
+	Watch  bool     `json:"watch,omitempty"`
 
 	// For CDN. Host is the name the CDN serves the server under: clients
 	// ask the CDN for it, in the handshake and in the request. Path is
@@ -187,10 +199,14 @@ type Inbound struct {
 	// name does not (clean IPs): links have clients try them before the
 	// name, sending the name as before.
 	Clean []string `json:"clean,omitempty"`
-	Path  string   `json:"path,omitempty"`
-	Mode  string   `json:"mode,omitempty"`
-	Plain bool     `json:"plain,omitempty"`
-	HTTP3 bool     `json:"http3,omitempty"`
+	// Hosts are more ways to reach the way: other addresses, or other
+	// names the CDN serves it under. Each gives its own chains in links,
+	// after the way's own.
+	Hosts []WayHost `json:"hosts,omitempty"`
+	Path  string    `json:"path,omitempty"`
+	Mode  string    `json:"mode,omitempty"`
+	Plain bool      `json:"plain,omitempty"`
+	HTTP3 bool      `json:"http3,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -288,6 +304,31 @@ type User struct {
 	// account: "volume" (what they may still move) and "days" (until
 	// when). Neither is told it.
 	Hide []string `json:"hide,omitempty"`
+	// Blocked are devices of the user's that are turned away, by the short
+	// names the server gives them (Online.Device); at most MaxBlocked.
+	Blocked []string `json:"blocked,omitempty"`
+}
+
+// MaxBlocked is how many devices a user may have blocked.
+const MaxBlocked = 64
+
+// checkBlocked checks a user's blocked devices, and gives them in lower
+// case, each once; nil for none.
+func checkBlocked(list []string) ([]string, error) {
+	if len(list) > MaxBlocked {
+		return nil, fmt.Errorf("blocked: at most %d devices", MaxBlocked)
+	}
+	var out []string
+	for _, d := range list {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if len(d) != 8 || strings.Trim(d, "0123456789abcdef") != "" {
+			return nil, fmt.Errorf("blocked: %q is not a device's short name (8 hexadecimal digits)", d)
+		}
+		if !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }
 
 // checkHide checks what an account hides from its user's app, and gives
@@ -557,6 +598,12 @@ func (f *File) Validate() error {
 	if err := f.Routing.Validate(); err != nil {
 		return bad("%v", err)
 	}
+	if err := f.Geo.Validate(); err != nil {
+		return bad("%v", err)
+	}
+	if err := f.LightWarp.Validate(); err != nil {
+		return bad("%v", err)
+	}
 	if f.Routing != nil && f.Exit.Mode == ModePipe {
 		return bad("routing: in pipe mode every stream goes to the upstream; routing is for relay mode")
 	}
@@ -776,6 +823,12 @@ func (in Inbound) realityNames() []string {
 }
 
 func (in Inbound) validate() error {
+	if err := in.checkHosts(); err != nil {
+		return err
+	}
+	if err := in.checkSpares(); err != nil {
+		return err
+	}
 	if in.Listen != "" {
 		if _, _, err := net.SplitHostPort(in.Listen); err != nil {
 			return fmt.Errorf("listen: %v", err)
@@ -1169,4 +1222,107 @@ func ReadKey(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return k, nil
+}
+
+// WayHost is another way to reach a way in: another address, or another
+// name. For a way through a CDN, Name is another name the CDN serves the
+// server under (a second domain, another CDN's), with clean addresses of
+// its own; for the others, the name a TLS client asks for.
+type WayHost struct {
+	// Address is where clients connect: a name or an address, with a
+	// port or without (then the way's: 443 through a CDN).
+	Address string `json:"address,omitempty"`
+	// Name is the name asked for (SNI and Host); the way's own if empty.
+	Name  string   `json:"name,omitempty"`
+	Clean []string `json:"clean,omitempty"`
+	// Note is the operator's word on it.
+	Note string `json:"note,omitempty"`
+	Off  bool   `json:"off,omitempty"`
+}
+
+// MaxHosts is how many hosts a way may have.
+const MaxHosts = 16
+
+// checkHosts checks a way's hosts.
+func (in Inbound) checkHosts() error {
+	if len(in.Hosts) == 0 {
+		return nil
+	}
+	switch in.Type {
+	case InboundTURN, InboundDNS:
+		return fmt.Errorf("hosts: not for %s ways", in.Type)
+	}
+	if len(in.Hosts) > MaxHosts {
+		return fmt.Errorf("hosts: at most %d", MaxHosts)
+	}
+	for i, h := range in.Hosts {
+		bad := func(format string, a ...any) error {
+			return fmt.Errorf("hosts[%d]: %s", i, fmt.Sprintf(format, a...))
+		}
+		if h.Address == "" && h.Name == "" {
+			return bad("an address or a name")
+		}
+		if h.Address != "" {
+			host := h.Address
+			if hh, port, err := net.SplitHostPort(h.Address); err == nil {
+				if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+					return bad("address: the port is from 1 to 65535")
+				}
+				host = hh
+			}
+			if host == "" || strings.ContainsAny(host, " /") {
+				return bad("address: a name or an address, with a port or not")
+			}
+		}
+		if h.Name != "" {
+			if strings.ContainsAny(h.Name, " /:") {
+				return bad("name: a name, without a port")
+			}
+			if in.viaCDN() && net.ParseIP(h.Name) != nil {
+				return bad("name: the name the CDN serves the server under, not an address")
+			}
+			if in.Type == InboundSSH || in.Type == InboundWebRTC || in.Plain {
+				return bad("name: not for this way, which asks for no name")
+			}
+		}
+		if len(h.Clean) > 0 && !in.viaCDN() {
+			return bad("clean: for ways through a CDN")
+		}
+		if len(h.Clean) > config.MaxCDNAddresses {
+			return bad("clean: at most %d addresses", config.MaxCDNAddresses)
+		}
+		for _, a := range h.Clean {
+			if err := config.CheckCDNAddress(a); err != nil {
+				return bad("clean: %v", err)
+			}
+		}
+		if len(h.Note) > 200 {
+			return bad("note: at most 200 characters")
+		}
+	}
+	return nil
+}
+
+// asHost is the way as reached through host h: its address, its name,
+// its clean addresses.
+func (in Inbound) asHost(h WayHost) Inbound {
+	out := in
+	out.Hosts = nil
+	if h.Address != "" {
+		out.Address = h.Address
+	}
+	if h.Name != "" {
+		if in.viaCDN() {
+			out.Host = h.Name
+			if h.Address == "" {
+				out.Address = ""
+			}
+		} else {
+			out.Name = h.Name
+		}
+	}
+	if in.viaCDN() {
+		out.Clean = h.Clean
+	}
+	return out
 }

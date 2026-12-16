@@ -75,16 +75,27 @@ type ProcessView struct {
 }
 
 // sampler keeps the last two readings of what moves (the processors'
-// times, the network's counts), to say how fast it moved.
+// times, the network's and the disks' counts), to say how fast it moved.
 type sampler struct {
 	mu   sync.Mutex
 	last reading
 }
 
 type reading struct {
-	at         time.Time
-	busy, all  uint64
-	sent, recv int64
+	at             time.Time
+	busy, all      uint64
+	sent, recv     int64
+	pktOut, pktIn  int64
+	diskRd, diskWr int64
+}
+
+// rates are how fast things moved between two readings, per second.
+type rates struct {
+	cpu                 float64
+	send, recv          int64
+	pktOut, pktIn       int64
+	diskRead, diskWrite int64
+	now                 reading
 }
 
 // read reads the counters now.
@@ -111,22 +122,56 @@ func read() reading {
 				continue
 			}
 			f := strings.Fields(rest)
-			if len(f) < 9 {
+			if len(f) < 10 {
 				continue
 			}
 			rx, _ := strconv.ParseInt(f[0], 10, 64)
+			rxp, _ := strconv.ParseInt(f[1], 10, 64)
 			tx, _ := strconv.ParseInt(f[8], 10, 64)
+			txp, _ := strconv.ParseInt(f[9], 10, 64)
 			r.recv += rx
 			r.sent += tx
+			r.pktIn += rxp
+			r.pktOut += txp
 		}
 	}
+	r.diskRd, r.diskWr = diskCounts()
 	return r
 }
 
-// rates are how fast the processors and the network went since the last
-// reading, which becomes this one. A first reading waits a moment for a
-// second.
-func (s *sampler) rates() (cpu float64, now reading, sendRate, recvRate int64) {
+// diskCounts are the bytes read from and written to the machine's disks
+// since it started: the whole disks of /proc/diskstats (those in
+// /sys/block that are not loop, RAM, mapper or optical devices).
+func diskCounts() (rd, wr int64) {
+	b, err := os.ReadFile("/proc/diskstats")
+	if err != nil {
+		return 0, 0
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 10 {
+			continue
+		}
+		name := f[2]
+		if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "zram") ||
+			strings.HasPrefix(name, "dm-") || strings.HasPrefix(name, "sr") || strings.HasPrefix(name, "fd") || strings.HasPrefix(name, "md") {
+			continue
+		}
+		if _, err := os.Stat("/sys/block/" + name); err != nil {
+			continue // a partition
+		}
+		sr, _ := strconv.ParseInt(f[5], 10, 64)
+		sw, _ := strconv.ParseInt(f[9], 10, 64)
+		rd += sr * 512
+		wr += sw * 512
+	}
+	return rd, wr
+}
+
+// rates are how fast the processors, the network and the disks went since
+// the last reading, which becomes this one. A first reading waits a
+// moment for a second.
+func (s *sampler) rates() rates {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.last
@@ -134,30 +179,28 @@ func (s *sampler) rates() (cpu float64, now reading, sendRate, recvRate int64) {
 		prev = read()
 		time.Sleep(250 * time.Millisecond)
 	}
-	now = read()
+	now := read()
 	s.last = now
+	out := rates{now: now}
 	if d := now.all - prev.all; d > 0 && now.all >= prev.all {
-		cpu = float64(now.busy-prev.busy) / float64(d) * 100
+		out.cpu = float64(now.busy-prev.busy) / float64(d) * 100
 	}
 	if secs := now.at.Sub(prev.at).Seconds(); secs > 0 {
-		sendRate = int64(float64(now.sent-prev.sent) / secs)
-		recvRate = int64(float64(now.recv-prev.recv) / secs)
+		per := func(a, b int64) int64 { return max(int64(float64(a-b)/secs), 0) }
+		out.send, out.recv = per(now.sent, prev.sent), per(now.recv, prev.recv)
+		out.pktOut, out.pktIn = per(now.pktOut, prev.pktOut), per(now.pktIn, prev.pktIn)
+		out.diskRead, out.diskWrite = per(now.diskRd, prev.diskRd), per(now.diskWr, prev.diskWr)
 	}
-	return cpu, now, max(sendRate, 0), max(recvRate, 0)
+	return out
 }
 
 // System returns the machine's figures now.
 func (s *Server) System() SystemView {
 	v := SystemView{Time: s.now(), Cores: runtime.NumCPU()}
-	cpu, r, sendRate, recvRate := s.sampler.rates()
-	v.CPU = float64(int(cpu*10)) / 10
-	v.Net = Traffic{Sent: r.sent, Received: r.recv, SendRate: sendRate, RecvRate: recvRate}
-	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
-		f := strings.Fields(string(b))
-		for i := 0; i < 3 && i < len(f); i++ {
-			v.Load[i], _ = strconv.ParseFloat(f[i], 64)
-		}
-	}
+	rt := s.sampler.rates()
+	v.CPU = float64(int(rt.cpu*10)) / 10
+	v.Net = Traffic{Sent: rt.now.sent, Received: rt.now.recv, SendRate: rt.send, RecvRate: rt.recv}
+	v.Load = loadNow()
 	v.Memory, v.Swap = memoryNow()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		f := strings.Fields(string(b))

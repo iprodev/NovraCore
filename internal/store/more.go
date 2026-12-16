@@ -74,6 +74,10 @@ type Subscription struct {
 	Name string `json:"name,omitempty"`
 	// Customer is whose account it is, as the page says (Novra-Customer).
 	Customer string `json:"customer,omitempty"`
+	// Support is where its users are helped (Support-Url), and Announce
+	// what the page has to tell them (Announce).
+	Support  string `json:"support,omitempty"`
+	Announce string `json:"announce,omitempty"`
 }
 
 // Subscriptions returns the profiles' subscriptions, by profile ID.

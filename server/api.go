@@ -38,6 +38,17 @@ import (
 //	POST   /api/update              ask for it ({"version": "vX.Y.Z"}, the latest if none); the server starts again when done
 //	GET    /api/routing             the routing
 //	PUT    /api/routing             set the routing
+//	POST   /api/routing/test        where a destination goes ({"destination", "network", "routing"?})
+//	GET    /api/geo                 the routing's lists: where they come from, and as the server has them (GeoView)
+//	PUT    /api/geo                 where they come from (GeoLists); downloaded at once
+//	POST   /api/geo/update          download them again now
+//	GET    /api/lightwarp           the LightWarp on this machine: installed, how it is reached, its tunnels (LightWarpView)
+//	PUT    /api/lightwarp           how it is reached ({"api", "token", "renew_h", "clear_token"})
+//	POST   /api/lightwarp/install   have it installed with {"count": N} tunnels, or removed with 0
+//	POST   /api/lightwarp/{action}  check every tunnel, or reload its configuration
+//	POST   /api/lightwarp/slots/{n}/{action}  check, rotate or replace a tunnel
+//	GET    /api/reality             how each reality way's target fares (RealityWatchView)
+//	POST   /api/reality/scan        which sites could be targets (RealityScan → RealityCheck…)
 //	POST   /api/reload              read the configuration file again
 //
 // A failure is {"error": "…"} with a status that says what kind.
@@ -61,6 +72,11 @@ type UserView struct {
 	Online  []Online `json:"online,omitempty"`
 	// Hide is what the user's app is not shown of what is left.
 	Hide []string `json:"hide,omitempty"`
+	// Blocked are the user's devices that are turned away.
+	Blocked []string `json:"blocked,omitempty"`
+	// LastOnline is when one of the user's devices was last connected:
+	// now, while one is.
+	LastOnline time.Time `json:"last_online,omitzero"`
 	// State is "active", "expired", "used up" or "disabled".
 	State string `json:"state"`
 	Link  string `json:"link,omitempty"`
@@ -117,6 +133,8 @@ type NewUserRequest struct {
 	// Hide is what the user's app is not shown of what is left: "volume",
 	// "days".
 	Hide []string `json:"hide,omitempty"`
+	// Blocked are devices turned away (UserView.Blocked).
+	Blocked []string `json:"blocked,omitempty"`
 	// Key is the user's private key, in hexadecimal: for a user who has
 	// the same key on several servers (a panel's), and so one link for
 	// all. A new one if not given.
@@ -136,9 +154,11 @@ type ChangeUserRequest struct {
 	Note     *string `json:"note,omitempty"`
 	Devices  *int    `json:"devices,omitempty"`
 	// Hide replaces what the user's app is not shown; [] shows it all.
-	Hide   *[]string `json:"hide,omitempty"`
-	Reset  bool      `json:"reset,omitempty"`
-	NewKey bool      `json:"new_key,omitempty"`
+	Hide *[]string `json:"hide,omitempty"`
+	// Blocked replaces the devices turned away; [] lets them all in.
+	Blocked *[]string `json:"blocked,omitempty"`
+	Reset   bool      `json:"reset,omitempty"`
+	NewKey  bool      `json:"new_key,omitempty"`
 	// Key sets the user's key (hexadecimal), as NewKey does at random.
 	Key string `json:"key,omitempty"`
 }
@@ -191,7 +211,7 @@ func (s *Server) api(token string) http.Handler {
 		if err != nil || points <= 0 {
 			points = 300
 		}
-		reply(w, s.hist.window(window, s.now(), min(points, historyFine)), nil)
+		reply(w, s.hist.window(window, s.now(), min(points, historyMinute)), nil)
 	})
 	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
 		if s.logs == nil {
@@ -384,6 +404,87 @@ func (s *Server) api(token string) http.Handler {
 		w.WriteHeader(http.StatusAccepted)
 		json.NewEncoder(w).Encode(s.Update())
 	})
+	mux.HandleFunc("GET /api/reality", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.RealityWatch(), nil)
+	})
+	mux.HandleFunc("POST /api/reality/scan", func(w http.ResponseWriter, r *http.Request) {
+		var req RealityScan
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		res, err := s.ScanReality(r.Context(), req)
+		reply(w, res, err)
+	})
+	mux.HandleFunc("GET /api/lightwarp", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.LightWarp(r.Context()), nil)
+	})
+	mux.HandleFunc("PUT /api/lightwarp", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			LightWarp
+			ClearToken bool `json:"clear_token"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetLightWarp(req.LightWarp, req.ClearToken); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.LightWarp(r.Context()), nil)
+	})
+	mux.HandleFunc("POST /api/lightwarp/install", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Count int `json:"count"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.AskLightWarp(req.Count); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.LightWarp(r.Context()), nil)
+	})
+	mux.HandleFunc("POST /api/lightwarp/{action}", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.LightWarpAction(r.Context(), r.PathValue("action"), 0)
+		replyRaw(w, res, err)
+	})
+	mux.HandleFunc("POST /api/lightwarp/slots/{n}/{action}", func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(r.PathValue("n"))
+		if err != nil || n < 1 {
+			reply(w, nil, badRequest("lightwarp: a tunnel's number"))
+			return
+		}
+		res, err := s.LightWarpAction(r.Context(), r.PathValue("action"), n)
+		replyRaw(w, res, err)
+	})
+	mux.HandleFunc("GET /api/geo", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Geo(), nil)
+	})
+	mux.HandleFunc("PUT /api/geo", func(w http.ResponseWriter, r *http.Request) {
+		var req GeoLists
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		res, err := s.SetGeo(r.Context(), req)
+		reply(w, res, err)
+	})
+	mux.HandleFunc("POST /api/geo/update", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.UpdateGeo(r.Context()), nil)
+	})
+	mux.HandleFunc("POST /api/routing/test", func(w http.ResponseWriter, r *http.Request) {
+		var req RouteTest
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		res, err := s.TestRoute(r.Context(), req)
+		reply(w, res, err)
+	})
 	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Routing(), nil)
 	})
@@ -425,6 +526,16 @@ func (s *Server) api(token string) http.Handler {
 }
 
 // reply answers with v as JSON, or with err.
+// replyRaw answers with JSON as it is, or the error.
+func replyRaw(w http.ResponseWriter, b json.RawMessage, err error) {
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(b)
+}
+
 func reply(w http.ResponseWriter, v any, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
@@ -564,7 +675,8 @@ func (s *Server) view(u User, usage map[string]Usage, online map[string][]Online
 	v := UserView{
 		Name: u.Name, Quota: int64(u.Quota), Up: use.Up, Down: use.Down, Used: use.Up + use.Down,
 		Expires: u.Expires, ExpiresAt: exp, Disabled: u.Disabled, Note: u.Note, Sessions: use.Sessions,
-		Devices: u.Devices, Online: online[u.Name], Hide: u.Hide, State: "active",
+		Devices: u.Devices, Online: online[u.Name], Hide: u.Hide, Blocked: u.Blocked, State: "active",
+		LastOnline: s.book.lastOnline(u.Name),
 	}
 	switch {
 	case u.Disabled:
@@ -679,6 +791,9 @@ func (s *Server) newUser(req NewUserRequest) (User, error) {
 		return User{}, badRequest("%v", err)
 	}
 	u.Hide = hide
+	if u.Blocked, err = checkBlocked(req.Blocked); err != nil {
+		return User{}, badRequest("%v", err)
+	}
 	if req.Key != "" {
 		if err := checkKey(req.Key); err != nil {
 			return User{}, err
@@ -757,6 +872,13 @@ func ChangeUser(u *User, req ChangeUserRequest, now time.Time) error {
 			return badRequest("%v", err)
 		}
 		u.Hide = hide
+	}
+	if req.Blocked != nil {
+		blocked, err := checkBlocked(*req.Blocked)
+		if err != nil {
+			return badRequest("%v", err)
+		}
+		u.Blocked = blocked
 	}
 	if req.Key != "" {
 		if req.NewKey {

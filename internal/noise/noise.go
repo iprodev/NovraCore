@@ -97,6 +97,7 @@ const (
 	UsedUp         Refusal = 2 // the traffic the user was given is used up
 	Disabled       Refusal = 3 // the user has been turned off
 	TooManyDevices Refusal = 4 // as many of the user's devices are connected as may be
+	DeviceBlocked  Refusal = 5 // this device of the user's has been turned away
 )
 
 // DeviceSize is the size of a device's name in a first message.
@@ -114,6 +115,8 @@ func (r Refusal) String() string {
 		return "this user has been turned off"
 	case TooManyDevices:
 		return "as many of this user's devices are connected as may be"
+	case DeviceBlocked:
+		return "this device has been blocked for this user"
 	}
 	return fmt.Sprintf("refused for a reason this version does not know (%d)", byte(r))
 }

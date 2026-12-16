@@ -46,6 +46,10 @@ type Server struct {
 	// it is told. Without it every connection may do everything, and the
 	// socket's permissions decide who connects.
 	Admit func(net.Conn) (Access, error)
+	// Agent is what the engine calls itself when it fetches a page and
+	// the settings name nothing else: the app and its version, as
+	// "Novra/1.2.3 (android)", for a panel to see; "Novra" if empty.
+	Agent string
 }
 
 // Access is what a connection may do.

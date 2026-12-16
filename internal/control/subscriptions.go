@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,6 +62,10 @@ type SubscriptionView struct {
 	Name  string `json:"name,omitempty"`
 	// Customer is whose account it is, as a panel says.
 	Customer string `json:"customer,omitempty"`
+	// Support is where its users are helped (Support-Url), and Announce
+	// what the page has to tell them (Announce), as a panel says.
+	Support  string `json:"support,omitempty"`
+	Announce string `json:"announce,omitempty"`
 	// Hours is how often the user asked it to be fetched again: 0 as the
 	// page asks, -1 never by itself.
 	Hours int `json:"hours,omitempty"`
@@ -81,7 +86,7 @@ func viewOf(sub store.Subscription) *SubscriptionView {
 		return nil
 	}
 	return &SubscriptionView{URL: sub.URL, Fetched: sub.Fetched, Up: sub.Up, Down: sub.Down, Total: sub.Total, Expires: sub.Expires,
-		Title: sub.Title, Name: sub.Name, Customer: sub.Customer, Hours: sub.Hours, EveryHours: sub.Every.Hours()}
+		Title: sub.Title, Name: sub.Name, Customer: sub.Customer, Support: sub.Support, Announce: sub.Announce, Hours: sub.Hours, EveryHours: sub.Every.Hours()}
 }
 
 // fetchProfiles fetches a subscription's page: the profiles its links
@@ -157,6 +162,57 @@ func userinfo(h http.Header, sub *store.Subscription) {
 	}
 	sub.Title = titleOf(h.Get("Profile-Title"))
 	sub.Customer = titleOf(h.Get("Novra-Customer"))
+	sub.Support = supportOf(h.Get("Support-Url"))
+	sub.Announce = announceOf(h.Get("Announce"))
+}
+
+// supportOf reads a Support-Url: an https, http or tg address, or a
+// mailto, of at most 300 letters.
+func supportOf(v string) string {
+	v = strings.TrimSpace(v)
+	u, err := neturl.Parse(v)
+	if err != nil || len(v) > 300 || strings.ContainsFunc(v, unicode.IsControl) {
+		return ""
+	}
+	switch u.Scheme {
+	case "https", "http", "tg":
+		if u.Host == "" && u.Opaque == "" {
+			return ""
+		}
+	case "mailto":
+	default:
+		return ""
+	}
+	return v
+}
+
+// announceOf reads an Announce: plain, or "base64:" and its base64; lines
+// kept, at most 500 letters.
+func announceOf(v string) string {
+	v = strings.TrimSpace(v)
+	if rest, ok := strings.CutPrefix(v, "base64:"); ok {
+		b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest))
+		if err != nil {
+			return ""
+		}
+		v = string(b)
+	}
+	if !utf8.ValidString(v) {
+		return ""
+	}
+	v = strings.Map(func(r rune) rune {
+		if r == '\n' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(v))
+	if r := []rune(v); len(r) > 500 {
+		v = string(r[:500])
+	}
+	return v
 }
 
 // titleOf reads a Profile-Title: plain, or "base64:" and its base64, as
@@ -492,8 +548,8 @@ func (s *Server) KeepSubscriptions(ctx context.Context) {
 // fetch gets a page through the engine, or directly where there is none,
 // calling itself what the settings say.
 func (s *Server) fetch(ctx context.Context, url, accept string) (engine.Fetched, error) {
-	agent := ""
-	if settings, err := s.Store.Settings(); err == nil {
+	agent := s.Agent
+	if settings, err := s.Store.Settings(); err == nil && settings.Subscriptions.UserAgent != "" {
 		agent = settings.Subscriptions.UserAgent
 	}
 	if s.Engine != nil {

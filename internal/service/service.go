@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/iprodev/novracore/internal/config"
@@ -27,6 +28,7 @@ import (
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/tundev"
+	"github.com/iprodev/novracore/internal/version"
 )
 
 // SocketName is the control socket's file name in the store's directory.
@@ -121,7 +123,8 @@ func Run(ctx context.Context, o Options) error {
 		defer wg.Done()
 		eng.Run(ctx)
 	}()
-	cs := &control.Server{Engine: eng, Store: st, Version: o.Version, Logger: o.Logger, Admit: admit}
+	cs := &control.Server{Engine: eng, Store: st, Version: o.Version, Logger: o.Logger, Admit: admit,
+		Agent: "Novra/" + strings.TrimPrefix(version.Version, "v") + " (" + runtime.GOOS + ")"}
 	go func() {
 		defer wg.Done()
 		cs.KeepSubscriptions(ctx)

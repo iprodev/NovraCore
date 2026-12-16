@@ -157,11 +157,51 @@ type Info struct {
 // reads as one and has tags, and puts it in f.Dir in one step, where it
 // takes the place of the list that comes with Novra.
 func (f Files) Update(ctx context.Context, client *http.Client, k Kind, url string) (Info, error) {
-	if f.Dir == "" {
-		return Info{}, errors.New("geo: there is no directory to put lists in")
-	}
 	if k != KindSite && k != KindIP {
 		return Info{}, fmt.Errorf("geo: no kind %q", k)
+	}
+	info, err := f.put(ctx, client, url, k.file(), k)
+	info.Kind = k
+	return info, err
+}
+
+// UpdateExt downloads a list file that rules name as ext:NAME:TAG, of
+// either kind, and puts it in f.Dir as name.
+func (f Files) UpdateExt(ctx context.Context, client *http.Client, name, url string) (Info, error) {
+	if err := CheckExtName(name); err != nil {
+		return Info{}, err
+	}
+	return f.put(ctx, client, url, name, "")
+}
+
+// CheckExtName checks the name of a list file rules name as ext:NAME:TAG:
+// a file name ending in .dat, not one of the two the lists of each kind
+// are read from.
+func CheckExtName(name string) error {
+	if len(name) > 64 || !strings.HasSuffix(name, ".dat") || name == KindSite.file() || name == KindIP.file() ||
+		strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789-_.") != "" || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("geo: %q: a file name of letters, digits, - _ and ., ending in .dat, not geosite.dat or geoip.dat", name)
+	}
+	return nil
+}
+
+// RemoveExt removes a list file put there by UpdateExt.
+func (f Files) RemoveExt(name string) error {
+	if err := CheckExtName(name); err != nil || f.Dir == "" {
+		return err
+	}
+	err := os.Remove(filepath.Join(f.Dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// put downloads url, sees that it reads as a list file of kind k (either,
+// if ""), and puts it in f.Dir as name in one step.
+func (f Files) put(ctx context.Context, client *http.Client, url, name string, k Kind) (Info, error) {
+	if f.Dir == "" {
+		return Info{}, errors.New("geo: there is no directory to put lists in")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -191,21 +231,32 @@ func (f Files) Update(ctx context.Context, client *http.Client, k Kind, url stri
 		}
 	}
 	tags, err := tags(b)
+	kind := k
 	if err == nil && len(tags) > 0 {
 		// Every list is read, as the routing rules would read it.
-		if k == KindSite {
+		switch k {
+		case KindSite:
 			_, err = Sites(b, tags)
-		} else {
+		case KindIP:
 			_, err = IPs(b, tags)
+		default:
+			if _, err = Sites(b, tags); err == nil {
+				kind = KindSite
+			} else if _, err = IPs(b, tags); err == nil {
+				kind = KindIP
+			}
 		}
 	}
 	if err != nil || len(tags) == 0 {
-		return Info{}, fmt.Errorf("geo: what %s gave is not a %s file", url, k.file())
+		if k != "" {
+			return Info{}, fmt.Errorf("geo: what %s gave is not a %s file", url, k.file())
+		}
+		return Info{}, fmt.Errorf("geo: what %s gave is not a list file (geosite or geoip)", url)
 	}
 	if err := os.MkdirAll(f.Dir, 0o700); err != nil {
 		return Info{}, err
 	}
-	tmp, err := os.CreateTemp(f.Dir, "."+k.file()+".*")
+	tmp, err := os.CreateTemp(f.Dir, "."+name+".*")
 	if err != nil {
 		return Info{}, err
 	}
@@ -217,10 +268,37 @@ func (f Files) Update(ctx context.Context, client *http.Client, k Kind, url stri
 	if err := tmp.Close(); err != nil {
 		return Info{}, err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(f.Dir, k.file())); err != nil {
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
 		return Info{}, err
 	}
-	return Info{Kind: k, URL: url, Size: len(b), Tags: len(tags), Taken: time.Now().UTC()}, nil
+	if err := os.Rename(tmp.Name(), filepath.Join(f.Dir, name)); err != nil {
+		return Info{}, err
+	}
+	return Info{Kind: kind, URL: url, Size: len(b), Tags: len(tags), Taken: time.Now().UTC()}, nil
+}
+
+// AboutFile is what is known of a list file in f.Dir: its kind, size,
+// tags and when it was put there; an error if it is not there or does not
+// read.
+func (f Files) AboutFile(name string) (About, error) {
+	b, err := os.ReadFile(filepath.Join(f.Dir, name))
+	if err != nil {
+		return About{}, err
+	}
+	t, err := tags(b)
+	if err != nil {
+		return About{}, err
+	}
+	a := About{Origin: filepath.Join(f.Dir, name), Size: len(b), Tags: len(t)}
+	if _, err := Sites(b, t[:1]); err == nil {
+		a.Kind = KindSite
+	} else {
+		a.Kind = KindIP
+	}
+	if info, err := os.Stat(a.Origin); err == nil {
+		a.Modified = info.ModTime().UTC()
+	}
+	return a, nil
 }
 
 // Forget removes a downloaded file of a kind, so that the list that comes

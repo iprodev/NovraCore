@@ -55,6 +55,9 @@ func (s *Server) Update() UpdateView {
 	}
 	if raw, err := os.ReadFile(filepath.Join(s.dir, UpdateRequestFile)); err == nil {
 		v.Asked = strings.TrimSpace(string(raw))
+		if strings.HasPrefix(v.Asked, "lightwarp:") { // not an update
+			v.Asked = ""
+		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(s.dir, UpdateResultFile)); err == nil {
 		var r UpdateResult
@@ -77,6 +80,9 @@ func (s *Server) AskUpdate(version string) error {
 	}
 	if !s.Update().Can {
 		return &apiError{409, "this server cannot be brought up to date from here: run its installer once more on it (NovraServer v0.27.0 or later sets that up)", ErrConfig}
+	}
+	if raw, err := os.ReadFile(filepath.Join(s.dir, UpdateRequestFile)); err == nil && strings.HasPrefix(strings.TrimSpace(string(raw)), "lightwarp:") {
+		return &apiError{409, "LightWarp is being installed: try again in a minute", ErrConfig}
 	}
 	path := filepath.Join(s.dir, UpdateRequestFile)
 	if err := os.WriteFile(path+".new", []byte(version+"\n"), 0o640); err != nil {

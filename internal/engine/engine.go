@@ -191,8 +191,8 @@ type Status struct {
 	Guarded bool `json:"guarded,omitempty"`
 	// Refusal, when the engine failed because the server turned the
 	// user away on every way, says why: "expired", "used_up",
-	// "disabled" or "too_many_devices". The engine does not try again on
-	// its own then.
+	// "disabled", "too_many_devices" or "device_blocked". The engine does
+	// not try again on its own then.
 	Refusal string `json:"refusal,omitempty"`
 	// Account is what the server says of the user's account, for
 	// servers that keep accounts: what is used and what is left.
@@ -1252,7 +1252,8 @@ func inherit(ctx context.Context, ch *chain.Chain) {
 }
 
 // refusalOf returns why the server turned the user away, if every chain
-// failed that way: "expired", "used_up", "disabled" or "too_many_devices".
+// failed that way: "expired", "used_up", "disabled", "too_many_devices"
+// or "device_blocked".
 func refusalOf(failures []chain.Failure) string {
 	if len(failures) == 0 {
 		return ""
@@ -1272,6 +1273,8 @@ func refusalOf(failures []chain.Failure) string {
 			reason = "disabled"
 		case noise.TooManyDevices:
 			reason = "too_many_devices"
+		case noise.DeviceBlocked:
+			reason = "device_blocked"
 		default:
 			reason = "refused"
 		}

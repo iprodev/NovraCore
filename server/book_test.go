@@ -260,3 +260,73 @@ func TestTheAccountHidesWhatIsLeft(t *testing.T) {
 		}
 	}
 }
+
+// A device the user's devices are blocked of is turned away, told why,
+// and its sessions end; the others come in. When each user was last
+// online is kept across a restart.
+func TestBlockedDevicesAndLastOnline(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	b := newBook(func() time.Time { return now })
+	ali, _ := NewUser("ali")
+	if err := b.set([]User{ali}, false); err != nil {
+		t.Fatal(err)
+	}
+	key := publicOf(t, ali)
+	come := func(device string, want noise.Refusal) *session.Pass {
+		t.Helper()
+		p, r, known := b.gate(key, session.Hello{Device: device, Way: session.Way{Kind: "tls", From: "198.51.100.1:4000"}})
+		if !known || r != want {
+			t.Fatalf("device %q: %v, want %v", device, r, want)
+		}
+		return p
+	}
+	if !b.lastOnline("ali").IsZero() {
+		t.Fatal("online before ever connecting")
+	}
+	phone := come("aa", noise.Admitted)
+	off := phone.Attach(session.Way{Kind: "tls", From: "198.51.100.1:4000"})
+	if got := b.lastOnline("ali"); !got.Equal(now) {
+		t.Errorf("last online while connected: %v", got)
+	}
+	short := b.online()["ali"][0].Device
+
+	// Blocked: its session ends, it may not come again; another may.
+	ali.Blocked = []string{short}
+	if err := b.set([]User{ali}, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-phone.Cut:
+	default:
+		t.Fatal("the blocked device's session goes on")
+	}
+	now = now.Add(time.Minute)
+	off()
+	come("aa", noise.DeviceBlocked)
+	come("bb", noise.Admitted).Done()
+
+	// Last online, kept in the state file.
+	if got := b.lastOnline("ali"); !got.Equal(now) {
+		t.Errorf("last online: %v, want %v", got, now)
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := b.save(path); err != nil {
+		t.Fatal(err)
+	}
+	b2 := newBook(func() time.Time { return now.Add(time.Hour) })
+	b2.set([]User{ali}, false)
+	if err := b2.load(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := b2.lastOnline("ali"); !got.Equal(now) {
+		t.Errorf("last online after a restart: %v, want %v", got, now)
+	}
+
+	// Unblocked, it comes in again.
+	ali.Blocked = nil
+	b.set([]User{ali}, false)
+	come("aa", noise.Admitted).Done()
+	if _, err := checkBlocked([]string{"not-hex!"}); err == nil {
+		t.Error("a blocked device that is no short name")
+	}
+}

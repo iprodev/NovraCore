@@ -49,6 +49,9 @@ type account struct {
 	disabled bool
 	devices  int // how many devices at once; any number if 0
 	hide     []string
+	blocked  []string // short names of devices turned away
+	// last is when one of its devices was last connected (but now).
+	last time.Time
 
 	up, down atomic.Int64
 	sessions map[*live]struct{}
@@ -162,6 +165,12 @@ func (b *book) set(users []User, keyless bool) error {
 		a.disabled = e.u.Disabled
 		a.devices = e.u.Devices
 		a.hide = slices.Clone(e.u.Hide)
+		a.blocked = slices.Clone(e.u.Blocked)
+		for l := range a.sessions {
+			if l.device != "" && slices.Contains(a.blocked, shortDevice(l.device)) {
+				l.end()
+			}
+		}
 		byName[a.name] = a
 		byKey[a.public] = a
 	}
@@ -244,6 +253,9 @@ func (b *book) gate(user []byte, hello session.Hello) (*session.Pass, noise.Refu
 		return nil, r, true
 	}
 	device := deviceOf(hello)
+	if device != "" && slices.Contains(a.blocked, shortDevice(device)) {
+		return nil, noise.DeviceBlocked, true
+	}
 	if a.devices > 0 && !a.mayCome(device, now) {
 		return nil, noise.TooManyDevices, true
 	}
@@ -267,6 +279,8 @@ func (b *book) gate(user []byte, hello session.Hello) (*session.Pass, noise.Refu
 				defer b.mu.Unlock()
 				delete(l.ways, at)
 				l.seen = b.now()
+				a.last = l.seen
+				b.changed.Store(true)
 			}
 		},
 		Value: l,
@@ -517,6 +531,25 @@ func (l *live) from() netip.Addr {
 type state struct {
 	Saved time.Time         `json:"saved"`
 	Users map[string]counts `json:"users"`
+	// Last is when each user was last connected.
+	Last map[string]time.Time `json:"last,omitempty"`
+}
+
+// lastOnline is when one of the user's devices was last connected: now,
+// while one is; zero if never, as far as this server knows.
+func (b *book) lastOnline(name string) time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a := b.byName[name]
+	if a == nil {
+		return time.Time{}
+	}
+	for l := range a.sessions {
+		if len(l.ways) > 0 {
+			return b.now().UTC()
+		}
+	}
+	return a.last
 }
 
 // load reads what users had used from the state file. A file that is not
@@ -543,6 +576,11 @@ func (b *book) load(path string) error {
 			b.gone[name] = c
 		}
 	}
+	for name, t := range st.Last {
+		if a := b.byName[name]; a != nil && t.After(a.last) {
+			a.last = t
+		}
+	}
 	return nil
 }
 
@@ -553,10 +591,13 @@ func (b *book) save(path string) error {
 		return nil
 	}
 	b.mu.Lock()
-	st := state{Saved: b.now().UTC(), Users: make(map[string]counts, len(b.byName))}
+	st := state{Saved: b.now().UTC(), Users: make(map[string]counts, len(b.byName)), Last: map[string]time.Time{}}
 	for name, a := range b.byName {
 		if up, down := a.up.Load(), a.down.Load(); up != 0 || down != 0 {
 			st.Users[name] = counts{up, down}
+		}
+		if !a.last.IsZero() {
+			st.Last[name] = a.last.UTC()
 		}
 	}
 	clear(b.gone)

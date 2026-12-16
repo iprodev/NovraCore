@@ -137,7 +137,11 @@ func TestSubscriptionOfSeveral(t *testing.T) {
 	first := []config.Profile{all, de, se}
 	serving.Store(&first)
 	title := "base64:" + base64.StdEncoding.EncodeToString([]byte("نورا VPN"))
+	var agent atomic.Value
 	page := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		agent.Store(r.UserAgent())
+		w.Header().Set("Support-Url", "https://t.me/novra_support")
+		w.Header().Set("Announce", "base64:"+base64.StdEncoding.EncodeToString([]byte("سرور آلمان امشب\x07 به‌روز می‌شود.\nممنون")))
 		w.Header().Set("Profile-Update-Interval", "12")
 		w.Header().Set("Profile-Title", title)
 		w.Header().Set("Novra-Customer", "base64:"+base64.StdEncoding.EncodeToString([]byte("علی")))
@@ -177,7 +181,13 @@ func TestSubscriptionOfSeveral(t *testing.T) {
 	if len(l) != 3 {
 		t.Fatalf("the profiles: %+v", l)
 	}
+	if a, _ := agent.Load().(string); a != "Novra/9.9.9 (test)" {
+		t.Errorf("the page was fetched as %q", a)
+	}
 	for _, p := range l {
+		if sub := p.Subscription; sub == nil || sub.Support != "https://t.me/novra_support" || sub.Announce != "سرور آلمان امشب به‌روز می‌شود.\nممنون" {
+			t.Errorf("%s: its support and announcement: %+v", p.ID, sub)
+		}
 		if p.Subscription == nil || p.Subscription.Title != "نورا VPN" || p.Subscription.Customer != "علی" || p.Subscription.EveryHours != 12 || p.Subscription.Hours != 0 {
 			t.Errorf("%s's subscription: %+v", p.ID, p.Subscription)
 		}
@@ -311,5 +321,22 @@ func TestTitleOf(t *testing.T) {
 		if got := titleOf(in); got != want {
 			t.Errorf("titleOf(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestSupportAndAnnounce(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://t.me/x": "https://t.me/x", "tg://resolve?domain=x": "tg://resolve?domain=x", "mailto:a@b.example": "mailto:a@b.example",
+		"javascript:alert(1)": "", "ftp://x/": "", "https://": "", "https://x/\x00": "",
+	} {
+		if got := supportOf(in); got != want {
+			t.Errorf("support %q: %q, want %q", in, got, want)
+		}
+	}
+	if got := announceOf("base64:!!"); got != "" {
+		t.Errorf("bad base64: %q", got)
+	}
+	if got := announceOf(strings.Repeat("ا", 600)); len([]rune(got)) != 500 {
+		t.Errorf("a long one: %d letters", len([]rune(got)))
 	}
 }
