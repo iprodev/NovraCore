@@ -114,3 +114,40 @@ func TestWaysThatDoNotHold(t *testing.T) {
 		t.Errorf("rested again: %+v %v", r, ok)
 	}
 }
+
+// A network where ways keep being lost, whatever their address and kind,
+// is unsteady after three losses of ways that lived less than five
+// minutes within ten (lanes lost together being one), and is again calm
+// ten minutes after the last; ways that lived longer, or another
+// network's, do not count.
+func TestUnsteadyNetwork(t *testing.T) {
+	var st steady
+	now := time.Now()
+	c := steadyChain(t, "tls", "203.0.113.7:443", nil)
+	lost := func(network string, at time.Time, lived time.Duration) {
+		st.news(network, c, transport.WayNews{Lost: true, Lived: lived, Err: errors.New("silent")}, at)
+	}
+	lost("wifi", now, 40*time.Second)
+	lost("wifi", now.Add(time.Second), 40*time.Second) // its other lane
+	lost("wifi", now.Add(time.Minute), 3*time.Minute)
+	lost("wifi", now.Add(2*time.Minute), 30*time.Minute) // lived long: not counted
+	lost("other", now.Add(2*time.Minute), time.Second)
+	if st.unsteady("wifi", now.Add(2*time.Minute)) {
+		t.Fatal("unsteady after two losses")
+	}
+	lost("wifi", now.Add(3*time.Minute), 2*time.Minute)
+	if !st.unsteady("wifi", now.Add(3*time.Minute)) {
+		t.Fatal("not unsteady after three")
+	}
+	if st.unsteady("other", now.Add(3*time.Minute)) {
+		t.Error("another network unsteady")
+	}
+	// One more loss while unsteady keeps it so ten minutes from then.
+	lost("wifi", now.Add(10*time.Minute), time.Minute)
+	if !st.unsteady("wifi", now.Add(19*time.Minute)) {
+		t.Error("calm too soon")
+	}
+	if st.unsteady("wifi", now.Add(20*time.Minute+time.Second)) {
+		t.Error("not calm ten minutes after the last loss")
+	}
+}

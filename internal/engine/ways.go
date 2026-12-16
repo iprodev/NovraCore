@@ -39,6 +39,9 @@ var (
 	extraRest    = 30 * time.Second // a way that could not be added is not tried again for this long, twice as long each time after
 	extraRestMax = 10 * time.Minute
 	moveBuild    = 15 * time.Second // the longest a way to move to may take to be built
+	// guardedExtras is how many ways are kept ready beside the one in
+	// use while the network is unsteady.
+	guardedExtras = 2
 )
 
 // errNotShared is why a chain cannot carry the session of another.
@@ -80,6 +83,7 @@ func (e *Engine) keepWays(s *session) {
 		chosenDown  time.Time
 		shown       []string
 		lastPromote time.Time
+		wasGuarded  bool
 	)
 	rest := func(i int, now time.Time) {
 		resting[i] = now.Add(min(extraRest<<min(failed[i], 5), extraRestMax))
@@ -95,6 +99,7 @@ func (e *Engine) keepWays(s *session) {
 			x.ch.Close()
 		}
 		e.showExtras(nil)
+		e.setGuarded(false)
 	}()
 	for {
 		select {
@@ -122,10 +127,26 @@ func (e *Engine) keepWays(s *session) {
 		ways := at.settings.Ways
 		want := ways.Count() - 1
 		peer := at.profile.Chains[at.index].Peer()
+		now := time.Now()
+		// Where ways keep being lost, two are kept ready beside the one in
+		// use (one of them taking over at once when it is lost), until the
+		// network is calm again; unless only one way is asked for.
+		guarded := e.steady.unsteady(network, now) && ways.Kind() != config.WaysOne
+		if guarded {
+			want = max(want, guardedExtras)
+		}
 		if peer == "" || !shares(chosen) {
 			want = 0
 		}
-		now := time.Now()
+		if guarded != wasGuarded {
+			wasGuarded = guarded
+			e.setGuarded(guarded)
+			if guarded {
+				e.log.Info("ways keep being lost on this network: more ways are kept ready beside the one in use", "ready", want)
+			} else {
+				e.log.Info("the network has been calm a while: as many ways as asked for are kept")
+			}
+		}
 
 		// The ways kept: those down too long, of another server, or more
 		// than wanted, go.
@@ -192,6 +213,7 @@ func (e *Engine) keepWays(s *session) {
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err == nil {
 				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 				chosenDown, lastPromote = time.Time{}, now
+				e.forcedAt.Store(now.UnixNano())
 				delete(failed, i)
 				if e.cfg.Memory != nil {
 					if err := e.cfg.Memory.Remember(at.profile.ID, network, at.profile.Chains[i].Digest()); err != nil {
@@ -244,6 +266,8 @@ func (e *Engine) keepWays(s *session) {
 					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 					resting[at.index] = now
 					chosenDown, lastPromote = time.Time{}, now
+					e.forcedAt.Store(now.UnixNano())
+					e.steady.lost(network, now)
 				}
 				break
 			}
@@ -251,7 +275,7 @@ func (e *Engine) keepWays(s *session) {
 
 		// More ways, if more are asked for, once the chain in use has
 		// carried the session a while.
-		for len(extras) < want && now.Sub(at.since) >= wait {
+		for len(extras) < want && (now.Sub(at.since) >= wait || guarded) {
 			i := e.nextWay(at, ways.Kind(), extras, resting, now)
 			if i < 0 {
 				break
@@ -313,23 +337,36 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 	for _, x := range extras {
 		used[kind(x.index)] = true
 	}
+	// In the order what the ways did here lately gives (fresh.go).
+	byFresh := e.orderFresh(at.profile.Chains, "", network, now)
 	var others []int
-	for i := range at.profile.Chains {
+	for _, i := range byFresh {
 		if i != at.index && !used[kind(i)] {
 			others = append(others, i)
 		}
 	}
-	for i := range at.profile.Chains {
+	for _, i := range byFresh {
 		if i != at.index && used[kind(i)] {
 			others = append(others, i)
 		}
 	}
-	// A way to another address first: where the network stops the ways
-	// to one address, it stops them all, whatever they speak.
-	here := e.steady.key(at.profile.Chains[at.index])
+	// A way to an address none of the ways in use reach first: where the
+	// network stops the ways to one address, it stops them all, whatever
+	// they speak.
+	taken := map[string]bool{}
+	if here := e.steady.key(at.profile.Chains[at.index]); here != "" {
+		taken[here] = true
+	}
+	for _, x := range extras {
+		if x.index < len(at.profile.Chains) {
+			if k := e.steady.key(at.profile.Chains[x.index]); k != "" {
+				taken[k] = true
+			}
+		}
+	}
 	slices.SortStableFunc(others, func(a, b int) int {
-		ea := here != "" && e.steady.key(at.profile.Chains[a]) == here
-		eb := here != "" && e.steady.key(at.profile.Chains[b]) == here
+		ea := taken[e.steady.key(at.profile.Chains[a])]
+		eb := taken[e.steady.key(at.profile.Chains[b])]
 		switch {
 		case ea == eb:
 			return 0

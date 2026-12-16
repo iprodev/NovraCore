@@ -106,6 +106,14 @@ func (e *Engine) best(s *session) int {
 	if at.err != nil || at.gen != s.gen || time.Since(at.since) < bestFirst {
 		return bestNotYet
 	}
+	// Not where ways keep being lost, nor soon after the session had to
+	// leave one: changing a way that works for one that is a little
+	// faster is how a session goes back and forth on such a network.
+	if !at.profile.Chains[at.index].OverDNS() {
+		if e.steady.unsteady(e.netNow(), time.Now()) || time.Since(time.Unix(0, e.forcedAt.Load())) < calmFor {
+			return bestNotSlow
+		}
+	}
 	// Measured: the way in use, and of the others one of each kind of
 	// way to each address, leaving out those that did not hold on this
 	// network lately: a device that tries every way of a server, one

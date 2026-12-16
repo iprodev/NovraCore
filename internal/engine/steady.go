@@ -36,6 +36,18 @@ const (
 	restMax       = 2 * time.Hour
 )
 
+// A network is unsteady while ways keep being lost there, whatever
+// address and kind: unsteadyLosses losses of ways that lived less than
+// unsteadyLived, within unsteadyWithin. Then more ways are kept ready beside
+// the one in use (ways.go), and none is changed for a faster one
+// (best.go), until it has been calm for calmFor.
+const (
+	unsteadyLosses = 3
+	unsteadyWithin = 10 * time.Minute
+	unsteadyLived  = 5 * time.Minute
+	calmFor        = 10 * time.Minute
+)
+
 // What the engine says of the ways in use (Status.Steadiness).
 const (
 	// SteadyMoved: the ways to an address of the server do not hold on
@@ -58,6 +70,11 @@ type netSteady struct {
 	addrs  map[string]*held // by address (steady.key)
 	chains map[string]*held // by chain digest
 	kinds  map[string]*held // by kind of way, of each address: key + " " + kind
+	// losses are when ways that lived less than unsteadyLived were lost
+	// (one for losses within youngIncident), within unsteadyWithin; and
+	// guarded, until when the network is unsteady.
+	losses  []time.Time
+	guarded time.Time
 }
 
 // held is how ways to one place fared.
@@ -171,6 +188,9 @@ func (st *steady) news(network string, c config.Chain, n transport.WayNews, now 
 		}
 		st.learned[host] = n.Addr.Unmap()
 	}
+	if n.Lost && n.Lived < unsteadyLived {
+		st.lossLocked(network, now)
+	}
 	if !n.Lost || n.Lived >= transport.YoungFor {
 		return rested{}, false
 	}
@@ -193,6 +213,38 @@ func (st *steady) news(network string, c config.Chain, n transport.WayNews, now 
 	h.until = now.Add(d)
 	h.young = nil
 	return rested{key: key, until: h.until, for_: d}, true
+}
+
+// lost notes that the session had to leave the way in use on network (it
+// was down while another carried it), as a way lost.
+func (st *steady) lost(network string, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.lossLocked(network, now)
+}
+
+// lossLocked counts a loss on network (losses within youngIncident are
+// one). Under st.mu.
+func (st *steady) lossLocked(network string, now time.Time) {
+	ns := st.net(network)
+	ns.losses = slices.DeleteFunc(ns.losses, func(t time.Time) bool { return now.Sub(t) >= unsteadyWithin })
+	if k := len(ns.losses); k > 0 && now.Sub(ns.losses[k-1]) < youngIncident {
+		return
+	}
+	ns.losses = append(ns.losses, now)
+	if len(ns.losses) >= unsteadyLosses || now.Before(ns.guarded) {
+		ns.guarded = now.Add(calmFor)
+	}
+}
+
+// unsteady reports whether ways keep being lost on network lately.
+func (st *steady) unsteady(network string, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if n := st.nets[network]; n != nil {
+		return now.Before(n.guarded)
+	}
+	return false
 }
 
 // resting reports whether the address of chain c rests on network.
@@ -324,6 +376,18 @@ func (e *Engine) setSteadiness(v string) {
 	e.mu.Lock()
 	changed := e.status.Steadiness != v
 	e.status.Steadiness = v
+	e.mu.Unlock()
+	if changed {
+		e.publishStatus()
+	}
+}
+
+// setGuarded says whether more ways are kept ready, the network being
+// unsteady (Status.Guarded).
+func (e *Engine) setGuarded(v bool) {
+	e.mu.Lock()
+	changed := e.status.Guarded != v
+	e.status.Guarded = v
 	e.mu.Unlock()
 	if changed {
 		e.publishStatus()

@@ -169,6 +169,10 @@ type Status struct {
 	// were made, and others carry the session; "unsteady", they were and
 	// no other way carries it. "" while nothing is known amiss.
 	Steadiness string `json:"steadiness,omitempty"`
+	// Guarded: ways keep being lost on this network lately, so more ways
+	// are kept ready beside the one in use, and it is not changed for a
+	// faster one, until the network has been calm for ten minutes.
+	Guarded bool `json:"guarded,omitempty"`
 	// Refusal, when the engine failed because the server turned the
 	// user away on every way, says why: "expired", "used_up",
 	// "disabled" or "too_many_devices". The engine does not try again on
@@ -238,6 +242,9 @@ type Engine struct {
 	names *names.Resolver
 	// freshTallies is what the ways did lately, by network (fresh.go).
 	freshTallies freshTallies
+	// forcedAt is when the session last had to leave a way (its way
+	// down, or not holding): a faster way is not looked for soon after.
+	forcedAt atomic.Int64
 	// browserOff: the settings last given keep the ways off the device's
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
