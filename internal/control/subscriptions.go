@@ -520,6 +520,22 @@ func (s *Server) ping(ctx context.Context, p PingParams) ([]engine.PingResult, e
 			profiles = append(profiles, profile)
 		}
 	}
+	if len(p.Only) > 0 {
+		if !p.Ways || len(p.IDs) != 1 {
+			return nil, &Error{Code: CodeInvalid, Message: "only: for the ways of one profile, with ways"}
+		}
+		chains := slices.Clone(profiles[0].Chains)
+		for i := range chains {
+			chains[i].Off = true
+		}
+		for _, i := range p.Only {
+			if i < 0 || i >= len(chains) {
+				return nil, &Error{Code: CodeInvalid, Message: fmt.Sprintf("only: the profile has no way %d", i)}
+			}
+			chains[i].Off = false
+		}
+		profiles[0].Chains = chains
+	}
 	r, err := s.Engine.Ping(ctx, profiles, engine.PingOptions{URL: p.URL, Timeout: time.Duration(p.TimeoutMS) * time.Millisecond, Parallel: p.Parallel, Ways: p.Ways})
 	if errors.Is(err, engine.ErrPingOptions) {
 		return nil, &Error{Code: CodeInvalid, Message: err.Error()}

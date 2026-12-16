@@ -218,6 +218,11 @@ type PingParams struct {
 	// Ways times every way of each profile on its own and says which
 	// answered soonest (engine.PingOptions.Ways).
 	Ways bool `json:"ways,omitempty"`
+	// Only, with Ways and one profile, are the ways to time, by their
+	// place in its order, whether on or off: as a screen where they are
+	// being turned on and off has them before they are saved. None, every
+	// way that is on.
+	Only []int `json:"only,omitempty"`
 }
 
 // SubscriptionParams are the parameters of subscriptions.set: how often
