@@ -74,7 +74,7 @@ func TestJoinKeepsTheAnswerWhenTheAskingSideFinishesFirst(t *testing.T) {
 	serverSide, serverApp := tcpPair(t)
 
 	done := make(chan error, 1)
-	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute) }()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute, 0) }()
 
 	if _, err := clientApp.Write([]byte("request")); err != nil {
 		t.Fatal(err)
@@ -111,7 +111,7 @@ func TestJoinGivesUpOnAnAnswerThatWentSilent(t *testing.T) {
 	const quiet = 300 * time.Millisecond
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet) }()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet, 0) }()
 
 	clientApp.Write([]byte("request"))
 	clientApp.(*net.TCPConn).CloseWrite()
@@ -148,7 +148,7 @@ func TestJoinEndsAStreamWhenItsAnswerIsComplete(t *testing.T) {
 	serverSide, serverApp := tcpPair(t)
 
 	done := make(chan error, 1)
-	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute) }()
+	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute, 0) }()
 
 	serverApp.Write([]byte("response"))
 	serverApp.(*net.TCPConn).CloseWrite()
@@ -216,5 +216,46 @@ func TestJoinStopsOnCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Join did not return after cancel")
+	}
+}
+
+// A connection left unused is ended after idle, both sides; one in use is
+// not, however long it lasts.
+func TestJoinIdle(t *testing.T) {
+	for _, used := range []bool{false, true} {
+		app, appSide := net.Pipe()
+		far, farSide := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- JoinIdle(context.Background(), appSide, farSide, 300*time.Millisecond) }()
+		go io.Copy(io.Discard, far)
+		stop := make(chan struct{})
+		if used {
+			go func() {
+				for {
+					select {
+					case <-stop:
+						return
+					case <-time.After(50 * time.Millisecond):
+						app.Write([]byte("x"))
+					}
+				}
+			}()
+		}
+		select {
+		case <-done:
+			if used {
+				t.Error("a connection in use was ended")
+			}
+		case <-time.After(1200 * time.Millisecond):
+			if !used {
+				t.Error("an unused connection was not ended")
+			}
+		}
+		close(stop)
+		app.Close()
+		far.Close()
+		if used {
+			<-done
+		}
 	}
 }

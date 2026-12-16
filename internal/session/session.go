@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtaci/smux"
@@ -242,9 +243,35 @@ type ServerConfig struct {
 	// OverDNS says that the way is over DNS: a session it carries with
 	// other ways sends its bytes on it only while none of those answers.
 	OverDNS bool
+	// MostStreams, if set, says how many streams one session may have
+	// open at once (an application's connections, each one): more are
+	// refused at once. It is asked as each session begins: 0,
+	// DefaultMostStreams; below 0, any number. Unset, DefaultMostStreams.
+	MostStreams func() int
 	// Name is the way in as the log names it, as "reality:8443"; Way if
 	// not set.
 	Name string
+}
+
+// DefaultMostStreams is how many streams a session may have open at once
+// where its server says nothing: more than a phone's applications open,
+// and a bound on what one device, a torrent client say, holds of the
+// server's sockets.
+const DefaultMostStreams = 1024
+
+// mostStreams is how many streams a session may have open; 0, any.
+func (cfg *ServerConfig) mostStreams() int {
+	most := 0
+	if cfg.MostStreams != nil {
+		most = cfg.MostStreams()
+	}
+	switch {
+	case most == 0:
+		return DefaultMostStreams
+	case most < 0:
+		return 0
+	}
+	return most
 }
 
 // name is how the log names the way in.
@@ -362,7 +389,7 @@ func Run(ctx context.Context, s *Secured, cfg ServerConfig, handle func(context.
 	if err != nil {
 		return
 	}
-	serve(ctx, mux, rw, s.pass, cfg.logger(), nil, handle)
+	serve(ctx, mux, rw, s.pass, cfg.logger(), nil, cfg.mostStreams(), handle)
 }
 
 // attach tells pass of a way that carries its session, and returns what
@@ -393,7 +420,7 @@ func passed(rw io.ReadWriteCloser, pass *Pass) io.ReadWriteCloser {
 // pass is cut or ctx is cancelled, and returns once every handler has
 // finished. under is what mux runs over, closed before it.
 // wrap, if not nil, is put around each stream before handle has it.
-func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, log *slog.Logger, wrap func(net.Conn) net.Conn, handle func(context.Context, net.Conn)) {
+func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, log *slog.Logger, wrap func(net.Conn) net.Conn, most int, handle func(context.Context, net.Conn)) {
 	shut := func() { closeMux(mux, under) }
 	defer shut()
 	if pass != nil {
@@ -417,6 +444,11 @@ func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, 
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	var (
+		open    atomic.Int32
+		refused int
+		said    time.Time
+	)
 	for {
 		stream, err := mux.AcceptStream()
 		if err != nil {
@@ -426,9 +458,23 @@ func serve(ctx context.Context, mux *smux.Session, under io.Closer, pass *Pass, 
 			log.Debug("session ended")
 			return
 		}
+		if most > 0 && int(open.Load()) >= most {
+			// As many of the device's connections as one of its
+			// connections to the server may carry are open: the new one
+			// is refused at once, and said so once a minute.
+			stream.Close()
+			refused++
+			if time.Since(said) >= time.Minute {
+				log.Warn("a device has as many connections open as it may; new ones are refused", "most", most, "refused", refused)
+				said, refused = time.Now(), 0
+			}
+			continue
+		}
+		open.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer open.Add(-1)
 			defer stream.Close()
 			if wrap != nil {
 				handle(ctx, wrap(stream))

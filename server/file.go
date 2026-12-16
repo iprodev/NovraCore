@@ -68,6 +68,11 @@ type File struct {
 	// Log is how much to log: "debug", "info" (the default), "warn" or
 	// "error".
 	Log string `json:"log,omitempty"`
+	// LogMax is how many MB the log's files beside the state file may
+	// hold together (1 to 1000); 20 if not given.
+	LogMax int `json:"log_max_mb,omitempty"`
+	// Limits bound what one device holds of the server.
+	Limits Limits `json:"limits,omitzero"`
 	// ISPList is where the list of networks and their providers is
 	// downloaded from, that tells the provider of a client's network in
 	// its reports: IPtoASN's if empty; "off", none.
@@ -567,6 +572,15 @@ func (f *File) Validate() error {
 	case "", "debug", "info", "warn", "error":
 	default:
 		return bad("log: %q is not debug, info, warn or error", f.Log)
+	}
+	if f.LogMax < 0 || f.LogMax > 1000 {
+		return bad("log_max_mb: %d is not from 1 to 1000", f.LogMax)
+	}
+	if l := f.Limits.Streams; l < -1 || l > 0 && l < 16 || l > 65535 {
+		return bad("limits: streams: %d is not -1 or from 16 to 65535", l)
+	}
+	if l := f.Limits.IdleS; l < -1 || l > 0 && l < 10 || l > 86400 {
+		return bad("limits: idle_s: %d is not -1 or from 10 to 86400", l)
 	}
 	listening := map[string]string{}
 	active := 0
@@ -1077,6 +1091,35 @@ func resolve(dir, path string) string {
 		return path
 	}
 	return filepath.Join(dir, path)
+}
+
+// Limits bound what one device holds of the server: with many users, the
+// sockets a server has open are mostly those of its users' applications,
+// one towards each destination.
+type Limits struct {
+	// Streams is how many of its applications' connections one connection
+	// of a device to the server (a device has 1 to 4) may have open at
+	// once: more are refused at once. 1024 if not given; -1, any number.
+	Streams int `json:"streams,omitempty"`
+	// IdleS is how many seconds a connection may go unused, either way,
+	// before it is ended, its sockets with it. 300 if not given; -1,
+	// never.
+	IdleS int `json:"idle_s,omitempty"`
+}
+
+// DefaultIdle is how long a connection may go unused where the file says
+// nothing: as Xray's default (connIdle).
+const DefaultIdle = 5 * time.Minute
+
+// idle is how long a connection may go unused; 0, for ever.
+func (l Limits) idle() time.Duration {
+	switch {
+	case l.IdleS == 0:
+		return DefaultIdle
+	case l.IdleS < 0:
+		return 0
+	}
+	return time.Duration(l.IdleS) * time.Second
 }
 
 // keyFile is the file of the server's key.

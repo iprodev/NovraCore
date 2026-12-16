@@ -204,21 +204,54 @@ func (s *Server) api(token string) http.Handler {
 		if lines == nil {
 			lines = []LogLine{}
 		}
-		reply(w, map[string]any{"level": levelName(s.logs.Level()), "lines": lines, "last": last}, nil)
+		reply(w, map[string]any{"level": levelName(s.logs.Level()), "lines": lines, "last": last, "max_mb": s.logs.FileMax() >> 20, "file_bytes": s.logs.FileSize()}, nil)
 	})
 	mux.HandleFunc("PUT /api/log", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Level string `json:"level"`
+			// MaxMB is how many MB the log's files may hold together.
+			MaxMB int `json:"max_mb"`
 		}
 		if err := decode(r, &req); err != nil {
 			reply(w, nil, err)
 			return
 		}
-		if err := s.SetLogLevel(req.Level); err != nil {
+		if req.Level == "" && req.MaxMB == 0 {
+			reply(w, nil, badRequest("say a level or max_mb"))
+			return
+		}
+		if req.Level != "" {
+			if err := s.SetLogLevel(req.Level); err != nil {
+				reply(w, nil, err)
+				return
+			}
+		}
+		if req.MaxMB != 0 {
+			if err := s.SetLogMax(req.MaxMB); err != nil {
+				reply(w, nil, err)
+				return
+			}
+		}
+		reply(w, map[string]any{"level": levelName(s.logs.Level()), "max_mb": s.logs.FileMax() >> 20}, nil)
+	})
+	mux.HandleFunc("GET /api/limits", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.File().Limits, nil)
+	})
+	mux.HandleFunc("PUT /api/limits", func(w http.ResponseWriter, r *http.Request) {
+		var req Limits
+		if err := decode(r, &req); err != nil {
 			reply(w, nil, err)
 			return
 		}
-		reply(w, map[string]string{"level": req.Level}, nil)
+		f, err := s.change(func(f *File) error {
+			f.Limits = req
+			return nil
+		})
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, f.Limits, nil)
 	})
 	mux.HandleFunc("POST /api/restart", func(w http.ResponseWriter, r *http.Request) {
 		if s.restart == nil {

@@ -6,8 +6,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +130,19 @@ func TestTheLogOverTheAPI(t *testing.T) {
 	if f, err := ReadFile(path); err != nil || f.Log != "debug" {
 		t.Errorf("the file's log: %q, %v", f.Log, err)
 	}
+	// How large its files may be: over the API, into the file.
+	if code, _ := ts.call("PUT", "/api/log", map[string]int{"max_mb": 5000}, nil); code != 400 {
+		t.Errorf("a size too large: %d", code)
+	}
+	var sized struct {
+		MaxMB int64 `json:"max_mb"`
+	}
+	if code, err := ts.call("PUT", "/api/log", map[string]int{"max_mb": 50}, &sized); code != 200 || err != nil || sized.MaxMB != 50 {
+		t.Fatalf("%d %v %+v", code, err, sized)
+	}
+	if f, err := ReadFile(path); err != nil || f.LogMax != 50 || f.Log != "debug" {
+		t.Errorf("the file's log: %q %d, %v", f.Log, f.LogMax, err)
+	}
 	s.log.Debug("a debug line")
 	after := got.Last
 	// A session's lines say which way in and whose.
@@ -232,5 +248,37 @@ func TestHistory(t *testing.T) {
 	}
 	if peak != 90 {
 		t.Errorf("the peak, thinned: %v", peak)
+	}
+}
+
+// The log in a file holds what is kept, at most as much as it may with
+// the file before it; the size changes over the API and stays in the
+// file.
+func TestTheLogInAFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "novra-server.log")
+	logs := NewLogs(slog.LevelDebug)
+	if err := logs.ToFile(path, 64<<10); err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	log := slog.New(logs.Handler(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	for i := range 5000 {
+		log.Debug("a way was lost", "n", i, "why", "it went silent")
+	}
+	first, _ := os.ReadFile(path)
+	before, _ := os.ReadFile(path + ".1")
+	if len(first)+len(before) > 64<<10 || len(before) == 0 {
+		t.Errorf("the files: %d and %d bytes, at most %d", len(first), len(before), 64<<10)
+	}
+	if !strings.Contains(string(first), "DEBUG a way was lost n=4999 why=\"it went silent\"") {
+		t.Errorf("the last line is not in the file: %q", string(first[max(0, len(first)-200):]))
+	}
+	if n := logs.FileSize(); n != int64(len(first)+len(before)) {
+		t.Errorf("FileSize %d, the files %d", n, len(first)+len(before))
+	}
+	logs.SetFileMax(1 << 20)
+	if logs.FileMax() != 1<<20 {
+		t.Errorf("the most: %d", logs.FileMax())
 	}
 }

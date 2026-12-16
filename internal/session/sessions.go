@@ -209,7 +209,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		return
 	}
 	go func() {
-		serve(ctx, mux, rw, pass, log, s.d.watch, handle)
+		serve(ctx, mux, rw, pass, log, s.d.watch, cfg.mostStreams(), handle)
 		s.d.Close()
 		if pass != nil && pass.Done != nil {
 			pass.Done()

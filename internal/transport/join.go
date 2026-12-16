@@ -65,9 +65,17 @@ func broken(err error) bool {
 // When a side fails rather than finishes (a read or a write comes back
 // with an error), both are ended as failed (abort), so that neither takes
 // what it got for all there was.
-func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet) }
+func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet, 0) }
 
-func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
+// JoinIdle is Join that also ends the connection when nothing has gone
+// either way for idle: an application's connection left open and unused,
+// which a server with many users would otherwise keep, a socket on each
+// side, for as long as the application cares to. 0 is Join.
+func JoinIdle(ctx context.Context, a, b net.Conn, idle time.Duration) error {
+	return join(ctx, a, b, Quiet, idle)
+}
+
+func join(ctx context.Context, a, b net.Conn, quiet, idle time.Duration) error {
 	var (
 		wg   sync.WaitGroup
 		once sync.Once
@@ -94,13 +102,20 @@ func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
 	if _, ok := b.(halfCloser); !ok {
 		toA = &noted{w: a, at: &heard}
 	}
+	var toB io.Writer = b
+	if idle > 0 {
+		var moved atomic.Int64
+		moved.Store(time.Now().UnixNano())
+		toA, toB = &noted{w: toA, at: &moved}, &noted{w: b, at: &moved}
+		defer idleWatch.add(&idleEntry{moved: &moved, idle: idle, a: a, b: b})()
+	}
 	answered := make(chan struct{})
 
-	wg.Add(2)
+	wg.Add(1)
 	go func() { // the answer: b to a
 		defer wg.Done()
 		defer close(answered)
-		_, e := io.Copy(toA, b)
+		_, e := copyOut(toA, b)
 		record(e)
 		if broken(e) {
 			abort(a)
@@ -113,9 +128,8 @@ func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
 			a.Close()
 		}
 	}()
-	go func() { // what is asked: a to b
-		defer wg.Done()
-		_, e := io.Copy(b, a)
+	func() { // what is asked: a to b, here, a goroutine fewer for each
+		_, e := copyOut(toB, a)
 		record(e)
 		if broken(e) {
 			abort(a)
@@ -139,6 +153,121 @@ func join(ctx context.Context, a, b net.Conn, quiet time.Duration) error {
 	b.Close()
 	return err
 }
+
+// copyOut copies src to dst as io.Copy does, but from a TCP socket it
+// waits for something to read before it takes a buffer to read it into,
+// from a pool (where the system lets it see that, waitReadable): a
+// connection that is open and unused then holds no buffer, where
+// io.Copy's own would be 32 KB for each such connection of a server with
+// many users.
+func copyOut(dst io.Writer, src net.Conn) (int64, error) {
+	// A socket itself, and nothing that wraps one: a wrapper may hold
+	// what it read already, which looking at the socket would not see.
+	tc, ok := src.(*net.TCPConn)
+	if !ok || !canWaitReadable {
+		return io.Copy(dst, src)
+	}
+	raw, err := tc.SyscallConn()
+	if err != nil {
+		return io.Copy(dst, src)
+	}
+	var n int64
+	for {
+		if err := waitReadable(raw); err != nil {
+			return n, err
+		}
+		buf := copyBuffers.Get().(*[]byte)
+		r, rerr := src.Read(*buf)
+		if r > 0 {
+			w, werr := dst.Write((*buf)[:r])
+			n += int64(w)
+			if werr == nil && w < r {
+				werr = io.ErrShortWrite
+			}
+			if werr != nil {
+				copyBuffers.Put(buf)
+				return n, werr
+			}
+		}
+		copyBuffers.Put(buf)
+		if rerr != nil {
+			if rerr == io.EOF {
+				return n, nil
+			}
+			return n, rerr
+		}
+	}
+}
+
+// idleWatch ends the joined connections that went unused for longer than
+// they may: one goroutine for all of them, where one each would cost a
+// server with many users a stack for each connection.
+var idleWatch = &idleWatcher{entries: map[*idleEntry]struct{}{}}
+
+type idleEntry struct {
+	moved *atomic.Int64
+	idle  time.Duration
+	a, b  net.Conn
+}
+
+type idleWatcher struct {
+	mu      sync.Mutex
+	entries map[*idleEntry]struct{}
+	running bool
+}
+
+// idleTick is how often the watcher looks.
+const idleTick = 200 * time.Millisecond
+
+// add watches e until the function it returns is called.
+func (w *idleWatcher) add(e *idleEntry) func() {
+	w.mu.Lock()
+	w.entries[e] = struct{}{}
+	if !w.running {
+		w.running = true
+		go w.run()
+	}
+	w.mu.Unlock()
+	return func() {
+		w.mu.Lock()
+		delete(w.entries, e)
+		w.mu.Unlock()
+	}
+}
+
+func (w *idleWatcher) run() {
+	tick := time.NewTicker(idleTick)
+	defer tick.Stop()
+	var ended []*idleEntry
+	for range tick.C {
+		now := time.Now().UnixNano()
+		w.mu.Lock()
+		if len(w.entries) == 0 {
+			w.running = false
+			w.mu.Unlock()
+			return
+		}
+		for e := range w.entries {
+			if time.Duration(now-e.moved.Load()) >= e.idle {
+				delete(w.entries, e)
+				ended = append(ended, e)
+			}
+		}
+		w.mu.Unlock()
+		for _, e := range ended {
+			e.a.Close()
+			e.b.Close()
+		}
+		clear(ended)
+		ended = ended[:0]
+	}
+}
+
+// copyBuffers are copyOut's buffers.
+var copyBuffers = sync.Pool{New: func() any {
+	b := make([]byte, 32<<10)
+	return &b
+}}
 
 // noted is a writer that keeps the time of the last write.
 type noted struct {

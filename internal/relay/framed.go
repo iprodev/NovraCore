@@ -101,6 +101,57 @@ func (c *FramedConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// WriteTo copies the far side's bytes to w until it finishes, as io.Copy
+// would, but holds a buffer only while a frame is copied, not while it
+// waits for one: a relay with many connections open and unused then
+// holds none for them.
+func (c *FramedConn) WriteTo(w io.Writer) (int64, error) {
+	var n int64
+	var one [1]byte
+	for {
+		k, err := c.Read(one[:])
+		if k == 0 {
+			if err == io.EOF {
+				return n, nil
+			}
+			if err != nil {
+				return n, err
+			}
+			continue
+		}
+		bufp := framedBuffers.Get().(*[]byte)
+		buf := *bufp
+		buf[0] = one[0]
+		m := 1
+		c.readMu.Lock()
+		left := c.left
+		c.readMu.Unlock()
+		var rerr error
+		if left > 0 {
+			var r int
+			r, rerr = io.ReadFull(c, buf[1:1+min(left, len(buf)-1)])
+			m += r
+		}
+		wn, werr := w.Write(buf[:m])
+		framedBuffers.Put(bufp)
+		n += int64(wn)
+		switch {
+		case werr != nil:
+			return n, werr
+		case wn < m:
+			return n, io.ErrShortWrite
+		case rerr != nil:
+			return n, rerr
+		}
+	}
+}
+
+// framedBuffers are WriteTo's buffers.
+var framedBuffers = sync.Pool{New: func() any {
+	b := make([]byte, 32<<10)
+	return &b
+}}
+
 // failed says what an error of the stream means for a reader.
 func (c *FramedConn) failed(err error) error {
 	var timeout net.Error

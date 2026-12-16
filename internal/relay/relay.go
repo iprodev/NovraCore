@@ -433,7 +433,10 @@ type Server struct {
 	Hints func(ctx context.Context) Hints
 	// Route, if set, decides where each destination is reached from:
 	// the server's own network, a proxy, or nowhere.
-	Route  Router
+	Route Router
+	// Idle, if set, ends a connection that nothing went over, either way,
+	// for that long (transport.JoinIdle).
+	Idle   time.Duration
 	Logger *slog.Logger
 }
 
@@ -548,10 +551,10 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	if command == CmdFramed {
-		transport.Join(ctx, NewFramedConn(stream), conn)
+		transport.JoinIdle(ctx, NewFramedConn(stream), conn, s.Idle)
 		return
 	}
-	transport.Join(ctx, stream, conn)
+	transport.JoinIdle(ctx, stream, conn, s.Idle)
 }
 
 // logFailed says why a destination was not reached (err), or, where it
@@ -594,7 +597,7 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 			return
 		}
 	}
-	transport.Join(ctx, app, conn)
+	transport.JoinIdle(ctx, app, conn, s.Idle)
 }
 
 // routeStream reaches dst for a connection, where the router says.

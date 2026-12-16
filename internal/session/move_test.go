@@ -134,6 +134,13 @@ type testServer struct {
 // With moving false it is a server from before sessions could move.
 func startEchoServer(t *testing.T, moving bool) testServer {
 	t.Helper()
+	return startEchoServerWith(t, moving, nil)
+}
+
+// startEchoServerWith is startEchoServer whose configuration change makes
+// first.
+func startEchoServerWith(t *testing.T, moving bool, change func(*ServerConfig)) testServer {
+	t.Helper()
 	priv, pub, err := noise.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -145,6 +152,9 @@ func startEchoServer(t *testing.T, moving bool) testServer {
 	cfg := ServerConfig{PrivateKey: priv, Logger: testLogger("server")}
 	if moving {
 		cfg.Sessions = NewSessions()
+	}
+	if change != nil {
+		change(&cfg)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -624,5 +634,60 @@ func TestQuietWayIsGivenUp(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("a silent way was given up after %v", d)
+	}
+}
+
+
+// A session has at most as many streams open as its server says: more
+// are refused at once, and once some are closed, new ones are taken.
+func TestMostStreams(t *testing.T) {
+	for _, moving := range []bool{false, true} {
+		srv := startEchoServerWith(t, moving, func(cfg *ServerConfig) { cfg.MostStreams = func() int { return 4 } })
+		tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), transport.Env{})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		echoes := func(s net.Conn) bool {
+			s.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := s.Write([]byte("hello")); err != nil {
+				return false
+			}
+			got := make([]byte, 5)
+			_, err := io.ReadFull(s, got)
+			s.SetDeadline(time.Time{})
+			return err == nil && string(got) == "hello"
+		}
+		var open []net.Conn
+		for range 4 {
+			s, err := tn.OpenStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !echoes(s) {
+				t.Fatalf("moving %v: one of the first four does not answer", moving)
+			}
+			open = append(open, s)
+		}
+		s, err := tn.OpenStream(ctx)
+		if err == nil {
+			start := time.Now()
+			if echoes(s) {
+				t.Errorf("moving %v: a fifth stream was carried", moving)
+			} else if time.Since(start) > 2*time.Second {
+				t.Errorf("moving %v: the fifth was refused only after %v", moving, time.Since(start))
+			}
+			s.Close()
+		}
+		open[0].Close()
+		time.Sleep(200 * time.Millisecond)
+		s, err = tn.OpenStream(ctx)
+		if err != nil || !echoes(s) {
+			t.Errorf("moving %v: once one closed, a new one was not carried: %v", moving, err)
+		}
+		if s != nil {
+			s.Close()
+		}
+		for _, o := range open[1:] {
+			o.Close()
+		}
+		cancel()
 	}
 }

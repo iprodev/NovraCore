@@ -154,7 +154,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.hintsFor, s.log), nil
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.hintsFor, f.Limits.idle(), s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
@@ -198,6 +198,9 @@ func (s *Server) apply(f *File) error {
 	s.mu.Lock()
 	if s.logs != nil && s.file != nil && f.Log != s.file.Log {
 		s.logs.SetLevel(f.LogLevel())
+	}
+	if s.logs != nil && s.file != nil && f.LogMax != s.file.LogMax {
+		s.logs.SetFileMax(int64(f.LogMax) << 20)
 	}
 	s.file = f
 	s.exit = exit
@@ -259,7 +262,7 @@ func (s *Server) Run(ctx context.Context) error {
 	s.since = s.now()
 	// One keeper of sessions for every way in: a client whose way is
 	// lost takes its session up again over any of them.
-	cfg := session.ServerConfig{PrivateKey: s.key, Gate: s.book.gate, Logger: s.log.With("component", "session"), Sessions: session.NewSessions()}
+	cfg := session.ServerConfig{PrivateKey: s.key, Gate: s.book.gate, Logger: s.log.With("component", "session"), Sessions: session.NewSessions(), MostStreams: func() int { return s.File().Limits.Streams }}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -282,6 +285,15 @@ func (s *Server) Run(ctx context.Context) error {
 		live.stopAll()
 	}()
 	go s.hist.run(ctx, s.onlineDevices)
+	// The log in a file beside the state, of a size the file says.
+	if s.logs != nil {
+		path := filepath.Join(filepath.Dir(f.statePath(s.dir)), "novra-server.log")
+		if err := s.logs.ToFile(path, int64(f.LogMax)<<20); err != nil {
+			s.log.Warn("the log is not written to a file", "file", path, "err", err)
+		} else {
+			defer s.logs.Close()
+		}
+	}
 	live.apply(f)
 	var starts []func() error
 	starts = append(starts, func() error {

@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
@@ -113,18 +114,18 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 		log = slog.New(slog.DiscardHandler)
 	}
 	zone, _ := cfg.zone()
-	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, nil, nil, nil, log)
+	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, nil, nil, nil, 0, log)
 	log.Info("serving", "zone", zone.String(), "listen", conn.LocalAddr().String(), "mode", modeName(cfg.Mode))
 	return serveDNS(ctx, zone, conn, ln, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
 }
 
 // exitHandler returns what is done with each stream.
-func exitHandler(mode, upstream string, policy Policy, route relay.Router, account func(context.Context) (relay.Account, bool), report func(context.Context, relay.Report), hints func(context.Context) relay.Hints, log *slog.Logger) func(context.Context, net.Conn) {
+func exitHandler(mode, upstream string, policy Policy, route relay.Router, account func(context.Context) (relay.Account, bool), report func(context.Context, relay.Report), hints func(context.Context) relay.Hints, idle time.Duration, log *slog.Logger) func(context.Context, net.Conn) {
 	if mode == ModePipe {
 		p := &relay.Pipe{Upstream: upstream, Logger: log.With("component", "pipe")}
 		return p.Handle
 	}
-	r := &relay.Server{Policy: policy, Route: route, Account: account, Report: report, Hints: hints, Logger: log.With("component", "relay")}
+	r := &relay.Server{Policy: policy, Route: route, Account: account, Report: report, Hints: hints, Idle: idle, Logger: log.With("component", "relay")}
 	return r.Handle
 }
 

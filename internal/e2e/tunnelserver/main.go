@@ -13,6 +13,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -26,9 +28,26 @@ func main() {
 	key := flag.String("key", "", "the file that holds the private key")
 	listen := flag.String("listen", ":53", "the address to answer DNS on")
 	keygen := flag.Bool("keygen", false, "make the key file, and do nothing else")
+	file := flag.String("config", "", "serve as this server file says (the other options are not read)")
 	link := flag.String("link", "", "print a link with this resolver, and do nothing else")
 	flag.Parse()
 
+	if addr := os.Getenv("NOVRA_PPROF"); addr != "" {
+		go http.ListenAndServe(addr, nil)
+	}
+	if *file != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		s, err := server.Open(*file, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		if err == nil {
+			err = s.Run(ctx)
+		}
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *keygen {
 		private, _, err := server.GenerateKey()
 		if err == nil {
