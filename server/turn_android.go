@@ -16,6 +16,6 @@ type turnInbound struct {
 	server interface{ Close() error }
 }
 
-func newTURNInbound(Inbound, *File, net.PacketConn, net.Listener, *slog.Logger) (*turnInbound, error) {
+func newTURNInbound(Inbound, *File, net.PacketConn, net.Listener, *relayed, *slog.Logger) (*turnInbound, error) {
 	return nil, errors.New("TURN ways are not served on Android")
 }

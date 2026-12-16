@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
@@ -73,10 +74,12 @@ type webrtcInbound struct {
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
 	log     *slog.Logger
+	// behind returns the client one of this machine's relays relays for.
+	behind func(net.Addr) (netip.AddrPort, bool)
 }
 
-func newWebRTCInbound(in Inbound, cert tls.Certificate, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) *webrtcInbound {
-	w := &webrtcInbound{session: cfg, handle: handle, log: log}
+func newWebRTCInbound(in Inbound, cert tls.Certificate, cfg session.ServerConfig, handle func(context.Context, net.Conn), behind func(net.Addr) (netip.AddrPort, bool), log *slog.Logger) *webrtcInbound {
+	w := &webrtcInbound{session: cfg, handle: handle, behind: behind, log: log}
 	w.server = &rtc.Server{
 		Credentials: rtc.Credentials{Ufrag: in.User, Pwd: in.Secret},
 		Certificate: cert, Handle: w.channel, Logger: log,
@@ -90,6 +93,12 @@ func (w *webrtcInbound) serve(ctx context.Context, pc net.PacketConn) error {
 
 func (w *webrtcInbound) channel(ctx context.Context, c net.Conn) {
 	defer c.Close()
+	if w.behind != nil {
+		if client, ok := w.behind(c.RemoteAddr()); ok {
+			w.log.Debug("a channel through this server's relay", "client", client.String())
+			c = behindConn{Conn: c, client: net.UDPAddrFromAddrPort(client)}
+		}
+	}
 	c.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
 	secured, err := session.Handshake(c, w.session)
 	if err != nil {

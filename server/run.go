@@ -37,7 +37,9 @@ type Server struct {
 	path string
 	dir  string
 	log  *slog.Logger
-	now  func() time.Time
+	// relayed are the clients of this server's own TURN ways.
+	relayed relayed
+	now     func() time.Time
 
 	key    []byte
 	public []byte

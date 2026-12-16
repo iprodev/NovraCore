@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"time"
@@ -288,7 +289,8 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if err != nil {
 			return nil, nil, err
 		}
-		w := newWebRTCInbound(in, rc, cfg, s.handle, s.log.With("component", "webrtc"))
+		behind := func(from net.Addr) (netip.AddrPort, bool) { return s.relayed.behind(from, isLocal) }
+		w := newWebRTCInbound(in, rc, cfg, s.handle, behind, s.log.With("component", "webrtc"))
 		s.log.Info("serving WebRTC", "listen", pc.LocalAddr().String(), "fingerprint", rtc.Fingerprint(rc.Certificate[0]))
 		return func() error { return w.serve(ctx, pc) }, []io.Closer{pc}, nil
 	case InboundTURN:
@@ -301,7 +303,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 			pc.Close()
 			return nil, nil, err
 		}
-		t, err := newTURNInbound(in, s.File(), pc, ln, s.log.With("component", "turn"))
+		t, err := newTURNInbound(in, s.File(), pc, ln, &s.relayed, s.log.With("component", "turn"))
 		if err != nil {
 			pc.Close()
 			ln.Close()

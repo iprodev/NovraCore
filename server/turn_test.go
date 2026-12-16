@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -96,9 +97,29 @@ func TestWebRTCThroughRelays(t *testing.T) {
 			t.Fatalf("relay %d: %v", i, err)
 		}
 		got, err := fetch(t, ch, dest.URL)
-		ch.Close()
 		if err != nil || !bytes.Equal(got, body) {
+			ch.Close()
 			t.Fatalf("relay %d: fetched %d bytes, %v", i, len(got), err)
+		}
+		// All three relays here are this server's own TURN way: the
+		// session comes from the client behind it, not from the relay.
+		// (Read before the channel is closed: closing it ends its relay.)
+		froms := wayFroms(ts.Server, "alice")
+		ts.relayed.mu.Lock()
+		clients := map[string]bool{}
+		for _, c := range ts.relayed.byPort {
+			clients[c.client.String()] = true
+		}
+		relays := len(ts.relayed.byPort)
+		ts.relayed.mu.Unlock()
+		ch.Close()
+		if relays == 0 || len(froms) == 0 {
+			t.Fatalf("relay %d: %d relays given, ways from %v", i, relays, froms)
+		}
+		for _, f := range froms {
+			if !clients[f] {
+				t.Errorf("relay %d: a way comes from %s, not from a client behind the relay %v", i, f, clients)
+			}
 		}
 	}
 
@@ -115,6 +136,47 @@ func TestWebRTCThroughRelays(t *testing.T) {
 		}
 	}
 	_ = io.Discard
+}
+
+// wayFroms are where the ways of a user's sessions come from.
+func wayFroms(s *Server, user string) []string {
+	s.book.mu.Lock()
+	defer s.book.mu.Unlock()
+	var out []string
+	if a := s.book.byName[user]; a != nil {
+		for l := range a.sessions {
+			for w := range l.ways {
+				out = append(out, w.From)
+			}
+		}
+	}
+	return out
+}
+
+// TestRelayedClients: a relay's port at this machine's address tells the
+// client behind it, until its allocation is gone.
+func TestRelayedClients(t *testing.T) {
+	var r relayed
+	client := &net.UDPAddr{IP: net.ParseIP("198.51.100.9"), Port: 5000}
+	turnAt := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 3478}
+	r.created(client, turnAt, "UDP", &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 40000})
+	here := func(ip netip.Addr) bool { return ip == netip.MustParseAddr("10.0.0.4") }
+	if c, ok := r.behind(&net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 40000}, here); !ok || c.String() != "198.51.100.9:5000" {
+		t.Errorf("behind the relay, at the address it was told at: %v %v", c, ok)
+	}
+	if c, ok := r.behind(&net.UDPAddr{IP: net.ParseIP("10.0.0.4"), Port: 40000}, here); !ok || c.String() != "198.51.100.9:5000" {
+		t.Errorf("behind the relay, at another of the machine's addresses: %v %v", c, ok)
+	}
+	if _, ok := r.behind(&net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 40001}, here); ok {
+		t.Error("a port no relay has")
+	}
+	if _, ok := r.behind(&net.UDPAddr{IP: net.ParseIP("203.0.113.5"), Port: 40000}, here); ok {
+		t.Error("another machine's address with a relay's port")
+	}
+	r.deleted(client, turnAt, "UDP")
+	if _, ok := r.behind(&net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 40000}, here); ok {
+		t.Error("a relay that is gone")
+	}
 }
 
 // TestRelayAddressOf: a TURN way named by a name tells its relays at the

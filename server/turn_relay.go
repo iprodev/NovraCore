@@ -21,7 +21,7 @@ type turnInbound struct {
 	server *turn.Server
 }
 
-func newTURNInbound(in Inbound, f *File, pc net.PacketConn, ln net.Listener, log *slog.Logger) (*turnInbound, error) {
+func newTURNInbound(in Inbound, f *File, pc net.PacketConn, ln net.Listener, clients *relayed, log *slog.Logger) (*turnInbound, error) {
 	a, err := in.address()
 	if err != nil {
 		return nil, err
@@ -57,6 +57,12 @@ func newTURNInbound(in Inbound, f *File, pc net.PacketConn, ln net.Listener, log
 		LoggerFactory:     lf,
 		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: pc, RelayAddressGenerator: gen(), PermissionHandler: permit}},
 		ListenerConfigs:   []turn.ListenerConfig{{Listener: ln, RelayAddressGenerator: gen(), PermissionHandler: permit}},
+		EventHandler: turn.EventHandler{
+			OnAllocationCreated: func(src, dst net.Addr, protocol, _, _ string, relay net.Addr, _ int) {
+				clients.created(src, dst, protocol, relay)
+			},
+			OnAllocationDeleted: func(src, dst net.Addr, protocol, _, _ string) { clients.deleted(src, dst, protocol) },
+		},
 	})
 	if err != nil {
 		return nil, err
