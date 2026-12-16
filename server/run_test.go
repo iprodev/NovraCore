@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +42,19 @@ func freePort(t *testing.T, udp bool) int {
 			t.Fatal(err)
 		}
 		port := ln.Addr().(*net.TCPAddr).Port
+		// A port given once is not given again: a TCP port and a UDP
+		// one may otherwise be the same, and two ways then clash.
+		portsGiven.Lock()
+		given := portsGiven.m[port]
+		if portsGiven.m == nil {
+			portsGiven.m = map[int]bool{}
+		}
+		portsGiven.m[port] = true
+		portsGiven.Unlock()
+		if given {
+			ln.Close()
+			continue
+		}
 		if !udp {
 			ln.Close()
 			return port
@@ -54,6 +68,12 @@ func freePort(t *testing.T, udp bool) int {
 	}
 	t.Fatal("no free port")
 	return 0
+}
+
+// portsGiven are the ports freePort gave.
+var portsGiven struct {
+	sync.Mutex
+	m map[int]bool
 }
 
 // testServer is a server run from a file in a directory of its own.
