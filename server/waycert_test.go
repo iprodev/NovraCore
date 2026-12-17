@@ -286,3 +286,126 @@ func pebbleFor(t *testing.T, httpPort, tlsPort int) (directory string, client *h
 	t.Fatalf("pebble did not start:\n%s", out.String())
 	return "", nil
 }
+
+// A way reached through a CDN: none (plain HTTP from the CDN), the
+// server's own (kept as its own, not taken for none), and none again; a
+// way not reached through a CDN cannot have none.
+func TestCertificatesOfCDNWays(t *testing.T) {
+	port := freePort(t, false)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ts := startServer(t, func(f *File) {
+		f.Inbounds = append(f.Inbounds, Inbound{Type: InboundXHTTP, Listen: addr, Host: "h2.novra.test", Path: "/way"})
+	})
+	ctx := context.Background()
+	plainAnswers := func() bool {
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return true
+	}
+	tlsAnswers := func() bool {
+		c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, ServerName: "h2.novra.test"})
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	}
+	if ts.Ways()[2].Cert != nil || !plainAnswers() {
+		t.Fatalf("none at first: %+v", ts.Ways()[2].Cert)
+	}
+	views, err := ts.SetWayCertificate(ctx, 3, CertRequest{Use: UseSelf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := views[2].Cert; c == nil || c.Source != CertSelf || ts.File().Inbounds[2].Certificate != CertSelf {
+		t.Fatalf("the server's own: %+v, kept as %q", c, ts.File().Inbounds[2].Certificate)
+	}
+	if !tlsAnswers() {
+		t.Error("with its own certificate it does not answer TLS")
+	}
+	views, err = ts.SetWayCertificate(ctx, 3, CertRequest{Use: UseNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if views[2].Cert != nil || ts.File().Inbounds[2].Certificate != "" || !plainAnswers() {
+		t.Errorf("none again: %+v", views[2].Cert)
+	}
+	if _, err := ts.SetWayCertificate(ctx, 1, CertRequest{Use: UseNone}); err == nil || !strings.Contains(err.Error(), "CDN") {
+		t.Errorf("none for a TLS way: %v", err)
+	}
+}
+
+// A certificate from its files on the server: read where they are, said
+// so, and checked first.
+func TestCertificateFromPaths(t *testing.T) {
+	port := freePort(t, false)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ts := startServer(t, func(f *File) {
+		f.Inbounds[0].Name, f.Inbounds[0].Listen, f.Inbounds[0].Address = "", addr, addr
+	})
+	ctx := context.Background()
+	ca, certPEM, keyPEM := anAuthority(t, nil, []net.IP{net.ParseIP("127.0.0.1")}, time.Now().Add(20*time.Hour))
+	trusting(t, ca)
+	_, otherCert, _ := anAuthority(t, nil, []net.IP{net.ParseIP("127.0.0.1")}, time.Now().Add(20*time.Hour))
+	dir := filepath.Join(t.TempDir(), "live", "novra.test")
+	os.MkdirAll(dir, 0o755)
+	certPath, keyPath, otherPath := filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem"), filepath.Join(dir, "other.pem")
+	os.WriteFile(certPath, []byte(certPEM), 0o644)
+	os.WriteFile(keyPath, []byte(keyPEM), 0o600)
+	os.WriteFile(otherPath, []byte(otherCert), 0o644)
+
+	for _, c := range []struct {
+		why        string
+		cert, key  string
+		wantInText string
+	}{
+		{"one path", certPath, "", "both"},
+		{"a relative path", "live/fullchain.pem", keyPath, "from the root"},
+		{"no such file", filepath.Join(dir, "nothing.pem"), keyPath, "no file"},
+		{"a home directory", "/home/someone/fullchain.pem", keyPath, "cannot see"},
+		{"a key of another certificate", otherPath, keyPath, "go together"},
+	} {
+		_, err := ts.SetWayCertificate(ctx, 1, CertRequest{Use: UsePaths, CertificatePath: c.cert, KeyPath: c.key})
+		if err == nil || !strings.Contains(err.Error(), c.wantInText) {
+			t.Errorf("%s: %v", c.why, err)
+		}
+	}
+	if os.Geteuid() != 0 {
+		os.Chmod(keyPath, 0)
+		_, err := ts.SetWayCertificate(ctx, 1, CertRequest{Use: UsePaths, CertificatePath: certPath, KeyPath: keyPath})
+		if err == nil || !strings.Contains(err.Error(), "setfacl") {
+			t.Errorf("a key the server cannot read: %v", err)
+		}
+		os.Chmod(keyPath, 0o600)
+	}
+
+	views, err := ts.SetWayCertificate(ctx, 1, CertRequest{Use: UsePaths, CertificatePath: certPath, KeyPath: keyPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := views[0].Cert
+	if v == nil || v.Source != "file" || v.Path != certPath || !v.Trusted || !v.Fits {
+		t.Errorf("the certificate from its paths: %+v", v)
+	}
+	if f := ts.File(); f.Inbounds[0].Certificate != certPath || f.Inbounds[0].CertificateKey != keyPath {
+		t.Errorf("kept as %s and %s", f.Inbounds[0].Certificate, f.Inbounds[0].CertificateKey)
+	}
+	if got := served(t, addr); !strings.Contains(certPEM, base64Lines(got.Raw)) {
+		t.Error("the way does not answer with the certificate at the path")
+	}
+	// The server's own again is named, and has no path.
+	views, _ = ts.SetWayCertificate(ctx, 1, CertRequest{Use: UseSelf})
+	if v := views[0].Cert; v == nil || v.Source != CertSelf || v.Path != "" {
+		t.Errorf("the server's own again: %+v", v)
+	}
+}
+
+// base64Lines is a certificate's DER as its PEM has it, the first line.
+func base64Lines(der []byte) string {
+	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	lines := strings.Split(string(b), "\n")
+	return lines[1]
+}

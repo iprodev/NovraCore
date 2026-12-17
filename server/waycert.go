@@ -10,9 +10,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
 	"slices"
@@ -24,7 +26,10 @@ import (
 
 // A way's certificate, from the panel or the command line: the server's own
 // (pinned in the links), one from Let's Encrypt for the server's name or
-// its address, or one of the owner's, given as its PEM text. A certificate
+// its address, or one of the owner's, given as its PEM text or as the
+// paths of its files on the server (read again as they are renewed, by
+// certbot or another program). A way reached through a CDN may have none:
+// the CDN then speaks plain HTTP to it (Cloudflare's "flexible"). A certificate
 // an authority signed for the way's name, or for its address where it has
 // no name, is not pinned: clients check it as a browser does, and the
 // app's browser engine (Cronet) can carry the way.
@@ -33,17 +38,24 @@ import (
 const (
 	UseSelf        = "self"
 	UseFiles       = "files"
+	UsePaths       = "paths"
 	UseLetsEncrypt = "letsencrypt"
+	UseNone        = "none"
 )
 
 // CertRequest sets the certificate a way answers with.
 type CertRequest struct {
-	// Use is UseSelf, UseFiles or UseLetsEncrypt.
+	// Use is UseSelf, UseFiles, UsePaths, UseLetsEncrypt, or UseNone (a
+	// way reached through a CDN alone).
 	Use string `json:"use"`
 	// Certificate and Key are the PEM text of a certificate chain (the
 	// leaf first) and its key, for UseFiles.
 	Certificate string `json:"certificate,omitempty"`
 	Key         string `json:"key,omitempty"`
+	// CertificatePath and KeyPath are where those files are on the
+	// server, for UsePaths: absolute, and readable by the server's user.
+	CertificatePath string `json:"certificate_path,omitempty"`
+	KeyPath         string `json:"key_path,omitempty"`
 	// Name is what Let's Encrypt signs for, a name or an IP address: the
 	// way's name, else the address clients reach it at, if empty.
 	Name  string `json:"name,omitempty"`
@@ -72,6 +84,9 @@ type WayCert struct {
 	// Fingerprint is the SHA-256 of the certificate, in hex: which one it
 	// is, for whoever gave it (a panel giving its own) to know it again.
 	Fingerprint string `json:"fingerprint,omitempty"`
+	// Path is where its file is on the server, where the owner named it
+	// (it is read again as it is renewed there).
+	Path string `json:"path,omitempty"`
 }
 
 // certFor is what clients check a way's certificate against: its name, or
@@ -137,8 +152,12 @@ func (s *Server) wayCert(in Inbound) *WayCert {
 		return v
 	default:
 		v.Source = "file"
-		if strings.HasPrefix(filepath.Clean(resolve(s.dir, in.Certificate)), filepath.Join(s.dir, CertsDir)+string(filepath.Separator)) {
+		file := filepath.Clean(resolve(s.dir, in.Certificate))
+		switch {
+		case strings.HasPrefix(file, filepath.Join(s.dir, CertsDir)+string(filepath.Separator)):
 			v.Source = UseLetsEncrypt
+		case !strings.HasPrefix(file, filepath.Join(s.dir, OwnCertsDir)+string(filepath.Separator)):
+			v.Path = file
 		}
 	}
 	c, err := s.certFor(in)
@@ -202,6 +221,19 @@ func (s *Server) SetWayCertificate(ctx context.Context, n int, req CertRequest) 
 	var certFile, keyFile string
 	switch req.Use {
 	case UseSelf:
+		// Named, not left empty: for a way reached through a CDN, none
+		// is plain HTTP from the CDN.
+		certFile = CertSelf
+	case UseNone:
+		if !in.viaCDN() {
+			return nil, badRequest("only a way reached through a CDN can have no certificate (its CDN then speaks plain HTTP to it)")
+		}
+		req.All = false
+	case UsePaths:
+		certFile, keyFile, err = certificateAt(req.CertificatePath, req.KeyPath)
+		if err != nil {
+			return nil, err
+		}
 	case UseFiles:
 		certFile, keyFile, err = s.keepOwnCertificate(req.Certificate, req.Key)
 		if err != nil {
@@ -218,7 +250,7 @@ func (s *Server) SetWayCertificate(ctx context.Context, n int, req CertRequest) 
 		}
 		certFile, keyFile = c.CertFile, c.KeyFile
 	default:
-		return nil, badRequest("use: %q is not %s, %s or %s", req.Use, UseSelf, UseFiles, UseLetsEncrypt)
+		return nil, badRequest("use: %q is not %s, %s, %s, %s or %s", req.Use, UseSelf, UseFiles, UsePaths, UseLetsEncrypt, UseNone)
 	}
 	var before []Inbound
 	f, err = s.change(func(f *File) error {
@@ -257,6 +289,53 @@ func (s *Server) SetWayCertificate(ctx context.Context, n int, req CertRequest) 
 	}
 	s.log.Info("a way's certificate was set", "way", n, "use", req.Use, "all", req.All)
 	return s.Ways(), nil
+}
+
+// certificateAt checks the files of a certificate and its key on the
+// server, as the server's user reads them, and gives their paths; an error
+// says what is wrong in words the owner can act on.
+func certificateAt(certPath, keyPath string) (string, string, error) {
+	certPath, keyPath = strings.TrimSpace(certPath), strings.TrimSpace(keyPath)
+	if certPath == "" || keyPath == "" {
+		return "", "", badRequest("the paths of both files are needed: the certificate (fullchain.pem) and its key (privkey.pem)")
+	}
+	var certPEM, keyPEM []byte
+	for _, f := range []struct {
+		path string
+		into *[]byte
+	}{{certPath, &certPEM}, {keyPath, &keyPEM}} {
+		if !filepath.IsAbs(f.path) {
+			return "", "", badRequest("%s: a path from the root, such as /etc/letsencrypt/live/NAME/fullchain.pem", f.path)
+		}
+		for _, hidden := range []string{"/home/", "/root/", "/run/user/"} {
+			if strings.HasPrefix(filepath.Clean(f.path)+"/", hidden) {
+				return "", "", badRequest("%s: the service cannot see %s; keep the files elsewhere, such as /etc/ssl/ or where certbot keeps them", f.path, strings.TrimSuffix(hidden, "/"))
+			}
+		}
+		b, err := os.ReadFile(f.path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return "", "", badRequest("there is no file at %s", f.path)
+		case errors.Is(err, fs.ErrPermission):
+			who := "the server's user"
+			if u, err := user.Current(); err == nil {
+				who = u.Username
+			}
+			dir := filepath.Dir(filepath.Dir(f.path))
+			return "", "", badRequest("%s cannot be read by %s, as whom the server runs; let it read the files, with their renewals: sudo setfacl -R -m u:%s:rX -m d:u:%s:rX %s (for certbot, its live and archive directories)", f.path, who, who, who, dir)
+		case err != nil:
+			return "", "", badRequest("%s: %v", f.path, err)
+		}
+		*f.into = b
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return "", "", badRequest("these files are not a certificate and its key that go together: %v", err)
+	}
+	if _, err := x509.ParseCertificate(pair.Certificate[0]); err != nil {
+		return "", "", badRequest("the certificate cannot be read: %v", err)
+	}
+	return filepath.Clean(certPath), filepath.Clean(keyPath), nil
 }
 
 // keepOwnCertificate checks a certificate and its key given as PEM text,
