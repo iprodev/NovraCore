@@ -521,7 +521,7 @@ func (s *Server) api(token string) http.Handler {
 			limit = 32 << 20
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
-		mux.ServeHTTP(w, r)
+		serveCompressed(w, r, mux)
 	})
 }
 

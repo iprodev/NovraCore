@@ -5,6 +5,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"net/netip"
 	"os"
 	"runtime"
 	"strconv"
@@ -46,6 +47,10 @@ type SystemView struct {
 	// each kind of way (a device on two ways counts in both).
 	Online      int            `json:"online"`
 	OnlineByWay map[string]int `json:"online_by_way"`
+	// Country is where the machine's public address is (ISO code), and
+	// Provider whose network it is in, as far as the lists know.
+	Country  string `json:"country,omitempty"`
+	Provider string `json:"provider,omitempty"`
 }
 
 // Amounts are a total and how much of it is used, in bytes.
@@ -248,7 +253,49 @@ func (s *Server) System() SystemView {
 	}
 	v.Addresses = machineAddresses()
 	v.Online, v.OnlineByWay = s.onlineByWay()
+	v.Country, v.Provider = s.whereAmI(v.Addresses)
 	return v
+}
+
+// whereAmI tells the country and provider of the machine's first public
+// address, or of the address the file names when the machine has only
+// private ones (behind a cloud's NAT). What it found for an address is
+// kept: the lists are looked up once.
+func (s *Server) whereAmI(addresses []string) (country, provider string) {
+	var at netip.Addr
+	for _, a := range addresses {
+		if ip, err := netip.ParseAddr(a); err == nil && publicAddr(ip) {
+			at = ip
+			break
+		}
+	}
+	if !at.IsValid() {
+		if ip, err := netip.ParseAddr(s.File().Host()); err == nil && publicAddr(ip) {
+			at = ip
+		}
+	}
+	if !at.IsValid() {
+		return "", ""
+	}
+	s.whereMu.Lock()
+	defer s.whereMu.Unlock()
+	if s.whereAt == at && s.whereKnown {
+		return s.whereCountry, s.whereProvider
+	}
+	country = s.countries().Of(at)
+	nw, ok := s.networkOf(at)
+	if ok {
+		provider = nw.Name
+	}
+	// The list of networks comes some minutes after a first start: until
+	// it does, look again next time.
+	s.whereAt, s.whereKnown = at, ok || s.File().ISPList == ISPListOff
+	s.whereCountry, s.whereProvider = country, provider
+	return country, provider
+}
+
+func publicAddr(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
 }
 
 // onlineByWay counts the devices connected, in all and by kind of way.

@@ -2329,7 +2329,12 @@ Novra is licensed under **AGPL-3.0-or-later**.
   seconds for an hour and every minute for a day
   (`GET /api/system/history?window=SECONDS&points=N`, at most N points,
   300 by default, each keeping its peaks), and under systemd can be
-  started again from the API (`POST /api/restart`).
+  started again from the API (`POST /api/restart`). `GET /api/system`
+  also says the country and provider of the machine's public address
+  (`country`, `provider`), so that a panel can group its servers. The
+  management API compresses an answer of more than about 1.4 kB with
+  gzip when the asker takes it: a panel reads every user of a server every
+  half minute, about 2 MB for 10,000 users as they are.
 - **Concurrency:** every goroutine is started by an owner that cancels it via
   context and waits for it before returning.
 - **Testing:** table-driven unit tests; fuzz tests for every codec; an

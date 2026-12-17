@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"time"
@@ -87,7 +88,12 @@ type Server struct {
 	countriesOnce sync.Once
 	countriesOf   *geo.Countries
 	isps          isps
-	hints         hintsCache
+	// where the machine is, as whereAmI last found it.
+	whereMu                     sync.Mutex
+	whereAt                     netip.Addr
+	whereKnown                  bool
+	whereCountry, whereProvider string
+	hints                       hintsCache
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
