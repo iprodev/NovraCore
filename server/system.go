@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,44 +259,61 @@ func (s *Server) System() SystemView {
 }
 
 // whereAmI tells the country and provider of the machine's first public
-// address, or of the address the file names when the machine has only
-// private ones (behind a cloud's NAT). What it found for an address is
+// address the lists know, or of the address the file names when the
+// machine has none (behind a cloud's NAT). What it found for an address is
 // kept: the lists are looked up once.
 func (s *Server) whereAmI(addresses []string) (country, provider string) {
-	var at netip.Addr
-	for _, a := range addresses {
+	var candidates []netip.Addr
+	for _, a := range append(slices.Clone(addresses), s.File().Host()) {
 		if ip, err := netip.ParseAddr(a); err == nil && publicAddr(ip) {
-			at = ip
-			break
+			candidates = append(candidates, ip)
 		}
-	}
-	if !at.IsValid() {
-		if ip, err := netip.ParseAddr(s.File().Host()); err == nil && publicAddr(ip) {
-			at = ip
-		}
-	}
-	if !at.IsValid() {
-		return "", ""
 	}
 	s.whereMu.Lock()
 	defer s.whereMu.Unlock()
-	if s.whereAt == at && s.whereKnown {
-		return s.whereCountry, s.whereProvider
+	for _, at := range candidates {
+		if s.whereAt == at && s.whereKnown {
+			return s.whereCountry, s.whereProvider
+		}
+		country = s.countries().Of(at)
+		if country == "" {
+			continue
+		}
+		nw, ok := s.networkOf(at)
+		if ok {
+			provider = nw.Name
+		}
+		// The list of networks comes some minutes after a first start:
+		// until it does, look again next time.
+		s.whereAt, s.whereKnown = at, ok || s.File().ISPList == ISPListOff
+		s.whereCountry, s.whereProvider = country, provider
+		return country, provider
 	}
-	country = s.countries().Of(at)
-	nw, ok := s.networkOf(at)
-	if ok {
-		provider = nw.Name
-	}
-	// The list of networks comes some minutes after a first start: until
-	// it does, look again next time.
-	s.whereAt, s.whereKnown = at, ok || s.File().ISPList == ISPListOff
-	s.whereCountry, s.whereProvider = country, provider
-	return country, provider
+	return "", ""
+}
+
+// notPublic are blocks that are no one's on the internet: for
+// documentation, benchmarks, shared and private networks.
+var notPublic = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("2001:db8::/32"),
 }
 
 func publicAddr(ip netip.Addr) bool {
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	for _, p := range notPublic {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 // onlineByWay counts the devices connected, in all and by kind of way.

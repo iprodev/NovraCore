@@ -137,7 +137,13 @@ func TestWhereAmI(t *testing.T) {
 	if c, p := ts.whereAmI([]string{"10.1.2.3"}); c != "" || p != "" {
 		t.Fatal(c, p)
 	}
-	if !publicAddr(netip.MustParseAddr("2001:4860:4860::8888")) || publicAddr(netip.MustParseAddr("fd00::1")) {
-		t.Fatal("public addresses told wrong")
+	// One the lists do not know is passed over for the next.
+	if c, _ := ts.whereAmI([]string{"192.0.2.2", "8.8.8.8"}); c != "US" {
+		t.Fatalf("after a documentation address: %q", c)
+	}
+	for addr, public := range map[string]bool{"2001:4860:4860::8888": true, "fd00::1": false, "192.0.2.2": false, "198.18.0.1": false, "2001:db8::1": false, "1.1.1.1": true} {
+		if publicAddr(netip.MustParseAddr(addr)) != public {
+			t.Errorf("%s public: %v", addr, !public)
+		}
 	}
 }
