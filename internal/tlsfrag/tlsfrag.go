@@ -33,10 +33,12 @@ type Fragment struct {
 	MinSize, MaxSize int
 	// MinDelay and MaxDelay bound the pause between two writes.
 	MinDelay, MaxDelay time.Duration
-	// NameOnly cuts the ClientHello only as far as the end of the server
-	// name (the first NameOnlyBytes bytes where there is none), and sends
-	// the rest in one record: for pieces so small that a whole
-	// ClientHello in them would take seconds.
+	// NameOnly cuts only the server name's extension, from its first byte
+	// to the end of the name (the first NameOnlyBytes bytes of a
+	// ClientHello with no name), and sends what is before it in one record
+	// and what is after it in another: for pieces so small that a whole
+	// ClientHello in them would take seconds. A browser's extensions come
+	// in a different order each time, so the name may be near the end.
 	NameOnly bool
 }
 
@@ -129,28 +131,32 @@ func (f Fragment) split(b []byte) ([][]byte, error) {
 			pieces = append(pieces, append(header(typ, version, len(payload)), payload...))
 			continue
 		}
-		cut, end := nameCut(payload)
+		ext, cut, end := nameAt(payload)
 		if f.MaxSize <= 8 {
 			cut = 0 // no record holds a name whole anyway
 		}
-		upto := len(payload)
+		from, upto := 0, len(payload)
 		if f.NameOnly {
-			upto = min(upto, NameOnlyBytes)
+			cut = 0
+			from, upto = 0, min(upto, NameOnlyBytes)
 			if end > 0 {
-				upto = end
+				from, upto = ext, end
 			}
 		}
-		for sent := 0; len(payload) > 0; {
+		if from > 0 {
+			// What is before the name's extension, whole.
+			pieces = append(pieces, append(header(typ, version, from), payload[:from]...))
+		}
+		for sent := from; sent < len(payload); {
 			size := between(f.MinSize, f.MaxSize)
 			if cut > 0 {
 				size, cut = cut, 0
 			}
 			if sent >= upto {
-				size = len(payload) // the rest, whole
+				size = len(payload) - sent // the rest, whole
 			}
-			size = min(size, len(payload))
-			pieces = append(pieces, append(header(typ, version, size), payload[:size]...))
-			payload = payload[size:]
+			size = min(size, len(payload)-sent)
+			pieces = append(pieces, append(header(typ, version, size), payload[sent:sent+size]...))
 			sent += size
 		}
 	}
@@ -163,26 +169,27 @@ func header(typ byte, version []byte, n int) []byte {
 	return h
 }
 
-// nameCut returns where in a ClientHello message the first piece ends so
-// that the server name is cut in two, and where the name ends; 0 and 0 if
-// it has none that can be found.
-func nameCut(m []byte) (cut, end int) {
+// nameAt returns where in a ClientHello message the server name's
+// extension begins, where the first piece ends so that the name is cut in
+// two, and where the name ends; 0, 0 and 0 if it has none that can be
+// found.
+func nameAt(m []byte) (ext, cut, end int) {
 	// handshake type(1) length(3) version(2) random(32)
 	p := 4 + 2 + 32
 	if len(m) < p+1 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	p += 1 + int(m[p]) // session id
 	if len(m) < p+2 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	p += 2 + int(binary.BigEndian.Uint16(m[p:])) // cipher suites
 	if len(m) < p+1 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	p += 1 + int(m[p]) // compression methods
 	if len(m) < p+2 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	exts := p + 2 + int(binary.BigEndian.Uint16(m[p:]))
 	p += 2
@@ -195,13 +202,13 @@ func nameCut(m []byte) (cut, end int) {
 				nameLen = int(binary.BigEndian.Uint16(m[name-2:]))
 			}
 			if nameLen < 2 || name+nameLen > len(m) {
-				return 0, 0
+				return 0, 0, 0
 			}
-			return name + nameLen/2, name + nameLen
+			return p, name + nameLen/2, name + nameLen
 		}
 		p += 4 + n
 	}
-	return 0, 0
+	return 0, 0, 0
 }
 
 // between returns a random number from lo to hi, both included.

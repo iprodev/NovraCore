@@ -1544,10 +1544,14 @@ pieces, in pieces of 1 to 4 bytes, or whole, over HTTP/3 with no noise or
 a DNS, STUN or random datagram before QUIC, and then other endpoints in
 each way (over HTTP/3 the two hosts on every documented port and a sample
 of the ranges; over HTTP/2 the two hosts and a sample of 162.159.198.0/24
-and 162.159.199.0/24 on 443), for at most 30 s. Pieces of 1 to 4 bytes go
-only as far as the end of the server name, and the rest in one record: a
-whole ClientHello (about 1.5 kB from Go) in such pieces would take over ten
-seconds, more than a probe waits. A search goes on for 1.5 s after the
+and 162.159.199.0/24 on 443), for at most 30 s. Pieces of 1 to 4 bytes
+cut only the server name's extension, from its first byte to the end of
+the name: what is before it goes in one record and what is after it in
+another. A whole ClientHello (about 1.5 kB from Go, 1.7 kB from Chrome) in
+such pieces would take seconds, more than a probe waits; and a browser's
+extensions come in another order each time, so the name may be near the
+end (cutting everything up to it, as before core v0.63.0, sent 500 to 700
+records of a few bytes about half the time, over 5 to 7 s). A search goes on for 1.5 s after the
 first answer (the first asked of those that answer, not the nearest), and
 the way that answered fastest is used and
 remembered for the network once the chain carried traffic; where nothing

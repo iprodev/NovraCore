@@ -18,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 func serverCert(t *testing.T) tls.Certificate {
@@ -218,15 +220,19 @@ func TestTinyPiecesOnlyThroughTheName(t *testing.T) {
 	if i < 0 {
 		t.Fatal("no name in the ClientHello")
 	}
+	ext, _, end := nameAt(whole)
 	at := 0
 	for k, n := range sizes {
 		if at <= i && i+len(name) <= at+n {
 			t.Errorf("record %d (%d bytes) holds the name whole", k, n)
 		}
-		if at < i+len(name) && n > 4 {
-			t.Errorf("record %d before the end of the name has %d bytes", k, n)
+		if at < end && at+n > ext && n > 4 {
+			t.Errorf("record %d of %d bytes holds part of the name's extension", k, n)
 		}
 		at += n
+	}
+	if len(sizes) > 2+(end-ext) {
+		t.Errorf("%d records for a name's extension of %d bytes", len(sizes), end-ext)
 	}
 	if last := sizes[len(sizes)-1]; len(whole) < 1000 || last < len(whole)-(i+len(name))-4 {
 		t.Errorf("after the name, %d bytes left in records %v", len(whole)-(i+len(name)), sizes[len(sizes)-3:])
@@ -237,4 +243,57 @@ func TestTinyPiecesOnlyThroughTheName(t *testing.T) {
 	if err != nil || *f != tiny {
 		t.Errorf("parsed %+v, %v", f, err)
 	}
+}
+
+// A browser's ClientHello has its extensions in another order each time,
+// so the name may be anywhere in it: wherever it is, only its extension
+// goes in tiny pieces, and the rest in a record before and one after.
+func TestTinyPiecesWhereverTheNameIs(t *testing.T) {
+	tiny := Fragment{MinSize: 1, MaxSize: 4, MinDelay: 5 * time.Millisecond, MaxDelay: 15 * time.Millisecond, NameOnly: true}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	late, most := 0, 0
+	for range 40 {
+		u := utls.UClient(a, &utls.Config{ServerName: "direct.example.com", NextProtos: []string{"h2", "http/1.1"}}, utls.HelloChrome_Auto)
+		if err := u.BuildHandshakeState(); err != nil {
+			t.Fatal(err)
+		}
+		hello := u.HandshakeState.Hello.Raw
+		ext, _, end := nameAt(hello)
+		if ext == 0 {
+			t.Fatal("no name found in a browser's ClientHello")
+		}
+		if end > len(hello)/2 {
+			late++
+		}
+		pieces, err := tiny.split(append(header(recordHandshake, []byte{3, 1}, len(hello)), hello...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var whole []byte
+		at := 0
+		for k, p := range pieces {
+			n := int(binary.BigEndian.Uint16(p[3:5]))
+			if len(p) != recordHeader+n || p[0] != recordHandshake {
+				t.Fatalf("record %d is not a whole handshake record", k)
+			}
+			if at < end && at+n > ext && n > 4 {
+				t.Errorf("record %d of %d bytes holds part of the name's extension (%d to %d)", k, n, ext, end)
+			}
+			whole = append(whole, p[recordHeader:]...)
+			at += n
+		}
+		if !bytes.Equal(whole, hello) {
+			t.Fatal("the records do not make the ClientHello")
+		}
+		if len(pieces) > 2+(end-ext) {
+			t.Errorf("%d records for a name's extension of %d bytes", len(pieces), end-ext)
+		}
+		most = max(most, len(pieces))
+	}
+	if late == 0 {
+		t.Log("the name was never in the second half: the test shows less than it could")
+	}
+	t.Logf("the name late in %d of 40; at most %d records", late, most)
 }
