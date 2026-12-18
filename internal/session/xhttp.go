@@ -31,6 +31,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -352,6 +353,7 @@ func (s *XHTTP) roundTripperH3() (http.RoundTripper, func()) {
 			if err != nil {
 				return nil, fmt.Errorf("session xhttp: QUIC: %w", err)
 			}
+			phase.Mark(ctx, phase.Handshake)
 			return conn, nil
 		},
 	}

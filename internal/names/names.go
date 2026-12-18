@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/iprodev/novracore/internal/phase"
 )
 
 // Memory keeps a name's last good addresses between runs.
@@ -244,12 +246,13 @@ func (r *Resolver) Dial(ctx context.Context, d *net.Dialer, network, address str
 		return nil, err
 	}
 	if _, err := netip.ParseAddr(host); err == nil || r == nil {
-		return d.DialContext(ctx, network, address)
+		return connected(ctx, network)(d.DialContext(ctx, network, address))
 	}
 	addrs, err := r.Lookup(ctx, host)
 	if err != nil {
 		return nil, err
 	}
+	phase.Mark(ctx, phase.Name)
 	if !strings.HasPrefix(network, "tcp") {
 		return d.DialContext(ctx, network, net.JoinHostPort(addrs[0].String(), port))
 	}
@@ -262,9 +265,20 @@ func (r *Resolver) Dial(ctx context.Context, d *net.Dialer, network, address str
 		}
 	}
 	if len(other) == 0 {
-		return dialEach(ctx, d, network, first, port)
+		return connected(ctx, network)(dialEach(ctx, d, network, first, port))
 	}
-	return dialBoth(ctx, d, network, first, other, port)
+	return connected(ctx, network)(dialBoth(ctx, d, network, first, other, port))
+}
+
+// connected notes a TCP connection made, for the steps of a way's
+// connecting (UDP makes none).
+func connected(ctx context.Context, network string) func(net.Conn, error) (net.Conn, error) {
+	return func(c net.Conn, err error) (net.Conn, error) {
+		if err == nil && strings.HasPrefix(network, "tcp") {
+			phase.Mark(ctx, phase.Connect)
+		}
+		return c, err
+	}
 }
 
 // dialEach tries addrs in turn.

@@ -16,6 +16,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/reality"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
@@ -197,5 +198,6 @@ func (s *Reality) handshake(ctx context.Context, raw net.Conn) (net.Conn, error)
 		}
 		return nil, fmt.Errorf("session reality: TLS: %w", err)
 	}
+	phase.Mark(ctx, phase.Handshake)
 	return conn, nil
 }

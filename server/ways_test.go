@@ -30,6 +30,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -340,5 +341,78 @@ func TestWaysInTheFile(t *testing.T) {
 	both.Inbounds = both.Inbounds[:2]
 	if err := both.Validate(); err != nil {
 		t.Errorf("TLS and QUIC on 443: %v", err)
+	}
+}
+
+// A way over QUIC in each of its forms: nothing first, a STUN request or a
+// DNS query first, as its link gives them; scrambled and not, over one
+// port and hopping over several; and the forms it may have.
+func TestQUICFirstPackets(t *testing.T) {
+	for _, hop := range []bool{false, true} {
+		for _, obfs := range []string{"", "a password"} {
+			t.Run(fmt.Sprintf("hop %v, obfs %q", hop, obfs), func(t *testing.T) {
+				base := freeUDPRange(t, 4)
+				ts := startServer(t, func(f *File) {
+					in := Inbound{Type: InboundQUIC, Listen: fmt.Sprintf("127.0.0.1:%d", base), Address: fmt.Sprintf("127.0.0.1:%d", base), Obfs: obfs,
+						Forms: []string{config.FormWhole, config.FormSTUN, config.FormDNS}}
+					if hop {
+						in.Ports = fmt.Sprintf("%d-%d", base+1, base+3)
+					}
+					f.Inbounds = []Inbound{in}
+				})
+				dest, body := payloadServer(t, 64<<10)
+				link, _ := ts.UserLink("alice")
+				p, _ := config.DecodeLink(link)
+				if len(p.Chains) != 3 {
+					t.Fatalf("%d chains", len(p.Chains))
+				}
+				for i, want := range []string{"", config.FormSTUN, config.FormDNS} {
+					if got := p.Chains[i].Session.Form(); got != want {
+						t.Errorf("chain %d: form %q", i, got)
+					}
+					ch, err := build(t, p.Chains[i], 20*time.Second)
+					if err != nil {
+						t.Fatalf("%q: %v", want, err)
+					}
+					got, err := fetch(t, ch, dest.URL)
+					ch.Close()
+					if err != nil || !bytes.Equal(got, body) {
+						t.Fatalf("%q: fetched %d bytes, %v", want, len(got), err)
+					}
+				}
+			})
+		}
+	}
+	alice, _ := NewUser("alice")
+	for forms, ok := range map[string]bool{"whole stun dns": true, "stun": true, "pieces": false, "sni": false, "stun stun": false} {
+		in := Inbound{Type: InboundQUIC, Address: "203.0.113.7", Forms: strings.Fields(forms)}
+		if err := (&File{Inbounds: []Inbound{in}, Users: []User{alice}}).Validate(); (err == nil) != ok {
+			t.Errorf("forms %q: %v", forms, err)
+		}
+	}
+	if err := (&File{Inbounds: []Inbound{{Type: InboundSSH, Address: "203.0.113.7", Forms: []string{"stun"}}}, Users: []User{alice}}).Validate(); err == nil {
+		t.Error("forms on SSH were taken")
+	}
+}
+
+// Connecting is timed by its steps: the connection, the handshake.
+func TestConnectingIsTimedByStep(t *testing.T) {
+	ts := startServer(t, nil)
+	link, _ := ts.UserLink("alice")
+	p, _ := config.DecodeLink(link)
+	steps := phase.New()
+	ctx, cancel := context.WithTimeout(phase.With(context.Background(), steps), 20*time.Second)
+	defer cancel()
+	ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{}, p.Chains[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.Close()
+	got := steps.Milliseconds()
+	if got[phase.Connect] == 0 || got[phase.Handshake] == 0 || got[phase.Connect] > got[phase.Handshake] {
+		t.Errorf("steps of the TLS way: %v", got)
+	}
+	if _, ok := got[phase.Name]; ok {
+		t.Errorf("an address was looked up: %v", got)
 	}
 }

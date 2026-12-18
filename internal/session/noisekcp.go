@@ -17,6 +17,7 @@ import (
 	"github.com/xtaci/kcp-go/v5"
 
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -143,6 +144,7 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		link.Close()
 		return nil, handshakeError(ctx, err)
 	}
+	phase.Mark(ctx, phase.Handshake)
 	s.logger.Debug("handshake made", "conv", conn.GetConv(), "mtu", mtu)
 	return (&leg{conn: secure, raw: conn, close: func() {
 		conn.Close()

@@ -119,7 +119,18 @@ type Hopper struct {
 
 	port   atomic.Uint32
 	moveAt atomic.Int64
+
+	// first is what is sent to each port before the first packet to it
+	// (Greet); greeted, the port it was last sent to.
+	first   string
+	greetMu sync.Mutex
+	greeted uint16
 }
+
+// Greet has h send the packets kind sends first (FirstPackets) to each
+// port before its first packet there: a port is a flow of its own to a
+// filter. Called before h is used.
+func (h *Hopper) Greet(kind string) { h.first = kind }
 
 // NewHopper hops over ports of ip with conn, an unconnected socket, moving
 // every so often. The peer it reports for every packet is ip at the first
@@ -147,7 +158,19 @@ func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
 	if h.every > 0 && time.Now().UnixNano() >= h.moveAt.Load() {
 		h.move()
 	}
-	return h.conn.WriteToUDPAddrPort(p, netip.AddrPortFrom(h.ip, h.Port()))
+	to := netip.AddrPortFrom(h.ip, h.Port())
+	if h.first != "" {
+		h.greetMu.Lock()
+		first := h.greeted != to.Port()
+		h.greeted = to.Port()
+		h.greetMu.Unlock()
+		if first {
+			for _, b := range FirstPackets(h.first) {
+				h.conn.WriteToUDPAddrPort(b, to)
+			}
+		}
+	}
+	return h.conn.WriteToUDPAddrPort(p, to)
 }
 
 func (h *Hopper) ReadFrom(p []byte) (int, net.Addr, error) {

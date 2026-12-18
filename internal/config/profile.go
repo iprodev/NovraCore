@@ -165,6 +165,11 @@ const (
 	FormWhole  = "whole"
 	FormPieces = "pieces"
 	FormSNI    = "sni"
+	// FormSTUN and FormDNS are the forms of a way over QUIC whose first
+	// packet to each port looks like a STUN binding request or a DNS
+	// query (the session's option "first").
+	FormSTUN = "stun"
+	FormDNS  = "dns"
 )
 
 // FormPlain is the form of a session that speaks plain HTTP, without TLS
@@ -191,9 +196,13 @@ func (s Stage) Form() string {
 		Plain    bool              `json:"plain"`
 		HTTP3    bool              `json:"http3"`
 		Relays   []json.RawMessage `json:"relays"`
+		First    string            `json:"first"`
 	}
 	if json.Unmarshal(s.Options, &o) != nil {
 		return ""
+	}
+	if o.First != "" {
+		return o.First
 	}
 	if len(o.Relays) > 0 {
 		return FormRelay

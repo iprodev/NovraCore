@@ -21,6 +21,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
@@ -65,7 +66,12 @@ type quicOptions struct {
 	// Pins are the keys the server's certificate may have, as for tls.
 	Pins []string `json:"pins"`
 	// Obfs is the password packets are scrambled with; none if empty.
-	Obfs      string `json:"obfs"`
+	Obfs string `json:"obfs"`
+	// First is what is sent to each of the server's ports before QUIC's
+	// first packet there, for a filter that tells a flow by its first
+	// packets to take it for another kind: udpway.FirstSTUN or
+	// udpway.FirstDNS; nothing if empty.
+	First     string `json:"first"`
 	ServerKey string `json:"server_key"`
 	UserKey   string `json:"user_key"`
 }
@@ -78,6 +84,7 @@ type QUIC struct {
 	server    transport.Address
 	ports     []uint16
 	every     time.Duration
+	first     string
 	tls       *tls.Config
 	obfs      string
 	keys      keys
@@ -108,6 +115,9 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 				ports = append(ports, uint16(p))
 			}
 		}
+	}
+	if !udpway.ValidFirst(opts.First) {
+		return nil, fmt.Errorf("%w: session quic: first: %q is not %s or %s", transport.ErrBadOptions, opts.First, udpway.FirstSTUN, udpway.FirstDNS)
 	}
 	every := hopEvery
 	if opts.HopEvery > 0 {
@@ -158,7 +168,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &QUIC{names: env.Names,
-		below: below, server: server, ports: ports, every: every, tls: cfg, obfs: opts.Obfs, keys: ks,
+		below: below, server: server, ports: ports, every: every, first: opts.First, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
@@ -204,6 +214,7 @@ func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
 			conn.Close()
 			return nil, nil, err
 		}
+		h.Greet(s.first)
 		return h, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, s.ports[0])), nil
 	}
 	pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
@@ -212,7 +223,7 @@ func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
 	}
 	// QUIC needs an address for its peer; the socket has only the one.
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
-	return peerFixed{pc, peer}, peer, nil
+	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
 }
 
 func (s *QUIC) resolve(ctx context.Context) (netip.Addr, error) {
@@ -281,6 +292,7 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		}
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
+	phase.Mark(ctx, phase.Handshake)
 	closeAll := func() {
 		conn.CloseWithError(0, "")
 		tr.Close()

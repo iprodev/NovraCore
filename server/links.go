@@ -351,6 +351,19 @@ func withForm(c config.Chain, form string) (config.Chain, error) {
 	if err := json.Unmarshal(c.Session.Options, &so); err != nil {
 		return config.Chain{}, err
 	}
+	if c.Session.Type == session.QUICName {
+		// What goes first, before QUIC: nothing for whole.
+		delete(so, "first")
+		if form == config.FormSTUN || form == config.FormDNS {
+			so["first"] = form
+		}
+		st, err := stage(so)
+		if err != nil {
+			return config.Chain{}, err
+		}
+		c.Session = &st
+		return c, nil
+	}
 	switch form {
 	case config.FormWhole:
 		so["fragment"] = false

@@ -14,6 +14,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
@@ -112,6 +113,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 			raw.Close()
 			return nil, "", err
 		}
+		phase.Mark(ctx, phase.Handshake)
 		return conn, conn.ConnectionState().NegotiatedProtocol, nil
 	}
 
@@ -141,6 +143,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		raw.Close()
 		return nil, "", err
 	}
+	phase.Mark(ctx, phase.Handshake)
 	return conn, conn.ConnectionState().NegotiatedProtocol, nil
 }
 

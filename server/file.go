@@ -272,8 +272,13 @@ func (in Inbound) viaCDN() bool {
 	return in.Type == InboundCDN || in.Type == InboundXHTTP && in.Host != ""
 }
 
-// forms are the forms links give for the inbound: those it names, or all.
+// forms are the forms links give for the inbound: those it names, or all
+// for a way over TLS; for a way over QUIC, those it names, or none (one
+// chain, which sends nothing first).
 func (in Inbound) forms() []string {
+	if in.Type == InboundQUIC {
+		return in.Forms
+	}
 	if !in.overTLS() {
 		return nil
 	}
@@ -877,14 +882,18 @@ func (in Inbound) validate() error {
 	if in.Type != InboundQUIC && in.Obfs != "" {
 		return errors.New("obfs is for QUIC")
 	}
-	if len(in.Forms) > 0 && !in.overTLS() {
-		return errors.New("forms are for the ways over TLS")
+	if len(in.Forms) > 0 && !in.overTLS() && in.Type != InboundQUIC {
+		return errors.New("forms are for the ways over TLS and QUIC")
 	}
 	seen := map[string]bool{}
 	for _, form := range in.Forms {
-		switch form {
-		case config.FormWhole, config.FormPieces, config.FormSNI:
-		default:
+		switch {
+		case in.Type == InboundQUIC:
+			// Nothing first (whole), or a STUN request or a DNS query.
+			if form != config.FormWhole && form != config.FormSTUN && form != config.FormDNS {
+				return fmt.Errorf("forms: %q is not whole, stun or dns", form)
+			}
+		case form != config.FormWhole && form != config.FormPieces && form != config.FormSNI:
 			return fmt.Errorf("forms: %q is not whole, pieces or sni", form)
 		}
 		if seen[form] {

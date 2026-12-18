@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -180,6 +181,7 @@ func (s *SSH) dial(ctx context.Context) (*leg, error) {
 		}
 		return nil, fmt.Errorf("session ssh: %w", err)
 	}
+	phase.Mark(ctx, phase.Handshake)
 	go ssh.DiscardRequests(reqs)
 	go func() {
 		for ch := range chans {

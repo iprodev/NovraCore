@@ -53,20 +53,20 @@ func TestReportOfWhatWasTried(t *testing.T) {
 	chains = append(chains, other)
 
 	var done tried
-	done.add(attempt{index: 0, took: 15 * time.Second, err: fmt.Errorf("reality: %w", context.DeadlineExceeded)})
+	done.add(attempt{index: 0, took: 15 * time.Second, err: fmt.Errorf("reality: %w", context.DeadlineExceeded), phases: map[string]int{"connect": 120}})
 	done.add(attempt{index: 3, took: time.Second, err: errors.New("no")})
 	done.add(attempt{index: 4, took: time.Second, err: errors.New("no")})
 	done.add(attempt{index: 2, took: 2 * time.Second, err: fmt.Errorf("x is up and %w: %w", errCarriesNothing, io.EOF)})
-	done.add(attempt{index: 1, took: 640 * time.Millisecond})
+	done.add(attempt{index: 1, took: 640 * time.Millisecond, phases: map[string]int{"connect": 110, "handshake": 300, "up": 420}})
 
 	r := done.report(chains, 1, "mobile 432-11")
 	if r == nil {
 		t.Fatal("no report")
 	}
 	want := []relay.Try{
-		{Way: "reality", Port: 443, Why: "timeout"},
+		{Way: "reality", Port: 443, Why: "timeout", Phases: map[string]int{"connect": 120}},
 		{Way: "dns", Why: "no_traffic"},
-		{Way: "tls", Form: "pieces", Port: 8443, OK: true, MS: 640},
+		{Way: "tls", Form: "pieces", Port: 8443, OK: true, MS: 640, Phases: map[string]int{"connect": 110, "handshake": 300, "up": 420}},
 	}
 	if !reflect.DeepEqual(r.Tries, want) || r.Operator != "432-11" || r.OS != runtime.GOOS || r.Engine == "" {
 		t.Errorf("report: %+v", r)

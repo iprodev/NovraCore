@@ -40,9 +40,10 @@ type tried struct {
 
 // attempt is one chain tried: which, how long it took, and how it ended.
 type attempt struct {
-	index int
-	took  time.Duration
-	err   error
+	index  int
+	took   time.Duration
+	err    error
+	phases map[string]int
 }
 
 func (t *tried) add(a attempt) {
@@ -73,7 +74,7 @@ func (t *tried) report(chains []config.Chain, won int, network string) *relay.Re
 		if !ok {
 			continue
 		}
-		try := relay.Try{Way: way, Form: form, Port: port}
+		try := relay.Try{Way: way, Form: form, Port: port, Phases: a.phases}
 		if a.err == nil {
 			try.OK, try.MS = true, int(a.took.Milliseconds())
 		} else {

@@ -254,6 +254,11 @@ type Try struct {
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
 	// "tls", "dns", "no_traffic", "account" or "other".
 	Why string `json:"why,omitempty"`
+	// Phases are the steps of connecting it got through, each by when it
+	// was done, in milliseconds from the start (phase.Name, phase.Connect,
+	// phase.Handshake, phase.Up): where the time went, or where a way
+	// that did not connect stopped. Clients from 0.66 on.
+	Phases map[string]int `json:"phases,omitempty"`
 }
 
 // maxReport bounds a report's JSON, and maxTries its tries.

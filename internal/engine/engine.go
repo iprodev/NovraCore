@@ -21,6 +21,7 @@ import (
 	"github.com/iprodev/novracore/internal/httpproxy"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/router"
@@ -1090,6 +1091,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	try := func(ctx context.Context, i int) (*chain.Chain, error) {
 		e.log.Debug("trying a chain", "chain", i)
 		start := time.Now()
+		steps := phase.New()
+		ctx = phase.With(ctx, steps)
 		e.attempting(s, i, 1)
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
@@ -1108,6 +1111,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			ch, err = chain.Build(bctx, e.cfg.Registry, cenv, c)
 			cancel()
 			if err == nil {
+				steps.Mark(phase.Up)
 				e.noteDNS(s, i, c, ch, network)
 			}
 		}
@@ -1119,7 +1123,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 		}
 		if err == nil || ctx.Err() == nil {
-			done.add(attempt{index: i, took: time.Since(start), err: err})
+			done.add(attempt{index: i, took: time.Since(start), err: err, phases: steps.Milliseconds()})
 		}
 		switch {
 		case err == nil:

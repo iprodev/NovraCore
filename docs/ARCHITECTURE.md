@@ -948,7 +948,7 @@ bytes:
 | `tls` | a TCP connection to port 443 and TLS, as an HTTPS site is reached; no KCP, since TCP is reliable | 1 |
 | `reality` | TLS whose handshake is a browser's for a real site's name; whoever is not a client gets the real site | 2, done |
 | `cdn` | a WebSocket through a CDN such as Cloudflare, the server behind it | 2, done |
-| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked | 2, done |
+| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked; in the forms the way names, a STUN binding request or a DNS query sent first to each port (`first`, `udpway.FirstPackets`), for a filter that tells a flow by its first packets; the server lets them go as packets it cannot read | 2, done |
 
 - **`tls`.** The server listens on TCP port 443 with a certificate: one it
   makes for itself and keeps (the default; the link pins its key, so the
@@ -1072,7 +1072,13 @@ for none), a date their access ends (none for never), and can be turned off.
   `5`, how that server's ways did: each way it tried (its kind, its TLS
   form, its port), which connected and in how many milliseconds, and why
   the others did not, in a word (`timeout`, `refused`, `reset`, `tls`,
-  `dns`, `no_traffic`, `account`, `other`), never the error's text; with
+  `dns`, `no_traffic`, `account`, `other`), never the error's text; from
+  0.66, the steps each got through and when, in milliseconds from its
+  start (`phases`: `name` looked up, TCP `connect`ed, the `handshake` of
+  TLS, QUIC, SSH, DTLS or Noise done, the way `up`; `internal/phase`, the
+  stages marking what they do in the context the engine connects with), so
+  that where the time goes, and where a way that fails stops, can be seen
+  by network; with
   the engine's version, the system, and the mobile network by its codes
   (`432-11`) when the device is on one. The setting `no_report` turns it
   off; the app has a switch for it, on at first. The server keeps the

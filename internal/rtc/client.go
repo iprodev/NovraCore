@@ -20,6 +20,7 @@ import (
 	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
 	"github.com/pion/sctp"
 
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/stunmsg"
 )
 
@@ -92,6 +93,7 @@ func Dial(ctx context.Context, pc net.PacketConn, raddr net.Addr, p Peer) (*Stre
 		}
 		return fail(fmt.Errorf("rtc: DTLS: %w", err))
 	}
+	phase.Mark(ctx, phase.Handshake)
 	assoc, err := sctp.ClientContext(ctx, sctp.WithNetConn(conn), sctp.WithLoggerFactory(quiet),
 		sctp.WithMaxReceiveBufferSize(receiveBuffer))
 	if err != nil {
