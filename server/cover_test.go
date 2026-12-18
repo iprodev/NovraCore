@@ -368,3 +368,38 @@ func TestCoverThroughTheWays(t *testing.T) {
 		t.Errorf("in the file still: %+v", f.Cover)
 	}
 }
+
+// TestCoverPassesOverASiteThatDoesNotAnswer: the next site that answers
+// is shown, rather than an error, until the site answers again.
+func TestCoverPassesOverASiteThatDoesNotAnswer(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "the site that answers")
+	}))
+	defer up.Close()
+	down := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	downURL := down.URL
+	down.Close()
+	c, _ := testCover(t, up)
+	conf := &Cover{Sites: []string{downURL, up.URL}}
+	c.set(conf)
+	front := httptest.NewServer(c.handler(true))
+	defer front.Close()
+	// Names that would get the site that does not answer.
+	var names []string
+	for i := 0; len(names) < 3 && i < 100; i++ {
+		n := fmt.Sprintf("n%d.example", i)
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Host = n
+		if c.pick(c.config(), r) == downURL {
+			names = append(names, n)
+		}
+	}
+	if len(names) < 3 {
+		t.Fatal("no names for the first site")
+	}
+	for _, n := range names {
+		if r := ask(t, front, n, "/"); r.StatusCode != 200 || body(t, r) != "the site that answers" {
+			t.Errorf("%s: %d", n, r.StatusCode)
+		}
+	}
+}

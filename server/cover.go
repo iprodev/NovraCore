@@ -448,6 +448,25 @@ func (c *cover) pick(conf Cover, r *http.Request) string {
 	}
 }
 
+// answering is site, or, if it did not answer when last asked, the next
+// of the sites that did or has not been asked: a visitor sees a site that
+// works rather than an error, until the site answers again.
+func (c *cover) answering(conf Cover, site string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i := slices.Index(conf.Sites, site)
+	if i < 0 {
+		return site
+	}
+	for k := range conf.Sites {
+		s := conf.Sites[(i+k)%len(conf.Sites)]
+		if st, asked := c.state[s]; !asked || st.ok {
+			return s
+		}
+	}
+	return site
+}
+
 func hash64(s string) uint64 {
 	h := fnv.New64a()
 	io.WriteString(h, s)
@@ -477,7 +496,7 @@ func (c *cover) serve(w http.ResponseWriter, r *http.Request, secure bool) {
 		servePageHTTP(w, r)
 		return
 	}
-	site := c.pick(conf, r)
+	site := c.answering(conf, c.pick(conf, r))
 	origin := c.origin(r.Context(), site)
 	given, _ := url.Parse(site)
 	if r.Host == "" || strings.EqualFold(r.Host, origin.Host) || strings.EqualFold(r.Host, given.Host) {
@@ -510,8 +529,18 @@ func (c *cover) serve(w http.ResponseWriter, r *http.Request, secure bool) {
 			kept.write(w, r)
 			return
 		}
-		http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
-		return
+		// Another site that answers, rather than an error.
+		next := c.answering(conf, site)
+		if next == site {
+			http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+			return
+		}
+		site, origin = next, c.origin(r.Context(), next)
+		key = origin.String() + " " + r.URL.RequestURI() + " " + us
+		if p, err = c.fetch(r.Context(), site, origin, r, http.MethodGet, nil, us); err != nil {
+			http.Error(w, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
+			return
+		}
 	}
 	if p.rest == nil && p.keepable() {
 		c.mu.Lock()

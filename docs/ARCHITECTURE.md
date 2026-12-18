@@ -973,7 +973,9 @@ bytes:
   policy, NEL and Report-To), its cookies and its own CDN's headers are
   left out; the visitor's cookies and address are not passed on. Pages are
   kept six hours, and shown for a week more when the site does not answer;
-  a site's redirects are followed once a day to where it leads. With no
+  a site's redirects are followed once a day to where it leads. A site
+  that did not answer when last asked is passed over for the next that
+  does, so that a visitor sees a site rather than an error. With no
   sites, a plain page of the server's own: the same on every server, so
   sites are better. The client's handshake is a
   browser's (uTLS, Chrome by default), and its ClientHello can be cut into
