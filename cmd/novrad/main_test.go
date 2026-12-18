@@ -91,8 +91,12 @@ func TestRunsUntilStopped(t *testing.T) {
 		t.Errorf("status %+v, %v", status, err)
 	}
 	client.Close()
-	if !strings.Contains(logged.String(), `msg="the engine is running" dir=`+dir) {
-		t.Errorf("the log:\n%s", logged.String())
+	// The line may be written a moment after the socket answers.
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(logged.String(), `msg="the engine is running" dir=`+dir); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Errorf("the log:\n%s", logged.String())
+			break
+		}
 	}
 
 	// A second one on the same directory does not start.
