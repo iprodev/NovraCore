@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -28,7 +27,8 @@ type cdnInbound struct {
 	path    string
 	tls     *tls.Config // nil: plain HTTP to the CDN
 	decoy   string
-	acme    string // Let's Encrypt's challenges, answered (AcmeWebroot)
+	cover   http.Handler // shown when there is no decoy
+	acme    string       // Let's Encrypt's challenges, answered (AcmeWebroot)
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
 	log     *slog.Logger
@@ -70,22 +70,18 @@ func (c *cdnInbound) serve(ctx context.Context, ln net.Listener) error {
 }
 
 // other answers what is not the WebSocket: the decoy, or the page.
-func (c *cdnInbound) other() http.Handler { return withACME(c.acme, otherHandler(c.decoy, c.log)) }
+func (c *cdnInbound) other() http.Handler {
+	return withACME(c.acme, otherHandler(c.decoy, c.cover, c.log))
+}
 
 // otherHandler answers requests that are not a client's: the decoy, or a
 // page of the server's own.
-func otherHandler(decoy string, log *slog.Logger) http.Handler {
+func otherHandler(decoy string, cover http.Handler, log *slog.Logger) http.Handler {
 	if decoy == "" {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/" && r.URL.Path != "/index.html" {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			if r.Method != http.MethodHead {
-				io.WriteString(w, page)
-			}
-		})
+		if cover != nil {
+			return cover
+		}
+		return http.HandlerFunc(servePageHTTP)
 	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {

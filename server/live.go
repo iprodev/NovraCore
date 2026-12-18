@@ -218,7 +218,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if err != nil {
 			return nil, nil, err
 		}
-		t := &tlsInbound{config: cert.config, session: cfg, handle: s.handle, decoy: in.Decoy, log: s.log.With("component", "tls")}
+		t := &tlsInbound{config: cert.config, session: cfg, handle: s.handle, decoy: in.Decoy, cover: s.cover.handler(true), log: s.log.With("component", "tls")}
 		s.log.Info("serving TLS", "listen", ln.Addr().String(), "name", in.Name, "congestion", ccName(cc))
 		return func() error { return t.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundReality:
@@ -242,6 +242,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if cert != nil {
 			c.tls = cert.config
 		}
+		c.cover = s.cover.handler(c.tls != nil)
 		s.log.Info("serving CDN", "listen", ln.Addr().String(), "host", in.Host, "tls", c.tls != nil, "congestion", ccName(cc))
 		return func() error { return c.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundXHTTP:
@@ -253,6 +254,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if cert != nil {
 			x.tls = cert.config
 		}
+		x.cover = s.cover.handler(x.tls != nil)
 		closers := []io.Closer{ln}
 		if in.servesH3() && x.tls != nil {
 			// HTTP/3 on the same port, over UDP.

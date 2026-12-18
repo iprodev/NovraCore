@@ -56,6 +56,10 @@ type File struct {
 	// LightWarp is how the LightWarp on this machine is reached, for the
 	// routing to send sites to its pool of WARP tunnels.
 	LightWarp *LightWarp `json:"lightwarp,omitempty"`
+	// Cover is what the ways that speak HTTP show whoever is not a user,
+	// when they have no decoy of their own: other web sites, shown as the
+	// server's own; a page of the server's own if none.
+	Cover *Cover `json:"cover,omitempty"`
 	// Address is where clients reach this machine, its public address
 	// or name: where the ways added later are reached. The ways' own
 	// addresses say it if not given.
@@ -602,6 +606,9 @@ func (f *File) Validate() error {
 		return bad("%v", err)
 	}
 	if err := f.LightWarp.Validate(); err != nil {
+		return bad("%v", err)
+	}
+	if err := f.Cover.Validate(); err != nil {
 		return bad("%v", err)
 	}
 	if f.Routing != nil && f.Exit.Mode == ModePipe {

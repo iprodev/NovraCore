@@ -283,7 +283,8 @@ type tlsInbound struct {
 	config  *tls.Config
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
-	decoy   string // a web server's address; a page of our own if empty
+	decoy   string // a web server's address; the cover if empty
+	cover   http.Handler
 	log     *slog.Logger
 }
 
@@ -348,7 +349,7 @@ func (t *tlsInbound) conn(ctx context.Context, raw net.Conn) {
 func (t *tlsInbound) toDecoy(ctx context.Context, conn net.Conn, read []byte) {
 	front := &prefixed{Conn: conn, r: io.MultiReader(bytes.NewReader(read), conn)}
 	if t.decoy == "" {
-		servePage(front)
+		serveHTTPOn(front, t.cover)
 		return
 	}
 	d := net.Dialer{Timeout: 10 * time.Second}
@@ -409,20 +410,27 @@ const page = `<!doctype html>
 </html>
 `
 
-// servePage answers HTTP/1.1 on one connection with the page.
-func servePage(conn net.Conn) {
+// servePageHTTP answers with the page, or that there is nothing else.
+func servePageHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if r.Method == http.MethodHead {
+		return
+	}
+	io.WriteString(w, page)
+}
+
+// serveHTTPOn answers HTTP/1.1 on one connection with h: the cover, or
+// the page if h is nil.
+func serveHTTPOn(conn net.Conn, h http.Handler) {
+	if h == nil {
+		h = http.HandlerFunc(servePageHTTP)
+	}
 	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/" && r.URL.Path != "/index.html" {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			if r.Method == http.MethodHead {
-				return
-			}
-			io.WriteString(w, page)
-		}),
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		ErrorLog:          nil,

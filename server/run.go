@@ -94,6 +94,8 @@ type Server struct {
 	whereKnown                  bool
 	whereCountry, whereProvider string
 	hints                       hintsCache
+	// cover is what the ways that speak HTTP show whoever is not a user.
+	cover *cover
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
@@ -142,6 +144,8 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	if s.exit, err = s.exitFor(f); err != nil {
 		return nil, err
 	}
+	s.cover = newCover(s.log.With("component", "cover"), s.now)
+	s.cover.set(f.Cover)
 	return s, nil
 }
 
@@ -218,6 +222,9 @@ func (s *Server) apply(f *File) error {
 	started := s.started
 	live := s.live
 	s.mu.Unlock()
+	if s.cover != nil {
+		s.cover.set(f.Cover)
+	}
 	if live != nil {
 		// The ways in as the file has them now: those gone or changed
 		// stop, those new or changed start, the others go on.

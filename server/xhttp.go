@@ -38,12 +38,13 @@ const (
 
 // xhttpInbound serves sessions over HTTP requests: a long GET carries what
 // goes down, POSTs what comes up (see session.XHTTPSpec). Every other
-// request gets the decoy, or a page of the server's own.
+// request gets the decoy, or the cover.
 type xhttpInbound struct {
 	path    string      // without a trailing slash
 	tls     *tls.Config // nil: plain HTTP, from a CDN
 	decoy   string
-	acme    string // Let's Encrypt's challenges, answered (AcmeWebroot)
+	cover   http.Handler // shown when there is no decoy
+	acme    string       // Let's Encrypt's challenges, answered (AcmeWebroot)
 	session session.ServerConfig
 	handle  func(context.Context, net.Conn)
 	log     *slog.Logger
@@ -71,7 +72,7 @@ func (x *xhttpInbound) serve(ctx context.Context, ln net.Listener) error {
 	x.ctx, x.sessions = ctx, map[string]*xhttpSession{}
 	mux := http.NewServeMux()
 	mux.HandleFunc(x.path+"/", x.request)
-	mux.Handle("/", withACME(x.acme, otherHandler(x.decoy, x.log)))
+	mux.Handle("/", withACME(x.acme, otherHandler(x.decoy, x.cover, x.log)))
 	var handler http.Handler = mux
 	var h3 *http3.Server
 	if x.h3 != nil && x.tls != nil {

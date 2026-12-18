@@ -959,8 +959,23 @@ bytes:
   the server reads first decides: a handshake from an admitted user starts a
   session, and anything else (a browser, a prober, an unknown key) goes,
   with the bytes already read, to a decoy: an ordinary web server the
-  operator names, or a plain page of the server's own. So the port answers
-  like a web site to whoever has no key. The client's handshake is a
+  operator names, or the server's cover. So the port answers like a web
+  site to whoever has no key. The cover (`server/cover.go`, `cover` in the
+  file, `/api/cover`) is the same for every way that speaks HTTP (TLS, CDN,
+  XHTTP) and has no decoy of its own: up to 20 sites the operator names,
+  fetched over HTTPS with a browser's hello and shown as the server's own,
+  one chosen by the name the server is reached by (each name keeps its
+  site), by the name and the days (each name to the next site every few
+  days, not all at the same moment), or by the visitor (an hour each, so
+  that a page and what it loads come from one site). The site's addresses
+  in its pages and redirects become the server's; what would tie the
+  server's name to the site's rules or reports (HSTS, Alt-Svc, the content
+  policy, NEL and Report-To), its cookies and its own CDN's headers are
+  left out; the visitor's cookies and address are not passed on. Pages are
+  kept six hours, and shown for a week more when the site does not answer;
+  a site's redirects are followed once a day to where it leads. With no
+  sites, a plain page of the server's own: the same on every server, so
+  sites are better. The client's handshake is a
   browser's (uTLS, Chrome by default), and its ClientHello can be cut into
   pieces as for MASQUE over HTTP/2 (`tlsfrag`).
 - **`reality`** (`internal/reality`, `server/reality.go`). The client

@@ -485,6 +485,21 @@ func (s *Server) api(token string) http.Handler {
 		res, err := s.TestRoute(r.Context(), req)
 		reply(w, res, err)
 	})
+	mux.HandleFunc("GET /api/cover", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Cover(), nil)
+	})
+	mux.HandleFunc("PUT /api/cover", func(w http.ResponseWriter, r *http.Request) {
+		var req Cover
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetCover(req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.Cover(), nil)
+	})
 	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Routing(), nil)
 	})
