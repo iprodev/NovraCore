@@ -101,6 +101,9 @@ func main() {
 			fmt.Fprintln(os.Stderr, "tunnelserver:", err)
 			os.Exit(1)
 		}
+		if iface, err := net.InterfaceByIndex(index); err == nil {
+			fmt.Fprintln(os.Stderr, "tunnelserver: sending out of", iface.Name, index)
+		}
 		sockmark.SetInterface(func() int { return index })
 		cfg.Control = sockmark.Dialer().Control
 	}

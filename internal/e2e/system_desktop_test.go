@@ -155,12 +155,37 @@ func TestSystemDesktop(t *testing.T) {
 	}
 
 	before := systemSettings(t)
+	// Where this machine's traffic goes, while the device is up: said
+	// when something fails.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		for _, cmd := range [][]string{{"netstat", "-rn"}, {"ifconfig"}, {"route", "-n", "get", "1.1.1.1"}, {"route", "print"}, {"ipconfig", "/all"}} {
+			if _, err := exec.LookPath(cmd[0]); err != nil || (runtime.GOOS == "windows") != (cmd[0] == "route" && cmd[1] == "print" || cmd[0] == "ipconfig") {
+				continue
+			}
+			out, _ := exec.Command(cmd[0], cmd[1:]...).CombinedOutput()
+			t.Logf("%s:\n%s", strings.Join(cmd, " "), out)
+		}
+	})
 
 	// The whole system's traffic, in the device.
 	t.Run("device", func(t *testing.T) {
 		run("settings", "set", "tun.enabled", "true")
 		run("settings", "set", "system_proxy", "false")
-		run("up", id)
+		up := exec.Command(novra, "up", id)
+		up.Env = env
+		if out, err := up.CombinedOutput(); err != nil {
+			for _, cmd := range [][]string{{"netstat", "-rn", "-f", "inet"}, {"route", "-n", "get", "1.1.1.1"}, {"route", "print", "-4"}} {
+				if _, lerr := exec.LookPath(cmd[0]); lerr != nil || (runtime.GOOS == "windows") != (cmd[1] == "print") {
+					continue
+				}
+				routes, _ := exec.Command(cmd[0], cmd[1:]...).CombinedOutput()
+				t.Logf("with the device up, %s:\n%s", strings.Join(cmd, " "), routes)
+			}
+			t.Fatalf("novra up: %v\n%s", err, out)
+		}
 		t.Cleanup(func() { run("down") })
 		status := run("status")
 		t.Logf("status:\n%s", status)
