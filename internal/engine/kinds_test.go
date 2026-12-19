@@ -124,11 +124,15 @@ func stallFor(d time.Duration, ways ...*lineWay) {
 // for, a way over DNS; each way but DNS reached through a lineWay of its
 // own, all at 127.0.0.1; and an engine connected to it.
 type kindsBench struct {
-	e             *Engine
-	p             config.Profile
-	tls, x, ssh   *lineWay
-	echo, socks   string
-	settings      config.Settings
+	e           *Engine
+	p           config.Profile
+	tls, x, ssh *lineWay
+	echo        string
+	socks       atomic.Pointer[string]
+	settings    config.Settings
+	// asking are the asks made beside the test (askBeside), waited for
+	// once it ends.
+	asking        sync.WaitGroup
 	ctx           context.Context
 	tlsAt, xAt    int // the chains' places in the profile
 	sshAt, dnsAt  int
@@ -175,6 +179,7 @@ func newKindsBench(t *testing.T, ctx context.Context, tlsFade time.Duration, wit
 		t.Fatal(err)
 	}
 	b := &kindsBench{ctx: ctx, tlsAt: -1, xAt: -1, sshAt: -1, dnsAt: -1}
+	t.Cleanup(b.asking.Wait)
 	b.tls = newLineWay(t, fmt.Sprintf("127.0.0.1:%d", tlsPort), tlsFade)
 	b.x = newLineWay(t, fmt.Sprintf("127.0.0.1:%d", xPort), 0)
 	b.ssh = newLineWay(t, fmt.Sprintf("127.0.0.1:%d", sshPort), 0)
@@ -233,7 +238,18 @@ func (b *kindsBench) connect(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	b.socks = b.e.Status().SOCKS5
+	socks := b.e.Status().SOCKS5
+	b.socks.Store(&socks)
+}
+
+// askBeside asks for d beside what the test does, as an application keeps
+// asking.
+func (b *kindsBench) askBeside(d time.Duration) {
+	b.asking.Add(1)
+	go func() {
+		defer b.asking.Done()
+		b.askFor(d)
+	}()
 }
 
 // made is how many connections were made to the server's ways, but over
@@ -243,7 +259,7 @@ func (b *kindsBench) made() int64 { return b.tls.made.Load() + b.x.made.Load() +
 // ask makes a connection through the tunnel, as an application does, and
 // says whether its few bytes came back within 5 s.
 func (b *kindsBench) ask() bool {
-	conn, err := net.DialTimeout("tcp", b.socks, time.Second)
+	conn, err := net.DialTimeout("tcp", *b.socks.Load(), time.Second)
 	if err != nil {
 		return false
 	}
@@ -338,7 +354,7 @@ func TestAKindThatDoesNotHold(t *testing.T) {
 	if st := b.e.Status(); st.Chain != b.tlsStages {
 		t.Fatalf("connected over %s, not TLS first", st.Chain)
 	}
-	go b.askFor(20 * time.Second) // an application keeps asking
+	b.askBeside(20 * time.Second)
 	waitFor(t, 20*time.Second, "the session moved to XHTTP", func() bool { return b.e.Status().Chain == b.xS })
 	moved := time.Since(start)
 	t.Logf("moved %v after connecting; %d connections to TLS", moved.Round(100*time.Millisecond), b.tls.made.Load())
@@ -399,7 +415,7 @@ func TestTheLineStalls(t *testing.T) {
 		}
 	}
 	chosen, before := b.e.Status().Chain, b.made()
-	go b.askFor(16 * time.Second)
+	b.askBeside(16 * time.Second)
 	stallFor(10*time.Second, b.tls, b.x, b.ssh)
 	time.Sleep(16 * time.Second)
 	if answered, asked := b.askFor(5 * time.Second); answered < asked*9/10 {
@@ -437,7 +453,7 @@ func TestAllWaysGoOff(t *testing.T) {
 	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
 		w.off.Store(true)
 	}
-	go b.askFor(60 * time.Second)
+	b.askBeside(60 * time.Second)
 	time.Sleep(60 * time.Second)
 	made := b.made() - before
 	t.Logf("%d connections in the 60 s after every way went off; the engine is %s", made, b.e.Status().StateName)
