@@ -13,10 +13,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"os/user"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -26,6 +24,7 @@ import (
 	"github.com/iprodev/novracore/internal/platform"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/sysproxy"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/tundev"
 	"github.com/iprodev/novracore/internal/version"
@@ -60,10 +59,24 @@ type Options struct {
 func SocketIn(dir string) string { return filepath.Join(dir, SocketName) }
 
 // SystemSocket is where the engine that runs as a service of the system
-// has its control socket (packaging/linux/novrad.service): what the
-// command line turns to when its user has no engine of their own. Empty
-// where there is no such place yet.
-var SystemSocket = map[string]string{"linux": "/run/novra/novrad.sock"}[runtime.GOOS]
+// has its control socket (packaging/linux/novrad.service, Install on
+// macOS and Windows): what the command line and the app turn to when
+// their user has no engine of their own. Empty where there is no such
+// place.
+var SystemSocket = map[string]string{
+	"linux":   "/run/novra/novrad.sock",
+	"darwin":  "/var/run/novra/novrad.sock",
+	"windows": `C:\ProgramData\Novra\novrad.sock`,
+}[runtime.GOOS]
+
+// SystemDir is where the engine that runs as a service of the system
+// keeps its profiles and settings: root's, SYSTEM's and the
+// administrators' alone.
+var SystemDir = map[string]string{
+	"linux":   "/var/lib/novra",
+	"darwin":  "/Library/Application Support/Novra/data",
+	"windows": `C:\ProgramData\Novra\data`,
+}[runtime.GOOS]
 
 // Run runs the service until ctx is done, then takes the connection down
 // and returns. It fails at once if the store cannot be opened, its
@@ -90,20 +103,30 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	if o.Group != "" {
+		// The socket's directory, where the system has not made it.
+		if err := os.MkdirAll(filepath.Dir(socket), 0o755); err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+	}
 	ln, err := control.Listen(socket)
 	if err != nil {
 		return err
 	}
 	if o.Group != "" {
 		// Anyone may connect; Admit decides who gets an answer.
-		if err := os.Chmod(socket, 0o666); err != nil {
+		if err := openSocket(socket); err != nil {
 			ln.Close()
 			return fmt.Errorf("control: %w", err)
 		}
-		if info, err := os.Stat(filepath.Dir(socket)); err == nil && info.Mode().Perm()&0o001 == 0 {
+		if info, err := os.Stat(filepath.Dir(socket)); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o001 == 0 {
 			o.Logger.Warn("the members of the group cannot reach the control socket: its directory is closed to them", "group", o.Group, "dir", filepath.Dir(socket))
 		}
 	}
+	// What a run that ended badly left changed in the system's settings
+	// is put back before anything else.
+	tundev.Recover(st.Dir(), o.Logger)
+	sysproxy.Recover(st.Dir(), o.Logger)
 
 	if device, err := st.Device(); err == nil {
 		session.SetDevice(device)
@@ -112,7 +135,8 @@ func Run(ctx context.Context, o Options) error {
 	}
 	eng := engine.New(engine.Config{
 		Registry: o.Registry, Logger: o.Logger, Memory: st, Network: platform.NetworkID,
-		OpenTUN: OpenTUN, Mark: tundev.DefaultMark, GeoDir: filepath.Join(st.Dir(), "geo"),
+		OpenTUN: OpenTUNIn(st.Dir()), Mark: tundev.DefaultMark, GeoDir: filepath.Join(st.Dir(), "geo"),
+		SystemProxy: SystemProxyIn(st.Dir(), o.Logger),
 	})
 	eng.SetLogLevel(settings.Log.Level)
 	ctx, cancel := context.WithCancel(ctx)
@@ -167,44 +191,30 @@ func Run(ctx context.Context, o Options) error {
 	return nil
 }
 
-// admitter returns what decides who may use the control socket of an
-// engine that serves the members of group: root and the engine's own user
-// may do everything, the members of the group everything but name files,
-// and anyone else nothing, with the command that would let them in.
-func admitter(group string) (func(net.Conn) (control.Access, error), error) {
-	g, err := user.LookupGroup(group)
-	if err != nil {
-		return nil, fmt.Errorf("the group whose members may use the engine: %w", err)
-	}
-	gid, err := strconv.ParseUint(g.Gid, 10, 32)
-	if err != nil {
-		return nil, fmt.Errorf("the group %s: its number is %q", group, g.Gid)
-	}
-	own := uint32(os.Getuid())
-	return func(conn net.Conn) (control.Access, error) {
-		p, err := control.PeerOf(conn)
+// OpenTUN opens the system's tunnel device for an engine.
+func OpenTUN(o engine.TUNOptions) (engine.TUNDevice, error) { return OpenTUNIn("")(o) }
+
+// OpenTUNIn returns what opens the system's tunnel device for an engine
+// whose store is in dir: what the device changes in the system's settings
+// is written down there while it is up (tundev.Config.StateDir).
+func OpenTUNIn(dir string) func(engine.TUNOptions) (engine.TUNDevice, error) {
+	return func(o engine.TUNOptions) (engine.TUNDevice, error) {
+		dev, err := tundev.Open(tundev.Config{Name: o.Name, MTU: o.MTU, Mark: o.Mark, StateDir: dir, Logger: o.Logger})
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		switch {
-		case p.UID == 0 || p.UID == own:
-			return control.AccessAll, nil
-		case p.InGroup(uint32(gid)):
-			return control.AccessUser, nil
-		}
-		name := strconv.FormatUint(uint64(p.UID), 10)
-		if u, err := user.LookupId(name); err == nil {
-			name = u.Username
-		}
-		return 0, fmt.Errorf("this engine serves root and the members of the group %s, and %s is not one; to let them in: sudo usermod -aG %s %s", group, name, group, name)
-	}, nil
+		return dev, nil
+	}
 }
 
-// OpenTUN opens the system's tunnel device for an engine.
-func OpenTUN(o engine.TUNOptions) (engine.TUNDevice, error) {
-	dev, err := tundev.Open(tundev.Config{Name: o.Name, MTU: o.MTU, Mark: o.Mark, Logger: o.Logger})
-	if err != nil {
-		return nil, err
+// SystemProxyIn returns what points the system's proxy settings at an
+// engine's proxies (engine.Config.SystemProxy), whose store is in dir;
+// nil where the system's settings cannot be set (sysproxy).
+func SystemProxyIn(dir string, log *slog.Logger) func(engine.ProxyAddrs) (func(), error) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		return nil
 	}
-	return dev, nil
+	return func(a engine.ProxyAddrs) (func(), error) {
+		return sysproxy.Set(sysproxy.Addrs{HTTP: a.HTTP, SOCKS: a.SOCKS}, dir, log)
+	}
 }

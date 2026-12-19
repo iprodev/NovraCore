@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/iprodev/novracore/internal/dnswire"
@@ -41,6 +42,9 @@ type Config struct {
 	Upstream   string
 	Policy     Policy
 	Logger     *slog.Logger
+	// Control, if set, is given each socket opened towards a
+	// destination before it connects (relay.Server.Control).
+	Control func(network, address string, c syscall.RawConn) error
 }
 
 // ErrConfig is wrapped by every configuration error.
@@ -115,6 +119,12 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 	}
 	zone, _ := cfg.zone()
 	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, nil, nil, nil, 0, log)
+	if cfg.Control != nil {
+		r := &relay.Server{Policy: cfg.Policy, Control: cfg.Control, Logger: log.With("component", "relay")}
+		if cfg.Mode != ModePipe {
+			handle = r.Handle
+		}
+	}
 	log.Info("serving", "zone", zone.String(), "listen", conn.LocalAddr().String(), "mode", modeName(cfg.Mode))
 	return serveDNS(ctx, zone, conn, ln, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
 }

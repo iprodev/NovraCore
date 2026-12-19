@@ -18,7 +18,19 @@
 //     everything into the device.
 //
 // Opening the device needs the right to administer the network: root, or
-// CAP_NET_ADMIN. Other systems are not supported yet.
+// CAP_NET_ADMIN.
+//
+// On macOS the device is a utun device and on Windows a Wintun adapter
+// (wintun.dll beside the program), and both need root or an
+// administrator. There two routes that together cover everything, each
+// narrower than the system's default route, send the traffic into the
+// device; what the system reaches by a narrower route of its own, the
+// local network above all, is reached as before. The engine's own sockets
+// are bound to the interface of the default route (sockmark), and go by
+// its routes. The system's resolver is made the device's other address,
+// so that every name is asked through the device; on macOS that is the
+// setting of each network service, put back when the device closes, and
+// on Windows the device's own, which goes with it.
 package tundev
 
 import (
@@ -59,6 +71,10 @@ type Config struct {
 	// Addr4 and Addr6 are the device's own addresses, which applications
 	// send from. Zero means addresses nothing else is likely to use.
 	Addr4, Addr6 netip.Prefix
+	// StateDir is where what was changed in the system's settings is
+	// written down while the device is up, so that the next run puts it
+	// back if this one was killed; empty, nowhere (macOS).
+	StateDir string
 	// Logger is told what was changed in the system's settings.
 	Logger *slog.Logger
 }
@@ -91,4 +107,15 @@ func (c Config) withDefaults() Config {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
 	return c
+}
+
+// Recover puts back what a device of a run that ended badly left changed
+// in the system's settings, as written down in stateDir: on macOS the
+// network services' resolvers. Elsewhere the system takes back what the
+// device changed when it goes.
+func Recover(stateDir string, log *slog.Logger) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	recoverState(Config{StateDir: stateDir, Logger: log})
 }

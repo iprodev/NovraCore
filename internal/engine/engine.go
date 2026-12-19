@@ -82,6 +82,11 @@ type Config struct {
 	// OpenTUN opens the system's tunnel device for a session whose
 	// settings ask for one. Nil, such a session fails with ErrNoTUN.
 	OpenTUN func(TUNOptions) (TUNDevice, error)
+	// SystemProxy, if set, points the system's proxy settings at the
+	// session's proxies while a session whose settings ask for it
+	// (system_proxy) is up, and returns how to put them back. Nil, such
+	// a session fails with ErrNoSystemProxy.
+	SystemProxy func(ProxyAddrs) (restore func(), err error)
 	// Mark is the mark the engine's own sockets carry while a tunnel
 	// device is up, so that the routing into the device can leave them
 	// alone; zero where the device needs none.
@@ -292,6 +297,9 @@ type Engine struct {
 	routes  routeCounters
 	// others are the current session's other chains, if any.
 	others *others
+	// proxyHeld is where the system's proxy settings point while the
+	// engine has them (sysproxy.go); the run loop's alone.
+	proxyHeld heldProxy
 	// dns are the DNS carriers of the chains built, for their resolvers.
 	dns []*builtDNS
 	// netChanged is told when the network changed (Check), so that a
@@ -658,6 +666,7 @@ func (e *Engine) Run(ctx context.Context) {
 			// Take down what is up, wait for it, and go. This is the
 			// one way out of a state that is not in the table: the
 			// engine is no more.
+			e.holdSystemProxy(nil)
 			if s != nil {
 				s.cancel()
 				s.work.Wait()
@@ -715,7 +724,16 @@ func (e *Engine) Run(ctx context.Context) {
 				go e.keepWays(s)
 				go e.keepBest(s)
 				go e.keepChecking(s)
-				if err := e.listen(s, kept); err != nil {
+				err := e.listen(s, kept)
+				if err == nil {
+					if err = e.holdSystemProxy(s); err != nil {
+						s.cancel()
+						s.closeListeners()
+					}
+				} else {
+					e.holdSystemProxy(nil)
+				}
+				if err != nil {
 					s.cancel()
 					s = nil
 					apply(EventFailed, func(st *Status) { st.Error = err.Error() })
@@ -794,6 +812,7 @@ func (e *Engine) Run(ctx context.Context) {
 					}(gen)
 					continue
 				}
+				e.holdSystemProxy(nil)
 				teardown(s, EventStopped)
 			}
 
@@ -867,9 +886,8 @@ func (e *Engine) Run(ctx context.Context) {
 				failed := s
 				s = nil
 				failed.cancel()
-				if failed.listener != nil {
-					failed.listener.Close()
-				}
+				failed.closeListeners()
+				e.holdSystemProxy(nil)
 				if failed.tun != nil {
 					failed.tun.close()
 				}

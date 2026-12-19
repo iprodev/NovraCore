@@ -43,6 +43,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/iprodev/novracore/internal/router"
@@ -425,6 +426,11 @@ type Server struct {
 	Resolver *net.Resolver
 	// DialTimeout bounds each outgoing connection attempt.
 	DialTimeout time.Duration
+	// Control, if set, is given each socket opened towards a destination
+	// before it connects (net.Dialer.Control): for a server whose
+	// machine sends its own traffic elsewhere, as one beside a client
+	// whose tunnel device takes everything.
+	Control func(network, address string, c syscall.RawConn) error
 	// Account, if set, returns the account of the user whose stream it
 	// is; false when there is none to tell (a client without a key).
 	// Unset, account requests are answered "command not supported".
@@ -657,7 +663,8 @@ func (s *Server) dialPacket(ctx context.Context, dst transport.Address) (net.Con
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(candidates[0], dst.Port())))
+	d := net.Dialer{Control: s.Control}
+	conn, err := d.DialContext(ctx, "udp", netip.AddrPortFrom(candidates[0], dst.Port()).String())
 	if err != nil {
 		return nil, err
 	}
@@ -676,7 +683,7 @@ func (s *Server) dial(ctx context.Context, dst transport.Address) (net.Conn, err
 	if timeout <= 0 {
 		timeout = defaultDialTimeout
 	}
-	d := net.Dialer{Timeout: timeout}
+	d := net.Dialer{Timeout: timeout, Control: s.Control}
 	var lastErr error
 	for _, ip := range candidates {
 		conn, err := d.DialContext(ctx, "tcp", netip.AddrPortFrom(ip, dst.Port()).String())

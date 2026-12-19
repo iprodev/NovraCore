@@ -70,6 +70,10 @@ func Upstreams() []string {
 			return servers
 		}
 	}
+	// Windows keeps them with each network interface.
+	if servers := systemResolvers(); len(servers) > 0 {
+		return servers
+	}
 	return append([]string(nil), public...)
 }
 
