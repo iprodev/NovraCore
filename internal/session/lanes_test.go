@@ -124,7 +124,8 @@ func echoBack(c net.Conn, msg string) error {
 }
 
 // Every lane's way comes back when the connections are cut, and a stream
-// open on a lane after the first carries every byte across.
+// open on a lane after the first carries every byte across. (Cut twice in
+// a row while young, a way is not made again: TestAWayLostYoungTwice.)
 func TestLanesComeBack(t *testing.T) {
 	srv := startEchoServer(t, true)
 	w := newCutWay(t, srv.addr)
@@ -145,7 +146,7 @@ func TestLanesComeBack(t *testing.T) {
 	}
 	defer second.Close()
 	transfer(t, second, 4<<20, 3*time.Millisecond, func() {
-		for range 2 {
+		for range 1 {
 			time.Sleep(200 * time.Millisecond)
 			w.cut()
 		}
@@ -311,7 +312,8 @@ func TestLanesSaidInTheLog(t *testing.T) {
 // it lived: silent, or closed.
 func TestLossesSaidInTheLog(t *testing.T) {
 	saved := clientDurable
-	clientDurable.pingEvery, clientDurable.quietDead = 200*time.Millisecond, 500*time.Millisecond
+	// The way alone, silent: given up after deadAfter.
+	clientDurable.pingEvery, clientDurable.quietDead, clientDurable.deadAfter = 200*time.Millisecond, 500*time.Millisecond, 2*time.Second
 	defer func() { clientDurable = saved }()
 
 	srv := startEchoServer(t, true)

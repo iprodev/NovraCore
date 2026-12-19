@@ -52,10 +52,19 @@ type Env struct {
 	// a download waits behind it. 0 or 1: one.
 	Lanes int
 	// Ways, if set, is told by the stages that carry a session over a
-	// way of their own of each such way they make and lose: for the
-	// engine to tell ways that hold from those a network lets be made
-	// and then stops.
+	// way of their own of each such way they make and lose, and of each
+	// that held HeldAfter: for the engine to tell ways that hold from
+	// those a network lets be made and then stops.
 	Ways func(WayNews)
+	// HeldAfter, if set, is how long a way is up and answering before
+	// Ways is told it held.
+	HeldAfter time.Duration
+	// Pace, if set, is waited for before each connection to the server
+	// a stage makes for a way not over DNS: a device that knocks on its
+	// server over and over is one a censor sees (the engine's cap on
+	// new connections). It returns how long it waited, or an error if
+	// ctx ended first.
+	Pace func(ctx context.Context) (time.Duration, error)
 	// Web, if set, is a web stack of the host's own, a browser's
 	// (Chrome's, in the Android app): the stages whose server needs no
 	// pin, reached straight, make their HTTP requests with it, connecting
@@ -80,17 +89,27 @@ const YoungFor = 20 * time.Second
 
 // WayNews is what a stage tells Env.Ways of one of its ways to its server.
 type WayNews struct {
-	// Lost is false when the way was made, true when it was lost.
+	// Lost is false when the way was made or held, true when it was
+	// lost.
 	Lost bool
+	// Held: the way has been up and answering for Env.HeldAfter.
+	Held bool
 	// Addr is the address the way reached; zero where the stage cannot
 	// tell (through a CDN, for one).
 	Addr netip.Addr
 	// Lane is the way's lane (Env.Lanes).
 	Lane int
-	// Of a way lost: how long it lived, what it carried, and why.
+	// Of a way lost: how long it lived (of one that went silent, until it
+	// was last heard), what it carried, and why.
 	Lived   time.Duration
 	Carried uint64
 	Err     error
+	// Counted: the loss tells of the way, not of the line it went over:
+	// it went silent while another way of the session answered as it
+	// does, or it was broken, not only silent. A way lost while every
+	// way of its session was silent may have been lost to a line that
+	// stalled.
+	Counted bool
 }
 
 // Renewal is when a stage that carries a session that can move, over a

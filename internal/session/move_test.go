@@ -282,8 +282,9 @@ func transfer(t *testing.T, stream net.Conn, size int, pace time.Duration, durin
 	}
 }
 
-// A session whose way is cut, again and again, comes back over the same
-// way, and a stream open across the cuts carries every byte, once.
+// A session whose way is cut comes back over the same way at once, and a
+// stream open across the cut carries every byte, once; and again after the
+// way came back and held past its youth.
 func TestSessionComesBack(t *testing.T) {
 	srv := startEchoServer(t, true)
 	w := newCutWay(t, srv.addr)
@@ -296,20 +297,17 @@ func TestSessionComesBack(t *testing.T) {
 	if tn.current().d == nil {
 		t.Fatal("the session cannot move")
 	}
-	// Each cut once the way is back: ways lost young, one after the
-	// other, are made again after a pause, longer each time.
+	// A way lost young is made again once, at once.
 	transfer(t, stream, 8<<20, 4*time.Millisecond, func() {
-		for range 3 {
-			made := w.connections()
-			time.Sleep(200 * time.Millisecond)
-			w.cut()
-			for deadline := time.Now().Add(10 * time.Second); w.connections() == made && time.Now().Before(deadline); {
-				time.Sleep(20 * time.Millisecond)
-			}
+		made := w.connections()
+		time.Sleep(200 * time.Millisecond)
+		w.cut()
+		for deadline := time.Now().Add(10 * time.Second); w.connections() == made && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
 		}
 	})
-	if n := w.connections(); n < 4 {
-		t.Errorf("%d connections over the way; the session did not come back after each cut", n)
+	if n := w.connections(); n < 2 {
+		t.Errorf("%d connections over the way; the session did not come back after the cut", n)
 	}
 	if n := srv.sessions.Len(); n != 1 {
 		t.Errorf("the server has %d sessions, want the one", n)
@@ -609,13 +607,85 @@ func TestNewStreamWaitsForTheWay(t *testing.T) {
 	}
 }
 
-// A way the network has gone from (it drops everything without a word)
-// is given up once a ping goes unanswered for quietDead, not deadAfter.
+// A way gone silent (the network drops everything on it without a word)
+// while another way of the session answers is stopped: it is given up once
+// a ping goes unanswered for quietDead, and its loss counts against it. A
+// way silent while every way is, the line perhaps stalling, is kept until
+// deadAfter, and its loss does not count.
 func TestQuietWayIsGivenUp(t *testing.T) {
 	saved := clientDurable
-	clientDurable.pingEvery, clientDurable.quietDead = 200*time.Millisecond, 500*time.Millisecond
+	clientDurable.pingEvery, clientDurable.quietDead, clientDurable.deadAfter = 200*time.Millisecond, 500*time.Millisecond, 4*time.Second
 	defer func() { clientDurable = saved }()
 
+	srv := startEchoServer(t, true)
+	first, second := newCutWay(t, srv.addr), newCutWay(t, srv.addr)
+	ks := userKeys(t, srv.public)
+	keep := transport.NewKeeper()
+	defer keep.Close()
+	news := make(chan transport.WayNews, 16)
+	tell := func(n transport.WayNews) {
+		if n.Lost {
+			news <- n
+		}
+	}
+	a := newTestTunnel(t, first.addr(), ks, transport.Env{Keep: keep, Ways: tell})
+	b := newTestTunnel(t, second.addr(), ks, transport.Env{Keep: keep})
+	stream, err := a.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if err := b.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a.current() != b.current() {
+		t.Fatal("the two ways do not carry one session")
+	}
+	first.silent.Store(true)
+	start := time.Now()
+	select {
+	case n := <-news:
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("a silent way was given up after %v, another answering", d)
+		}
+		if !n.Counted {
+			t.Error("the loss of a way silent while another answered does not count")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a silent way was not given up in 10 s, another answering")
+	}
+
+	// Both silent: kept until deadAfter, the loss not counted.
+	first.silent.Store(false)
+	for deadline := time.Now().Add(10 * time.Second); !a.Standing(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the way did not come back")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(time.Second)
+	for len(news) > 0 {
+		<-news
+	}
+	first.silent.Store(true)
+	second.silent.Store(true)
+	start = time.Now()
+	select {
+	case n := <-news:
+		if d := time.Since(start); d < 3*time.Second {
+			t.Errorf("a way silent with every other was given up after %v, before deadAfter", d)
+		}
+		if n.Counted {
+			t.Error("the loss of a way silent with every other counts")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("a way silent with every other was not given up after deadAfter")
+	}
+}
+
+// A way lost young twice in a row is not made again: the engine takes the
+// session to another kind of way.
+func TestAWayLostYoungTwice(t *testing.T) {
 	srv := startEchoServer(t, true)
 	w := newCutWay(t, srv.addr)
 	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
@@ -624,16 +694,27 @@ func TestQuietWayIsGivenUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	w.silent.Store(true)
-	start := time.Now()
-	for tn.current().d.waylessFor() == 0 {
-		if time.Since(start) > 10*time.Second {
-			t.Fatal("a silent way was not given up in 10 s")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The server has the session once a byte came back through it.
+	if err := echoBack(stream, "x"); err != nil {
+		t.Fatal(err)
 	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("a silent way was given up after %v", d)
+	w.cut()
+	for deadline := time.Now().Add(10 * time.Second); w.connections() < 2; {
+		if time.Now().After(deadline) {
+			t.Fatal("the way lost young once was not made again")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for deadline := time.Now().Add(10 * time.Second); !tn.Standing(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the way made again does not stand")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	w.cut()
+	time.Sleep(3 * time.Second)
+	if n := w.connections(); n != 2 {
+		t.Errorf("%d connections: a way lost young twice in a row was made again", n)
 	}
 }
 

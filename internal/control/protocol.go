@@ -218,8 +218,12 @@ type PingParams struct {
 	// Parallel is how many profiles at once: 4 if 0, at most 16.
 	Parallel int `json:"parallel,omitempty"`
 	// Ways times every way of each profile on its own and says which
-	// answered soonest (engine.PingOptions.Ways).
+	// answered soonest (engine.PingOptions.Ways): of each kind at each
+	// address its best form, unless Forms.
 	Ways bool `json:"ways,omitempty"`
+	// Forms, with Ways, times every form of each kind too
+	// (engine.PingOptions.Forms).
+	Forms bool `json:"forms,omitempty"`
 	// Only, with Ways and one profile, are the ways to time, by their
 	// place in its order, whether on or off: as a screen where they are
 	// being turned on and off has them before they are saved. None, every

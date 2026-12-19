@@ -234,8 +234,9 @@ func waitSteadiness(t *testing.T, eng *engine.Engine, want string, within time.D
 }
 
 // Where a network stops the ways to an address a second and a half after
-// each is made, whatever they speak, the session moves to a way to another
-// address, which holds, and the faded address is left alone: what is asked
+// each is made, whatever they speak, the session moves, each going silent
+// in turn, to a way of another kind beside it, and so to the way to another
+// address, which holds; the faded address is left alone: what is asked
 // through the tunnel is answered from then on, and no more connections are
 // made to it.
 func TestWaysThatDoNotHoldAreLeft(t *testing.T) {
@@ -251,9 +252,15 @@ func TestWaysThatDoNotHoldAreLeft(t *testing.T) {
 			defer cancel()
 			b := newHoldBench(t, ctx, tc.ways, 0)
 			start := time.Now()
-			go b.askFor(20 * time.Second) // an application keeps asking
-			waitSteadiness(t, b.eng, engine.SteadyMoved, 45*time.Second)
-			t.Logf("moved %v after connecting, %d connections made to the faded address", time.Since(start).Round(100*time.Millisecond), b.fading.made.Load())
+			go b.askFor(30 * time.Second) // an application keeps asking
+			for b.other.made.Load() == 0 || !b.ask() {
+				if time.Since(start) > 60*time.Second {
+					st := b.eng.Status()
+					t.Fatalf("not on the way to the other address in 60 s: %s over %s, %d connections to it", st.StateName, st.Chain, b.other.made.Load())
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			t.Logf("moved %v after connecting, %d connections made to the faded address", time.Since(start).Round(100*time.Millisecond), b.fading.made.Load()+b.xhttp.made.Load())
 			time.Sleep(2 * time.Second)
 			before := b.fading.made.Load() + b.xhttp.made.Load()
 			answered, asked := b.askFor(15 * time.Second)

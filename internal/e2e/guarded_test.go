@@ -17,15 +17,17 @@ import (
 	"github.com/iprodev/novracore/server"
 )
 
-// Where ways keep being lost, the engine keeps two ways ready beside the
-// one in use, of other addresses, and says so; what is asked through the
-// tunnel is answered all along.
+// Where ways keep being lost, the engine says so, and keeps no new way
+// ready beside the one in use while it is: each would be one more
+// connection lost; what is asked through the tunnel is answered all the
+// same, the session moving to a way of another kind each time the one in
+// use goes silent.
 //
 // The server's TLS and XHTTP ways are reached through four addresses, and
 // at every one each connection fades 22 seconds after it is made: not
-// young (no address rests, nothing is left), but lost again and again, as
-// on a network in trouble.
-func TestUnsteadyKeepsTwoReady(t *testing.T) {
+// young (no kind rests, nothing is left), but lost again and again, as on
+// a network in trouble.
+func TestUnsteadyKeepsNoNewWayReady(t *testing.T) {
 	if testing.Short() {
 		t.Skip("takes a minute")
 	}
@@ -109,18 +111,23 @@ func TestUnsteadyKeepsTwoReady(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 	}
 	t.Logf("guarded after %v", time.Since(start).Round(100*time.Millisecond))
-	start = time.Now()
-	for len(eng.Status().Extra) < 2 {
-		if time.Since(start) > 30*time.Second {
-			st := eng.Status()
-			t.Fatalf("not two ways ready: %s, extra %v", st.Chain, st.Extra)
+	extras := len(eng.Status().Extra)
+	most := extras
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			if n := len(eng.Status().Extra); n > most {
+				most = n
+			}
 		}
-		time.Sleep(200 * time.Millisecond)
+	}()
+	answered, asked := b.askFor(30 * time.Second)
+	<-watched
+	if most > extras {
+		t.Errorf("a way was kept ready while the network was unsteady: %d, then %d", extras, most)
 	}
-	st := eng.Status()
-	t.Logf("in use %s, ready %v, after %v", st.Chain, st.Extra, time.Since(start).Round(100*time.Millisecond))
-	answered, asked := b.askFor(6 * time.Second)
-	if answered*10 < asked*9 {
+	if answered*3 < asked*2 {
 		t.Errorf("answered %d of %d", answered, asked)
 	}
 }

@@ -73,16 +73,18 @@ func TestOrderByWhatWasSeenLately(t *testing.T) {
 		t.Fatalf("nothing seen: %v, the hints say %v", got, want)
 	}
 
-	// Here, tls connects and dies within seconds, again and again;
-	// quic connects and holds.
+	// Here, tls connects and dies within seconds, again and again (a
+	// loss while the line stalled not counting); quic connects and holds.
 	for k := range 3 {
 		at := now.Add(time.Duration(k) * time.Minute)
 		e.noteRace(net, chains, 0, nil, at)
-		e.noteWay(net, chains[0], transport.WayNews{Lost: true, Lived: 5 * time.Second}, at.Add(5*time.Second))
-		e.noteWay(net, chains[0], transport.WayNews{Lost: true, Lived: 5 * time.Second}, at.Add(6*time.Second)) // its other lane: one loss
+		e.noteWay(net, chains[0], transport.WayNews{Lost: true, Lived: 5 * time.Second, Counted: true}, at.Add(5*time.Second))
+		e.noteWay(net, chains[0], transport.WayNews{Lost: true, Lived: 5 * time.Second, Counted: true}, at.Add(6*time.Second)) // its other lane: one loss
+		e.noteWay(net, chains[1], transport.WayNews{Lost: true, Lived: 5 * time.Second}, at.Add(5*time.Second))
 	}
 	e.noteRace(net, chains, 2, []failureOf{{3, errors.New("timeout")}}, now)
-	e.noteWay(net, chains[2], transport.WayNews{Lost: true, Lived: 30 * time.Minute}, now.Add(30*time.Minute))
+	e.noteWay(net, chains[2], transport.WayNews{Held: true}, now.Add(30*time.Minute))
+	e.noteWay(net, chains[2], transport.WayNews{Held: true, Lane: 1}, now.Add(30*time.Minute)) // another lane's: once
 	at := now.Add(31 * time.Minute)
 	// Three losses, faded over half an hour (not six: lanes are one); the
 	// connections they made count for nothing.

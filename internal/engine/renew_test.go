@@ -127,7 +127,11 @@ func TestWaysAreRenewed(t *testing.T) {
 	}()
 
 	t.Run("lanes", func(t *testing.T) {
-		// Two lanes by default: two connections, each a session.
+		// Two lanes by default: two connections, each a session, the
+		// second once the first held (heldAfter).
+		saved := heldAfter
+		heldAfter = 300 * time.Millisecond
+		defer func() { heldAfter = saved }()
 		mem, err := store.Open(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
@@ -152,7 +156,8 @@ func TestWaysAreRenewed(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		// The lane is opened a few seconds after the first (laneAfter).
+		// The lane is opened a few seconds after the first held
+		// (heldAfter, then laneAfter).
 		deadline := time.Now().Add(10 * time.Second)
 		for made.Load()-before < 2 && time.Now().Before(deadline) {
 			time.Sleep(20 * time.Millisecond)

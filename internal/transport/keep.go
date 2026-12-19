@@ -5,6 +5,7 @@ package transport
 import (
 	"context"
 	"io"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -17,67 +18,10 @@ type Keeper struct {
 	mu     sync.Mutex
 	held   map[string]io.Closer
 	closed bool
-	paced  map[string]*pace
 }
-
-// pace is how many more connections to one server may be made at once.
-type pace struct {
-	tokens float64
-	at     time.Time
-}
-
-// How many connections to one server may be made at once (PaceBurst), and
-// how soon one more may be made after (PaceEvery): a device that knocks
-// on one address over and over is one a censor sees.
-var (
-	PaceBurst = 12
-	PaceEvery = 3 * time.Second
-)
 
 // NewKeeper returns an empty keeper.
 func NewKeeper() *Keeper { return &Keeper{held: map[string]io.Closer{}} }
-
-// Pace waits until another connection to the server key names may be
-// made (PaceBurst, PaceEvery), and returns how long it waited; an error
-// only if ctx ended first. A nil keeper never waits.
-func (k *Keeper) Pace(ctx context.Context, key string) (time.Duration, error) {
-	if k == nil {
-		return 0, nil
-	}
-	k.mu.Lock()
-	if k.paced == nil {
-		k.paced = map[string]*pace{}
-	}
-	p := k.paced[key]
-	now := time.Now()
-	if p == nil {
-		p = &pace{tokens: float64(PaceBurst), at: now}
-		k.paced[key] = p
-	}
-	p.tokens = min(float64(PaceBurst), p.tokens+float64(now.Sub(p.at))/float64(PaceEvery))
-	p.at = now
-	p.tokens--
-	var wait time.Duration
-	if p.tokens < 0 {
-		wait = time.Duration(-p.tokens * float64(PaceEvery))
-	}
-	k.mu.Unlock()
-	if wait <= 0 {
-		return 0, nil
-	}
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return wait, nil
-	case <-ctx.Done():
-		// The connection is not made: its turn is given back.
-		k.mu.Lock()
-		p.tokens++
-		k.mu.Unlock()
-		return 0, ctx.Err()
-	}
-}
 
 // Get returns what is held under key, made by make if nothing is. On a
 // closed keeper, what make makes is closed at once (and still returned).
@@ -143,4 +87,44 @@ type Timed interface {
 // be made again at once: a session waiting for its way to come back.
 type Troubler interface {
 	Trouble() <-chan struct{}
+}
+
+// Hearing is implemented by stages that carry a session over ways of their
+// own, which can say how those ways answer: the engine tells a way a network
+// stops from a network that stalls by it.
+type Hearing interface {
+	// Silence is how long every way of the stage's session has owed an
+	// answer and had none: 0 while one of them answers, or nothing is
+	// owed, or the session has no way.
+	Silence() time.Duration
+	// Heard is when a word last came on any way of the session.
+	Heard() time.Time
+	// Own is the stage's own way in its session, ok false while it has
+	// none.
+	Own() (w OwnWay, ok bool)
+}
+
+// OwnWay is a stage's own way, as Hearing.Own tells it.
+type OwnWay struct {
+	// Addr is where it reached; zero where the stage cannot tell.
+	Addr netip.Addr
+	// Made is when it was made, Heard when a word last came on it.
+	Made, Heard time.Time
+	// Silent is how long it has owed an answer and had none: 0 while it
+	// owes nothing.
+	Silent time.Duration
+}
+
+// Quieter is implemented by stages that make their way again when it is
+// lost: Quiet(true) has them make it no more, the engine leaving them, or
+// trying a way beside them; Quiet(false), again.
+type Quieter interface {
+	Quiet(on bool)
+}
+
+// Laned is implemented by stages that carry their session over several
+// connections (Env.Lanes): SetLanes asks for n of them from now on, the
+// new ones opened beside the first.
+type Laned interface {
+	SetLanes(n int)
 }
