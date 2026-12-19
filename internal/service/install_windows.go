@@ -16,8 +16,6 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-const isDarwin = false
-
 // dataAccess is who may open the directory the system's engine keeps its
 // files in: SYSTEM and the administrators alone. The control socket in it
 // has its own (admit_windows.go).

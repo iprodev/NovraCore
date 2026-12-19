@@ -7,6 +7,12 @@ name: linux
 on:
   workflow_dispatch:
   workflow_call:
+  pull_request:
+    paths:
+      - "internal/service/**"
+      - "packaging/linux/**"
+      - "scripts/system-service-e2e.sh"
+      - ".github/workflows/linux.yml"
 
 permissions:
   contents: read
@@ -19,6 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-22.04]
+        # As a package installs it, and as novrad install does for the
+        # AppImage.
+        how: [package, install]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -28,5 +37,5 @@ jobs:
       - name: shellcheck
         run: shellcheck scripts/system-service-e2e.sh
       - name: installed, started, connected and stopped
-        run: scripts/system-service-e2e.sh
+        run: scripts/system-service-e2e.sh ${{ matrix.how }}
 
