@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/server"
 )
 
@@ -30,6 +32,7 @@ func main() {
 	keygen := flag.Bool("keygen", false, "make the key file, and do nothing else")
 	file := flag.String("config", "", "serve as this server file says (the other options are not read)")
 	link := flag.String("link", "", "print a link with this resolver, and do nothing else")
+	bind := flag.Bool("bind", false, "send to destinations out of the interface this machine reaches the internet by, past a tunnel device of a client beside it (macOS, Windows)")
 	flag.Parse()
 
 	if addr := os.Getenv("NOVRA_PPROF"); addr != "" {
@@ -84,16 +87,51 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	err = server.Run(ctx, server.Config{
+	cfg := server.Config{
 		Zone:       *zone,
 		Listen:     *listen,
 		PrivateKey: private,
 		// The tests' destinations are on private addresses.
 		Policy: server.Policy{AllowPrivate: true},
 		Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
-	})
+	}
+	if *bind {
+		index, err := outward()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tunnelserver:", err)
+			os.Exit(1)
+		}
+		sockmark.SetInterface(func() int { return index })
+		cfg.Control = sockmark.Dialer().Control
+	}
+	err = server.Run(ctx, cfg)
 	if err != nil && ctx.Err() == nil {
 		fmt.Fprintln(os.Stderr, "tunnelserver:", err)
 		os.Exit(1)
 	}
+}
+
+// outward returns the index of the interface this machine reaches the
+// internet by, before a tunnel device takes everything: the one whose
+// address a socket towards the internet is given.
+func outward() (int, error) {
+	probe, err := net.Dial("udp", "1.1.1.1:53")
+	if err != nil {
+		return 0, err
+	}
+	local := probe.LocalAddr().(*net.UDPAddr).IP
+	probe.Close()
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return 0, err
+	}
+	for _, iface := range ifaces {
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.Equal(local) {
+				return iface.Index, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("no interface has %s", local)
 }

@@ -104,7 +104,9 @@ func TestSystemDesktop(t *testing.T) {
 	must("the server's key", err)
 	key := filepath.Join(dir, "key")
 	must("the server's key", os.WriteFile(key, []byte(server.FormatKey(private)+"\n"), 0o600))
-	start("the tunnel's server", exec.Command(tunnelserver, "-zone", "t.example", "-key", key, "-listen", "127.0.0.1:5399"))
+	// Its own traffic goes past the client's device, as from another
+	// machine.
+	start("the tunnel's server", exec.Command(tunnelserver, "-zone", "t.example", "-key", key, "-listen", "127.0.0.1:5399", "-bind"))
 	link, err := server.Link(server.LinkOptions{Name: "Desktop", Zone: "t.example", PublicKey: public, Resolvers: []string{"127.0.0.1:5399"}})
 	must("the link", err)
 
@@ -258,7 +260,12 @@ func systemSettings(t *testing.T) string {
 		}
 		for _, what := range []string{"-getdnsservers", "-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy", "-getproxybypassdomains"} {
 			got, _ := exec.Command("networksetup", what, svc).Output()
-			b.WriteString(svc + " " + what + ": " + strings.Join(strings.Fields(string(got)), " ") + "\n")
+			said := strings.Join(strings.Fields(string(got)), " ")
+			// A proxy that is off is off, whatever server it names.
+			if strings.HasPrefix(said, "Enabled: No") {
+				said = "off"
+			}
+			b.WriteString(svc + " " + what + ": " + said + "\n")
 		}
 	}
 	return b.String()
