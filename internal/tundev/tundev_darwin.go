@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -50,8 +52,20 @@ func Open(cfg Config) (*Device, error) {
 		dev.Close()
 		return nil, fmt.Errorf("tundev: %w", err)
 	}
-	out.find = func() int { return defaultIndex(unix.AF_INET, name) }
 	d := newDevice(cfg, dev, name)
+	scoped := &scopedRoutes{log: cfg.Logger}
+	d.restore = append(d.restore, scoped.remove)
+	out.find = func() int {
+		index, gateway := defaultRoute(unix.AF_INET, name)
+		if index != 0 {
+			scoped.ensure(index, gateway)
+			if index6, gateway6 := defaultRoute(unix.AF_INET6, name); index6 == index {
+				scoped.ensure(index6, gateway6)
+			}
+		}
+		return index
+	}
+	out.refresh()
 	sockmark.SetInterface(out.index)
 	d.restore = append(d.restore, func() { sockmark.SetInterface(nil) })
 	if err := d.route(); err != nil {
@@ -219,13 +233,21 @@ func flushDNS() {
 // route of a family goes out of, leaving out the device named skip and
 // routes scoped to one interface; zero if there is none.
 func defaultIndex(family int, skip string) int {
+	index, _ := defaultRoute(family, skip)
+	return index
+}
+
+// defaultRoute returns the interface the system's default route of a
+// family goes out of, as defaultIndex, and the router it goes to; no
+// address for a route to the link itself.
+func defaultRoute(family int, skip string) (int, netip.Addr) {
 	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
 	if err != nil {
-		return 0
+		return 0, netip.Addr{}
 	}
 	msgs, err := route.ParseRIB(route.RIBTypeRoute, rib)
 	if err != nil {
-		return 0
+		return 0, netip.Addr{}
 	}
 	for _, m := range msgs {
 		rm, ok := m.(*route.RouteMessage)
@@ -242,9 +264,82 @@ func defaultIndex(family int, skip string) int {
 		if err != nil || iface.Name == skip || strings.HasPrefix(iface.Name, "utun") && skip == "" {
 			continue
 		}
-		return rm.Index
+		var gateway netip.Addr
+		switch a := rm.Addrs[unix.RTAX_GATEWAY].(type) {
+		case *route.Inet4Addr:
+			gateway = netip.AddrFrom4(a.IP)
+		case *route.Inet6Addr:
+			gateway = netip.AddrFrom16(a.IP)
+			if gateway.IsLinkLocalUnicast() {
+				gateway = gateway.WithZone(iface.Name)
+			}
+		}
+		return rm.Index, gateway
 	}
-	return 0
+	return 0, netip.Addr{}
+}
+
+// scopedRoutes are the default routes scoped to an interface the device
+// adds. A socket bound to an interface (IP_BOUND_IF) goes by the routes
+// scoped to it; the system keeps one for each interface but the one its
+// unscoped default route goes out of, and for that one a bound socket
+// would find the device's routes, which are not its interface's, and
+// fail. So the device gives it one, and takes it away again.
+type scopedRoutes struct {
+	log   *slog.Logger
+	mu    sync.Mutex
+	tried map[string]bool
+	added [][]string
+}
+
+// ensure adds a default route scoped to the interface index names, to
+// gateway, or to the link itself without one; once each.
+func (s *scopedRoutes) ensure(index int, gateway netip.Addr) {
+	iface, err := net.InterfaceByIndex(index)
+	if err != nil {
+		return
+	}
+	family := "-inet"
+	if gateway.Is6() {
+		family = "-inet6"
+	}
+	key := family + " " + iface.Name + " " + gateway.String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tried[key] {
+		return
+	}
+	if s.tried == nil {
+		s.tried = map[string]bool{}
+	}
+	s.tried[key] = true
+	args := []string{family, "default"}
+	if gateway.IsValid() {
+		args = append(args, gateway.String())
+	} else {
+		args = append(args, "-interface", iface.Name)
+	}
+	args = append(args, "-ifscope", iface.Name)
+	out, err := exec.Command("route", append([]string{"-n", "add"}, args...)...).CombinedOutput()
+	switch {
+	case err == nil:
+		s.added = append(s.added, args)
+		s.log.Info("the engine's own traffic has a default route of its interface", "interface", iface.Name)
+	case strings.Contains(string(out), "File exists"):
+		// The system keeps one already.
+	default:
+		s.log.Warn("no default route scoped to the engine's interface: its own traffic may not get out", "interface", iface.Name, "err", strings.TrimSpace(string(out)))
+	}
+}
+
+// remove takes away the routes ensure added.
+func (s *scopedRoutes) remove() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, args := range s.added {
+		exec.Command("route", append([]string{"-n", "delete"}, args...)...).Run()
+	}
+	s.added, s.tried = nil, nil
 }
 
 func isZero(a route.Addr) bool {

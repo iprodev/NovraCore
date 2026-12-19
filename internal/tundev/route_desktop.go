@@ -31,6 +31,14 @@ type outward struct {
 	last int
 }
 
+// refresh asks the system again now.
+func (o *outward) refresh() int {
+	o.mu.Lock()
+	o.at = time.Time{}
+	o.mu.Unlock()
+	return o.index()
+}
+
 func (o *outward) index() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
