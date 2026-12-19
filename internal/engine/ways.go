@@ -97,10 +97,12 @@ func (e *Engine) keepWays(s *session) {
 		shown       []string
 		lastPromote time.Time
 		wasGuarded  bool
-		// laned is the chosen chain last given its further connections;
-		// trialNot, when the next trial may be made.
-		laned    *chain.Chain
-		trialNot time.Time
+		// laned is the chosen chain last given its further connections,
+		// lanesGiven whether one was; trialNot, when the next trial may
+		// be made.
+		laned      *chain.Chain
+		lanesGiven bool
+		trialNot   time.Time
 	)
 	rest := func(i int, now time.Time) {
 		resting[i] = now.Add(min(extraRest<<min(failed[i], 5), extraRestMax))
@@ -162,11 +164,14 @@ func (e *Engine) keepWays(s *session) {
 			}
 		}
 
-		// The chosen chain's further connections, once it held a while.
-		if chosen != laned && now.Sub(at.since) >= heldAfter && heldNow(chosen, now) {
+		// The chosen chain's further connections, once its way held a
+		// while; at once for a chain that takes the place of one that had
+		// them, its streams on them waiting for a way.
+		if chosen != laned && (lanesGiven || heldNow(chosen, now)) {
 			laned = chosen
 			if n := ways.LaneCount(); n > 1 {
 				setLanes(chosen, n)
+				lanesGiven = true
 			}
 		}
 		// Every way of the session silent: the line may be stalling.
