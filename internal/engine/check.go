@@ -14,9 +14,10 @@ import (
 // and closed: a few kilobytes): what it knows of the ways here then is
 // fresh when the one in use is lost, rather than what was so this morning.
 // The ways it knows least of lately go first. Not while the device saves
-// its battery or data (SetSaving), not where ways keep being lost (more
-// are kept ready then), not while a way over DNS is in use (the faster
-// look does that), and never with ways.check "off".
+// its battery or data (SetSaving), not where ways keep being lost, nor
+// soon after the line stalled, not while a way over DNS is in use (the
+// faster look does that), and never with ways.check "off". Each is a new
+// connection to the server, under the cap (limit.go).
 var (
 	checkFirst = 5 * time.Minute                                      // connected this long, the first check
 	checkEvery = [2]time.Duration{20 * time.Minute, 30 * time.Minute} // between two, at random
@@ -70,7 +71,7 @@ func (e *Engine) checkOthers(s *session) int {
 	}
 	network := e.netNow()
 	now := time.Now()
-	if e.steady.unsteady(network, now) || at.profile.Chains[at.index].OverDNS() {
+	if e.steady.unsteady(network, now) || at.profile.Chains[at.index].OverDNS() || now.Sub(time.Unix(0, e.stalledAt.Load())) < bestStalled {
 		return 0
 	}
 	// One of each kind of way to each address, not the one in use, nor
@@ -81,7 +82,7 @@ func (e *Engine) checkOthers(s *session) int {
 		if i == at.index || c.Off || c.Peer() == "" || c.OverDNS() {
 			continue
 		}
-		if e.steady.resting(network, c, now) || e.steady.shaky(network, c, now) {
+		if e.steady.restsFor(network, c, now) || e.steady.shaky(network, c, now) {
 			continue
 		}
 		k := e.steady.key(c) + " " + kindOf(c)

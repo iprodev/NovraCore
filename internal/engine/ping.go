@@ -41,7 +41,13 @@ type PingOptions struct {
 	// Ways times each way of a profile on its own, instead of the first
 	// that is built, and says which answered soonest: the way to connect
 	// over. Ways over DNS are the soonest only when no other answered.
+	// Of each kind of way at each address only its best form is timed
+	// (the one in use, else as the ways did lately), the others said to
+	// be of the same kind: each way timed is a new connection to the
+	// server, under the cap (limit.go).
 	Ways bool
+	// Forms, with Ways, times every form of each kind too.
+	Forms bool
 }
 
 // DefaultPingURL is a page that answers 204 at once, for the asking.
@@ -73,6 +79,9 @@ type WayPing struct {
 	Way    int    `json:"way"`
 	MS     int64  `json:"ms,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	// As, with Reason "same_kind", is the way of the same kind at the
+	// same address that was timed in its place.
+	As *int `json:"as,omitempty"`
 }
 
 // ErrPingOptions is returned for options out of bounds.
@@ -212,8 +221,42 @@ func (e *Engine) pingWays(ctx context.Context, p config.Profile, o PingOptions, 
 	}
 	r.Ways = make([]WayPing, len(ways))
 	errs := make([]string, len(ways))
+	// Of each kind of way at each address, its best form alone: the way
+	// in use, else the first as the ways did lately.
+	timedAs := map[int]int{}
+	if !o.Forms {
+		network := ""
+		if e.cfg.Network != nil {
+			network = e.cfg.Network()
+		}
+		best := map[string]int{}
+		order := e.orderFresh(p.Chains, "", network, time.Now())
+		if current >= 0 {
+			order = append([]int{current}, slices.DeleteFunc(order, func(i int) bool { return i == current })...)
+		}
+		for _, i := range order {
+			c := p.Chains[i]
+			if !slices.Contains(ways, i) || c.OverDNS() {
+				continue
+			}
+			k := e.steady.key(c)
+			if k == "" {
+				continue
+			}
+			k += " " + kindOf(c)
+			if b, ok := best[k]; ok {
+				timedAs[i] = b
+			} else {
+				best[k] = i
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	for k, i := range ways {
+		if as, ok := timedAs[i]; ok {
+			r.Ways[k] = WayPing{Way: i, Reason: "same_kind", As: &as}
+			continue
+		}
 		wg.Go(func() {
 			w := PingResult{}
 			switch {
@@ -273,12 +316,17 @@ func soonest(chains []config.Chain, ways []WayPing) int {
 	return best
 }
 
-// pingChain builds one way alone and asks for the page through it.
+// pingChain builds one way alone, once the cap lets it be made, and asks
+// for the page through it.
 func (e *Engine) pingChain(ctx context.Context, c config.Chain, o PingOptions, r *PingResult) {
+	if err := e.waitCap(ctx, c); err != nil {
+		r.took(time.Now(), err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
 	if err != nil {
 		r.took(start, err)
 		return
@@ -333,7 +381,10 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 	holds := make([][]string, len(p.Chains))
 	start := time.Now()
 	result := chain.Race(ctx, order, holds, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
-		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, p.Chains[i])
+		if err := e.waitCap(ctx, p.Chains[i]); err != nil {
+			return nil, err
+		}
+		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(p.Chains[i], true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, p.Chains[i])
 	})
 	if result.Chain == nil {
 		err := ctx.Err()

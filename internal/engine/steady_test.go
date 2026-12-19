@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
-	"slices"
 	"testing"
 	"time"
 
@@ -35,107 +34,154 @@ func steadyChain(t *testing.T, kind, server string, more map[string]any) config.
 	return config.Chain{Exit: exit, Session: &st, Carrier: carrier}
 }
 
-// Ways lost young, by address: two incidents rest the address, losses a
-// moment apart are one incident, a host learned to be an address is that
-// address; the chains to it go last, and the session moves to another
-// address, another kind of way to the same, and over DNS last.
-func TestWaysThatDoNotHold(t *testing.T) {
+// The kinds of way: a session stage's type, and its form where that is
+// another protocol on the wire; the forms of TLS are one kind.
+func TestKindsOfWay(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		more map[string]any
+		want string
+	}{
+		{"tls", map[string]any{"fragment": false}, "tls"},
+		{"tls", map[string]any{"fragment": true}, "tls"},
+		{"tls", map[string]any{"fragment": map[string]any{"name_only": true}}, "tls"},
+		{"reality", nil, "reality"},
+		{"quic", nil, "quic"},
+		{"quic", map[string]any{"first": "stun"}, "quic·stun"},
+		{"quic", map[string]any{"first": "dns"}, "quic·dns"},
+		{"xhttp", nil, "xhttp"},
+		{"xhttp", map[string]any{"http3": true}, "xhttp·h3"},
+		{"xhttp", map[string]any{"plain": true}, "xhttp·plain"},
+		{"webrtc", nil, "webrtc"},
+		{"webrtc", map[string]any{"relays": []any{map[string]any{"own": true}}}, "webrtc·relay"},
+	} {
+		if got := kindOf(steadyChain(t, tc.kind, "203.0.113.7:443", tc.more)); got != tc.want {
+			t.Errorf("%s %v is of kind %q, not %q", tc.kind, tc.more, got, tc.want)
+		}
+	}
+}
+
+// A kind of way rests at an address when one of its ways is lost young
+// twice in a row, or two of its forms once each within two minutes; every
+// form of it there rests, no other kind, and not the address while another
+// kind held there. Losses that do not count, a way that lived long, and a
+// way that held, break nothing.
+func TestKindsThatDoNotHold(t *testing.T) {
 	ip := netip.MustParseAddr("57.128.222.30")
 	chains := []config.Chain{
-		steadyChain(t, "reality", "pl.example.org:8443", nil),                                   // 0
-		steadyChain(t, "xhttp", "pl.example.org:2053", nil),                                     // 1
-		steadyChain(t, "quic", "57.128.222.30:443", nil),                                        // 2
-		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org"}), // 3
-		steadyChain(t, "tls", "pl.example.org:443", nil),                                        // 4
-		steadyChain(t, "tls", "pl.example.org:443", map[string]any{"fragment": true}),           // 5
+		steadyChain(t, "tls", "pl.example.org:443", nil),                                        // 0
+		steadyChain(t, "tls", "pl.example.org:443", map[string]any{"fragment": true}),           // 1
+		steadyChain(t, "webrtc", "pl.example.org:443", nil),                                     // 2
+		steadyChain(t, "reality", "pl.example.org:8443", nil),                                   // 3
+		steadyChain(t, "quic", "57.128.222.30:443", nil),                                        // 4
+		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org"}), // 5
 	}
 	var st steady
 	now := time.Now()
-	const net = "mobile 432-11"
-	lost := func(c config.Chain, at time.Time, lived time.Duration) (rested, bool) {
-		return st.news(net, c, transport.WayNews{Lost: true, Addr: ip, Lived: lived, Err: errors.New("silent")}, at)
+	const net = "fixed 58224"
+	lost := func(c config.Chain, at time.Time, lived time.Duration, counted bool) (rested, bool) {
+		return st.news(net, c, transport.WayNews{Lost: true, Addr: ip, Lived: lived, Counted: counted, Err: errors.New("silent")}, at)
 	}
 	// Made: the host is learned to be the address.
-	st.news(net, chains[0], transport.WayNews{Addr: ip}, now)
-	if st.key(chains[1]) != ip.String() || st.key(chains[2]) != ip.String() || st.key(chains[3]) != "cdn.example.org" {
-		t.Fatalf("keys: %q %q %q", st.key(chains[1]), st.key(chains[2]), st.key(chains[3]))
+	st.news(net, chains[2], transport.WayNews{Addr: ip}, now)
+	if st.key(chains[0]) != ip.String() || st.key(chains[4]) != ip.String() || st.key(chains[5]) != "cdn.example.org" {
+		t.Fatalf("keys: %q %q %q", st.key(chains[0]), st.key(chains[4]), st.key(chains[5]))
 	}
-	// A way that lived long does not count.
-	if _, ok := lost(chains[0], now, time.Minute); ok || st.shaky(net, chains[0], now) {
-		t.Fatal("a way that held counted")
+	// Lost while the line may have been stalling: nothing.
+	if _, ok := lost(chains[0], now, time.Second, false); ok || st.shaky(net, chains[0], now) {
+		t.Fatal("a loss that does not count counted")
 	}
-	// Two lanes lost together: one incident.
-	if _, ok := lost(chains[0], now, 4*time.Second); ok {
-		t.Fatal("rested after one incident")
+	// Lost young once (its lanes together, one incident): shaky, not
+	// resting.
+	if _, ok := lost(chains[0], now, time.Second, true); ok {
+		t.Fatal("a kind rested after one way lost young")
 	}
-	if _, ok := lost(chains[0], now.Add(time.Second), 4*time.Second); ok {
-		t.Fatal("rested after one incident, its lanes lost together")
+	if _, ok := lost(chains[0], now.Add(time.Second), time.Second, true); ok {
+		t.Fatal("a kind rested after one way's lanes were lost together")
 	}
-	if !st.shaky(net, chains[0], now) || st.resting(net, chains[0], now) {
+	if !st.shaky(net, chains[0], now) || st.kindRests(net, chains[0], now) {
 		t.Fatal("after one incident: shaky, not resting")
 	}
-	// Another kind to the same address, seconds later: the address rests.
-	r, ok := lost(chains[1], now.Add(6*time.Second), 3*time.Second)
-	if !ok || r.key != ip.String() || r.for_ != restFirst {
+	// A way of the chain lost after it lived long breaks the row.
+	lost(chains[0], now.Add(10*time.Second), time.Minute, true)
+	if _, ok := lost(chains[0], now.Add(20*time.Second), time.Second, true); ok {
+		t.Fatal("rested though a way of the chain lived long between")
+	}
+	// Twice in a row: tls rests at the address, in every form, and
+	// nothing else; the address does not, WebRTC holding there.
+	st.news(net, chains[2], transport.WayNews{Held: true, Addr: ip}, now.Add(25*time.Second))
+	r, ok := lost(chains[0], now.Add(30*time.Second), 2*time.Second, true)
+	if !ok || r.kind != "tls" || r.key != ip.String() || r.for_ != restFirst || r.addr {
 		t.Fatalf("rested: %+v %v", r, ok)
 	}
-	later := now.Add(7 * time.Second)
-	for _, i := range []int{0, 1, 2, 4, 5} {
-		if !st.resting(net, chains[i], later) {
-			t.Errorf("chain %d does not rest", i)
+	later := now.Add(31 * time.Second)
+	if !st.kindRests(net, chains[0], later) || !st.kindRests(net, chains[1], later) {
+		t.Error("a form of the kind that rests does not rest")
+	}
+	for _, i := range []int{2, 3, 4, 5} {
+		if st.kindRests(net, chains[i], later) || st.addrRests(net, chains[i], later) {
+			t.Errorf("chain %d rests", i)
 		}
 	}
-	if st.resting(net, chains[3], later) || st.resting("wifi 192.168.1.0", chains[0], later) {
-		t.Error("another address, or another network, rests")
+	if !st.leave(net, chains[0], later) || st.leave(net, chains[2], later) {
+		t.Error("the session is to leave the kind that rests, and only it")
 	}
-	if !st.leave(net, chains[0], later) {
-		t.Error("the session stays on a chain whose ways do not hold")
+	if !st.kindHeld(net, chains[2], later) || st.kindHeld(net, chains[3], later) || !st.youngHere(net, chains[1]) || st.youngHere(net, chains[2]) {
+		t.Error("what held, and what was lost young, here")
 	}
-	if st.leave(net, chains[4], later) {
-		t.Error("a chain not lost young is to be left")
+	// Two forms of another kind, once each: it rests too; and with two
+	// kinds resting, the address does not, WebRTC having held there.
+	lost(chains[3], later, time.Second, true)
+	if r, ok := lost(chains[4], later.Add(5*time.Second), time.Second, true); ok {
+		t.Fatalf("one way of quic rested it: %+v", r)
 	}
-	// Moved to: the other address, then one of each kind not lost
-	// young to the rested one, in the profile's order.
-	if got := st.moveOrder(net, chains, 0, later); !slices.Equal(got, []int{3, 2, 4}) {
-		t.Errorf("moved to, in order: %v", got)
+	q := steadyChain(t, "quic", "57.128.222.30:443", map[string]any{"ports": "443-450"})
+	if r, ok := lost(q, later.Add(10*time.Second), time.Second, true); !ok || r.kind != "quic" || r.addr {
+		t.Fatalf("two forms of quic lost young: %+v %v", r, ok)
 	}
-	first, rest := st.split(net, chains, []int{0, 1, 2, 3, 4, 5}, later)
-	if !slices.Equal(first, []int{3}) || !slices.Equal(rest, []int{0, 1, 2, 4, 5}) {
-		t.Errorf("tried first %v, then %v", first, rest)
+	// On a network where nothing held at the address, two kinds resting
+	// rest the address.
+	const other = "mobile 432-11"
+	for _, c := range []config.Chain{chains[0], chains[0], chains[3], chains[3]} {
+		now = now.Add(10 * time.Second)
+		r, ok = st.news(other, c, transport.WayNews{Lost: true, Addr: ip, Lived: time.Second, Counted: true}, now)
 	}
-	// It rests for its time, twice as long the next time.
-	if st.resting(net, chains[0], later.Add(restFirst)) {
-		t.Error("still resting after its time")
+	if !ok || !r.addr || !st.addrRests(other, chains[2], now) {
+		t.Errorf("two kinds resting where nothing held: the address does not rest: %+v %v", r, ok)
 	}
-	back := later.Add(restFirst + steadyWindow)
-	lost(chains[4], back, time.Second)
-	r, ok = lost(chains[4], back.Add(10*time.Second), time.Second)
-	if !ok || r.for_ != 2*restFirst {
+	// Each rest twice as long as the one before.
+	back := later.Add(restFirst + time.Minute)
+	if st.kindRests(net, chains[0], back) {
+		t.Fatal("still resting after its time")
+	}
+	lost(chains[1], back, time.Second, true)
+	if r, ok := lost(chains[1], back.Add(10*time.Second), time.Second, true); !ok || r.for_ != 2*restFirst {
 		t.Errorf("rested again: %+v %v", r, ok)
 	}
 }
 
 // A network where ways keep being lost, whatever their address and kind,
-// is unsteady after three losses of ways that lived less than five
+// is unsteady after three counted losses of ways that lived less than five
 // minutes within ten (lanes lost together being one), and is again calm
-// ten minutes after the last; ways that lived longer, or another
-// network's, do not count.
+// ten minutes after the last; ways that lived longer, losses that do not
+// count, or another network's, do not count.
 func TestUnsteadyNetwork(t *testing.T) {
 	var st steady
 	now := time.Now()
 	c := steadyChain(t, "tls", "203.0.113.7:443", nil)
-	lost := func(network string, at time.Time, lived time.Duration) {
-		st.news(network, c, transport.WayNews{Lost: true, Lived: lived, Err: errors.New("silent")}, at)
+	lost := func(network string, at time.Time, lived time.Duration, counted bool) {
+		st.news(network, c, transport.WayNews{Lost: true, Lived: lived, Counted: counted, Err: errors.New("silent")}, at)
 	}
-	lost("wifi", now, 40*time.Second)
-	lost("wifi", now.Add(time.Second), 40*time.Second) // its other lane
-	lost("wifi", now.Add(time.Minute), 3*time.Minute)
-	lost("wifi", now.Add(2*time.Minute), 30*time.Minute) // lived long: not counted
-	lost("other", now.Add(2*time.Minute), time.Second)
+	lost("wifi", now, 40*time.Second, true)
+	lost("wifi", now.Add(time.Second), 40*time.Second, true) // its other lane
+	lost("wifi", now.Add(time.Minute), 3*time.Minute, true)
+	lost("wifi", now.Add(90*time.Second), 3*time.Minute, false) // the line stalled: not counted
+	lost("wifi", now.Add(2*time.Minute), 30*time.Minute, true)  // lived long: not counted
+	lost("other", now.Add(2*time.Minute), time.Second, true)
 	if st.unsteady("wifi", now.Add(2*time.Minute)) {
 		t.Fatal("unsteady after two losses")
 	}
-	lost("wifi", now.Add(3*time.Minute), 2*time.Minute)
+	lost("wifi", now.Add(3*time.Minute), 2*time.Minute, true)
 	if !st.unsteady("wifi", now.Add(3*time.Minute)) {
 		t.Fatal("not unsteady after three")
 	}
@@ -143,7 +189,7 @@ func TestUnsteadyNetwork(t *testing.T) {
 		t.Error("another network unsteady")
 	}
 	// One more loss while unsteady keeps it so ten minutes from then.
-	lost("wifi", now.Add(10*time.Minute), time.Minute)
+	lost("wifi", now.Add(10*time.Minute), time.Minute, true)
 	if !st.unsteady("wifi", now.Add(19*time.Minute)) {
 		t.Error("calm too soon")
 	}

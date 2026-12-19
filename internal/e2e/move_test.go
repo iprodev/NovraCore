@@ -253,10 +253,11 @@ func (b *moveBench) echoThrough(t *testing.T, size int, pace time.Duration, duri
 	return time.Since(began)
 }
 
-// waitStatus waits for the engine's status to be as ok says.
-func waitStatus(t *testing.T, eng *engine.Engine, what string, ok func(engine.Status) bool) engine.Status {
+// waitStatus waits, for at most within, for the engine's status to be as
+// ok says.
+func waitStatus(t *testing.T, eng *engine.Engine, what string, within time.Duration, ok func(engine.Status) bool) engine.Status {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(within)
 	for {
 		st := eng.Status()
 		if ok(st) {
@@ -283,30 +284,30 @@ func TestAConnectionOutlivesItsWay(t *testing.T) {
 	}
 }
 
-// In standby, the server's other way is kept up beside the one chosen; when
-// the chosen way is shut mid-transfer, the other carries the connection at
-// once, and takes the chosen one's place.
+// In standby, the server's other way is kept up beside the one chosen,
+// once that held a minute; when the chosen way is shut mid-transfer, the
+// other carries the connection at once, and takes the chosen one's place.
 func TestStandbyTakesOver(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	b := newMoveBench(t, ctx, config.WaysSettings{})
-	waitStatus(t, b.eng, "the QUIC way beside", func(st engine.Status) bool {
+	waitStatus(t, b.eng, "the QUIC way beside", 90*time.Second, func(st engine.Status) bool {
 		return len(st.Extra) == 1 && st.Extra[0] == "relay > quic > direct"
 	})
 	took := b.echoThrough(t, 8<<20, 5*time.Millisecond, func() { b.way.setShut(true) })
 	t.Logf("the TLS way shut; the transfer ended %v later", took.Round(time.Millisecond))
-	waitStatus(t, b.eng, "the QUIC way in the TLS way's place", func(st engine.Status) bool {
+	waitStatus(t, b.eng, "the QUIC way in the TLS way's place", 20*time.Second, func(st engine.Status) bool {
 		return st.State == engine.StateConnected && st.Chain == "relay > quic > direct"
 	})
 }
 
 // Split, the session goes over three connections at once: the chosen way's
-// and two more of it, and carries what is sent.
+// and two more of it, once it held a minute, and carries what is sent.
 func TestSplitOverSeveralWays(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	b := newMoveBench(t, ctx, config.WaysSettings{Mode: config.WaysSplit, Most: 3})
-	waitStatus(t, b.eng, "two more TLS connections beside", func(st engine.Status) bool {
+	waitStatus(t, b.eng, "two more TLS connections beside", 90*time.Second, func(st engine.Status) bool {
 		return len(st.Extra) == 2 && st.Extra[0] == "relay > tls:whole > direct" && st.Extra[1] == "relay > tls:whole > direct"
 	})
 	b.echoThrough(t, 16<<20, 0, nil)

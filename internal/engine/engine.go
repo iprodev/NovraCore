@@ -45,6 +45,15 @@ const (
 	// path counts as lost: one lost packet is not a lost path.
 	recheckAfter = 3 * time.Second
 
+	// Where the check fails while a way of the session was heard within
+	// answeredWithin, the connection is kept, another way made beside it,
+	// and the check made again every checkAgain; it is given up only once
+	// no way answers, or the check has failed for stuckFor (the server
+	// itself may not reach the internet then).
+	answeredWithin = 25 * time.Second
+	checkAgain     = 15 * time.Second
+	stuckFor       = 2 * time.Minute
+
 	// A chain lost within shortLived of connecting is tried after the
 	// others for lastFor: a tunnel a censor lets come up and then stops,
 	// as WireGuard where it is filtered, would otherwise be tried first
@@ -191,8 +200,8 @@ type Status struct {
 	// were made, and others carry the session; "unsteady", they were and
 	// no other way carries it. "" while nothing is known amiss.
 	Steadiness string `json:"steadiness,omitempty"`
-	// Guarded: ways keep being lost on this network lately, so more ways
-	// are kept ready beside the one in use, and it is not changed for a
+	// Guarded: ways keep being lost on this network lately, so no new way
+	// is kept ready beside the one in use, and it is not changed for a
 	// faster one, until the network has been calm for ten minutes.
 	Guarded bool `json:"guarded,omitempty"`
 	// Refusal, when the engine failed because the server turned the
@@ -267,6 +276,12 @@ type Engine struct {
 	// forcedAt is when the session last had to leave a way (its way
 	// down, or not holding): a faster way is not looked for soon after.
 	forcedAt atomic.Int64
+	// stalledAt is when every way of the session was last silent
+	// together: the line stalled; a faster way is not looked for soon
+	// after, nor the other ways checked.
+	stalledAt atomic.Int64
+	// limit is the cap on new connections to each server (limit.go).
+	limit limiter
 	// saving: the device saves its battery or data (SetSaving).
 	saving atomic.Bool
 	// browserOff: the settings last given keep the ways off the device's
@@ -585,8 +600,13 @@ type session struct {
 	lost  map[int]time.Time
 	// network is the network the chain in use was built on.
 	network string
-	// waysPoke wakes keepWays: a way's address came to rest.
+	// waysPoke wakes keepWays: a kind of way came to rest, or a way is
+	// wanted (needWay).
 	waysPoke chan struct{}
+	// needWay asks keepWays for another way beside the chosen one at
+	// once: the check of the connection got no answer while its ways
+	// answer.
+	needWay atomic.Bool
 
 	listener net.Listener
 	// httpListener is the HTTP proxy's, if there is one.
@@ -1094,7 +1114,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: s.settings.Ways.Kind() == config.WaysSplit, Renew: renewalOf(s.settings.Ways), Lanes: s.settings.Ways.LaneCount(), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}
+	split := s.settings.Ways.Kind() == config.WaysSplit
 	holds := make([][]string, len(s.profile.Chains))
 	for i, c := range s.profile.Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
@@ -1107,6 +1127,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	defer stopAhead()
 	var done tried
 	try := func(ctx context.Context, i int) (*chain.Chain, error) {
+		// Its first connection waits for the cap, not counted in the
+		// time it may take, nor as a failure where another connects
+		// meanwhile.
+		if err := e.waitCap(ctx, s.profile.Chains[i]); err != nil {
+			return nil, err
+		}
+		if e.steady.kindRests(network, s.profile.Chains[i], time.Now()) {
+			e.steady.triedResting(network, s.profile.Chains[i], time.Now())
+		}
 		e.log.Debug("trying a chain", "chain", i)
 		start := time.Now()
 		steps := phase.New()
@@ -1124,9 +1153,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		var ch *chain.Chain
 		if err == nil {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			cenv := env
-			cenv.Ways = e.wayNews(s, s.profile.Chains[i])
-			ch, err = chain.Build(bctx, e.cfg.Registry, cenv, c)
+			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, s.profile.Chains[i], split, true), c)
 			cancel()
 			if err == nil {
 				steps.Mark(phase.Up)
@@ -1186,7 +1213,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
-		first, later := e.steady.split(network, s.profile.Chains, tries, time.Now())
+		first, later := e.split(network, s.profile.Chains, tries, time.Now())
 		if len(first) == 0 {
 			first, later = later, nil
 		}
@@ -1460,7 +1487,13 @@ func (e *Engine) monitorFor(s *session) {
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
-		err := e.monitor(ctx, ch, targets, interval)
+		err := e.monitor(ctx, ch, targets, interval, func() {
+			s.needWay.Store(true)
+			select {
+			case s.waysPoke <- struct{}{}:
+			default:
+			}
+		})
 		if err == nil {
 			return
 		}
@@ -1531,13 +1564,17 @@ func (e *Engine) accountTimeout() time.Duration { return accountTimeout }
 // chain no longer carries traffic. Every stream that opens through the
 // tunnel, and every byte that comes through it, is news of it, so the
 // tunnel is only asked when there has been no news for interval, or bad
-// news several times running.
-func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration) error {
-	return e.watch(ctx, e.out, ch, targets, interval)
+// news several times running. Where the asking fails while a way of the
+// chain's session still answers, slow as it may be, the chain is kept and
+// need is called, for another way beside it; it is given up only once no
+// way answers, or the asking has failed for stuckFor.
+func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration, need func()) error {
+	return e.watch(ctx, e.out, ch, targets, interval, need)
 }
 
-// watch is monitor for the chain an outbound dials through.
-func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration) error {
+// watch is monitor for the chain an outbound dials through; need may be
+// nil.
+func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration, need func()) error {
 	tick := time.NewTicker(max(interval/4, 10*time.Millisecond))
 	defer tick.Stop()
 	// A stage whose way was lost and did not come back at once says so,
@@ -1560,6 +1597,9 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 		}
 	}
 	seen := out.received.Load()
+	// failing is since when the asking has failed while the ways answer,
+	// and again when it is asked next meanwhile.
+	var failing, again time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -1572,8 +1612,12 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 			if n := out.received.Load(); n != seen {
 				seen = n
 				out.good()
+				if !failing.IsZero() {
+					e.log.Info("the connection carries again")
+					failing = time.Time{}
+				}
 			}
-			if out.since() < interval {
+			if !failing.IsZero() && time.Now().Before(again) || failing.IsZero() && out.since() < interval {
 				continue
 			}
 		}
@@ -1591,7 +1635,26 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 			return nil
 		}
 		if err != nil {
+			heard := heardOf(ch)
+			if !heard.IsZero() && time.Since(heard) < answeredWithin && (failing.IsZero() || time.Since(failing) < stuckFor) {
+				if failing.IsZero() {
+					failing = time.Now()
+					e.log.Info("the check of the connection got no answer, but its ways answer: the connection is kept, and another way is made beside it", "err", err)
+					if need != nil {
+						need()
+					}
+				}
+				again = time.Now().Add(checkAgain)
+				continue
+			}
+			if !failing.IsZero() && !heard.IsZero() && time.Since(heard) < answeredWithin {
+				e.log.Warn("the check of the connection has had no answer for a while, though its ways answer: connecting again", "for", time.Since(failing).Round(time.Second).String())
+			}
 			return err
+		}
+		if !failing.IsZero() {
+			e.log.Info("the check of the connection is answered again")
+			failing = time.Time{}
 		}
 		out.good()
 	}

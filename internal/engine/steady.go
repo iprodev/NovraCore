@@ -13,33 +13,48 @@ import (
 )
 
 // Ways that hold. A network may let a way to a server be made and then,
-// seconds later, stop carrying it: the way is made again at once, and lost
-// again, and the tunnel is up and carries nothing. Where it is the
-// server's address the network does that to, every way to that address
-// fares the same, whatever it speaks.
+// seconds later, stop carrying it. Where it does, it does so to a kind of
+// way, not to the server's address: on one line, ways through a CDN, over
+// XHTTP and over REALITY went silent a second after they were made, while
+// WebRTC, QUIC that begins as STUN, and SSH held to the same address for
+// many minutes. And a line that stalls for a few seconds, every way of it
+// slow or silent together, has not stopped a way: only a way lost while
+// another of its session answered as ways do, or one broken rather than
+// silent, counts (transport.WayNews.Counted), and one the engine found
+// stopped by making a way of another kind beside it (ways.go).
 //
-// So the engine notes, for each network, the ways lost young
-// (transport.YoungFor): by the address they reached, and by chain. Losses
-// within youngIncident of each other are one incident (a session's lanes
-// are lost together). An address with restAfter incidents within
-// steadyWindow rests on that network: ways to other addresses are taken
-// first (another kind of way to it next, a way over DNS last), and the
-// session moves to one of them while connected, nothing open through the
-// tunnel lost. It rests for restFirst, twice as long each time after, to
-// restMax. A chain with an incident within steadyWindow is shaky: it is
-// not kept beside the one in use, nor moved to.
+// So the engine notes, for each network, how each kind of way fared at
+// each address (a pair: steady.key and kindOf): when a way of it held (was
+// up and answering for heldAfter), and when one was lost young
+// (transport.YoungFor). A kind rests at an address when one of its ways
+// was lost young twice in a row, or two of its forms once each within
+// steadyWindow: every form of it there rests together, for restFirst,
+// twice as long each time after, to restMax; while it rests it is tried
+// at most once, in its best form, and only once the others failed. An
+// address rests as a whole only when two kinds or more rest at it and none
+// held there within addrHeldWithin: then the kinds of way to it that did
+// not hold on the network wait behind the ways over DNS when connecting,
+// and are tried one at a time to leave DNS.
 const (
-	youngIncident = 3 * time.Second
-	steadyWindow  = 2 * time.Minute
-	restAfter     = 2
-	restFirst     = 10 * time.Minute
-	restMax       = 2 * time.Hour
+	youngIncident  = 3 * time.Second
+	steadyWindow   = 2 * time.Minute
+	restFirst      = 10 * time.Minute
+	restMax        = 2 * time.Hour
+	addrHeldWithin = 30 * time.Minute
+	// heldWithin: a kind of way that held on a network within it is one
+	// that holds there.
+	heldWithin = 3 * time.Hour
 )
 
+// heldAfter is how long a way is up and answering to count as one that
+// held (transport.Env.HeldAfter): the chosen way's further connections,
+// and a way kept ready beside it, wait for it too.
+var heldAfter = time.Minute
+
 // A network is unsteady while ways keep being lost there, whatever
-// address and kind: unsteadyLosses losses of ways that lived less than
-// unsteadyLived, within unsteadyWithin. Then more ways are kept ready beside
-// the one in use (ways.go), and none is changed for a faster one
+// address and kind: unsteadyLosses counted losses of ways that lived less
+// than unsteadyLived, within unsteadyWithin. Then no new way is kept ready
+// beside the one in use (ways.go), and none is changed for a faster one
 // (best.go), until it has been calm for calmFor.
 const (
 	unsteadyLosses = 3
@@ -50,8 +65,8 @@ const (
 
 // What the engine says of the ways in use (Status.Steadiness).
 const (
-	// SteadyMoved: the ways to an address of the server do not hold on
-	// this network; a way to another carries the session.
+	// SteadyMoved: a kind of way, or every way to an address of the
+	// server, does not hold on this network; another carries the session.
 	SteadyMoved = "moved"
 	// SteadyNot: the ways do not hold, and no other way carries the
 	// session.
@@ -67,43 +82,60 @@ type steady struct {
 }
 
 type netSteady struct {
-	addrs  map[string]*held // by address (steady.key)
-	chains map[string]*held // by chain digest
-	kinds  map[string]*held // by kind of way, of each address: key + " " + kind
-	// losses are when ways that lived less than unsteadyLived were lost
-	// (one for losses within youngIncident), within unsteadyWithin; and
-	// guarded, until when the network is unsteady.
+	pairs  map[string]*pairAt  // by pair: key + " " + kind
+	chains map[string]*chainAt // by chain digest
+	addrs  map[string]*addrAt  // by key
+	// losses are when counted ways that lived less than unsteadyLived
+	// were lost (one for losses within youngIncident), within
+	// unsteadyWithin; and guarded, until when the network is unsteady.
 	losses  []time.Time
 	guarded time.Time
 }
 
-// held is how ways to one place fared.
-type held struct {
-	young []time.Time // incidents of ways lost young, within steadyWindow
-	until time.Time   // resting until
-	rests int         // how often it rested
+// pairAt is how a kind of way fared at an address.
+type pairAt struct {
+	young []youngLoss // lost young, within steadyWindow
+	tried time.Time   // when a way of it was last made, or tried
+	held  time.Time   // when one last held
+	// lastYoung is when one was last lost young.
+	lastYoung time.Time
+	until     time.Time // resting until
+	rests     int       // how often it rested
+	// triedResting is when it was tried while it rested: once a rest.
+	triedResting time.Time
 }
 
-// incident notes a way lost young at now; it reports whether that was a
-// new incident.
-func (h *held) incident(now time.Time) bool {
-	h.young = slices.DeleteFunc(h.young, func(t time.Time) bool { return now.Sub(t) >= steadyWindow })
-	if n := len(h.young); n > 0 && now.Sub(h.young[n-1]) < youngIncident {
-		return false
-	}
-	h.young = append(h.young, now)
-	return true
+type youngLoss struct {
+	at    time.Time
+	chain string
 }
 
-// recent is how many incidents there were within steadyWindow.
-func (h *held) recent(now time.Time) int {
-	n := 0
-	for _, t := range h.young {
-		if now.Sub(t) < steadyWindow {
-			n++
-		}
+// chainAt is how a chain fared.
+type chainAt struct {
+	inRow int       // its ways lost young in a row
+	last  time.Time // the last of them
+	held  time.Time // when one of its ways last held
+}
+
+// addrAt is an address that rests as a whole.
+type addrAt struct {
+	until time.Time
+	rests int
+}
+
+// kindOf is the kind of way c is: its session stage's type, and where its
+// form is another protocol on the wire, the form too: QUIC that begins as
+// STUN or as DNS, XHTTP over HTTP/3 or without TLS, WebRTC through relays.
+// The forms of TLS (whole, in pieces, the name in pieces) are one kind.
+func kindOf(c config.Chain) string {
+	if c.Session == nil {
+		return c.Stages()
 	}
-	return n
+	switch f := c.Session.Form(); f {
+	case config.FormSTUN, config.FormDNS, config.FormH3, config.FormPlain, config.FormRelay:
+		return c.Session.Type + "·" + f
+	}
+	return c.Session.Type
 }
 
 func (st *steady) net(network string) *netSteady {
@@ -112,19 +144,28 @@ func (st *steady) net(network string) *netSteady {
 	}
 	n := st.nets[network]
 	if n == nil {
-		n = &netSteady{addrs: map[string]*held{}, chains: map[string]*held{}, kinds: map[string]*held{}}
+		n = &netSteady{pairs: map[string]*pairAt{}, chains: map[string]*chainAt{}, addrs: map[string]*addrAt{}}
 		st.nets[network] = n
 	}
 	return n
 }
 
-func heldOf(m map[string]*held, k string) *held {
-	h := m[k]
-	if h == nil {
-		h = &held{}
-		m[k] = h
+func (n *netSteady) pair(k string) *pairAt {
+	p := n.pairs[k]
+	if p == nil {
+		p = &pairAt{}
+		n.pairs[k] = p
 	}
-	return h
+	return p
+}
+
+func (n *netSteady) chain(d string) *chainAt {
+	c := n.chains[d]
+	if c == nil {
+		c = &chainAt{}
+		n.chains[d] = c
+	}
+	return c
 }
 
 // keyLocked is where chain c goes, to tell ways to the same place: the
@@ -155,24 +196,28 @@ func (st *steady) key(c config.Chain) string {
 	return st.keyLocked(c)
 }
 
-// kindOf is the kind of way c is (its session stage's type).
-func kindOf(c config.Chain) string {
-	if c.Session != nil {
-		return c.Session.Type
+// pairOf is c's kind of way at its address, "" for a way over DNS or one
+// that names no server. Under st.mu.
+func (st *steady) pairOf(c config.Chain) string {
+	k := st.keyLocked(c)
+	if k == "" {
+		return ""
 	}
-	return c.Stages()
+	return k + " " + kindOf(c)
 }
 
-// rested is what news of a way made of an address.
+// rested is what news of a way made of a kind at an address.
 type rested struct {
-	key   string
-	until time.Time
-	for_  time.Duration
+	key, kind string
+	until     time.Time
+	for_      time.Duration
+	// addr: the address rests as a whole too.
+	addr bool
 }
 
 // news takes what the stage of chain c tells of one of its ways on
-// network, at now. It returns the address that came to rest by it, if
-// one did.
+// network, at now. It returns the kind that came to rest by it, if one
+// did.
 func (st *steady) news(network string, c config.Chain, n transport.WayNews, now time.Time) (rested, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -188,12 +233,6 @@ func (st *steady) news(network string, c config.Chain, n transport.WayNews, now 
 		}
 		st.learned[host] = n.Addr.Unmap()
 	}
-	if n.Lost && n.Lived < unsteadyLived {
-		st.lossLocked(network, now)
-	}
-	if !n.Lost || n.Lived >= transport.YoungFor {
-		return rested{}, false
-	}
 	key := st.keyLocked(c)
 	if n.Addr.IsValid() {
 		key = n.Addr.Unmap().String()
@@ -202,17 +241,97 @@ func (st *steady) news(network string, c config.Chain, n transport.WayNews, now 
 		return rested{}, false
 	}
 	ns := st.net(network)
-	heldOf(ns.chains, c.Digest()).incident(now)
-	heldOf(ns.kinds, key+" "+kindOf(c)).incident(now)
-	h := heldOf(ns.addrs, key)
-	if !h.incident(now) || h.recent(now) < restAfter || now.Before(h.until) {
+	p := ns.pair(key + " " + kindOf(c))
+	ch := ns.chain(c.Digest())
+	switch {
+	case n.Held:
+		p.held, ch.held, ch.inRow = now, now, 0
+		return rested{}, false
+	case !n.Lost:
+		p.tried = now
 		return rested{}, false
 	}
-	d := min(restFirst<<min(h.rests, 8), restMax)
-	h.rests++
-	h.until = now.Add(d)
-	h.young = nil
-	return rested{key: key, until: h.until, for_: d}, true
+	if !n.Counted {
+		// Lost while the line may have been stalling: it tells nothing
+		// of the way.
+		return rested{}, false
+	}
+	if n.Lived < unsteadyLived {
+		st.lossLocked(ns, now)
+	}
+	if n.Lived >= transport.YoungFor {
+		ch.inRow = 0
+		return rested{}, false
+	}
+	return st.youngLocked(ns, key, kindOf(c), c.Digest(), now)
+}
+
+// youngLocked counts a way of chain digest, of kind at key, lost young on
+// ns at now: losses within youngIncident of the chain's last are one (a
+// session's lanes are lost together). Under st.mu.
+func (st *steady) youngLocked(ns *netSteady, key, kind, digest string, now time.Time) (rested, bool) {
+	ch := ns.chain(digest)
+	if !ch.last.IsZero() && now.Sub(ch.last) < youngIncident {
+		return rested{}, false
+	}
+	ch.last = now
+	ch.inRow++
+	p := ns.pair(key + " " + kind)
+	p.lastYoung = now
+	p.young = slices.DeleteFunc(p.young, func(y youngLoss) bool { return now.Sub(y.at) >= steadyWindow })
+	p.young = append(p.young, youngLoss{now, digest})
+	forms := map[string]bool{}
+	for _, y := range p.young {
+		forms[y.chain] = true
+	}
+	if now.Before(p.until) || (ch.inRow < 2 && len(forms) < 2) {
+		return rested{}, false
+	}
+	d := min(restFirst<<min(p.rests, 8), restMax)
+	p.rests++
+	p.until, p.young, p.triedResting = now.Add(d), nil, time.Time{}
+	r := rested{key: key, kind: kind, until: p.until, for_: d}
+	// The address rests as a whole once two kinds or more rest at it and
+	// none held there lately.
+	resting, held := 0, false
+	for k, q := range ns.pairs {
+		if keyOfPair(k) != key {
+			continue
+		}
+		if now.Before(q.until) {
+			resting++
+		}
+		if !q.held.IsZero() && now.Sub(q.held) < addrHeldWithin {
+			held = true
+		}
+	}
+	if a := ns.addrs[key]; resting >= 2 && !held && (a == nil || !now.Before(a.until)) {
+		if a == nil {
+			a = &addrAt{}
+			ns.addrs[key] = a
+		}
+		a.until = now.Add(min(restFirst<<min(a.rests, 8), restMax))
+		a.rests++
+		r.addr = true
+	}
+	return r, true
+}
+
+// keyOfPair is the address of a pair.
+func keyOfPair(pair string) string {
+	for i := len(pair) - 1; i >= 0; i-- {
+		if pair[i] == ' ' {
+			return pair[:i]
+		}
+	}
+	return pair
+}
+
+// cut counts chain c's own way, own, as stopped on network: it went silent
+// while a way of another kind, made beside it, answered (ways.go).
+func (st *steady) cut(network string, c config.Chain, own transport.OwnWay, now time.Time) (rested, bool) {
+	lived := max(own.Heard.Sub(own.Made), 0)
+	return st.news(network, c, transport.WayNews{Lost: true, Addr: own.Addr, Lived: lived, Counted: true}, now)
 }
 
 // lost notes that the session had to leave the way in use on network (it
@@ -220,13 +339,12 @@ func (st *steady) news(network string, c config.Chain, n transport.WayNews, now 
 func (st *steady) lost(network string, now time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.lossLocked(network, now)
+	st.lossLocked(st.net(network), now)
 }
 
-// lossLocked counts a loss on network (losses within youngIncident are
-// one). Under st.mu.
-func (st *steady) lossLocked(network string, now time.Time) {
-	ns := st.net(network)
+// lossLocked counts a loss on ns (losses within youngIncident are one).
+// Under st.mu.
+func (st *steady) lossLocked(ns *netSteady, now time.Time) {
 	ns.losses = slices.DeleteFunc(ns.losses, func(t time.Time) bool { return now.Sub(t) >= unsteadyWithin })
 	if k := len(ns.losses); k > 0 && now.Sub(ns.losses[k-1]) < youngIncident {
 		return
@@ -247,31 +365,89 @@ func (st *steady) unsteady(network string, now time.Time) bool {
 	return false
 }
 
-// resting reports whether the address of chain c rests on network.
-func (st *steady) resting(network string, c config.Chain, now time.Time) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.restingLocked(network, st.keyLocked(c), now)
+// pairAtLocked is how c's kind fared at its address on network: nil where
+// nothing is known. Under st.mu.
+func (st *steady) pairAtLocked(network string, c config.Chain) *pairAt {
+	ns, ok := st.nets[network]
+	if !ok {
+		return nil
+	}
+	pair := st.pairOf(c)
+	if pair == "" {
+		return nil
+	}
+	return ns.pairs[pair]
 }
 
-func (st *steady) restingLocked(network, key string, now time.Time) bool {
-	if key == "" {
-		return false
-	}
+// kindRests reports whether c's kind of way rests at its address on
+// network.
+func (st *steady) kindRests(network string, c config.Chain, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && now.Before(p.until)
+}
+
+// addrRests reports whether c's address rests as a whole on network.
+func (st *steady) addrRests(network string, c config.Chain, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	ns, ok := st.nets[network]
 	if !ok {
 		return false
 	}
-	h, ok := ns.addrs[key]
-	return ok && now.Before(h.until)
+	a, ok := ns.addrs[st.keyLocked(c)]
+	return ok && now.Before(a.until)
 }
 
-// rests reports whether any of chains' addresses rests on network.
-func (st *steady) rests(network string, chains []config.Chain, now time.Time) bool {
+// kindHeld reports whether a way of c's kind, at any address, held on
+// network within heldWithin.
+func (st *steady) kindHeld(network string, c config.Chain, now time.Time) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	ns, ok := st.nets[network]
+	if !ok {
+		return false
+	}
+	kind := kindOf(c)
+	for k, p := range ns.pairs {
+		if !p.held.IsZero() && now.Sub(p.held) < heldWithin && k[len(keyOfPair(k))+1:] == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// tried reports whether a way of c's kind was made, held or lost at c's
+// address on network.
+func (st *steady) tried(network string, c config.Chain) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && (!p.tried.IsZero() || !p.held.IsZero() || !p.lastYoung.IsZero())
+}
+
+// youngHere reports whether a way of c's kind at c's address was lost
+// young on network and none held there since.
+func (st *steady) youngHere(network string, c config.Chain) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && !p.lastYoung.IsZero() && p.held.Before(p.lastYoung)
+}
+
+// restsFor reports whether c is not to be tried on network but once the
+// others failed: its kind rests at its address, or its address rests and
+// its kind did not hold on the network.
+func (st *steady) restsFor(network string, c config.Chain, now time.Time) bool {
+	return st.kindRests(network, c, now) || st.addrRests(network, c, now) && !st.kindHeld(network, c, now)
+}
+
+// rests reports whether any of chains' kinds, or addresses, rest on
+// network.
+func (st *steady) rests(network string, chains []config.Chain, now time.Time) bool {
 	for _, c := range chains {
-		if st.restingLocked(network, st.keyLocked(c), now) {
+		if st.kindRests(network, c, now) || st.addrRests(network, c, now) {
 			return true
 		}
 	}
@@ -279,7 +455,7 @@ func (st *steady) rests(network string, chains []config.Chain, now time.Time) bo
 }
 
 // shaky reports whether chain c had a way lost young on network lately
-// (steadyWindow).
+// (steadyWindow), and none held since.
 func (st *steady) shaky(network string, c config.Chain, now time.Time) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -287,80 +463,37 @@ func (st *steady) shaky(network string, c config.Chain, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	h, ok := ns.chains[c.Digest()]
-	return ok && h.recent(now) > 0
-}
-
-// kindShaky reports whether a way of c's kind to c's address was lost
-// young on network lately.
-func (st *steady) kindShaky(network string, c config.Chain, now time.Time) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	ns, ok := st.nets[network]
-	if !ok {
-		return false
-	}
-	h, ok := ns.kinds[st.keyLocked(c)+" "+kindOf(c)]
-	return ok && h.recent(now) > 0
+	ch, ok := ns.chains[c.Digest()]
+	return ok && !ch.last.IsZero() && now.Sub(ch.last) < steadyWindow && ch.held.Before(ch.last)
 }
 
 // leave reports whether the session is to move off chain c on network:
-// its ways were lost young lately, and its address rests, or its own were
-// lost young again and again.
+// its ways were lost young lately, and its kind rests at its address, or
+// the address rests and the kind did not hold on the network.
 func (st *steady) leave(network string, c config.Chain, now time.Time) bool {
+	if !st.shaky(network, c, now) {
+		return false
+	}
+	return st.kindRests(network, c, now) || st.addrRests(network, c, now) && !st.kindHeld(network, c, now)
+}
+
+// triedResting marks c's kind at its address as tried while it rests, at
+// now: it is not tried again before its rest ends.
+func (st *steady) triedResting(network string, c config.Chain, now time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	ns, ok := st.nets[network]
-	if !ok {
-		return false
+	if p := st.pairAtLocked(network, c); p != nil && now.Before(p.until) {
+		p.triedResting = now
 	}
-	h, ok := ns.chains[c.Digest()]
-	if !ok || h.recent(now) == 0 {
-		return false
-	}
-	return h.recent(now) >= restAfter || st.restingLocked(network, st.keyLocked(c), now)
 }
 
-// split parts tries, chains of the profile in the order to try them, into
-// those to try first and those whose ways did not hold on network lately
-// (their address rests, or they are shaky), to try only once the others
-// failed.
-func (st *steady) split(network string, chains []config.Chain, tries []int, now time.Time) (first, later []int) {
-	for _, i := range tries {
-		if i < len(chains) && (st.resting(network, chains[i], now) || st.shaky(network, chains[i], now)) {
-			later = append(later, i)
-		} else {
-			first = append(first, i)
-		}
-	}
-	return first, later
-}
-
-// moveOrder is the order the chains of the profile to move the session
-// to, off chain from, are taken in, on network: ways to another address
-// whose ways hold; then, of the address that rests, one of each kind of
-// way not lost young there lately; then ways over DNS. Off chains, those
-// of another server, and shaky ones are left out.
-func (st *steady) moveOrder(network string, chains []config.Chain, from int, now time.Time) []int {
-	peer := chains[from].Peer()
-	fromKey := st.key(chains[from])
-	var other, kinds, dns []int
-	seen := map[string]bool{}
-	for i, c := range chains {
-		if i == from || c.Off || c.Peer() != peer || st.shaky(network, c, now) {
-			continue
-		}
-		switch key := st.key(c); {
-		case c.OverDNS():
-			dns = append(dns, i)
-		case key != fromKey && !st.resting(network, c, now):
-			other = append(other, i)
-		case !st.kindShaky(network, c, now) && !seen[key+" "+kindOf(c)]:
-			seen[key+" "+kindOf(c)] = true
-			kinds = append(kinds, i)
-		}
-	}
-	return append(append(other, kinds...), dns...)
+// mayTryResting reports whether c's kind at its address, which rests, may
+// be tried once more in this rest.
+func (st *steady) mayTryResting(network string, c config.Chain, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && now.Before(p.until) && p.triedResting.IsZero()
 }
 
 // netNow is the network the chain in use was built on, as the status has
@@ -382,8 +515,7 @@ func (e *Engine) setSteadiness(v string) {
 	}
 }
 
-// setGuarded says whether more ways are kept ready, the network being
-// unsteady (Status.Guarded).
+// setGuarded says whether the network is unsteady (Status.Guarded).
 func (e *Engine) setGuarded(v bool) {
 	e.mu.Lock()
 	changed := e.status.Guarded != v
@@ -398,16 +530,25 @@ func (e *Engine) setGuarded(v bool) {
 // (transport.Env.Ways).
 func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 	return func(n transport.WayNews) {
-		e.noteWay(e.netNow(), c, n, time.Now())
-		r, ok := e.steady.news(e.netNow(), c, n, time.Now())
+		now := time.Now()
+		e.noteWay(e.netNow(), c, n, now)
+		r, ok := e.steady.news(e.netNow(), c, n, now)
 		if !ok {
 			return
 		}
-		e.log.Info("the ways to an address of the server do not hold on this network: each was lost seconds after it was made; ways to other addresses are taken first",
-			"address", r.key, "for", r.for_.String())
+		e.saidRested(r)
 		select {
 		case s.waysPoke <- struct{}{}:
 		default:
 		}
+	}
+}
+
+// saidRested logs that a kind of way came to rest at an address.
+func (e *Engine) saidRested(r rested) {
+	e.log.Info("a kind of way does not hold at an address of the server on this network: its ways were lost seconds after they were made; it is tried after the others",
+		"kind", r.kind, "address", r.key, "for", r.for_.String())
+	if r.addr {
+		e.log.Info("no kind of way holds at the address on this network lately: the ways to it that did not hold here wait behind the others", "address", r.key)
 	}
 }

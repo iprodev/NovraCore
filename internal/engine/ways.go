@@ -23,13 +23,24 @@ import (
 // standby they keep their ways up and take the session's bytes the moment
 // the chosen way stops; split, the bytes go over all of them. When the
 // chosen chain's own way is down while another's carries the session,
-// that other takes its place. A way to another address than the chosen
-// one's is kept first: where a network stops the ways to an address, it
-// stops them all. A way over DNS is kept last: it is added after every
-// other, and when the chosen chain is over DNS, any other kept beside it
-// whose way is up takes its place at once. Ways that did not hold on the
-// network lately are not kept, and where the chosen one's do not, the
-// session moves (steady.go).
+// that other takes its place.
+//
+// A way is kept ready only once the chosen one has held a while
+// (readyAfter), with one connection, and of another kind than the chosen
+// one's where one held on the network, or was not tried there yet: where a
+// network stops a kind of way, it stops every way of it, and only so does
+// the engine learn which other kinds hold. Never a way of a kind that
+// rests, nor one over DNS; and none new while the network is unsteady
+// (steady.go). The chosen chain's further connections (settings.ways.lanes)
+// are opened once it has held as long. Where the chosen kind of way does
+// not hold, the session moves (steady.go, order.go).
+//
+// Where every way of the session goes silent together, a way may have been
+// stopped, or the line may be stalling, as some do for seconds every few
+// minutes. A way of another kind made beside them tells which (trial): if
+// it answers while they stay silent, they were stopped, and the session
+// moves to it at once; if it is not made either, the line stalls, nothing
+// is counted, and the ways are waited for.
 
 // How the ways are kept, and how soon things are done about them.
 var (
@@ -39,9 +50,16 @@ var (
 	extraRest    = 30 * time.Second // a way that could not be added is not tried again for this long, twice as long each time after
 	extraRestMax = 10 * time.Minute
 	moveBuild    = 15 * time.Second // the longest a way to move to may take to be built
-	// guardedExtras is how many ways are kept ready beside the one in
-	// use while the network is unsteady.
-	guardedExtras = 2
+	// readyAfter is how long the chosen chain carries the session before
+	// a way is kept ready beside it: between the two, at random.
+	readyAfter = [2]time.Duration{50 * time.Second, 70 * time.Second}
+	// Every way of the session silent trialAfter: a way of another kind
+	// is made beside them, within trialBuild; once it is, they have
+	// trialGrace to answer. After a trial, none for trialAgain.
+	trialAfter = 4 * time.Second
+	trialBuild = 10 * time.Second
+	trialGrace = time.Second
+	trialAgain = 20 * time.Second
 )
 
 // errNotShared is why a chain cannot carry the session of another.
@@ -54,24 +72,19 @@ type extra struct {
 	down  time.Time // when its way went down; zero while up
 }
 
-// keepWays keeps the other ways of the session for as long as the engine
-// is connected, and lets them go when it is not.
-// extraAfter is how long after the chain in use took over the ways kept
-// beside it are added: between the two, at random. A browser does not
-// open a second site's connections in the moment it opens the first.
-var extraAfter = [2]time.Duration{8 * time.Second, 16 * time.Second}
-
-func extraWait() time.Duration {
-	lo, hi := extraAfter[0], extraAfter[1]
+func readyWait() time.Duration {
+	lo, hi := readyAfter[0], readyAfter[1]
 	if hi <= lo {
 		return lo
 	}
 	return lo + time.Duration(rand.Int64N(int64(hi-lo)))
 }
 
+// keepWays keeps the other ways of the session for as long as the engine
+// is connected, and lets them go when it is not.
 func (e *Engine) keepWays(s *session) {
 	defer s.work.Done()
-	wait := extraWait()
+	wait := readyWait()
 	tick := time.NewTicker(waysEvery)
 	defer tick.Stop()
 	var (
@@ -84,6 +97,12 @@ func (e *Engine) keepWays(s *session) {
 		shown       []string
 		lastPromote time.Time
 		wasGuarded  bool
+		// laned is the chosen chain last given its further connections,
+		// lanesGiven whether one was; trialNot, when the next trial may
+		// be made.
+		laned      *chain.Chain
+		lanesGiven bool
+		trialNot   time.Time
 	)
 	rest := func(i int, now time.Time) {
 		resting[i] = now.Add(min(extraRest<<min(failed[i], 5), extraRestMax))
@@ -126,38 +145,54 @@ func (e *Engine) keepWays(s *session) {
 		}
 		ways := at.settings.Ways
 		want := ways.Count() - 1
-		peer := at.profile.Chains[at.index].Peer()
+		chosenChain := at.profile.Chains[at.index]
+		peer := chosenChain.Peer()
 		now := time.Now()
-		// Where ways keep being lost, two are kept ready beside the one in
-		// use (one of them taking over at once when it is lost), until the
-		// network is calm again; unless only one way is asked for.
-		guarded := e.steady.unsteady(network, now) && ways.Kind() != config.WaysOne
-		if guarded {
-			want = max(want, guardedExtras)
-		}
 		if peer == "" || !shares(chosen) {
 			want = 0
 		}
+		// Where ways keep being lost, no new way is kept ready until the
+		// network is calm again: each would be one more connection lost.
+		guarded := e.steady.unsteady(network, now)
 		if guarded != wasGuarded {
 			wasGuarded = guarded
 			e.setGuarded(guarded)
 			if guarded {
-				e.log.Info("ways keep being lost on this network: more ways are kept ready beside the one in use", "ready", want)
+				e.log.Info("ways keep being lost on this network: no new way is kept ready until it is calm")
 			} else {
-				e.log.Info("the network has been calm a while: as many ways as asked for are kept")
+				e.log.Info("the network has been calm a while: a way is kept ready again")
 			}
 		}
 
-		// The ways kept: those down too long, of another server, or more
-		// than wanted, go.
+		// The chosen chain's further connections, once its way held a
+		// while; at once for a chain that takes the place of one that had
+		// them, its streams on them waiting for a way.
+		if chosen != laned && (lanesGiven || heldNow(chosen, now)) {
+			laned = chosen
+			if n := ways.LaneCount(); n > 1 {
+				setLanes(chosen, n)
+				lanesGiven = true
+			}
+		}
+		// Every way of the session silent: the line may be stalling.
+		silence := silenceOf(chosen)
+		if silence >= time.Second {
+			e.stalledAt.Store(now.UnixNano())
+		}
+
+		// The ways kept: those down too long, of another server, of a
+		// kind that does not hold, or more than wanted, go; none for
+		// being silent while every way is.
 		for _, x := range slices.Clone(extras) {
 			switch {
 			case x.index >= len(at.profile.Chains) || at.profile.Chains[x.index].Peer() != peer:
 				letGo(x, "it reaches another server")
-			case e.steady.shaky(network, at.profile.Chains[x.index], now):
+			case e.steady.shaky(network, at.profile.Chains[x.index], now) || e.steady.kindRests(network, at.profile.Chains[x.index], now):
 				letGo(x, "its ways do not hold on this network")
 				resting[x.index] = now.Add(steadyWindow)
 			case standing(x.ch):
+				x.down = time.Time{}
+			case silence > 0:
 				x.down = time.Time{}
 			case x.down.IsZero():
 				x.down = now
@@ -170,21 +205,20 @@ func (e *Engine) keepWays(s *session) {
 			letGo(extras[len(extras)-1], "fewer ways are asked for")
 		}
 
-		// The chosen chain's ways do not hold on this network: the
-		// session moves to one of another address, or of another kind,
-		// or over DNS, at once, nothing open through the tunnel lost.
-		leave := e.steady.leave(network, at.profile.Chains[at.index], now)
+		// The chosen kind of way does not hold on this network: the
+		// session moves to another kind, at once, nothing open through
+		// the tunnel lost, and the chosen chain makes its way no more.
+		leave := e.steady.leave(network, chosenChain, now)
 		var order []int
 		if leave {
-			order = slices.DeleteFunc(e.steady.moveOrder(network, at.profile.Chains, at.index, now), func(i int) bool {
+			order = slices.DeleteFunc(e.moveOrder(network, at.profile.Chains, at.index, now), func(i int) bool {
 				t, ok := resting[i]
 				return ok && now.Before(t)
 			})
 		}
 		switch {
 		case leave && len(order) == 0:
-			// Nothing else to go to: said so, and the ways are made
-			// again less and less often.
+			// Nothing else to go to: said so.
 			e.setSteadiness(SteadyNot)
 		case !leave && e.steady.rests(network, at.profile.Chains, now):
 			e.setSteadiness(SteadyMoved)
@@ -192,6 +226,7 @@ func (e *Engine) keepWays(s *session) {
 			e.setSteadiness("")
 		}
 		if leave && len(order) > 0 {
+			quiet(chosen, true)
 			i := order[0]
 			var x *extra
 			for _, k := range extras {
@@ -215,11 +250,7 @@ func (e *Engine) keepWays(s *session) {
 				chosenDown, lastPromote = time.Time{}, now
 				e.forcedAt.Store(now.UnixNano())
 				delete(failed, i)
-				if e.cfg.Memory != nil {
-					if err := e.cfg.Memory.Remember(at.profile.ID, network, at.profile.Chains[i].Digest()); err != nil {
-						e.log.Debug("the way moved to could not be noted", "err", err)
-					}
-				}
+				e.remember(at, i)
 				e.setSteadiness(SteadyMoved)
 			}
 			continue
@@ -228,7 +259,7 @@ func (e *Engine) keepWays(s *session) {
 		// A way not over DNS, its way up, takes the place of a chosen
 		// way over DNS at once; what was kept is looked at again the
 		// next time round.
-		if at.profile.Chains[at.index].OverDNS() && now.Sub(lastPromote) >= promoteAfter {
+		if chosenChain.OverDNS() && now.Sub(lastPromote) >= promoteAfter {
 			moved := false
 			for _, x := range extras {
 				if x.index >= len(at.profile.Chains) || at.profile.Chains[x.index].OverDNS() || !standing(x.ch) {
@@ -273,9 +304,30 @@ func (e *Engine) keepWays(s *session) {
 			}
 		}
 
-		// More ways, if more are asked for, once the chain in use has
-		// carried the session a while.
-		for len(extras) < want && (now.Sub(at.since) >= wait || guarded) {
+		// Every way silent a while: a way of another kind tells a way
+		// that is stopped from a line that stalls.
+		if silence >= trialAfter && !now.Before(trialNot) && peer != "" && shares(chosen) {
+			var moved bool
+			extras, moved = e.trial(s, at, chosen, extras, network, want, silence)
+			if moved {
+				// The way moved to goes silent in its turn, if it does,
+				// before the next.
+				chosenDown, lastPromote, trialNot = time.Time{}, time.Now(), time.Time{}
+			} else {
+				trialNot = time.Now().Add(trialAgain)
+			}
+			continue
+		}
+
+		// A way kept ready, once the chosen chain has carried the session
+		// a while; none new while the network is unsteady. One at once,
+		// whatever the network, where the check of the connection got no
+		// answer while its ways answer and none is kept.
+		// Off a way over DNS, the others are tried one at a time by the
+		// look for a faster way (best.go).
+		need := s.needWay.Swap(false) && !slices.ContainsFunc(extras, func(x *extra) bool { return standing(x.ch) })
+		for (len(extras) < want && !guarded && !chosenChain.OverDNS() && now.Sub(at.since) >= wait) || need {
+			need = false
 			i := e.nextWay(at, ways.Kind(), extras, resting, now)
 			if i < 0 {
 				break
@@ -302,93 +354,132 @@ func (e *Engine) keepWays(s *session) {
 	}
 }
 
-// nextWay is the chain to add next, -1 for none: in standby the profile's
-// other ways to the same server first, then the chosen way's own again;
-// split, the chosen way's own first, unless it is over DNS. Of the other
-// ways, those over DNS come last. Ways resting, off, or of another server
-// are left out; only the chosen way is taken twice.
-func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map[int]time.Time, now time.Time) int {
-	peer := at.profile.Chains[at.index].Peer()
-	network := e.netNow()
-	usable := func(i int) bool {
-		c := at.profile.Chains[i]
-		if c.Off || c.Peer() != peer {
-			return false
-		}
-		if t, ok := resting[i]; ok && now.Before(t) {
-			return false
-		}
-		// Ways that did not hold on this network lately are not kept.
-		if e.steady.shaky(network, c, now) || e.steady.resting(network, c, now) {
-			return false
-		}
-		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
+// trial makes, every way of the session having been silent for silence,
+// a way beside them of another kind (trialOrder), to tell a way that is
+// stopped from a line that stalls. If it answers while they stay silent,
+// they were stopped: each is counted so, as one lost young where it was,
+// and the session moves to the new way at once. If it is not made, or the
+// silent ways answer meanwhile, the line stalled, and nothing is counted.
+// It returns the ways kept beside the chosen one from then, and whether
+// the session moved.
+func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*extra, network string, want int, silence time.Duration) ([]*extra, bool) {
+	chains := at.profile.Chains
+	type silentWay struct {
+		ch    *chain.Chain
+		index int
+		own   transport.OwnWay
+		x     *extra
 	}
-	// Another kind of way first (QUIC beside TLS, not TLS in another
-	// form), then the same kind in another form, then the chosen chain
-	// again.
-	kind := func(i int) string {
-		if c := at.profile.Chains[i]; c.Session != nil {
-			return c.Session.Type
+	var silent []silentWay
+	var pairs []string
+	add := func(ch *chain.Chain, index int, x *extra) {
+		own, ok := ownOf(ch)
+		if !ok || own.Silent == 0 || index >= len(chains) {
+			return
 		}
-		return at.profile.Chains[i].Stages()
+		silent = append(silent, silentWay{ch, index, own, x})
+		if k := e.steady.key(chains[index]); k != "" {
+			pairs = append(pairs, k+" "+kindOf(chains[index]))
+		}
 	}
-	used := map[string]bool{kind(at.index): true}
+	add(chosen, at.index, nil)
 	for _, x := range extras {
-		used[kind(x.index)] = true
+		add(x.ch, x.index, x)
 	}
-	// In the order what the ways did here lately gives (fresh.go).
-	e.userOrdered(at.profile, network)
-	byFresh := e.orderFresh(at.profile.Chains, "", network, now)
-	var others []int
-	for _, i := range byFresh {
-		if i != at.index && !used[kind(i)] {
-			others = append(others, i)
+	order := e.trialOrder(network, chains, at.index, pairs, time.Now())
+	if len(silent) == 0 || len(order) == 0 {
+		return extras, false
+	}
+	i := order[0]
+	e.log.Info("every way of the session has been silent a while: a way of another kind is made beside them, to tell a way that is stopped from a line that stalls",
+		"silent for", silence.Round(100*time.Millisecond).String(), "chain", chains[i].Stages())
+	// The silent ways are not made again meanwhile: given up once the new
+	// one answers, they were stopped.
+	for _, w := range silent {
+		quiet(w.ch, true)
+	}
+	stalls := func() {
+		for _, w := range silent {
+			quiet(w.ch, false)
 		}
 	}
-	for _, i := range byFresh {
-		if i != at.index && used[kind(i)] {
-			others = append(others, i)
-		}
+	x, err := e.addWayCounted(s, at, i, at.settings.Ways.Kind() == config.WaysSplit, trialBuild, false)
+	if err != nil {
+		e.log.Info("the way made beside them did not answer either: the line stalls; nothing is counted, and the ways are waited for", "err", err)
+		stalls()
+		return extras, false
 	}
-	// A way to an address none of the ways in use reach first: where the
-	// network stops the ways to one address, it stops them all, whatever
-	// they speak.
-	taken := map[string]bool{}
-	if here := e.steady.key(at.profile.Chains[at.index]); here != "" {
-		taken[here] = true
-	}
-	for _, x := range extras {
-		if x.index < len(at.profile.Chains) {
-			if k := e.steady.key(at.profile.Chains[x.index]); k != "" {
-				taken[k] = true
+	// A silent way answered: the same way, the line having stalled.
+	answered := func() bool {
+		for _, w := range silent {
+			if own, ok := ownOf(w.ch); ok && own.Made.Equal(w.own.Made) && own.Silent == 0 && own.Heard.After(w.own.Heard) {
+				return true
 			}
 		}
+		return false
 	}
-	slices.SortStableFunc(others, func(a, b int) int {
-		ea := taken[e.steady.key(at.profile.Chains[a])]
-		eb := taken[e.steady.key(at.profile.Chains[b])]
-		switch {
-		case ea == eb:
-			return 0
-		case eb:
-			return -1
+	// Every silent way given up already, as stopped, while the new one
+	// answered: no need to wait.
+	gone := func() bool {
+		for _, w := range silent {
+			if own, ok := ownOf(w.ch); ok && own.Made.Equal(w.own.Made) {
+				return false
+			}
 		}
-		return 1
-	})
-	others = config.DNSLast(at.profile.Chains, others)
-	var order []int
-	if ownFirst := mode == config.WaysSplit && !at.profile.Chains[at.index].OverDNS(); ownFirst {
-		order = append(append(order, at.index), others...)
-	} else {
-		order = append(others, at.index)
+		return true
 	}
-	for _, i := range order {
-		if usable(i) {
-			return i
+	for end := time.Now().Add(trialGrace); !answered() && !gone() && time.Now().Before(end); {
+		select {
+		case <-s.ctx.Done():
+			x.ch.Close()
+			stalls()
+			return extras, false
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return -1
+	if answered() || !standing(x.ch) {
+		e.log.Info("the silent ways answer again: the line stalled; nothing is counted")
+		stalls()
+		if len(extras) < want && standing(x.ch) {
+			return append(extras, x), false
+		}
+		x.ch.Close()
+		return extras, false
+	}
+	// Stopped: counted so, and the session moves to the way that answers.
+	now := time.Now()
+	for _, w := range silent {
+		c := chains[w.index]
+		if r, ok := e.steady.cut(network, c, w.own, now); ok {
+			e.saidRested(r)
+		}
+		if w.own.Heard.Sub(w.own.Made) < transport.YoungFor {
+			e.note(network, c, lostYoung, now)
+		}
+		if w.x != nil {
+			e.log.Info("another way no longer carries the session", "chain", w.ch.String(), "why", "it went silent while a way of another kind answers")
+			w.ch.Close()
+			extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == w.x })
+		}
+	}
+	why := "every way it was on went silent while a way of another kind answers"
+	if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err != nil {
+		return extras, false
+	}
+	e.forcedAt.Store(now.UnixNano())
+	e.remember(at, i)
+	return extras, true
+}
+
+// remember notes chain i of the profile at as the one to try first on the
+// network.
+func (e *Engine) remember(at lookReply, i int) {
+	if e.cfg.Memory == nil {
+		return
+	}
+	if err := e.cfg.Memory.Remember(at.profile.ID, e.netNow(), at.profile.Chains[i].Digest()); err != nil {
+		e.log.Debug("the way moved to could not be noted", "err", err)
+	}
 }
 
 // overDNS says, as a number to sort by, whether the chain kept as x is
@@ -412,6 +503,16 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 	return renewal
 }
 
+// envFor is what chain c of session s is built with: one connection to its
+// server, the chosen chain being given more once it held (keepWays); the
+// cap on new connections, paid if the first was waited for already
+// (waitCap); and its ways told of.
+func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split, paid bool) transport.Env {
+	return transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
+		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Pace: e.paceOf(c, paid),
+		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}
+}
+
 // addWay builds chain i to carry the session too: its session stage finds
 // the session the chosen chain shares and adds its own way to it.
 func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, error) {
@@ -420,19 +521,31 @@ func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, er
 
 // addWayWithin is addWay, the chain built within d.
 func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d time.Duration) (*extra, error) {
+	return e.addWayCounted(s, at, i, split, d, true)
+}
+
+// addWayCounted is addWayWithin; counted, a chain that fails counts against
+// it (fresh.go).
+func (e *Engine) addWayCounted(s *session, at lookReply, i int, split bool, d time.Duration, counted bool) (*extra, error) {
+	profiled := at.profile.Chains[i]
+	if err := e.waitCap(s.ctx, profiled); err != nil {
+		return nil, err
+	}
+	network := e.Status().Network
+	if e.steady.kindRests(network, profiled, time.Now()) {
+		e.steady.triedResting(network, profiled, time.Now())
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, d)
 	defer cancel()
-	network := e.Status().Network
 	c := e.resolversFor(ctx, s, i, network)
-	env := transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(at.settings.Ways), Lanes: at.settings.Ways.LaneCount(), Ways: e.wayNews(s, at.profile.Chains[i]), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}
-	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
+	ch, err := chain.Build(ctx, e.cfg.Registry, e.envFor(s, at.settings, profiled, split, true), c)
 	if err != nil {
-		if s.ctx.Err() == nil {
+		if s.ctx.Err() == nil && counted {
 			e.noteRace(network, at.profile.Chains, -1, []failureOf{{i, err}}, time.Now())
 		}
 		return nil, err
 	}
-	e.note(network, at.profile.Chains[i], connectedOnce, time.Now())
+	e.note(network, profiled, connectedOnce, time.Now())
 	e.noteDNS(s, i, c, ch, network)
 	if !shares(ch) || !standing(ch) {
 		ch.Close()
@@ -461,6 +574,75 @@ func shares(ch *chain.Chain) bool {
 		}
 	}
 	return false
+}
+
+// hearing is the stage of ch that can say how its session's ways answer,
+// nil for none.
+func hearing(ch *chain.Chain) transport.Hearing {
+	if ch == nil {
+		return nil
+	}
+	for _, st := range ch.Stages() {
+		if h, ok := st.(transport.Hearing); ok {
+			return h
+		}
+	}
+	return nil
+}
+
+// silenceOf is how long every way of ch's session has been silent
+// together (transport.Hearing): 0 while one answers.
+func silenceOf(ch *chain.Chain) time.Duration {
+	if h := hearing(ch); h != nil {
+		return h.Silence()
+	}
+	return 0
+}
+
+// ownOf is ch's own way in its session.
+func ownOf(ch *chain.Chain) (transport.OwnWay, bool) {
+	if h := hearing(ch); h != nil {
+		return h.Own()
+	}
+	return transport.OwnWay{}, false
+}
+
+// heardOf is when a word last came on any way of ch's session; zero where
+// that cannot be told.
+func heardOf(ch *chain.Chain) time.Time {
+	if h := hearing(ch); h != nil {
+		return h.Heard()
+	}
+	return time.Time{}
+}
+
+// quiet has ch's stages make their ways again no more, on: the engine is
+// leaving it, or trying a way beside it; or again, off.
+func quiet(ch *chain.Chain, on bool) {
+	if ch == nil {
+		return
+	}
+	for _, st := range ch.Stages() {
+		if q, ok := st.(transport.Quieter); ok {
+			q.Quiet(on)
+		}
+	}
+}
+
+// heldNow reports whether ch's own way has been up for heldAfter and
+// answers: it held.
+func heldNow(ch *chain.Chain, now time.Time) bool {
+	own, ok := ownOf(ch)
+	return ok && now.Sub(own.Made) >= heldAfter && own.Silent == 0 && now.Sub(own.Heard) < 15*time.Second
+}
+
+// setLanes asks ch's stages for n connections to their server.
+func setLanes(ch *chain.Chain, n int) {
+	for _, st := range ch.Stages() {
+		if l, ok := st.(transport.Laned); ok {
+			l.SetLanes(n)
+		}
+	}
 }
 
 // showExtras puts the other ways in the status.

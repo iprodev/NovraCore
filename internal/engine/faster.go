@@ -183,7 +183,7 @@ func (e *Engine) buildAlone(ctx context.Context, c config.Chain, targets []strin
 		}
 	}
 	bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-	ch, err := chain.Build(bctx, e.cfg.Registry, transport.Env{Logger: e.log, Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
+	ch, err := chain.Build(bctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, false), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
 	cancel()
 	if err != nil {
 		return nil, err

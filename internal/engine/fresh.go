@@ -24,14 +24,14 @@ import (
 // profile's chains are tried in comes from it, the servers' hints being
 // what is believed before the device has seen anything itself.
 //
-// A way that connected counts for it, and one that went on to live for
-// minutes; one that failed against it, and one lost within seconds of
-// being made twice (a way that connects and dies is what a network that
-// cuts connections looks like, and the worst to be on).
+// A way that connected counts for it, and one that went on to hold (up and
+// answering for heldAfter); one that failed against it, and one lost
+// within seconds of being made twice (a way that connects and dies is
+// what a network that cuts connections looks like, and the worst to be
+// on), where the loss was the way's and not a stalling line's
+// (transport.WayNews.Counted).
 const (
 	freshHalfLife = 3 * time.Hour
-	// heldFor is how long a way lives to count as one that held.
-	heldFor = 2 * time.Minute
 	// youngTwice: losses within it are one (a session's lanes are lost
 	// together).
 	youngTwice = 3 * time.Second
@@ -342,15 +342,13 @@ type failureOf struct {
 	err   error
 }
 
-// noteWay counts a way's news: one lost young, or one that held.
+// noteWay counts a way's news: one that held (its first connection's), or
+// one lost young where that was the way's doing.
 func (e *Engine) noteWay(network string, c config.Chain, n transport.WayNews, now time.Time) {
-	if !n.Lost {
-		return
-	}
 	switch {
-	case n.Lived < transport.YoungFor:
-		e.note(network, c, lostYoung, now)
-	case n.Lived >= heldFor:
+	case n.Held && n.Lane == 0:
 		e.note(network, c, heldLong, now)
+	case n.Lost && n.Counted && n.Lived < transport.YoungFor:
+		e.note(network, c, lostYoung, now)
 	}
 }

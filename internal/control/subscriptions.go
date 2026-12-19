@@ -592,7 +592,7 @@ func (s *Server) ping(ctx context.Context, p PingParams) ([]engine.PingResult, e
 		}
 		profiles[0].Chains = chains
 	}
-	r, err := s.Engine.Ping(ctx, profiles, engine.PingOptions{URL: p.URL, Timeout: time.Duration(p.TimeoutMS) * time.Millisecond, Parallel: p.Parallel, Ways: p.Ways})
+	r, err := s.Engine.Ping(ctx, profiles, engine.PingOptions{URL: p.URL, Timeout: time.Duration(p.TimeoutMS) * time.Millisecond, Parallel: p.Parallel, Ways: p.Ways, Forms: p.Forms})
 	if errors.Is(err, engine.ErrPingOptions) {
 		return nil, &Error{Code: CodeInvalid, Message: err.Error()}
 	}

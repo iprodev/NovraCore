@@ -1717,7 +1717,8 @@ failed. The ways kept beside the chosen one go to another address first,
 and none that did not hold. Where nothing else is left, the status says the
 ways do not hold (`steadiness`); where the session was moved, it says so.
 Each server's connections are paced besides: twelve at once, then one more
-every three seconds.
+every three seconds. (Since core v0.69.0 the rests are by kind of way, and
+the pace is the engine's cap: see below.)
 
 **False addresses** (implemented, core v0.49.0). A connection of the
 tunnel device's to an address of the local network, whose application sent
@@ -1873,6 +1874,60 @@ credentials, then with them; no FINGERPRINT; indications until the channel
 is bound; the allocation, the permission and the channel kept up; TLS as
 Chrome's), trying each URL for a few seconds, and opens the channel
 through it.
+
+**Ways that hold, by kind; a stalling line; fewer connections** (implemented,
+core v0.69.0). A tester's line in Iran stopped some kinds of way a second
+after they were made (through a CDN, XHTTP, REALITY, plain QUIC and QUIC
+that begins as DNS) while WebRTC, QUIC that begins as STUN, and SSH held to
+the same address for minutes; and every few minutes the whole line stalled,
+every way answering in 1 to 8 s. Resting the address sent him to DNS, the
+stalls were taken for cuts, and his device made some 80 connections to the
+server in 42 minutes. Now: what is noted of a network is how each kind of
+way fared at each address (a kind is the session stage's type, and the form
+where that is another protocol on the wire: QUIC that begins as STUN or DNS,
+XHTTP over HTTP/3 or without TLS, WebRTC through relays; the forms of TLS
+are one kind). A way's loss counts against it only where another way of
+its session answered as ways do meanwhile, or it was broken rather than
+silent (`transport.WayNews.Counted`); a way is given up for silence sooner
+than 25 s only while another answers, and a way that went silent lived
+until it was last heard. A kind rests at an address when one of its ways
+was lost young twice in a row, or two of its forms once each within two
+minutes: every form of it there, for ten minutes, twice as long each time
+after, to two hours, and while it rests it is tried at most once, in its
+best form. An address rests as a whole only when two kinds rest at it and
+no kind held there within half an hour. A way held once it was up and
+answering for a minute, which its stage says as it happens. Connecting,
+the first race is the ways whose kind does not rest, at an address that
+does not rest or of a kind that held on the network, then the ways over
+DNS; the rest only once those failed. Where every way of the session has
+been silent for 4 s, a way of another kind is made beside them (of a kind
+that held here, then one not tried here, then the same kinds at other
+addresses, then the chosen chain itself): if it answers while they stay
+silent, they were stopped, counted so, and the session moves to it at
+once; if it is not made either, the line stalls, nothing is counted, and
+no such trial is made for 20 s. A way lost young is made again once, at
+once; after the second in a row, not again, and the engine moves the
+session to another kind, the way left making no more connections from the
+moment that is decided. A way is kept ready beside the chosen one once that
+has carried the session for about a minute, with one connection: of
+another kind that held here, then of one not tried here, then of the chosen
+kind; never of a kind that rests, nor over DNS; and none new while the
+network is unsteady. The chosen way's further connections
+(`settings.ways.lanes`, still 2 by default) open once it has held a minute.
+Off a way over DNS, the other ways are tried one at a time, each with one
+connection: kinds that held here, then those not tried here (whether their
+address rests or not), the kinds that rest last. Nothing is measured for
+speed, nor the other ways checked, within two minutes of a stall. Where the
+check of the connection fails while a way of it answered within 25 s, the
+connection is kept and another way made beside it; it is given up once no
+way answers, or the check has failed for two minutes. Every new connection
+to a server, from whatever part of the engine (connecting, a way made
+again, a connection renewed, a way kept ready, moved to or tried, the ways
+checked, measured or pinged, and the last check of a search for a CDN's
+addresses), waits its turn in one bucket for that server: six at once,
+then four a minute; a way over DNS is outside it, and waiting is not
+failing. A ping of the ways times one form of each kind at each address
+unless asked for every form (`forms`).
 
 A typical ladder:
 
