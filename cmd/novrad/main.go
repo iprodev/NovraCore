@@ -39,9 +39,13 @@ const usage = `usage:
                                     does the same.
   novrad install                    make this program the system's engine,
                                     started with the system, and start it
-                                    (macOS and Windows; root or an
-                                    administrator). The Novra app then
-                                    uses it for everyone on the computer.
+                                    (macOS, Windows, and Linux with
+                                    systemd where Novra's package is not
+                                    installed; root or an administrator).
+                                    The Novra app then uses it for
+                                    everyone on the computer; on Linux for
+                                    the group novra, which the user who
+                                    ran it through sudo is put in.
   novrad uninstall                  stop the system's engine and take it
                                     off; its profiles and settings stay
   novrad version

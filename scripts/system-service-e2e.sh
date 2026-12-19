@@ -5,10 +5,12 @@
 # machine's own systemd, driven by an ordinary user. Run as a user who may
 # use sudo, on a machine with systemd, Go, curl and python3:
 #
-#   scripts/system-service-e2e.sh
+#   scripts/system-service-e2e.sh [package|install]
 #
 # It installs novra, novrad, the unit and the group as a package would and
-# lets this user in; moves the service into a network of its own, "client",
+# lets this user in, or with "install" as the AppImage has it done: novrad
+# install, as root through sudo, which makes the group, lets this user in
+# and starts the service; moves the service into a network of its own, "client",
 # whose way out is a network "inet" with the tunnel's server and a
 # destination that refuses whatever does not come from the server; and, as
 # this user: adds a profile, connects with the tunnel device, reaches the
@@ -18,6 +20,12 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$(mktemp -d)
+MODE=${1:-package}
+case $MODE in package | install) ;; *)
+	echo "package or install, not $MODE" >&2
+	exit 2
+	;;
+esac
 ORIGIN=198.19.80.80
 pids=()
 
@@ -41,7 +49,8 @@ finish() {
 	sudo systemctl disable --now novrad > /dev/null 2>&1 || true
 	for pid in "${pids[@]}"; do sudo kill "$pid" 2> /dev/null || true; done
 	sudo rm -rf /etc/systemd/system/novrad.service.d /usr/lib/systemd/system/novrad.service \
-		/usr/lib/sysusers.d/novra.conf /usr/bin/novra /usr/bin/novrad /var/lib/novra
+		/usr/lib/sysusers.d/novra.conf /usr/bin/novra /usr/bin/novrad /var/lib/novra \
+		/etc/systemd/system/novrad.service /usr/local/lib/novra
 	sudo systemctl daemon-reload || true
 	sudo ip netns del client 2> /dev/null || true
 	sudo ip netns del inet 2> /dev/null || true
@@ -79,20 +88,32 @@ link=$("$WORK/tunnelserver" -key "$WORK/key" -zone t.example -link 10.99.0.1:53)
 sleep 1
 [ -z "$(asked)" ] || fail "the client reaches the destination without the tunnel"
 
-say "installed as a package installs it"
-sudo install -m 0755 "$WORK/novra" "$WORK/novrad" /usr/bin/
-sudo install -m 0644 packaging/linux/novrad.service /usr/lib/systemd/system/novrad.service
-sudo install -m 0644 packaging/linux/novra.sysusers /usr/lib/sysusers.d/novra.conf
-sudo systemd-sysusers novra.conf
-sudo usermod -aG novra "$(id -un)"
-sudo install -d -m 0700 /var/lib/novra
+if [ "$MODE" = package ]; then
+	say "installed as a package installs it"
+	sudo install -m 0755 "$WORK/novra" "$WORK/novrad" /usr/bin/
+	sudo install -m 0644 packaging/linux/novrad.service /usr/lib/systemd/system/novrad.service
+	sudo install -m 0644 packaging/linux/novra.sysusers /usr/lib/sysusers.d/novra.conf
+	sudo systemd-sysusers novra.conf
+	sudo usermod -aG novra "$(id -un)"
+	sudo install -d -m 0700 /var/lib/novra
+else
+	say "installed by novrad install, as the AppImage has it done"
+	getent group novra > /dev/null && fail "the group novra is there before novrad install"
+	sudo "$WORK/novrad" install
+	systemctl is-active --quiet novrad || fail "novrad install did not start the service"
+	id -nG "$(id -un)" | grep -qw novra || getent group novra | grep -q "$(id -un)" || fail "novrad install did not let this user in"
+	[ -x /usr/local/lib/novra/novrad ] || fail "novrad install put no engine in /usr/local/lib/novra"
+	sudo systemctl stop novrad
+	sudo install -m 0755 "$WORK/novra" /usr/bin/
+fi
 sudo novra settings set -dir /var/lib/novra tun.enabled true > /dev/null
 sudo novra settings set -dir /var/lib/novra socks5.listen off > /dev/null
 sudo novra settings set -dir /var/lib/novra health.targets "$ORIGIN:8080" > /dev/null
 sudo mkdir -p /etc/systemd/system/novrad.service.d
 printf '[Service]\nNetworkNamespacePath=/run/netns/client\n' | sudo tee /etc/systemd/system/novrad.service.d/netns.conf > /dev/null
 sudo systemctl daemon-reload
-sudo systemctl enable --now novrad
+sudo systemctl enable novrad
+sudo systemctl restart novrad
 systemd-analyze security novrad --no-pager 2> /dev/null | tail -n 1 || true
 
 say "driven by this user, let in by the user database"
@@ -116,4 +137,14 @@ novra up "$id" > /dev/null
 sudo systemctl stop novrad
 [ -z "$(sudo ip netns exec client ip rule | grep -E '^1094[0-4]:' || true)" ] || fail "the tunnel's routing stayed after the service stopped"
 [ -z "$(asked)" ] || fail "stopped, the destination is still reached"
+
+if [ "$MODE" = install ]; then
+	say "taken off by novrad uninstall"
+	sudo "$WORK/novrad" uninstall
+	[ ! -e /etc/systemd/system/novrad.service ] || fail "the unit outlived novrad uninstall"
+	[ ! -e /usr/local/lib/novra/novrad ] || fail "the engine outlived novrad uninstall"
+	sudo test -d /var/lib/novra || fail "novrad uninstall took the profiles away"
+	sudo rm -rf /etc/systemd/system/novrad.service.d
+	sudo systemctl daemon-reload
+fi
 say "all well"
