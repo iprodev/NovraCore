@@ -84,7 +84,11 @@ const usage = `usage:
                                     connect_on_start warp, routing.direct
                                     ir,private (or cn, ru, any country's
                                     code), tun.enabled true (the whole
-                                    system's traffic; Linux, as root),
+                                    system's traffic; as root or an
+                                    administrator), system_proxy true
+                                    (macOS and Windows: the system's proxy
+                                    settings point at the engine while it
+                                    is connected),
                                     discovery.enabled false (no search for
                                     resolvers when a chain's own do not
                                     reach its server), discovery.lists
@@ -322,9 +326,14 @@ func connect(ctx context.Context, args []string, stdin io.Reader, stderr io.Writ
 			session.SetDevice(device)
 		}
 	}
+	stateDir := ""
+	if st != nil {
+		stateDir = st.Dir()
+	}
 	eng := engine.New(engine.Config{
 		Registry: builtin.Registry(), Logger: log, Memory: memory, Network: platform.NetworkID,
-		OpenTUN: service.OpenTUN, Mark: tundev.DefaultMark, GeoDir: geoDir,
+		OpenTUN: service.OpenTUNIn(stateDir), Mark: tundev.DefaultMark, GeoDir: geoDir,
+		SystemProxy: service.SystemProxyIn(stateDir, log),
 	})
 	updates := eng.Subscribe()
 	defer updates.Cancel()

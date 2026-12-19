@@ -42,6 +42,13 @@ type Settings struct {
 	Routing router.Config `json:"routing"`
 	// TUN is the tunnel device, which takes the whole system's traffic.
 	TUN TUNSettings `json:"tun"`
+	// SystemProxy points the system's proxy settings at the engine's
+	// proxies while it is connected (macOS and Windows): the HTTP proxy
+	// if there is one, else SOCKS5. Browsers and the other programs that
+	// follow the system's settings go through the tunnel, the rest of the
+	// system around it; nothing needs a tunnel device. The settings are
+	// put back when the connection ends.
+	SystemProxy bool `json:"system_proxy,omitempty"`
 	// Discovery is the search for resolvers that carry a chain's DNS
 	// tunnel when none of its own reaches the tunnel's server.
 	Discovery DiscoverySettings `json:"discovery"`
@@ -483,6 +490,20 @@ func (s *Settings) Validate() error {
 	}
 	if mtu := s.TUN.MTU; mtu != 0 && (mtu < 576 || mtu > 65535) {
 		return bad("tun.mtu: want 576 to 65535, or 0 for the usual")
+	}
+	if s.SystemProxy {
+		switch {
+		case s.HTTP.On():
+			if s.HTTP.Username != "" {
+				return bad("system_proxy: the system's programs are not given the HTTP proxy's password: leave it without one")
+			}
+		case s.SOCKS5.Listen != SOCKS5Off:
+			if s.SOCKS5.Username != "" {
+				return bad("system_proxy: the system's programs are not given the SOCKS5 proxy's password: leave it without one")
+			}
+		default:
+			return bad("system_proxy: there is no proxy to point the system at: turn the HTTP or the SOCKS5 proxy on")
+		}
 	}
 	if s.TUN.Enabled && len(s.TUN.DNS) == 0 {
 		return bad("tun.dns: a tunnel device needs a resolver for the names applications ask for")

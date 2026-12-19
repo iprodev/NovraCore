@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/iprodev/novracore/cli"
@@ -36,11 +37,26 @@ const usage = `usage:
                                     as when novrad is the system's service
                                     and the app is theirs. novra service
                                     does the same.
+  novrad install                    make this program the system's engine,
+                                    started with the system, and start it
+                                    (macOS and Windows; root or an
+                                    administrator). The Novra app then
+                                    uses it for everyone on the computer.
+  novrad uninstall                  stop the system's engine and take it
+                                    off; its profiles and settings stay
   novrad version
 `
 
 func main() {
 	hostdns.Install()
+	if service.UnderServiceManager() {
+		// Started by Windows as the system's engine.
+		if err := service.RunUnderServiceManager(cli.Args(), version.String("novrad")); err != nil {
+			fmt.Fprintln(os.Stderr, "novrad:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	os.Exit(run(ctx, cli.Args(), os.Stdout, os.Stderr))
@@ -69,6 +85,25 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		case "help", "-h", "--help":
 			_, err := fmt.Fprint(stdout, usage)
+			return err
+		case "install":
+			self, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			if self, err = filepath.EvalSymlinks(self); err != nil {
+				return err
+			}
+			if err := service.Install(self); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, "the system's engine is installed and running; its socket:", service.SystemSocket)
+			return err
+		case "uninstall":
+			if err := service.Uninstall(); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintln(stdout, "the system's engine is stopped and taken off; its profiles and settings stay in", service.SystemDir)
 			return err
 		}
 	}

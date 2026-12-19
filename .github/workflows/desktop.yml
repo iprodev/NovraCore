@@ -1,0 +1,59 @@
+name: desktop
+
+# The engine on macOS and Windows, on GitHub's real machines: what the
+# desktop app runs. The packages written for these systems are tested, and
+# then the programs themselves with the whole system's traffic in the
+# tunnel device and with the system's proxy pointed at them
+# (internal/e2e/system_desktop_test.go).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# The Wintun driver the engine opens its device with on Windows.
+env:
+  WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: build
+        run: go build ./cmd/...
+      - name: test the parts for this system
+        run: go test ./internal/config ./internal/engine ./internal/sockmark ./internal/sysproxy ./internal/tundev ./internal/hostdns ./cmd/novrad
+      - name: Wintun
+        if: runner.os == 'Windows'
+        run: |
+          curl -sSfLo wintun.zip "$WINTUN_URL"
+          got=$(sha256sum wintun.zip | cut -d' ' -f1)
+          [ "$got" = "$WINTUN_SHA256" ] || { echo "wintun.zip: sha256 $got, not $WINTUN_SHA256"; exit 1; }
+          unzip -q wintun.zip
+          echo "NOVRA_WINTUN=$(cygpath -w "$PWD/wintun/bin/amd64/wintun.dll")" >> "$GITHUB_ENV"
+      - name: the programs with the system's traffic (Windows, as the administrator it runs as)
+        if: runner.os == 'Windows'
+        env:
+          NOVRA_SYSTEM_TEST: "1"
+        run: go test -count=1 -v -run TestSystemDesktop ./internal/e2e
+      - name: the programs with the system's traffic (macOS, as root)
+        if: runner.os == 'macOS'
+        run: sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run TestSystemDesktop ./internal/e2e

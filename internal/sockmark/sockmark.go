@@ -10,6 +10,12 @@
 // device leave marked packets alone, and every socket the engine opens
 // towards the network carries the mark.
 //
+// macOS and Windows have no marks. There the routes into the device are
+// narrower than the system's default route, and the engine's sockets are
+// bound to the interface that default route goes out of (SetInterface):
+// a bound socket goes by that interface's own routes, which the device's
+// do not change. A socket to an address of this machine is not bound.
+//
 // The mark is the process's: there is one engine in a process. While none
 // is set, which is all the time on systems without marks, the functions
 // here open sockets as the net package does.
@@ -30,6 +36,34 @@ func Set(m uint32) { mark.Store(m) }
 
 // Get returns the mark sockets are opened with; zero, none.
 func Get() uint32 { return mark.Load() }
+
+// bound says which interface the engine's own sockets go out of, by its
+// index; zero for none. A function, so that it follows the network.
+var bound atomic.Pointer[func() int]
+
+// SetInterface makes every socket opened from now on, but one to an
+// address of this machine, go out of the interface that index names, as
+// it says at the time; nil, none. It is for systems without marks.
+func SetInterface(index func() int) {
+	if index == nil {
+		bound.Store(nil)
+		return
+	}
+	bound.Store(&index)
+}
+
+// boundTo returns the index of the interface a socket to address goes out
+// of; zero for none.
+func boundTo(address string) int {
+	f := bound.Load()
+	if f == nil {
+		return 0
+	}
+	if ap, err := netip.ParseAddrPort(address); err == nil && (ap.Addr().IsLoopback() || ap.Addr().Unmap().IsLoopback()) {
+		return 0
+	}
+	return (*f)()
+}
 
 // Dialer returns a dialer whose sockets carry the mark.
 func Dialer() *net.Dialer { return &net.Dialer{Control: control} }
