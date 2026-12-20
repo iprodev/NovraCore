@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -261,6 +262,12 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 	}
 	if d.services == nil {
 		d.services = newServiceSet(cfg.bans)
+		if n, ok := cfg.bans[DiedNote]; ok {
+			if st := d.services.total.stats(time.Now()); st.Limit < n.Rate {
+				cfg.log.Info("the DNS budget of all services together starts under the rate the DNS way died at on this network",
+					"died_at", math.Round(n.Rate*10)/10, "start", math.Round(st.Limit*10)/10, "when", n.At.Format(time.DateTime))
+			}
+		}
 	}
 	cfg.services = d.services
 	p := newPool(d.resolvers, cfg)
