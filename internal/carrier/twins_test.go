@@ -69,29 +69,38 @@ func TestTwinsComeOnSoonAndGoOffLate(t *testing.T) {
 	if decide(at) {
 		t.Error("on with 5 queries known in the last 10 s")
 	}
-	// Enough of the last 10 s lost: on, though the 30 s say less.
-	at = t0.Add(20 * time.Second)
+	// Under a twentieth of the last 10 s lost: off still.
+	at = t0.Add(25 * time.Second)
 	for i := 0; i < 40; i++ {
-		p.loss.add(at, i%8 == 0) // 5 of 40
-	}
-	if !decide(at) {
-		t.Error("still off with an eighth of the last 10 s lost")
-	}
-	// The loss over 30 s at a twentieth or more: on still.
-	at = t0.Add(35 * time.Second)
-	for i := 0; i < 40; i++ {
-		p.loss.add(at, false)
-	}
-	if !decide(at) {
-		t.Error("off with 5 of 80 lost over 30 s")
-	}
-	// Under a twentieth over 30 s: off.
-	at = t0.Add(55 * time.Second)
-	for i := 0; i < 60; i++ {
-		p.loss.add(at, false)
+		p.loss.add(at, i == 0) // 1 of 40
 	}
 	if decide(at) {
-		t.Error("still on with nothing lost over 30 s")
+		t.Error("on with a fortieth of the last 10 s lost")
+	}
+	// A twentieth: on, soon.
+	at = t0.Add(26 * time.Second)
+	for i := 0; i < 40; i++ {
+		p.loss.add(at, i < 3) // 4 of 80 over 10 s
+	}
+	if !decide(at) {
+		t.Error("still off with a twentieth of the last 10 s lost")
+	}
+	// Over 30 s, between a fortieth and a twentieth lost: on still, late
+	// off.
+	at = t0.Add(42 * time.Second)
+	for i := 0; i < 40; i++ {
+		p.loss.add(at, false) // 4 of 120 over 30 s
+	}
+	if !decide(at) {
+		t.Error("off with 4 of 120 lost over 30 s")
+	}
+	// Under a fortieth over 30 s: off.
+	at = t0.Add(50 * time.Second)
+	for i := 0; i < 100; i++ {
+		p.loss.add(at, false) // 4 of 220
+	}
+	if decide(at) {
+		t.Error("still on with 4 of 220 lost over 30 s")
 	}
 	// Too little over 30 s to say anything: off still, whatever it lost.
 	at = t0.Add(100 * time.Second)
