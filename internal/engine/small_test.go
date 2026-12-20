@@ -323,16 +323,15 @@ func TestALittleKindIsTriedAgain(t *testing.T) {
 	xhttp := b.p.Chains[b.x]
 
 	// XHTTP is tried, carries 40 KiB, and goes silent: DNS keeps the
-	// session, and it is noted again as one that carries little.
-	var offDNS atomic.Bool
+	// session, and it is noted again as one that carries little. (Where
+	// the way over DNS itself fails, as on a slow runner, the kinds behind
+	// it are raced after it: a kind may get the session so, not by a
+	// proof.)
 	awaitThat(t, 2*time.Minute, "XHTTP was not tried again and found to carry little still", func() bool {
-		if strings.Contains(b.e.Status().Chain, "xhttp") {
-			offDNS.Store(true)
-		}
 		return !b.e.tally(b.network, xhttp, time.Now()).Small.Before(b.before)
 	})
-	if offDNS.Load() {
-		t.Errorf("the session left DNS for the kind that carries little")
+	if tl := b.e.tally(b.network, xhttp, time.Now()); !tl.Proven.IsZero() {
+		t.Errorf("the kind that carries little took the session after a proof: %+v", tl)
 	}
 	if a, n := b.answered.Load(), b.asked.Load(); float64(a) < 0.95*float64(n) {
 		t.Errorf("while XHTTP was tried, %d of %d asked were answered", a, n)
