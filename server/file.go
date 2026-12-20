@@ -101,6 +101,20 @@ type Exit struct {
 	// AllowPrivate lets a relay connect to private and loopback
 	// addresses: the server's own network.
 	AllowPrivate bool `json:"allow_private,omitempty"`
+	// PlainNames passes a client's plain DNS to 1.1.1.1, 1.0.0.1,
+	// 8.8.8.8 and 8.8.4.4 on as it comes. By default a relay asks it there
+	// over HTTPS itself: a client on a way over DNS asks names plain
+	// through the tunnel, and they are encrypted again from here.
+	PlainNames bool `json:"plain_names,omitempty"`
+}
+
+// maxTwinMemoryMB is the most a DNS inbound's twin_memory may be.
+const maxTwinMemoryMB = 4096
+
+// twinMemory is what a DNS inbound's kept answers may take, in bytes, in
+// all and for one client; zero for the defaults.
+func (in Inbound) twinMemory() (all, client int64) {
+	return int64(in.TwinMemoryMB) << 20, int64(in.TwinMemoryClientMB) << 20
 }
 
 // The kinds of inbound.
@@ -162,6 +176,14 @@ type Inbound struct {
 	Resolvers []string `json:"resolvers,omitempty"`
 	Record    string   `json:"record,omitempty"`
 	Stealth   bool     `json:"stealth,omitempty"`
+	// TwinMemoryMB caps, in megabytes, what the answers kept for clients'
+	// twin queries take (a client on a lossy line sends some queries
+	// twice, through two resolvers; the second gets the first's answer):
+	// 64 if not set. TwinMemoryClientMB caps one client's: 4 if not set.
+	// When either is full, the oldest answers go; a twin whose answer is
+	// gone is answered as any query.
+	TwinMemoryMB       int `json:"twin_memory_mb,omitempty"`
+	TwinMemoryClientMB int `json:"twin_memory_client_mb,omitempty"`
 
 	// For reality. Target is the real site, as host:port, that gets every
 	// connection that is not a client's; ServerNames are the names of it
@@ -846,8 +868,14 @@ func (in Inbound) validate() error {
 			return fmt.Errorf("listen: %v", err)
 		}
 	}
-	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth) {
-		return errors.New("zone, resolvers, record and stealth are for DNS")
+	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth || in.TwinMemoryMB != 0 || in.TwinMemoryClientMB != 0) {
+		return errors.New("zone, resolvers, record, stealth and twin_memory are for DNS")
+	}
+	if in.TwinMemoryMB < 0 || in.TwinMemoryMB > maxTwinMemoryMB || in.TwinMemoryClientMB < 0 || in.TwinMemoryClientMB > maxTwinMemoryMB {
+		return fmt.Errorf("twin_memory_mb and twin_memory_client_mb: from 1 to %d", maxTwinMemoryMB)
+	}
+	if in.TwinMemoryMB > 0 && in.TwinMemoryClientMB > in.TwinMemoryMB {
+		return errors.New("twin_memory_client_mb: no more than twin_memory_mb")
 	}
 	if in.Type != InboundReality && (in.Target != "" || len(in.ServerNames) > 0) {
 		return errors.New("target and server_names are for reality")

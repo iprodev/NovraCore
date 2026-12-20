@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/deadline"
@@ -390,6 +391,8 @@ type poolConfig struct {
 	// shares with the carrier's other links, which then hold them.
 	bans     map[string]BanNote
 	services *serviceSet
+	// twins is when queries go twice (twins.go).
+	twins TwinsMode
 }
 
 // pool is the link returned by DNS.OpenLink: every written message is a
@@ -423,6 +426,14 @@ type pool struct {
 	banSilence time.Duration
 	leaves     []time.Duration
 	growEvery  time.Duration
+
+	// Twin queries (twins.go): when, whether now, the queries whose fate
+	// is known, and how many queries wait for budget, which twins leave
+	// what is left over to.
+	twinsMode TwinsMode
+	twinsOn   atomic.Bool
+	loss      lossTally
+	waiting   atomic.Int32
 
 	// setAside are the resolvers set aside lately, for forgive;
 	// stalledAt is the last time the line was seen stalled, and stallOn
@@ -468,6 +479,7 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 		banSilence:   banSilence,
 		leaves:       leaves,
 		growEvery:    growEvery,
+		twinsMode:    cfg.twins,
 		responses:    make(chan []byte, responseQueue),
 		slots:        make(chan struct{}, maxInFlight),
 		readDeadline: deadline.New(),
@@ -481,6 +493,7 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 	if p.cover != nil {
 		p.spawn(p.coverLoop)
 	}
+	p.twinsOn.Store(p.twinsMode != TwinsOff)
 	p.spawn(p.serviceLoop)
 	return p
 }
@@ -655,6 +668,7 @@ func (p *pool) serviceLoop() {
 			return
 		case now := <-t.C:
 			p.stalledSince(now, now)
+			p.twinsDecide(now)
 			if p.rate > 0 {
 				continue
 			}
@@ -826,6 +840,12 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		return 0, err
 	}
 	deadline := time.Now().Add(paceAtMost)
+	waiting := false
+	defer func() {
+		if waiting {
+			p.waiting.Add(-1)
+		}
+	}()
 	for {
 		now := time.Now()
 		picked := p.pick(p.fanout, now)
@@ -835,17 +855,43 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 					return 0, err
 				}
 			}
+			if p.fanout == 1 && p.twinsOn.Load() {
+				p.sendTwin(picked[0], msg, now)
+			}
 			return len(msg), nil
 		}
 		wait, ok := p.untilBudget(now)
 		if !ok || now.Add(wait).After(deadline) {
 			return len(msg), nil // dropped, as on a full link
 		}
+		if !waiting {
+			waiting = true
+			p.waiting.Add(1)
+		}
 		select {
 		case <-time.After(max(wait, time.Millisecond)):
 		case <-p.ctx.Done():
 			return 0, net.ErrClosed
 		}
+	}
+}
+
+// sendTwin sends msg, just sent to first, to a resolver of another service
+// too, if there is one with budget left over for it (pickTwin).
+func (p *pool) sendTwin(first *resolver, msg []byte, now time.Time) {
+	q, err := parseQuestion(msg)
+	if err != nil {
+		return
+	}
+	p.rmu.Lock()
+	types := p.types
+	p.rmu.Unlock()
+	t := q.typ
+	if len(types) > 1 {
+		t = first.typeFor(types, q.typ)
+	}
+	if twin := p.pickTwin(first, t, q.typ, types, now); twin != nil {
+		p.send(twin, msg, false)
 	}
 }
 
@@ -962,6 +1008,7 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	if carried != nil && !carried(resp) {
 		rtt = 0
 	}
+	p.loss.add(now, false)
 	if r.success(rtt) {
 		p.log.Info("resolver answering again", "resolver", r.endpoint.String())
 	}
@@ -1105,6 +1152,9 @@ func (p *pool) missed(r *resolver, t dnsmessage.Type, types []dnsmessage.Type, s
 	}
 	if !censored && p.stalledSince(sent, now) {
 		return
+	}
+	if !censored {
+		p.loss.add(now, true)
 	}
 	if r.failure(sent, now, p.minBackoff, p.maxBackoff) {
 		if censored {

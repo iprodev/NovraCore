@@ -484,7 +484,9 @@ func TestPoolTriesTCPWhenUDPIsLossy(t *testing.T) {
 	udp := newFakeResolver(t, 10*time.Millisecond)
 	udp.dropEvery.Store(3)
 	tcp := newStreamResolver(t, nil, 15*time.Millisecond)
-	p := testPool([]Endpoint{udp.addr(), tcp.endpoint(SchemeTCP, "")}, 1)
+	// Twins off: on this lossy line they would go to the other one, and
+	// this is about where queries go first.
+	p := testPoolTwins([]Endpoint{udp.addr(), tcp.endpoint(SchemeTCP, "")}, 1, TwinsOff)
 	p.explore = 4 // both known early
 	defer p.Close()
 	for i := 0; i < 150; i++ {

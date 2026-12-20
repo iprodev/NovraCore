@@ -61,7 +61,13 @@ type ServerConfig struct {
 	// Listener, if set, also takes queries over TCP (RFC 7766). The
 	// server owns it from the moment Serve is called.
 	Listener net.Listener
-	Logger   *slog.Logger
+	// TwinKeep is how long an answer is kept for the twin of its query
+	// (twins.go); zero means 15 s. TwinMemory caps what kept answers take
+	// in all, TwinMemoryPerClient for one client; zero means 64 MB and
+	// 4 MB.
+	TwinKeep                        time.Duration
+	TwinMemory, TwinMemoryPerClient int64
+	Logger                          *slog.Logger
 }
 
 // ClientAddr is the net.Addr of one tunnel client on the server side.
@@ -79,14 +85,20 @@ type Server struct {
 	mtu      map[Record]int
 	sessions *sessionConn
 	pending  chan pendingResponse
+	twins    *twins
 }
 
 // pendingResponse is a tunnel query waiting for its answer. reply sends the
-// answer back the way the query came and never blocks.
+// answer back the way the query came and never blocks. key is what it is
+// known by among its twins (twins.go).
 type pendingResponse struct {
 	q     query
 	reply func([]byte)
 	id    ClientID
+	// key is what the query and its copies are known by; twin, whether
+	// its client marked it as one that may have a twin (twins.go).
+	key  uint64
+	twin bool
 }
 
 // NewServer prepares a server that will answer queries arriving on dns.
@@ -118,6 +130,7 @@ func NewServer(dns net.PacketConn, cfg ServerConfig) (*Server, error) {
 		mtu:      mtu,
 		sessions: newSessionConn(),
 		pending:  make(chan pendingResponse, pendingQueueSize),
+		twins:    newTwins(cfg.TwinKeep, cfg.TwinMemory, cfg.TwinMemoryPerClient),
 	}, nil
 }
 
@@ -337,7 +350,7 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		undecodable()
 		return
 	}
-	id, packets, err := s.cfg.Profile.ParseUpstream(payload)
+	id, twin, packets, err := s.cfg.Profile.ParseUpstream(payload)
 	if err != nil {
 		undecodable()
 		return
@@ -356,18 +369,81 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 	}
 
 	s.sessions.touch(id, rec)
+	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(q.question.Name.String())}
+	switch verdict, kept := s.twins.arrive(pr, time.Now()); verdict {
+	case twinJoined:
+		return // answered with its pair, which waits
+	case twinKept:
+		s.answerTwin(pr, kept)
+		return
+	}
 	for _, p := range packets {
 		s.sessions.deliver(p, ClientAddr(id))
 	}
 
 	select {
-	case s.pending <- pendingResponse{q: q, reply: reply, id: id}:
+	case s.pending <- pr:
 	default:
 		// Too many queries waiting: answer this one empty right away.
-		if resp, err := buildResponse(q, dnsmessage.RCodeSuccess, true, []byte{}); err == nil {
-			reply(resp)
+		s.answer(pr, []byte{})
+	}
+}
+
+// answer answers p with payload, and the copies of it that waited for it.
+func (s *Server) answer(p pendingResponse, payload []byte) {
+	s.answerWith(p, payload)
+	for _, w := range s.twins.answered(p, payload, time.Now()) {
+		s.answerTwin(w, payload)
+	}
+}
+
+// answerTwin answers p, a twin, with its pair's answer: what of it fits
+// p's record type. If its pair's answer had packets and none fits, p goes
+// on as a query of its own, waiting for data that fits it.
+func (s *Server) answerTwin(p pendingResponse, payload []byte) {
+	fitting, whole := s.fitting(p.q, payload)
+	if whole || len(fitting) > 0 {
+		s.answerWith(p, fitting)
+		return
+	}
+	select {
+	case s.pending <- p:
+	default:
+		s.answerWith(p, []byte{})
+	}
+}
+
+// fitting is what of payload, packets in frames, fits an answer to q: all
+// of it (whole), or the packets that fit, in order.
+func (s *Server) fitting(q query, payload []byte) (fit []byte, whole bool) {
+	room, _, err := responseRoom(q)
+	if err != nil {
+		return []byte{}, false
+	}
+	if len(payload) <= room {
+		return payload, true
+	}
+	packets, err := s.cfg.Profile.ParseDownstream(payload)
+	if err != nil {
+		return []byte{}, false
+	}
+	fit = []byte{}
+	for _, p := range packets {
+		if len(fit)+s.cfg.Profile.FrameSize(len(p)) <= room {
+			fit = s.cfg.Profile.AppendFrame(fit, p)
 		}
 	}
+	return fit, false
+}
+
+// answerWith answers p with payload, which fits it.
+func (s *Server) answerWith(p pendingResponse, payload []byte) {
+	resp, err := buildResponse(p.q, dnsmessage.RCodeSuccess, true, payload)
+	if err != nil {
+		s.cfg.Logger.Debug("building response failed", "err", err)
+		return
+	}
+	p.reply(resp)
 }
 
 // respondLoop answers tunnel queries, one at a time, filling each answer
@@ -390,12 +466,7 @@ func (s *Server) respondLoop(ctx context.Context) {
 
 		payload, newer := s.collect(ctx, *rec)
 		next = newer
-		resp, err := buildResponse(rec.q, dnsmessage.RCodeSuccess, true, payload)
-		if err != nil {
-			s.cfg.Logger.Debug("building response failed", "err", err)
-			continue
-		}
-		rec.reply(resp)
+		s.answer(*rec, payload)
 	}
 }
 
@@ -463,6 +534,7 @@ func (s *Server) expireLoop(ctx context.Context) {
 		select {
 		case <-t.C:
 			s.sessions.expire(time.Now().Add(-s.cfg.IdleTimeout))
+			s.twins.expire(time.Now())
 		case <-ctx.Done():
 			return
 		}

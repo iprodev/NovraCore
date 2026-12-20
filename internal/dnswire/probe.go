@@ -12,7 +12,7 @@ import (
 // random client ID. A resolver that returns a tunnel answer to it can carry
 // the tunnel.
 func ProbeQuery(z Zone, p Profile, rec Record) ([]byte, error) {
-	name, err := fullShape.encode(p.AppendUpstream(nil, NewClientID(), nil), z)
+	name, err := fullShape.encode(p.AppendUpstream(nil, NewClientID(), false, nil), z)
 	if err != nil {
 		return nil, err
 	}

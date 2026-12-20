@@ -108,7 +108,12 @@ func query(t *testing.T) ([]byte, uint16) {
 }
 
 func testPool(resolvers []Endpoint, fanout int) *pool {
-	p := newPool(resolvers, poolConfig{fanout: fanout, timeout: 300 * time.Millisecond, rate: 100000, log: discardLogger()})
+	return testPoolTwins(resolvers, fanout, TwinsAuto)
+}
+
+// testPoolTwins is testPool with twin queries as twins says.
+func testPoolTwins(resolvers []Endpoint, fanout int, twins TwinsMode) *pool {
+	p := newPool(resolvers, poolConfig{fanout: fanout, timeout: 300 * time.Millisecond, rate: 100000, twins: twins, log: discardLogger()})
 	p.minBackoff = 200 * time.Millisecond
 	p.maxBackoff = 400 * time.Millisecond
 	return p

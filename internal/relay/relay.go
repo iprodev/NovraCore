@@ -35,6 +35,7 @@ package relay
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -447,8 +449,20 @@ type Server struct {
 	Route Router
 	// Idle, if set, ends a connection that nothing went over, either way,
 	// for that long (transport.JoinIdle).
-	Idle   time.Duration
-	Logger *slog.Logger
+	Idle time.Duration
+	// NamesOverHTTPS, if set, are resolvers whose port 53 a stream is not
+	// passed on to: the DNS queries in it are asked over HTTPS at the
+	// address given (https://1.1.1.1/dns-query), and plain only if that
+	// fails. A client that asks names plain through the tunnel, as one on
+	// a way over DNS does to spare the tunnel a TLS handshake, has them
+	// encrypted again from here to the resolver (PublicNamesOverHTTPS).
+	NamesOverHTTPS map[netip.Addr]string
+	// NamesRoots, if set, are the authorities trusted for them.
+	NamesRoots *x509.CertPool
+	Logger     *slog.Logger
+
+	namesOnce sync.Once
+	namesAt   *namesClients
 }
 
 // A Router decides where a relay's destinations are reached from.
@@ -678,6 +692,9 @@ func (s *Server) dial(ctx context.Context, dst transport.Address) (net.Conn, err
 	candidates, err := s.resolve(ctx, dst)
 	if err != nil {
 		return nil, err
+	}
+	if conn := s.names(dst); conn != nil {
+		return conn, nil
 	}
 	timeout := s.DialTimeout
 	if timeout <= 0 {

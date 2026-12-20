@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 // ClientID routes upstream packets to one tunnel session on the server. It
@@ -37,11 +38,12 @@ type Profile interface {
 	// UpstreamSize is the payload size of a query carrying packets
 	// (none for a poll).
 	UpstreamSize(packets [][]byte) int
-	// AppendUpstream appends the payload of such a query to dst.
-	AppendUpstream(dst []byte, id ClientID, packets [][]byte) []byte
-	// ParseUpstream extracts the client ID and packets from a query
-	// payload. Returned packets alias payload.
-	ParseUpstream(payload []byte) (ClientID, [][]byte, error)
+	// AppendUpstream appends the payload of such a query to dst; twin
+	// marks a query that may come twice (twins.go).
+	AppendUpstream(dst []byte, id ClientID, twin bool, packets [][]byte) []byte
+	// ParseUpstream extracts the client ID, the twin mark and the packets
+	// from a query payload. Returned packets alias payload.
+	ParseUpstream(payload []byte) (id ClientID, twin bool, packets [][]byte, err error)
 
 	// FrameSize is the downstream size of one packet of n bytes.
 	FrameSize(n int) int
@@ -70,18 +72,52 @@ func ProfileByName(name string) (Profile, error) {
 	return nil, fmt.Errorf("dnswire: unknown profile %q", name)
 }
 
+// The nonce of each query is a count taken through a keyed permutation: no
+// two of the next 65536 queries of this process share a name, where two
+// random nonces of two bytes would meet within a few hundred. So a
+// resolver's cache answers none of them, and a server tells a query sent
+// again, its twin or a resolver's retry, from another query (twins.go). Through the permutation
+// the nonces look no more ordered than random ones.
+var (
+	nonceCount atomic.Uint32
+	nonceKeys  [4]uint8
+)
+
+func init() {
+	var seed [6]byte
+	rand.Read(seed[:])
+	copy(nonceKeys[:], seed[:4])
+	nonceCount.Store(uint32(seed[4])<<8 | uint32(seed[5]))
+}
+
+// nextNonce returns the next nonce: a four-round Feistel network, keyed
+// at random, over the count; a permutation of 16 bits, whatever its round.
+func nextNonce() uint16 {
+	x := uint16(nonceCount.Add(1))
+	l, r := uint8(x>>8), uint8(x)
+	for _, k := range nonceKeys {
+		l, r = r, l^uint8((uint32(r)+uint32(k)+1)*0x9e3779b1>>24)
+	}
+	return uint16(l)<<8 | uint16(r)
+}
+
 // ---------------------------------------------------------------------------
 // Native
 //
-//	upstream:   hdr(1) | client id(2) | nonce(2) | { uvarint len | bytes }*
+//	upstream:   hdr(1) | client id(4) | nonce(2) | { uvarint len | bytes }*
 //	downstream: { uvarint len | bytes }*
 //
-// hdr holds the version (1) in its top three bits; the other bits are zero.
+// hdr holds the version (2) in its top three bits, and in its lowest bit
+// whether the query may come twice, through the resolvers of two services:
+// the server then keeps its answer for the copy that comes late (twins.go).
+// The other bits are zero. A query of another version, an older client's,
+// is malformed: it is turned away whole, never read as one of this.
 
 const (
-	nativeVersion   = 1
+	nativeVersion   = 2
 	nativeHeader    = nativeVersion << 5
-	nativeIDLen     = 2
+	nativeTwin      = 1 // in hdr: the query may come twice
+	nativeIDLen     = 4
 	nativeNonceLen  = 2
 	nativeOverhead  = 1 + nativeIDLen + nativeNonceLen
 	nativeMaxPacket = 1 << 14 // two uvarint bytes are always enough
@@ -100,12 +136,15 @@ func (nativeProfile) UpstreamSize(packets [][]byte) int {
 	return n
 }
 
-func (nativeProfile) AppendUpstream(dst []byte, id ClientID, packets [][]byte) []byte {
-	dst = append(dst, nativeHeader)
+func (nativeProfile) AppendUpstream(dst []byte, id ClientID, twin bool, packets [][]byte) []byte {
+	hdr := byte(nativeHeader)
+	if twin {
+		hdr |= nativeTwin
+	}
+	dst = append(dst, hdr)
 	dst = append(dst, id[:nativeIDLen]...)
-	var nonce [nativeNonceLen]byte
-	rand.Read(nonce[:])
-	dst = append(dst, nonce[:]...)
+	dst = binary.BigEndian.AppendUint16(dst, nextNonce())
+
 	for _, p := range packets {
 		dst = binary.AppendUvarint(dst, uint64(len(p)))
 		dst = append(dst, p...)
@@ -113,14 +152,16 @@ func (nativeProfile) AppendUpstream(dst []byte, id ClientID, packets [][]byte) [
 	return dst
 }
 
-func (nativeProfile) ParseUpstream(b []byte) (ClientID, [][]byte, error) {
-	var id ClientID
-	if len(b) < nativeOverhead || b[0] != nativeHeader {
-		return id, nil, ErrMalformed
+func (nativeProfile) ParseUpstream(b []byte) (id ClientID, twin bool, packets [][]byte, err error) {
+	if len(b) < nativeOverhead || b[0]&^nativeTwin != nativeHeader {
+		return id, false, nil, ErrMalformed
 	}
 	copy(id[:], b[1:1+nativeIDLen])
-	packets, err := parseUvarintFrames(b[nativeOverhead:])
-	return id, packets, err
+	packets, err = parseUvarintFrames(b[nativeOverhead:])
+	if err != nil {
+		return ClientID{}, false, nil, err
+	}
+	return id, b[0]&nativeTwin != 0, packets, nil
 }
 
 func (nativeProfile) FrameSize(n int) int { return uvarintLen(n) + n }

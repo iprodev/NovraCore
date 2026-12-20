@@ -169,7 +169,7 @@ func rawQueryID(t *testing.T, id uint16, name string, typ dnsmessage.Type, edns 
 
 func TestServerAnswersLikeAnAuthoritativeServer(t *testing.T) {
 	_, addr := startServer(t, Native)
-	tunnel, _ := fullShape.encode(Native.AppendUpstream(nil, NewClientID(), nil), mustZone(t, "t.example.com"))
+	tunnel, _ := fullShape.encode(Native.AppendUpstream(nil, NewClientID(), false, nil), mustZone(t, "t.example.com"))
 
 	tests := []struct {
 		name    string
@@ -204,11 +204,63 @@ func TestServerAnswersLikeAnAuthoritativeServer(t *testing.T) {
 	}
 }
 
+// TestTheServerTurnsAwayAnOlderClient: a query in the format before this
+// one, as an older client makes it, is turned away whole, as a name that
+// is no tunnel's: nothing it carries is delivered, and no session is
+// made for it. A query in this format, sent beside it, is read.
+func TestTheServerTurnsAwayAnOlderClient(t *testing.T) {
+	srv, addr := startServer(t, Native)
+	z := mustZone(t, "t.example.com")
+	// Version 1: hdr 0x20, a client ID of two bytes, a nonce of two, then
+	// packets. The second is one that read as this version, a client ID
+	// of four bytes, would be whole: two empty packets and "hello" there,
+	// a nonce of two zeros and "hello" here.
+	for _, old := range [][]byte{
+		{0x20, 0xab, 0xcd, 0x12, 0x34, 5, 'h', 'e', 'l', 'l', 'o'},
+		{0x20, 0xab, 0xcd, 0x12, 0x34, 0, 0, 5, 'h', 'e', 'l', 'l', 'o'},
+	} {
+		name, err := fullShape.encode(old, z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, answers := exchange(t, addr, rawQuery(t, name.String(), dnsmessage.TypeTXT, 1232)); h.RCode != dnsmessage.RCodeNameError || answers != 0 {
+			t.Errorf("an older client's query (% x) in TXT: rcode %v with %d answers; want %v, none", old, h.RCode, answers, dnsmessage.RCodeNameError)
+		}
+		if h, answers := exchange(t, addr, rawQuery(t, name.String(), dnsmessage.TypeA, 1232)); h.RCode != dnsmessage.RCodeSuccess || answers != 0 {
+			t.Errorf("an older client's query (% x) in A: rcode %v with %d answers; want no data", old, h.RCode, answers)
+		}
+	}
+	sessions := srv.Sessions()
+	sessions.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 64)
+	if n, from, err := sessions.ReadFrom(buf); err == nil {
+		t.Fatalf("delivered %q from %v", buf[:n], from)
+	}
+	srv.sessions.mu.Lock()
+	made := len(srv.sessions.clients)
+	srv.sessions.mu.Unlock()
+	if made != 0 {
+		t.Fatalf("%d sessions made", made)
+	}
+
+	name, err := fullShape.encode(Native.AppendUpstream(nil, NewClientID(), false, [][]byte{[]byte("hello")}), z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, answers := exchange(t, addr, rawQuery(t, name.String(), dnsmessage.TypeTXT, 1232)); h.RCode != dnsmessage.RCodeSuccess || answers != 1 {
+		t.Errorf("a query of this format: rcode %v with %d answers", h.RCode, answers)
+	}
+	sessions.SetReadDeadline(time.Now().Add(time.Second))
+	if n, _, err := sessions.ReadFrom(buf); err != nil || string(buf[:n]) != "hello" {
+		t.Fatalf("a query of this format delivered %q, %v", buf[:n], err)
+	}
+}
+
 func TestServerOverTCP(t *testing.T) {
 	_, udp, tcp := startServerOn(t, Native, true)
 	zone := mustZone(t, "t.example.com")
 	poll := func() string {
-		name, _ := fullShape.encode(Native.AppendUpstream(nil, NewClientID(), nil), zone)
+		name, _ := fullShape.encode(Native.AppendUpstream(nil, NewClientID(), false, nil), zone)
 		return name.String()
 	}
 

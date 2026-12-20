@@ -5,6 +5,7 @@ package dnswire
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"log/slog"
 	"net"
 	"os"
@@ -77,8 +78,13 @@ type ClientConn struct {
 	heard   atomic.Bool
 	// first is the type the queries before that went in.
 	first Record
-	// packets are those the query being made carries.
+	// packets are those the query being made carries, and twin whether
+	// it is marked as one that may come twice.
 	packets [][]byte
+	twin    bool
+	// twins tells, where the link may send a query twice, whether it does
+	// now (transport.Twinner).
+	twins func() bool
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -138,6 +144,9 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 	}
 	if pr, ok := link.(transport.Prober); ok {
 		pr.SetProber(c.strayPoll)
+	}
+	if tw, ok := link.(transport.Twinner); ok {
+		c.twins = tw.Twins
 	}
 	if ct, ok := link.(transport.CarryTeller); ok {
 		ct.TellCarried(func(resp []byte) bool {
@@ -317,7 +326,8 @@ func (c *ClientConn) sendLoop() {
 
 func (c *ClientConn) send(packets [][]byte) error {
 	c.packets = packets
-	payload := c.cfg.Profile.AppendUpstream(nil, c.ClientID(), packets)
+	c.twin = c.twins != nil && c.twins()
+	payload := c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.twin, packets)
 	name, err := c.shape.encode(payload, c.cfg.Zone)
 	if err != nil {
 		return err
@@ -366,7 +376,7 @@ func (c *ClientConn) send(packets [][]byte) error {
 // session: what a link asks a resolver to tell whether it carries the
 // type, touching no session.
 func (c *ClientConn) strayPoll(rec uint16) ([]byte, error) {
-	payload := c.cfg.Profile.AppendUpstream(nil, NewClientID(), nil)
+	payload := c.cfg.Profile.AppendUpstream(nil, NewClientID(), false, nil)
 	name, err := c.shape.encode(payload, c.cfg.Zone)
 	if err != nil {
 		return nil, err
@@ -376,7 +386,7 @@ func (c *ClientConn) strayPoll(rec uint16) ([]byte, error) {
 
 // repack is the payload of the query being made, under the ID now.
 func (c *ClientConn) repack([]byte) ([]byte, error) {
-	return c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.packets), nil
+	return c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.twin, c.packets), nil
 }
 
 // dropOwedPolls forgets the polls owed for answers that carried data.
@@ -396,6 +406,7 @@ func (c *ClientConn) dropOwedPolls() {
 func (c *ClientConn) recvLoop() {
 	defer c.wg.Done()
 	buf := make([]byte, maxMessageSize)
+	taken := newRecent()
 	for {
 		n, _, err := c.link.ReadFrom(buf)
 		if err != nil {
@@ -428,6 +439,15 @@ func (c *ClientConn) recvLoop() {
 			c.dropOwedPolls()
 			continue
 		}
+		question, err := questionName(buf[:n])
+		if err != nil {
+			continue
+		}
+		if packets = taken.fresh(question, packets); len(packets) == 0 {
+			// The slower answer of a query and its twin: its packets came
+			// in with the first, and it owes no poll.
+			continue
+		}
 		c.heard.Store(true)
 		for _, p := range packets {
 			select {
@@ -448,4 +468,54 @@ func (c *ClientConn) recvLoop() {
 			}
 		}
 	}
+}
+
+// recentAnswers is how many answered queries are remembered, to tell the
+// answer to a twin query from its pair's.
+const recentAnswers = 128
+
+// recent remembers the last queries answered, by their names, and the
+// packets their answers carried. A query and its twin share a name, and
+// their answers carry the same packets, or the twin's some of them (it
+// was asked in a less roomy type), or, where the server no longer had its
+// pair's answer, others: what was not taken with the first is taken with
+// the second. Packets are told apart only within the answers to one name:
+// a packet sent again, alike, comes in the answer to another query.
+type recent struct {
+	seed  maphash.Seed
+	ring  [recentAnswers]uint64 // names, the oldest replaced first
+	held  int                   // how many of ring are names
+	next  int
+	taken map[uint64][]uint64 // name → its answers' packets
+}
+
+func newRecent() *recent {
+	return &recent{seed: maphash.MakeSeed(), taken: make(map[uint64][]uint64, recentAnswers)}
+}
+
+// fresh returns those of packets, the answer to the query named question,
+// not taken with an earlier answer to it, and remembers them taken.
+func (r *recent) fresh(question []byte, packets [][]byte) [][]byte {
+	q := maphash.Bytes(r.seed, question)
+	had, known := r.taken[q]
+	if !known {
+		if r.held == recentAnswers {
+			delete(r.taken, r.ring[r.next])
+		} else {
+			r.held++
+		}
+		r.ring[r.next] = q
+		r.next = (r.next + 1) % recentAnswers
+	}
+	var out [][]byte
+	for _, p := range packets {
+		h := maphash.Bytes(r.seed, p)
+		if slices.Contains(had, h) {
+			continue
+		}
+		had = append(had, h)
+		out = append(out, p)
+	}
+	r.taken[q] = had
+	return out
 }
