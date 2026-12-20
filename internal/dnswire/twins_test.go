@@ -5,6 +5,7 @@ package dnswire
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -15,11 +16,18 @@ import (
 // data, with its sessions read into got.
 func startTwinServer(t *testing.T, delay time.Duration, keep time.Duration) (*Server, *net.UDPAddr, chan []byte) {
 	t.Helper()
+	return startTwinServerWith(t, ServerConfig{ResponseDelay: delay, TwinKeep: keep})
+}
+
+// startTwinServerWith is startTwinServer with the rest of cfg too.
+func startTwinServerWith(t *testing.T, cfg ServerConfig) (*Server, *net.UDPAddr, chan []byte) {
+	t.Helper()
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServer(conn, ServerConfig{Zone: mustZone(t, "t.example.com"), Profile: Native, ResponseDelay: delay, TwinKeep: keep})
+	cfg.Zone, cfg.Profile = mustZone(t, "t.example.com"), Native
+	srv, err := NewServer(conn, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,4 +530,221 @@ func TestAPacketSentAgainIsTakenAgain(t *testing.T) {
 			t.Fatalf("time %d: %q, %v", i+1, buf[:n], err)
 		}
 	}
+}
+
+// scriptLink is a link whose queries the test takes and whose answers the
+// test gives: what goes between a client and the server is the test's to
+// arrange. It says it sends twins, so the client marks its queries.
+type scriptLink struct {
+	queries chan []byte
+	answers chan []byte
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newScriptLink() *scriptLink {
+	return &scriptLink{queries: make(chan []byte, 256), answers: make(chan []byte, 16), closed: make(chan struct{})}
+}
+
+func (l *scriptLink) WriteTo(p []byte, _ net.Addr) (int, error) {
+	select {
+	case l.queries <- append([]byte(nil), p...):
+	default: // the test takes only the queries it wants
+	}
+	return len(p), nil
+}
+
+func (l *scriptLink) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case msg := <-l.answers:
+		return copy(p, msg), nil, nil
+	case <-l.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (l *scriptLink) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *scriptLink) Twins() bool                        { return true }
+func (l *scriptLink) LocalAddr() net.Addr                { return nil }
+func (l *scriptLink) SetDeadline(time.Time) error        { return nil }
+func (l *scriptLink) SetReadDeadline(time.Time) error    { return nil }
+func (l *scriptLink) SetWriteDeadline(t time.Time) error { return nil }
+
+// scriptedClient is a client over a scriptLink, and the address the server
+// knows it by.
+func scriptedClient(t *testing.T) (*ClientConn, *scriptLink, ClientAddr) {
+	t.Helper()
+	link := newScriptLink()
+	client, err := NewClientConn(link, ClientConfig{Zone: mustZone(t, "t.example.com"), Profile: Native, Record: RecordTXT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	from := ClientAddr(client.ClientID())
+	for i := nativeIDLen; i < len(from); i++ {
+		from[i] = 0
+	}
+	return client, link, from
+}
+
+// nextQuery is the next query the client sends, as it sends it.
+func (l *scriptLink) nextQuery(t *testing.T) []byte {
+	t.Helper()
+	select {
+	case q := <-l.queries:
+		return q
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client sent no query")
+		return nil
+	}
+}
+
+// inType is query q asked in record type rec, as another resolver asks it.
+func inType(t *testing.T, q []byte, rec Record) []byte {
+	t.Helper()
+	parsed, err := parseQuery(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := buildQuery(parsed.question.Name, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// rawAnswerOn reads the answer that comes on link, whole, and its packets.
+func rawAnswerOn(t *testing.T, link udpLink, within time.Duration) ([]byte, [][]byte) {
+	t.Helper()
+	link.SetReadDeadline(time.Now().Add(within))
+	buf := make([]byte, 4096)
+	n, _, err := link.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("no answer: %v", err)
+	}
+	payload, _, _, err := parseAnswer(buf[:n], mustZone(t, "t.example.com"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets, err := Native.ParseDownstream(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append([]byte(nil), buf[:n]...), packets
+}
+
+// takes reads from client the packets want, in any order, and fails if
+// one does not come.
+func takes(t *testing.T, client *ClientConn, want ...[]byte) {
+	t.Helper()
+	left := map[string]bool{}
+	for _, w := range want {
+		left[string(w)] = true
+	}
+	buf := make([]byte, 2048)
+	client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	defer client.SetReadDeadline(time.Time{})
+	for len(left) > 0 {
+		n, _, err := client.ReadFrom(buf)
+		if err != nil {
+			var missing []string
+			for w := range left {
+				missing = append(missing, fmt.Sprintf("%.12q", w))
+			}
+			t.Fatalf("the client did not take %v: %v", missing, err)
+		}
+		delete(left, string(buf[:n]))
+	}
+}
+
+// TestNewDataInATwinsAnswerInAnotherTypeIsTaken: a twin asked in a type
+// none of its pair's answer fits waits for data of its own, and gets other
+// data than its pair under the same name. The client takes both answers'
+// data, whichever comes first.
+func TestNewDataInATwinsAnswerInAnotherTypeIsTaken(t *testing.T) {
+	for _, twinFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("twin's answer first %v", twinFirst), func(t *testing.T) {
+			srv, addr, _ := startTwinServer(t, time.Second, 0)
+			client, script, from := scriptedClient(t)
+			pair, twin := dialLink(t, addr), dialLink(t, addr)
+			defer pair.Close()
+			defer twin.Close()
+			big, small := bytes.Repeat([]byte("B"), 500), []byte("small")
+
+			q := script.nextQuery(t)
+			pair.WriteTo(q, nil)
+			time.Sleep(100 * time.Millisecond)
+			twin.WriteTo(inType(t, q, RecordA), nil)
+			time.Sleep(100 * time.Millisecond)
+			srv.Sessions().WriteTo(big, from)
+			pairAnswer, pp := rawAnswerOn(t, pair, 3*time.Second)
+			if len(pp) != 1 || !bytes.Equal(pp[0], big) {
+				t.Fatalf("the pair got %d packets", len(pp))
+			}
+			time.Sleep(200 * time.Millisecond)
+			srv.Sessions().WriteTo(small, from)
+			twinAnswer, tp := rawAnswerOn(t, twin, 3*time.Second)
+			if len(tp) != 1 || !bytes.Equal(tp[0], small) {
+				t.Fatalf("the twin in A got %q; want data of its own", tp)
+			}
+
+			if twinFirst {
+				script.answers <- twinAnswer
+				script.answers <- pairAnswer
+			} else {
+				script.answers <- pairAnswer
+				script.answers <- twinAnswer
+			}
+			takes(t, client, big, small)
+		})
+	}
+}
+
+// TestNewDataInALateTwinsAnswerIsTaken: when the answer to a twin's pair
+// is no longer kept (the memory for kept answers was full), the twin is
+// answered as any query, with other data than its pair, under the same
+// name. The client takes it.
+func TestNewDataInALateTwinsAnswerIsTaken(t *testing.T) {
+	// Room for one answer kept, of a packet of up to 30 bytes.
+	room := int64(keptCost + 32)
+	srv, addr, _ := startTwinServerWith(t, ServerConfig{ResponseDelay: 200 * time.Millisecond, TwinMemory: room, TwinMemoryPerClient: room})
+	client, script, from := scriptedClient(t)
+	a, b := dialLink(t, addr), dialLink(t, addr)
+	defer a.Close()
+	defer b.Close()
+
+	q1 := script.nextQuery(t)
+	srv.Sessions().WriteTo([]byte("one"), from)
+	a.WriteTo(q1, nil)
+	first, p1 := rawAnswerOn(t, a, 3*time.Second)
+	if len(p1) != 1 || string(p1[0]) != "one" {
+		t.Fatalf("first answer %q", p1)
+	}
+	script.answers <- first
+	takes(t, client, []byte("one"))
+
+	// The next answer kept puts out the first.
+	q2 := script.nextQuery(t)
+	srv.Sessions().WriteTo([]byte("two"), from)
+	a.WriteTo(q2, nil)
+	second, p2 := rawAnswerOn(t, a, 3*time.Second)
+	if len(p2) != 1 || string(p2[0]) != "two" {
+		t.Fatalf("second answer %q", p2)
+	}
+	script.answers <- second
+	takes(t, client, []byte("two"))
+
+	// The first's twin, late: answered as any query.
+	srv.Sessions().WriteTo([]byte("three"), from)
+	b.WriteTo(q1, nil)
+	late, p3 := rawAnswerOn(t, b, 3*time.Second)
+	if len(p3) != 1 || string(p3[0]) != "three" {
+		t.Fatalf("the late twin got %q; want what waited, its pair's answer no longer kept", p3)
+	}
+	script.answers <- late
+	takes(t, client, []byte("three"))
 }

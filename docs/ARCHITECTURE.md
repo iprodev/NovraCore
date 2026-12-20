@@ -551,6 +551,29 @@ Implemented:
   is probed, so the tunnel never stalls on its own.
 - **Fan-out.** With `fanout: N` every query goes to N resolvers at once.
   Duplicates are harmless because KCP drops them; the fastest answer wins.
+- **Twin queries** (core v0.71.0; `"twins"`: `auto`, the default, `off`,
+  `always`). On a line that loses queries, each query also goes to a
+  resolver of another service, out of what is left over of that service's
+  budget (above half its bucket, and never while a query waits for
+  budget): one asked in the same record type first, the best scored, then
+  any other. They are on for a connection's first 30 queries where there
+  are two services, when they cost a few dozen queries and connecting gains
+  most from them; then on when at least 10% of the queries whose fate is
+  known over the last 10 s were lost (of 30 at least), and off when fewer
+  than 5% over 30 s were: soon on, late off. (At 5% loss each way, twins
+  always on against off: echo p90 −39%, p50 −20%, 32 KiB −10%, way back
+  after 30 s of silence −9%, but connecting 3% slower, for twice the
+  queries; so 10% and 5%, not 5% and 2.5%. Measured 2026-12-20.) Each query of a
+  pair counts for itself, so that twins, which hide loss from the session,
+  do not hide it from the count. While they are on, the wire marks its
+  queries (§7.2). The server answers a copy of a query that comes while it
+  waits with the same answer (a resolver asking again is answered so too),
+  and keeps the answers of marked queries for 15 s for the copy that comes
+  late, within `twin_memory_mb` (§13); a twin asked in a smaller type gets
+  what of the answer fits, and when nothing does, waits for data that fits
+  it, as a query of its own. The client takes each packet once: it tells
+  the answers to a query and its twin by the query's name, and a packet
+  sent again alike, in the answer to another query, is taken again.
 - At most 256 queries are in flight; beyond that, queries are dropped like
   packets on a full link and KCP retransmits.
 - **Cut-short answers.** An answer over UDP with the TC bit (the resolver
