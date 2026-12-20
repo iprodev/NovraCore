@@ -25,6 +25,9 @@ type fakeResolver struct {
 	silent atomic.Bool
 	forge  atomic.Bool
 	seen   atomic.Int64
+	// dropEvery, if set, drops every so many queries, as a lossy line
+	// does.
+	dropEvery atomic.Int64
 }
 
 func newFakeResolver(t *testing.T, delay time.Duration) *fakeResolver {
@@ -50,8 +53,8 @@ func (f *fakeResolver) serve() {
 		if err != nil {
 			return
 		}
-		f.seen.Add(1)
-		if f.silent.Load() {
+		seen := f.seen.Add(1)
+		if every := f.dropEvery.Load(); f.silent.Load() || every > 0 && seen%every == 0 {
 			continue
 		}
 		resp := answer(buf[:n], 0)
@@ -105,7 +108,7 @@ func query(t *testing.T) ([]byte, uint16) {
 }
 
 func testPool(resolvers []Endpoint, fanout int) *pool {
-	p := newPool(resolvers, poolConfig{fanout: fanout, timeout: 300 * time.Millisecond, log: discardLogger()})
+	p := newPool(resolvers, poolConfig{fanout: fanout, timeout: 300 * time.Millisecond, rate: 100000, log: discardLogger()})
 	p.minBackoff = 200 * time.Millisecond
 	p.maxBackoff = 400 * time.Millisecond
 	return p

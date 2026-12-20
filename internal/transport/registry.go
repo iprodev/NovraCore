@@ -73,6 +73,10 @@ type Env struct {
 	// http3, over HTTP/3 where UDP gets through, as the browser does with
 	// a site that offers it.
 	Web func(address string, http3 bool) http.RoundTripper
+	// System, if set, returns the resolvers of the network the device is
+	// on (host:port, or an address alone): a DNS carrier counts them, with
+	// those at private addresses, as one service, the network's own.
+	System func() []string
 	// RTC, if set, is the host's own WebRTC, a browser's (the Android
 	// app's WebView): it opens a data channel with a peer connection of
 	// its own, whose offer it answers with answer (an SDP answer; the

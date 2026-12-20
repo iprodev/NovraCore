@@ -446,11 +446,14 @@ Implemented:
 - **TCP and TLS: a few persistent connections per resolver** (up to four), each
   with many queries under way and answers accepted in any order. Queries get
   message IDs of their own on the connection, so repeated IDs from above cannot
-  be confused, and answers must still match the question. A query whose
-  connection is lost — resolvers close idle connections — is sent once more on
-  another. Connections idle for 30 s are closed, and so is one on which
-  nothing at all arrived while an answer was awaited: after a change of
-  network, old connections die without anyone saying so.
+  be confused, and answers must still match the question. Connections idle
+  for 30 s are closed, and so is one on which nothing at all has arrived
+  since a query went over it two round trips and a second ago (2.5 to 4 s):
+  after a change of network, or when a middlebox forgets it, a connection
+  dies without anyone saying so. Every query on a connection that is lost is
+  sent again at once on another, without waiting for the session above to
+  send it again; when that one is lost too, or cannot be made, the pool sends
+  it at once to a resolver of another service (core v0.70.0).
 - **HTTPS: one POST per query over HTTP/2**, with the message ID zeroed as
   RFC 8484 asks, no `User-Agent`, and no proxy taken from the environment. A
   connection that went quiet for 10 s is checked with a ping.
@@ -479,52 +482,85 @@ Implemented:
   required; over TLS only the ALPN list is changed, to `dot`, so that
   resolvers which insist on it keep working. What is inside the connection,
   such as HTTP/2 settings, is not imitated: only the resolver sees it.
+- **Services** (core v0.70.0). A service is the operator behind resolvers,
+  not an address: Google is 8.8.8.8, 8.8.4.4, their IPv6 twins and
+  `dns.google` in every form; Cloudflare 1.1.1.1, 1.0.0.1 and
+  `cloudflare-dns.com`; Quad9 9.9.9.9, 149.112.112.112 and `dns.quad9.net`;
+  the network's own resolvers (the modem's, the operator's, any at a private
+  address) are one, `local`; any other is one of its own, by its address
+  (`carrier.ServiceOf`). A service limits a sender over all its addresses,
+  and bans a sender for all of them, so the budget, bans and searches go by
+  service.
 - **Health scoring.** Each resolver keeps a smoothed RTT and a smoothed loss
   rate; its score is `rtt × (1 + 4 × loss)`. Each query goes to the better of
   two randomly chosen usable resolvers ("power of two choices"), which favours
-  good resolvers without putting all load on one. Scores are comparable across
-  transports: only the time to an answer counts.
+  good resolvers without putting all load on one; of one service's resolvers,
+  the same way (a lossy UDP loses to the same service's TCP: tested). Scores
+  are comparable across transports: only the time to an answer counts. A
+  query fanned out goes to as many services, not to one twice.
 - **Exploring.** One query in 32 goes to a resolver chosen without regard to
   its score, so that a resolver not tried yet, or one that looked bad a while
   ago, can prove better than the ones in use.
+- **Budget per service.** Each service may be sent 8 queries a second at
+  first, with bursts of half a second's worth (so no second sees more than
+  one and a half times the rate); the budget grows by a fifth every 30 s in
+  which it held queries back, and only then, up to 30 a second. A query no
+  service has budget for waits for one, up to a second, rather than being
+  dropped: the wire puts more packets into a query that waited. `"rate_limit":
+  N` fixes each service's budget at N instead.
+- **Bans.** A service that has answered nothing for 10 s, with at least 5
+  queries in a row unanswered (one asked little is not judged), while another
+  service answered meanwhile, is taken to have banned the device: it is left
+  alone 5 minutes, then asked one query; unanswered, 10 minutes, then 30, and
+  30 after that; its leaves start again from 5 after an hour unbanned. Its
+  share is not handed to the others: while one service is banned, no budget
+  grows. Its record type is not touched. The rate it was banned at (no more
+  than its budget when its silence began) is remembered for the network
+  (§9.1, `"bans"` on the carrier: `{"google": "12.0@1766190000"}`), and its
+  budget is held under half of it from then on, for 72 hours.
+- **A stalled line is not the resolvers.** When, of the services asked in the
+  last 10 s and not banned, at least two and more than half have been asked
+  without answering for 3 s (or three of their round trips), the line is
+  stalled: a query that came to nothing while it was is counted against
+  nothing (neither setting aside, nor ban, nor a try of a roomier type). When
+  resolvers of most services, at least two, were set aside within 30 s (as
+  when sending fails at once on a network that changed), they are all taken
+  back once one answers.
 - **Setting aside and probing.** Four failures in a row — no answer in
   `timeout_ms` (default 5000), a refused connection, a failed handshake — set a
-  resolver aside for 10 s, doubling up to 2 min each time a probe fails; when
-  the time is up it gets one probe query. If every resolver is set aside, the
-  one whose time ends first is probed, so the tunnel never stalls on its own.
+  resolver aside for 10 s, doubling up to 2 min each time a probe fails (not
+  for queries that were already under way); when the time is up it gets one
+  probe query. If every resolver is set aside, the one whose time ends first
+  is probed, so the tunnel never stalls on its own.
 - **Fan-out.** With `fanout: N` every query goes to N resolvers at once.
   Duplicates are harmless because KCP drops them; the fastest answer wins.
 - At most 256 queries are in flight; beyond that, queries are dropped like
   packets on a full link and KCP retransmits.
-- **Rate limit.** `"rate_limit": N` sends no resolver more than N queries a
-  second, with bursts of up to a second's worth; the rest is dropped in the
-  same way. Resolvers throttle or ban clients that ask too much. Without it,
-  each resolver's own rate is found: it starts at 50 a second, grows by half
-  every 2 s while more is asked of it, and is cut by 30 % when, near it, more
-  queries than usual go unanswered (a query counts as lost for this after
-  four round trips, 0.3 to 1.5 s). Whether the cut was right is seen two
-  windows on: a resolver that limits answers as many at the lower rate, while
-  on a lossy network the cut only cost answers, so it is undone and that loss
-  taken as the network's. Between 3 and 500 a second.
 - **Cut-short answers.** An answer over UDP with the TC bit (the resolver
   took less than the answer needs) is asked again of the same resolver over
   TCP (RFC 7766).
 - **Record types** (wire `"record": "auto"`). Each resolver is asked in the
-  roomiest of TXT, AAAA and A that it lets through: after three queries in a
-  row unanswered, or one answered without the tunnel's records (a censor's
-  answer), it is asked in the next; a type it has already carried takes
-  twelve unanswered in a row, since a lossy network loses a few in a row by
-  chance. The roomier type is tried again with one query after 5 min,
-  doubling to an hour each time it fails. Before the server has answered,
-  the client asks in the least roomy type of the usable resolvers, and starts
-  again under a new client ID if that changes, so that the server sizes its
-  packets for every resolver. `"records"` on the carrier says where each
-  resolver starts (`{"8.8.8.8:53": "aaaa"}`); the engine remembers it per
-  network (§9.1).
+  roomiest of TXT, AAAA and A that it lets through. Silence alone never
+  lowers its type: after three queries in a row unanswered in its type
+  (twelve for a type it has already carried, since a lossy network loses a
+  few in a row by chance), one query goes in A, the least roomy; only if that
+  is answered, and a query in its own type sent after it still goes
+  unanswered, is its type what is not let through, and it is asked in the
+  next; if A goes unanswered too, the resolver, or the line, is silent, and
+  its type stays. One answer without the tunnel's records (a censor's answer)
+  in a type it has never carried moves it at once. The roomier type is tried
+  again once it has given 20 answers in its own, not necessarily in a row,
+  with three queries; one answer is enough to go back, and when none comes,
+  twice as many answers are waited for before the next try, up to 80. Before
+  the server has answered, the client asks in the least roomy type of the
+  usable resolvers, and starts again under a new client ID if that changes,
+  so that the server sizes its packets for every resolver. `"records"` on the
+  carrier says where each resolver starts (`{"8.8.8.8:53": "aaaa"}`); the
+  engine remembers it per network (§9.1).
 - **Added and left out while running.** Resolvers are added to the links open
   (and those opened later) as they run, and left out of them, from the
-  settings (`dns_tunnel`) and from searches the engine makes when fewer than
-  two of a chain's resolvers answer (§9.1).
+  settings (`dns_tunnel`) and from searches the engine makes while resolvers
+  of fewer than three services answer for a chain (§9.1).
 - **Cover traffic** (optional). `"cover": {"every_ms": 5000, "names": [...]}`
   sends ordinary lookups (`A`, `AAAA` or `HTTPS`) of common names at random
   intervals to the resolvers in use, so that tunnel queries are not all they,
@@ -1462,29 +1498,39 @@ engine looks for others before it gives the chain up:
   them reaches the server.
 - If none does and `discovery.enabled` (the default), candidates are taken
   from the lists `discovery.lists` names, in that order, and graded with
-  the scan's four probes, 32 at a time, 4 s each, until four carry the
-  tunnel, then for 2 s more for up to eight, the fastest first, or until
-  45 s have passed. The lists: `system`, the network's own
-  resolvers (on Android, those the phone was given); `iran`, public
-  resolvers inside Iran (`internal/discover/lists/iran.txt`); `global`,
-  those of the large operators over UDP, TCP, TLS and HTTPS
-  (`lists/global.txt`). They come with the program and are never fetched.
+  the scan's four probes, 32 at a time, 4 s each, a service at a time (the
+  first address of each service, then the second: no service is asked much
+  at once), until resolvers of four services carry the tunnel, then for 2 s
+  more for up to eight services, at most two resolvers of each, the fastest
+  first, or until 45 s have passed. A search counts services
+  (`carrier.ServiceOf`, §6.2), not addresses: Google's UDP and TCP are one.
+  The lists: `system`, the network's own resolvers (on Android, those the
+  phone was given); `iran`, public resolvers inside Iran
+  (`internal/discover/lists/iran.txt`); `global`, those of the large
+  operators over UDP, TCP, TLS and HTTPS (`lists/global.txt`). They come
+  with the program and are never fetched.
 - What is found goes first in the chain, and is remembered for the
-  profile, the network and the chain (by its digest; at most eight, for
+  profile, the network and the chain (by its digest; at most 24, for
   sixteen chains), so that the next attempt there starts from it and does
   not search. Nothing found is said once in the log; one chain is not
   searched for again on one network within ten minutes.
 - While a chain over DNS is connected, the engine looks at its resolvers
   every 30 s: it remembers for the network the record type each that
-  answered is asked in (those not in TXT, at most eight), and when fewer
-  than two answer, it makes the same search and adds what it finds to the
-  chain as it runs. `engine.resolvers` (§11) lists them, how each fares,
-  and which the user left out.
-- `scan.start` makes the same search on demand, with the chain's own
-  resolvers as candidates too, and tells how it goes as it goes (§11);
-  with `keep`, what it finds is written into the profile, before the
-  chain's own. `novra scan -lists system,iran,global` searches the lists
-  from the command line.
+  answered is asked in (those not in TXT, at most 24) and the rate each
+  service banned the device at (72 hours, `"br "` before the chain's
+  digest); and while resolvers of fewer than three services answer, it
+  looks for more, at most every two minutes, until six services answer:
+  among the user's own, the chain's and the lists', none of a service that
+  answers for the chain or banned it, and none it asked for the chain in
+  the last hour; what it finds is added to the chain as it runs.
+  `engine.resolvers` (§11) lists them, how each fares, their services, the
+  services banned, and which the user left out.
+- `scan.start` makes the same search on demand, with the user's own
+  resolvers and the chain's as candidates too, until it has twelve
+  services, never asking a service the chain, connected, found banning it,
+  and tells how it goes as it goes (§11); with `keep`, what it finds is
+  written into the profile, before the chain's own. `novra scan -lists
+  system,iran,global` searches the lists from the command line.
 
 The lists ask about the tunnel's zone of resolvers that may log it. That is
 no more than the chain's own resolvers see, and the zone is no secret from

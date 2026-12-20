@@ -491,3 +491,155 @@ func TestClientsOverAGivenStream(t *testing.T) {
 		mu.Unlock()
 	}
 }
+
+// fadingResolver is a DNS server on TCP whose first connection goes dead
+// after its first answer, as one does that a middlebox forgot: it takes
+// queries and answers nothing, and says nothing either. The connections
+// after it answer, unless the listener is closed.
+type fadingResolver struct {
+	ln    net.Listener
+	conns atomic.Int64
+	mu    sync.Mutex
+	open  []net.Conn
+}
+
+func newFadingResolver(t *testing.T) *fadingResolver {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &fadingResolver{ln: ln}
+	t.Cleanup(func() {
+		ln.Close()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, c := range r.open {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := r.conns.Add(1)
+			r.mu.Lock()
+			r.open = append(r.open, c)
+			r.mu.Unlock()
+			go func() {
+				for answered := 0; ; answered++ {
+					var size [2]byte
+					if _, err := io.ReadFull(c, size[:]); err != nil {
+						return
+					}
+					msg := make([]byte, binary.BigEndian.Uint16(size[:]))
+					if _, err := io.ReadFull(c, msg); err != nil {
+						return
+					}
+					if n == 1 && answered > 0 {
+						continue // dead
+					}
+					resp := answer(msg, 0)
+					c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(resp))), resp...))
+				}
+			}()
+		}
+	}()
+	return r
+}
+
+func (r *fadingResolver) endpoint() Endpoint {
+	return Endpoint{Scheme: SchemeTCP, Addr: r.ln.Addr().(*net.TCPAddr).AddrPort()}
+}
+
+// TestALostConnectionsQueriesGoAgainAtOnce: the queries on a connection
+// that went dead without a word are sent again at once, on a new
+// connection, once nothing has come over it for a while: well before
+// their time runs out.
+func TestALostConnectionsQueriesGoAgainAtOnce(t *testing.T) {
+	r := newFadingResolver(t)
+	c := NewClient(r.endpoint(), Options{})
+	defer c.Close()
+	msg, _ := query(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	if _, _, err := c.Exchange(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		msg, id := query(t)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+			defer cancel()
+			resp, _, err := c.Exchange(ctx, msg)
+			if err == nil {
+				if got, _ := parseQuestion(resp); got.id != id {
+					err = fmt.Errorf("answer to %d, not %d", got.id, id)
+				}
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	if took := time.Since(start); took > lostAtLeast+time.Second {
+		t.Errorf("the answers took %v; the dead connection was not given up after %v", took, lostAtLeast)
+	}
+	if n := r.conns.Load(); n != 2 {
+		t.Errorf("%d connections, want 2", n)
+	}
+}
+
+// TestALostConnectionsQueriesGoToAnotherService: when the resolver whose
+// connection was lost cannot be reached again, its queries go at once to
+// a resolver of another service.
+func TestALostConnectionsQueriesGoToAnotherService(t *testing.T) {
+	r := newFadingResolver(t)
+	p := testPool([]Endpoint{r.endpoint()}, 1)
+	p.timeout = defaultQueryTimeout
+	defer p.Close()
+	if _, ok := roundTrip(t, p); !ok {
+		t.Fatal("no answer over the first connection")
+	}
+	other := newFakeResolver(t, 0)
+	p.add([]Endpoint{other.addr()}, nil)
+	r.ln.Close() // no connection to it any more
+	fading := p.list()[0]
+	start := time.Now()
+	want := map[uint16]bool{}
+	for i := 0; i < 5; i++ {
+		msg, id := query(t)
+		want[id] = true
+		if err := p.send(fading, msg, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, 4096)
+	p.SetReadDeadline(time.Now().Add(defaultQueryTimeout))
+	for len(want) > 0 {
+		n, _, err := p.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("%d answers missing: %v", len(want), err)
+		}
+		got, _ := parseQuestion(buf[:n])
+		delete(want, got.id)
+	}
+	if took := time.Since(start); took > lostAtLeast+time.Second {
+		t.Errorf("the answers took %v", took)
+	}
+	if n := other.seen.Load(); n < 5 {
+		t.Errorf("the other service was sent %d of them", n)
+	}
+}

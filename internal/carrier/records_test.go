@@ -7,7 +7,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,12 +298,13 @@ func TestATheWholeWay(t *testing.T) {
 	}
 }
 
-// A resolver remembered to carry AAAA alone starts there, and the roomier
-// type is tried again in time, and kept when it is let through.
+// A resolver remembered to carry A alone starts there, and the roomier
+// types are tried again once it has answered enough in its own, and kept
+// when they are let through.
 func TestRecordTypesRememberedAndTriedAgain(t *testing.T) {
 	srv, server, zone := wireServer(t)
 	all := censor(t, server, nil)
-	link := newPool([]Endpoint{all}, poolConfig{fanout: 1, timeout: time.Second, log: discardLogger(),
+	link := newPool([]Endpoint{all}, poolConfig{fanout: 1, timeout: time.Second, rate: 1000, log: discardLogger(),
 		records: map[string]string{all.String(): "a"}})
 	client, err := dnswire.NewClientConn(link, dnswire.ClientConfig{Zone: zone, Profile: dnswire.Native, Auto: true})
 	if err != nil {
@@ -311,54 +314,128 @@ func TestRecordTypesRememberedAndTriedAgain(t *testing.T) {
 	if st := link.Stats()[0]; st.Record != "a" {
 		t.Fatalf("starts in %q", st.Record)
 	}
-	// Time to try the roomier types: at once, for the test.
-	for i := 0; i < 2; i++ {
-		r := link.list()[0]
-		r.mu.Lock()
-		r.betterAt = time.Time{}
-		r.mu.Unlock()
+	for deadline := time.Now().Add(30 * time.Second); link.Stats()[0].Record != "txt"; {
 		carry(t, client, srv, 10)
-	}
-	if st := link.Stats()[0]; st.Record != "txt" {
-		t.Errorf("after the tries: %q", st.Record)
+		if time.Now().After(deadline) {
+			t.Fatalf("after 30 s still in %q", link.Stats()[0].Record)
+		}
 	}
 }
 
-// TestLossDoesNotMoveACarriedType: a resolver that has carried a type is
-// not moved off it by a few queries lost in a row, as a lossy network
-// loses them; one that never has, or that answers as a censor does, is.
+// TestLossDoesNotMoveACarriedType: a resolver whose queries go unanswered
+// in its type is moved off it only if a query in the least roomy type is
+// answered meanwhile, and not before typeFailAfterCarried in a row for a
+// type it has carried; one that answers as a censor does is moved at once.
 func TestLossDoesNotMoveACarriedType(t *testing.T) {
 	types := []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeAAAA, dnsmessage.TypeA}
-	now := time.Now()
 	log := discardLogger()
+	ask := func(r *resolver) dnsmessage.Type { return r.typeFor(types, dnsmessage.TypeTXT) }
 
 	r := &resolver{}
 	r.held(dnsmessage.TypeTXT, types, log)
 	for i := 0; i < typeFailAfterCarried-1; i++ {
-		r.missed(dnsmessage.TypeTXT, types, false, now, log)
+		r.missed(ask(r), types, false, false, time.Now(), log)
 	}
-	if r.rec != 0 {
-		t.Fatalf("moved off a carried type after %d losses", typeFailAfterCarried-1)
+	if got := ask(r); got != dnsmessage.TypeTXT || r.rec != 0 {
+		t.Fatalf("after %d losses of a carried type: asked in %v, own %v", typeFailAfterCarried-1, got, types[r.rec])
 	}
-	r.held(dnsmessage.TypeTXT, types, log)
-	for i := 0; i < typeFailAfterCarried; i++ {
-		r.missed(dnsmessage.TypeTXT, types, false, now, log)
+	r.missed(dnsmessage.TypeTXT, types, false, false, time.Now(), log)
+	// Now one query goes in A, to tell the type from silence.
+	if got := ask(r); got != dnsmessage.TypeA {
+		t.Fatalf("after %d unanswered in a row the next query went in %v, not A", typeFailAfterCarried, got)
 	}
-	if r.rec != 1 {
-		t.Errorf("still in TXT after %d unanswered in a row", typeFailAfterCarried)
+	// Unanswered as well: the resolver is what is silent; its type stays.
+	r.missed(dnsmessage.TypeA, types, false, false, time.Now(), log)
+	if r.rec != 0 || ask(r) != dnsmessage.TypeTXT {
+		t.Fatalf("moved to %v though A went unanswered too", types[r.rec])
 	}
 
 	fresh := &resolver{}
 	for i := 0; i < typeFailAfter; i++ {
-		fresh.missed(dnsmessage.TypeTXT, types, false, now, log)
+		fresh.missed(ask(fresh), types, false, false, time.Now(), log)
 	}
+	probe := ask(fresh)
+	if probe != dnsmessage.TypeA {
+		t.Fatalf("after %d unanswered in a type never carried, asked in %v, not A", typeFailAfter, probe)
+	}
+	fresh.held(probe, types, log)
+	if fresh.rec != 0 {
+		t.Fatalf("moved to %v on the answer in A alone", types[fresh.rec])
+	}
+	fresh.missed(ask(fresh), types, false, false, time.Now().Add(time.Millisecond), log)
 	if fresh.rec != 1 {
-		t.Errorf("a type never carried kept after %d unanswered", typeFailAfter)
+		t.Errorf("A answered, TXT unanswered after it: asked in %v, not AAAA", types[fresh.rec])
 	}
+
+	// A answered, then TXT answered too: the TXT lost was not the type's.
+	again := &resolver{}
+	for i := 0; i < typeFailAfter; i++ {
+		again.missed(ask(again), types, false, false, time.Now(), log)
+	}
+	again.held(ask(again), types, log)
+	again.held(ask(again), types, log)
+	again.missed(ask(again), types, false, false, time.Now().Add(time.Millisecond), log)
+	if again.rec != 0 {
+		t.Errorf("moved to %v though TXT was answered after A", types[again.rec])
+	}
+
 	censored := &resolver{}
-	censored.missed(dnsmessage.TypeTXT, types, true, now, log)
+	censored.missed(dnsmessage.TypeTXT, types, true, false, time.Now(), log)
 	if censored.rec != 1 {
 		t.Error("a censor's answer did not move it")
+	}
+}
+
+// TestBackToTheRoomierType: a resolver moved to a less roomy type tries the
+// roomier one with trialQueries queries once it has answered needFirst
+// times in its own, not necessarily in a row; one answer brings it back,
+// none has it wait twice as long.
+func TestBackToTheRoomierType(t *testing.T) {
+	types := []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeAAAA, dnsmessage.TypeA}
+	log := discardLogger()
+	r := &resolver{rec: 1}
+	answer := func(n int) {
+		for i := 0; i < n; i++ {
+			got := r.typeFor(types, dnsmessage.TypeTXT)
+			if got != dnsmessage.TypeAAAA {
+				t.Fatalf("answer %d: asked in %v", i, got)
+			}
+			r.held(got, types, log)
+			if i%5 == 2 {
+				// One lost now and then: the count goes on.
+				r.missed(r.typeFor(types, dnsmessage.TypeTXT), types, false, false, time.Now(), log)
+			}
+		}
+	}
+	answer(needFirst)
+	var tries []dnsmessage.Type
+	for i := 0; i < trialQueries+1; i++ {
+		tries = append(tries, r.typeFor(types, dnsmessage.TypeTXT))
+	}
+	if want := []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeTXT, dnsmessage.TypeTXT, dnsmessage.TypeAAAA}; !slices.Equal(tries, want) {
+		t.Fatalf("after %d answers asked in %v, want %v", needFirst, tries, want)
+	}
+	r.held(dnsmessage.TypeAAAA, types, log)
+	for i := 0; i < trialQueries; i++ {
+		r.missed(dnsmessage.TypeTXT, types, false, false, time.Now(), log)
+	}
+	if r.rec != 1 {
+		t.Fatalf("no try answered, yet asked in %v", types[r.rec])
+	}
+	// The next try only after twice as many answers.
+	answer(2*needFirst - 1)
+	if got := r.typeFor(types, dnsmessage.TypeTXT); got != dnsmessage.TypeAAAA {
+		t.Fatalf("tried again after %d answers", 2*needFirst-1)
+	}
+	r.held(dnsmessage.TypeAAAA, types, log)
+	got := r.typeFor(types, dnsmessage.TypeTXT)
+	if got != dnsmessage.TypeTXT {
+		t.Fatalf("not tried after %d answers: %v", 2*needFirst, got)
+	}
+	r.missed(got, types, false, false, time.Now(), log)
+	r.held(r.typeFor(types, dnsmessage.TypeTXT), types, log)
+	if r.rec != 0 {
+		t.Errorf("one try of three answered, yet asked in %v", types[r.rec])
 	}
 }
 
@@ -367,29 +444,120 @@ func TestLossDoesNotMoveACarriedType(t *testing.T) {
 // type goes in the resolver's.
 func TestTheTypeAskedIn(t *testing.T) {
 	types := []dnsmessage.Type{dnsmessage.TypeTXT, dnsmessage.TypeAAAA, dnsmessage.TypeA}
-	now := time.Now()
 	log := discardLogger()
 	r := &resolver{}
-	if got := r.typeFor(now, types, dnsmessage.TypeAAAA); got != dnsmessage.TypeAAAA {
+	if got := r.typeFor(types, dnsmessage.TypeAAAA); got != dnsmessage.TypeAAAA {
 		t.Errorf("a resolver in TXT asked in AAAA: %v", got)
 	}
 	for i := 0; i < typeFailAfter; i++ {
-		r.missed(dnsmessage.TypeAAAA, types, false, now, log)
+		r.missed(dnsmessage.TypeAAAA, types, false, false, time.Now(), log)
 	}
+	if got := r.typeFor(types, dnsmessage.TypeAAAA); got != dnsmessage.TypeA {
+		t.Fatalf("after AAAA went unanswered, not asked in A: %v", got)
+	}
+	r.held(dnsmessage.TypeA, types, log)
+	r.missed(dnsmessage.TypeAAAA, types, false, false, time.Now().Add(time.Millisecond), log)
 	if r.rec != 2 {
-		t.Errorf("after AAAA went unanswered, asked in %v", types[r.rec])
+		t.Errorf("after AAAA went unanswered and A was answered, asked in %v", types[r.rec])
 	}
 	for _, asked := range types[:2] {
-		if got := r.typeFor(now, types, asked); got != dnsmessage.TypeA {
+		if got := r.typeFor(types, asked); got != dnsmessage.TypeA {
 			t.Errorf("a resolver in A, asked in %v: %v", asked, got)
 		}
 	}
 	// No roomier try for a query asked in a less roomy type.
-	r.betterAt = now.Add(-time.Second)
-	if got := r.typeFor(now, types, dnsmessage.TypeA); got != dnsmessage.TypeA || r.trying {
+	r.trialLeft = trialQueries
+	if got := r.typeFor(types, dnsmessage.TypeA); got != dnsmessage.TypeA || r.trialOut != 0 {
 		t.Errorf("a try of AAAA for a query in A: %v", got)
 	}
-	if got := r.typeFor(now, types, dnsmessage.TypeTXT); got != dnsmessage.TypeAAAA || !r.trying {
+	if got := r.typeFor(types, dnsmessage.TypeTXT); got != dnsmessage.TypeAAAA || r.trialOut != 1 {
 		t.Errorf("no try of AAAA for a query in TXT: %v", got)
 	}
+}
+
+// silencer is a resolver in front of another that can be made silent: as
+// the line is, when it stalls.
+func silencer(t *testing.T, inner Endpoint) (Endpoint, *atomic.Bool) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	silent := new(atomic.Bool)
+	upstream := NewClient(inner, Options{})
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if silent.Load() {
+				continue
+			}
+			q := append([]byte(nil), buf[:n]...)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if resp, _, err := upstream.Exchange(ctx, q); err == nil && !silent.Load() {
+					pc.WriteTo(resp, from)
+				}
+			}()
+		}
+	}()
+	return Endpoint{Scheme: SchemeUDP, Addr: pc.LocalAddr().(*net.UDPAddr).AddrPort()}, silent
+}
+
+// TestTheLineSilentAWhile: when every resolver goes silent for ten seconds,
+// as a stalled line does, nothing is counted against them: when the line
+// comes back, each is asked in the record type it was asked in before, none
+// is set aside or banned, and the tunnel goes on.
+func TestTheLineSilentAWhile(t *testing.T) {
+	srv, server, zone := wireServer(t)
+	noTXT, quiet1 := silencer(t, censor(t, server, map[dnsmessage.Type]censorship{dnsmessage.TypeTXT: dropped}))
+	all, quiet2 := silencer(t, censor(t, server, nil))
+	other, quiet3 := silencer(t, censor(t, server, nil))
+	link := newPool([]Endpoint{noTXT, all, other}, poolConfig{fanout: 1, timeout: defaultQueryTimeout, rate: 1000, log: discardLogger(),
+		records: map[string]string{noTXT.String(): "aaaa"}})
+	client, err := dnswire.NewClientConn(link, dnswire.ClientConfig{Zone: zone, Profile: dnswire.Native, Auto: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	want := map[Endpoint]string{noTXT: "aaaa", all: "txt", other: "txt"}
+	check := func(when string) {
+		t.Helper()
+		for _, st := range link.Stats() {
+			if st.Record != want[st.Endpoint] || !st.Alive || st.Banned {
+				t.Errorf("%s: %s asked in %q (alive %v, banned %v), want %q", when, st.Endpoint, st.Record, st.Alive, st.Banned, want[st.Endpoint])
+			}
+		}
+	}
+	carry(t, client, srv, 20)
+	check("before")
+
+	for _, q := range []*atomic.Bool{quiet1, quiet2, quiet3} {
+		q.Store(true)
+	}
+	stop := make(chan struct{})
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+				client.WriteTo([]byte(fmt.Sprintf("in the silence %d", i)), nil)
+			}
+		}
+	}()
+	time.Sleep(10 * time.Second)
+	for _, q := range []*atomic.Bool{quiet1, quiet2, quiet3} {
+		q.Store(false)
+	}
+	time.Sleep(defaultQueryTimeout + time.Second) // what was asked in the silence times out
+	close(stop)
+	check("after ten seconds of silence")
+	carry(t, client, srv, 20)
+	check("once carrying again")
 }

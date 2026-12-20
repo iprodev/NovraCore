@@ -13,15 +13,15 @@ import (
 
 func TestRateLimit(t *testing.T) {
 	// The bucket itself, with the clock in hand.
-	r := &resolver{}
+	r := newService("test")
 	t0 := time.Now()
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 5; i++ {
 		if !r.allow(t0, 10) {
-			t.Fatalf("query %d of a burst of 10 refused", i)
+			t.Fatalf("query %d of a burst of half a second's worth refused", i)
 		}
 	}
 	if r.allow(t0, 10) {
-		t.Error("an eleventh query in the same instant allowed")
+		t.Error("a sixth query in the same instant allowed")
 	}
 	if !r.allow(t0.Add(100*time.Millisecond), 10) || r.allow(t0.Add(100*time.Millisecond), 10) {
 		t.Error("a tenth of a second should allow exactly one more")
@@ -32,26 +32,37 @@ func TestRateLimit(t *testing.T) {
 			allowed++
 		}
 	}
-	if allowed != 10 {
-		t.Errorf("after a long pause %d queries allowed at once, want 10", allowed)
+	if allowed != 5 {
+		t.Errorf("after a long pause %d queries allowed at once, want 5", allowed)
 	}
-	if !(&resolver{}).allow(t0, 0) {
-		t.Error("no limit refused a query")
+	// With no rate set, the service's own budget: startRate a second.
+	own := newService("own")
+	allowed = 0
+	for i := 0; i < 30; i++ {
+		if own.allow(t0, 0) {
+			allowed++
+		}
+	}
+	if allowed != startRate/2 {
+		t.Errorf("a new service let %d queries through at once, want %d", allowed, startRate/2)
 	}
 
-	// And in a pool: what is over the limit never reaches the resolver.
+	// And in a pool: what is over the limit waits for it, and so reaches
+	// the resolver at its pace.
 	f := newFakeResolver(t, 0)
 	p := newPool([]Endpoint{f.addr()}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, rate: 20, log: discardLogger()})
 	defer p.Close()
-	for i := 0; i < 200; i++ {
-		msg, _ := query(t)
-		if _, err := p.WriteTo(msg, nil); err != nil {
-			t.Fatal(err)
+	go func() {
+		for i := 0; i < 200; i++ {
+			msg, _ := query(t)
+			if _, err := p.WriteTo(msg, nil); err != nil {
+				return
+			}
 		}
-	}
-	time.Sleep(100 * time.Millisecond)
-	if n := f.seen.Load(); n < 20 || n > 24 {
-		t.Errorf("resolver saw %d of 200 queries at a limit of 20 a second", n)
+	}()
+	time.Sleep(time.Second)
+	if n := f.seen.Load(); n < 27 || n > 33 {
+		t.Errorf("resolver saw %d queries in a second at a limit of 20 a second, half a second's worth at once", n)
 	}
 }
 
@@ -93,7 +104,7 @@ func TestCoverTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := Endpoint{Scheme: SchemeUDP, Addr: conn.LocalAddr().(*net.UDPAddr).AddrPort()}
-	p := newPool([]Endpoint{e}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, cover: cover, log: discardLogger()})
+	p := newPool([]Endpoint{e}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, cover: cover, rate: 1000, log: discardLogger()})
 	time.Sleep(400 * time.Millisecond)
 
 	stats := p.Stats()[0]

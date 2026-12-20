@@ -54,10 +54,12 @@ func TestABlockedChainDoesNotHoldUpTheNext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	blocked = atTestRate(t, blocked)
 	working, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{udp.String()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	working = atTestRate(t, working)
 	p := blocked
 	p.Chains = append(p.Chains, working.Chains...)
 

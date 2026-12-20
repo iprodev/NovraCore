@@ -5,9 +5,11 @@ package engine
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/scan"
@@ -30,10 +32,12 @@ type ScanUpdate struct {
 	Error string          `json:"error,omitempty"`
 }
 
-// FoundResolver is a resolver a search found.
+// FoundResolver is a resolver a search found, and the service it belongs
+// to (carrier.ServiceOf).
 type FoundResolver struct {
 	Resolver string `json:"resolver"`
 	RTTMS    int64  `json:"rtt_ms"`
+	Service  string `json:"service,omitempty"`
 }
 
 // ScanOptions say what to search for.
@@ -41,7 +45,8 @@ type ScanOptions struct {
 	// Chain is the index of the chain to search resolvers for; -1 means
 	// the first that runs over DNS.
 	Chain int
-	// Want is how many resolvers are enough; zero means 8.
+	// Want is how many services (carrier.ServiceOf) are enough; zero
+	// means 12.
 	Want int
 	// Done, if set, is called with what was found once the search is
 	// over and found something, before the last update is published.
@@ -71,10 +76,12 @@ type scanning struct {
 }
 
 // Scan starts a search for resolvers that carry a chain's DNS tunnel:
-// among the chain's own resolvers, then those of the lists the settings
-// name. Subscribers are told how it goes (Update.Scan), and what it finds
-// is remembered for the network the device is on, so that the chain starts
-// from it there. One search runs at a time.
+// among the user's own resolvers and the chain's, then those of the lists
+// the settings name, a service at a time, and not those of a service the
+// chain, connected, has found banning it. Subscribers are told how it goes
+// (Update.Scan), and what it finds is remembered for the network the
+// device is on, so that the chain starts from it there. One search runs at
+// a time.
 func (e *Engine) Scan(p config.Profile, s config.Settings, o ScanOptions) error {
 	index, t, err := dnsChain(p, o.Chain)
 	if err != nil {
@@ -84,11 +91,24 @@ func (e *Engine) Scan(p config.Profile, s config.Settings, o ScanOptions) error 
 	if len(lists) == 0 {
 		lists = config.DiscoveryLists
 	}
-	// The chain's own first, which the search also tells about, then
-	// the lists'.
-	candidates, err := discover.Candidates(append([]string{discover.ListOwn}, lists...), e.systemResolvers, nil, t.Resolvers...)
+	// The user's own and the chain's first, which the search also tells
+	// about, then the lists'.
+	dt := s.DNSTunnel
+	own := discover.Merge(dt.Resolvers, t.Resolvers)
+	if dt.Replaces() {
+		own = dt.Resolvers
+	}
+	all, err := discover.Candidates(append([]string{discover.ListOwn}, lists...), e.systemResolvers, dt.Off, own...)
 	if err != nil {
 		return err
+	}
+	system := carrier.SystemSet(e.systemResolvers())
+	banned := e.bannedServices(p.ID, index)
+	var candidates []carrier.Endpoint
+	for _, c := range all {
+		if !banned[carrier.ServiceOf(c, system)] {
+			candidates = append(candidates, c)
+		}
 	}
 
 	e.scan.mu.Lock()
@@ -102,7 +122,7 @@ func (e *Engine) Scan(p config.Profile, s config.Settings, o ScanOptions) error 
 
 	want := o.Want
 	if want <= 0 {
-		want = 8
+		want = 12
 	}
 	update := ScanUpdate{Profile: p.ID, Chain: index, State: "searching", Total: len(candidates), Found: []FoundResolver{}}
 	e.hub.publish(Update{Scan: &update})
@@ -114,16 +134,16 @@ func (e *Engine) Scan(p config.Profile, s config.Settings, o ScanOptions) error 
 			cancel()
 		}()
 		last, tried := time.Now(), 0
-		found := discover.Find(ctx, t, candidates, discover.Options{Want: want, Progress: func(done, total int, found []scan.Result) {
+		found := discover.Find(ctx, t, candidates, discover.Options{Want: want, System: system, Progress: func(done, total int, found []scan.Result) {
 			tried = done
 			if time.Since(last) < scanEvery {
 				return
 			}
 			last = time.Now()
-			u := ScanUpdate{Profile: p.ID, Chain: index, State: "searching", Done: done, Total: total, Found: foundOf(found)}
+			u := ScanUpdate{Profile: p.ID, Chain: index, State: "searching", Done: done, Total: total, Found: foundOf(found, system)}
 			e.hub.publish(Update{Scan: &u})
 		}})
-		end := ScanUpdate{Profile: p.ID, Chain: index, State: "done", Done: tried, Total: len(candidates), Found: foundOf(found)}
+		end := ScanUpdate{Profile: p.ID, Chain: index, State: "done", Done: tried, Total: len(candidates), Found: foundOf(found, system)}
 		switch {
 		case errors.Is(ctx.Err(), context.Canceled):
 			end.State = "cancelled"
@@ -162,6 +182,23 @@ func (e *Engine) CancelScan() bool {
 	return true
 }
 
+// bannedServices returns the services the chain of a profile, connected
+// over DNS now, has found banning it.
+func (e *Engine) bannedServices(profile string, index int) map[string]bool {
+	out := map[string]bool{}
+	for _, b := range e.activeDNS() {
+		if b.profile != profile || b.index != index {
+			continue
+		}
+		for _, st := range b.dns.Stats() {
+			if st.Banned {
+				out[st.Service] = true
+			}
+		}
+	}
+	return out
+}
+
 // dnsChain returns the chain of a profile a search is for: the one asked
 // for, or with index -1 the first that runs over DNS.
 func dnsChain(p config.Profile, index int) (int, discover.Tunnel, error) {
@@ -183,10 +220,10 @@ func dnsChain(p config.Profile, index int) (int, discover.Tunnel, error) {
 	return 0, discover.Tunnel{}, ErrNoDNS
 }
 
-func foundOf(results []scan.Result) []FoundResolver {
+func foundOf(results []scan.Result, system func(netip.Addr) bool) []FoundResolver {
 	out := make([]FoundResolver, 0, len(results))
 	for _, r := range results {
-		out = append(out, FoundResolver{Resolver: r.Resolver.String(), RTTMS: r.RTT.Milliseconds()})
+		out = append(out, FoundResolver{Resolver: r.Resolver.String(), RTTMS: r.RTT.Milliseconds(), Service: carrier.ServiceOf(r.Resolver, system)})
 	}
 	return out
 }

@@ -331,6 +331,9 @@ type Engine struct {
 	// searches keeps when chains were last searched resolvers for, and
 	// scan the search asked for through Scan.
 	searches searches
+	// dnsTried is when each candidate was last asked by a search for
+	// more resolvers of a chain that runs (moreResolvers).
+	dnsTried triedResolvers
 	scan     scanning
 	cdnScan  scanning
 	// busy is set while a speed test, or a search for a faster way, is

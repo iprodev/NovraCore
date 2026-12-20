@@ -26,11 +26,19 @@ const (
 	pipelineDepth = 8
 	// writeTimeout bounds writing one query.
 	writeTimeout = 5 * time.Second
+
+	// A connection on which nothing at all has come since a query was
+	// sent over it, lostAfter ago, is lost, though no one said so (as
+	// after a change of network, or a middlebox that forgot it): two
+	// round trips and the server's hold, within these bounds.
+	lostAtLeast = 2500 * time.Millisecond
+	lostAtMost  = 4 * time.Second
 )
 
-// errConnLost reports a connection that was closed or broke with a query
-// still unanswered.
-var errConnLost = errors.New("carrier: connection to resolver lost")
+// ErrConnLost reports a query whose connection to the resolver was lost
+// with it on it, and the connection it was sent again on too, or that
+// could not be made: one to send at once to another resolver.
+var ErrConnLost = errors.New("carrier: connection to resolver lost")
 
 // streamClient speaks DNS over TCP or TLS (RFC 7766, RFC 7858): messages
 // with a two-byte length in front, many queries under way on each
@@ -45,6 +53,7 @@ type streamClient struct {
 	mu     sync.Mutex
 	conns  []*streamConn // connecting or connected
 	closed bool
+	srtt   time.Duration // smoothed round trip of its answers
 }
 
 // newStreamClient returns a client for a resolver that connect reaches,
@@ -61,19 +70,46 @@ func (c *streamClient) Exchange(ctx context.Context, query []byte) ([]byte, time
 		return nil, 0, fmt.Errorf("carrier: query: %w", err)
 	}
 	// Resolvers close idle connections, and that is only noticed when the
-	// connection is used again. A query that loses its connection is
-	// therefore sent once more on another.
+	// connection is used again; connections are lost, too. A query that
+	// loses its connection is therefore sent once more at once, on another;
+	// when that is lost as well, or cannot be made, it is the caller's to
+	// send elsewhere (ErrConnLost).
 	for attempt := 0; ; attempt++ {
 		sc, err := c.acquire()
 		if err != nil {
 			return nil, 0, err
 		}
-		resp, rtt, err := sc.roundTrip(ctx, q, query)
+		resp, rtt, err := sc.roundTrip(ctx, q, query, c.lostAfter())
 		c.release(sc)
-		if !errors.Is(err, errConnLost) || attempt > 0 {
+		switch {
+		case err == nil:
+			c.observe(rtt)
+			return resp, rtt, nil
+		case attempt > 0 && !errors.Is(err, ErrConnLost) && sc.dialErr != nil && ctx.Err() == nil:
+			return nil, 0, fmt.Errorf("%w: %v", ErrConnLost, err)
+		case !errors.Is(err, ErrConnLost) || attempt > 0:
 			return resp, rtt, err
 		}
 	}
+}
+
+// observe takes an answer's round trip into the client's.
+func (c *streamClient) observe(rtt time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.srtt == 0 {
+		c.srtt = rtt
+	} else {
+		c.srtt += (rtt - c.srtt) / 8
+	}
+}
+
+// lostAfter is how long a connection may bring nothing after a query went
+// over it before it is lost.
+func (c *streamClient) lostAfter() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return min(lostAtMost, max(lostAtLeast, 2*c.srtt+time.Second))
 }
 
 // acquire returns the connection with the fewest queries under way, opening
@@ -188,7 +224,7 @@ type call struct {
 	done chan []byte
 }
 
-func (sc *streamConn) roundTrip(ctx context.Context, q question, query []byte) ([]byte, time.Duration, error) {
+func (sc *streamConn) roundTrip(ctx context.Context, q question, query []byte, lostAfter time.Duration) ([]byte, time.Duration, error) {
 	select {
 	case <-sc.ready:
 	case <-ctx.Done():
@@ -211,14 +247,23 @@ func (sc *streamConn) roundTrip(ctx context.Context, q question, query []byte) (
 	start := time.Now()
 	if err := sc.write(frame); err != nil {
 		<-sc.lost
-		return nil, 0, errConnLost
+		return nil, 0, ErrConnLost
 	}
+	// Nothing at all coming over the connection after this query is how
+	// a connection lost without a word shows: then it is closed, and
+	// every query on it is sent again, this one too.
+	lost := time.AfterFunc(lostAfter, func() {
+		if sc.lastRead.Load() < start.UnixNano() {
+			sc.conn.Close()
+		}
+	})
+	defer lost.Stop()
 	select {
 	case resp := <-c.done:
 		binary.BigEndian.PutUint16(resp, q.id)
 		return resp, time.Since(start), nil
 	case <-sc.lost:
-		return nil, 0, errConnLost
+		return nil, 0, ErrConnLost
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && sc.lastRead.Load() < start.UnixNano() {
 			// Not a single message arrived while this answer was

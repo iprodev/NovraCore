@@ -326,7 +326,7 @@ func (e *Engine) pingChain(ctx context.Context, c config.Chain, o PingOptions, r
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, c)
 	if err != nil {
 		r.took(start, err)
 		return
@@ -384,7 +384,7 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 		if err := e.waitCap(ctx, p.Chains[i]); err != nil {
 			return nil, err
 		}
-		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(p.Chains[i], true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, p.Chains[i])
+		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(p.Chains[i], true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, p.Chains[i])
 	})
 	if result.Chain == nil {
 		err := ctx.Err()

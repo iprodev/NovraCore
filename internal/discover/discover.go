@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sort"
 	"time"
@@ -168,6 +169,22 @@ func WithRecordHints(c config.Chain, hints map[string]string) (config.Chain, err
 	return c, nil
 }
 
+// WithBans returns the chain with what was found of its resolvers'
+// services' limits on a network (by service, as carrier.BanNote.String
+// writes them) given to its DNS carrier; none takes them away.
+func WithBans(c config.Chain, bans map[string]string) (config.Chain, error) {
+	var value any
+	if len(bans) > 0 {
+		value = bans
+	}
+	carrierStage, err := withOption(c.Carrier, "bans", value)
+	if err != nil {
+		return c, err
+	}
+	c.Carrier = carrierStage
+	return c, nil
+}
+
 // withOption returns the stage with one option set, or taken away when
 // value is nil; its other options are kept as they are.
 func withOption(st config.Stage, key string, value any) (config.Stage, error) {
@@ -299,9 +316,16 @@ func Candidates(names []string, system func() []string, skip []string, own ...st
 
 // Options shape a search.
 type Options struct {
-	// Want is how many resolvers are enough; the search stops when it has
-	// them. Zero means 4.
+	// Want is how many services (carrier.ServiceOf: Google, at any of
+	// its addresses and in any form, is one) are enough; the search stops
+	// when it has resolvers of that many. Zero means 4.
 	Want int
+	// PerService is how many resolvers of one service are kept, the
+	// fastest; zero means 2.
+	PerService int
+	// System says which addresses are of the network's own resolvers,
+	// one service, for carrier.ServiceOf.
+	System func(netip.Addr) bool
 	// Timeout bounds each probe; zero means 4 seconds, which a server that
 	// holds a poll for a second and a slow resolver need.
 	Timeout time.Duration
@@ -310,18 +334,25 @@ type Options struct {
 	// Progress, if set, is told of each candidate as it is done: how many
 	// are done, of how many, and what was found so far.
 	Progress func(done, total int, found []scan.Result)
+	// Tried, if set, is told of each candidate probed.
+	Tried func(carrier.Endpoint)
 	// Settle, if set, keeps the search going this long once it has Want
-	// resolvers, for up to twice as many: what answers faster among
+	// services, for up to twice as many: what answers faster among
 	// them goes first.
 	Settle time.Duration
 }
 
 // Find scans candidates for resolvers that carry t, and returns those it
-// found, fastest first, once it has Want of them, has tried every one, or
-// ctx is done.
+// found, fastest first, at most PerService of a service, once it has
+// resolvers of Want services, has tried every one, or ctx is done. The
+// candidates are probed a service at a time, in turn: the first address of
+// each, then the second, so that no service is asked much at once.
 func Find(ctx context.Context, t Tunnel, candidates []carrier.Endpoint, o Options) []scan.Result {
 	if o.Want <= 0 {
 		o.Want = 4
+	}
+	if o.PerService <= 0 {
+		o.PerService = 2
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = 4 * time.Second
@@ -329,6 +360,7 @@ func Find(ctx context.Context, t Tunnel, candidates []carrier.Endpoint, o Option
 	if o.Concurrency <= 0 {
 		o.Concurrency = 32
 	}
+	candidates = Interleave(candidates, o.System)
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	most := o.Want
@@ -336,20 +368,28 @@ func Find(ctx context.Context, t Tunnel, candidates []carrier.Endpoint, o Option
 		most = 2 * o.Want
 	}
 	var found []scan.Result
+	services := map[string]int{}
 	var settling *time.Timer
 	done := 0
 	scan.Scan(ctx, candidates, t.scanOptions(o.Timeout, o.Concurrency, false), func(r scan.Result) {
 		done++
-		if r.Usable() && len(found) < most {
-			found = append(found, r)
+		if o.Tried != nil {
+			o.Tried(r.Resolver)
+		}
+		if r.Usable() {
+			svc := carrier.ServiceOf(r.Resolver, o.System)
+			if n, have := services[svc]; have || len(services) < most {
+				services[svc] = n + 1
+				found = append(found, r)
+			}
 		}
 		if o.Progress != nil {
 			o.Progress(done, len(candidates), slices.Clone(found))
 		}
 		switch {
-		case len(found) >= most:
+		case len(services) >= most:
 			stop()
-		case len(found) >= o.Want && settling == nil:
+		case len(services) >= o.Want && settling == nil:
 			settling = time.AfterFunc(o.Settle, stop)
 		}
 	})
@@ -357,7 +397,64 @@ func Find(ctx context.Context, t Tunnel, candidates []carrier.Endpoint, o Option
 		settling.Stop()
 	}
 	sort.SliceStable(found, func(i, j int) bool { return found[i].RTT < found[j].RTT })
-	return found
+	kept := map[string]int{}
+	return slices.DeleteFunc(found, func(r scan.Result) bool {
+		svc := carrier.ServiceOf(r.Resolver, o.System)
+		kept[svc]++
+		return kept[svc] > o.PerService
+	})
+}
+
+// Interleave orders candidates a service at a time, in turn: the first of
+// each service, in the order they come, then the second of each, and so
+// on.
+func Interleave(candidates []carrier.Endpoint, system func(netip.Addr) bool) []carrier.Endpoint {
+	var order []string
+	by := map[string][]carrier.Endpoint{}
+	for _, e := range candidates {
+		svc := carrier.ServiceOf(e, system)
+		if _, ok := by[svc]; !ok {
+			order = append(order, svc)
+		}
+		by[svc] = append(by[svc], e)
+	}
+	out := make([]carrier.Endpoint, 0, len(candidates))
+	for round := 0; len(out) < len(candidates); round++ {
+		for _, svc := range order {
+			if round < len(by[svc]) {
+				out = append(out, by[svc][round])
+			}
+		}
+	}
+	return out
+}
+
+// TopServices returns, of results, fastest first, those of the first want
+// services.
+func TopServices(results []scan.Result, want int, system func(netip.Addr) bool) []scan.Result {
+	sorted := slices.Clone(results)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].RTT < sorted[j].RTT })
+	kept := map[string]bool{}
+	return slices.DeleteFunc(sorted, func(r scan.Result) bool {
+		svc := carrier.ServiceOf(r.Resolver, system)
+		if kept[svc] {
+			return false
+		}
+		if len(kept) >= want {
+			return true
+		}
+		kept[svc] = true
+		return false
+	})
+}
+
+// Services counts the services of resolvers.
+func Services(results []scan.Result, system func(netip.Addr) bool) int {
+	seen := map[string]bool{}
+	for _, r := range results {
+		seen[carrier.ServiceOf(r.Resolver, system)] = true
+	}
+	return len(seen)
 }
 
 // Reaches reports whether any of resolvers reaches the tunnel's server, by

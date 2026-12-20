@@ -88,6 +88,7 @@ func TestTheUsersResolversAndRecordTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

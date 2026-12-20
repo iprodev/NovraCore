@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
@@ -283,6 +284,9 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 	if err == nil && t.Auto {
 		out, err = discover.WithRecordHints(out, e.recallRecords(s.profile.ID, network, digest))
 	}
+	if err == nil {
+		out, err = discover.WithBans(out, e.recallBans(s.profile.ID, network, digest))
+	}
 	if err != nil {
 		return c
 	}
@@ -305,7 +309,8 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 	sctx, cancel := context.WithTimeout(ctx, e.searchTimeout)
 	defer cancel()
 	looked := 0
-	found := discover.Find(sctx, t, candidates, discover.Options{Settle: searchSettle, Progress: func(done, _ int, _ []scan.Result) { looked = done }})
+	found := discover.Find(sctx, t, candidates, discover.Options{Settle: searchSettle, System: carrier.SystemSet(e.systemResolvers()),
+		Progress: func(done, _ int, _ []scan.Result) { looked = done }})
 	if ctx.Err() != nil {
 		return nil
 	}
