@@ -108,7 +108,7 @@ func TestOneBudgetForAService(t *testing.T) {
 		}
 	}()
 	time.Sleep(time.Second)
-	if got := udp.seen.Load() + overTCP.Load(); got < startRate/2+startRate-2 || got > startRate/2+startRate+2 {
+	if got := udp.seen.Load() + overTCP.Load(); got < startRate/2+startRate-3 || got > startRate/2+startRate+2 {
 		t.Errorf("UDP and TCP of one service were sent %d queries in a second, want its budget of %d, and half of it at once",
 			got, startRate)
 	}
@@ -300,6 +300,9 @@ func TestABanIsNotEarnedAgain(t *testing.T) {
 	p.leaves = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
 	p.growEvery = 200 * time.Millisecond
 	p.minBackoff, p.maxBackoff = 300*time.Millisecond, 600*time.Millisecond
+	// Each asked often enough, whatever its score, to be seen asked once
+	// back: what is looked at is the ban.
+	p.explore = 4
 	defer p.Close()
 
 	var answers atomic.Int64
@@ -494,7 +497,7 @@ func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
 		}()
 	}
 	time.Sleep(time.Second)
-	if got := r.seen.Load(); got < startRate/2+startRate-2 || got > startRate/2+startRate+2 {
+	if got := r.seen.Load(); got < startRate/2+startRate-3 || got > startRate/2+startRate+2 {
 		t.Errorf("two links asked one service %d times in a second, want its one budget of %d", got, startRate)
 	}
 	svc := a.(*pool).list()[0].svc

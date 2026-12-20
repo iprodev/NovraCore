@@ -547,18 +547,22 @@ Implemented:
   roomiest of TXT, AAAA and A that it lets through. Silence alone never
   lowers its type: after three queries in a row unanswered in its type
   (twelve for a type it has already carried, since a lossy network loses a
-  few in a row by chance), one query goes in A, the least roomy; only if that
-  is answered, and a query in its own type sent after it still goes
-  unanswered, is its type what is not let through, and it is asked in the
-  next; if A goes unanswered too, the resolver, or the line, is silent, and
-  its type stays. One answer without the tunnel's records (a censor's answer)
-  in a type it has never carried moves it at once. The roomier type is tried
-  again once it has given 20 answers in its own, not necessarily in a row,
-  with three queries; one answer is enough to go back, and when none comes,
-  twice as many answers are waited for before the next try, up to 80. Before
-  the server has answered, the client asks in the least roomy type of the
-  usable resolvers, and starts again under a new client ID if that changes,
-  so that the server sizes its packets for every resolver. `"records"` on the
+  few in a row by chance), it is asked two queries of no session at once,
+  which the wire makes (polls under a client ID of no session): one in A,
+  the least roomy, one in its own type. Only if the first is answered and
+  the second is not is its type what is not let through, and it is asked
+  in the next; if both are answered the losses were chance, and if neither
+  is, the resolver, or the line, is silent: its type stays. Being of no
+  session, they touch no packet of the tunnel, nor the size the server
+  makes the session's packets by. One answer without the tunnel's records
+  (a censor's answer) in a type it has never carried moves it at once.
+  The roomier type is tried again once it has given 20 answers in its own,
+  not necessarily in a row, with three queries of no session in that type;
+  one answer is enough to go back, and when none comes, twice as many
+  answers are waited for before the next try, up to 80. Before the server
+  has answered, the client asks in the least roomy type of the usable
+  resolvers, and starts again under a new client ID if that changes, so
+  that the server sizes its packets for every resolver. `"records"` on the
   carrier says where each resolver starts (`{"8.8.8.8:53": "aaaa"}`); the
   engine remembers it per network (§9.1).
 - **Added and left out while running.** Resolvers are added to the links open

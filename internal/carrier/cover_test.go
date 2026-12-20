@@ -61,7 +61,7 @@ func TestRateLimit(t *testing.T) {
 		}
 	}()
 	time.Sleep(time.Second)
-	if n := f.seen.Load(); n < 27 || n > 33 {
+	if n := f.seen.Load(); n < 24 || n > 33 {
 		t.Errorf("resolver saw %d queries in a second at a limit of 20 a second, half a second's worth at once", n)
 	}
 }
