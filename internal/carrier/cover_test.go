@@ -15,36 +15,49 @@ func TestRateLimit(t *testing.T) {
 	// The bucket itself, with the clock in hand.
 	r := newService("test")
 	t0 := time.Now()
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 10*bucket; i++ {
 		if !r.allow(t0, 10) {
-			t.Fatalf("query %d of a burst of half a second's worth refused", i)
+			t.Fatalf("query %d of a burst of %d seconds' worth refused", i, bucket)
 		}
 	}
 	if r.allow(t0, 10) {
-		t.Error("a sixth query in the same instant allowed")
+		t.Error("one more query in the same instant allowed")
 	}
 	if !r.allow(t0.Add(100*time.Millisecond), 10) || r.allow(t0.Add(100*time.Millisecond), 10) {
 		t.Error("a tenth of a second should allow exactly one more")
 	}
 	allowed := 0
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 100; i++ {
 		if r.allow(t0.Add(time.Minute), 10) {
 			allowed++
 		}
 	}
-	if allowed != 5 {
-		t.Errorf("after a long pause %d queries allowed at once, want 5", allowed)
+	if allowed != 10*bucket {
+		t.Errorf("after a long pause %d queries allowed at once, want %d", allowed, 10*bucket)
 	}
 	// With no rate set, the service's own budget: startRate a second.
 	own := newService("own")
 	allowed = 0
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 1000; i++ {
 		if own.allow(t0, 0) {
 			allowed++
 		}
 	}
-	if allowed != startRate/2 {
-		t.Errorf("a new service let %d queries through at once, want %d", allowed, startRate/2)
+	if allowed != startRate*bucket {
+		t.Errorf("a new service let %d queries through at once, want %d", allowed, startRate*bucket)
+	}
+	// One that banned the device here, at 40 a second: 20 a second, and
+	// half a second's worth at once.
+	once := newService("once")
+	once.remember(40, t0.Add(-time.Hour), t0)
+	allowed = 0
+	for i := 0; i < 100; i++ {
+		if once.allow(t0, 0) {
+			allowed++
+		}
+	}
+	if allowed != 10 {
+		t.Errorf("a service that banned the device here let %d queries through at once, want 10", allowed)
 	}
 
 	// And in a pool: what is over the limit waits for it, and so reaches
@@ -61,8 +74,8 @@ func TestRateLimit(t *testing.T) {
 		}
 	}()
 	time.Sleep(time.Second)
-	if n := f.seen.Load(); n < 24 || n > 33 {
-		t.Errorf("resolver saw %d queries in a second at a limit of 20 a second, half a second's worth at once", n)
+	if n := f.seen.Load(); n < 20*bucket+16 || n > 20*bucket+23 {
+		t.Errorf("resolver saw %d queries in a second at a limit of 20 a second, %d seconds' worth at once", n, bucket)
 	}
 }
 

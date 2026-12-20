@@ -90,12 +90,22 @@ const (
 	// by growBy each growEvery in which it held queries back, up to
 	// maxRate, or up to half the rate it was banned at on this network.
 	// While one of a pool's services is banned, none grows: its share is
-	// not handed to the others.
-	startRate = 8
-	maxRate   = 30
+	// not handed to the others. A ban is seen and backed away from; the
+	// budget is not kept low against one that may never come: on the DNS
+	// way the queries are the bandwidth.
+	startRate = 50
+	maxRate   = 200
 	minRate   = 2
 	growBy    = 1.2
 	growEvery = 30 * time.Second
+	// bucket is how many seconds of its budget a service may be asked at
+	// once, after a pause: enough that a handshake goes in one go. One
+	// that banned the device on this network has half a second's worth:
+	// at half the rate it banned at, no second then sees more than three
+	// quarters of that rate, where two seconds' worth would see it all
+	// again, and a ban counted by the second would fall again.
+	bucket       = 2
+	bucketBanned = 0.5
 
 	// A service is banned when it has answered nothing for banSilence and
 	// at least banAfter queries to it in a row went unanswered (one that
@@ -124,9 +134,9 @@ type service struct {
 	name string
 
 	mu sync.Mutex
-	// The budget: tokens fill at limit a second, up to half a second's
-	// worth, so that no second sees more than one and a half times the
-	// rate; held counts the queries it held back since it was last grown.
+	// The budget: tokens fill at limit a second, up to bucket seconds'
+	// worth (bucketBanned once it has banned the device here); held counts
+	// the queries it held back since it was last grown.
 	limit    float64
 	tokens   float64
 	refilled time.Time
@@ -270,7 +280,7 @@ func (s *service) allow(now time.Time, fixed int) bool {
 	if fixed > 0 {
 		rate = float64(fixed)
 	}
-	burst := max(1, rate/2)
+	burst := s.burstLocked(rate)
 	if s.refilled.IsZero() {
 		s.tokens = burst
 	} else {
@@ -283,6 +293,15 @@ func (s *service) allow(now time.Time, fixed int) bool {
 	}
 	s.tokens--
 	return true
+}
+
+// burstLocked is how many queries its bucket holds at rate a second; s.mu
+// is held.
+func (s *service) burstLocked(rate float64) float64 {
+	if s.ceiling > 0 {
+		return max(1, rate*bucketBanned)
+	}
+	return max(1, rate*bucket)
 }
 
 // untilToken is how long until its budget allows a query, fixed queries a
@@ -299,7 +318,7 @@ func (s *service) untilToken(now time.Time, fixed int) (wait time.Duration, ok b
 	}
 	tokens := s.tokens
 	if !s.refilled.IsZero() {
-		tokens = min(max(1, rate/2), tokens+now.Sub(s.refilled).Seconds()*rate)
+		tokens = min(s.burstLocked(rate), tokens+now.Sub(s.refilled).Seconds()*rate)
 	} else {
 		return 0, true
 	}
@@ -420,21 +439,31 @@ func (s *service) mayBan(now time.Time, silence time.Duration) (from time.Time, 
 	return s.silentFrom, now.Sub(since) >= silence
 }
 
+// banned is what a ban was seen at: the rate the service was asked at
+// over its last windows, its budget when its silence began, the rate
+// noted (the lower of the two), and how long it is left alone.
+type banned struct {
+	asked, budget, rate float64
+	leave               time.Duration
+}
+
 // ban starts a leave of the service, and notes the rate it was asked at.
-// It returns how long the leave is and that rate.
-func (s *service) ban(now time.Time, leaves []time.Duration) (time.Duration, float64) {
+func (s *service) ban(now time.Time, leaves []time.Duration) banned {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rate := s.rateLocked(now)
-	if s.limitThen > 0 {
-		rate = min(rate, s.limitThen)
+	b := banned{asked: s.rateLocked(now), budget: s.limitThen}
+	b.rate = b.asked
+	if b.budget > 0 {
+		b.rate = min(b.rate, b.budget)
 	}
-	s.banRate, s.bannedAt = rate, now
-	s.ceiling = max(minRate, rate/2)
+	s.banRate, s.bannedAt = b.rate, now
+	s.ceiling = max(minRate, b.rate/2)
+	s.limit = min(s.limit, s.ceiling)
 	if now.Sub(s.backAt) > banRested {
 		s.bans = 0
 	}
-	return s.leaveLocked(now, leaves), rate
+	b.leave = s.leaveLocked(now, leaves)
+	return b
 }
 
 // leaveLocked starts the next leave; s.mu is held.

@@ -3,8 +3,12 @@
 package carrier
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,7 +100,7 @@ func TestOneBudgetForAService(t *testing.T) {
 		t.Fatalf("%d services", n)
 	}
 	var msgs [][]byte
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 3*startRate*bucket; i++ {
 		msg, _ := query(t)
 		msgs = append(msgs, msg)
 	}
@@ -108,9 +112,9 @@ func TestOneBudgetForAService(t *testing.T) {
 		}
 	}()
 	time.Sleep(time.Second)
-	if got := udp.seen.Load() + overTCP.Load(); got < startRate/2+startRate-3 || got > startRate/2+startRate+2 {
-		t.Errorf("UDP and TCP of one service were sent %d queries in a second, want its budget of %d, and half of it at once",
-			got, startRate)
+	if got := udp.seen.Load() + overTCP.Load(); got < startRate*bucket+startRate-8 || got > startRate*bucket+startRate+3 {
+		t.Errorf("UDP and TCP of one service were sent %d queries in a second, want its budget of %d, and %d seconds of it at once",
+			got, startRate, bucket)
 	}
 }
 
@@ -127,14 +131,14 @@ func TestTheBudgetGrowsOnlyWhenItHoldsBack(t *testing.T) {
 		}
 	}
 	s.grow(t0, false, growEvery)
-	spend(t0, startRate/2) // all of it, nothing held back
+	spend(t0, startRate*bucket) // all of it, nothing held back
 	s.grow(t0.Add(growEvery), false, growEvery)
 	if s.limit != startRate {
 		t.Fatalf("grew to %v without holding anything back", s.limit)
 	}
 	at := t0.Add(growEvery)
 	for i := 1; i <= 12; i++ {
-		spend(at, 100)
+		spend(at, 2*maxRate*bucket)
 		at = at.Add(growEvery)
 		s.grow(at, false, growEvery)
 	}
@@ -144,8 +148,7 @@ func TestTheBudgetGrowsOnlyWhenItHoldsBack(t *testing.T) {
 
 	held := newService("y")
 	held.grow(t0, false, growEvery)
-	held.allow(t0, 0)
-	for i := 0; i < 100; i++ {
+	for i := 0; i <= startRate*bucket; i++ {
 		held.allow(t0, 0)
 	}
 	held.grow(t0.Add(growEvery), true, growEvery)
@@ -287,15 +290,19 @@ func (r *banningResolver) counts() (bans, answered int) {
 	return r.bans, r.answered
 }
 
-// TestABanIsNotEarnedAgain: a service that bans the device for asking too
+// TestABanIsBackedAwayFrom: a service that bans the device for asking too
 // much is left alone, its share not handed to the others, asked once when
 // its leave is over, and from then on held under half the rate it was
-// banned at: it does not ban the device again. The other service is not
-// banned, and answers throughout.
-func TestABanIsNotEarnedAgain(t *testing.T) {
+// banned at. Its budget starts high, so the rate noted at a first ban can
+// be far above the limit it keeps, and half of it still too much: a second
+// ban is then noted lower, and there it stops. Each ban is said in one
+// line. The other service is not banned, and answers throughout.
+func TestABanIsBackedAwayFrom(t *testing.T) {
 	steady := newBanningResolver(t, 0, 0)
 	strict := newBanningResolver(t, 12, 2*time.Second)
-	p := newPool([]Endpoint{steady.addr(), strict.addr()}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, log: discardLogger()})
+	logs := &logBuffer{}
+	p := newPool([]Endpoint{steady.addr(), strict.addr()}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond,
+		log: slog.New(slog.NewTextHandler(logs, nil))})
 	p.banSilence = time.Second
 	p.leaves = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
 	p.growEvery = 200 * time.Millisecond
@@ -323,13 +330,16 @@ func TestABanIsNotEarnedAgain(t *testing.T) {
 		}
 		return ServiceStats{}
 	}
+	ask := func() {
+		msg, _ := query(t)
+		p.WriteTo(msg, nil)
+		time.Sleep(25 * time.Millisecond) // 40 a second offered
+	}
 	var steadyRateWhileBanned float64
 	sawBan := false
 	start := time.Now()
 	for time.Since(start) < 14*time.Second {
-		msg, _ := query(t)
-		p.WriteTo(msg, nil)
-		time.Sleep(25 * time.Millisecond) // 40 a second offered
+		ask()
 		if s := service(strict.addr()); s.Banned {
 			if !sawBan {
 				steadyRateWhileBanned = service(steady.addr()).Rate
@@ -340,26 +350,62 @@ func TestABanIsNotEarnedAgain(t *testing.T) {
 			}
 		}
 	}
-	bans, answered := strict.counts()
+	bans, _ := strict.counts()
 	if !sawBan {
 		t.Fatalf("the service that bans was never left alone (it banned the device %d times)", bans)
 	}
-	if bans != 1 {
-		t.Errorf("the device was banned %d times; once, then never again", bans)
+	if bans < 1 || bans > 2 {
+		t.Errorf("the device was banned %d times; once, or twice when half the first rate was still too much", bans)
 	}
+	// Back once its leave is over, under half the rate it was banned at.
 	s := service(strict.addr())
+	for deadline := time.Now().Add(8 * time.Second); s.Banned && time.Now().Before(deadline); {
+		ask()
+		s = service(strict.addr())
+	}
 	if s.Banned || s.BanRate <= 0 || s.Rate > s.BanRate/2+0.01 {
 		t.Errorf("at the end: %+v; want back, under half the rate it was banned at", s)
 	}
-	before := answered
+	_, before := strict.counts()
 	time.Sleep(500 * time.Millisecond)
 	for i := 0; i < 40; i++ {
-		msg, _ := query(t)
-		p.WriteTo(msg, nil)
-		time.Sleep(25 * time.Millisecond)
+		ask()
 	}
-	if _, after := strict.counts(); after <= before {
+	if after, answered := strict.counts(); answered <= before {
 		t.Error("the service that banned is not asked again once back")
+	} else if after > 2 {
+		t.Errorf("the device was banned %d times; it should have stopped at the second", after)
+	}
+	// Each ban is said in one line: the service, the rate it was asked at,
+	// its budget then, and how many others answered meanwhile.
+	var lines []string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "banned, as it looks") {
+			lines = append(lines, l)
+		}
+	}
+	field := func(l, key string) string {
+		m := regexp.MustCompile(` ` + key + `=(\S+)`).FindStringSubmatch(l)
+		if m == nil {
+			return ""
+		}
+		return m[1]
+	}
+	if len(lines) < 1 || len(lines) > 2 {
+		t.Errorf("%d lines say a ban, want 1 or 2:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	var rates []float64
+	for i, l := range lines {
+		rate, _ := strconv.ParseFloat(field(l, "rate"), 64)
+		budget, _ := strconv.ParseFloat(field(l, "budget"), 64)
+		if field(l, "service") != ServiceOf(strict.addr(), nil) || rate <= 0 || budget <= 0 || i == 0 && budget < startRate ||
+			field(l, "others_answering") != "1" {
+			t.Errorf("ban %d's line: %s", i+1, l)
+		}
+		rates = append(rates, min(rate, budget))
+	}
+	if len(rates) == 2 && rates[1] >= rates[0] {
+		t.Errorf("banned again at %.1f a second, after a first ban at %.1f", rates[1], rates[0])
 	}
 	if st := service(steady.addr()); st.Banned || st.BanRate != 0 {
 		t.Errorf("the other service: %+v", st)
@@ -483,13 +529,14 @@ func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
 	}
 	defer b.Close()
 	var msgs [][]byte
-	for i := 0; i < 60; i++ {
+	for i := 0; i < 4*startRate*bucket; i++ {
 		msg, _ := query(t)
 		msgs = append(msgs, msg)
 	}
+	half := len(msgs) / 2
 	for i, link := range []net.PacketConn{a, b} {
 		go func() {
-			for _, msg := range msgs[i*30 : (i+1)*30] {
+			for _, msg := range msgs[i*half : (i+1)*half] {
 				if _, err := link.WriteTo(msg, nil); err != nil {
 					return
 				}
@@ -497,7 +544,7 @@ func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
 		}()
 	}
 	time.Sleep(time.Second)
-	if got := r.seen.Load(); got < startRate/2+startRate-3 || got > startRate/2+startRate+2 {
+	if got := r.seen.Load(); got < startRate*bucket+startRate-8 || got > startRate*bucket+startRate+3 {
 		t.Errorf("two links asked one service %d times in a second, want its one budget of %d", got, startRate)
 	}
 	svc := a.(*pool).list()[0].svc
@@ -510,4 +557,22 @@ func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
 	if got := d.Bans()[ServiceOf(r.addr(), nil)]; !strings.HasPrefix(got, "12.0@") {
 		t.Errorf("the carrier tells of the ban as %q", got)
 	}
+}
+
+// logBuffer is a log kept in memory, written from many goroutines.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

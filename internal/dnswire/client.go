@@ -25,9 +25,11 @@ const (
 
 	// Idle polling: after initPollDelay without sending, poll; double the
 	// delay after each idle poll, up to maxPollDelay. Any real send resets
-	// the delay.
+	// the delay. A poll at least every second: what the server holds comes
+	// within one, and a line back from a silence is seen within one, for a
+	// query a second when idle.
 	initPollDelay = 500 * time.Millisecond
-	maxPollDelay  = 10 * time.Second
+	maxPollDelay  = time.Second
 
 	// pollBurst caps the immediate polls owed after receiving data.
 	pollBurst = 64
@@ -377,6 +379,17 @@ func (c *ClientConn) repack([]byte) ([]byte, error) {
 	return c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.packets), nil
 }
 
+// dropOwedPolls forgets the polls owed for answers that carried data.
+func (c *ClientConn) dropOwedPolls() {
+	for {
+		select {
+		case <-c.poll:
+		default:
+			return
+		}
+	}
+}
+
 // recvLoop unpacks responses into the incoming queue. Each response that
 // carried data earns an immediate poll, so the number of queries in flight
 // grows with the rate the server is sending at.
@@ -404,7 +417,15 @@ func (c *ClientConn) recvLoop() {
 			continue
 		}
 		packets, err := c.cfg.Profile.ParseDownstream(payload)
-		if err != nil || len(packets) == 0 {
+		if err != nil {
+			continue
+		}
+		if len(packets) == 0 {
+			// The server had nothing waiting when it answered: the polls
+			// still owed for more would only go back and forth empty, for
+			// seconds where the resolvers' budgets pace them. What comes
+			// later rides on a query the server holds, or the next poll.
+			c.dropOwedPolls()
 			continue
 		}
 		c.heard.Store(true)

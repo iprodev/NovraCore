@@ -233,7 +233,12 @@ chain**, at the resolvers of `tun.dns` — DNS over HTTPS at `1.1.1.1` and
 work too, the last over the way's datagrams, and over TCP where it carries
 none —
 and the answer is remembered for as long as it allows, between five seconds
-and five minutes. No name is asked of the local network while connected.
+and five minutes. While the way in use rides on DNS, the two `tun.dns` comes
+with are asked at their addresses over plain DNS on TCP instead: a TLS
+handshake costs such a way some twenty queries (a hello with a post-quantum
+key share is about 1.5 KB), and the first name after connecting waited for
+it. A name then goes in the clear only from the server to the resolver.
+Resolvers the user set are asked as set. No name is asked of the local network while connected.
 
 The exception is the routing rules: a name they send directly is asked
 where a direct connection would have asked, at the network's own resolvers,
@@ -505,13 +510,15 @@ Implemented:
 - **Exploring.** One query in 32 goes to a resolver chosen without regard to
   its score, so that a resolver not tried yet, or one that looked bad a while
   ago, can prove better than the ones in use.
-- **Budget per service.** Each service may be sent 8 queries a second at
-  first, with bursts of half a second's worth (so no second sees more than
-  one and a half times the rate); the budget grows by a fifth every 30 s in
-  which it held queries back, and only then, up to 30 a second. A query no
-  service has budget for waits for one, up to a second, rather than being
-  dropped: the wire puts more packets into a query that waited. `"rate_limit":
-  N` fixes each service's budget at N instead.
+- **Budget per service.** Each service may be sent 50 queries a second at
+  first, with bursts of two seconds' worth after a pause (enough for a
+  handshake to go in one go); the budget grows by a fifth every 30 s in which
+  it held queries back, and only then, up to 200 a second. On the DNS way the
+  queries are the bandwidth: a ban is seen and backed away from (below), not
+  kept off by a budget that is always low. A query no service has budget for
+  waits for one, up to a second, rather than being dropped: the wire puts
+  more packets into a query that waited. `"rate_limit": N` fixes each
+  service's budget at N instead.
 - **Bans.** A service that has answered nothing for 10 s, with at least 5
   queries in a row unanswered (one asked little is not judged), while another
   service answered meanwhile, is taken to have banned the device: it is left
@@ -521,7 +528,13 @@ Implemented:
   grows. Its record type is not touched. The rate it was banned at (no more
   than its budget when its silence began) is remembered for the network
   (§9.1, `"bans"` on the carrier: `{"google": "12.0@1766190000"}`), and its
-  budget is held under half of it from then on, for 72 hours.
+  budget is held under half of it from then on, for 72 hours, with bursts of
+  half a second's worth (two seconds' would let a second see the whole rate
+  it banned at again). With the budget starting high, a first ban may be
+  noted far above the service's limit, and half of it still be too much: a
+  second ban is then noted lower (tested). Each ban is logged in one line:
+  the service, the rate it was asked at, its budget then, and how many other
+  services answered meanwhile.
 - **A stalled line is not the resolvers.** When, of the services asked in the
   last 10 s and not banned, at least two and more than half have been asked
   without answering for 3 s (or three of their round trips), the line is
@@ -717,7 +730,12 @@ A tunnel query waits up to one second for downstream data, but any newer query
 ends the wait, so answers keep flowing. Each response that carried data lets
 the client send one more query at once, and one that came back at least
 three fifths full two more (up to 64 owed), so the number of queries in
-flight grows with the download rate and falls as answers come back empty.
+flight grows with the download rate. A response that comes back empty drops
+the queries still owed: the server had nothing waiting, and paced by the
+resolvers' budgets they would go back and forth empty for seconds. With
+nothing to send, the client polls after half a second, then at least once a
+second, so that what the server holds comes within one and a line back from
+a silence is seen within one.
 
 ### 7.4 Why not Slipstream's format
 
