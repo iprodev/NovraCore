@@ -2132,8 +2132,10 @@ an hour it is not made beside the connection, nor tried to leave DNS, nor
 in a trial; after that, off DNS, it is tried last, on its own, with a
 session of its own, the session left on DNS: the server is asked for
 64 KiB through it (relay `CmdFill`: a fixed 64 KiB, only for a known
-user, at most six times an hour each), and only if all of it comes does
-the kind take the session, nothing open through the tunnel lost. Lines do
+user, at most six times an hour each), over that one connection (the
+session there makes its way again no more: on a line that cuts each
+connection after a few KiB, the rest would otherwise come over a new
+one), and only if all of it comes does the kind take the session, nothing open through the tunnel lost. Lines do
 not all stop a connection after as much: the kind is then on trial until
 a connection of it has brought 1 MiB over five minutes; one that goes
 silent, or is given up, before is back behind DNS, and is waited for

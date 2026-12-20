@@ -348,6 +348,28 @@ func TestALittleKindIsTriedAgain(t *testing.T) {
 	}
 }
 
+// The proof's bytes must come over one connection: a session that makes
+// its way again once it went silent (after 25 s) would otherwise bring the
+// rest over a new connection, and a kind cut after 40 KiB on each would
+// pass. The proof given longer than that, here, still fails.
+func TestAProofComesOverOneConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	prove := proveFor
+	t.Cleanup(func() { proveFor = prove })
+	proveFor = time.Minute
+	b := newLittleBench(t, ctx, 40<<10)
+	xhttp := b.p.Chains[b.x]
+	awaitThat(t, 3*time.Minute, "XHTTP was not tried on its own", func() bool {
+		tl := b.e.tally(b.network, xhttp, time.Now())
+		return !tl.Small.Before(b.before) || !tl.Proven.IsZero()
+	})
+	if tl := b.e.tally(b.network, xhttp, time.Now()); !tl.Proven.IsZero() {
+		t.Errorf("a kind cut after 40 KiB on each connection passed the proof: %+v", tl)
+	}
+	t.Logf("%d connections to XHTTP", b.stingy.made.Load())
+}
+
 // A kind that takes the session after a proof, and then goes silent after
 // 100 KiB, before it carried a megabyte, is back behind DNS: the session
 // goes back to DNS, and the kind is tried again only after twice as long

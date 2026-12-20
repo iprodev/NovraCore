@@ -319,8 +319,8 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 // proveLittle tries chain i, of a kind that carried little on the network
 // (small.go), on its own, with a session of its own, the session in use
 // over DNS left as it is: the server is asked for smallCarried bytes
-// through it (relay.CmdFill). It reports whether they all came within
-// proveFor: then the kind carries again, and takes the session as any way
+// through it (relay.CmdFill), over one connection, the session not making
+// its way again. It reports whether they all came within proveFor: then the kind carries again, and takes the session as any way
 // would. One that is built but does not bring them while the way over DNS
 // answers carries little still.
 func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
@@ -337,6 +337,10 @@ func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
 		return false
 	}
 	defer ch.Close()
+	// The bytes must come over this one connection: a session that made
+	// its way again when it went silent would bring the rest over a new
+	// one, and a kind cut after a few KiB on each would pass.
+	quiet(ch, true)
 	var fill filler
 	for _, st := range ch.Stages() {
 		if f, ok := st.(filler); ok {
