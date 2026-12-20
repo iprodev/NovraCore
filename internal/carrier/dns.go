@@ -65,6 +65,10 @@ type dnsOptions struct {
 	// and when, as BanNote.String writes it; a service is held under
 	// half of it, for BanStale.
 	Bans map[string]string `json:"bans"`
+	// Twins is when a query is also sent to a resolver of another
+	// service: "auto" (the default) while queries are lost, and while a
+	// connection begins; "off"; or "always".
+	Twins string `json:"twins"`
 	// Fragment, Pins, CA and ECH are read by TLSOptions.
 	Fragment json.RawMessage   `json:"fragment"`
 	Pins     []string          `json:"pins"`
@@ -167,6 +171,9 @@ func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.Ra
 		return nil, fmt.Errorf("%w: fanout, timeout_ms and rate_limit must not be negative", transport.ErrBadOptions)
 	}
 	d.cfg.rate = opts.RateLimit
+	if d.cfg.twins, err = ParseTwinsMode(opts.Twins); err != nil {
+		return nil, fmt.Errorf("%w: %v", transport.ErrBadOptions, err)
+	}
 	if opts.Cover != nil {
 		cover, err := newCoverConfig(*opts.Cover)
 		if err != nil {

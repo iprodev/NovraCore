@@ -55,6 +55,14 @@ func TestTheFileGoesAndComesBack(t *testing.T) {
 	if _, err := ParseFile([]byte(`{"inbounds":[{"type":"dns","zone":"t.example.com"}],"users":[],"unknown":1}`)); !errors.Is(err, ErrConfig) {
 		t.Errorf("an unknown field: %v", err)
 	}
+	// What answers kept for twin queries may take, and names plain.
+	with, err := ParseFile([]byte(`{"exit":{"plain_names":true},"inbounds":[{"type":"dns","zone":"t.example.com","twin_memory_mb":128,"twin_memory_client_mb":8}],"users":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all, client := with.Inbounds[0].twinMemory(); all != 128<<20 || client != 8<<20 || !with.Exit.PlainNames {
+		t.Errorf("read as %d and %d bytes, plain names %v", all, client, with.Exit.PlainNames)
+	}
 }
 
 func TestWhatTheFileMayNotSay(t *testing.T) {
@@ -87,6 +95,12 @@ func TestWhatTheFileMayNotSay(t *testing.T) {
 		"pipe without upstream": func(f *File) { f.Exit.Mode = ModePipe },
 		"relay with upstream":   func(f *File) { f.Exit.Upstream = "1.2.3.4:1080" },
 		"bad log":               func(f *File) { f.Log = "loud" },
+		"twin memory on tls":    func(f *File) { f.Inbounds[0].TwinMemoryMB = 64 },
+		"twin memory below 0":   func(f *File) { f.Inbounds[1].TwinMemoryMB = -1 },
+		"twin memory too much":  func(f *File) { f.Inbounds[1].TwinMemoryMB = maxTwinMemoryMB + 1 },
+		"a client over all": func(f *File) {
+			f.Inbounds[1].TwinMemoryMB, f.Inbounds[1].TwinMemoryClientMB = 16, 32
+		},
 	}
 	for name, mutate := range bad {
 		f := exampleFile(t)

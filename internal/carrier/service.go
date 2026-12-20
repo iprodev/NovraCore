@@ -276,23 +276,48 @@ func (s *service) allow(now time.Time, fixed int) bool {
 		s.testing = true
 		return true
 	}
-	rate := s.limit
-	if fixed > 0 {
-		rate = float64(fixed)
-	}
-	burst := s.burstLocked(rate)
-	if s.refilled.IsZero() {
-		s.tokens = burst
-	} else {
-		s.tokens = min(burst, s.tokens+now.Sub(s.refilled).Seconds()*rate)
-	}
-	s.refilled = now
+	s.refillLocked(now, fixed)
 	if s.tokens < 1 {
 		s.held++
 		return false
 	}
 	s.tokens--
 	return true
+}
+
+// spare takes one query out of the service's budget only if at least half
+// its bucket is left after it: for a twin, which is sent only out of what
+// is left over, and is no query held back when it is not sent.
+func (s *service) spare(now time.Time, fixed int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.bannedUntil.IsZero() {
+		return false
+	}
+	burst := s.refillLocked(now, fixed)
+	if s.tokens-1 < burst/2 {
+		return false
+	}
+	s.tokens--
+	return true
+}
+
+// refillLocked fills the bucket for the time gone by, at the budget, or
+// fixed queries a second if fixed is set, and returns its size; s.mu is
+// held.
+func (s *service) refillLocked(now time.Time, fixed int) (burst float64) {
+	rate := s.limit
+	if fixed > 0 {
+		rate = float64(fixed)
+	}
+	burst = s.burstLocked(rate)
+	if s.refilled.IsZero() {
+		s.tokens = burst
+	} else {
+		s.tokens = min(burst, s.tokens+now.Sub(s.refilled).Seconds()*rate)
+	}
+	s.refilled = now
+	return burst
 }
 
 // burstLocked is how many queries its bucket holds at rate a second; s.mu

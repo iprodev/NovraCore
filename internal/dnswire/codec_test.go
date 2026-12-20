@@ -39,8 +39,8 @@ func TestNameCapacity(t *testing.T) {
 	if got := fullShape.capacity(z); got != 147 {
 		t.Fatalf("capacity = %d, want 147", got)
 	}
-	if got := upstreamMTU(Native, fullShape, z); got != 140 {
-		t.Errorf("native upstream MTU = %d, want 140", got)
+	if got := upstreamMTU(Native, fullShape, z); got != 138 {
+		t.Errorf("native upstream MTU = %d, want 138", got)
 	}
 }
 
@@ -277,30 +277,32 @@ func TestProfilesRoundTrip(t *testing.T) {
 		{[]byte("one"), {}, bytes.Repeat([]byte("x"), 130)},
 	}
 	for _, p := range []Profile{Native} {
-		for _, packets := range sets {
-			up := p.AppendUpstream(nil, id, packets)
-			if len(up) != p.UpstreamSize(packets) {
-				t.Errorf("%s: UpstreamSize %d, encoded %d", p.Name(), p.UpstreamSize(packets), len(up))
-			}
-			gotID, got, err := p.ParseUpstream(up)
-			if err != nil {
-				t.Fatalf("%s: ParseUpstream: %v", p.Name(), err)
-			}
-			wantID := id
-			if p == Native {
-				wantID = ClientID{1, 2}
-			}
-			if gotID != wantID || !samePackets(got, packets) {
-				t.Errorf("%s upstream: got %x %q, want %x %q", p.Name(), gotID, got, wantID, packets)
-			}
+		for _, twin := range []bool{false, true} {
+			for _, packets := range sets {
+				up := p.AppendUpstream(nil, id, twin, packets)
+				if len(up) != p.UpstreamSize(packets) {
+					t.Errorf("%s: UpstreamSize %d, encoded %d", p.Name(), p.UpstreamSize(packets), len(up))
+				}
+				gotID, gotTwin, got, err := p.ParseUpstream(up)
+				if err != nil {
+					t.Fatalf("%s: ParseUpstream: %v", p.Name(), err)
+				}
+				wantID := id
+				if p == Native {
+					wantID = ClientID{1, 2, 3, 4}
+				}
+				if gotID != wantID || gotTwin != twin || !samePackets(got, packets) {
+					t.Errorf("%s upstream: got %x %v %q, want %x %v %q", p.Name(), gotID, gotTwin, got, wantID, twin, packets)
+				}
 
-			var down []byte
-			for _, pk := range packets {
-				down = p.AppendFrame(down, pk)
-			}
-			got, err = p.ParseDownstream(down)
-			if err != nil || !samePackets(got, packets) {
-				t.Errorf("%s downstream: got %q, %v; want %q", p.Name(), got, err, packets)
+				var down []byte
+				for _, pk := range packets {
+					down = p.AppendFrame(down, pk)
+				}
+				got, err = p.ParseDownstream(down)
+				if err != nil || !samePackets(got, packets) {
+					t.Errorf("%s downstream: got %q, %v; want %q", p.Name(), got, err, packets)
+				}
 			}
 		}
 	}
@@ -312,11 +314,18 @@ func TestProfilesRejectMalformed(t *testing.T) {
 		up   []byte
 		down []byte
 	}{
-		{Native, []byte{0x40, 1, 2, 3, 4}, []byte{0x05, 'a'}},
+		{Native, []byte{0x40, 1, 2, 3, 4, 5}, []byte{0x05, 'a'}},
 		{Native, []byte{0x20, 1}, []byte{0x80}},
+		// A whole query of version 1, an older client's: two bytes of
+		// client ID, two of nonce, a packet.
+		{Native, []byte{0x20, 1, 2, 3, 4, 3, 'a', 'b', 'c'}, nil},
+		{Native, []byte{0x21, 1, 2, 3, 4, 3, 'a', 'b', 'c'}, nil},
+		// Version 2 with a bit it does not use, or a packet cut short.
+		{Native, []byte{0x42, 1, 2, 3, 4, 5, 6}, nil},
+		{Native, []byte{0x41, 1, 2, 3, 4, 5, 6, 4, 'a'}, nil},
 	}
 	for i, tt := range tests {
-		if _, _, err := tt.p.ParseUpstream(tt.up); err == nil {
+		if _, _, _, err := tt.p.ParseUpstream(tt.up); err == nil {
 			t.Errorf("case %d: %s ParseUpstream accepted % x", i, tt.p.Name(), tt.up)
 		}
 		if tt.down != nil {
@@ -354,6 +363,7 @@ func samePackets(a, b [][]byte) bool {
 
 func FuzzParse(f *testing.F) {
 	f.Add([]byte{0x20, 1, 2, 3, 4, 3, 'a', 'b', 'c'})
+	f.Add([]byte{0x41, 1, 2, 3, 4, 5, 6, 3, 'a', 'b', 'c'})
 	f.Add([]byte("CLIENTID\xe3abc\x03xyz"))
 	f.Add([]byte{0, 3, 'a', 'b', 'c'})
 	f.Fuzz(func(t *testing.T, b []byte) {

@@ -3,6 +3,7 @@
 package dnswire
 
 import (
+	"bytes"
 	"errors"
 	"math/rand/v2"
 
@@ -55,6 +56,20 @@ func buildQuery(name dnsmessage.Name, rec Record) ([]byte, error) {
 func parseResponse(msg []byte, z Zone) ([]byte, error) {
 	payload, _, _, err := parseAnswer(msg, z)
 	return payload, err
+}
+
+// questionName is the name msg asks about, in lower case, as resolvers
+// may change the case of its letters: what a query and its twin share.
+func questionName(msg []byte) ([]byte, error) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(msg); err != nil {
+		return nil, err
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, err
+	}
+	return bytes.ToLower(q.Name.Data[:q.Name.Length]), nil
 }
 
 // parseAnswer is parseResponse, which also says the record type the

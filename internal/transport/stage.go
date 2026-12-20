@@ -95,6 +95,14 @@ type CarryTeller interface {
 	TellCarried(carried func(resp []byte) bool)
 }
 
+// Twinner is a link of DNS queries that may send a query twice, through
+// the resolvers of two services, on a lossy line. Twins tells whether it
+// does now: the wire above then marks its queries so, and the server keeps
+// their answers for the copy that comes late.
+type Twinner interface {
+	Twins() bool
+}
+
 // Prober is a link that can be given how to make a query of no session in
 // a record type: a poll under a client ID of no session, which tells of a
 // resolver whether it carries the type, and touches no session (neither

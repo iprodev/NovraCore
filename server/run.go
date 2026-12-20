@@ -169,7 +169,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.hintsFor, f.Limits.idle(), s.log), nil
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, s.accountFor, s.reportFor, s.hintsFor, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {

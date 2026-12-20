@@ -118,32 +118,38 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 		log = slog.New(slog.DiscardHandler)
 	}
 	zone, _ := cfg.zone()
-	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, nil, nil, nil, 0, log)
+	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, nil, nil, nil, 0, false, log)
 	if cfg.Control != nil {
-		r := &relay.Server{Policy: cfg.Policy, Control: cfg.Control, Logger: log.With("component", "relay")}
+		r := &relay.Server{Policy: cfg.Policy, Control: cfg.Control, NamesOverHTTPS: relay.PublicNamesOverHTTPS, Logger: log.With("component", "relay")}
 		if cfg.Mode != ModePipe {
 			handle = r.Handle
 		}
 	}
 	log.Info("serving", "zone", zone.String(), "listen", conn.LocalAddr().String(), "mode", modeName(cfg.Mode))
-	return serveDNS(ctx, zone, conn, ln, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
+	return serveDNS(ctx, zone, conn, ln, 0, 0, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
 }
 
 // exitHandler returns what is done with each stream.
-func exitHandler(mode, upstream string, policy Policy, route relay.Router, account func(context.Context) (relay.Account, bool), report func(context.Context, relay.Report), hints func(context.Context) relay.Hints, idle time.Duration, log *slog.Logger) func(context.Context, net.Conn) {
+func exitHandler(mode, upstream string, policy Policy, route relay.Router, account func(context.Context) (relay.Account, bool), report func(context.Context, relay.Report), hints func(context.Context) relay.Hints, idle time.Duration, plainNames bool, log *slog.Logger) func(context.Context, net.Conn) {
 	if mode == ModePipe {
 		p := &relay.Pipe{Upstream: upstream, Logger: log.With("component", "pipe")}
 		return p.Handle
 	}
 	r := &relay.Server{Policy: policy, Route: route, Account: account, Report: report, Hints: hints, Idle: idle, Logger: log.With("component", "relay")}
+	if !plainNames {
+		r.NamesOverHTTPS = relay.PublicNamesOverHTTPS
+	}
 	return r.Handle
 }
 
 // serveDNS answers DNS for zone on conn (and ln, unless nil) and serves the
 // sessions that arrive in it, until ctx is cancelled. It closes both.
-func serveDNS(ctx context.Context, zone dnswire.Zone, conn net.PacketConn, ln net.Listener, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) error {
+// twinMemory and twinMemoryClient cap what answers kept for twin queries
+// take, in bytes; zero for the defaults.
+func serveDNS(ctx context.Context, zone dnswire.Zone, conn net.PacketConn, ln net.Listener, twinMemory, twinMemoryClient int64, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) error {
 	dns, err := dnswire.NewServer(conn, dnswire.ServerConfig{
 		Zone: zone, Profile: dnswire.Native, Listener: ln, Logger: log.With("component", "dnswire"),
+		TwinMemory: twinMemory, TwinMemoryPerClient: twinMemoryClient,
 	})
 	if err != nil {
 		conn.Close()

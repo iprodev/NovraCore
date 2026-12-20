@@ -212,7 +212,8 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 			return nil, nil, err
 		}
 		s.log.Info("serving DNS", "zone", zone.String(), "listen", conn.LocalAddr().String())
-		return func() error { return serveDNS(ctx, zone, conn, ln, cfg, s.handle, s.log) }, []io.Closer{conn, ln}, nil
+		all, client := in.twinMemory()
+		return func() error { return serveDNS(ctx, zone, conn, ln, all, client, cfg, s.handle, s.log) }, []io.Closer{conn, ln}, nil
 	case InboundTLS:
 		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {

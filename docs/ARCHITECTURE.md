@@ -634,8 +634,8 @@ less like a tunnel:
 
 | Names         | Bytes per query | Longest name under `t.example.com` | Labels                    | Upstream packet |
 |---------------|-----------------|------------------------------------|---------------------------|-----------------|
-| full          | 147             | 253                                | 63 characters             | 140             |
-| stealth       | 64              | 127                                | 10 to 30, new for each    | 57              |
+| full          | 147             | 253                                | 63 characters             | 138             |
+| stealth       | 64              | 127                                | 10 to 30, new for each    | 55              |
 
 Fixed 63-character labels and names of the full length are what rules against
 DNS tunnels look for first. The price is upstream capacity: downloads are
@@ -648,25 +648,35 @@ with the longest name of the shape in use (§9.1).
 Upstream payload before base32 encoding:
 
 ```
- 0        1        2        3        4
- +--------+--------+--------+--------+---- ... ----+
- | hdr    | client id (2)   | nonce (2)| frames      |
- +--------+--------+--------+--------+---- ... ----+
+ 0        1                                   5                 7
+ +--------+--------+--------+--------+--------+--------+--------+---- ... ----+
+ | hdr    | client id (4)                     | nonce (2)       | frames      |
+ +--------+--------+--------+--------+--------+--------+--------+---- ... ----+
 
- hdr:    3 bits version (=1), 5 bits zero
+ hdr:    3 bits version (=2), 4 bits zero, 1 bit twin
  frames: repeated { uvarint length, bytes }; none at all is a poll
 ```
 
 Downstream payload: repeated `{ uvarint length, bytes }`.
 
 - The client ID is random per session and only routes packets on the server;
-  it is not an identity.
+  it is not an identity. Four bytes: with a thousand clients on a server, a
+  new one takes the ID of another about once in four million connections.
 - The nonce makes every QNAME unique so recursive resolvers never answer from
-  cache.
+  cache, and a server tells a query sent again from another one: it is a
+  count through a keyed permutation, so no two of 65536 queries in a row
+  share it.
+- The twin bit marks a query that may come twice, through the resolvers of
+  two services (§6.2); the server keeps its answer for the copy that comes
+  late.
+- A query of another version, such as an older client's (version 1, with a
+  client ID of two bytes), is a name that is no tunnel's: NXDOMAIN in TXT,
+  no data in A and AAAA, nothing delivered. Client and server are updated
+  together.
 - A query carries as many waiting packets as fit, not just one.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
-  packet size is 140. A response carries up to 932 bytes of downstream
+  packet size is 138. A response carries up to 932 bytes of downstream
   packets.
 
 **Record types.** The client chooses the type of record its answers come in by
@@ -835,7 +845,7 @@ datagrams. It was measured before it was built (2026-12-09), and is not
 built:
 
 - QUIC sends packets of at least 1200 bytes; quic-go refuses anything less.
-  A DNS query carries 140 bytes upstream (57 with stealth names) and an
+  A DNS query carries 138 bytes upstream (55 with stealth names) and an
   answer 932 (458 in AAAA records). So every packet has to be cut into 9 to
   23 pieces upstream and 2 or 3 downstream, and the loss of one piece is the
   loss of the packet.
@@ -1255,6 +1265,14 @@ for none), a date their access ends (none for never), and can be turned off.
   to reach it (`address` and `name` for `tls` and `quic`, `address`,
   `target` and `server_names` for `reality`, `host`, `path`, `address`
   and its `clean` addresses for `cdn`, `zone` and `resolvers` for `dns`).
+  A `dns` inbound keeps the answers to queries marked as twins (§6.2) for
+  the copy that comes late, within `twin_memory_mb` in all (64 by default)
+  and `twin_memory_client_mb` for one client (4), the oldest going first.
+- `"exit": {"plain_names": true}` passes plain DNS to 1.1.1.1, 1.0.0.1,
+  8.8.8.8 and 8.8.4.4 on as it comes; by default the relay asks it there
+  over HTTPS itself, on a connection it keeps (plain if that fails), so
+  that names a client on a way over DNS asks plain through the tunnel
+  (§5.2) are encrypted again from the server on.
 - **The management API** listens on the machine's loopback unless told
   otherwise, and asks for the token as a bearer token: users listed with
   what they have used, one added (its key made, its link returned), changed
