@@ -534,7 +534,11 @@ Implemented:
   While it holds queries back it is tried a step higher (×1.25) for one
   measure of 10 s (its answers waited for two round trips, 1 to 5 s): if
   the answers a second grew by at least three quarters of what the queries
-  did, the step is kept and the next tried at once; if they did not, the
+  did, and the share of them answered fell by no more than chance (two
+  standard errors and a hundredth: a step a little over a line's limit
+  that loses nothing else drops a few in every second, which a line that
+  blocks on that blocks for), the step is kept and the next tried at once;
+  if not, the
   line drops what is over its limit, and the budget goes back to 0.9 of
   the answers a second over the share answered at the step below (under
   the line's limit), and no step is tried for 30 s. A measure in which the
@@ -2121,14 +2125,27 @@ failed, and the session is moved to it only after the ways over DNS. For
 an hour it is not made beside the connection, nor tried to leave DNS, nor
 in a trial; after that, off DNS, it is tried last, on its own, with a
 session of its own, the session left on DNS: the server is asked for
-64 KiB through it (relay `CmdFill`), and only if all of it comes does the
-kind take the session, nothing open through the tunnel lost. What the
-connections brought is kept between runs with the tallies
-(`Tally.Small`, `Tally.Big`), for 24 hours; the latest decides. A
-connection not over DNS whose check fails while its ways answer, having
-brought less than 64 KiB since it was taken, is given up at once, not kept
-two minutes; where nothing answered while it was checked, the line may
-have stalled, and nothing is counted. On such a network the ways over DNS
+64 KiB through it (relay `CmdFill`: a fixed 64 KiB, only for a known
+user, at most six times an hour each), and only if all of it comes does
+the kind take the session, nothing open through the tunnel lost. Lines do
+not all stop a connection after as much: the kind is then on trial until
+a connection of it has brought 1 MiB over five minutes; one that goes
+silent, or is given up, before is back behind DNS, and is waited for
+twice as long as the time before: one hour, two, four, eight at most,
+counted anew once the last fall back is a day old. What the connections
+brought is kept between runs with the tallies (`Tally.Small`, `Big`,
+`Proven`, `Tries`), for 24 hours; the latest decides. A connection not
+over DNS whose check fails while its ways answer, having brought less
+than it must since it was taken, is given up at once, not kept two
+minutes; where nothing answered while it was checked, the line may have
+stalled, and nothing is counted. On such a network, until a connection
+not over DNS has brought enough, what trickles through it is not news
+that it works, and it is checked every 20 s: a line that lets a trickle
+through after the first kilobytes would otherwise keep it unchecked. A
+way of it that goes down having brought too little while another way of
+the session answers, or is lost so, notes the kind too, and the
+connection is left at the next look, the ways over DNS first; ways of
+such a kind kept beside a way over DNS are let go, not moved to. On such a network the ways over DNS
 are in the trials too, after the kinds that held or were not tried: where
 a censor stops a kind that is the session's only way, a direct way does
 not answer either, and without them every trial would be taken for a

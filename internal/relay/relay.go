@@ -28,11 +28,11 @@
 //   - CmdHints (6): no connection, but how the server's ways did for the
 //     clients that told it, by network (Hints), as JSON with its length in
 //     front; the address is not used.
-//   - CmdFill (7): no connection: the client asks for so many bytes,
-//     four big-endian bytes after the request, at most MaxFill, and the
-//     server sends that many after its reply, all zero, and closes: to
-//     learn whether a way carries more than a censor lets the first bytes
-//     of a connection through; the address is not used.
+//   - CmdFill (7): no connection: the server sends FillSize bytes after
+//     its reply, all zero, and closes: for the client to learn whether a
+//     way carries more than a censor lets the first bytes of a connection
+//     through; the address is not used. Only a known user is answered so,
+//     a few times an hour (Server.Fill); others, "not allowed".
 //
 // A server older than CmdFramed answers it with "command not supported",
 // and the client asks again with CmdConnect.
@@ -72,10 +72,10 @@ const (
 	CmdReport = 5
 	// CmdHints asks how the server's ways did, by network.
 	CmdHints = 6
-	// CmdFill asks for so many bytes, to see them come.
+	// CmdFill asks for FillSize bytes, to see them come.
 	CmdFill = 7
-	// MaxFill is the most CmdFill is answered with.
-	MaxFill = 1 << 20
+	// FillSize is what CmdFill is answered with.
+	FillSize = 64 << 10
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -222,20 +222,18 @@ func AskAccount(stream io.ReadWriter) (Account, error) {
 	return a, nil
 }
 
-// AskFill runs the client side of CmdFill on a fresh stream: it asks for
-// n bytes, at most MaxFill, and returns how many came before the stream
-// ended or failed.
-func AskFill(stream io.ReadWriter, n int) (int64, error) {
-	n = min(max(n, 0), MaxFill)
-	req := transport.AppendAddress([]byte{Version, CmdFill}, noAddress)
-	req = append(req, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
-	if _, err := stream.Write(req); err != nil {
+// AskFill runs the client side of CmdFill on a fresh stream, and returns
+// how many of the FillSize bytes came before the stream ended or failed.
+// A server that does not answer it says "command not supported"; one that
+// does not now, "not allowed" (*transport.DialError).
+func AskFill(stream io.ReadWriter) (int64, error) {
+	if err := WriteRequest(stream, CmdFill, noAddress); err != nil {
 		return 0, err
 	}
 	if err := ReadReply(stream); err != nil {
 		return 0, err
 	}
-	return io.Copy(io.Discard, io.LimitReader(stream, int64(n)))
+	return io.Copy(io.Discard, io.LimitReader(stream, FillSize))
 }
 
 // writeFill answers CmdFill: n bytes, all zero.
@@ -475,6 +473,10 @@ type Server struct {
 	// is; false when there is none to tell (a client without a key).
 	// Unset, account requests are answered "command not supported".
 	Account func(ctx context.Context) (Account, bool)
+	// Fill, if set, says whether the stream's user may be sent FillSize
+	// bytes now (CmdFill): a known user, a few times an hour. Unset, fill
+	// requests are answered "command not supported".
+	Fill func(ctx context.Context) bool
 	// Report, if set, is told each report a client sends; unset, they
 	// are answered "command not supported".
 	Report func(ctx context.Context, r Report)
@@ -590,16 +592,15 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	if command == CmdFill {
-		var hdr [4]byte
-		stream.SetReadDeadline(time.Now().Add(requestTimeout))
-		_, err := io.ReadFull(stream, hdr[:])
-		stream.SetReadDeadline(time.Time{})
-		if err != nil {
-			return
-		}
-		n := int(hdr[0])<<24 | int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
-		if err := WriteReply(stream, transport.DialOK); err == nil {
-			writeFill(stream, min(n, MaxFill))
+		switch {
+		case s.Fill == nil:
+			WriteReply(stream, transport.DialCommandNotSupported)
+		case !s.Fill(ctx):
+			WriteReply(stream, transport.DialNotAllowed)
+		default:
+			if err := WriteReply(stream, transport.DialOK); err == nil {
+				writeFill(stream, FillSize)
+			}
 		}
 		return
 	}

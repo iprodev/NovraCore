@@ -41,18 +41,28 @@ func TestAccount(t *testing.T) {
 	}
 }
 
-// Asked for so many bytes, the server sends that many, and no more than
-// MaxFill.
+// Asked for bytes, a server sends FillSize where it allows it, says "not
+// allowed" where it does not, and "command not supported" where it has no
+// say.
 func TestFill(t *testing.T) {
-	for _, tc := range []struct{ ask, want int }{{64 << 10, 64 << 10}, {0, 0}, {2 * MaxFill, MaxFill}} {
+	for _, tc := range []struct {
+		name string
+		fill func(context.Context) bool
+		want int64
+		code transport.DialCode
+	}{
+		{"allowed", func(context.Context) bool { return true }, FillSize, transport.DialOK},
+		{"not now", func(context.Context) bool { return false }, 0, transport.DialNotAllowed},
+		{"no say", nil, 0, transport.DialCommandNotSupported},
+	} {
 		a, b := net.Pipe()
-		s := &Server{}
+		s := &Server{Fill: tc.fill}
 		go func() { s.Handle(context.Background(), b); b.Close() }()
 		a.SetDeadline(time.Now().Add(5 * time.Second))
-		got, err := AskFill(a, tc.ask)
+		got, err := AskFill(a)
 		a.Close()
-		if err != nil || got != int64(min(tc.want, MaxFill)) {
-			t.Errorf("asked for %d: %d came, %v", tc.ask, got, err)
+		if got != tc.want || transport.CodeOf(err) != tc.code {
+			t.Errorf("%s: %d came, %v", tc.name, got, err)
 		}
 	}
 }

@@ -3,6 +3,7 @@
 package carrier
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -16,8 +17,9 @@ import (
 // The total starts at totalStart queries a second, or under the rate the
 // DNS way died at on the network (DiedNote). While it holds queries back
 // it is tried a step higher, totalStep, for one measure (totalMeasure):
-// if the answers a second grew with the queries, the step is kept and the
-// next tried; if they did not, the line drops what is over its limit, and
+// if the answers a second grew with the queries, and the share of them
+// answered did not fall by more than chance (shareFell), the step is kept
+// and the next tried; if not, the line drops what is over its limit, and
 // the total goes back under what was answered, and is tried again only
 // after totalRetry. Random loss takes as much of a higher step as of a
 // lower, so it does not hold the total back. Only a stall of the line
@@ -277,7 +279,7 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 		case grewSent < totalNoTry*(totalStep-1):
 			// The queries did not fill the step: it says nothing.
 			t.hasBase = false
-		case grewAnswered >= totalKeep*grewSent:
+		case grewAnswered >= totalKeep*grewSent && !shareFell(t.base, m):
 			t.base, t.hasBase = m, t.held > 0
 			if !t.hasBase {
 				break
@@ -301,6 +303,24 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 	}
 	t.startLocked(now, false)
 	return t.lastChanged, was, t.limit
+}
+
+// shareFell reports whether the share of the queries answered at a step
+// fell from the step below by more than chance explains: the line drops
+// what is over its limit, a little of the step or all of it. A step a
+// little over the limit, kept, is a line dropping some queries every
+// second, which a line that blocks on that is blocking for. Chance is two
+// standard errors of the difference, and a hundredth more.
+func shareFell(base, step totalMeasured) bool {
+	secs := totalMeasure.Seconds()
+	nb, ns := base.sent*secs, step.sent*secs
+	if nb < 1 || ns < 1 {
+		return false
+	}
+	pb, ps := base.answered*secs/nb, step.answered*secs/ns
+	p := (pb*nb + ps*ns) / (nb + ns)
+	se := math.Sqrt(max(p*(1-p), 0) * (1/nb + 1/ns))
+	return pb-ps > 2*se+0.01
 }
 
 // diedNote is the rate the DNS way died at on the network, and when, if

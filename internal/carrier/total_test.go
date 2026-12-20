@@ -17,9 +17,24 @@ type totalLine struct {
 	rng    *rand.Rand
 	tokens float64
 	at     time.Time
+	// bySecond: the limit is of each second as the clock counts them,
+	// with no bucket: as the bench's line (C2).
+	bySecond bool
+	second   time.Time
+	count    int
 }
 
 func (l *totalLine) passes(now time.Time) bool {
+	if l.bySecond {
+		if s := now.Truncate(time.Second); !s.Equal(l.second) {
+			l.second, l.count = s, 0
+		}
+		l.count++
+		if float64(l.count) > l.limit {
+			return false
+		}
+		return l.rng.Float64() >= l.loss && l.rng.Float64() >= l.loss
+	}
 	if l.limit > 0 {
 		if !l.at.IsZero() {
 			l.tokens = min(l.limit, l.tokens+now.Sub(l.at).Seconds()*l.limit)
@@ -51,7 +66,11 @@ func runTotal(t *total, line *totalLine, demand float64, start time.Time, d time
 			}
 			t.take(now, 1)
 			t.sentAt(now)
-			if line.limit > 0 && line.tokens < 1 && !line.at.IsZero() && line.tokens+now.Sub(line.at).Seconds()*line.limit < 1 {
+			if line.bySecond {
+				if s := now.Truncate(time.Second); s.Equal(line.second) && float64(line.count+1) > line.limit {
+					dropped++
+				}
+			} else if line.limit > 0 && line.tokens < 1 && !line.at.IsZero() && line.tokens+now.Sub(line.at).Seconds()*line.limit < 1 {
 				dropped++
 			}
 			if line.passes(now) {
@@ -97,6 +116,37 @@ func TestTotalFindsTheLinesLimit(t *testing.T) {
 		}
 		if last > 1.2*line.limit || last < 0.6*line.limit {
 			t.Errorf("seed %d: settled at %.0f a second, the line's limit 60", seed, last)
+		}
+	}
+}
+
+// TestTotalUnderALineThatCountsEachSecond: a line that lets 80 queries
+// through in each second, drops the rest and blocks all when it had to
+// drop some in each of 20 seconds in a row, losing nothing else: the total
+// never makes it block, the steps it tries over the limit last under 20 s.
+func TestTotalUnderALineThatCountsEachSecond(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		start := time.Unix(1e9, 0)
+		tot := newTotal(nil, start)
+		line := &totalLine{limit: 80, bySecond: true, rng: rand.New(rand.NewPCG(seed, 3))}
+		over, longest := 0, 0
+		var last float64
+		runTotal(tot, line, 500, start, 10*time.Minute, func(_ time.Duration, limit float64, trying bool, dropped int) {
+			if dropped > 0 {
+				over++
+			} else {
+				over = 0
+			}
+			longest = max(longest, over)
+			if !trying {
+				last = limit
+			}
+		})
+		if longest >= 20 {
+			t.Errorf("seed %d: the line dropped queries in %d seconds in a row", seed, longest)
+		}
+		if last > 80 || last < 48 {
+			t.Errorf("seed %d: settled at %.0f a second, the line's limit 80", seed, last)
 		}
 	}
 }
@@ -166,5 +216,25 @@ func TestTotalOnAStall(t *testing.T) {
 	}
 	if n, ok := idle.diedNote(); ok {
 		t.Errorf("a stall at a rate of next to nothing was noted: %v", n)
+	}
+}
+
+// TestShareFell: a step 5% over a line's limit that loses nothing else is
+// seen; the same under 30% loss either way, which chance hides, is not
+// taken for one; nor is chance alone.
+func TestShareFell(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		base, step totalMeasured
+		want       bool
+	}{
+		{"84 over a limit of 80, nothing else lost", totalMeasured{67, 67, 67}, totalMeasured{84, 84, 80}, true},
+		{"under the limit, nothing lost", totalMeasured{67, 67, 67}, totalMeasured{84, 84, 84}, false},
+		{"30% lost either way, chance", totalMeasured{60, 60, 29.4}, totalMeasured{75, 75, 35.3}, false},
+		{"30% lost either way, all of the step dropped", totalMeasured{60, 60, 29.4}, totalMeasured{75, 75, 29.4}, true},
+	} {
+		if got := shareFell(tc.base, tc.step); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
 	}
 }

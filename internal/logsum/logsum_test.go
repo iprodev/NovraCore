@@ -6,15 +6,35 @@ import (
 	"bytes"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// lockedBuffer is a buffer written by the Folder's timer and read by the
+// test.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
 
 // TestFolded: of many lines for one thing, the first is logged at once and
 // the rest as one line, with how many there were; a thing seen once is
 // logged once.
 func TestFolded(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	f := New(log, slog.LevelDebug, "a destination was not reached", 50*time.Millisecond)
 	for i := 0; i < 30; i++ {

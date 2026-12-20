@@ -261,7 +261,22 @@ func (e *Engine) keepWays(s *session) {
 
 		// A way not over DNS, its way up, takes the place of a chosen
 		// way over DNS at once; what was kept is looked at again the
-		// next time round.
+		// next time round. Not one of a kind that carries little here
+		// (small.go): that is let go, and takes the session only once
+		// it is found to carry again (proveLittle).
+		if chosenChain.OverDNS() {
+			extras = slices.DeleteFunc(extras, func(x *extra) bool {
+				if x.index >= len(at.profile.Chains) {
+					return false
+				}
+				if little, _ := e.carriesLittle(network, at.profile.Chains, at.profile.Chains[x.index], now); little {
+					e.log.Info("another way no longer carries the session", "chain", x.ch.String(), "why", "its kind carries little on this network")
+					x.ch.Close()
+					return true
+				}
+				return false
+			})
+		}
 		if chosenChain.OverDNS() && now.Sub(lastPromote) >= promoteAfter {
 			moved := false
 			for _, x := range extras {
@@ -295,6 +310,13 @@ func (e *Engine) keepWays(s *session) {
 			for _, x := range byDNS {
 				if !standing(x.ch) {
 					continue
+				}
+				// Down having brought little, while another answers:
+				// its kind carries little here (small.go).
+				if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
+					if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
+						e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
+					}
 				}
 				if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "its way is down; another way carries the session"}); err == nil {
 					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
@@ -466,7 +488,7 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 		// One that carried little since it was taken, stopped while
 		// another answered, carries little here (small.go).
 		if w.x == nil && !c.OverDNS() && !s.carriedBig.Load() {
-			e.noteCarried(network, c, false, now)
+			e.noteCarried(network, chains, c, false, now)
 		}
 		if w.x != nil {
 			e.log.Info("another way no longer carries the session", "chain", w.ch.String(), "why", "it went silent while a way of another kind answers")

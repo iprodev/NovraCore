@@ -54,10 +54,13 @@ type Tally struct {
 	Held   float64   `json:"held,omitempty"`
 	At     time.Time `json:"at"`
 	// Small is when a connection of it was last given up having carried
-	// less than smallCarried since it connected, Big when one last
-	// carried more (small.go).
-	Small time.Time `json:"small,omitzero"`
-	Big   time.Time `json:"big,omitzero"`
+	// less than it must since it connected, Big when one last carried
+	// enough, Proven when its kind took the session after a proof;
+	// Tries, how often it fell back after one (small.go).
+	Small  time.Time `json:"small,omitzero"`
+	Big    time.Time `json:"big,omitzero"`
+	Proven time.Time `json:"proven,omitzero"`
+	Tries  int       `json:"tries,omitempty"`
 	// lastYoung is when the last way was lost young.
 	lastYoung time.Time
 }
@@ -135,10 +138,11 @@ const (
 	failedOnce
 	lostYoung
 	heldLong
-	// What a connection carried: less than smallCarried, given up; or
-	// more.
+	// What a connection carried: less than it must, given up; or
+	// enough; and that its kind took the session after a proof.
 	carriedSmall
 	carriedBig
+	provenOnce
 )
 
 // fresh returns the tallies, read from the memory the first time.
@@ -162,8 +166,19 @@ func (e *Engine) freshLocked() map[string]map[string]*Tally {
 	return f.nets
 }
 
+// noteSmall notes that a connection of c carried little on network, its
+// kind having fallen back so tries times.
+func (e *Engine) noteSmall(network string, c config.Chain, tries int, now time.Time) {
+	e.noteWith(network, c, carriedSmall, now, func(t *Tally) { t.Tries = tries })
+}
+
 // note counts what happened to chain c on network.
 func (e *Engine) note(network string, c config.Chain, what freshOutcome, now time.Time) {
+	e.noteWith(network, c, what, now, nil)
+}
+
+// noteWith is note, with also, if set, run on the tally.
+func (e *Engine) noteWith(network string, c config.Chain, what freshOutcome, now time.Time, also func(*Tally)) {
 	f := &e.freshTallies
 	f.mu.Lock()
 	nets := e.freshLocked()
@@ -204,6 +219,11 @@ func (e *Engine) note(network string, c config.Chain, what freshOutcome, now tim
 		t.Small = now
 	case carriedBig:
 		t.Big = now
+	case provenOnce:
+		t.Proven = now
+	}
+	if also != nil {
+		also(t)
 	}
 	f.dirty = true
 	save := now.Sub(f.saved) >= time.Minute

@@ -158,17 +158,17 @@ func (e *tunnelExit) Account(ctx context.Context) (relay.Account, error) {
 	return a, nil
 }
 
-// Fill asks the server for n bytes and returns how many came (relay.CmdFill):
-// whether the way carries more than the first bytes of a connection. Only
-// the relay exit can.
-func (e *tunnelExit) Fill(ctx context.Context, n int) (int64, error) {
+// Fill asks the server for relay.FillSize bytes and returns how many came
+// (relay.CmdFill): whether the way carries more than the first bytes of a
+// connection. Only the relay exit can.
+func (e *tunnelExit) Fill(ctx context.Context) (int64, error) {
 	if e.name != RelayName {
 		return 0, errors.ErrUnsupported
 	}
 	var got int64
 	stream, err := e.open(ctx, transport.Address{}, func(rw io.ReadWriter, _ transport.Address) error {
 		var err error
-		got, err = relay.AskFill(rw, n)
+		got, err = relay.AskFill(rw)
 		return err
 	})
 	if err != nil {

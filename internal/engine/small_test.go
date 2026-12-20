@@ -117,17 +117,28 @@ func newStingyWay(t *testing.T, target string, after int64) *stingyWay {
 	return w
 }
 
-// On DNS, a kind that carried little on the network is tried again, after
-// a while, on its own: where it still goes silent after 40 KiB, the way
-// over DNS keeps the session all along, and what is asked is answered;
-// where it carries again, 64 KiB having come through it, it takes the
-// session.
-func TestALittleKindIsTriedAgain(t *testing.T) {
+// littleBench is a server with a way over DNS and an XHTTP way through a
+// stingyWay, an engine connected to it over DNS on a network where the
+// way over DNS carried and XHTTP carried little a minute ago, and what an
+// application asks through it all along: an echo of 200 bytes every
+// 300 ms, and where fetching is set, 32 KiB every second.
+type littleBench struct {
+	e        *Engine
+	p        config.Profile
+	x, dns   int
+	stingy   *stingyWay
+	network  string
+	before   time.Time
+	asked    atomic.Int64
+	answered atomic.Int64
+	fetching atomic.Bool
+}
+
+func newLittleBench(t *testing.T, ctx context.Context, after int64) *littleBench {
+	t.Helper()
 	retry, first, off, most, look := smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook
 	t.Cleanup(func() { smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook = retry, first, off, most, look })
 	smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook = 0, 3*time.Second, 5*time.Second, 5*time.Second, 200*time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
 
 	dir := t.TempDir()
 	priv, _, _ := server.GenerateKey()
@@ -157,79 +168,62 @@ func TestALittleKindIsTriedAgain(t *testing.T) {
 	sctx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
-	defer func() { stop(); <-done }()
+	t.Cleanup(func() { stop(); <-done })
 	time.Sleep(100 * time.Millisecond)
 	link, err := srv.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := config.DecodeLink(link)
-	if err != nil {
+	b := &littleBench{x: -1, dns: -1, network: "wifi:cafe"}
+	if b.p, err = config.DecodeLink(link); err != nil {
 		t.Fatal(err)
 	}
-	stingy := newStingyWay(t, fmt.Sprintf("127.0.0.1:%d", xPort), 40<<10)
-	var x, dns int = -1, -1
-	for i, c := range p.Chains {
+	b.stingy = newStingyWay(t, fmt.Sprintf("127.0.0.1:%d", xPort), after)
+	for i, c := range b.p.Chains {
 		switch {
 		case c.OverDNS():
-			dns = i
+			b.dns = i
 		case c.Session != nil && c.Session.Type == "xhttp":
-			x = i
+			b.x = i
 			var opts map[string]any
 			json.Unmarshal(c.Session.Options, &opts)
-			opts["server"] = stingy.ln.Addr().String()
+			opts["server"] = b.stingy.ln.Addr().String()
 			st := *c.Session
 			st.Options, _ = json.Marshal(opts)
-			p.Chains[i].Session = &st
+			b.p.Chains[i].Session = &st
 		}
 	}
-	if x < 0 || dns < 0 {
-		t.Fatalf("the link's ways: %v", p.Chains)
+	if b.x < 0 || b.dns < 0 {
+		t.Fatalf("the link's ways: %v", b.p.Chains)
 	}
 
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echo.Close()
-	go func() {
-		for {
-			c, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() { io.Copy(c, c); c.Close() }()
-		}
-	}()
-
-	const network = "wifi:cafe"
-	cfg := Config{Registry: builtin.Registry(), Network: func() string { return network }}
+	echo := serveTCP(t, func(c net.Conn) { io.Copy(c, c) })
+	big := serveTCP(t, func(c net.Conn) { c.Write(make([]byte, 32<<10)) })
+	cfg := Config{Registry: builtin.Registry(), Network: func() string { return b.network }}
 	if path := os.Getenv("NOVRA_TEST_LOG_FILE"); path != "" {
 		out, err := os.Create(path)
 		if err == nil {
-			defer out.Close()
+			t.Cleanup(func() { out.Close() })
 			cfg.Logger = slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		}
 	}
-	e := New(cfg)
-	// What the ways did here: the way over DNS carried; XHTTP carried
-	// little.
-	before := time.Now()
-	e.noteCarried(network, p.Chains[dns], true, before.Add(-time.Hour))
-	e.noteCarried(network, p.Chains[x], false, before.Add(-time.Minute))
+	b.e = New(cfg)
+	b.before = time.Now()
+	b.e.noteCarried(b.network, b.p.Chains, b.p.Chains[b.dns], true, b.before.Add(-time.Hour))
+	b.e.noteCarried(b.network, b.p.Chains, b.p.Chains[b.x], false, b.before.Add(-time.Minute))
 	ectx, stopEngine := context.WithCancel(ctx)
 	stopped := make(chan struct{})
-	go func() { e.Run(ectx); close(stopped) }()
-	defer func() { stopEngine(); <-stopped }()
+	go func() { b.e.Run(ectx); close(stopped) }()
+	t.Cleanup(func() { stopEngine(); <-stopped })
 	settings := config.DefaultSettings()
 	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Health.Targets = []string{echo.Addr().String()}
+	settings.Health.Targets = []string{echo}
 	settings.Discovery.Enabled = false
-	if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
+	if err := b.e.Connect(ctx, b.p, settings, ConnectOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var st Status
-	for st = e.Status(); st.State != StateConnected; st = e.Status() {
+	for st = b.e.Status(); st.State != StateConnected; st = b.e.Status() {
 		if st.State == StateFailed || ctx.Err() != nil {
 			t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
 		}
@@ -238,69 +232,163 @@ func TestALittleKindIsTriedAgain(t *testing.T) {
 	if !strings.Contains(st.Chain, "dns") {
 		t.Fatalf("connected over %s, not DNS, though XHTTP carried little here", st.Chain)
 	}
-
-	// What an application asks, all along: an echo of 200 bytes every
-	// 300 ms.
-	var asked, answered atomic.Int64
-	var offDNS atomic.Bool
+	through := func(dst string) net.Conn {
+		conn, err := net.DialTimeout("tcp", st.SOCKS5, time.Second)
+		if err != nil {
+			return nil
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		to, _ := transport.ParseAddress(dst)
+		if socks5.Connect(conn, to) != nil {
+			conn.Close()
+			return nil
+		}
+		return conn
+	}
 	lctx, stopLoad := context.WithCancel(ctx)
-	defer stopLoad()
+	t.Cleanup(stopLoad)
 	go func() {
 		for lctx.Err() == nil {
 			go func() {
-				asked.Add(1)
-				conn, err := net.DialTimeout("tcp", st.SOCKS5, time.Second)
-				if err != nil {
+				b.asked.Add(1)
+				conn := through(echo)
+				if conn == nil {
 					return
 				}
 				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(5 * time.Second))
-				to, _ := transport.ParseAddress(echo.Addr().String())
-				if socks5.Connect(conn, to) != nil {
-					return
-				}
 				msg := make([]byte, 200)
 				conn.Write(msg)
 				if _, err := io.ReadFull(conn, msg); err == nil {
-					answered.Add(1)
+					b.answered.Add(1)
 				}
 			}()
 			time.Sleep(300 * time.Millisecond)
 		}
 	}()
+	go func() {
+		for lctx.Err() == nil {
+			if b.fetching.Load() {
+				go func() {
+					if conn := through(big); conn != nil {
+						io.Copy(io.Discard, conn)
+						conn.Close()
+					}
+				}()
+			}
+			time.Sleep(time.Second)
+		}
+	}()
+	return b
+}
 
-	// XHTTP is tried beside DNS, carries 40 KiB, and goes silent: DNS
-	// keeps the session, and it is noted again as one that carries
-	// little.
-	deadline := time.Now().Add(90 * time.Second)
-	for e.tally(network, p.Chains[x], time.Now()).Small.Before(before) {
-		if now := e.Status(); !strings.Contains(now.Chain, "dns") {
+// serveTCP serves each connection with f, and returns its address.
+func serveTCP(t *testing.T, f func(net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { f(c); c.Close() }()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// awaitThat waits for ok, failing with what after within.
+func awaitThat(t *testing.T, within time.Duration, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(within); !ok(); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+	}
+}
+
+// On DNS, a kind that carried little on the network is tried again, after
+// a while, on its own: where it still goes silent after 40 KiB, the way
+// over DNS keeps the session all along, and what is asked is answered;
+// where it carries again, 64 KiB having come through it, it takes the
+// session.
+func TestALittleKindIsTriedAgain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	b := newLittleBench(t, ctx, 40<<10)
+	xhttp := b.p.Chains[b.x]
+
+	// XHTTP is tried, carries 40 KiB, and goes silent: DNS keeps the
+	// session, and it is noted again as one that carries little.
+	var offDNS atomic.Bool
+	awaitThat(t, 2*time.Minute, "XHTTP was not tried again and found to carry little still", func() bool {
+		if strings.Contains(b.e.Status().Chain, "xhttp") {
 			offDNS.Store(true)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("XHTTP was not tried again and found to carry little still (%d connections to it)", stingy.made.Load())
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+		return !b.e.tally(b.network, xhttp, time.Now()).Small.Before(b.before)
+	})
 	if offDNS.Load() {
 		t.Errorf("the session left DNS for the kind that carries little")
 	}
-	if a, n := answered.Load(), asked.Load(); float64(a) < 0.95*float64(n) {
+	if a, n := b.answered.Load(), b.asked.Load(); float64(a) < 0.95*float64(n) {
 		t.Errorf("while XHTTP was tried, %d of %d asked were answered", a, n)
 	}
-	t.Logf("tried on its own: %d connections to XHTTP, %d of %d asked answered", stingy.made.Load(), answered.Load(), asked.Load())
+	t.Logf("tried on its own: %d connections to XHTTP, %d of %d asked answered", b.stingy.made.Load(), b.answered.Load(), b.asked.Load())
 
-	// Now XHTTP carries: it takes the session.
-	stingy.after.Store(0)
-	deadline = time.Now().Add(90 * time.Second)
-	for !strings.Contains(e.Status().Chain, "xhttp") {
-		if time.Now().After(deadline) {
-			t.Fatalf("XHTTP, carrying again, did not take the session: on %s", e.Status().Chain)
-		}
-		time.Sleep(100 * time.Millisecond)
+	// Now XHTTP carries: it takes the session, on trial.
+	b.stingy.after.Store(0)
+	awaitThat(t, 150*time.Second, "XHTTP, carrying again, did not take the session", func() bool {
+		return strings.Contains(b.e.Status().Chain, "xhttp")
+	})
+	if tl := b.e.tally(b.network, xhttp, time.Now()); !tl.Proven.After(tl.Small) {
+		t.Errorf("XHTTP took the session without a proof: %+v", tl)
 	}
-	if tl := e.tally(network, p.Chains[x], time.Now()); !tl.Big.After(tl.Small) {
-		t.Errorf("XHTTP took the session without having carried enough: %+v", tl)
+}
+
+// A kind that takes the session after a proof, and then goes silent after
+// 100 KiB, before it carried a megabyte, is back behind DNS: the session
+// goes back to DNS, and the kind is tried again only after twice as long
+// as the time before.
+func TestAKindThatFallsBackWaitsLonger(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	b := newLittleBench(t, ctx, 100<<10)
+	b.fetching.Store(true)
+	xhttp := b.p.Chains[b.x]
+	awaitThat(t, 2*time.Minute, "XHTTP, its proof passed, did not take the session", func() bool {
+		return strings.Contains(b.e.Status().Chain, "xhttp")
+	})
+	took := time.Now()
+	awaitThat(t, 2*time.Minute, "the session did not go back to DNS when XHTTP went silent after 100 KiB", func() bool {
+		st := b.e.Status()
+		return st.State == StateConnected && strings.Contains(st.Chain, "dns")
+	})
+	t.Logf("back on DNS %v after XHTTP took the session", time.Since(took).Round(time.Second))
+	now := time.Now()
+	k := b.e.kindNoteOf(b.network, b.p.Chains, xhttp, now)
+	if k.tries != 1 {
+		t.Errorf("the kind fell back %d times, want 1: %+v", k.tries, k)
+	}
+	// The time before the next try doubles: smallRetry is 0 here, so
+	// check it against an hour.
+	smallRetry = time.Hour
+	if _, lately := b.e.carriesLittle(b.network, b.p.Chains, xhttp, now.Add(90*time.Minute)); !lately {
+		t.Error("90 minutes on, the kind that fell back once is tried again: want two hours")
+	}
+	if _, lately := b.e.carriesLittle(b.network, b.p.Chains, xhttp, now.Add(2*time.Hour+time.Minute)); lately {
+		t.Error("two hours on, the kind is still not tried")
+	}
+	if little, _ := b.e.carriesLittle(b.network, b.p.Chains, xhttp, now.Add(smallFor+time.Minute)); little {
+		t.Error("a day on, the kind is still behind DNS")
+	}
+	// A fall back a day after the last begins the waits anew.
+	b.e.noteCarried(b.network, b.p.Chains, xhttp, false, now.Add(smallFor+time.Hour))
+	if k := b.e.kindNoteOf(b.network, b.p.Chains, xhttp, now.Add(smallFor+time.Hour)); k.tries != 0 {
+		t.Errorf("a day on, the waits did not begin anew: %d falls back", k.tries)
 	}
 }
 
@@ -455,7 +543,7 @@ func TestALineStallIsNotCountedAgainstAKind(t *testing.T) {
 		}
 	}
 	e := New(cfg)
-	e.noteCarried(network, p.Chains[dns], true, time.Now().Add(-time.Hour))
+	e.noteCarried(network, p.Chains, p.Chains[dns], true, time.Now().Add(-time.Hour))
 	ectx, stopEngine := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() { e.Run(ectx); close(stopped) }()

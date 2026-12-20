@@ -10,6 +10,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -347,26 +348,28 @@ func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
 		return false
 	}
 	e.log.Info("a kind of way that carried little here is tried on its own, the session left on DNS: the server is asked for bytes through it",
-		"chain", c.Stages(), "bytes", smallCarried)
-	got, err := fill.Fill(ctx, smallCarried)
+		"chain", c.Stages(), "bytes", relay.FillSize)
+	got, err := fill.Fill(ctx)
 	if s.ctx.Err() != nil {
 		return false
 	}
-	if got >= smallCarried {
-		e.noteCarried(network, c, true, time.Now())
-		e.log.Info("the kind of way carries again: it takes the session", "chain", c.Stages())
+	if got >= relay.FillSize {
+		e.noteProven(network, c, time.Now())
+		e.log.Info("the kind of way carries again: it takes the session, on trial until it has carried enough", "chain", c.Stages(),
+			"enough", trialCarried, "for", trialTime.String())
 		return true
 	}
 	if own, ok := ownOf(e.out.inUse()); ok && own.Silent < littleSilent {
-		e.noteCarried(network, c, false, time.Now())
+		e.noteCarried(network, at.profile.Chains, c, false, time.Now())
 	}
 	e.log.Info("the kind of way still carries little here: the way over DNS keeps the session", "chain", c.Stages(), "came", got, "err", err)
 	return false
 }
 
-// filler is a stage that can ask its server for bytes (relay.CmdFill).
+// filler is a stage that can ask its server for relay.FillSize bytes
+// (relay.CmdFill).
 type filler interface {
-	Fill(ctx context.Context, n int) (int64, error)
+	Fill(ctx context.Context) (int64, error)
 }
 
 // buildWay builds chain i of the session's profile on its own, as

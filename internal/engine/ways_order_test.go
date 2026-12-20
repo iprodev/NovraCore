@@ -190,7 +190,7 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	b.held(0)
 	b.made(1)
 	b.held(1)
-	b.e.noteCarried(b.net, b.chains[0], false, b.now.Add(-2*time.Minute))
+	b.e.noteCarried(b.net, b.chains, b.chains[0], false, b.now.Add(-2*time.Minute))
 	tries := []int{0, 1, 2, 3}
 
 	// DNS has not carried here: nothing changes.
@@ -199,7 +199,7 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 		t.Fatalf("with no way over DNS that carried here: first %v, later %v", first, later)
 	}
 
-	b.e.noteCarried(b.net, b.chains[3], true, b.now.Add(-3*time.Minute))
+	b.e.noteCarried(b.net, b.chains, b.chains[3], true, b.now.Add(-3*time.Minute))
 	first, later = b.e.split(b.net, b.chains, tries, b.now)
 	if !slices.Equal(first, []int{1, 2, 3}) || !slices.Equal(later, []int{0}) {
 		t.Errorf("connecting: first %v, later %v; want [1 2 3], [0]", first, later)
@@ -230,7 +230,7 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	}
 
 	// It carried much since: back in its place.
-	b.e.noteCarried(b.net, b.chains[0], true, b.now.Add(-time.Minute))
+	b.e.noteCarried(b.net, b.chains, b.chains[0], true, b.now.Add(-time.Minute))
 	if first, _ := b.e.split(b.net, b.chains, tries, b.now); !slices.Contains(first, 0) {
 		t.Errorf("having carried much since, it is not raced first: %v", first)
 	}
