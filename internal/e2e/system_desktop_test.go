@@ -109,6 +109,9 @@ func TestSystemDesktop(t *testing.T) {
 	start("the tunnel's server", exec.Command(tunnelserver, "-zone", "t.example", "-key", key, "-listen", "127.0.0.1:5399", "-bind"))
 	link, err := server.Link(server.LinkOptions{Name: "Desktop", Zone: "t.example", PublicKey: public, Resolvers: []string{"127.0.0.1:5399"}})
 	must("the link", err)
+	// The whole machine's traffic goes into the device: at a rate it need
+	// not wait on (atTestRate).
+	link = linkAtTestRate(t, link)
 
 	// What the applications see: whether a page comes, and its status.
 	ask := func(url string, extra ...string) string {

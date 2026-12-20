@@ -247,7 +247,8 @@ func TestEndToEnd(t *testing.T) {
 
 			start := time.Now()
 			url, want := origin.URL, body
-			if tc.carrier != nil && len(tc.carrier) == 0 {
+			ownBudget := tc.carrier != nil && len(tc.carrier) == 0
+			if ownBudget {
 				url, want = origin.URL+"/small", body[:smallBody]
 			}
 			got := fetchThroughSOCKS5(t, ctx, proxy, url)
@@ -263,7 +264,9 @@ func TestEndToEnd(t *testing.T) {
 			}
 			// Through the relay, each end is passed on as it is. A
 			// SOCKS5 proxy behind the tunnel has no way to.
-			if tc.exit == "relay" {
+			// (Not at the services' own budget, which would have it
+			// wait for most of the test's time.)
+			if tc.exit == "relay" && !ownBudget {
 				endsGoThrough(t, ctx, proxy)
 			}
 		})
@@ -289,6 +292,20 @@ func atTestRate(t *testing.T, p config.Profile) config.Profile {
 		}
 	}
 	return p
+}
+
+// linkAtTestRate is a link with its DNS carriers at testRate.
+func linkAtTestRate(t *testing.T, link string) string {
+	t.Helper()
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := config.EncodeLink(atTestRate(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // startTerseOrigin runs a server that reads a request up to its empty
