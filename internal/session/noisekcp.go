@@ -145,10 +145,18 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		return nil, handshakeError(ctx, err)
 	}
 	phase.Mark(ctx, phase.Handshake)
-	s.logger.Debug("handshake made", "conv", conn.GetConv(), "mtu", mtu)
+	conv, made := conn.GetConv(), time.Now()
+	s.logger.Debug("handshake made", "conv", conv, "mtu", mtu)
+	var closing sync.Once
 	return (&leg{conn: secure, raw: conn, close: func() {
-		conn.Close()
-		link.Close()
+		closing.Do(func() {
+			conn.Close()
+			link.Close()
+			// So that packets a server later sees for this conv can be
+			// matched to a connection this end let go.
+			s.logger.Info("the KCP connection of a DNS way closed", "conv", conv,
+				"lived", time.Since(made).Round(time.Second))
+		})
 	}}).agreedOn(agreed), nil
 }
 

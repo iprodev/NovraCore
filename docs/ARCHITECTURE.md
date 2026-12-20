@@ -641,7 +641,10 @@ Implemented:
   DNS way: queries sent, answers, queries lost, the rate sent over the last
   10 s, the budget of all services, and whether twins are on. Resolvers set
   aside and answering again are said as one line every 5 s, with how many
-  of each and up to six of their names, not one line each.
+  of each and up to six of their names, not one line each. When the KCP
+  connection of a DNS way closes, the client says so in one line with its
+  conv and how long it lived, so that packets a server later sees for that
+  conv can be matched to a connection the client let go.
 - **Cut-short answers.** An answer over UDP with the TC bit (the resolver
   took less than the answer needs) is asked again of the same resolver over
   TCP (RFC 7766).
