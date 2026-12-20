@@ -548,7 +548,9 @@ Implemented:
   lowers its type: after three queries in a row unanswered in its type
   (twelve for a type it has already carried, since a lossy network loses a
   few in a row by chance), it is asked two queries of no session at once,
-  which the wire makes (polls under a client ID of no session): one in A,
+  which the wire makes (polls under a client ID of no session; out of its
+  service's budget where that has room, and one such look at a resolver
+  at most every 5 s whether it has or not): one in A,
   the least roomy, one in its own type. Only if the first is answered and
   the second is not is its type what is not let through, and it is asked
   in the next; if both are answered the losses were chance, and if neither
