@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -143,9 +144,11 @@ type DNS struct {
 	pools     map[*pool]bool // the links open now
 	off       map[Endpoint]bool
 	// learned is the record type each resolver answered in, in links
-	// that were closed; banned what was found of the services' limits.
+	// that were closed.
 	learned map[string]string
-	banned  map[string]BanNote
+	// services are the services of every link it opens: their budgets
+	// and bans are the carrier's, not one link's.
+	services *serviceSet
 	// system, if set, returns the resolvers of the network the device is
 	// on: one service (ServiceOf).
 	system func() []string
@@ -249,13 +252,10 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 	if d.system != nil {
 		cfg.system = SystemSet(d.system())
 	}
-	if len(d.banned) > 0 {
-		cfg.bans = maps.Clone(cfg.bans)
-		if cfg.bans == nil {
-			cfg.bans = map[string]BanNote{}
-		}
-		maps.Copy(cfg.bans, d.banned)
+	if d.services == nil {
+		d.services = newServiceSet(cfg.bans)
 	}
+	cfg.services = d.services
 	p := newPool(d.resolvers, cfg)
 	p.setOff(d.off)
 	if d.pools == nil {
@@ -266,14 +266,10 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 		d.learned = map[string]string{}
 	}
 	p.onClose = func() {
-		learned, banned := learnedOf(p.Stats()), bansOf(p.Services())
+		learned := learnedOf(p.Stats())
 		d.mu.Lock()
 		delete(d.pools, p)
 		maps.Copy(d.learned, learned)
-		if d.banned == nil {
-			d.banned = map[string]BanNote{}
-		}
-		maps.Copy(d.banned, banned)
 		d.mu.Unlock()
 	}
 	return p, nil
@@ -378,22 +374,19 @@ func learnedOf(stats []ResolverStats) map[string]string {
 	return out
 }
 
-// Bans returns what was found of the services' limits, in the links open
-// now and those closed, and given with the bans option: by service, the
-// rate each banned the device at and when, as BanNote.String writes it.
+// Bans returns what was found of the services' limits, by the links it
+// opened and given with the bans option: by service, the rate each banned
+// the device at and when, as BanNote.String writes it.
 func (d *DNS) Bans() map[string]string {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	set := d.services
 	all := maps.Clone(d.cfg.bans)
-	if all == nil {
-		all = map[string]BanNote{}
-	}
-	maps.Copy(all, d.banned)
-	for p := range d.pools {
-		maps.Copy(all, bansOf(p.Services()))
+	d.mu.Unlock()
+	now := time.Now()
+	if set != nil {
+		all = set.bans(now)
 	}
 	out := map[string]string{}
-	now := time.Now()
 	for service, n := range all {
 		if n.Rate > 0 && now.Sub(n.At) <= BanStale {
 			out[service] = n.String()
@@ -402,25 +395,20 @@ func (d *DNS) Bans() map[string]string {
 	return out
 }
 
-// bansOf returns the bans services tell of.
-func bansOf(services []ServiceStats) map[string]BanNote {
-	out := map[string]BanNote{}
-	for _, s := range services {
-		if s.BanRate > 0 {
-			out[s.Name] = BanNote{Rate: s.BanRate, At: s.BannedAt}
-		}
-	}
-	return out
-}
-
-// Services reports the services of the links open now.
+// Services reports the services of the links it opened.
 func (d *DNS) Services() []ServiceStats {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	var out []ServiceStats
-	for p := range d.pools {
-		out = append(out, p.Services()...)
+	set := d.services
+	d.mu.Unlock()
+	if set == nil {
+		return nil
 	}
+	now := time.Now()
+	var out []ServiceStats
+	for _, svc := range set.all() {
+		out = append(out, svc.stats(now))
+	}
+	slices.SortFunc(out, func(a, b ServiceStats) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 

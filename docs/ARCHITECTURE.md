@@ -490,9 +490,13 @@ Implemented:
   address) are one, `local`; any other is one of its own, by its address
   (`carrier.ServiceOf`). A service limits a sender over all its addresses,
   and bans a sender for all of them, so the budget, bans and searches go by
-  service.
+  service; and the services are the carrier's, shared by every link it
+  opens (a way made again beside the one in use is the same sender).
 - **Health scoring.** Each resolver keeps a smoothed RTT and a smoothed loss
-  rate; its score is `rtt × (1 + 4 × loss)`. Each query goes to the better of
+  rate; its score is `rtt × (1 + 4 × loss)`. The RTT is taken only from
+  answers that carried the tunnel's packets: one that comes back at once
+  with nothing in it (a resolver asked in a type too small for the packets
+  the server sends this client) is not a fast resolver. Each query goes to the better of
   two randomly chosen usable resolvers ("power of two choices"), which favours
   good resolvers without putting all load on one; of one service's resolvers,
   the same way (a lossy UDP loses to the same service's TCP: tested). Scores
@@ -1948,7 +1952,9 @@ does not rest or of a kind that held on the network, then the ways over
 DNS; the rest only once those failed. Where every way of the session has
 been silent for 4 s, a way of another kind is made beside them (of a kind
 that held here, then one not tried here, then the same kinds at other
-addresses, then the chosen chain itself): if it answers while they stay
+addresses, then the chosen chain itself, unless it runs over DNS, whose
+resolvers' pool tells a stalled line from resolvers that stop (§6.2) and
+where a second link would only ask the same services): if it answers while they stay
 silent, they were stopped, counted so, and the session moves to it at
 once; if it is not made either, the line stalls, nothing is counted, and
 no such trial is made for 20 s. A way lost young is made again once, at

@@ -173,6 +173,67 @@ func newService(name string) *service {
 	return &service{name: name, limit: startRate}
 }
 
+// serviceSet is the services of a DNS carrier, shared by all the links it
+// opens: two links that ask one service at once are one sender to it.
+type serviceSet struct {
+	mu sync.Mutex
+	m  map[string]*service
+	// notes are what was remembered of services' bans on this network,
+	// given to each when it is first asked.
+	notes map[string]BanNote
+}
+
+func newServiceSet(notes map[string]BanNote) *serviceSet {
+	return &serviceSet{m: map[string]*service{}, notes: notes}
+}
+
+// get returns the service called name, made at now if it is not there.
+func (set *serviceSet) get(name string, now time.Time) *service {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	svc := set.m[name]
+	if svc == nil {
+		svc = newService(name)
+		if note, ok := set.notes[name]; ok {
+			svc.remember(note.Rate, note.At, now)
+		}
+		set.m[name] = svc
+	}
+	return svc
+}
+
+// all returns the services there are.
+func (set *serviceSet) all() []*service {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	out := make([]*service, 0, len(set.m))
+	for _, svc := range set.m {
+		out = append(out, svc)
+	}
+	return out
+}
+
+// bans returns what is known of the services' bans: those noted when the
+// set was made, and those found since.
+func (set *serviceSet) bans(now time.Time) map[string]BanNote {
+	set.mu.Lock()
+	out := map[string]BanNote{}
+	for name, n := range set.notes {
+		out[name] = n
+	}
+	services := make([]*service, 0, len(set.m))
+	for _, svc := range set.m {
+		services = append(services, svc)
+	}
+	set.mu.Unlock()
+	for _, svc := range services {
+		if st := svc.stats(now); st.BanRate > 0 {
+			out[st.Name] = BanNote{Rate: st.BanRate, At: st.BannedAt}
+		}
+	}
+	return out
+}
+
 // remember sets what was remembered of the service on this network: it
 // was banned at rate, at the time given; a ban that old is forgotten.
 func (s *service) remember(rate float64, at, now time.Time) {

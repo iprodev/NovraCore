@@ -134,6 +134,16 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 			rc.ChooseRecords([]uint16{uint16(cfg.Record)}, valid)
 		}
 	}
+	if ct, ok := link.(transport.CarryTeller); ok {
+		ct.TellCarried(func(resp []byte) bool {
+			payload, _, _, err := parseAnswer(resp, cfg.Zone)
+			if err != nil {
+				return false
+			}
+			packets, err := cfg.Profile.ParseDownstream(payload)
+			return err == nil && len(packets) > 0
+		})
+	}
 	c.wg.Add(2)
 	go c.sendLoop()
 	go c.recvLoop()

@@ -5,6 +5,7 @@ package carrier
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -457,4 +458,53 @@ func ioReadFull(c net.Conn, b []byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// TestOneBudgetForTheLinksOfACarrier: two links a carrier opens at once
+// (a way made again beside the one in use) ask a service as one sender,
+// out of one budget, and know of its bans alike.
+func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
+	r := newFakeResolver(t, 0)
+	d, err := NewDNS([]string{r.addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := d.OpenLink(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := d.OpenLink(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	var msgs [][]byte
+	for i := 0; i < 60; i++ {
+		msg, _ := query(t)
+		msgs = append(msgs, msg)
+	}
+	for i, link := range []net.PacketConn{a, b} {
+		go func() {
+			for _, msg := range msgs[i*30 : (i+1)*30] {
+				if _, err := link.WriteTo(msg, nil); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(time.Second)
+	if got := r.seen.Load(); got < startRate/2+startRate-2 || got > startRate/2+startRate+2 {
+		t.Errorf("two links asked one service %d times in a second, want its one budget of %d", got, startRate)
+	}
+	svc := a.(*pool).list()[0].svc
+	if b.(*pool).list()[0].svc != svc {
+		t.Fatal("the links have services of their own")
+	}
+	svc.mu.Lock()
+	svc.banRate, svc.bannedAt = 12, time.Now()
+	svc.mu.Unlock()
+	if got := d.Bans()[ServiceOf(r.addr(), nil)]; !strings.HasPrefix(got, "12.0@") {
+		t.Errorf("the carrier tells of the ban as %q", got)
+	}
 }

@@ -329,7 +329,10 @@ func (e *Engine) trialOrder(network string, chains []config.Chain, chosen int, s
 		}
 	}
 	order := slices.Concat(heldOther, untriedOther, heldSame, untriedSame)
-	if !e.steady.kindRests(network, chains[chosen], now) {
+	// The chosen chain made again, last; not one over DNS, whose own
+	// resolvers' pool tells a stalled line from resolvers that stop
+	// (carrier), and a second link would only ask the same services.
+	if !chains[chosen].OverDNS() && !e.steady.kindRests(network, chains[chosen], now) {
 		order = append(order, chosen)
 	}
 	return order

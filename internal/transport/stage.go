@@ -86,6 +86,15 @@ type RecordChooser interface {
 	SmallestRecord() uint16
 }
 
+// CarryTeller is a link that can be told which answers carried the
+// tunnel's packets: a resolver's round trip is measured by those alone, as
+// one that answers at once with nothing in its answers (asked in a type
+// too small for the packets the server sends this client) is not a fast
+// one.
+type CarryTeller interface {
+	TellCarried(carried func(resp []byte) bool)
+}
+
 // PacketSizer reports the largest packet a link can carry.
 type PacketSizer interface {
 	MaxPacketSize() int

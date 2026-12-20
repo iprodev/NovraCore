@@ -313,14 +313,17 @@ func (r *resolver) usable(now time.Time) bool {
 	return r.failures < deadAfter || !now.Before(r.deadUntil)
 }
 
-// success records an answer. It returns true if the resolver was dead.
+// success records an answer, after rtt (0: an answer whose time says
+// nothing of the resolver). It returns true if the resolver was dead.
 func (r *resolver) success(rtt time.Duration) (revived bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	revived = r.failures >= deadAfter
-	if r.srtt == 0 {
+	switch {
+	case rtt <= 0:
+	case r.srtt == 0:
 		r.srtt = rtt
-	} else {
+	default:
 		r.srtt += (rtt - r.srtt) / 8
 	}
 	r.loss *= 0.9
@@ -403,20 +406,25 @@ type poolConfig struct {
 	// network the device is on (ServiceOf).
 	system func(netip.Addr) bool
 	// bans are what is remembered of the services' bans on this
-	// network, by service.
-	bans map[string]BanNote
+	// network, by service; services, if set, the services the pool
+	// shares with the carrier's other links, which then hold them.
+	bans     map[string]BanNote
+	services *serviceSet
 }
 
 // pool is the link returned by DNS.OpenLink: every written message is a
 // query sent to the best resolvers, each over its own transport; matching
 // answers are returned by ReadFrom in arrival order.
 type pool struct {
-	rmu        sync.Mutex
-	resolvers  []*resolver
-	services   map[string]*service
-	hints      map[string]string
-	types      []dnsmessage.Type // nil: as the wire asks
-	valid      func([]byte) bool
+	rmu       sync.Mutex
+	resolvers []*resolver
+	services  *serviceSet
+	hints     map[string]string
+	types     []dnsmessage.Type // nil: as the wire asks
+	valid     func([]byte) bool
+	// carried, if set, tells an answer that carried packets: only those
+	// give a resolver's round trip.
+	carried    func([]byte) bool
 	fanout     int
 	timeout    time.Duration
 	rate       int
@@ -427,7 +435,6 @@ type pool struct {
 	log        *slog.Logger
 	options    Options
 	system     func(netip.Addr) bool
-	bans       map[string]BanNote
 	// banSilence, leaves and growEvery are those of the same names, but
 	// in tests.
 	banSilence time.Duration
@@ -474,14 +481,16 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 		explore:      exploreOneIn,
 		log:          cfg.log,
 		system:       cfg.system,
-		bans:         cfg.bans,
+		services:     cfg.services,
 		banSilence:   banSilence,
 		leaves:       leaves,
 		growEvery:    growEvery,
-		services:     map[string]*service{},
 		responses:    make(chan []byte, responseQueue),
 		slots:        make(chan struct{}, maxInFlight),
 		readDeadline: deadline.New(),
+	}
+	if p.services == nil {
+		p.services = newServiceSet(cfg.bans)
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.options = cfg.options
@@ -517,15 +526,7 @@ func (p *pool) add(endpoints []Endpoint, hints map[string]string) []Endpoint {
 			continue
 		}
 		have[e] = true
-		name := ServiceOf(e, p.system)
-		svc := p.services[name]
-		if svc == nil {
-			svc = newService(name)
-			if note, ok := p.bans[name]; ok {
-				svc.remember(note.Rate, note.At, now)
-			}
-			p.services[name] = svc
-		}
+		svc := p.services.get(ServiceOf(e, p.system), now)
 		r := &resolver{endpoint: e, client: NewClient(e, p.options), svc: svc}
 		r.rec = p.hintFor(e)
 		p.resolvers = append(p.resolvers, r)
@@ -556,11 +557,17 @@ func (p *pool) list() []*resolver {
 	return p.resolvers
 }
 
-// serviceList is the pool's services.
+// serviceList is the services of the pool's resolvers.
 func (p *pool) serviceList() []*service {
 	p.rmu.Lock()
 	defer p.rmu.Unlock()
-	return slices.Collect(maps.Values(p.services))
+	var out []*service
+	for _, r := range p.resolvers {
+		if !slices.Contains(out, r.svc) {
+			out = append(out, r.svc)
+		}
+	}
+	return out
 }
 
 // inUse returns the resolvers not left out.
@@ -605,6 +612,15 @@ func (p *pool) ChooseRecords(types []uint16, valid func([]byte) bool) {
 		r.rec = min(p.hintFor(r.endpoint), max(len(p.types)-1, 0))
 		r.mu.Unlock()
 	}
+}
+
+// TellCarried takes how to tell an answer that carried the tunnel's
+// packets from one that came back with nothing in it: only the first give
+// a resolver's round trip.
+func (p *pool) TellCarried(carried func([]byte) bool) {
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	p.carried = carried
 }
 
 // SmallestRecord is the least roomy record type a usable resolver is asked
@@ -950,6 +966,15 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	}
 	if len(types) > 1 {
 		r.held(t, types, p.log)
+	}
+	// An answer that came back with nothing in it says how long the
+	// server held it, or that the resolver's type is too small for what
+	// the server sends: not how fast the resolver is.
+	p.rmu.Lock()
+	carried := p.carried
+	p.rmu.Unlock()
+	if carried != nil && !carried(resp) {
+		rtt = 0
 	}
 	if r.success(rtt) {
 		p.log.Info("resolver answering again", "resolver", r.endpoint.String())
