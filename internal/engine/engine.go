@@ -797,6 +797,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if sw.why != "" {
 					s.index = sw.to
 				}
+				e.out.ridesOnDNS(s.index >= 0 && s.index < len(s.profile.Chains) && s.profile.Chains[s.index].OverDNS())
 				if old != nil {
 					old.Close()
 				}
@@ -856,6 +857,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if old := e.out.set(ev.chain); old != nil {
 					old.Close()
 				}
+				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.profile.Chains) && s.profile.Chains[ev.index].OverDNS())
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
 				})

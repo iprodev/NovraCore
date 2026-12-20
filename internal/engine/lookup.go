@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,7 +25,31 @@ import (
 
 // tunnelResolvers makes clients of the resolvers the settings name for
 // names asked through the tunnel (tun.dns), reached through it.
+//
+// While the way in use rides on DNS, the resolvers the settings come with
+// are asked at their addresses over plain DNS on TCP, not over HTTPS: a
+// TLS handshake costs a way over DNS some twenty queries (a hello with a
+// post-quantum key share is about 1.5 KB), and the first name after
+// connecting waited for it. Only from the server to the resolver does a
+// name go in the clear; in the tunnel it is as hidden as the rest.
+// Resolvers the user chose are asked as chosen.
 func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, error) {
+	opts := carrier.Options{
+		Fingerprint: carrier.FingerprintGo,
+		Dial: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+			return e.out.DialStream(ctx, transport.AddressFromAddrPort(addr))
+		},
+		// A resolver asked over UDP is asked over the way's datagrams;
+		// over TCP where the way carries none.
+		DialPacket: func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error) {
+			conn, err := e.out.DialPacket(ctx, transport.AddressFromAddrPort(addr))
+			if transport.CodeOf(err) == transport.DialCommandNotSupported {
+				return nil, fmt.Errorf("%w: %w", errors.ErrUnsupported, err)
+			}
+			return conn, err
+		},
+	}
+	usual := slices.Equal(settings.TUN.DNS, config.DefaultSettings().TUN.DNS)
 	var clients []carrier.Client
 	for _, text := range settings.TUN.DNS {
 		endpoint, err := carrier.ParseResolver(text)
@@ -34,23 +59,32 @@ func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, er
 			}
 			return nil, config.InvalidSettings("tun.dns: %v", err)
 		}
-		clients = append(clients, carrier.NewClient(endpoint, carrier.Options{
-			Fingerprint: carrier.FingerprintGo,
-			Dial: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
-				return e.out.DialStream(ctx, transport.AddressFromAddrPort(addr))
-			},
-			// A resolver asked over UDP is asked over the way's datagrams;
-			// over TCP where the way carries none.
-			DialPacket: func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error) {
-				conn, err := e.out.DialPacket(ctx, transport.AddressFromAddrPort(addr))
-				if transport.CodeOf(err) == transport.DialCommandNotSupported {
-					return nil, fmt.Errorf("%w: %w", errors.ErrUnsupported, err)
-				}
-				return conn, err
-			},
-		}))
+		client := carrier.NewClient(endpoint, opts)
+		if usual && endpoint.Scheme == carrier.SchemeHTTPS {
+			plain := carrier.Endpoint{Scheme: carrier.SchemeTCP, Addr: netip.AddrPortFrom(endpoint.Addr.Addr(), 53)}
+			client = &overDNSClient{usual: client, plain: carrier.NewClient(plain, opts), overDNS: e.out.overDNS}
+		}
+		clients = append(clients, client)
 	}
 	return clients, nil
+}
+
+// overDNSClient asks plain while the way in use rides on DNS, and usual
+// otherwise (tunnelResolvers).
+type overDNSClient struct {
+	usual, plain carrier.Client
+	overDNS      func() bool
+}
+
+func (c *overDNSClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+	if c.overDNS() {
+		return c.plain.Exchange(ctx, query)
+	}
+	return c.usual.Exchange(ctx, query)
+}
+
+func (c *overDNSClient) Close() error {
+	return errors.Join(c.usual.Close(), c.plain.Close())
 }
 
 // carrierClient is what lookups ask a resolver through.

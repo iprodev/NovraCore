@@ -44,6 +44,8 @@ type outbound struct {
 	// sets counts the chains set, so that what is measured through one
 	// can tell that it was replaced meanwhile.
 	sets atomic.Uint64
+	// dns is that the chain set rides on DNS.
+	dns atomic.Bool
 
 	counters
 }
@@ -66,6 +68,9 @@ func (o *outbound) set(ch *chain.Chain) *chain.Chain {
 	old := o.chain
 	o.chain, o.streams, o.packets = ch, nil, nil
 	o.sets.Add(1)
+	if ch == nil {
+		o.dns.Store(false)
+	}
 	if ch != nil {
 		o.streams, _ = ch.Dialer()
 		o.packets, _ = ch.PacketDialer()
@@ -74,6 +79,12 @@ func (o *outbound) set(ch *chain.Chain) *chain.Chain {
 	o.doubts.Store(0)
 	return old
 }
+
+// ridesOnDNS says whether the chain set rides on DNS.
+func (o *outbound) ridesOnDNS(dns bool) { o.dns.Store(dns) }
+
+// overDNS reports whether the chain dialled through rides on DNS.
+func (o *outbound) overDNS() bool { return o.dns.Load() }
 
 // reset starts the counters again.
 func (o *outbound) reset() {

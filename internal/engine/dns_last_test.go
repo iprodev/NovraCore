@@ -169,6 +169,9 @@ func TestDNSIsTheLastWay(t *testing.T) {
 			if got := e.Status().Chain; got != tls {
 				t.Fatalf("both ways working, connected over %s", got)
 			}
+			if e.out.overDNS() {
+				t.Error("over TLS, names would be asked as over DNS")
+			}
 			if err := e.Disconnect(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -181,6 +184,9 @@ func TestDNSIsTheLastWay(t *testing.T) {
 			connected()
 			if got := e.Status().Chain; got != dns {
 				t.Fatalf("TLS blocked, connected over %s", got)
+			}
+			if !e.out.overDNS() {
+				t.Error("over DNS, names would be asked over HTTPS")
 			}
 			conn, err := net.Dial("tcp", e.Status().SOCKS5)
 			if err != nil {
@@ -208,6 +214,9 @@ func TestDNSIsTheLastWay(t *testing.T) {
 				time.Sleep(50 * time.Millisecond)
 			}
 			t.Logf("TLS took the session over %v after it worked again", time.Since(start).Round(time.Millisecond))
+			if e.out.overDNS() {
+				t.Error("moved to TLS, names would still be asked as over DNS")
+			}
 			if err := echoOnce(conn, "over TLS"); err != nil {
 				t.Errorf("what was open did not outlive the move: %v", err)
 			}

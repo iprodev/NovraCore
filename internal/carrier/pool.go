@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -709,21 +710,21 @@ func (p *pool) stalledSince(sent, now time.Time) bool {
 	return !p.stalledAt.IsZero() && !p.stalledAt.Before(sent)
 }
 
-// othersAnswered reports whether a service other than svc, not on a
-// leave, answered after since.
-func (p *pool) othersAnswered(svc *service, since, now time.Time) bool {
+// othersAnswering counts the services other than svc, not on a leave,
+// that answered after since.
+func (p *pool) othersAnswering(svc *service, since, now time.Time) int {
+	n := 0
 	for _, s := range p.serviceList() {
 		if s == svc {
 			continue
 		}
 		s.mu.Lock()
-		ok := s.lastAnswer.After(since) && !s.bannedLocked(now)
-		s.mu.Unlock()
-		if ok {
-			return true
+		if s.lastAnswer.After(since) && !s.bannedLocked(now) {
+			n++
 		}
+		s.mu.Unlock()
 	}
-	return false
+	return n
 }
 
 // pick chooses up to n resolvers, of as many services; fewer, or none,
@@ -1125,10 +1126,16 @@ func (p *pool) missed(r *resolver, t dnsmessage.Type, types []dnsmessage.Type, s
 		p.log.Info("service still silent after its leave; leaving it alone longer", "service", r.svc.name, "until", until.Format(time.TimeOnly))
 		return
 	}
-	if from, ok := r.svc.mayBan(now, p.banSilence); ok && p.othersAnswered(r.svc, from, now) {
-		leave, rate := r.svc.ban(now, p.leaves)
-		p.log.Warn("service stopped answering while others answer: banned, as it looks; leaving it alone", "service", r.svc.name,
-			"for", leave, "rate", int(rate+0.5))
+	if from, ok := r.svc.mayBan(now, p.banSilence); ok {
+		if others := p.othersAnswering(r.svc, from, now); others > 0 {
+			b := r.svc.ban(now, p.leaves)
+			// One line with what a ban was seen at, for the numbers of
+			// real networks: the rate the service was asked at, its
+			// budget then, and how many others answered meanwhile.
+			p.log.Warn("DNS service went silent while others answer: banned, as it looks; leaving it alone", "service", r.svc.name,
+				"rate", math.Round(b.asked*10)/10, "budget", math.Round(b.budget*10)/10, "others_answering", others,
+				"for", b.leave)
+		}
 	}
 }
 
