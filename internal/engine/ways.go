@@ -58,8 +58,11 @@ var (
 	// trialGrace to answer. After a trial, none for trialAgain.
 	trialAfter = 4 * time.Second
 	trialBuild = 10 * time.Second
-	trialGrace = time.Second
-	trialAgain = 20 * time.Second
+	// trialBuildDNS is trialBuild for a way over DNS, built through
+	// resolvers, a handshake of several round trips over them.
+	trialBuildDNS = 30 * time.Second
+	trialGrace    = time.Second
+	trialAgain    = 20 * time.Second
 )
 
 // errNotShared is why a chain cannot carry the session of another.
@@ -403,7 +406,11 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 			quiet(w.ch, false)
 		}
 	}
-	x, err := e.addWayCounted(s, at, i, at.settings.Ways.Kind() == config.WaysSplit, trialBuild, false)
+	build := trialBuild
+	if chains[i].OverDNS() {
+		build = trialBuildDNS
+	}
+	x, err := e.addWayCounted(s, at, i, at.settings.Ways.Kind() == config.WaysSplit, build, false)
 	if err != nil {
 		e.log.Info("the way made beside them did not answer either: the line stalls; nothing is counted, and the ways are waited for", "err", err)
 		stalls()
@@ -455,6 +462,11 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 		}
 		if w.own.Heard.Sub(w.own.Made) < transport.YoungFor {
 			e.note(network, c, lostYoung, now)
+		}
+		// One that carried little since it was taken, stopped while
+		// another answered, carries little here (small.go).
+		if w.x == nil && !c.OverDNS() && !s.carriedBig.Load() {
+			e.noteCarried(network, c, false, now)
 		}
 		if w.x != nil {
 			e.log.Info("another way no longer carries the session", "chain", w.ch.String(), "why", "it went silent while a way of another kind answers")

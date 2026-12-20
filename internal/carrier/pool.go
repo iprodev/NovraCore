@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/deadline"
+	"github.com/iprodev/novracore/internal/resolverlists"
 	"github.com/iprodev/novracore/internal/transport"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -33,10 +34,15 @@ const (
 	// responseQueue bounds responses waiting for the reader.
 	responseQueue = 256
 
-	// A resolver is set aside after deadAfter failures in a row, for
-	// minBackoff at first and up to maxBackoff, doubling each time it
-	// fails a probe. When the time is up it gets one probe query.
+	// A resolver is set aside once it has answered none of the queries
+	// sent to it over asideAfter (or two of its round trips), at least
+	// deadAfter of them: on a slow, lossy line four in a row go
+	// unanswered every few seconds, and that says nothing of it. It is
+	// set aside for minBackoff at first and up to maxBackoff, doubling
+	// each time it fails a probe. When the time is up it gets one probe
+	// query.
 	deadAfter  = 4
+	asideAfter = 5 * time.Second
 	minBackoff = 10 * time.Second
 	maxBackoff = 2 * time.Minute
 
@@ -96,16 +102,20 @@ type resolver struct {
 	// svc is the service it belongs to, whose budget its queries take.
 	svc *service
 
-	mu        sync.Mutex
-	srtt      time.Duration // smoothed RTT; 0 until the first answer
-	loss      float64       // smoothed share of queries without answer
-	failures  int           // consecutive queries without answer
-	deadUntil time.Time
-	backoff   time.Duration
-	asideAt   time.Time // when it was last set aside
-	sent      uint64
-	answered  uint64
-	cover     uint64 // cover lookups sent
+	mu       sync.Mutex
+	srtt     time.Duration // smoothed RTT; 0 until the first answer
+	loss     float64       // smoothed share of queries without answer
+	failures int           // consecutive queries without answer
+	// silentFrom is when the first of them was sent; aside that it is
+	// set aside.
+	silentFrom time.Time
+	aside      bool
+	deadUntil  time.Time
+	backoff    time.Duration
+	asideAt    time.Time // when it was last set aside
+	sent       uint64
+	answered   uint64
+	cover      uint64 // cover lookups sent
 
 	// rec is the record type it is asked in, as an index into the pool's
 	// types; recFails counts the queries in it in a row that came to
@@ -159,7 +169,8 @@ func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, answered b
 		// Asked in a less roomy type than its own, as the wire asks
 		// before the server has answered: that is the type it is
 		// tried in now.
-		r.rec, r.recFails, r.failures = i, 0, 0
+		r.rec, r.recFails = i, 0
+		r.answeringLocked()
 	case i != r.rec:
 		return false, false
 	}
@@ -208,7 +219,8 @@ func (r *resolver) probed(rec int, least, own bool, types []dnsmessage.Type, log
 // downLocked moves the resolver to the next less roomy type; r.mu is held.
 func (r *resolver) downLocked(types []dnsmessage.Type, log *slog.Logger, why string) {
 	r.rec++
-	r.recFails, r.failures = 0, 0
+	r.recFails = 0
+	r.answeringLocked()
 	r.good, r.need = 0, needFirst
 	log.Info("resolver does not carry this record type; asking it in another", "resolver", r.endpoint.String(),
 		"from", typeName(types[r.rec-1]), "to", typeName(types[r.rec]), "why", why)
@@ -291,7 +303,14 @@ func (r *resolver) score() float64 {
 }
 
 func (r *resolver) usable(now time.Time) bool {
-	return r.failures < deadAfter || !now.Before(r.deadUntil)
+	return !r.aside || !now.Before(r.deadUntil)
+}
+
+// answeringLocked takes the resolver to be answering: no failures in a
+// row, not set aside; r.mu is held.
+func (r *resolver) answeringLocked() {
+	r.failures, r.silentFrom, r.aside = 0, time.Time{}, false
+	r.backoff, r.deadUntil = 0, time.Time{}
 }
 
 // success records an answer, after rtt (0: an answer whose time says
@@ -299,7 +318,7 @@ func (r *resolver) usable(now time.Time) bool {
 func (r *resolver) success(rtt time.Duration) (revived bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	revived = r.failures >= deadAfter
+	revived = r.aside
 	switch {
 	case rtt <= 0:
 	case r.srtt == 0:
@@ -308,8 +327,7 @@ func (r *resolver) success(rtt time.Duration) (revived bool) {
 		r.srtt += (rtt - r.srtt) / 8
 	}
 	r.loss *= 0.9
-	r.failures = 0
-	r.backoff = 0
+	r.answeringLocked()
 	r.answered++
 	return revived
 }
@@ -318,21 +336,33 @@ func (r *resolver) success(rtt time.Duration) (revived bool) {
 // true when the resolver has just been set aside. Queries sent before it
 // was set aside that come to nothing after do not lengthen its back-off:
 // only a probe that fails does.
-func (r *resolver) failure(sent, now time.Time, minBackoff, maxBackoff time.Duration) (died bool) {
+// silent is that the query went unanswered, not refused or answered by
+// another: only then does it take asideAfter of them to set it aside.
+func (r *resolver) failure(sent, now time.Time, silent bool, asideAfter, minBackoff, maxBackoff time.Duration) (died bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.loss = r.loss*0.9 + 0.1
 	r.failures++
-	if r.failures < deadAfter || r.failures > deadAfter && sent.Before(r.asideAt) {
+	if r.silentFrom.IsZero() || sent.Before(r.silentFrom) {
+		r.silentFrom = sent
+	}
+	if !r.aside {
+		if r.failures < deadAfter || silent && sent.Sub(r.silentFrom) < max(asideAfter, 2*r.srtt) {
+			return false
+		}
+		r.aside = true
+	} else if sent.Before(r.asideAt) {
+		// Sent before it was set aside: it says no more.
 		return false
 	}
+	died = r.backoff == 0
 	if r.backoff == 0 {
 		r.backoff = minBackoff
 	} else {
 		r.backoff = min(r.backoff*2, maxBackoff)
 	}
 	r.deadUntil, r.asideAt = now.Add(r.backoff), now
-	return r.failures == deadAfter
+	return died
 }
 
 // ResolverStats is a snapshot of one resolver's health.
@@ -415,6 +445,7 @@ type pool struct {
 	timeout    time.Duration
 	rate       int
 	cover      *coverConfig
+	asideAfter time.Duration
 	minBackoff time.Duration
 	maxBackoff time.Duration
 	explore    int // one query in this many explores
@@ -443,6 +474,9 @@ type pool struct {
 	stalledAt time.Time
 	stallOn   bool
 
+	// said is what the pool says of itself in the log once a while.
+	said poolSaid
+
 	responses chan []byte
 	slots     chan struct{}
 
@@ -470,6 +504,7 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 		timeout:      cfg.timeout,
 		rate:         cfg.rate,
 		cover:        cfg.cover,
+		asideAfter:   asideAfter,
 		minBackoff:   minBackoff,
 		maxBackoff:   maxBackoff,
 		explore:      exploreOneIn,
@@ -522,7 +557,11 @@ func (p *pool) add(endpoints []Endpoint, hints map[string]string) []Endpoint {
 			continue
 		}
 		have[e] = true
-		svc := p.services.get(ServiceOf(e, p.system), now)
+		name := ServiceOf(e, p.system)
+		svc := p.services.get(name, now)
+		if domesticOf(name, e) {
+			svc.setDomestic()
+		}
 		r := &resolver{endpoint: e, client: NewClient(e, p.options), svc: svc}
 		r.rec = p.hintFor(e)
 		p.resolvers = append(p.resolvers, r)
@@ -669,8 +708,12 @@ func (p *pool) serviceLoop() {
 		case now := <-t.C:
 			p.stalledSince(now, now)
 			p.twinsDecide(now)
+			p.say(now)
 			if p.rate > 0 {
 				continue
+			}
+			if why, was, is := p.services.total.tick(now, p.stalled(now), p.srtt(now)); why != "" {
+				p.log.Info("DNS budget of all services together", "why", why, "from", math.Round(was), "to", math.Round(is))
 			}
 			all := p.serviceList()
 			banned := false
@@ -684,6 +727,29 @@ func (p *pool) serviceLoop() {
 			}
 		}
 	}
+}
+
+// total is the budget of all the pool's services together, or nil when
+// each service is asked at a fixed rate.
+func (p *pool) total() *total {
+	if p.rate > 0 {
+		return nil
+	}
+	return p.services.total
+}
+
+// srtt is the longest round trip of the services that answered within
+// liveFor.
+func (p *pool) srtt(now time.Time) time.Duration {
+	var most time.Duration
+	for _, s := range p.serviceList() {
+		s.mu.Lock()
+		if !s.lastAnswer.IsZero() && now.Sub(s.lastAnswer) <= liveFor {
+			most = max(most, s.srtt)
+		}
+		s.mu.Unlock()
+	}
+	return most
 }
 
 // stalled reports whether the line, not a service, is what went silent:
@@ -725,7 +791,12 @@ func (p *pool) stalledSince(sent, now time.Time) bool {
 }
 
 // othersAnswering counts the services other than svc, not on a leave,
-// that answered after since.
+// that answered after since, and are answering now: answered within
+// stallAfter, or one of their round trips. On a line that went silent
+// none is, however lately it answered before the silence: a service whose
+// silence began a little before the line's is not taken to have banned
+// the device while the line has not yet been seen to stall (three round
+// trips; with round trips of 3 s, 9 s, and a ban takes 10).
 func (p *pool) othersAnswering(svc *service, since, now time.Time) int {
 	n := 0
 	for _, s := range p.serviceList() {
@@ -733,7 +804,7 @@ func (p *pool) othersAnswering(svc *service, since, now time.Time) int {
 			continue
 		}
 		s.mu.Lock()
-		if s.lastAnswer.After(since) && !s.bannedLocked(now) {
+		if s.lastAnswer.After(since) && now.Sub(s.lastAnswer) <= max(stallAfter, s.srtt) && !s.bannedLocked(now) {
 			n++
 		}
 		s.mu.Unlock()
@@ -752,15 +823,48 @@ func (p *pool) pick(n int, now time.Time) []*resolver {
 	return p.pickBut(n, now, nil)
 }
 
+// domesticOf reports whether a resolver, of service name, is inside the
+// country: the network's own, or one of the list of those inside Iran.
+var domesticOf = func(name string, e Endpoint) bool {
+	return name == LocalService || resolverlists.InIran(e.Addr.Addr())
+}
+
+// needDomestic reports whether the services inside the country are to be
+// asked: fewer than foreignEnough of those outside answer, not on a leave,
+// with a resolver that is not set aside, and silent no longer than
+// banSilence.
+func (p *pool) needDomestic(now time.Time) bool {
+	answering := map[*service]bool{}
+	for _, r := range p.inUse() {
+		if answering[r.svc] {
+			continue
+		}
+		r.mu.Lock()
+		ok := r.usable(now)
+		r.mu.Unlock()
+		r.svc.mu.Lock()
+		ok = ok && !r.svc.domestic && !r.svc.bannedLocked(now) && r.svc.silentForLocked(now) <= p.banSilence
+		r.svc.mu.Unlock()
+		if ok {
+			answering[r.svc] = true
+			if len(answering) >= foreignEnough {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // pickBut is pick, among the resolvers of services other than but.
 func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 	all := p.inUse()
 	if len(all) == 0 {
 		return nil
 	}
+	domestic := p.needDomestic(now)
 	var cands, waiting []*resolver
 	for _, r := range all {
-		if r.svc == but {
+		if r.svc == but || !domestic && r.svc.isDomestic() {
 			continue
 		}
 		r.svc.mu.Lock()
@@ -840,27 +944,39 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		return 0, err
 	}
 	deadline := time.Now().Add(paceAtMost)
-	waiting := false
+	waiting, held := false, false
 	defer func() {
 		if waiting {
 			p.waiting.Add(-1)
 		}
 	}()
+	tot := p.total()
 	for {
 		now := time.Now()
-		picked := p.pick(p.fanout, now)
-		if len(picked) > 0 {
-			for _, r := range picked {
-				if err := p.send(r, msg, false); err != nil {
-					return 0, err
-				}
-			}
-			if p.fanout == 1 && p.twinsOn.Load() {
-				p.sendTwin(picked[0], msg, now)
-			}
-			return len(msg), nil
+		var wait time.Duration
+		ok := true
+		if tot != nil {
+			wait = tot.wait(now, p.fanout, !held)
+			held = held || wait > 0
 		}
-		wait, ok := p.untilBudget(now)
+		if wait == 0 {
+			picked := p.pick(p.fanout, now)
+			if len(picked) > 0 {
+				if tot != nil {
+					tot.take(now, len(picked))
+				}
+				for _, r := range picked {
+					if err := p.send(r, msg, false); err != nil {
+						return 0, err
+					}
+				}
+				if p.fanout == 1 && p.twinsOn.Load() {
+					p.sendTwin(picked[0], msg, now)
+				}
+				return len(msg), nil
+			}
+			wait, ok = p.untilBudget(now)
+		}
 		if !ok || now.Add(wait).After(deadline) {
 			return len(msg), nil // dropped, as on a full link
 		}
@@ -890,15 +1006,25 @@ func (p *pool) sendTwin(first *resolver, msg []byte, now time.Time) {
 	if len(types) > 1 {
 		t = first.typeFor(types, q.typ)
 	}
+	tot := p.total()
+	if tot != nil && !tot.spare(now) {
+		return
+	}
 	if twin := p.pickTwin(first, t, q.typ, types, now); twin != nil {
 		p.send(twin, msg, false)
+	} else if tot != nil {
+		tot.take(now, -1)
 	}
 }
 
 // untilBudget is how long until a service of a resolver that may be asked
 // allows a query; ok is false when there is none to wait for.
 func (p *pool) untilBudget(now time.Time) (wait time.Duration, ok bool) {
+	domestic := p.needDomestic(now)
 	for _, r := range p.inUse() {
+		if !domestic && r.svc.isDomestic() {
+			continue
+		}
 		r.mu.Lock()
 		usable := r.usable(now)
 		r.mu.Unlock()
@@ -973,6 +1099,11 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	r.sent++
 	r.mu.Unlock()
 	r.svc.sent(sent)
+	p.said.sent.Add(1)
+	tot := p.total()
+	if tot != nil {
+		tot.sentAt(sent)
+	}
 
 	resp, rtt, err := r.client.Exchange(ctx, query)
 	now := time.Now()
@@ -1009,8 +1140,12 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 		rtt = 0
 	}
 	p.loss.add(now, false)
+	p.said.answered.Add(1)
+	if tot != nil {
+		tot.answeredAt(sent, now)
+	}
 	if r.success(rtt) {
-		p.log.Info("resolver answering again", "resolver", r.endpoint.String())
+		p.said.back(r.endpoint.String())
 	}
 	if r.svc.answered(now, rtt) {
 		p.log.Info("service answers again after its leave", "service", r.svc.name)
@@ -1155,12 +1290,14 @@ func (p *pool) missed(r *resolver, t dnsmessage.Type, types []dnsmessage.Type, s
 	}
 	if !censored {
 		p.loss.add(now, true)
+		p.said.lost.Add(1)
 	}
-	if r.failure(sent, now, p.minBackoff, p.maxBackoff) {
+	silent := !censored && (err == nil || errors.Is(err, ErrNoAnswer) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded))
+	if r.failure(sent, now, silent, p.asideAfter, p.minBackoff, p.maxBackoff) {
 		if censored {
 			p.log.Info("resolver answers without the tunnel; setting it aside", "resolver", r.endpoint.String(), "type", typeName(t))
 		} else {
-			p.log.Info("resolver not answering; setting it aside", "resolver", r.endpoint.String(), "err", err)
+			p.said.aside(r.endpoint.String())
 		}
 		p.pmu.Lock()
 		p.setAside = append(p.setAside, aside{at: now, r: r})
@@ -1176,9 +1313,12 @@ func (p *pool) missed(r *resolver, t dnsmessage.Type, types []dnsmessage.Type, s
 		p.log.Info("service still silent after its leave; leaving it alone longer", "service", r.svc.name, "until", until.Format(time.TimeOnly))
 		return
 	}
-	if from, ok := r.svc.mayBan(now, p.banSilence); ok {
+	if from, ok := r.svc.mayBan(now, p.banSilence); ok && !p.stalledSince(now, now) {
 		if others := p.othersAnswering(r.svc, from, now); others > 0 {
-			b := r.svc.ban(now, p.leaves)
+			// The rate is remembered for the network only where it says
+			// something of the service: not one the line was seen to
+			// stall within, nor one too low to be a service's limit.
+			b := r.svc.ban(now, p.leaves, !p.stalledSince(from, now))
 			// One line with what a ban was seen at, for the numbers of
 			// real networks: the rate the service was asked at, its
 			// budget then, and how many others answered meanwhile.
@@ -1213,7 +1353,7 @@ func (p *pool) forgive(now time.Time) {
 	}
 	for _, a := range p.setAside {
 		a.r.mu.Lock()
-		a.r.failures, a.r.backoff, a.r.deadUntil = 0, 0, time.Time{}
+		a.r.answeringLocked()
 		a.r.mu.Unlock()
 	}
 	p.log.Info("resolvers of most services were set aside at once: the line, not they; taking them back", "resolvers", len(p.setAside))

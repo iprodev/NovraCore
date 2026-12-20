@@ -250,6 +250,12 @@ The engine's own lookups — an endpoint or an API it needs in order to
 connect — go to the network's resolvers too, never into the device they are
 for.
 
+A name not resolved, and a destination not reached, again and again, is
+said in the log once at first and then once every 10 s with how many more
+times it was so (`internal/logsum`; core v0.72.0): one line a name, one a
+destination (its name and port where the application named one), not one
+a query or a connection.
+
 ### 5.3 Router
 
 The router (`internal/router`, implemented) sits between the ingress and the
@@ -519,15 +525,57 @@ Implemented:
   waits for one, up to a second, rather than being dropped: the wire puts
   more packets into a query that waited. `"rate_limit": N` fixes each
   service's budget at N instead.
+- **Budget of all services together** (core v0.72.0). On many networks what
+  limits the DNS way is the line, not one resolver: it lets so many of the
+  device's queries a second through, to all services together, drops the
+  rest, and blocks them all for minutes when asked too much for long. So
+  the carrier also has one budget for all its services, shared by its
+  links: 50 queries a second at first, with bursts of two seconds' worth.
+  While it holds queries back it is tried a step higher (×1.25) for one
+  measure of 10 s (its answers waited for two round trips, 1 to 5 s): if
+  the answers a second grew by at least three quarters of what the queries
+  did, the step is kept and the next tried at once; if they did not, the
+  line drops what is over its limit, and the budget goes back to 0.9 of
+  the answers a second over the share answered at the step below (under
+  the line's limit), and no step is tried for 30 s. A measure in which the
+  queries did not fill the step says nothing. Random loss takes as much of
+  a higher step as of a lower, so it never takes the budget down from a
+  step it kept; only a stall of the line does (below): it halves the
+  budget, at most once in 10 s, to no less than 10 a second. A stall that
+  lasts 25 s (the client gives its session's way up then) is the DNS way
+  dying: the rate the queries were sent at just before it, if at least
+  half the budget and at least 10 a second, is remembered for the network
+  with the bans (key `*`), for 72 hours, and the budget starts at 0.7 of it
+  there next time (logged: "starts under the rate the DNS way died at").
+  Twins are sent only out of what is left over of it, as of a service's.
+  Tested in simulated time: under a line that passes 60 a second it
+  settles between 0.6 and 1.2 of that and is never a fifth over it for
+  20 s; under 30% loss with no limit it never falls from a step it kept.
+  A fixed `rate_limit` turns it off.
+- **Resolvers inside the country** (core v0.72.0). The network's own
+  resolvers (`local`) and those of the list of resolvers inside Iran
+  (`internal/resolverlists`) are asked only while fewer than two services
+  outside answer (not on a leave, a resolver not set aside, silent no
+  longer than 10 s), and each at most 5 queries a second, growth
+  included: they are there for when those outside do not answer, and a
+  resolver of the operator's that a tunnel's queries go to by the hundred
+  is one the operator looks at.
 - **Bans.** A service that has answered nothing for 10 s, with at least 5
   queries in a row unanswered (one asked little is not judged), while another
-  service answered meanwhile, is taken to have banned the device: it is left
+  service answers now (answered within 3 s, or one of its round trips, and
+  not on a leave) and the line is not stalled, is taken to have banned the
+  device. (Until v0.72.0 another having answered at any time in the silence
+  was enough; with round trips of 3 s the line is seen to stall only after
+  9 s, so a service whose silence began a little before the line's was
+  banned in 49 of 100 runs of the bench.) It is left
   alone 5 minutes, then asked one query; unanswered, 10 minutes, then 30, and
   30 after that; its leaves start again from 5 after an hour unbanned. Its
   share is not handed to the others: while one service is banned, no budget
   grows. Its record type is not touched. The rate it was banned at (no more
   than its budget when its silence began) is remembered for the network
-  (§9.1, `"bans"` on the carrier: `{"google": "12.0@1766190000"}`), and its
+  (§9.1, `"bans"` on the carrier: `{"google": "12.0@1766190000"}`) unless
+  it is under 10 a second, or the line was seen to stall from the ban's
+  silence on (then it holds for that connection only), and its
   budget is held under half of it from then on, for 72 hours, with bursts of
   half a second's worth (two seconds' would let a second see the whole rate
   it banned at again). With the budget starting high, a first ban may be
@@ -543,11 +591,14 @@ Implemented:
   resolvers of most services, at least two, were set aside within 30 s (as
   when sending fails at once on a network that changed), they are all taken
   back once one answers.
-- **Setting aside and probing.** Four failures in a row — no answer in
-  `timeout_ms` (default 5000), a refused connection, a failed handshake — set a
-  resolver aside for 10 s, doubling up to 2 min each time a probe fails (not
-  for queries that were already under way); when the time is up it gets one
-  probe query. If every resolver is set aside, the one whose time ends first
+- **Setting aside and probing.** A resolver that answered none of at least
+  four queries in a row sent over 5 s (or two of its round trips) — no
+  answer in `timeout_ms` (default 5000) — is set aside for 10 s, doubling up
+  to 2 min each time a probe fails (not for queries that were already under
+  way); four refused connections, failed handshakes or censor's answers in a
+  row are enough on their own. (Until v0.72.0, four unanswered in a row:
+  on a line that loses 30% either way that came every few seconds.) When
+  the time is up it gets one probe query. If every resolver is set aside, the one whose time ends first
   is probed, so the tunnel never stalls on its own.
 - **Fan-out.** With `fanout: N` every query goes to N resolvers at once.
   Duplicates are harmless because KCP drops them; the fastest answer wins.
@@ -579,6 +630,11 @@ Implemented:
   sent again alike, in the answer to another query, is taken again.
 - At most 256 queries are in flight; beyond that, queries are dropped like
   packets on a full link and KCP retransmits.
+- **What it says in the log** (core v0.72.0). Every 30 s, one line of the
+  DNS way: queries sent, answers, queries lost, the rate sent over the last
+  10 s, the budget of all services, and whether twins are on. Resolvers set
+  aside and answering again are said as one line every 5 s, with how many
+  of each and up to six of their names, not one line each.
 - **Cut-short answers.** An answer over UDP with the TC bit (the resolver
   took less than the answer needs) is asked again of the same resolver over
   TCP (RFC 7766).
@@ -1578,7 +1634,7 @@ engine looks for others before it gives the chain up:
   (`carrier.ServiceOf`, §6.2), not addresses: Google's UDP and TCP are one.
   The lists: `system`, the network's own resolvers (on Android, those the
   phone was given); `iran`, public resolvers inside Iran
-  (`internal/discover/lists/iran.txt`); `global`, those of the large
+  (`internal/resolverlists/lists/iran.txt`); `global`, those of the large
   operators over UDP, TCP, TLS and HTTPS (`lists/global.txt`). They come
   with the program and are never fetched.
 - What is found goes first in the chain, and is remembered for the
@@ -2048,6 +2104,39 @@ addresses), waits its turn in one bucket for that server: six at once,
 then four a minute; a way over DNS is outside it, and waiting is not
 failing. A ping of the ways times one form of each kind at each address
 unless asked for every form (`forms`).
+
+**Kinds that carry little, and the way back to DNS** (implemented, core
+v0.72.0). The same tester's line let XHTTP up, and through it its first
+20 to 40 KiB, and then nothing, though XHTTP's pings still answered: up,
+XHTTP won every race, was kept two minutes on its pings, and was taken
+again; and on DNS, which carried, every silence of the line moved the
+session to XHTTP, never back. Now, on a network where a way over DNS
+carried 64 KiB in one connection (within 24 hours), a kind of way whose
+last connection there was given up having brought less than 64 KiB, its
+ways answering, or was lost having so (counted: another way answered, or
+it was broken), or went silent in a trial while a way of another kind
+answered, and none of whose connections brought more since, comes after
+the ways over DNS: when connecting it is raced only once the first round
+failed, and the session is moved to it only after the ways over DNS. For
+an hour it is not made beside the connection, nor tried to leave DNS, nor
+in a trial; after that, off DNS, it is tried last, on its own, with a
+session of its own, the session left on DNS: the server is asked for
+64 KiB through it (relay `CmdFill`), and only if all of it comes does the
+kind take the session, nothing open through the tunnel lost. What the
+connections brought is kept between runs with the tallies
+(`Tally.Small`, `Tally.Big`), for 24 hours; the latest decides. A
+connection not over DNS whose check fails while its ways answer, having
+brought less than 64 KiB since it was taken, is given up at once, not kept
+two minutes; where nothing answered while it was checked, the line may
+have stalled, and nothing is counted. On such a network the ways over DNS
+are in the trials too, after the kinds that held or were not tried: where
+a censor stops a kind that is the session's only way, a direct way does
+not answer either, and without them every trial would be taken for a
+stalled line; the way over DNS answering while the kind stays silent, the
+kind is counted stopped and the session moves to DNS at once. A session
+back on a way over DNS has the ways tried to leave it again on the usual
+schedule (two minutes, doubling to eight), not after the half hour a look
+that took it off DNS before waits.
 
 A typical ladder:
 

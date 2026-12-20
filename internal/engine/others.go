@@ -219,7 +219,7 @@ func (o *others) watch(id string, sd *side, ev event) {
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
-		err := o.e.watch(s.ctx, sd.out, ev.chain, targets, interval, nil)
+		err := o.e.watch(s.ctx, sd.out, ev.chain, targets, interval, nil, nil)
 		if err == nil {
 			return
 		}

@@ -532,6 +532,7 @@ func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 	return func(n transport.WayNews) {
 		now := time.Now()
 		e.noteWay(e.netNow(), c, n, now)
+		e.noteLostCarried(e.netNow(), c, n, now)
 		r, ok := e.steady.news(e.netNow(), c, n, now)
 		if !ok {
 			return

@@ -5,6 +5,7 @@ package carrier
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"regexp"
@@ -421,7 +422,7 @@ func TestABanIsBackedAwayFrom(t *testing.T) {
 func TestNoBanWhenAllAreSilent(t *testing.T) {
 	a, b, c := newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0)
 	p := newPool([]Endpoint{a.addr(), b.addr(), c.addr()}, poolConfig{fanout: 1, timeout: 5 * time.Second, rate: 1000, log: discardLogger()})
-	p.banSilence = 2 * time.Second
+	p.banSilence, p.asideAfter = 2*time.Second, time.Second
 	defer p.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -460,6 +461,78 @@ func TestNoBanWhenAllAreSilent(t *testing.T) {
 		if failures > 0 {
 			t.Errorf("%s: %d failures counted for the silence of the line", r.endpoint, failures)
 		}
+	}
+}
+
+// TestNoBanAsASlowLineGoesSilent: on a line with round trips of 3 s, the
+// line is seen to stall only after 9 s of silence; a service whose own
+// silence began a few seconds before the line's reaches the 10 s of a ban
+// before that. It is not banned: the service that answered did so before
+// the line went silent, and does not now. While the other answers, it is.
+func TestNoBanAsASlowLineGoesSilent(t *testing.T) {
+	for _, answering := range []bool{false, true} {
+		a, b := newFakeResolver(t, 0), newFakeResolver(t, 0)
+		p := newPool([]Endpoint{a.addr(), b.addr()}, poolConfig{fanout: 1, timeout: 5 * time.Second, log: discardLogger()})
+		ra, rb := p.list()[0], p.list()[1]
+		t0 := time.Now().Add(time.Hour) // the line goes silent
+		lastA := t0
+		if answering {
+			lastA = t0.Add(6 * time.Second) // the line did not: A answers on
+		}
+		set := func(r *resolver, last, quiet time.Time, unanswered int) {
+			r.svc.mu.Lock()
+			defer r.svc.mu.Unlock()
+			r.svc.srtt = 3 * time.Second
+			r.svc.lastAnswer, r.svc.lastSent = last, t0.Add(6*time.Second)
+			r.svc.quietFrom, r.svc.silentFrom, r.svc.unanswered = quiet, quiet, unanswered
+		}
+		set(ra, lastA, lastA, 0)
+		set(rb, t0.Add(-4*time.Second), t0.Add(-4*time.Second), 20)
+		now := t0.Add(7 * time.Second) // B silent 11 s, A 7 s
+		p.missed(rb, 0, nil, t0.Add(2*time.Second), now, false, errors.New("no answer"))
+		rb.svc.mu.Lock()
+		banned := !rb.svc.bannedUntil.IsZero()
+		rb.svc.mu.Unlock()
+		if banned != answering {
+			t.Errorf("the other answering now %v: banned %v", answering, banned)
+		}
+		p.Close()
+	}
+}
+
+// TestWhatABanLeavesForTheNetwork: a ban at a rate under rememberAtLeast,
+// or one within a stall of the line, holds the service for as long as the
+// carrier runs, and is not remembered for the network; one at a higher
+// rate is.
+func TestWhatABanLeavesForTheNetwork(t *testing.T) {
+	now := time.Now()
+	for _, tt := range []struct {
+		rate float64
+		keep bool
+		want bool
+	}{{30, true, true}, {8, true, false}, {30, false, false}} {
+		set := newServiceSet(nil)
+		s := set.get("google", now)
+		// Asked at twice the rate for 20 s: the rate noted is the budget.
+		start := now.Add(-20 * time.Second)
+		for i := 0; i < int(tt.rate)*40; i++ {
+			s.sent(start.Add(time.Duration(i) * time.Second / time.Duration(2*tt.rate)))
+		}
+		s.mu.Lock()
+		s.limitThen = tt.rate
+		s.mu.Unlock()
+		b := s.ban(now, []time.Duration{5 * time.Minute}, tt.keep)
+		if _, ok := set.bans(now)["google"]; ok != tt.want {
+			t.Errorf("banned at %.0f (%.1f asked), within no stall %v: remembered %v, want %v", b.rate, b.asked, tt.keep, ok, tt.want)
+		}
+		if st := s.stats(now); st.Rate > max(minRate, b.rate/2) {
+			t.Errorf("banned at %.0f: held at %.1f", b.rate, st.Rate)
+		}
+	}
+	// A note of a low rate from before is not taken either.
+	set := newServiceSet(map[string]BanNote{"google": {Rate: 6, At: now.Add(-time.Hour)}})
+	if st := set.get("google", now).stats(now); st.BanRate != 0 {
+		t.Errorf("a note of 6 a second taken: %+v", st)
 	}
 }
 
@@ -554,7 +627,7 @@ func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
 		t.Fatal("the links have services of their own")
 	}
 	svc.mu.Lock()
-	svc.banRate, svc.bannedAt = 12, time.Now()
+	svc.banRate, svc.bannedAt, svc.banKept = 12, time.Now(), true
 	svc.mu.Unlock()
 	if got := d.Bans()[ServiceOf(r.addr(), nil)]; !strings.HasPrefix(got, "12.0@") {
 		t.Errorf("the carrier tells of the ban as %q", got)
@@ -577,4 +650,50 @@ func (b *logBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// TestDomesticOnlyWhenTheOthersDoNotAnswer: a resolver inside the country
+// is asked nothing while two services outside answer; once they are
+// silent, it is asked, and no more than domesticRate a second.
+func TestDomesticOnlyWhenTheOthersDoNotAnswer(t *testing.T) {
+	a, b, home := newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0)
+	was := domesticOf
+	domesticOf = func(_ string, e Endpoint) bool { return e == home.addr() }
+	defer func() { domesticOf = was }()
+	p := newPool([]Endpoint{a.addr(), b.addr(), home.addr()}, poolConfig{fanout: 1, timeout: 2 * time.Second, twins: TwinsOff, log: discardLogger()})
+	p.banSilence, p.asideAfter = 2*time.Second, time.Second
+	defer p.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		buf := make([]byte, 4096)
+		for ctx.Err() == nil {
+			p.SetReadDeadline(time.Now().Add(time.Second))
+			p.ReadFrom(buf)
+		}
+	}()
+	ask := func(d time.Duration) {
+		for end := time.Now().Add(d); time.Now().Before(end); {
+			msg, _ := query(t)
+			p.WriteTo(msg, nil)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	sentTo := func(e Endpoint) uint64 { return statsOf(p, e).Sent }
+	ask(3 * time.Second)
+	if n := sentTo(home.addr()); n != 0 {
+		t.Fatalf("asked %d queries inside the country while two outside answer", n)
+	}
+	a.silent.Store(true)
+	b.silent.Store(true)
+	ask(4 * time.Second) // they fall silent for longer than banSilence
+	before := sentTo(home.addr())
+	ask(4 * time.Second)
+	n := sentTo(home.addr()) - before
+	if n == 0 {
+		t.Fatal("nothing asked inside the country with none outside answering")
+	}
+	if n > 4*domesticRate+domesticRate*bucket+1 {
+		t.Errorf("%d queries inside the country in 4 s: more than %d a second", n, domesticRate)
+	}
 }

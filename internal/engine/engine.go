@@ -610,6 +610,13 @@ type session struct {
 	// once: the check of the connection got no answer while its ways
 	// answer.
 	needWay atomic.Bool
+	// carriedBig is that the chain in use has carried smallCarried since
+	// it was taken (small.go).
+	carriedBig atomic.Bool
+	// bestPoke wakes keepBest: the session is on a way over DNS again,
+	// to be taken off it in the time it takes, not in the time a look
+	// that took it off before left.
+	bestPoke chan struct{}
 
 	listener net.Listener
 	// httpListener is the HTTP proxy's, if there is one.
@@ -735,7 +742,7 @@ func (e *Engine) Run(ctx context.Context) {
 				gen++
 				e.out.reset()
 				e.routes.reset()
-				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1)}
+				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1), bestPoke: make(chan struct{}, 1)}
 				e.mu.Lock()
 				e.current, e.status.Trying = gen, nil
 				e.mu.Unlock()
@@ -798,6 +805,9 @@ func (e *Engine) Run(ctx context.Context) {
 					s.index = sw.to
 				}
 				e.out.ridesOnDNS(s.index >= 0 && s.index < len(s.profile.Chains) && s.profile.Chains[s.index].OverDNS())
+				if e.out.overDNS() {
+					s.pokeBest()
+				}
 				if old != nil {
 					old.Close()
 				}
@@ -858,6 +868,9 @@ func (e *Engine) Run(ctx context.Context) {
 					old.Close()
 				}
 				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.profile.Chains) && s.profile.Chains[ev.index].OverDNS())
+				if e.out.overDNS() {
+					s.pokeBest()
+				}
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
 				})
@@ -1489,6 +1502,17 @@ func (e *Engine) monitorFor(s *session) {
 	if e.healthInterval > 0 {
 		interval = e.healthInterval
 	}
+	var carried func(big bool)
+	s.carriedBig.Store(false)
+	if s.index >= 0 && s.index < len(s.profile.Chains) {
+		c, network := s.profile.Chains[s.index], s.network
+		carried = func(big bool) {
+			if big {
+				s.carriedBig.Store(true)
+			}
+			e.noteCarried(network, c, big, time.Now())
+		}
+	}
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
@@ -1498,7 +1522,7 @@ func (e *Engine) monitorFor(s *session) {
 			case s.waysPoke <- struct{}{}:
 			default:
 			}
-		})
+		}, carried)
 		if err == nil {
 			return
 		}
@@ -1572,14 +1596,18 @@ func (e *Engine) accountTimeout() time.Duration { return accountTimeout }
 // news several times running. Where the asking fails while a way of the
 // chain's session still answers, slow as it may be, the chain is kept and
 // need is called, for another way beside it; it is given up only once no
-// way answers, or the asking has failed for stuckFor.
-func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration, need func()) error {
-	return e.watch(ctx, e.out, ch, targets, interval, need)
+// way answers, or the asking has failed for stuckFor; but a chain not over
+// DNS that has carried less than smallCarried since it is watched is given
+// up at once, its ways answering or not (small.go). carried, if set, is told what the chain carried:
+// once it has carried smallCarried, much; given up having carried less,
+// little.
+func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration, need func(), carried func(big bool)) error {
+	return e.watch(ctx, e.out, ch, targets, interval, need, carried)
 }
 
-// watch is monitor for the chain an outbound dials through; need may be
-// nil.
-func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration, need func()) error {
+// watch is monitor for the chain an outbound dials through; need and
+// carried may be nil.
+func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration, need func(), carried func(big bool)) error {
 	tick := time.NewTicker(max(interval/4, 10*time.Millisecond))
 	defer tick.Stop()
 	// A stage whose way was lost and did not come back at once says so,
@@ -1602,6 +1630,11 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 		}
 	}
 	seen := out.received.Load()
+	// from is what had come through the outbound when the watch began;
+	// big that smallCarried has come through the chain since: what came,
+	// not what was sent, tells that it carries.
+	from, big := out.received.Load(), false
+	carriedSince := func() uint64 { return out.received.Load() - from }
 	// failing is since when the asking has failed while the ways answer,
 	// and again when it is asked next meanwhile.
 	var failing, again time.Time
@@ -1622,10 +1655,17 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 					failing = time.Time{}
 				}
 			}
+			if !big && carriedSince() >= smallCarried {
+				big = true
+				if carried != nil {
+					carried(true)
+				}
+			}
 			if !failing.IsZero() && time.Now().Before(again) || failing.IsZero() && out.since() < interval {
 				continue
 			}
 		}
+		asked := time.Now()
 		err := e.probe(ctx, ch, targets)
 		if err != nil && ctx.Err() == nil {
 			e.log.Debug("the connection did not answer; asking once more", "err", err)
@@ -1641,6 +1681,17 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 		}
 		if err != nil {
 			heard := heardOf(ch)
+			// Its ways answered while it was asked: the line carries,
+			// only not what the connection carries. Had nothing
+			// answered, the line may have stalled: that is not counted.
+			if little := carriedSince(); heard.After(asked) && !big && little < smallCarried && !out.overDNS() {
+				e.log.Info("the check of the connection got no answer, and it has carried little since it connected: it is not kept on its ways' answers; connecting again",
+					"carried", little, "err", err)
+				if carried != nil {
+					carried(false)
+				}
+				return err
+			}
 			if !heard.IsZero() && time.Since(heard) < answeredWithin && (failing.IsZero() || time.Since(failing) < stuckFor) {
 				if failing.IsZero() {
 					failing = time.Now()

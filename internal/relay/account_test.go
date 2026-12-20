@@ -40,3 +40,19 @@ func TestAccount(t *testing.T) {
 		}
 	}
 }
+
+// Asked for so many bytes, the server sends that many, and no more than
+// MaxFill.
+func TestFill(t *testing.T) {
+	for _, tc := range []struct{ ask, want int }{{64 << 10, 64 << 10}, {0, 0}, {2 * MaxFill, MaxFill}} {
+		a, b := net.Pipe()
+		s := &Server{}
+		go func() { s.Handle(context.Background(), b); b.Close() }()
+		a.SetDeadline(time.Now().Add(5 * time.Second))
+		got, err := AskFill(a, tc.ask)
+		a.Close()
+		if err != nil || got != int64(min(tc.want, MaxFill)) {
+			t.Errorf("asked for %d: %d came, %v", tc.ask, got, err)
+		}
+	}
+}

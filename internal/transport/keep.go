@@ -113,6 +113,8 @@ type OwnWay struct {
 	// Silent is how long it has owed an answer and had none: 0 while it
 	// owes nothing.
 	Silent time.Duration
+	// Received is how many bytes have come on it from the far end.
+	Received uint64
 }
 
 // Quieter is implemented by stages that make their way again when it is

@@ -80,6 +80,13 @@ func (o *outbound) set(ch *chain.Chain) *chain.Chain {
 	return old
 }
 
+// inUse is the chain set, nil for none.
+func (o *outbound) inUse() *chain.Chain {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.chain
+}
+
 // ridesOnDNS says whether the chain set rides on DNS.
 func (o *outbound) ridesOnDNS(dns bool) { o.dns.Store(dns) }
 

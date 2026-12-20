@@ -96,8 +96,22 @@ const (
 	startRate = 50
 	maxRate   = 200
 	minRate   = 2
-	growBy    = 1.2
-	growEvery = 30 * time.Second
+	// rememberAtLeast is the least rate a ban is remembered at for the
+	// network: under it, a ban says more of a line that carried little
+	// than of what the service allows, and holding the service at half of
+	// it for days would leave the way next to nothing.
+	rememberAtLeast = 10
+	// domesticRate is the most a service inside the country is asked a
+	// second: it is there for when those outside do not answer, and a
+	// resolver of the operator's that a tunnel's queries go to by the
+	// hundred is one the operator looks at.
+	domesticRate = 5
+	// foreignEnough is how many services outside the country answering
+	// leave those inside unasked; one outside answers while it has been
+	// silent no longer than banSilence.
+	foreignEnough = 2
+	growBy        = 1.2
+	growEvery     = 30 * time.Second
 	// bucket is how many seconds of its budget a service may be asked at
 	// once, after a pause: enough that a handshake goes in one go. One
 	// that banned the device on this network has half a second's worth:
@@ -147,6 +161,10 @@ type service struct {
 	ceiling  float64
 	banRate  float64
 	bannedAt time.Time
+	// banKept is that banRate is remembered for the network.
+	banKept bool
+	// domestic is that it is inside the country (setDomestic).
+	domestic bool
 
 	// Queries sent, counted by rateWindow, for the rate it is asked at;
 	// first is when the first was sent.
@@ -183,6 +201,24 @@ func newService(name string) *service {
 	return &service{name: name, limit: startRate}
 }
 
+// setDomestic marks the service as one inside the country the device is
+// in: the network's own resolvers, or those of the list of resolvers
+// inside Iran (resolverlists). It is asked only while fewer than two
+// services outside answer (pool.needDomestic), and at most domesticRate
+// queries a second.
+func (s *service) setDomestic() {
+	s.mu.Lock()
+	s.domestic = true
+	s.mu.Unlock()
+}
+
+// isDomestic reports whether the service is one inside the country.
+func (s *service) isDomestic() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.domestic
+}
+
 // serviceSet is the services of a DNS carrier, shared by all the links it
 // opens: two links that ask one service at once are one sender to it.
 type serviceSet struct {
@@ -191,10 +227,12 @@ type serviceSet struct {
 	// notes are what was remembered of services' bans on this network,
 	// given to each when it is first asked.
 	notes map[string]BanNote
+	// total is the budget of all of them together.
+	total *total
 }
 
 func newServiceSet(notes map[string]BanNote) *serviceSet {
-	return &serviceSet{m: map[string]*service{}, notes: notes}
+	return &serviceSet{m: map[string]*service{}, notes: notes, total: newTotal(notes, time.Now())}
 }
 
 // get returns the service called name, made at now if it is not there.
@@ -237,8 +275,19 @@ func (set *serviceSet) bans(now time.Time) map[string]BanNote {
 	}
 	set.mu.Unlock()
 	for _, svc := range services {
-		if st := svc.stats(now); st.BanRate > 0 {
-			out[st.Name] = BanNote{Rate: st.BanRate, At: st.BannedAt}
+		svc.mu.Lock()
+		name, rate, at, kept := svc.name, svc.banRate, svc.bannedAt, svc.banKept
+		svc.mu.Unlock()
+		if rate > 0 && kept {
+			out[name] = BanNote{Rate: rate, At: at}
+		}
+	}
+	if n, ok := set.total.diedNote(); ok {
+		out[DiedNote] = n
+	}
+	for name, n := range out {
+		if n.Rate < rememberAtLeast {
+			delete(out, name)
 		}
 	}
 	return out
@@ -247,12 +296,12 @@ func (set *serviceSet) bans(now time.Time) map[string]BanNote {
 // remember sets what was remembered of the service on this network: it
 // was banned at rate, at the time given; a ban that old is forgotten.
 func (s *service) remember(rate float64, at, now time.Time) {
-	if rate <= 0 || now.Sub(at) > BanStale {
+	if rate < rememberAtLeast || now.Sub(at) > BanStale {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.banRate, s.bannedAt = rate, at
+	s.banRate, s.bannedAt, s.banKept = rate, at, true
 	s.ceiling = max(minRate, rate/2)
 	s.limit = min(s.limit, s.ceiling)
 }
@@ -310,6 +359,9 @@ func (s *service) refillLocked(now time.Time, fixed int) (burst float64) {
 	if fixed > 0 {
 		rate = float64(fixed)
 	}
+	if s.domestic {
+		rate = min(rate, domesticRate)
+	}
 	burst = s.burstLocked(rate)
 	if s.refilled.IsZero() {
 		s.tokens = burst
@@ -340,6 +392,9 @@ func (s *service) untilToken(now time.Time, fixed int) (wait time.Duration, ok b
 	rate := s.limit
 	if fixed > 0 {
 		rate = float64(fixed)
+	}
+	if s.domestic {
+		rate = min(rate, domesticRate)
 	}
 	tokens := s.tokens
 	if !s.refilled.IsZero() {
@@ -470,10 +525,13 @@ func (s *service) mayBan(now time.Time, silence time.Duration) (from time.Time, 
 type banned struct {
 	asked, budget, rate float64
 	leave               time.Duration
+	kept                bool // remembered for the network
 }
 
-// ban starts a leave of the service, and notes the rate it was asked at.
-func (s *service) ban(now time.Time, leaves []time.Duration) banned {
+// ban starts a leave of the service, and notes the rate it was asked at:
+// for the network, if worth remembering (rememberAtLeast) and keep says
+// so, else for as long as the carrier runs.
+func (s *service) ban(now time.Time, leaves []time.Duration, keep bool) banned {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := banned{asked: s.rateLocked(now), budget: s.limitThen}
@@ -481,7 +539,8 @@ func (s *service) ban(now time.Time, leaves []time.Duration) banned {
 	if b.budget > 0 {
 		b.rate = min(b.rate, b.budget)
 	}
-	s.banRate, s.bannedAt = b.rate, now
+	b.kept = keep && b.rate >= rememberAtLeast
+	s.banRate, s.bannedAt, s.banKept = b.rate, now, b.kept
 	s.ceiling = max(minRate, b.rate/2)
 	s.limit = min(s.limit, s.ceiling)
 	if now.Sub(s.backAt) > banRested {

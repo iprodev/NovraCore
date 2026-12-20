@@ -10,7 +10,6 @@ package discover
 import (
 	"bytes"
 	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +21,7 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/resolverlists"
 	"github.com/iprodev/novracore/internal/scan"
 )
 
@@ -29,15 +29,12 @@ import (
 const (
 	// ListSystem is the resolvers of the network the device is on.
 	ListSystem = "system"
-	// ListIran is public resolvers inside Iran (lists/iran.txt).
+	// ListIran is public resolvers inside Iran (resolverlists).
 	ListIran = "iran"
 	// ListGlobal is public resolvers of the large operators
-	// (lists/global.txt).
+	// (resolverlists).
 	ListGlobal = "global"
 )
-
-//go:embed lists/*.txt
-var lists embed.FS
 
 // ErrNoTunnel is what TunnelOf says of a chain that does not run over DNS.
 var ErrNoTunnel = errors.New("discover: the chain has no DNS tunnel")
@@ -298,7 +295,7 @@ func Candidates(names []string, system func() []string, skip []string, own ...st
 			}
 			add(es)
 		case ListIran, ListGlobal:
-			raw, err := lists.ReadFile("lists/" + name + ".txt")
+			raw, err := resolverlists.Read(name)
 			if err != nil {
 				return nil, err
 			}

@@ -172,6 +172,8 @@ type WayLoss struct {
 	Err     error
 	Lived   time.Duration
 	Carried uint64
+	// Received is what of it came from the far end.
+	Received uint64
 	// Silent is how long nothing had come on it; Left, how many ways of
 	// the session were left.
 	Silent time.Duration
@@ -337,8 +339,10 @@ type way struct {
 	name  string
 	from  string
 	began time.Time
-	// carried counts the bytes of the frames read and written on it.
+	// carried counts the bytes of the frames read and written on it;
+	// got, of those read: what came from the far end.
 	carried atomic.Uint64
+	got     atomic.Uint64
 
 	// Under the durable's mu.
 	gone        bool
@@ -798,7 +802,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		if errors.Is(err, errSilent) {
 			lived = max(lived-quiet, 0)
 		}
-		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Silent: quiet, Left: left, Counted: counted}
+		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted}
 		if w.onLost != nil {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
@@ -1146,6 +1150,7 @@ func (d *durable) readLoop(w *way) {
 			return
 		}
 		w.carried.Add(uint64(3 + len(p)))
+		w.got.Add(uint64(3 + len(p)))
 		now := time.Now()
 		d.mu.Lock()
 		// A way that was lost still gives what it had read: its writer
@@ -1363,13 +1368,13 @@ func (d *durable) lastHeard() time.Time {
 
 // wayState is how w stands: when it was made and last heard, and how long
 // it has owed an answer and had none; ok false once it is gone.
-func (d *durable) wayState(w *way) (made, heard time.Time, silent time.Duration, ok bool) {
+func (d *durable) wayState(w *way) (made, heard time.Time, silent time.Duration, received uint64, ok bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if w == nil || w.gone {
-		return time.Time{}, time.Time{}, 0, false
+		return time.Time{}, time.Time{}, 0, 0, false
 	}
-	return w.began, w.heard, w.silentFor(time.Now()), true
+	return w.began, w.heard, w.silentFor(time.Now()), w.got.Load(), true
 }
 
 // holding reports whether w carries the session and answers: it is not

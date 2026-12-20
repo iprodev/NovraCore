@@ -53,6 +53,11 @@ type Tally struct {
 	Young  float64   `json:"young,omitempty"`
 	Held   float64   `json:"held,omitempty"`
 	At     time.Time `json:"at"`
+	// Small is when a connection of it was last given up having carried
+	// less than smallCarried since it connected, Big when one last
+	// carried more (small.go).
+	Small time.Time `json:"small,omitzero"`
+	Big   time.Time `json:"big,omitzero"`
 	// lastYoung is when the last way was lost young.
 	lastYoung time.Time
 }
@@ -130,6 +135,10 @@ const (
 	failedOnce
 	lostYoung
 	heldLong
+	// What a connection carried: less than smallCarried, given up; or
+	// more.
+	carriedSmall
+	carriedBig
 )
 
 // fresh returns the tallies, read from the memory the first time.
@@ -191,6 +200,10 @@ func (e *Engine) note(network string, c config.Chain, what freshOutcome, now tim
 		t.lastYoung = now
 	case heldLong:
 		t.Held++
+	case carriedSmall:
+		t.Small = now
+	case carriedBig:
+		t.Big = now
 	}
 	f.dirty = true
 	save := now.Sub(f.saved) >= time.Minute

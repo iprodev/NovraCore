@@ -28,6 +28,11 @@
 //   - CmdHints (6): no connection, but how the server's ways did for the
 //     clients that told it, by network (Hints), as JSON with its length in
 //     front; the address is not used.
+//   - CmdFill (7): no connection: the client asks for so many bytes,
+//     four big-endian bytes after the request, at most MaxFill, and the
+//     server sends that many after its reply, all zero, and closes: to
+//     learn whether a way carries more than a censor lets the first bytes
+//     of a connection through; the address is not used.
 //
 // A server older than CmdFramed answers it with "command not supported",
 // and the client asks again with CmdConnect.
@@ -67,6 +72,10 @@ const (
 	CmdReport = 5
 	// CmdHints asks how the server's ways did, by network.
 	CmdHints = 6
+	// CmdFill asks for so many bytes, to see them come.
+	CmdFill = 7
+	// MaxFill is the most CmdFill is answered with.
+	MaxFill = 1 << 20
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -93,7 +102,7 @@ func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
 	if hdr[0] != Version {
 		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
 	}
-	if hdr[1] < CmdConnect || hdr[1] > CmdHints {
+	if hdr[1] < CmdConnect || hdr[1] > CmdFill {
 		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
 	}
 	dst, err = transport.ReadAddress(r)
@@ -211,6 +220,35 @@ func AskAccount(stream io.ReadWriter) (Account, error) {
 		return Account{}, fmt.Errorf("relay: account: %w", err)
 	}
 	return a, nil
+}
+
+// AskFill runs the client side of CmdFill on a fresh stream: it asks for
+// n bytes, at most MaxFill, and returns how many came before the stream
+// ended or failed.
+func AskFill(stream io.ReadWriter, n int) (int64, error) {
+	n = min(max(n, 0), MaxFill)
+	req := transport.AppendAddress([]byte{Version, CmdFill}, noAddress)
+	req = append(req, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	if _, err := stream.Write(req); err != nil {
+		return 0, err
+	}
+	if err := ReadReply(stream); err != nil {
+		return 0, err
+	}
+	return io.Copy(io.Discard, io.LimitReader(stream, int64(n)))
+}
+
+// writeFill answers CmdFill: n bytes, all zero.
+func writeFill(w io.Writer, n int) error {
+	buf := make([]byte, min(n, 16<<10))
+	for n > 0 {
+		k, err := w.Write(buf[:min(n, len(buf))])
+		if err != nil {
+			return err
+		}
+		n -= k
+	}
+	return nil
 }
 
 func writeAccount(w io.Writer, a Account) error {
@@ -549,6 +587,20 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		}
 		s.Report(ctx, rep)
 		WriteReply(stream, transport.DialOK)
+		return
+	}
+	if command == CmdFill {
+		var hdr [4]byte
+		stream.SetReadDeadline(time.Now().Add(requestTimeout))
+		_, err := io.ReadFull(stream, hdr[:])
+		stream.SetReadDeadline(time.Time{})
+		if err != nil {
+			return
+		}
+		n := int(hdr[0])<<24 | int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
+		if err := WriteReply(stream, transport.DialOK); err == nil {
+			writeFill(stream, min(n, MaxFill))
+		}
 		return
 	}
 	if command == CmdPacket {
