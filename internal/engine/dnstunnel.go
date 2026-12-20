@@ -4,8 +4,11 @@ package engine
 
 import (
 	"context"
+	"maps"
+	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
@@ -23,15 +26,22 @@ const (
 	// dnsKeepEvery is how often the resolvers of the chains connected
 	// are looked at.
 	dnsKeepEvery = 30 * time.Second
-	// dnsWeakBelow is how few answering resolvers a chain has when more
-	// are looked for.
-	dnsWeakBelow = 2
+	// dnsWeakBelow is how few services (carrier.ServiceOf) answer for a
+	// chain when more are looked for, while it runs: at most every
+	// dnsSearchEvery, each candidate at most once in dnsTriedFor, and
+	// until dnsEnough answer.
+	dnsWeakBelow   = 3
+	dnsEnough      = 6
+	dnsSearchEvery = 2 * time.Minute
+	dnsTriedFor    = time.Hour
 	// recordsKey is what the record types learned for a chain's
 	// resolvers are remembered under, before the chain's digest; at
 	// most maxRecordHints of them, those not in TXT, which is where a
-	// resolver starts anyway.
+	// resolver starts anyway. bansKey is what was found of the services'
+	// limits.
 	recordsKey     = "rt "
-	maxRecordHints = 8
+	maxRecordHints = 24
+	bansKey        = "br "
 )
 
 // builtDNS is the DNS carrier of a chain that was built.
@@ -104,6 +114,14 @@ type ResolverStatus struct {
 	Off      bool   `json:"off,omitempty"`
 	Sent     uint64 `json:"sent"`
 	Answered uint64 `json:"answered"`
+	// Service is the operator it belongs to: google, cloudflare, quad9,
+	// local (the network's own) or its address; its resolvers share one
+	// budget (Rate). Banned is that the service stopped answering while
+	// others answered, as a ban looks, and is left alone until
+	// BannedUntil (Unix seconds).
+	Service     string `json:"service,omitempty"`
+	Banned      bool   `json:"banned,omitempty"`
+	BannedUntil int64  `json:"banned_until,omitempty"`
 }
 
 // Resolvers returns the resolvers of the chains over DNS that are
@@ -129,6 +147,10 @@ func (e *Engine) Resolvers() []ResolverStatus {
 			r := ResolverStatus{
 				Chain: b.index, Address: st.Endpoint.String(), Record: st.Record, RTTMS: st.RTT.Milliseconds(),
 				Loss: st.Loss, Rate: st.Rate, Alive: st.Alive && !st.Off, Off: st.Off, Sent: st.Sent, Answered: st.Answered,
+				Service: st.Service, Banned: st.Banned,
+			}
+			if st.Banned {
+				r.BannedUntil = st.BannedUntil.Unix()
 			}
 			if total > 0 {
 				r.Share = float64(st.Sent) / float64(total)
@@ -183,51 +205,126 @@ func (e *Engine) keepDNS(ctx context.Context, s *session) {
 	}
 }
 
-// noteRecords remembers the record type each resolver that answered is
-// asked in, for the chains over DNS in auto of a session, whether their
-// links are still open or not.
+// noteRecords remembers, for the chains over DNS of a session, whether
+// their links are still open or not, what was found of their services'
+// limits, and, for those in auto, the record type each resolver that
+// answered is asked in.
 func (e *Engine) noteRecords(s *session) {
 	e.mu.Lock()
 	all := slices.Clone(e.dns)
 	e.mu.Unlock()
 	for _, b := range all {
-		if b.gen == s.gen && b.tunnel.Auto {
+		if b.gen != s.gen {
+			continue
+		}
+		e.rememberBans(b.profile, b.network, b.digest, b.dns.Bans())
+		if b.tunnel.Auto {
 			e.rememberRecords(b.profile, b.network, b.digest, b.dns.Records())
 		}
 	}
 }
 
+// recallBans returns what was found of the limits of the services of a
+// chain (by its digest) of a profile on a network, within
+// carrier.BanStale: by service, as carrier.BanNote.String writes it.
+func (e *Engine) recallBans(profile, network, digest string) map[string]string {
+	m := e.foundMemory()
+	if m == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, entry := range m.RecallFound(profile, network, bansKey+digest) {
+		service, note, ok := strings.Cut(entry, "=")
+		if !ok || service == "" {
+			continue
+		}
+		if n, err := carrier.ParseBanNote(note); err == nil && time.Since(n.At) <= carrier.BanStale {
+			out[service] = note
+		}
+	}
+	return out
+}
+
+// rememberBans notes what was found of the limits of the services of a
+// chain on a network, with what was before for others; what is older than
+// carrier.BanStale is forgotten.
+func (e *Engine) rememberBans(profile, network, digest string, bans map[string]string) {
+	m := e.foundMemory()
+	if m == nil || network == "" || len(bans) == 0 {
+		return
+	}
+	before := e.recallBans(profile, network, digest)
+	all := maps.Clone(before)
+	if all == nil {
+		all = map[string]string{}
+	}
+	for service, note := range bans {
+		if n, err := carrier.ParseBanNote(note); err == nil && time.Since(n.At) <= carrier.BanStale {
+			all[service] = note
+		}
+	}
+	if maps.Equal(all, before) {
+		return
+	}
+	var entries []string
+	for service, note := range all {
+		entries = append(entries, service+"="+note)
+	}
+	slices.Sort(entries)
+	if err := m.RememberFound(profile, network, bansKey+digest, entries); err != nil {
+		e.log.Debug("what was found of the services' limits could not be noted", "err", err)
+	}
+}
+
 // moreResolvers looks for more resolvers for each chain over DNS that is
-// connected and has too few that answer, and adds those it finds to the
-// chain as it runs. It is a search like the one made when a chain's own do
-// not reach its server, and shares its limits.
+// connected and has resolvers of too few services that answer (fewer than
+// dnsWeakBelow), and adds those it finds to the chain as it runs, until
+// dnsEnough services answer. It asks only services the chain does not
+// have answering or banned, a service at a time, each candidate at most
+// once in dnsTriedFor; and it is made at most every dnsSearchEvery.
 func (e *Engine) moreResolvers(ctx context.Context, s *session) {
 	if !s.settings.Discovery.Enabled {
 		return
 	}
+	system := carrier.SystemSet(e.systemResolvers())
 	for _, b := range e.activeDNS() {
 		stats := b.dns.Stats()
-		answering := 0
+		answering, banned := map[string]bool{}, map[string]bool{}
 		have := slices.Clone(s.settings.DNSTunnel.Off)
 		for _, st := range stats {
-			if st.Alive && !st.Off {
-				answering++
+			switch {
+			case st.Banned:
+				banned[st.Service] = true
+			case st.Alive && !st.Off:
+				answering[st.Service] = true
 			}
 			have = append(have, st.Endpoint.String())
 		}
-		if answering >= dnsWeakBelow {
+		if len(answering) >= dnsWeakBelow {
 			continue
 		}
-		if !e.searches.may(b.profile+"\x00"+b.network+"\x00"+b.digest, e.searchEvery) {
+		key := b.profile + "\x00" + b.network + "\x00" + b.digest
+		if !e.searches.may(key, dnsSearchEvery) {
 			continue
 		}
-		candidates, err := discover.Candidates(s.settings.Discovery.Lists, e.systemResolvers, have)
-		if err != nil || len(candidates) == 0 {
+		all, err := discover.Candidates(append([]string{discover.ListOwn}, s.settings.Discovery.Lists...), e.systemResolvers, have,
+			discover.Without(s.settings.DNSTunnel.Resolvers, s.settings.DNSTunnel.Off)...)
+		if err != nil {
 			continue
 		}
-		e.log.Info("few of the chain's resolvers answer: looking for more", "chain", b.index, "answering", answering)
+		candidates := e.dnsTried.candidates(key, all, answering, banned, system)
+		if len(candidates) == 0 {
+			continue
+		}
+		e.log.Info("resolvers of few services answer for the chain: looking for others", "chain", b.index, "answering", len(answering),
+			"banned", len(banned), "candidates", len(candidates))
 		sctx, cancel := context.WithTimeout(ctx, e.searchTimeout)
-		found := discover.Find(sctx, b.tunnel, candidates, discover.Options{Settle: searchSettle})
+		want := dnsEnough - len(answering)
+		found := discover.Find(sctx, b.tunnel, candidates, discover.Options{
+			Want: want, System: system, Settle: searchSettle,
+			Tried: func(c carrier.Endpoint) { e.dnsTried.note(key, c) },
+		})
+		found = discover.TopServices(found, want, system)
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -241,7 +338,8 @@ func (e *Engine) moreResolvers(ctx context.Context, s *session) {
 		if err != nil {
 			continue
 		}
-		e.log.Info("found more resolvers that carry the tunnel; they are asked too", "chain", b.index, "added", len(added))
+		e.log.Info("found resolvers of more services that carry the tunnel; they are asked too", "chain", b.index, "added", len(added),
+			"services", discover.Services(found, system))
 		if m := e.foundMemory(); m != nil {
 			all := discover.Merge(discover.Strings(found), m.RecallFound(b.profile, b.network, b.digest))
 			if err := m.RememberFound(b.profile, b.network, b.digest, all); err != nil {
@@ -252,6 +350,56 @@ func (e *Engine) moreResolvers(ctx context.Context, s *session) {
 			e.rememberRecords(b.profile, b.network, b.digest, hints)
 		}
 	}
+}
+
+// triedResolvers keeps when each candidate was last asked by a search for
+// more resolvers, by chain: one is not asked again within dnsTriedFor.
+type triedResolvers struct {
+	mu sync.Mutex
+	at map[string]map[carrier.Endpoint]time.Time
+}
+
+// candidates returns, of all, those a search for more resolvers of the
+// chain key asks: none of a service that answers for it or is banned, and
+// none it asked within dnsTriedFor.
+func (t *triedResolvers) candidates(key string, all []carrier.Endpoint, answering, banned map[string]bool, system func(netip.Addr) bool) []carrier.Endpoint {
+	var out []carrier.Endpoint
+	for _, c := range all {
+		svc := carrier.ServiceOf(c, system)
+		if !answering[svc] && !banned[svc] && !t.recently(key, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// recently reports whether c was asked for key within dnsTriedFor.
+func (t *triedResolvers) recently(key string, c carrier.Endpoint) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	at, ok := t.at[key][c]
+	return ok && time.Since(at) < dnsTriedFor
+}
+
+// note notes that c was asked for key now.
+func (t *triedResolvers) note(key string, c carrier.Endpoint) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.at == nil {
+		t.at = map[string]map[carrier.Endpoint]time.Time{}
+	}
+	m := t.at[key]
+	if m == nil {
+		m = map[carrier.Endpoint]time.Time{}
+		t.at[key] = m
+	}
+	now := time.Now()
+	for e, at := range m {
+		if now.Sub(at) >= dnsTriedFor {
+			delete(m, e)
+		}
+	}
+	m[c] = now
 }
 
 // recallRecords returns the record types learned for the resolvers of a

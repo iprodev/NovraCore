@@ -60,6 +60,7 @@ func TestTheEngineFindsResolvers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +193,7 @@ func TestASearchThatFindsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 	settings := config.DefaultSettings()
 	settings.SOCKS5.Listen = "127.0.0.1:0"
 	settings.Discovery.Lists = []string{"system"}

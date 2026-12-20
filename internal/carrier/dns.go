@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,11 @@ type dnsOptions struct {
 	// lets the carrier choose: by resolver as written, "txt", "aaaa" or
 	// "a" (what was found for them on this network before).
 	Records map[string]string `json:"records"`
+	// Bans are what was found of the services' limits on this network
+	// before: by service (ServiceOf), the rate it banned the device at
+	// and when, as BanNote.String writes it; a service is held under
+	// half of it, for BanStale.
+	Bans map[string]string `json:"bans"`
 	// Fragment, Pins, CA and ECH are read by TLSOptions.
 	Fragment json.RawMessage   `json:"fragment"`
 	Pins     []string          `json:"pins"`
@@ -140,6 +146,12 @@ type DNS struct {
 	// learned is the record type each resolver answered in, in links
 	// that were closed.
 	learned map[string]string
+	// services are the services of every link it opens: their budgets
+	// and bans are the carrier's, not one link's.
+	services *serviceSet
+	// system, if set, returns the resolvers of the network the device is
+	// on: one service (ServiceOf).
+	system func() []string
 }
 
 func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -188,6 +200,17 @@ func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.Ra
 	if opts.TimeoutMS > 0 {
 		d.cfg.timeout = time.Duration(opts.TimeoutMS) * time.Millisecond
 	}
+	for service, note := range opts.Bans {
+		n, err := ParseBanNote(note)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bans: %s: %v", transport.ErrBadOptions, service, err)
+		}
+		if d.cfg.bans == nil {
+			d.cfg.bans = map[string]BanNote{}
+		}
+		d.cfg.bans[service] = n
+	}
+	d.system = env.System
 	if env.Logger != nil {
 		d.cfg.log = env.Logger.With("component", "carrier")
 	}
@@ -225,7 +248,15 @@ func (d *DNS) Close() error                       { return nil }
 func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	p := newPool(d.resolvers, d.cfg)
+	cfg := d.cfg
+	if d.system != nil {
+		cfg.system = SystemSet(d.system())
+	}
+	if d.services == nil {
+		d.services = newServiceSet(cfg.bans)
+	}
+	cfg.services = d.services
+	p := newPool(d.resolvers, cfg)
 	p.setOff(d.off)
 	if d.pools == nil {
 		d.pools = map[*pool]bool{}
@@ -340,6 +371,44 @@ func learnedOf(stats []ResolverStats) map[string]string {
 			out[st.Endpoint.String()] = st.Record
 		}
 	}
+	return out
+}
+
+// Bans returns what was found of the services' limits, by the links it
+// opened and given with the bans option: by service, the rate each banned
+// the device at and when, as BanNote.String writes it.
+func (d *DNS) Bans() map[string]string {
+	d.mu.Lock()
+	set := d.services
+	all := maps.Clone(d.cfg.bans)
+	d.mu.Unlock()
+	now := time.Now()
+	if set != nil {
+		all = set.bans(now)
+	}
+	out := map[string]string{}
+	for service, n := range all {
+		if n.Rate > 0 && now.Sub(n.At) <= BanStale {
+			out[service] = n.String()
+		}
+	}
+	return out
+}
+
+// Services reports the services of the links it opened.
+func (d *DNS) Services() []ServiceStats {
+	d.mu.Lock()
+	set := d.services
+	d.mu.Unlock()
+	if set == nil {
+		return nil
+	}
+	now := time.Now()
+	var out []ServiceStats
+	for _, svc := range set.all() {
+		out = append(out, svc.stats(now))
+	}
+	slices.SortFunc(out, func(a, b ServiceStats) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 

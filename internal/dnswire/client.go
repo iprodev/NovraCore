@@ -134,6 +134,19 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 			rc.ChooseRecords([]uint16{uint16(cfg.Record)}, valid)
 		}
 	}
+	if pr, ok := link.(transport.Prober); ok {
+		pr.SetProber(c.strayPoll)
+	}
+	if ct, ok := link.(transport.CarryTeller); ok {
+		ct.TellCarried(func(resp []byte) bool {
+			payload, _, _, err := parseAnswer(resp, cfg.Zone)
+			if err != nil {
+				return false
+			}
+			packets, err := cfg.Profile.ParseDownstream(payload)
+			return err == nil && len(packets) > 0
+		})
+	}
 	c.wg.Add(2)
 	go c.sendLoop()
 	go c.recvLoop()
@@ -345,6 +358,18 @@ func (c *ClientConn) send(packets [][]byte) error {
 	}
 	_, err = c.link.WriteTo(msg, transport.PeerAddr{})
 	return err
+}
+
+// strayPoll is a poll in records of type rec under a client ID of no
+// session: what a link asks a resolver to tell whether it carries the
+// type, touching no session.
+func (c *ClientConn) strayPoll(rec uint16) ([]byte, error) {
+	payload := c.cfg.Profile.AppendUpstream(nil, NewClientID(), nil)
+	name, err := c.shape.encode(payload, c.cfg.Zone)
+	if err != nil {
+		return nil, err
+	}
+	return buildQuery(name, Record(rec))
 }
 
 // repack is the payload of the query being made, under the ID now.

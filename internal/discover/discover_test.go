@@ -272,3 +272,78 @@ func TestFindSettles(t *testing.T) {
 		t.Errorf("hints %v", h)
 	}
 }
+
+// tunnelServerUDPAndTCP is tunnelServer answering over UDP and TCP on one
+// port: one service.
+func tunnelServerUDPAndTCP(t *testing.T) (udp, tcp string) {
+	t.Helper()
+	for i := 0; ; i++ {
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp", conn.LocalAddr().String())
+		if err != nil {
+			conn.Close()
+			if i < 10 {
+				continue
+			}
+			t.Fatal(err)
+		}
+		z, _ := dnswire.ParseZone(zone)
+		srv, err := dnswire.NewServer(conn, dnswire.ServerConfig{Zone: z, Profile: dnswire.Native, ResponseDelay: 50 * time.Millisecond, Listener: ln})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { srv.Serve(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		return conn.LocalAddr().String(), "tcp://" + conn.LocalAddr().String()
+	}
+}
+
+// TestFindCountsServices: a search wants services, not addresses: the UDP
+// and TCP of one resolver are one service, and do not end a search that
+// wants two.
+func TestFindCountsServices(t *testing.T) {
+	aUDP, aTCP := tunnelServerUDPAndTCP(t)
+	b := tunnelServer(t)
+	tun, _ := profileOver(t, aUDP)
+	var candidates []carrier.Endpoint
+	for _, r := range []string{aUDP, aTCP, b} {
+		e, err := carrier.ParseResolver(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates = append(candidates, e)
+	}
+	found := Find(context.Background(), tun, candidates, Options{Want: 2, Timeout: time.Second})
+	if n := Services(found, nil); n != 2 || len(found) < 2 {
+		t.Fatalf("found %v: %d services, want 2", Strings(found), n)
+	}
+	one := Find(context.Background(), tun, candidates, Options{Want: 2, PerService: 1, Timeout: time.Second})
+	if len(one) != 2 || Services(one, nil) != 2 {
+		t.Errorf("one of a service: found %v", Strings(one))
+	}
+	if top := TopServices(found, 1, nil); Services(top, nil) != 1 || len(top) == 0 || top[0].RTT != found[0].RTT {
+		t.Errorf("the fastest service of %v: %v", Strings(found), Strings(top))
+	}
+}
+
+// TestInterleave: candidates are asked a service at a time, in turn.
+func TestInterleave(t *testing.T) {
+	var in []carrier.Endpoint
+	for _, r := range []string{"8.8.8.8", "8.8.4.4", "1.1.1.1", "tcp://8.8.8.8", "203.0.113.5", "tcp://1.0.0.1"} {
+		e, _ := carrier.ParseResolver(r)
+		in = append(in, e)
+	}
+	var got []string
+	for _, e := range Interleave(in, nil) {
+		got = append(got, e.String())
+	}
+	want := []string{"8.8.8.8:53", "1.1.1.1:53", "203.0.113.5:53", "8.8.4.4:53", "tcp://1.0.0.1:53", "tcp://8.8.8.8:53"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("interleaved %v, want %v", got, want)
+	}
+}

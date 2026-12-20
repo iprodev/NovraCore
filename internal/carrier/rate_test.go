@@ -11,59 +11,6 @@ import (
 	"time"
 )
 
-// TestFoundRate drives the rate a resolver is found to take, window by
-// window, against a resolver that drops what it is sent past capacity
-// queries a second, and a little more at random besides.
-func TestFoundRate(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		capacity, offered  float64
-		background         float64 // share lost whatever the rate
-		wantLow, wantHigh  float64
-		wantFromStartAbove bool
-	}{
-		{name: "a resolver that limits", capacity: 40, offered: 300, wantLow: 20, wantHigh: 80},
-		{name: "one that limits, on a lossy network", capacity: 40, offered: 300, background: 0.2, wantLow: 15, wantHigh: 90},
-		{name: "one that does not", capacity: 1e9, offered: 300, wantLow: 290, wantHigh: maxRate},
-		{name: "one that takes little", capacity: 8, offered: 300, wantLow: 4, wantHigh: 20},
-		{name: "a lossy network and no limit", capacity: 1e9, offered: 300, background: 0.3, wantLow: 200, wantHigh: maxRate},
-		{name: "little asked of it", capacity: 1e9, offered: 10, wantLow: startRate, wantHigh: startRate},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &resolver{limit: startRate}
-			w := rateEvery.Seconds()
-			var lows, highs float64 = maxRate, 0
-			for i := 0; i < 60; i++ {
-				offered := tc.offered * w
-				allowed := min(offered, r.limit*w)
-				lost := max(0, allowed-tc.capacity*w) + tc.background*min(allowed, tc.capacity*w)
-				r.mu.Lock()
-				r.winSent, r.winLost, r.winLimited = int(allowed), int(lost), int(offered-allowed)
-				r.mu.Unlock()
-				r.adjust()
-				if i >= 40 {
-					lows, highs = min(lows, r.limit), max(highs, r.limit)
-				}
-			}
-			if lows < tc.wantLow || highs > tc.wantHigh {
-				t.Errorf("rate went between %.0f and %.0f a second, want within %.0f to %.0f", lows, highs, tc.wantLow, tc.wantHigh)
-			}
-		})
-	}
-
-	// Never below minRate, however much is lost.
-	r := &resolver{limit: startRate}
-	for i := 0; i < 50; i++ {
-		r.mu.Lock()
-		r.winSent, r.winLost = int(r.limit*rateEvery.Seconds()), int(r.limit*rateEvery.Seconds())
-		r.mu.Unlock()
-		r.adjust()
-	}
-	if r.limit < minRate {
-		t.Errorf("rate fell to %v", r.limit)
-	}
-}
-
 // TestUDPAsksAgainOverTCPWhenCutShort: an answer cut short over UDP is
 // asked again over TCP of the same resolver.
 func TestUDPAsksAgainOverTCPWhenCutShort(t *testing.T) {

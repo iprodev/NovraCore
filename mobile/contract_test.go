@@ -345,8 +345,8 @@ func TestWhatTheAppReads(t *testing.T) {
 		t.Fatalf("engine.resolvers listed %v", listed.Resolvers)
 	}
 	for i, fixed := range []map[string]any{
-		{"address": "192.0.2.53:53", "record": "txt", "rtt_ms": 12, "loss": 0.02, "share": 0.8, "rate": 75, "alive": true, "sent": 40, "answered": 39},
-		{"address": "192.0.2.54:53", "record": "aaaa", "rtt_ms": 0, "loss": 0.6, "share": 0.2, "rate": 50, "alive": false, "sent": 10, "answered": 0},
+		{"address": "192.0.2.53:53", "record": "txt", "rtt_ms": 12, "loss": 0.02, "share": 0.8, "rate": 8, "alive": true, "sent": 40, "answered": 39, "service": "192.0.2.53"},
+		{"address": "192.0.2.54:53", "record": "aaaa", "rtt_ms": 0, "loss": 0.6, "share": 0.2, "rate": 8, "alive": false, "sent": 10, "answered": 0, "service": "192.0.2.54"},
 	} {
 		for key, value := range fixed {
 			if _, ok := listed.Resolvers[i][key]; !ok && key != "rate" {
@@ -416,6 +416,13 @@ func steady(t *testing.T, text string) any {
 	walk = func(v any) {
 		switch v := v.(type) {
 		case map[string]any:
+			if _, found := v["resolver"]; found {
+				if _, ok := v["service"]; ok {
+					// A resolver found by a search, here at a port of
+					// its own, is a service by that address and port.
+					v["service"] = "192.0.2.53"
+				}
+			}
 			for key, value := range v {
 				if to, ok := fixed[key]; ok && !(key == "network" && (value == "tcp" || value == "udp")) {
 					// A routing decision's network is TCP or UDP, which

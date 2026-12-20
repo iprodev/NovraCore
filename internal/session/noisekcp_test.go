@@ -60,7 +60,8 @@ func newClient(t *testing.T, addr string, options map[string]any) transport.Tunn
 	env := transport.Env{}
 	opts := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 
-	c, err := carrier.DNSSpec.New(ctx, env, nil, opts(map[string]any{"resolvers": []string{addr}}))
+	// A rate the test need not wait on: the session is what is tested.
+	c, err := carrier.DNSSpec.New(ctx, env, nil, opts(map[string]any{"resolvers": []string{addr}, "rate_limit": 500}))
 	if err != nil {
 		t.Fatal(err)
 	}

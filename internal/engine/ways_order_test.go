@@ -145,7 +145,7 @@ func TestAnAddressThatRests(t *testing.T) {
 // lost young lately; and to tell a
 // stopped way from a stalling line, the way made beside silent ones is of a
 // kind none of them is, held first, then not tried; then their kinds at
-// other addresses; and last the chosen chain again.
+// other addresses; and last the chosen chain again, unless it is over DNS.
 func TestMovingAndTrying(t *testing.T) {
 	b := newOrderBench(t,
 		steadyChain(t, "tls", "57.128.222.30:443", nil),                          // 0 chosen, stopped
@@ -164,5 +164,11 @@ func TestMovingAndTrying(t *testing.T) {
 	silent := []string{"57.128.222.30 tls"}
 	if got := b.e.trialOrder(b.net, b.chains, 0, silent, b.now); !slices.Equal(got, []int{2, 1, 4, 0}) {
 		t.Errorf("tried beside the silent ways, in order: %v", got)
+	}
+	// On DNS, the ways not over DNS, but not the DNS chain again: its
+	// pool tells a stalled line from resolvers that stop, and a second
+	// link would ask the same services.
+	if got := b.e.trialOrder(b.net, b.chains, 3, nil, b.now); slices.Contains(got, 3) || len(got) == 0 {
+		t.Errorf("tried beside a silent way over DNS, in order: %v", got)
 	}
 }

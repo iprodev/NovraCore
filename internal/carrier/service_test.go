@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package carrier
+
+import (
+	"context"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestServicesOf: a service is the operator, not the address: Google's
+// addresses and names are Google in every form, as are Cloudflare's and
+// Quad9's; the network's own resolvers and those at private addresses are
+// one service; any other is one of its own, by its address.
+func TestServicesOf(t *testing.T) {
+	system := SystemSet([]string{"217.218.127.127:53"})
+	for resolver, want := range map[string]string{
+		"8.8.8.8":                  "google",
+		"tcp://8.8.4.4":            "google",
+		"tls://dns.google#8.8.8.8": "google",
+		"https://dns.google/dns-query#142.250.185.14": "google",
+		"[2001:4860:4860::8888]:53":                   "google",
+		"1.1.1.1":                                     "cloudflare",
+		"tcp://1.0.0.1":                               "cloudflare",
+		"https://cloudflare-dns.com/dns-query#104.16.248.249": "cloudflare",
+		"9.9.9.9":                     "quad9",
+		"149.112.112.112":             "quad9",
+		"tls://dns.quad9.net#9.9.9.9": "quad9",
+		"192.168.1.1":                 LocalService,
+		"10.0.0.1":                    LocalService,
+		"100.64.0.1":                  LocalService,
+		"tcp://192.168.1.1":           LocalService,
+		"217.218.127.127":             LocalService,
+		"203.0.113.5":                 "203.0.113.5",
+		"tcp://203.0.113.5":           "203.0.113.5",
+		"https://dns.example/dns-query#203.0.113.5": "203.0.113.5",
+		"127.0.0.1:5353":       "127.0.0.1:5353",
+		"tcp://127.0.0.1:5353": "127.0.0.1:5353",
+	} {
+		e, err := ParseResolver(resolver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ServiceOf(e, system); got != want {
+			t.Errorf("%s: service %q, want %q", resolver, got, want)
+		}
+	}
+	e, _ := ParseResolver("217.218.127.127")
+	if got := ServiceOf(e, nil); got != "217.218.127.127" {
+		t.Errorf("an operator's resolver, the system not told: %q", got)
+	}
+}
+
+// TestOneBudgetForAService: a resolver's UDP and TCP are one service, and
+// share its budget.
+func TestOneBudgetForAService(t *testing.T) {
+	udp := newFakeResolver(t, 0)
+	ln, err := net.Listen("tcp", udp.conn.LocalAddr().String())
+	if err != nil {
+		t.Skip("the port is taken over TCP:", err)
+	}
+	defer ln.Close()
+	var overTCP atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				for {
+					var size [2]byte
+					if _, err := ioReadFull(c, size[:]); err != nil {
+						return
+					}
+					msg := make([]byte, int(size[0])<<8|int(size[1]))
+					if _, err := ioReadFull(c, msg); err != nil {
+						return
+					}
+					overTCP.Add(1)
+					resp := answer(msg, 0)
+					c.Write(append([]byte{byte(len(resp) >> 8), byte(len(resp))}, resp...))
+				}
+			}()
+		}
+	}()
+	tcp := Endpoint{Scheme: SchemeTCP, Addr: udp.addr().Addr}
+	p := newPool([]Endpoint{udp.addr(), tcp}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, log: discardLogger()})
+	defer p.Close()
+	if n := len(p.Services()); n != 1 {
+		t.Fatalf("%d services", n)
+	}
+	var msgs [][]byte
+	for i := 0; i < 100; i++ {
+		msg, _ := query(t)
+		msgs = append(msgs, msg)
+	}
+	go func() {
+		for _, msg := range msgs {
+			if _, err := p.WriteTo(msg, nil); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(time.Second)
+	if got := udp.seen.Load() + overTCP.Load(); got < startRate/2+startRate-3 || got > startRate/2+startRate+2 {
+		t.Errorf("UDP and TCP of one service were sent %d queries in a second, want its budget of %d, and half of it at once",
+			got, startRate)
+	}
+}
+
+// TestTheBudgetGrowsOnlyWhenItHoldsBack: a service starts at startRate,
+// grows by growBy each growEvery in which it held queries back, and only
+// then, up to maxRate, or to half the rate it was banned at here; none
+// grows while another of the pool's is banned.
+func TestTheBudgetGrowsOnlyWhenItHoldsBack(t *testing.T) {
+	t0 := time.Now()
+	s := newService("x")
+	spend := func(at time.Time, n int) {
+		for i := 0; i < n; i++ {
+			s.allow(at, 0)
+		}
+	}
+	s.grow(t0, false, growEvery)
+	spend(t0, startRate/2) // all of it, nothing held back
+	s.grow(t0.Add(growEvery), false, growEvery)
+	if s.limit != startRate {
+		t.Fatalf("grew to %v without holding anything back", s.limit)
+	}
+	at := t0.Add(growEvery)
+	for i := 1; i <= 12; i++ {
+		spend(at, 100)
+		at = at.Add(growEvery)
+		s.grow(at, false, growEvery)
+	}
+	if s.limit != maxRate {
+		t.Errorf("after 12 windows held back: %v a second, want %v", s.limit, maxRate)
+	}
+
+	held := newService("y")
+	held.grow(t0, false, growEvery)
+	held.allow(t0, 0)
+	for i := 0; i < 100; i++ {
+		held.allow(t0, 0)
+	}
+	held.grow(t0.Add(growEvery), true, growEvery)
+	if held.limit != startRate {
+		t.Errorf("grew to %v while another service was banned", held.limit)
+	}
+
+	banned := newService("z")
+	banned.remember(14, t0.Add(-time.Hour), t0)
+	if banned.limit != 7 {
+		t.Errorf("banned at 14 a second here an hour ago: starts at %v, want 7", banned.limit)
+	}
+	banned.grow(t0, false, growEvery)
+	at = t0
+	for i := 0; i < 10; i++ {
+		for j := 0; j < 100; j++ {
+			banned.allow(at, 0)
+		}
+		at = at.Add(growEvery)
+		banned.grow(at, false, growEvery)
+	}
+	if banned.limit != 7 {
+		t.Errorf("grew to %v, past half the rate it was banned at", banned.limit)
+	}
+	old := newService("w")
+	old.remember(4, t0.Add(-BanStale-time.Hour), t0)
+	if old.limit != startRate || old.ceiling != 0 {
+		t.Errorf("a ban older than %v still holds it at %v", BanStale, old.limit)
+	}
+}
+
+// TestAQuietServiceIsNotBanned: a service is banned only when it has
+// answered nothing for banSilence and banAfter queries in a row went
+// unanswered: one asked little is not, however long its silence.
+func TestAQuietServiceIsNotBanned(t *testing.T) {
+	t0 := time.Now()
+	s := newService("x")
+	s.answered(t0, 10*time.Millisecond)
+	at := t0
+	for i := 0; i < banAfter-1; i++ {
+		at = at.Add(10 * time.Second)
+		s.sent(at)
+		s.missed(at, at.Add(time.Second), leaves)
+	}
+	if _, ok := s.mayBan(at.Add(time.Minute), banSilence); ok {
+		t.Fatalf("banned after %d unanswered over %v", banAfter-1, at.Add(time.Minute).Sub(t0))
+	}
+	s.sent(at)
+	s.missed(at, at.Add(time.Second), leaves)
+	if _, ok := s.mayBan(at.Add(time.Second), banSilence); !ok {
+		t.Errorf("not banned after %d unanswered in a row and %v of silence", banAfter, at.Sub(t0))
+	}
+
+	// Many unanswered, but in less than banSilence: not yet.
+	q := newService("q")
+	q.answered(t0, 10*time.Millisecond)
+	for i := 0; i < 20; i++ {
+		at := t0.Add(time.Duration(i) * 100 * time.Millisecond)
+		q.sent(at)
+		q.missed(at, at.Add(500*time.Millisecond), leaves)
+	}
+	if _, ok := q.mayBan(t0.Add(3*time.Second), banSilence); ok {
+		t.Error("banned after 3 s of silence")
+	}
+}
+
+// banningResolver answers queries, as a public resolver does, unless it
+// is silent; it bans a sender that asks it more than banAbove queries in a
+// second, for banFor after the last of them.
+type banningResolver struct {
+	conn     *net.UDPConn
+	banAbove int
+	banFor   time.Duration
+	silent   atomic.Bool
+
+	mu         sync.Mutex
+	recent     []time.Time
+	bannedTill time.Time
+	bans       int
+	answered   int
+}
+
+func newBanningResolver(t *testing.T, banAbove int, banFor time.Duration) *banningResolver {
+	t.Helper()
+	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &banningResolver{conn: c, banAbove: banAbove, banFor: banFor}
+	t.Cleanup(func() { c.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := c.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if r.silent.Load() {
+				continue
+			}
+			now := time.Now()
+			r.mu.Lock()
+			kept := r.recent[:0]
+			for _, at := range r.recent {
+				if now.Sub(at) < time.Second {
+					kept = append(kept, at)
+				}
+			}
+			r.recent = append(kept, now)
+			if r.banAbove > 0 && len(r.recent) > r.banAbove {
+				if !now.Before(r.bannedTill) {
+					r.bans++
+				}
+				r.bannedTill = now.Add(r.banFor)
+			}
+			banned := now.Before(r.bannedTill)
+			if !banned {
+				r.answered++
+			}
+			r.mu.Unlock()
+			if banned {
+				continue
+			}
+			if resp := answer(buf[:n], 0); resp != nil {
+				c.WriteTo(resp, from)
+			}
+		}
+	}()
+	return r
+}
+
+func (r *banningResolver) addr() Endpoint {
+	return Endpoint{Scheme: SchemeUDP, Addr: r.conn.LocalAddr().(*net.UDPAddr).AddrPort()}
+}
+
+func (r *banningResolver) counts() (bans, answered int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bans, r.answered
+}
+
+// TestABanIsNotEarnedAgain: a service that bans the device for asking too
+// much is left alone, its share not handed to the others, asked once when
+// its leave is over, and from then on held under half the rate it was
+// banned at: it does not ban the device again. The other service is not
+// banned, and answers throughout.
+func TestABanIsNotEarnedAgain(t *testing.T) {
+	steady := newBanningResolver(t, 0, 0)
+	strict := newBanningResolver(t, 12, 2*time.Second)
+	p := newPool([]Endpoint{steady.addr(), strict.addr()}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, log: discardLogger()})
+	p.banSilence = time.Second
+	p.leaves = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
+	p.growEvery = 200 * time.Millisecond
+	p.minBackoff, p.maxBackoff = 300*time.Millisecond, 600*time.Millisecond
+	// Each asked often enough, whatever its score, to be seen asked once
+	// back: what is looked at is the ban.
+	p.explore = 4
+	defer p.Close()
+
+	var answers atomic.Int64
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, err := p.ReadFrom(buf); err != nil {
+				return
+			}
+			answers.Add(1)
+		}
+	}()
+	service := func(e Endpoint) ServiceStats {
+		for _, s := range p.Services() {
+			if s.Name == ServiceOf(e, nil) {
+				return s
+			}
+		}
+		return ServiceStats{}
+	}
+	var steadyRateWhileBanned float64
+	sawBan := false
+	start := time.Now()
+	for time.Since(start) < 14*time.Second {
+		msg, _ := query(t)
+		p.WriteTo(msg, nil)
+		time.Sleep(25 * time.Millisecond) // 40 a second offered
+		if s := service(strict.addr()); s.Banned {
+			if !sawBan {
+				steadyRateWhileBanned = service(steady.addr()).Rate
+			}
+			sawBan = true
+			if r := service(steady.addr()).Rate; r > steadyRateWhileBanned {
+				t.Fatalf("the other service grew from %.1f to %.1f a second while one was banned", steadyRateWhileBanned, r)
+			}
+		}
+	}
+	bans, answered := strict.counts()
+	if !sawBan {
+		t.Fatalf("the service that bans was never left alone (it banned the device %d times)", bans)
+	}
+	if bans != 1 {
+		t.Errorf("the device was banned %d times; once, then never again", bans)
+	}
+	s := service(strict.addr())
+	if s.Banned || s.BanRate <= 0 || s.Rate > s.BanRate/2+0.01 {
+		t.Errorf("at the end: %+v; want back, under half the rate it was banned at", s)
+	}
+	before := answered
+	time.Sleep(500 * time.Millisecond)
+	for i := 0; i < 40; i++ {
+		msg, _ := query(t)
+		p.WriteTo(msg, nil)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, after := strict.counts(); after <= before {
+		t.Error("the service that banned is not asked again once back")
+	}
+	if st := service(steady.addr()); st.Banned || st.BanRate != 0 {
+		t.Errorf("the other service: %+v", st)
+	}
+	if answers.Load() == 0 {
+		t.Error("no answers")
+	}
+}
+
+// TestNoBanWhenAllAreSilent: when every service goes silent at once, it is
+// the line: none is banned, no resolver set aside, and when they answer
+// again they are all used as before.
+func TestNoBanWhenAllAreSilent(t *testing.T) {
+	a, b, c := newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0)
+	p := newPool([]Endpoint{a.addr(), b.addr(), c.addr()}, poolConfig{fanout: 1, timeout: 5 * time.Second, rate: 1000, log: discardLogger()})
+	p.banSilence = 2 * time.Second
+	defer p.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		buf := make([]byte, 4096)
+		for ctx.Err() == nil {
+			p.SetReadDeadline(time.Now().Add(time.Second))
+			p.ReadFrom(buf)
+		}
+	}()
+	ask := func(d time.Duration) {
+		for end := time.Now().Add(d); time.Now().Before(end); {
+			msg, _ := query(t)
+			p.WriteTo(msg, nil)
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	ask(time.Second)
+	for _, r := range []*banningResolver{a, b, c} {
+		r.silent.Store(true)
+	}
+	ask(10 * time.Second)
+	for _, r := range []*banningResolver{a, b, c} {
+		r.silent.Store(false)
+	}
+	ask(6 * time.Second) // what was sent in the silence times out
+	for _, st := range p.Stats() {
+		if !st.Alive || st.Banned {
+			t.Errorf("%s after the line came back: alive %v, banned %v", st.Endpoint, st.Alive, st.Banned)
+		}
+	}
+	for _, r := range p.list() {
+		r.mu.Lock()
+		failures := r.failures
+		r.mu.Unlock()
+		if failures > 0 {
+			t.Errorf("%s: %d failures counted for the silence of the line", r.endpoint, failures)
+		}
+	}
+}
+
+// TestRememberedBans: the rate a service was banned at is told by the
+// pool, for the network to be remembered, and a pool told it holds the
+// service under half of it.
+func TestRememberedBans(t *testing.T) {
+	r := newFakeResolver(t, 0)
+	name := ServiceOf(r.addr(), nil)
+	p := newPool([]Endpoint{r.addr()}, poolConfig{fanout: 1, timeout: time.Second, log: discardLogger(),
+		bans: map[string]BanNote{name: {Rate: 10, At: time.Now().Add(-time.Hour)}}})
+	defer p.Close()
+	if s := p.Services()[0]; s.Rate != 5 || s.BanRate != 10 {
+		t.Errorf("told it was banned at 10 a second: %+v", s)
+	}
+}
+
+// TestPoolTriesTCPWhenUDPIsLossy: of one service's resolvers, UDP losing a
+// third of its queries and TCP losing none, TCP is asked most.
+func TestPoolTriesTCPWhenUDPIsLossy(t *testing.T) {
+	// UDP, without its losses, would be the faster.
+	udp := newFakeResolver(t, 10*time.Millisecond)
+	udp.dropEvery.Store(3)
+	tcp := newStreamResolver(t, nil, 15*time.Millisecond)
+	p := testPool([]Endpoint{udp.addr(), tcp.endpoint(SchemeTCP, "")}, 1)
+	p.explore = 4 // both known early
+	defer p.Close()
+	for i := 0; i < 150; i++ {
+		roundTrip(t, p)
+	}
+	u, c := statsOf(p, udp.addr()), statsOf(p, tcp.endpoint(SchemeTCP, ""))
+	if c.Sent <= 2*u.Sent {
+		t.Errorf("TCP was sent %d queries, lossy UDP %d: TCP should be well ahead", c.Sent, u.Sent)
+	}
+}
+
+// ioReadFull reads exactly len(b) bytes.
+func ioReadFull(c net.Conn, b []byte) (int, error) {
+	n := 0
+	for n < len(b) {
+		m, err := c.Read(b[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// TestOneBudgetForTheLinksOfACarrier: two links a carrier opens at once
+// (a way made again beside the one in use) ask a service as one sender,
+// out of one budget, and know of its bans alike.
+func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
+	r := newFakeResolver(t, 0)
+	d, err := NewDNS([]string{r.addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := d.OpenLink(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := d.OpenLink(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	var msgs [][]byte
+	for i := 0; i < 60; i++ {
+		msg, _ := query(t)
+		msgs = append(msgs, msg)
+	}
+	for i, link := range []net.PacketConn{a, b} {
+		go func() {
+			for _, msg := range msgs[i*30 : (i+1)*30] {
+				if _, err := link.WriteTo(msg, nil); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(time.Second)
+	if got := r.seen.Load(); got < startRate/2+startRate-3 || got > startRate/2+startRate+2 {
+		t.Errorf("two links asked one service %d times in a second, want its one budget of %d", got, startRate)
+	}
+	svc := a.(*pool).list()[0].svc
+	if b.(*pool).list()[0].svc != svc {
+		t.Fatal("the links have services of their own")
+	}
+	svc.mu.Lock()
+	svc.banRate, svc.bannedAt = 12, time.Now()
+	svc.mu.Unlock()
+	if got := d.Bans()[ServiceOf(r.addr(), nil)]; !strings.HasPrefix(got, "12.0@") {
+		t.Errorf("the carrier tells of the ban as %q", got)
+	}
+}

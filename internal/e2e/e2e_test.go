@@ -135,7 +135,11 @@ func (directDialer) DialStream(ctx context.Context, dst transport.Address) (net.
 func TestEndToEnd(t *testing.T) {
 	body := make([]byte, 256<<10)
 	rand.NewChaCha8([32]byte{3, 4}).Read(body)
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/small" {
+			w.Write(body[:smallBody])
+			return
+		}
 		w.Write(body)
 	}))
 	defer origin.Close()
@@ -176,6 +180,9 @@ func TestEndToEnd(t *testing.T) {
 		// Short, irregular query names; the server is not told.
 		{"native relay in stealth", server.ModeRelay, "relay", lossyUDP, nil, map[string]any{"stealth": true}},
 		{"pipe to socks5 in stealth", server.ModePipe, "socks5", overTCP, nil, map[string]any{"stealth": true}},
+		// Each service at the budget of its own (8 queries a second at
+		// first): less is fetched, in the time a test has.
+		{"native relay at the services' own budget", server.ModeRelay, "relay", lossyUDP, map[string]any{}, nil},
 		// Answers as IPv6 addresses instead of text.
 		{"native relay, answers in AAAA", server.ModeRelay, "relay", lossyUDP, nil, map[string]any{"record": "aaaa"}},
 		{"pipe to socks5, AAAA and stealth", server.ModePipe, "socks5", overTCP, nil,
@@ -214,6 +221,8 @@ func TestEndToEnd(t *testing.T) {
 			}
 			if tc.carrier != nil {
 				p.Chains[0].Carrier = withOptions(t, p.Chains[0].Carrier, tc.carrier)
+			} else {
+				p = atTestRate(t, p)
 			}
 			if tc.wire != nil {
 				wire := withOptions(t, *p.Chains[0].Wire, tc.wire)
@@ -237,9 +246,14 @@ func TestEndToEnd(t *testing.T) {
 			proxy := startSOCKS5WithDialer(t, ctx, dialer)
 
 			start := time.Now()
-			got := fetchThroughSOCKS5(t, ctx, proxy, origin.URL)
-			if sha256.Sum256(got) != sha256.Sum256(body) {
-				t.Fatalf("body differs: got %d bytes, want %d", len(got), len(body))
+			url, want := origin.URL, body
+			ownBudget := tc.carrier != nil && len(tc.carrier) == 0
+			if ownBudget {
+				url, want = origin.URL+"/small", body[:smallBody]
+			}
+			got := fetchThroughSOCKS5(t, ctx, proxy, url)
+			if sha256.Sum256(got) != sha256.Sum256(want) {
+				t.Fatalf("body differs: got %d bytes, want %d", len(got), len(want))
 			}
 			t.Logf("%d KiB in %v", len(got)>>10, time.Since(start).Round(time.Millisecond))
 
@@ -250,11 +264,48 @@ func TestEndToEnd(t *testing.T) {
 			}
 			// Through the relay, each end is passed on as it is. A
 			// SOCKS5 proxy behind the tunnel has no way to.
-			if tc.exit == "relay" {
+			// (Not at the services' own budget, which would have it
+			// wait for most of the test's time.)
+			if tc.exit == "relay" && !ownBudget {
 				endsGoThrough(t, ctx, proxy)
 			}
 		})
 	}
+}
+
+// smallBody is what is fetched where the services' own budgets hold the
+// tunnel back.
+const smallBody = 24 << 10
+
+// testRate is the queries a second a test's DNS carriers may send each
+// service: what most tests look at is the tunnel, not the budget each
+// service is given (which internal/carrier tests), and that budget would
+// have them wait.
+const testRate = 500
+
+// atTestRate gives the DNS carriers of a profile testRate.
+func atTestRate(t *testing.T, p config.Profile) config.Profile {
+	t.Helper()
+	for i, c := range p.Chains {
+		if c.Carrier.Type == "dns" {
+			p.Chains[i].Carrier = withOptions(t, c.Carrier, map[string]any{"rate_limit": testRate})
+		}
+	}
+	return p
+}
+
+// linkAtTestRate is a link with its DNS carriers at testRate.
+func linkAtTestRate(t *testing.T, link string) string {
+	t.Helper()
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := config.EncodeLink(atTestRate(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // startTerseOrigin runs a server that reads a request up to its empty
@@ -468,6 +519,7 @@ func TestDatagramsEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		p = atTestRate(t, p)
 		ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{}, p.Chains[0])
 		if err != nil {
 			t.Fatalf("Build: %v", err)
@@ -525,6 +577,7 @@ func TestWireGuardThroughTheTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 	// The WireGuard exit goes on top, via the relay exit the link has.
 	c := p.Chains[0]
 	wg, err := json.Marshal(map[string]any{
@@ -592,6 +645,7 @@ func TestMASQUEThroughTheTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 	c := p.Chains[0]
 	options, err := json.Marshal(map[string]any{
 		"private_key": base64.StdEncoding.EncodeToString(private),
@@ -659,6 +713,7 @@ func TestMASQUEOverHTTP2ThroughTheTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 	c := p.Chains[0]
 	options, err := json.Marshal(map[string]any{
 		"private_key": base64.StdEncoding.EncodeToString(private),
@@ -746,6 +801,7 @@ func TestOneDeviceThroughTheTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = atTestRate(t, p)
 
 	// WireGuard first, with the device on MASQUE; then MASQUE, with the
 	// device where WireGuard has just put it.

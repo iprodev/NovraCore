@@ -214,6 +214,7 @@ func TestSystemTunnel(t *testing.T) {
 		Name: "System", Zone: "t.example", PublicKey: public, Resolvers: []string{"198.51.100.1:5399"},
 	})
 	must("the link", err)
+	link = linkAtTestRate(t, link)
 
 	// What the client's applications see: who the web server says asked.
 	ask := func(url string) string {

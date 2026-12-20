@@ -343,7 +343,7 @@ func (e *Engine) measureWay(ctx context.Context, c config.Chain) (time.Duration,
 	ctx, cancel := context.WithTimeout(ctx, bestBuild)
 	defer cancel()
 	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, c)
 	if err != nil {
 		return 0, err
 	}

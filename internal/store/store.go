@@ -444,7 +444,7 @@ const (
 	// maxFound is how many resolvers are kept for a chain, and
 	// maxFoundChains how many chains of a profile are kept them for on
 	// one network.
-	maxFound       = 8
+	maxFound       = 24
 	maxFoundChains = 16
 )
 

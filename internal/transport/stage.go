@@ -86,6 +86,23 @@ type RecordChooser interface {
 	SmallestRecord() uint16
 }
 
+// CarryTeller is a link that can be told which answers carried the
+// tunnel's packets: a resolver's round trip is measured by those alone, as
+// one that answers at once with nothing in its answers (asked in a type
+// too small for the packets the server sends this client) is not a fast
+// one.
+type CarryTeller interface {
+	TellCarried(carried func(resp []byte) bool)
+}
+
+// Prober is a link that can be given how to make a query of no session in
+// a record type: a poll under a client ID of no session, which tells of a
+// resolver whether it carries the type, and touches no session (neither
+// its packets nor the size the server makes them by).
+type Prober interface {
+	SetProber(probe func(rec uint16) ([]byte, error))
+}
+
 // PacketSizer reports the largest packet a link can carry.
 type PacketSizer interface {
 	MaxPacketSize() int
