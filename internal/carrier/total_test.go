@@ -185,9 +185,9 @@ func TestTotalOnAStall(t *testing.T) {
 	tot := newTotal(nil, start)
 	for i := 0; i < 100; i++ {
 		now := start.Add(time.Duration(i) * 100 * time.Millisecond)
-		tot.sentAt(now)
-		tot.sentAt(now)
-		tot.sentAt(now)
+		for range 5 {
+			tot.sentAt(now)
+		}
 	}
 	at := start.Add(10 * time.Second)
 	for i := 0; i <= 60; i++ {
@@ -197,8 +197,8 @@ func TestTotalOnAStall(t *testing.T) {
 		t.Errorf("after a stall the total is %.0f, want %d", got, totalStart/2)
 	}
 	n, ok := tot.diedNote()
-	if !ok || n.Rate < 25 || n.Rate > 35 {
-		t.Fatalf("the rate the way died at is noted as %v, %v; want about 30", n, ok)
+	if !ok || n.Rate < 40 || n.Rate > 50 {
+		t.Fatalf("the rate the way died at is noted as %v, %v; want about 45", n, ok)
 	}
 	next := newTotal(map[string]BanNote{DiedNote: n}, at.Add(time.Hour))
 	if got := next.stats(at).Limit; got != diedStart*n.Rate {
@@ -208,14 +208,20 @@ func TestTotalOnAStall(t *testing.T) {
 		t.Errorf("a stale note still holds the total at %.1f", got)
 	}
 
-	// A stall while it was asked little says nothing of the line.
+	// A stall while it was asked little says nothing of the line: the
+	// total stays, and nothing is noted.
 	idle := newTotal(nil, start)
-	idle.sentAt(start)
+	for i := 0; i < 100; i++ {
+		idle.sentAt(start.Add(time.Duration(i) * 100 * time.Millisecond))
+	}
 	for i := 0; i <= 60; i++ {
 		idle.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
 	}
+	if got := idle.stats(at).Limit; got != totalStart {
+		t.Errorf("a stall at 10 a second, under the budget, took it to %.0f", got)
+	}
 	if n, ok := idle.diedNote(); ok {
-		t.Errorf("a stall at a rate of next to nothing was noted: %v", n)
+		t.Errorf("a stall at a rate well under the budget was noted: %v", n)
 	}
 }
 

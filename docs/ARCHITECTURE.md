@@ -530,7 +530,8 @@ Implemented:
   device's queries a second through, to all services together, drops the
   rest, and blocks them all for minutes when asked too much for long. So
   the carrier also has one budget for all its services, shared by its
-  links: 50 queries a second at first, with bursts of two seconds' worth.
+  links: 50 queries a second at first, with bursts of four seconds' worth
+  (as two services' buckets were).
   While it holds queries back it is tried a step higher (×1.25) for one
   measure of 10 s (its answers waited for two round trips, 1 to 5 s): if
   the answers a second grew by at least three quarters of what the queries
@@ -544,8 +545,10 @@ Implemented:
   the line's limit), and no step is tried for 30 s. A measure in which the
   queries did not fill the step says nothing. Random loss takes as much of
   a higher step as of a lower, so it never takes the budget down from a
-  step it kept; only a stall of the line does (below): it halves the
-  budget, at most once in 10 s, to no less than 10 a second. A stall that
+  step it kept; only a stall of the line does (below), one that began
+  while the queries went at 0.8 of the budget or more over the last 10 s
+  (a line asked well under it says nothing of the rate by stalling): it
+  halves the budget, at most once in 10 s, to no less than 10 a second. A stall that
   lasts 25 s (the client gives its session's way up then) is the DNS way
   dying: the rate the queries were sent at just before it, if at least
   half the budget and at least 10 a second, is remembered for the network

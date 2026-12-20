@@ -23,7 +23,8 @@ import (
 // the total goes back under what was answered, and is tried again only
 // after totalRetry. Random loss takes as much of a higher step as of a
 // lower, so it does not hold the total back. Only a stall of the line
-// (pool.stalled) halves it: most services silent together.
+// (pool.stalled), most services silent together, while it was asked at
+// the total, halves it.
 const (
 	totalStart = 50
 	totalFloor = 10
@@ -46,8 +47,15 @@ const (
 	// two round trips, within these bounds.
 	totalLateMin = time.Second
 	totalLateMax = 5 * time.Second
-	// A stall halves the total at most once in totalMeasure.
+	// A stall halves the total at most once in totalMeasure, and only
+	// one that began while the queries were sent at totalNear of it or
+	// more, over the last ten seconds.
 	totalHalveEvery = totalMeasure
+	totalNear       = 0.8
+	// totalBucket is how many seconds of it may be asked at once after a
+	// pause: as many as two services' buckets (bucket), which the
+	// services were before it.
+	totalBucket = 2 * bucket
 	// diedAfter is how long a stall lasts that the DNS way is taken to
 	// have died in (the client's session is given up on after 25 s);
 	// the rate it was sent at is remembered for the network if it was at
@@ -116,7 +124,7 @@ func newTotal(notes map[string]BanNote, now time.Time) *total {
 }
 
 // burst is how many queries its bucket holds; t.mu is held.
-func (t *total) burstLocked() float64 { return max(1, t.limit*bucket) }
+func (t *total) burstLocked() float64 { return max(1, t.limit*totalBucket) }
 
 // refillLocked fills the bucket for the time gone by; t.mu is held.
 func (t *total) refillLocked(now time.Time) {
@@ -239,9 +247,12 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 	if stalled {
 		if t.stallFrom.IsZero() {
 			t.stallFrom, t.stallRate, t.stallLimit, t.diedNoted = now, t.rateLocked(now), t.limit, false
-			if now.Sub(t.halvedAt) >= totalHalveEvery {
+			// A line that stalls while it was asked at the budget may
+			// be one that answers so a rate over its limit; one asked
+			// well under says nothing of the rate.
+			if now.Sub(t.halvedAt) >= totalHalveEvery && t.stallRate >= totalNear*t.limit {
 				t.halvedAt = now
-				t.setLocked(t.limit/2, "the line stalled")
+				t.setLocked(t.limit/2, "the line stalled while asked at the budget")
 				t.nextTry = now.Add(totalRetry)
 			}
 		}
