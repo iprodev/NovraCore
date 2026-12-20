@@ -82,6 +82,9 @@ const (
 	// paceAtMost is how long a query waits for a service's budget before
 	// it is dropped.
 	paceAtMost = time.Second
+	// lookEvery is the least time between two looks at a resolver's
+	// record type (pool.ask).
+	lookEvery = 5 * time.Second
 )
 
 // resolver is one resolver and what the pool knows about it.
@@ -112,6 +115,7 @@ type resolver struct {
 	recFails int
 	carried  uint8 // types (by index, as bits) it has carried
 	probing  bool
+	lookedAt time.Time // the last look at its type
 	good     int
 	need     int
 	trying   bool
@@ -970,10 +974,10 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	}
 }
 
-// probe asks r two queries of no session at once, out of its service's
-// budget: one in the least roomy type, one in its own; what comes of them
-// tells whether its type is what is not let through (resolver.probed).
-// Without the budget, or a wire that makes them, it is asked later.
+// probe asks r two queries of no session at once: one in the least roomy
+// type, one in its own; what comes of them tells whether its type is what
+// is not let through (resolver.probed). When it cannot be asked now, it is
+// when the next query in its type comes to nothing.
 func (p *pool) probe(r *resolver, types []dnsmessage.Type) {
 	r.mu.Lock()
 	rec := r.rec
@@ -1014,10 +1018,10 @@ func (p *pool) try(r *resolver, types []dnsmessage.Type) {
 	})
 }
 
-// ask sends r a query of no session in each of the types, out of its
-// service's budget, and returns how to wait for what comes of them: for
-// each, whether it was answered with the tunnel's records. ok is false
-// when there is no budget, or no wire to make them.
+// ask sends r a query of no session in each of the types, and returns how
+// to wait for what comes of them: for each, whether it was answered with
+// the tunnel's records. ok is false when it looked at r less than
+// lookEvery ago, or there is no wire to make them.
 func (p *pool) ask(r *resolver, asked []dnsmessage.Type) (wait func() []bool, ok bool) {
 	p.rmu.Lock()
 	prober, valid := p.prober, p.valid
@@ -1033,11 +1037,19 @@ func (p *pool) ask(r *resolver, asked []dnsmessage.Type) (wait func() []bool, ok
 		}
 		queries[i] = q
 	}
+	// Out of the service's budget where it has room; a look goes anyway,
+	// but one at most every lookEvery for a resolver: the queries that
+	// carry the tunnel would otherwise always take the room first.
 	now := time.Now()
+	r.mu.Lock()
+	if !r.lookedAt.IsZero() && now.Sub(r.lookedAt) < lookEvery {
+		r.mu.Unlock()
+		return nil, false
+	}
+	r.lookedAt = now
+	r.mu.Unlock()
 	for range queries {
-		if !r.svc.allow(now, p.rate) {
-			return nil, false
-		}
+		r.svc.allow(now, p.rate)
 	}
 	got := make([]bool, len(asked))
 	var wg sync.WaitGroup
