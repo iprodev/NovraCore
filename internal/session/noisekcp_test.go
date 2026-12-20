@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -56,8 +57,12 @@ func startServer(t *testing.T, gate session.Gate) (addr string, public []byte) {
 
 func newClient(t *testing.T, addr string, options map[string]any) transport.Tunneler {
 	t.Helper()
+	return newClientIn(t, addr, options, transport.Env{})
+}
+
+func newClientIn(t *testing.T, addr string, options map[string]any, env transport.Env) transport.Tunneler {
+	t.Helper()
 	ctx := context.Background()
-	env := transport.Env{}
 	opts := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 
 	// A rate the test need not wait on: the session is what is tested.
@@ -273,4 +278,57 @@ func echo(ctx context.Context, client transport.Tunneler, payload []byte) error 
 		return fmt.Errorf("echo differs")
 	}
 	return nil
+}
+
+// lockedLog is a log buffer the session's goroutines may write to.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func TestTheClosingOfADNSWaysKCPIsLogged(t *testing.T) {
+	b := newBook()
+	b.keyless = true
+	addr, key := startServer(t, b.gate)
+	var log lockedLog
+	env := transport.Env{Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelInfo}))}
+	client := newClientIn(t, addr, map[string]any{"server_key": noise.FormatKey(key)}, env)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stream, err := client.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := stream.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(stream, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(log.String(), "KCP connection of a DNS way closed") {
+		t.Fatalf("said closed while open:\n%s", log.String())
+	}
+	client.(io.Closer).Close()
+	client.(io.Closer).Close()
+	said := strings.Count(log.String(), "KCP connection of a DNS way closed")
+	if said != 1 {
+		t.Fatalf("said closed %d times:\n%s", said, log.String())
+	}
+	if !strings.Contains(log.String(), " conv=") || !strings.Contains(log.String(), " lived=") {
+		t.Fatalf("the line lacks the conv or its age:\n%s", log.String())
+	}
 }

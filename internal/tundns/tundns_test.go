@@ -376,4 +376,8 @@ func TestNotResolvedSaidOnce(t *testing.T) {
 	if n := strings.Count(log.String(), "a name was not resolved"); n != 1 {
 		t.Errorf("said %d times:\n%s", n, log.String())
 	}
+	r.unresolved.Flush()
+	if n := strings.Count(log.String(), "more=3"); n != 1 {
+		t.Errorf("the others were not said as one line with how many:\n%s", log.String())
+	}
 }

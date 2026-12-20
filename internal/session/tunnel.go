@@ -720,7 +720,7 @@ func (t *tunnel) lost(ln *lane, cs *clientSession, addr netip.Addr) func(error) 
 				ln.young++
 			}
 			t.mu.Unlock()
-			t.tell(transport.WayNews{Lost: true, Addr: addr, Lane: ln.n, Lived: wl.Lived, Carried: wl.Carried, Err: wl.Err, Counted: wl.Counted})
+			t.tell(transport.WayNews{Lost: true, Addr: addr, Lane: ln.n, Lived: wl.Lived, Carried: wl.Carried, Received: wl.Received, Err: wl.Err, Counted: wl.Counted})
 		}
 		t.restore(ln, cs)
 	}
@@ -1047,11 +1047,11 @@ func (t *tunnel) Own() (transport.OwnWay, bool) {
 	if cs == nil || cs.d == nil || own == nil {
 		return transport.OwnWay{}, false
 	}
-	made, heard, silent, ok := cs.d.wayState(own)
+	made, heard, silent, received, ok := cs.d.wayState(own)
 	if !ok {
 		return transport.OwnWay{}, false
 	}
-	return transport.OwnWay{Addr: addr, Made: made, Heard: heard, Silent: silent}, true
+	return transport.OwnWay{Addr: addr, Made: made, Heard: heard, Silent: silent, Received: received}, true
 }
 
 // Inherit implements transport.Inheritor: the engine chose this stage's

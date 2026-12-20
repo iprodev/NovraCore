@@ -583,7 +583,10 @@ type session struct {
 	cancel context.CancelFunc
 	// keep holds what the stages of a chain given up leave for the chain
 	// that takes over: the session open over the way that was lost.
-	keep *transport.Keeper
+	// keep holds the session the chains to a server share (the session
+	// stage's), for as long as the engine is connected; a connection
+	// left for carrying little begins a new one (small.go).
+	keep atomic.Pointer[transport.Keeper]
 	// work counts the goroutines of the session: the proxy, and whichever
 	// of connector and monitor is running.
 	work sync.WaitGroup
@@ -610,6 +613,17 @@ type session struct {
 	// once: the check of the connection got no answer while its ways
 	// answer.
 	needWay atomic.Bool
+	// carriedBig is that the chain in use has carried smallCarried since
+	// it was taken (small.go).
+	carriedBig atomic.Bool
+	// kindOn is the kind of way the session is on, since kindFrom
+	// (monitorFor); zero kindFrom: a new connection.
+	kindOn   string
+	kindFrom time.Time
+	// bestPoke wakes keepBest: the session is on a way over DNS again,
+	// to be taken off it in the time it takes, not in the time a look
+	// that took it off before left.
+	bestPoke chan struct{}
 
 	listener net.Listener
 	// httpListener is the HTTP proxy's, if there is one.
@@ -669,7 +683,7 @@ func (e *Engine) Run(ctx context.Context) {
 			s.work.Wait()
 			// Nothing is left for a chain to come: the session ends
 			// here, told to the server over the way still up.
-			s.keep.Close()
+			s.keep.Load().Close()
 			if old != nil {
 				old.Close()
 			}
@@ -735,14 +749,16 @@ func (e *Engine) Run(ctx context.Context) {
 				gen++
 				e.out.reset()
 				e.routes.reset()
-				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1)}
+				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1), bestPoke: make(chan struct{}, 1)}
 				e.mu.Lock()
 				e.current, e.status.Trying = gen, nil
 				e.mu.Unlock()
 				s.ctx, s.cancel = context.WithCancel(ctx)
-				keep := transport.NewKeeper()
-				s.keep = keep
-				context.AfterFunc(s.ctx, func() { keep.Close() })
+				s.keep.Store(transport.NewKeeper())
+				// s is the run loop's, made nil when the session ends:
+				// this one is closed.
+				ended := s
+				context.AfterFunc(s.ctx, func() { ended.keep.Load().Close() })
 				s.work.Add(3)
 				go e.keepWays(s)
 				go e.keepBest(s)
@@ -798,6 +814,9 @@ func (e *Engine) Run(ctx context.Context) {
 					s.index = sw.to
 				}
 				e.out.ridesOnDNS(s.index >= 0 && s.index < len(s.profile.Chains) && s.profile.Chains[s.index].OverDNS())
+				if e.out.overDNS() {
+					s.pokeBest()
+				}
 				if old != nil {
 					old.Close()
 				}
@@ -854,10 +873,14 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				s.chain, s.index, s.since, s.network = ev.chain, ev.index, time.Now(), ev.net
+				s.kindFrom = time.Time{}
 				if old := e.out.set(ev.chain); old != nil {
 					old.Close()
 				}
 				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.profile.Chains) && s.profile.Chains[ev.index].OverDNS())
+				if e.out.overDNS() {
+					s.pokeBest()
+				}
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
 				})
@@ -898,6 +921,22 @@ func (e *Engine) Run(ctx context.Context) {
 				lost := e.out.set(nil)
 				s.chain = nil
 				apply(EventPathLost, func(st *Status) { st.Chain, st.Error = "", ev.err.Error() })
+				if errors.Is(ev.err, errCarriesLittle) {
+					// What the session had under way waits on the way
+					// that carried little: a new way would take it all
+					// over before anything new, over DNS for long. A new
+					// session; what was open through the tunnel is lost
+					// with the old one, as it was stuck.
+					old := s.keep.Swap(transport.NewKeeper())
+					stale := lost
+					lost = nil
+					go func() {
+						if stale != nil {
+							stale.Close()
+						}
+						old.Close()
+					}()
+				}
 				e.connectorFor(s, true, time.Duration(s.settings.Reconnect.GiveUpAfterS)*time.Second, lost)
 
 			case EventFailed:
@@ -919,7 +958,7 @@ func (e *Engine) Run(ctx context.Context) {
 				old := e.out.set(nil)
 				go func() {
 					failed.work.Wait()
-					failed.keep.Close()
+					failed.keep.Load().Close()
 					if old != nil {
 						old.Close()
 					}
@@ -1489,6 +1528,31 @@ func (e *Engine) monitorFor(s *session) {
 	if e.healthInterval > 0 {
 		interval = e.healthInterval
 	}
+	var carried func(big bool)
+	var little func() bool
+	var enough func(uint64) bool
+	strict := false
+	s.carriedBig.Store(false)
+	if s.index >= 0 && s.index < len(s.profile.Chains) {
+		c, network, chains := s.profile.Chains[s.index], s.network, s.profile.Chains
+		carried = func(big bool) {
+			if big {
+				s.carriedBig.Store(true)
+			}
+			e.noteCarried(network, chains, c, big, time.Now())
+		}
+		need, until := e.mustCarry(network, chains, c, time.Now())
+		enough = func(n uint64) bool { return n >= need && !time.Now().Before(until) }
+		strict = !c.OverDNS() && e.dnsCarried(network, chains, time.Now())
+		// Since when the session is on this kind: moving to another way
+		// of the same kind, as when one of its ways is down, does not
+		// begin it again; a new connection does.
+		if kind := kindOf(c); s.kindFrom.IsZero() || kind != s.kindOn {
+			s.kindOn, s.kindFrom = kind, time.Now()
+		}
+		from := s.kindFrom
+		little = func() bool { return e.littleSince(network, chains, c, from) }
+	}
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
@@ -1498,7 +1562,7 @@ func (e *Engine) monitorFor(s *session) {
 			case s.waysPoke <- struct{}{}:
 			default:
 			}
-		})
+		}, watchNotes{carried: carried, little: little, enough: enough, strict: strict})
 		if err == nil {
 			return
 		}
@@ -1572,15 +1636,43 @@ func (e *Engine) accountTimeout() time.Duration { return accountTimeout }
 // news several times running. Where the asking fails while a way of the
 // chain's session still answers, slow as it may be, the chain is kept and
 // need is called, for another way beside it; it is given up only once no
-// way answers, or the asking has failed for stuckFor.
-func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration, need func()) error {
-	return e.watch(ctx, e.out, ch, targets, interval, need)
+// way answers, or the asking has failed for stuckFor; but a chain not over
+// DNS that has not carried enough since it is watched is given up at once,
+// its ways answering or not (small.go). notes say what is noted of what it
+// carries.
+func (e *Engine) monitor(ctx context.Context, ch *chain.Chain, targets []string, interval time.Duration, need func(), notes watchNotes) error {
+	return e.watch(ctx, e.out, ch, targets, interval, need, notes)
 }
+
+// watchNotes are what a watch notes of what its chain carries (small.go),
+// each nil for nothing: carried is told once it has carried enough
+// (enough; smallCarried where that is nil), much; or that it was given up
+// having carried less, little. little tells whether the chain's kind was
+// noted as one that carries little since the session took it: a chain not
+// over DNS whose kind was, a way of it having been lost so, is given up at
+// once unless it has carried enough.
+type watchNotes struct {
+	carried func(big bool)
+	little  func() bool
+	enough  func(carried uint64) bool
+	// strict: a way over DNS carried on the network, and the chain is not
+	// one: until it has carried enough, what trickles through it is not
+	// news, and it is asked every littleCheck.
+	strict bool
+}
+
+// errCarriesLittle is why a chain whose kind carries little here is given
+// up.
+var errCarriesLittle = errors.New("the kind of way in use carries little on this network: its ways were lost having brought little")
 
 // watch is monitor for the chain an outbound dials through; need may be
 // nil.
-func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration, need func()) error {
-	tick := time.NewTicker(max(interval/4, 10*time.Millisecond))
+func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targets []string, interval time.Duration, need func(), notes watchNotes) error {
+	carried, little, enough := notes.carried, notes.little, notes.enough
+	if enough == nil {
+		enough = func(n uint64) bool { return n >= smallCarried }
+	}
+	tick := time.NewTicker(max(min(interval, littleCheck)/4, 10*time.Millisecond))
 	defer tick.Stop()
 	// A stage whose way was lost and did not come back at once says so,
 	// before anything dialled through it fails: it is looked at now.
@@ -1602,9 +1694,16 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 		}
 	}
 	seen := out.received.Load()
+	// from is what had come through the outbound when the watch began;
+	// big that smallCarried has come through the chain since: what came,
+	// not what was sent, tells that it carries.
+	from, big := out.received.Load(), false
+	carriedSince := func() uint64 { return out.received.Load() - from }
 	// failing is since when the asking has failed while the ways answer,
-	// and again when it is asked next meanwhile.
+	// and again when it is asked next meanwhile; lastAsk when it was last
+	// asked, or the watch began.
 	var failing, again time.Time
+	lastAsk := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1613,8 +1712,12 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 		case <-tick.C:
 			// Bytes that came through the tunnel since the last look are
 			// news that it works, as a stream that opens is: a long
-			// download over a slow tunnel is not interrupted to ask.
-			if n := out.received.Load(); n != seen {
+			// download over a slow tunnel is not interrupted to ask. Not
+			// of a connection that has brought little yet where it is
+			// strict: a censor that lets a trickle through after the
+			// first kilobytes would keep it so; that is asked every
+			// littleCheck (small.go).
+			if n := out.received.Load(); n != seen && (big || !notes.strict) {
 				seen = n
 				out.good()
 				if !failing.IsZero() {
@@ -1622,10 +1725,30 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 					failing = time.Time{}
 				}
 			}
-			if !failing.IsZero() && time.Now().Before(again) || failing.IsZero() && out.since() < interval {
+			if !big && enough(carriedSince()) {
+				big = true
+				if carried != nil {
+					carried(true)
+				}
+			}
+			if !big && little != nil && !out.overDNS() && little() {
+				e.log.Info("ways of the kind in use were lost having brought little, while others answered: it is left, the ways over DNS first", "carried", carriedSince())
+				return errCarriesLittle
+			}
+			// One that has not carried enough yet, where it is strict,
+			// is asked every littleCheck, whatever came: a censor that
+			// lets a trickle through after the first kilobytes lets
+			// streams open late, and every stream that opens is news.
+			quiet := out.since() < interval
+			if !big && notes.strict {
+				quiet = time.Since(lastAsk) < min(interval, littleCheck)
+			}
+			if !failing.IsZero() && time.Now().Before(again) || failing.IsZero() && quiet {
 				continue
 			}
 		}
+		asked := time.Now()
+		lastAsk = asked
 		err := e.probe(ctx, ch, targets)
 		if err != nil && ctx.Err() == nil {
 			e.log.Debug("the connection did not answer; asking once more", "err", err)
@@ -1641,6 +1764,17 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 		}
 		if err != nil {
 			heard := heardOf(ch)
+			// Its ways answered while it was asked: the line carries,
+			// only not what the connection carries. Had nothing
+			// answered, the line may have stalled: that is not counted.
+			if little := carriedSince(); heard.After(asked) && !big && !out.overDNS() {
+				e.log.Info("the check of the connection got no answer, and it has carried little since it connected: it is not kept on its ways' answers; connecting again",
+					"carried", little, "err", err)
+				if carried != nil {
+					carried(false)
+				}
+				return fmt.Errorf("%w: %w", errCarriesLittle, err)
+			}
 			if !heard.IsZero() && time.Since(heard) < answeredWithin && (failing.IsZero() || time.Since(failing) < stuckFor) {
 				if failing.IsZero() {
 					failing = time.Now()

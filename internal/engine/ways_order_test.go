@@ -172,3 +172,73 @@ func TestMovingAndTrying(t *testing.T) {
 		t.Errorf("tried beside a silent way over DNS, in order: %v", got)
 	}
 }
+
+// A kind whose way carried little and was given up, on a network where a
+// way over DNS carried much, comes after the ways over DNS: behind them
+// when connecting, after them when moving; for a while it is not made
+// beside the connection, nor tried to leave DNS or in a trial, and then it
+// is tried for those last. A kind that carried much since, or one not over
+// a network where DNS carried, keeps its place.
+func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
+	b := newOrderBench(t,
+		steadyChain(t, "xhttp", "57.128.222.30:2053", nil),                       // 0 carries little
+		steadyChain(t, "tls", "57.128.222.30:443", nil),                          // 1 held
+		steadyChain(t, "quic", "57.128.222.30:443", nil),                         // 2 not tried
+		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}), // 3 over DNS
+	)
+	b.made(0)
+	b.held(0)
+	b.made(1)
+	b.held(1)
+	b.e.noteCarried(b.net, b.chains, b.chains[0], false, b.now.Add(-2*time.Minute))
+	tries := []int{0, 1, 2, 3}
+
+	// DNS has not carried here: nothing changes.
+	first, later := b.e.split(b.net, b.chains, tries, b.now)
+	if !slices.Contains(first, 0) || len(later) != 0 {
+		t.Fatalf("with no way over DNS that carried here: first %v, later %v", first, later)
+	}
+
+	b.e.noteCarried(b.net, b.chains, b.chains[3], true, b.now.Add(-3*time.Minute))
+	first, later = b.e.split(b.net, b.chains, tries, b.now)
+	if !slices.Equal(first, []int{1, 2, 3}) || !slices.Equal(later, []int{0}) {
+		t.Errorf("connecting: first %v, later %v; want [1 2 3], [0]", first, later)
+	}
+	if got := b.e.moveOrder(b.net, b.chains, 1, b.now); !slices.Equal(got, []int{2, 3, 0}) {
+		t.Errorf("moving off 1: %v, want [2 3 0]", got)
+	}
+	if got := b.e.exitOrder(b.net, b.chains, 3, b.now); slices.Contains(got, 0) {
+		t.Errorf("leaving DNS tries the kind that carried little lately: %v", got)
+	}
+	at := lookReply{index: 3, profile: config.Profile{Chains: b.chains}}
+	for _, i := range []int{
+		b.e.nextWay(at, config.WaysStandby, []*extra{{index: 1}, {index: 2}}, nil, b.now),
+		b.e.nextWay(lookReply{index: 1, profile: at.profile}, config.WaysStandby, []*extra{{index: 2}}, nil, b.now),
+	} {
+		if i == 0 {
+			t.Errorf("the kind that carried little lately is made beside the connection")
+		}
+	}
+	if got := b.e.trialOrder(b.net, b.chains, 1, []string{"57.128.222.30 tls"}, b.now); slices.Contains(got, 0) {
+		t.Errorf("a trial takes the kind that carried little lately: %v", got)
+	}
+
+	// Some while later, it is tried to leave DNS, last.
+	later1 := b.now.Add(smallRetry + time.Minute)
+	if got := b.e.exitOrder(b.net, b.chains, 3, later1); len(got) == 0 || got[len(got)-1] != 0 {
+		t.Errorf("an hour on, leaving DNS: %v, want the kind that carried little last", got)
+	}
+
+	// It carried much since: back in its place.
+	b.e.noteCarried(b.net, b.chains, b.chains[0], true, b.now.Add(-time.Minute))
+	if first, _ := b.e.split(b.net, b.chains, tries, b.now); !slices.Contains(first, 0) {
+		t.Errorf("having carried much since, it is not raced first: %v", first)
+	}
+
+	// A way lost having had little from the far end counts the same,
+	// whatever it sent.
+	b.e.wayNews(&session{}, b.chains[0])(transport.WayNews{Lost: true, Counted: true, Carried: 90 << 10, Received: 20 << 10, Addr: b.ip})
+	if little, _ := b.e.carriesLittle(b.net, b.chains, b.chains[0], time.Now()); !little {
+		t.Errorf("a way lost after 20 KiB does not make its kind one that carries little")
+	}
+}

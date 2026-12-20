@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package carrier
+
+import (
+	"math/rand/v2"
+	"testing"
+	"time"
+)
+
+// totalLine is a line for the total in simulated time: it passes up to
+// limit queries a second (0: any), drops the rest, and loses each that
+// passes, either way, with loss.
+type totalLine struct {
+	limit  float64
+	loss   float64
+	rng    *rand.Rand
+	tokens float64
+	at     time.Time
+	// bySecond: the limit is of each second as the clock counts them,
+	// with no bucket: as the bench's line (C2).
+	bySecond bool
+	second   time.Time
+	count    int
+}
+
+func (l *totalLine) passes(now time.Time) bool {
+	if l.bySecond {
+		if s := now.Truncate(time.Second); !s.Equal(l.second) {
+			l.second, l.count = s, 0
+		}
+		l.count++
+		if float64(l.count) > l.limit {
+			return false
+		}
+		return l.rng.Float64() >= l.loss && l.rng.Float64() >= l.loss
+	}
+	if l.limit > 0 {
+		if !l.at.IsZero() {
+			l.tokens = min(l.limit, l.tokens+now.Sub(l.at).Seconds()*l.limit)
+		} else {
+			l.tokens = l.limit
+		}
+		l.at = now
+		if l.tokens < 1 {
+			return false
+		}
+		l.tokens--
+	}
+	return l.rng.Float64() >= l.loss && l.rng.Float64() >= l.loss
+}
+
+// runTotal asks the total for demand queries a second over the line for
+// d, from start, and calls each second with the limit then and how many
+// queries the line dropped that second.
+func runTotal(t *total, line *totalLine, demand float64, start time.Time, d time.Duration, each func(at time.Duration, limit float64, trying bool, dropped int)) {
+	const step = 10 * time.Millisecond
+	owed, dropped := 0.0, 0
+	for at := time.Duration(0); at < d; at += step {
+		now := start.Add(at)
+		owed += demand * step.Seconds()
+		for owed >= 1 {
+			owed--
+			if t.wait(now, 1, true) > 0 {
+				continue
+			}
+			t.take(now, 1)
+			t.sentAt(now)
+			if line.bySecond {
+				if s := now.Truncate(time.Second); s.Equal(line.second) && float64(line.count+1) > line.limit {
+					dropped++
+				}
+			} else if line.limit > 0 && line.tokens < 1 && !line.at.IsZero() && line.tokens+now.Sub(line.at).Seconds()*line.limit < 1 {
+				dropped++
+			}
+			if line.passes(now) {
+				t.answeredAt(now, now.Add(300*time.Millisecond))
+			}
+		}
+		if at%(500*time.Millisecond) == 0 {
+			t.tick(now, false, 300*time.Millisecond)
+		}
+		if at%time.Second == 0 {
+			t.mu.Lock()
+			limit, trying := t.limit, t.trying
+			t.mu.Unlock()
+			each(at, limit, trying, dropped)
+			dropped = 0
+		}
+	}
+}
+
+// TestTotalFindsTheLinesLimit: under a line that drops what is over 60 a
+// second, the total settles about it, between its steps higher, and is
+// never over it by a fifth for 20 s.
+func TestTotalFindsTheLinesLimit(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		start := time.Unix(1e9, 0)
+		tot := newTotal(nil, start)
+		line := &totalLine{limit: 60, loss: 0.15, rng: rand.New(rand.NewPCG(seed, 1))}
+		over, longest := 0, 0
+		var last float64
+		runTotal(tot, line, 500, start, 10*time.Minute, func(at time.Duration, limit float64, trying bool, dropped int) {
+			if float64(dropped) > line.limit/5 {
+				over++
+			} else {
+				over = 0
+			}
+			longest = max(longest, over)
+			if !trying {
+				last = limit
+			}
+		})
+		if longest >= 20 {
+			t.Errorf("seed %d: over the line's limit by a fifth for %d s in a row", seed, longest)
+		}
+		if last > 1.2*line.limit || last < 0.6*line.limit {
+			t.Errorf("seed %d: settled at %.0f a second, the line's limit 60", seed, last)
+		}
+	}
+}
+
+// TestTotalUnderALineThatCountsEachSecond: a line that lets 80 queries
+// through in each second, drops the rest and blocks all when it had to
+// drop some in each of 20 seconds in a row, losing nothing else: the total
+// never makes it block, the steps it tries over the limit last under 20 s.
+func TestTotalUnderALineThatCountsEachSecond(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		start := time.Unix(1e9, 0)
+		tot := newTotal(nil, start)
+		line := &totalLine{limit: 80, bySecond: true, rng: rand.New(rand.NewPCG(seed, 3))}
+		over, longest := 0, 0
+		var last float64
+		runTotal(tot, line, 500, start, 10*time.Minute, func(_ time.Duration, limit float64, trying bool, dropped int) {
+			if dropped > 0 {
+				over++
+			} else {
+				over = 0
+			}
+			longest = max(longest, over)
+			if !trying {
+				last = limit
+			}
+		})
+		if longest >= 20 {
+			t.Errorf("seed %d: the line dropped queries in %d seconds in a row", seed, longest)
+		}
+		if last > 80 || last < 48 {
+			t.Errorf("seed %d: settled at %.0f a second, the line's limit 80", seed, last)
+		}
+	}
+}
+
+// TestTotalIsNotHeldBackByRandomLoss: with no limit on the line, 30% loss
+// either way never takes the total down from a step it has kept, and it
+// grows to what is asked.
+func TestTotalIsNotHeldBackByRandomLoss(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		start := time.Unix(1e9, 0)
+		tot := newTotal(nil, start)
+		line := &totalLine{loss: 0.3, rng: rand.New(rand.NewPCG(seed, 2))}
+		prev, fell := 0.0, false
+		var last float64
+		runTotal(tot, line, 400, start, 5*time.Minute, func(_ time.Duration, limit float64, trying bool, _ int) {
+			if !trying {
+				fell = fell || limit < prev
+				prev = limit
+			}
+			last = limit
+		})
+		if fell {
+			t.Errorf("seed %d: the total fell under 30%% random loss", seed)
+		}
+		if last < 300 {
+			t.Errorf("seed %d: the total reached only %.0f in 5 minutes, asked for 400", seed, last)
+		}
+	}
+}
+
+// TestTotalOnAStall: a stall halves the total once; one that lasts as long
+// as the DNS way's life notes the rate it was asked at, and the total
+// starts under it next time on the network.
+func TestTotalOnAStall(t *testing.T) {
+	start := time.Unix(1e9, 0)
+	tot := newTotal(nil, start)
+	for i := 0; i < 100; i++ {
+		now := start.Add(time.Duration(i) * 100 * time.Millisecond)
+		for range 5 {
+			tot.sentAt(now)
+		}
+	}
+	at := start.Add(10 * time.Second)
+	for i := 0; i <= 60; i++ {
+		tot.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
+	}
+	if got := tot.stats(at).Limit; got != totalStart/2 {
+		t.Errorf("after a stall the total is %.0f, want %d", got, totalStart/2)
+	}
+	n, ok := tot.diedNote()
+	if !ok || n.Rate < 40 || n.Rate > 50 {
+		t.Fatalf("the rate the way died at is noted as %v, %v; want about 45", n, ok)
+	}
+	next := newTotal(map[string]BanNote{DiedNote: n}, at.Add(time.Hour))
+	if got := next.stats(at).Limit; got != diedStart*n.Rate {
+		t.Errorf("next time the total starts at %.1f, want %.1f", got, diedStart*n.Rate)
+	}
+	if got := newTotal(map[string]BanNote{DiedNote: n}, at.Add(BanStale+time.Hour)).stats(at).Limit; got != totalStart {
+		t.Errorf("a stale note still holds the total at %.1f", got)
+	}
+
+	// A stall while it was asked little says nothing of the line: the
+	// total stays, and nothing is noted.
+	idle := newTotal(nil, start)
+	for i := 0; i < 100; i++ {
+		idle.sentAt(start.Add(time.Duration(i) * 100 * time.Millisecond))
+	}
+	for i := 0; i <= 60; i++ {
+		idle.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
+	}
+	if got := idle.stats(at).Limit; got != totalStart {
+		t.Errorf("a stall at 10 a second, under the budget, took it to %.0f", got)
+	}
+	if n, ok := idle.diedNote(); ok {
+		t.Errorf("a stall at a rate well under the budget was noted: %v", n)
+	}
+}
+
+// TestShareFell: a step 5% over a line's limit that loses nothing else is
+// seen; the same under 30% loss either way, which chance hides, is not
+// taken for one; nor is chance alone.
+func TestShareFell(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		base, step totalMeasured
+		want       bool
+	}{
+		{"84 over a limit of 80, nothing else lost", totalMeasured{67, 67, 67}, totalMeasured{84, 84, 80}, true},
+		{"under the limit, nothing lost", totalMeasured{67, 67, 67}, totalMeasured{84, 84, 84}, false},
+		{"30% lost either way, chance", totalMeasured{60, 60, 29.4}, totalMeasured{75, 75, 35.3}, false},
+		{"30% lost either way, all of the step dropped", totalMeasured{60, 60, 29.4}, totalMeasured{75, 75, 29.4}, true},
+	} {
+		if got := shareFell(tc.base, tc.step); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}

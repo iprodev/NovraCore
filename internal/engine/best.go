@@ -10,6 +10,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -63,6 +64,17 @@ const (
 	bestNotSlow        // the way in use answers soon: nothing measured
 )
 
+// pokeBest wakes keepBest.
+func (s *session) pokeBest() {
+	if s.bestPoke == nil {
+		return
+	}
+	select {
+	case s.bestPoke <- struct{}{}:
+	default:
+	}
+}
+
 // keepBest measures the ways of the session's profile, now and then, for
 // as long as the session lasts.
 func (e *Engine) keepBest(s *session) {
@@ -73,6 +85,9 @@ func (e *Engine) keepBest(s *session) {
 		case <-s.ctx.Done():
 			return
 		case <-time.After(wait):
+		case <-s.bestPoke:
+			// On a way over DNS again: looked at as one just taken.
+			onDNS = 0
 		}
 		r := e.best(s)
 		if r != bestOnDNS {
@@ -269,7 +284,11 @@ func (e *Engine) offDNS(s *session, at lookReply) int {
 // and reports whether it took it.
 func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 	const why = "a way not over DNS answers"
-	if at.profile.Chains[i].Peer() == at.profile.Chains[at.index].Peer() {
+	same := at.profile.Chains[i].Peer() == at.profile.Chains[at.index].Peer()
+	if little, _ := e.carriesLittle(e.netNow(), at.profile.Chains, at.profile.Chains[i], time.Now()); little && !e.proveLittle(s, at, i) {
+		return false
+	}
+	if same {
 		x, err := e.addWay(s, at, i, s.settings.Ways.Kind() == config.WaysSplit)
 		switch {
 		case err == nil:
@@ -295,6 +314,62 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 	}
 	e.remember(at, i)
 	return true
+}
+
+// proveLittle tries chain i, of a kind that carried little on the network
+// (small.go), on its own, with a session of its own, the session in use
+// over DNS left as it is: the server is asked for smallCarried bytes
+// through it (relay.CmdFill). It reports whether they all came within
+// proveFor: then the kind carries again, and takes the session as any way
+// would. One that is built but does not bring them while the way over DNS
+// answers carries little still.
+func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
+	c := at.profile.Chains[i]
+	network := e.netNow()
+	if err := e.waitCap(s.ctx, c); err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, proveFor)
+	defer cancel()
+	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, c)
+	if err != nil {
+		e.log.Info("a way not over DNS did not answer", "chain", c.Stages(), "err", err)
+		return false
+	}
+	defer ch.Close()
+	var fill filler
+	for _, st := range ch.Stages() {
+		if f, ok := st.(filler); ok {
+			fill = f
+			break
+		}
+	}
+	if fill == nil {
+		return false
+	}
+	e.log.Info("a kind of way that carried little here is tried on its own, the session left on DNS: the server is asked for bytes through it",
+		"chain", c.Stages(), "bytes", relay.FillSize)
+	got, err := fill.Fill(ctx)
+	if s.ctx.Err() != nil {
+		return false
+	}
+	if got >= relay.FillSize {
+		e.noteProven(network, c, time.Now())
+		e.log.Info("the kind of way carries again: it takes the session, on trial until it has carried enough", "chain", c.Stages(),
+			"enough", trialCarried, "for", trialTime.String())
+		return true
+	}
+	if own, ok := ownOf(e.out.inUse()); ok && own.Silent < littleSilent {
+		e.noteCarried(network, at.profile.Chains, c, false, time.Now())
+	}
+	e.log.Info("the kind of way still carries little here: the way over DNS keeps the session", "chain", c.Stages(), "came", got, "err", err)
+	return false
+}
+
+// filler is a stage that can ask its server for relay.FillSize bytes
+// (relay.CmdFill).
+type filler interface {
+	Fill(ctx context.Context) (int64, error)
 }
 
 // buildWay builds chain i of the session's profile on its own, as

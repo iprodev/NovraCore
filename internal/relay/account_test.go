@@ -40,3 +40,29 @@ func TestAccount(t *testing.T) {
 		}
 	}
 }
+
+// Asked for bytes, a server sends FillSize where it allows it, says "not
+// allowed" where it does not, and "command not supported" where it has no
+// say.
+func TestFill(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fill func(context.Context) bool
+		want int64
+		code transport.DialCode
+	}{
+		{"allowed", func(context.Context) bool { return true }, FillSize, transport.DialOK},
+		{"not now", func(context.Context) bool { return false }, 0, transport.DialNotAllowed},
+		{"no say", nil, 0, transport.DialCommandNotSupported},
+	} {
+		a, b := net.Pipe()
+		s := &Server{Fill: tc.fill}
+		go func() { s.Handle(context.Background(), b); b.Close() }()
+		a.SetDeadline(time.Now().Add(5 * time.Second))
+		got, err := AskFill(a)
+		a.Close()
+		if got != tc.want || transport.CodeOf(err) != tc.code {
+			t.Errorf("%s: %d came, %v", tc.name, got, err)
+		}
+	}
+}

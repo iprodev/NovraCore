@@ -21,10 +21,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/netstack"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
@@ -115,6 +117,10 @@ func own(a netip.Addr) bool {
 // serverFirst are the ports on which the side that was called speaks
 // first: mail, file transfer and remote shells. An application there sends
 // nothing to find a name in, and is not made to wait.
+// logEvery is how often a destination not reached again and again is said
+// so in the log: once at first, then once with how often since.
+const logEvery = 10 * time.Second
+
 var serverFirst = map[uint16]bool{21: true, 22: true, 25: true, 110: true, 143: true, 587: true}
 
 // Ingress carries what applications send into a device.
@@ -124,6 +130,8 @@ type Ingress struct {
 	resolver Resolver
 	log      *slog.Logger
 	gateway  *netstack.Gateway
+	// unreached folds "a destination was not reached" by destination.
+	unreached *logsum.Folder
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -137,7 +145,8 @@ func Start(dev Device, dial Dialer, resolver Resolver, log *slog.Logger) (*Ingre
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log}
+	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log,
+		unreached: logsum.New(log, slog.LevelDebug, "a destination was not reached", logEvery)}
 	in.ctx, in.cancel = context.WithCancel(context.Background())
 	gateway, err := netstack.NewGateway(dev.MTU(), in)
 	if err != nil {
@@ -212,7 +221,7 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 		// destination itself.
 		upstream, err := in.dial.DialStream(ctx, dst, Seen{})
 		if err != nil {
-			in.log.Debug("a destination was not reached", "dst", dst.String(), "err", err)
+			in.unreached.Add(dst.String(), "dst", dst.String(), "err", err)
 			refuse()
 			return
 		}
@@ -236,7 +245,11 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 	seen := Seen{Name: name, Protocol: router.Protocol(first)}
 	upstream, err := in.dial.DialStream(ctx, dst, seen)
 	if err != nil {
-		in.log.Debug("a destination was not reached", "dst", dst.String(), "name", name, "err", err)
+		key := dst.String()
+		if name != "" {
+			key = net.JoinHostPort(name, strconv.Itoa(int(flow.Dst.Port())))
+		}
+		in.unreached.Add(key, "dst", dst.String(), "name", name, "err", err)
 		conn.Close()
 		return
 	}
@@ -318,7 +331,7 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 	upstream, err := in.dial.DialPacket(ctx, dst, seen)
 	cancel()
 	if err != nil {
-		in.log.Debug("a destination was not reached", "network", "udp", "dst", dst.String(), "err", err)
+		in.unreached.Add("udp "+dst.String(), "network", "udp", "dst", dst.String(), "err", err)
 		return
 	}
 	defer upstream.Close()

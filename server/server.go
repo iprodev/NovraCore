@@ -118,7 +118,7 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 		log = slog.New(slog.DiscardHandler)
 	}
 	zone, _ := cfg.zone()
-	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, nil, nil, nil, 0, false, log)
+	handle := exitHandler(cfg.Mode, cfg.Upstream, cfg.Policy, nil, exitHooks{}, 0, false, log)
 	if cfg.Control != nil {
 		r := &relay.Server{Policy: cfg.Policy, Control: cfg.Control, NamesOverHTTPS: relay.PublicNamesOverHTTPS, Logger: log.With("component", "relay")}
 		if cfg.Mode != ModePipe {
@@ -129,13 +129,22 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 	return serveDNS(ctx, zone, conn, ln, 0, 0, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
 }
 
+// exitHooks are what a relay asks the server of a stream's user
+// (relay.Server); each nil for nothing.
+type exitHooks struct {
+	account func(context.Context) (relay.Account, bool)
+	fill    func(context.Context) bool
+	report  func(context.Context, relay.Report)
+	hints   func(context.Context) relay.Hints
+}
+
 // exitHandler returns what is done with each stream.
-func exitHandler(mode, upstream string, policy Policy, route relay.Router, account func(context.Context) (relay.Account, bool), report func(context.Context, relay.Report), hints func(context.Context) relay.Hints, idle time.Duration, plainNames bool, log *slog.Logger) func(context.Context, net.Conn) {
+func exitHandler(mode, upstream string, policy Policy, route relay.Router, hooks exitHooks, idle time.Duration, plainNames bool, log *slog.Logger) func(context.Context, net.Conn) {
 	if mode == ModePipe {
 		p := &relay.Pipe{Upstream: upstream, Logger: log.With("component", "pipe")}
 		return p.Handle
 	}
-	r := &relay.Server{Policy: policy, Route: route, Account: account, Report: report, Hints: hints, Idle: idle, Logger: log.With("component", "relay")}
+	r := &relay.Server{Policy: policy, Route: route, Account: hooks.account, Fill: hooks.fill, Report: hooks.report, Hints: hooks.hints, Idle: idle, Logger: log.With("component", "relay")}
 	if !plainNames {
 		r.NamesOverHTTPS = relay.PublicNamesOverHTTPS
 	}

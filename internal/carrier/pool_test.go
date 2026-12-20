@@ -201,7 +201,7 @@ func TestPoolProbesAndRevivesAResolver(t *testing.T) {
 	r := newFakeResolver(t, 0)
 	r.silent.Store(true)
 	p := testPool([]Endpoint{r.addr()}, 1)
-	p.minBackoff = time.Second
+	p.minBackoff, p.asideAfter = time.Second, 0
 	defer p.Close()
 
 	for i := 0; i < deadAfter; i++ {
@@ -304,5 +304,33 @@ func TestUDPExchange(t *testing.T) {
 	defer cancel()
 	if _, _, err := client.Exchange(ctx, msg); !errors.Is(err, ErrNoAnswer) {
 		t.Errorf("Exchange with a silent resolver: %v", err)
+	}
+}
+
+// A resolver is set aside only once it has answered nothing over a few
+// seconds of asking: four unanswered within a second on a lossy line are
+// not enough; asked over asideAfter, they are. One that refuses is set
+// aside on the count alone.
+func TestAsideAfterSecondsOfSilence(t *testing.T) {
+	start := time.Unix(1e9, 0)
+	r := &resolver{}
+	for i := range 2 * deadAfter {
+		sent := start.Add(time.Duration(i) * 200 * time.Millisecond)
+		if r.failure(sent, sent.Add(time.Second), true, asideAfter, minBackoff, maxBackoff) {
+			t.Fatalf("set aside after %d queries unanswered over %v", i+1, sent.Sub(start))
+		}
+	}
+	sent := start.Add(asideAfter)
+	if !r.failure(sent, sent.Add(time.Second), true, asideAfter, minBackoff, maxBackoff) || r.usable(sent.Add(2*time.Second)) {
+		t.Fatalf("not set aside after %v of queries unanswered", asideAfter)
+	}
+	r.mu.Lock()
+	r.answeringLocked()
+	r.mu.Unlock()
+	for i := range deadAfter {
+		died := r.failure(start, start, false, asideAfter, minBackoff, maxBackoff)
+		if died != (i == deadAfter-1) {
+			t.Fatalf("refused %d times: set aside %v", i+1, died)
+		}
 	}
 }

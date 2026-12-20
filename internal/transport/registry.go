@@ -107,7 +107,9 @@ type WayNews struct {
 	// was last heard), what it carried, and why.
 	Lived   time.Duration
 	Carried uint64
-	Err     error
+	// Received is what of it came from the far end.
+	Received uint64
+	Err      error
 	// Counted: the loss tells of the way, not of the line it went over:
 	// it went silent while another way of the session answered as it
 	// does, or it was broken, not only silent. A way lost while every

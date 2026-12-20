@@ -176,8 +176,9 @@ func (p *pool) pickTwin(first *resolver, t dnsmessage.Type, asked dnsmessage.Typ
 		score float64
 	}
 	var cands []candidate
+	domestic := p.needDomestic(now)
 	for _, r := range p.inUse() {
-		if r.svc == first.svc {
+		if r.svc == first.svc || !domestic && r.svc.isDomestic() {
 			continue
 		}
 		r.svc.mu.Lock()

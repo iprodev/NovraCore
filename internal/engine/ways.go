@@ -58,8 +58,11 @@ var (
 	// trialGrace to answer. After a trial, none for trialAgain.
 	trialAfter = 4 * time.Second
 	trialBuild = 10 * time.Second
-	trialGrace = time.Second
-	trialAgain = 20 * time.Second
+	// trialBuildDNS is trialBuild for a way over DNS, built through
+	// resolvers, a handshake of several round trips over them.
+	trialBuildDNS = 30 * time.Second
+	trialGrace    = time.Second
+	trialAgain    = 20 * time.Second
 )
 
 // errNotShared is why a chain cannot carry the session of another.
@@ -258,7 +261,22 @@ func (e *Engine) keepWays(s *session) {
 
 		// A way not over DNS, its way up, takes the place of a chosen
 		// way over DNS at once; what was kept is looked at again the
-		// next time round.
+		// next time round. Not one of a kind that carries little here
+		// (small.go): that is let go, and takes the session only once
+		// it is found to carry again (proveLittle).
+		if chosenChain.OverDNS() {
+			extras = slices.DeleteFunc(extras, func(x *extra) bool {
+				if x.index >= len(at.profile.Chains) {
+					return false
+				}
+				if little, _ := e.carriesLittle(network, at.profile.Chains, at.profile.Chains[x.index], now); little {
+					e.log.Info("another way no longer carries the session", "chain", x.ch.String(), "why", "its kind carries little on this network")
+					x.ch.Close()
+					return true
+				}
+				return false
+			})
+		}
 		if chosenChain.OverDNS() && now.Sub(lastPromote) >= promoteAfter {
 			moved := false
 			for _, x := range extras {
@@ -292,6 +310,13 @@ func (e *Engine) keepWays(s *session) {
 			for _, x := range byDNS {
 				if !standing(x.ch) {
 					continue
+				}
+				// Down having brought little, while another answers:
+				// its kind carries little here (small.go).
+				if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
+					if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
+						e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
+					}
 				}
 				if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "its way is down; another way carries the session"}); err == nil {
 					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
@@ -403,7 +428,11 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 			quiet(w.ch, false)
 		}
 	}
-	x, err := e.addWayCounted(s, at, i, at.settings.Ways.Kind() == config.WaysSplit, trialBuild, false)
+	build := trialBuild
+	if chains[i].OverDNS() {
+		build = trialBuildDNS
+	}
+	x, err := e.addWayCounted(s, at, i, at.settings.Ways.Kind() == config.WaysSplit, build, false)
 	if err != nil {
 		e.log.Info("the way made beside them did not answer either: the line stalls; nothing is counted, and the ways are waited for", "err", err)
 		stalls()
@@ -455,6 +484,11 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 		}
 		if w.own.Heard.Sub(w.own.Made) < transport.YoungFor {
 			e.note(network, c, lostYoung, now)
+		}
+		// One that carried little since it was taken, stopped while
+		// another answered, carries little here (small.go).
+		if w.x == nil && !c.OverDNS() && !s.carriedBig.Load() {
+			e.noteCarried(network, chains, c, false, now)
 		}
 		if w.x != nil {
 			e.log.Info("another way no longer carries the session", "chain", w.ch.String(), "why", "it went silent while a way of another kind answers")
@@ -508,7 +542,7 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 // cap on new connections, paid if the first was waited for already
 // (waitCap); and its ways told of.
 func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split, paid bool) transport.Env {
-	return transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
+	return transport.Env{Logger: e.log, Keep: s.keep.Load(), Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
 		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Pace: e.paceOf(c, paid),
 		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}
 }
