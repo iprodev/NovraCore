@@ -755,7 +755,10 @@ func (e *Engine) Run(ctx context.Context) {
 				e.mu.Unlock()
 				s.ctx, s.cancel = context.WithCancel(ctx)
 				s.keep.Store(transport.NewKeeper())
-				context.AfterFunc(s.ctx, func() { s.keep.Load().Close() })
+				// s is the run loop's, made nil when the session ends:
+				// this one is closed.
+				ended := s
+				context.AfterFunc(s.ctx, func() { ended.keep.Load().Close() })
 				s.work.Add(3)
 				go e.keepWays(s)
 				go e.keepBest(s)
