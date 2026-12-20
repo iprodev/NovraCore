@@ -253,8 +253,18 @@ func TestObtainWithPebble(t *testing.T) {
 	}
 	defer busy.Close()
 	r.Challenge, r.Webroot = HTTP, ""
-	if _, err := Obtain(ctx, dir, r, o); err == nil || !strings.Contains(err.Error(), "taken") {
-		t.Errorf("a taken port: %v", err)
+	// Pebble gives back a valid authorization 1 time in 100 even when told
+	// not to (rand.Intn(100) > 0 in its order): a certificate got that way
+	// needed no port, so it is asked again.
+	for try := 1; ; try++ {
+		_, err := Obtain(ctx, dir, r, o)
+		if err != nil && strings.Contains(err.Error(), "taken") {
+			break
+		}
+		if err != nil || try == 4 {
+			t.Errorf("a taken port: %v", err)
+			break
+		}
 	}
 }
 
