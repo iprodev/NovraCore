@@ -583,7 +583,10 @@ type session struct {
 	cancel context.CancelFunc
 	// keep holds what the stages of a chain given up leave for the chain
 	// that takes over: the session open over the way that was lost.
-	keep *transport.Keeper
+	// keep holds the session the chains to a server share (the session
+	// stage's), for as long as the engine is connected; a connection
+	// left for carrying little begins a new one (small.go).
+	keep atomic.Pointer[transport.Keeper]
 	// work counts the goroutines of the session: the proxy, and whichever
 	// of connector and monitor is running.
 	work sync.WaitGroup
@@ -680,7 +683,7 @@ func (e *Engine) Run(ctx context.Context) {
 			s.work.Wait()
 			// Nothing is left for a chain to come: the session ends
 			// here, told to the server over the way still up.
-			s.keep.Close()
+			s.keep.Load().Close()
 			if old != nil {
 				old.Close()
 			}
@@ -751,9 +754,8 @@ func (e *Engine) Run(ctx context.Context) {
 				e.current, e.status.Trying = gen, nil
 				e.mu.Unlock()
 				s.ctx, s.cancel = context.WithCancel(ctx)
-				keep := transport.NewKeeper()
-				s.keep = keep
-				context.AfterFunc(s.ctx, func() { keep.Close() })
+				s.keep.Store(transport.NewKeeper())
+				context.AfterFunc(s.ctx, func() { s.keep.Load().Close() })
 				s.work.Add(3)
 				go e.keepWays(s)
 				go e.keepBest(s)
@@ -916,6 +918,22 @@ func (e *Engine) Run(ctx context.Context) {
 				lost := e.out.set(nil)
 				s.chain = nil
 				apply(EventPathLost, func(st *Status) { st.Chain, st.Error = "", ev.err.Error() })
+				if errors.Is(ev.err, errCarriesLittle) {
+					// What the session had under way waits on the way
+					// that carried little: a new way would take it all
+					// over before anything new, over DNS for long. A new
+					// session; what was open through the tunnel is lost
+					// with the old one, as it was stuck.
+					old := s.keep.Swap(transport.NewKeeper())
+					stale := lost
+					lost = nil
+					go func() {
+						if stale != nil {
+							stale.Close()
+						}
+						old.Close()
+					}()
+				}
 				e.connectorFor(s, true, time.Duration(s.settings.Reconnect.GiveUpAfterS)*time.Second, lost)
 
 			case EventFailed:
@@ -937,7 +955,7 @@ func (e *Engine) Run(ctx context.Context) {
 				old := e.out.set(nil)
 				go func() {
 					failed.work.Wait()
-					failed.keep.Close()
+					failed.keep.Load().Close()
 					if old != nil {
 						old.Close()
 					}
@@ -1752,7 +1770,7 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 				if carried != nil {
 					carried(false)
 				}
-				return err
+				return fmt.Errorf("%w: %w", errCarriesLittle, err)
 			}
 			if !heard.IsZero() && time.Since(heard) < answeredWithin && (failing.IsZero() || time.Since(failing) < stuckFor) {
 				if failing.IsZero() {

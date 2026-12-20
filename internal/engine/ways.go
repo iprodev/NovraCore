@@ -542,7 +542,7 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 // cap on new connections, paid if the first was waited for already
 // (waitCap); and its ways told of.
 func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split, paid bool) transport.Env {
-	return transport.Env{Logger: e.log, Keep: s.keep, Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
+	return transport.Env{Logger: e.log, Keep: s.keep.Load(), Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
 		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Pace: e.paceOf(c, paid),
 		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}
 }
