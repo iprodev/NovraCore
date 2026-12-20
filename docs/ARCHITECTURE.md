@@ -558,12 +558,15 @@ Implemented:
   budget): one asked in the same record type first, the best scored, then
   any other. They are on for a connection's first 30 queries where there
   are two services, when they cost a few dozen queries and connecting gains
-  most from them; then on when at least 10% of the queries whose fate is
+  most from them; then on when at least 5% of the queries whose fate is
   known over the last 10 s were lost (of 30 at least), and off when fewer
-  than 5% over 30 s were: soon on, late off. (At 5% loss each way, twins
+  than 2.5% over 30 s were: soon on, late off. (At 5% loss each way, twins
   always on against off: echo p90 −39%, p50 −20%, 32 KiB −10%, way back
-  after 30 s of silence −9%, but connecting 3% slower, for twice the
-  queries; so 10% and 5%, not 5% and 2.5%. Measured 2026-12-20.) Each query of a
+  after 30 s of silence −9%, for twice the queries; connecting the same,
+  3% slower by the medians and 1% faster by the means, and its first 30
+  queries go twice whatever the thresholds. On a line that loses nothing
+  a connection sends about a tenth more queries in the bench, for those
+  30. Measured 2026-12-20; v0.71.0 had 10% and 5%.) Each query of a
   pair counts for itself, so that twins, which hide loss from the session,
   do not hide it from the count. While they are on, the wire marks its
   queries (§7.2). The server answers a copy of a query that comes while it

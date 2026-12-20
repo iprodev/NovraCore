@@ -44,8 +44,8 @@ const (
 
 // The loss twins come on at, and below which they go off.
 var (
-	twinsOnAt  = 0.10
-	twinsOffAt = 0.05
+	twinsOnAt  = 0.05
+	twinsOffAt = 0.025
 )
 
 // TwinsMode is when a link sends twin queries.
