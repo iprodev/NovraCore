@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/iprodev/novracore/internal/resolverlists"
 )
 
 // TestServicesOf: a service is the operator, not the address: Google's
@@ -658,7 +661,7 @@ func (b *logBuffer) String() string {
 func TestDomesticOnlyWhenTheOthersDoNotAnswer(t *testing.T) {
 	a, b, home := newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0)
 	was := domesticOf
-	domesticOf = func(_ string, e Endpoint) bool { return e == home.addr() }
+	domesticOf = func(e Endpoint, _ func(netip.Addr) bool) bool { return e == home.addr() }
 	defer func() { domesticOf = was }()
 	p := newPool([]Endpoint{a.addr(), b.addr(), home.addr()}, poolConfig{fanout: 1, timeout: 2 * time.Second, twins: TwinsOff, log: discardLogger()})
 	p.banSilence, p.asideAfter = 2*time.Second, time.Second
@@ -695,5 +698,32 @@ func TestDomesticOnlyWhenTheOthersDoNotAnswer(t *testing.T) {
 	}
 	if n > 4*domesticRate+domesticRate*bucket+1 {
 		t.Errorf("%d queries inside the country in 4 s: more than %d a second", n, domesticRate)
+	}
+}
+
+// TestWhatIsInsideTheCountry: the resolvers the system gives, and those
+// of Iran's list, are inside the country; one at a private address the
+// system does not give (a server on the same network) is not, nor is one
+// outside.
+func TestWhatIsInsideTheCountry(t *testing.T) {
+	system := SystemSet([]string{"192.168.1.1:53", "100.64.0.1"})
+	for resolver, want := range map[string]bool{
+		"192.168.1.1":     true,
+		"100.64.0.1":      true,
+		"10.1.0.105":      false,
+		"8.8.8.8":         false,
+		"203.0.113.5":     false,
+		"217.218.127.127": resolverlists.InIran(netip.MustParseAddr("217.218.127.127")),
+	} {
+		e, err := ParseResolver(resolver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := domesticOf(e, system); got != want {
+			t.Errorf("%s: inside the country %v, want %v", resolver, got, want)
+		}
+	}
+	if e, _ := ParseResolver("192.168.1.1"); domesticOf(e, nil) {
+		t.Error("a private address, the system not told, is inside the country")
 	}
 }

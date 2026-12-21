@@ -560,13 +560,15 @@ Implemented:
   20 s; under 30% loss with no limit it never falls from a step it kept.
   A fixed `rate_limit` turns it off.
 - **Resolvers inside the country** (core v0.72.0). The network's own
-  resolvers (`local`) and those of the list of resolvers inside Iran
-  (`internal/resolverlists`) are asked only while fewer than two services
+  resolvers, as the system gives them, and those of the list of resolvers
+  inside Iran (`internal/resolverlists`) are asked only while fewer than two services
   outside answer (not on a leave, a resolver not set aside, silent no
   longer than 10 s), and each at most 5 queries a second, growth
   included: they are there for when those outside do not answer, and a
   resolver of the operator's that a tunnel's queries go to by the hundred
-  is one the operator looks at.
+  is one the operator looks at. A resolver at a private address that the
+  system does not give, such as a server on the same network, is in the
+  `local` service but not inside the country (core v0.72.1).
 - **Bans.** A service that has answered nothing for 10 s, with at least 5
   queries in a row unanswered (one asked little is not judged), while another
   service answers now (answered within 3 s, or one of its round trips, and
