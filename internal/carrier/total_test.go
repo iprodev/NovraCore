@@ -234,13 +234,48 @@ func TestShareFell(t *testing.T) {
 		base, step totalMeasured
 		want       bool
 	}{
-		{"84 over a limit of 80, nothing else lost", totalMeasured{67, 67, 67}, totalMeasured{84, 84, 80}, true},
-		{"under the limit, nothing lost", totalMeasured{67, 67, 67}, totalMeasured{84, 84, 84}, false},
-		{"30% lost either way, chance", totalMeasured{60, 60, 29.4}, totalMeasured{75, 75, 35.3}, false},
-		{"30% lost either way, all of the step dropped", totalMeasured{60, 60, 29.4}, totalMeasured{75, 75, 29.4}, true},
+		{"84 over a limit of 80, nothing else lost", totalMeasured{67, 67, 67, 0}, totalMeasured{84, 84, 80, 0}, true},
+		{"under the limit, nothing lost", totalMeasured{67, 67, 67, 0}, totalMeasured{84, 84, 84, 0}, false},
+		{"30% lost either way, chance", totalMeasured{60, 60, 29.4, 0}, totalMeasured{75, 75, 35.3, 0}, false},
+		{"30% lost either way, all of the step dropped", totalMeasured{60, 60, 29.4, 0}, totalMeasured{75, 75, 29.4, 0}, true},
 	} {
 		if got := shareFell(tc.base, tc.step); got != tc.want {
 			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
+// TestTotalUnderAStricterLine: a line that lets 80 queries through in each
+// second, drops the rest and blocks all when it had to drop some in half
+// the seconds of any twenty: the total's steps over the limit are short
+// enough that it never does.
+func TestTotalUnderAStricterLine(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		start := time.Unix(1e9, 0)
+		tot := newTotal(nil, start)
+		line := &totalLine{limit: 80, bySecond: true, rng: rand.New(rand.NewPCG(seed, 4))}
+		var window [20]bool
+		most, i := 0, 0
+		var last float64
+		runTotal(tot, line, 500, start, 10*time.Minute, func(_ time.Duration, limit float64, trying bool, dropped int) {
+			window[i%len(window)] = dropped > 0
+			i++
+			n := 0
+			for _, d := range window {
+				if d {
+					n++
+				}
+			}
+			most = max(most, n)
+			if !trying {
+				last = limit
+			}
+		})
+		if most >= 10 {
+			t.Errorf("seed %d: the line dropped queries in %d seconds of twenty", seed, most)
+		}
+		if last > 80 || last < 48 {
+			t.Errorf("seed %d: settled at %.0f a second, the line's limit 80", seed, last)
 		}
 	}
 }
