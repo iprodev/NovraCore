@@ -137,8 +137,12 @@ type littleBench struct {
 func newLittleBench(t *testing.T, ctx context.Context, after int64) *littleBench {
 	t.Helper()
 	retry, first, off, most, look := smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook
-	t.Cleanup(func() { smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook = retry, first, off, most, look })
-	smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook = 0, 3*time.Second, 5*time.Second, 5*time.Second, 200*time.Millisecond
+	t.Cleanup(func() {
+		setKnobs(func() { smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook = retry, first, off, most, look })
+	})
+	setKnobs(func() {
+		smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook = 0, 3*time.Second, 5*time.Second, 5*time.Second, 200*time.Millisecond
+	})
 
 	dir := t.TempDir()
 	priv, _, _ := server.GenerateKey()
@@ -396,7 +400,7 @@ func TestAKindThatFallsBackWaitsLonger(t *testing.T) {
 	}
 	// The time before the next try doubles: smallRetry is 0 here, so
 	// check it against an hour.
-	smallRetry = time.Hour
+	setKnobs(func() { smallRetry = time.Hour })
 	if _, lately := b.e.carriesLittle(b.network, b.p.Chains, xhttp, now.Add(90*time.Minute)); !lately {
 		t.Error("90 minutes on, the kind that fell back once is tried again: want two hours")
 	}
