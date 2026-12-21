@@ -247,35 +247,58 @@ func TestShareFell(t *testing.T) {
 
 // TestTotalUnderAStricterLine: a line that lets 80 queries through in each
 // second, drops the rest and blocks all when it had to drop some in half
-// the seconds of any twenty: the total's steps over the limit are short
-// enough that it never does.
+// the seconds of any twenty, losing some of the rest at random besides:
+// the total's steps over the limit are short enough, and few enough in a
+// row, that it never does, and it settles under the limit.
 func TestTotalUnderAStricterLine(t *testing.T) {
-	for seed := uint64(1); seed <= 20; seed++ {
+	for _, loss := range []float64{0, 0.02, 0.05, 0.1} {
+		for seed := uint64(1); seed <= 60; seed++ {
+			start := time.Unix(1e9, 0)
+			tot := newTotal(nil, start)
+			line := &totalLine{limit: 80, loss: loss, bySecond: true, rng: rand.New(rand.NewPCG(seed, 4))}
+			var window [20]bool
+			most, i := 0, 0
+			var last float64
+			runTotal(tot, line, 500, start, 10*time.Minute, func(_ time.Duration, limit float64, trying bool, dropped int) {
+				window[i%len(window)] = dropped > 0
+				i++
+				n := 0
+				for _, d := range window {
+					if d {
+						n++
+					}
+				}
+				most = max(most, n)
+				if !trying {
+					last = limit
+				}
+			})
+			if most >= 10 {
+				t.Errorf("loss %.0f%%, seed %d: the line dropped queries in %d seconds of twenty", loss*100, seed, most)
+			}
+			if last > 80 || last < 48 {
+				t.Errorf("loss %.0f%%, seed %d: settled at %.0f a second, the line's limit 80", loss*100, seed, last)
+			}
+		}
+	}
+}
+
+// TestTotalRisesOnAGoodLine: on a line that limits nothing, asked for 400
+// a second, the total asks at 360 or more, and stays there, in 80 s from
+// its start at 50.
+func TestTotalRisesOnAGoodLine(t *testing.T) {
+	for _, loss := range []float64{0, 0.05} {
 		start := time.Unix(1e9, 0)
 		tot := newTotal(nil, start)
-		line := &totalLine{limit: 80, bySecond: true, rng: rand.New(rand.NewPCG(seed, 4))}
-		var window [20]bool
-		most, i := 0, 0
-		var last float64
-		runTotal(tot, line, 500, start, 10*time.Minute, func(_ time.Duration, limit float64, trying bool, dropped int) {
-			window[i%len(window)] = dropped > 0
-			i++
-			n := 0
-			for _, d := range window {
-				if d {
-					n++
-				}
-			}
-			most = max(most, n)
-			if !trying {
-				last = limit
+		line := &totalLine{loss: loss, rng: rand.New(rand.NewPCG(1, 9))}
+		at := -1.0
+		runTotal(tot, line, 400, start, 3*time.Minute, func(when time.Duration, limit float64, trying bool, _ int) {
+			if at < 0 && !trying && limit >= 360 {
+				at = when.Seconds()
 			}
 		})
-		if most >= 10 {
-			t.Errorf("seed %d: the line dropped queries in %d seconds of twenty", seed, most)
-		}
-		if last > 80 || last < 48 {
-			t.Errorf("seed %d: settled at %.0f a second, the line's limit 80", seed, last)
+		if at < 0 || at > 80 {
+			t.Errorf("loss %.0f%%: asked at 360 a second from %.0f s, want within 80", loss*100, at)
 		}
 	}
 }
