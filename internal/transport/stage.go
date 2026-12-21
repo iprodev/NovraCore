@@ -116,6 +116,23 @@ type PacketSizer interface {
 	MaxPacketSize() int
 }
 
+// PacketClass is what the session over a link says of a packet it writes,
+// for a link that keeps its packets in a queue until they can go (a way
+// over DNS): Keyed, that the packet carries one segment, Key, which a later
+// packet of the same Key sends again; AckOnly, that it carries nothing but
+// acknowledgements.
+type PacketClass struct {
+	Key     uint64
+	Keyed   bool
+	AckOnly bool
+}
+
+// Classifier is a link whose queue can be told how to know its packets, by
+// the session over it.
+type Classifier interface {
+	ClassifyWith(classify func(p []byte) PacketClass)
+}
+
 // PeerAddr is the net.Addr of the fixed peer at the other end of a link.
 type PeerAddr struct{}
 

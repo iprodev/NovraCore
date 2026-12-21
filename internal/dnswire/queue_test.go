@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package dnswire
+
+import (
+	"testing"
+
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// byFirstByte classifies a test packet by its first byte: 'a' for one of
+// acknowledgements alone, a digit for a segment of that number, anything
+// else for neither.
+func byFirstByte(p []byte) transport.PacketClass {
+	switch {
+	case p[0] == 'a':
+		return transport.PacketClass{AckOnly: true}
+	case p[0] >= '0' && p[0] <= '9':
+		return transport.PacketClass{Keyed: true, Key: uint64(p[0])}
+	}
+	return transport.PacketClass{}
+}
+
+func drain(q *packetQueue) []string {
+	var out []string
+	for p := q.take(); p != nil; p = q.take() {
+		out = append(out, string(p))
+	}
+	return out
+}
+
+func same(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
+// Without being told what its packets are, the queue lets them go in the
+// order they came, and when full drops the oldest.
+func TestTheQueueDropsTheOldest(t *testing.T) {
+	q := newPacketQueue(3)
+	for _, p := range []string{"w", "x", "y", "z"} {
+		q.push([]byte(p))
+	}
+	same(t, drain(q), "x", "y", "z")
+	if _, _, dropped := q.counts(); dropped != 1 {
+		t.Errorf("%d dropped, want 1", dropped)
+	}
+}
+
+// A segment sent again while its copy waits takes the copy's place, with
+// the newer bytes; acknowledgements go first; a full queue drops the
+// oldest of all.
+func TestTheQueueKnowsItsPackets(t *testing.T) {
+	q := newPacketQueue(8)
+	q.classifyWith(byFirstByte)
+	for _, p := range []string{"1 old", "2 old", "x", "a1", "1 new", "3", "a2", "2 new"} {
+		q.push([]byte(p))
+	}
+	same(t, drain(q), "a1", "a2", "1 new", "2 new", "x", "3")
+	if put, replaced, _ := q.counts(); put != 8 || replaced != 2 {
+		t.Errorf("%d put, %d took a copy's place; want 8 and 2", put, replaced)
+	}
+
+	q = newPacketQueue(3)
+	q.classifyWith(byFirstByte)
+	for _, p := range []string{"x", "a1", "y", "a2"} {
+		q.push([]byte(p))
+	}
+	same(t, drain(q), "a1", "a2", "y")
+
+	// Once a copy went, the segment sent again waits as any packet.
+	q.push([]byte("4 first"))
+	same(t, drain(q), "4 first")
+	q.push([]byte("x"))
+	q.push([]byte("4 again"))
+	same(t, drain(q), "x", "4 again")
+}
+
+// takeIf leaves the next packet first when it does not fit.
+func TestTheQueueKeepsWhatDoesNotFit(t *testing.T) {
+	q := newPacketQueue(4)
+	q.push([]byte("long packet"))
+	q.push([]byte("s"))
+	if p := q.takeIf(func(p []byte) bool { return len(p) < 4 }); p != nil {
+		t.Fatalf("took %q, which does not fit", p)
+	}
+	same(t, drain(q), "long packet", "s")
+}

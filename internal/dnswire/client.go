@@ -67,7 +67,7 @@ type ClientConn struct {
 	shape shape
 	mtu   int
 
-	out  chan []byte
+	out  *packetQueue
 	in   chan []byte
 	poll chan struct{}
 
@@ -120,7 +120,7 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		id:           NewClientID(),
 		shape:        names,
 		mtu:          mtu,
-		out:          make(chan []byte, queueSize),
+		out:          newPacketQueue(queueSize),
 		in:           make(chan []byte, queueSize),
 		poll:         make(chan struct{}, pollBurst),
 		readDeadline: deadline.New(),
@@ -197,11 +197,14 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 		return 0, net.ErrClosed
 	default:
 	}
-	select {
-	case c.out <- append([]byte(nil), p...):
-	default:
-	}
+	c.out.push(p)
 	return len(p), nil
+}
+
+// ClassifyWith has the queue of packets waiting for a query know them by
+// classify (packetQueue), as the session over the link tells it.
+func (c *ClientConn) ClassifyWith(classify func([]byte) transport.PacketClass) {
+	c.out.classifyWith(classify)
 }
 
 // ReadFrom returns the next packet from the server.
@@ -253,27 +256,25 @@ func (c *ClientConn) sendLoop() {
 	pollDelay := initPollDelay
 	timer := time.NewTimer(pollDelay)
 	defer timer.Stop()
-	var pending []byte // a packet that did not fit in the previous query
 
 	for {
 		var packets [][]byte
-		timedOut := false
+		timedOut, polled := false, false
 
-		first := pending
-		pending = nil
-		if first == nil {
-			// Real data first; consider polling only when idle.
+		// Real data first; consider polling only when idle. A packet
+		// that did not fit in the previous query is still first in the
+		// queue.
+		first := c.out.take()
+		for first == nil && !polled && !timedOut {
 			select {
-			case first = <-c.out:
-			default:
-				select {
-				case first = <-c.out:
-				case <-c.poll:
-				case <-timer.C:
-					timedOut = true
-				case <-c.closed:
-					return
-				}
+			case <-c.out.ready:
+				first = c.out.take()
+			case <-c.poll:
+				polled = true
+			case <-timer.C:
+				timedOut = true
+			case <-c.closed:
+				return
 			}
 		}
 
@@ -285,18 +286,9 @@ func (c *ClientConn) sendLoop() {
 			default:
 			}
 			// Pack whatever else is already waiting and fits.
-		fill:
-			for {
-				select {
-				case p := <-c.out:
-					if c.cfg.Profile.UpstreamSize(append(packets, p)) > capacity {
-						pending = p
-						break fill
-					}
-					packets = append(packets, p)
-				default:
-					break fill
-				}
+			fits := func(p []byte) bool { return c.cfg.Profile.UpstreamSize(append(packets, p)) <= capacity }
+			for p := c.out.takeIf(fits); p != nil; p = c.out.takeIf(fits) {
+				packets = append(packets, p)
 			}
 		}
 
