@@ -643,7 +643,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
 	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, pads: o.pads, name: o.name, from: o.from, began: now, heard: now, progress: now}
-	if w.pads {
+	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
 	// Split between its ways, the session needs each way's round trip
@@ -1402,7 +1402,13 @@ func (d *durable) writeLoop(w *way) {
 			} else {
 				d.padLeft.Add(-1)
 			}
-			batch = padded(batch)
+			// Over DNS a filter sees queries of about one size, not
+			// the sizes of writes: a pad would hide nothing there, and
+			// cost what the way can carry. The write still counts as
+			// one of those after a handshake.
+			if !w.last || padOverDNS {
+				batch = padded(batch)
+			}
 		}
 		_, err := w.rw.Write(batch)
 		if err != nil {
