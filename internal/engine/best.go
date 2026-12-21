@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
@@ -38,6 +39,25 @@ import (
 // that answers takes the session over, at once, a way of another server
 // too, though what is open through the tunnel is lost then. Nothing is
 // measured where the line stalled lately: every way is slow then.
+
+// knobs guards the settings above and others that tests change (knob,
+// setKnobs) against the goroutines of a session that ends after its test
+// has.
+var knobs sync.RWMutex
+
+// knob is the setting at d.
+func knob(d *time.Duration) time.Duration {
+	knobs.RLock()
+	defer knobs.RUnlock()
+	return *d
+}
+
+// setKnobs changes settings, in set: for tests.
+func setKnobs(set func()) {
+	knobs.Lock()
+	defer knobs.Unlock()
+	set()
+}
 
 var (
 	bestFirst  = time.Minute            // connected this long, the first look whether the way in use is slow
@@ -79,7 +99,7 @@ func (s *session) pokeBest() {
 // as long as the session lasts.
 func (e *Engine) keepBest(s *session) {
 	defer s.work.Done()
-	wait, onDNS := bestLook, time.Duration(0)
+	wait, onDNS := knob(&bestLook), time.Duration(0)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -99,12 +119,12 @@ func (e *Engine) keepBest(s *session) {
 		case bestBusyNow:
 			wait = bestBusy
 		case bestOnDNS:
-			onDNS = min(max(2*onDNS, bestOffDNS), bestDNSMax)
+			onDNS = min(max(2*onDNS, knob(&bestOffDNS)), knob(&bestDNSMax))
 			wait = onDNS
 		case bestNotSlow:
-			wait = bestAgain
+			wait = knob(&bestAgain)
 		default:
-			wait = bestLook
+			wait = knob(&bestLook)
 		}
 	}
 }
@@ -123,7 +143,7 @@ func (e *Engine) best(s *session) int {
 		return bestNotYet
 	}
 	at := <-look
-	if at.err != nil || at.gen != s.gen || time.Since(at.since) < bestFirst {
+	if at.err != nil || at.gen != s.gen || time.Since(at.since) < knob(&bestFirst) {
 		return bestNotYet
 	}
 	if at.profile.Chains[at.index].OverDNS() {
@@ -171,7 +191,7 @@ func (e *Engine) best(s *session) int {
 	// Measured only where the way in use is slow; the ways over DNS are
 	// left out where there are others.
 	rtt := chainRTT(e.out.active())
-	if rtt == 0 || rtt < bestSlow {
+	if rtt == 0 || rtt < knob(&bestSlow) {
 		e.log.Debug("the way in use answers soon: the others are not measured", "rtt", rtt.String())
 		return bestNotSlow
 	}
@@ -194,7 +214,7 @@ func (e *Engine) best(s *session) int {
 	for k, i := range ways {
 		if k > 0 {
 			select {
-			case <-time.After(bestSpaced):
+			case <-time.After(knob(&bestSpaced)):
 			case <-s.ctx.Done():
 				return bestDone
 			}
@@ -264,7 +284,7 @@ func (e *Engine) offDNS(s *session, at lookReply) int {
 	for k, i := range order {
 		if k > 0 {
 			select {
-			case <-time.After(bestSpaced):
+			case <-time.After(knob(&bestSpaced)):
 			case <-s.ctx.Done():
 				return bestDone
 			}

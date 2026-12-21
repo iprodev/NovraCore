@@ -98,7 +98,7 @@ func (k kindNote) onTrial() bool {
 // retryAfter is how long the kind is not tried after it last carried
 // little.
 func (k kindNote) retryAfter() time.Duration {
-	return smallRetry << min(k.tries, triesMost)
+	return knob(&smallRetry) << min(k.tries, triesMost)
 }
 
 // dnsCarried reports whether a way over DNS of chains carried
@@ -158,7 +158,7 @@ func (e *Engine) noteCarried(network string, chains []config.Chain, c config.Cha
 		if k.onTrial() {
 			tries++
 			e.log.Info("a kind of way that took the session after a proof carried little again: it is tried again after longer",
-				"kind", kindOf(c), "after", (smallRetry << min(tries, triesMost)).String())
+				"kind", kindOf(c), "after", (knob(&smallRetry) << min(tries, triesMost)).String())
 		}
 	}
 	e.noteSmall(network, c, tries, now)

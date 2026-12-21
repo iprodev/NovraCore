@@ -58,9 +58,11 @@ func gateWay(t *testing.T, target string) (string, *atomic.Bool) {
 // open through the tunnel going on.
 func TestDNSIsTheLastWay(t *testing.T) {
 	defer func(first, look, offDNS, rest time.Duration) {
-		bestFirst, bestLook, bestOffDNS, extraRest = first, look, offDNS, rest
+		setKnobs(func() { bestFirst, bestLook, bestOffDNS, extraRest = first, look, offDNS, rest })
 	}(bestFirst, bestLook, bestOffDNS, extraRest)
-	bestFirst, bestLook, bestOffDNS, extraRest = 300*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond, 300*time.Millisecond
+	setKnobs(func() {
+		bestFirst, bestLook, bestOffDNS, extraRest = 300*time.Millisecond, 100*time.Millisecond, 300*time.Millisecond, 300*time.Millisecond
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()

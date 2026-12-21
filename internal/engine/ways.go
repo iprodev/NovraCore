@@ -108,7 +108,7 @@ func (e *Engine) keepWays(s *session) {
 		trialNot   time.Time
 	)
 	rest := func(i int, now time.Time) {
-		resting[i] = now.Add(min(extraRest<<min(failed[i], 5), extraRestMax))
+		resting[i] = now.Add(min(knob(&extraRest)<<min(failed[i], 5), extraRestMax))
 		failed[i]++
 	}
 	letGo := func(x *extra, why string) {

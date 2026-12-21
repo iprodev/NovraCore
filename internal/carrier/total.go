@@ -17,13 +17,16 @@ import (
 // The total starts at totalStart queries a second, or under the rate the
 // DNS way died at on the network (DiedNote). While it holds queries back
 // it is tried a step higher, totalStep, for a short measure (totalTrial),
-// and then set back while the step's answers come: a line that blocks all
-// when it was asked over its limit for long sees a step over it only so
-// long. If the share of its queries answered did not fall by more than
-// chance (shareFell), the answers grew with them: the step is kept and the
-// next tried; if not, the line drops what is over its limit,
-// and the total goes back under what was answered, and is tried again only
-// after totalRetry. Random loss takes as much of a higher step as of a
+// and then set back, while the step's answers come, to where it was asked
+// for the last whole measure: a line that blocks all when it was asked
+// over its limit for long sees a step over it only so long. If the share
+// of the step's queries answered did not fall by more than chance
+// (shareFell) from that of the last whole measure (not of a step kept
+// before, which may itself have been a little over the limit and lost
+// more), the answers grew with them: the step is kept and the next tried;
+// if not, the line drops what is over its limit, and the total goes back
+// under what was answered, at the share of that measure, and is tried
+// again only after totalRetry. Random loss takes as much of a higher step as of a
 // lower, so it does not hold the total back. Only a stall of the line
 // (pool.stalled), most services silent together, while it was asked at
 // the total, halves it.
@@ -45,8 +48,9 @@ const (
 	totalMeasure = 10 * time.Second
 	// totalTrial is how long a step higher is asked at: of a line that
 	// blocks when it had to drop queries in half the seconds of twenty,
-	// a step over its limit takes five, and the step below it, kept, none.
-	totalTrial = 5 * time.Second
+	// a step over its limit takes four, and two in a row, the first a
+	// little over and kept by chance, eight.
+	totalTrial = 4 * time.Second
 	totalRetry = 30 * time.Second
 	// totalLate is how long after a measure its answers are waited for:
 	// two round trips, within these bounds.
@@ -96,6 +100,11 @@ type total struct {
 	dur      time.Duration
 	tryLimit float64
 	backed   bool
+	// safe is the last measure the total was asked at for a whole
+	// measure, and held queries back in: what each step higher is held
+	// to, and the level asked at while a step's answers come.
+	safe totalMeasured
+
 	// base is the last measure in which the total held queries back, at
 	// its limit then.
 	base    totalMeasured
@@ -256,6 +265,25 @@ func (t *total) tryLocked(now time.Time, limit float64, why string) {
 	t.startLocked(now, true)
 }
 
+// heldToLocked is what a step higher's share answered is held to: the
+// last whole measure, not a step kept before it, which may itself have
+// been a little over a line's limit and lost more; t.mu is held.
+func (t *total) heldToLocked() totalMeasured {
+	if t.safe.sent > 0 && t.safe.answered > 0 {
+		return t.safe
+	}
+	return t.base
+}
+
+// backLocked is the level asked at while a step's answers come: that of
+// the last whole measure, not a step kept before it; t.mu is held.
+func (t *total) backLocked() float64 {
+	if t.safe.limit > 0 {
+		return min(t.base.limit, t.safe.limit)
+	}
+	return t.base.limit
+}
+
 // setLocked sets the total's limit; t.mu is held.
 func (t *total) setLocked(limit float64, why string) {
 	limit = min(totalMax, max(totalFloor, limit))
@@ -303,7 +331,7 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 		// The step's time is over: back to the step below while its
 		// answers come.
 		t.backed = true
-		t.setLocked(t.base.limit, "")
+		t.setLocked(t.backLocked(), "")
 	}
 	late := min(totalLateMax, max(totalLateMin, 2*srtt))
 	if now.Sub(t.from) < t.dur+late {
@@ -311,7 +339,7 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 	}
 	if t.spoiled || !t.stallFrom.IsZero() {
 		if t.trying {
-			t.setLocked(t.base.limit, "")
+			t.setLocked(t.backLocked(), "")
 		}
 		t.startLocked(now, false)
 		return t.lastChanged, was, t.limit
@@ -326,9 +354,11 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 		grewSent := m.sent/t.base.sent - 1
 		switch {
 		case grewSent < totalNoTry*(totalStep-1):
-			// The queries did not fill the step: it says nothing.
+			// The queries did not fill the step: it says nothing, and
+			// the last step kept is what they need.
 			t.hasBase = false
-		case !shareFell(t.base, m):
+			t.setLocked(t.base.limit, "")
+		case !shareFell(t.heldToLocked(), m):
 			t.base, t.hasBase = m, t.held > 0
 			if !t.hasBase {
 				break
@@ -336,13 +366,14 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 			t.tryLocked(now, m.limit*totalStep, "a step higher brought more answers")
 			return t.lastChanged, was, t.limit
 		default:
-			share := t.base.answered / t.base.sent
+			held := t.heldToLocked()
+			share := held.answered / held.sent
 			t.setLocked(min(t.base.limit, totalBack*m.answered/share), "a step higher brought no more answers")
 			t.hasBase = false
 			t.nextTry = now.Add(totalRetry)
 		}
 	case t.held > 0:
-		t.base, t.hasBase = m, true
+		t.base, t.hasBase, t.safe = m, true, m
 		if !now.Before(t.nextTry) {
 			t.tryLocked(now, t.limit*totalStep, "trying a step higher")
 			return t.lastChanged, was, t.limit

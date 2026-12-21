@@ -102,7 +102,7 @@ func (e *Engine) checkOthers(s *session) int {
 			select {
 			case <-s.ctx.Done():
 				return k
-			case <-time.After(bestSpaced):
+			case <-time.After(knob(&bestSpaced)):
 			}
 		}
 		c := at.profile.Chains[i]

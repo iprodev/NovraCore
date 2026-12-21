@@ -536,18 +536,24 @@ Implemented:
   links: 50 queries a second at first, with bursts of four seconds' worth
   (as two services' buckets were).
   While it holds queries back, after a measure of 10 s, it is tried a
-  step higher (×1.25) for 5 s, and set back to the step below while that
-  step's answers come (two round trips, 1 to 5 s): a line that blocks all
-  when it had to drop queries in half the seconds of twenty sees a step
-  over its limit for 5 of them (core v0.73.0; 10 to 15 s before, which
-  such a line blocked for). If the share of the step's queries answered
-  fell by no more than chance (three standard errors and a hundredth: a
-  step a little over a line's limit that loses nothing else drops a few
-  in every second, which a line that blocks on that blocks for), the
-  step is kept and the next tried at once; if not, the
-  line drops what is over its limit, and the budget goes back to 0.9 of
-  the answers a second over the share answered at the step below (under
-  the line's limit), and no step is tried for 30 s. A measure in which the
+  step higher (×1.25) for 4 s (core v0.74.0; 5 s in v0.73.0, 10 to 15 s
+  before, which a line that blocks all when it had to drop queries in
+  half the seconds of twenty blocked for), and set back, while that
+  step's answers come (two round trips, 1 to 5 s), to the level of the
+  last whole measure. If the share of the step's queries answered fell by
+  no more than chance (three standard errors and a hundredth: a step a
+  little over a line's limit that loses nothing else drops a few in every
+  second, which a line that blocks on that blocks for) from that of the
+  last whole measure, the step is kept and the next tried at once; if
+  not, the line drops what is over its limit, and the budget goes back to
+  0.9 of the answers a second over the share answered at that measure
+  (under the line's limit), and no step is tried for 30 s. Held to the
+  last step kept instead, as in v0.73.0, a step a little over the limit
+  and kept by chance had the next one judged against a share already
+  lowered, and the way back put over the limit: on a line that also lost
+  2 % of queries at random, such a line blocked in 46 runs of 300 of a
+  simulation, at 5 % in 295; now in none, at 10 % too. Two steps over the
+  limit in a row take 8 seconds of twenty. A measure in which the
   queries did not fill the step says nothing. Random loss takes as much of
   a higher step as of a lower, so it never takes the budget down from a
   step it kept; only a stall of the line does (below), one that began
