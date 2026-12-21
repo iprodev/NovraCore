@@ -120,7 +120,7 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		id:           NewClientID(),
 		shape:        names,
 		mtu:          mtu,
-		out:          newPacketQueue(queueSize),
+		out:          newPacketQueue(queueSize, nil),
 		in:           make(chan []byte, queueSize),
 		poll:         make(chan struct{}, pollBurst),
 		readDeadline: deadline.New(),
@@ -207,6 +207,18 @@ func (c *ClientConn) ClassifyWith(classify func([]byte) transport.PacketClass) {
 	c.out.classifyWith(classify)
 }
 
+// OnLeave has left told of each packet as it leaves the queue for a query,
+// with how long it waited (transport.Departures).
+func (c *ClientConn) OnLeave(left func(to net.Addr, p []byte, waited time.Duration)) {
+	c.out.onLeave(left)
+}
+
+// Holds reports whether a packet of key waits for a query
+// (transport.Departures).
+func (c *ClientConn) Holds(_ net.Addr, key uint64) bool {
+	return c.out.holds(key)
+}
+
 // ReadFrom returns the next packet from the server.
 func (c *ClientConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
@@ -264,11 +276,11 @@ func (c *ClientConn) sendLoop() {
 		// Real data first; consider polling only when idle. A packet
 		// that did not fit in the previous query is still first in the
 		// queue.
-		first := c.out.take()
-		for first == nil && !polled && !timedOut {
+		it, ok := c.out.take()
+		for !ok && !polled && !timedOut {
 			select {
 			case <-c.out.ready:
-				first = c.out.take()
+				it, ok = c.out.take()
 			case <-c.poll:
 				polled = true
 			case <-timer.C:
@@ -278,8 +290,8 @@ func (c *ClientConn) sendLoop() {
 			}
 		}
 
-		if first != nil {
-			packets = append(packets, first)
+		if ok {
+			packets = append(packets, c.out.went(it))
 			// A data query also serves as one owed poll.
 			select {
 			case <-c.poll:
@@ -287,8 +299,8 @@ func (c *ClientConn) sendLoop() {
 			}
 			// Pack whatever else is already waiting and fits.
 			fits := func(p []byte) bool { return c.cfg.Profile.UpstreamSize(append(packets, p)) <= capacity }
-			for p := c.out.takeIf(fits); p != nil; p = c.out.takeIf(fits) {
-				packets = append(packets, p)
+			for it, ok := c.out.takeIf(fits); ok; it, ok = c.out.takeIf(fits) {
+				packets = append(packets, c.out.went(it))
 			}
 		}
 

@@ -796,6 +796,22 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   alone go before the rest; and a full queue drops its oldest packet, not
   the newest. A packet KCP did not write, or of other segments, waits in
   turn.
+- From core v0.75.0 the queue also tells KCP when each packet leaves it
+  (`transport.Departures`), at the client and the server, and KCP is
+  Novra's copy of kcp-go (internal/kcp, NOVRA.md): a segment whose copy
+  still waits is not written again, by its timer or by acks of later
+  segments, nor its timeout grown; when its copy goes, it counts as sent
+  then, its date moved forward by the time it waited, so that the round
+  trip is measured from when it went and its timer starts then. Before, the
+  server measured the time its packets waited for a query as part of the
+  round trip: its timeout came to seconds, where the app's was under one,
+  and grew while a silence lasted; on a line of 300 ms round trips losing
+  10% each way, at 20 queries a second, the server's timeout was 4.3 to
+  7 s (the app's 0.8), and it sent 100 to 111 of 115 segments again; now
+  0.4 s, and 28 to 32 (TestTheServersTimerIsNearTheApps). A packet taken
+  for an answer it does not fit, and kept for a roomier one, still counts
+  as waiting: it goes after packets taken later, and until then KCP had
+  written another copy of it.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
   packet size is 138. A response carries up to 932 bytes of downstream
@@ -2585,7 +2601,7 @@ In use:
 
 | Module                                  | Use                       | Licence    |
 |-----------------------------------------|---------------------------|------------|
-| `github.com/xtaci/kcp-go/v5` **v5.7.3** | KCP                       | MIT        |
+| `github.com/xtaci/kcp-go/v5` **v5.7.3** | KCP, as a copy in internal/kcp with a small change (its NOVRA.md) | MIT |
 | `github.com/xtaci/smux`                 | stream multiplexing       | MIT        |
 | `github.com/flynn/noise`                | Noise protocol            | BSD-3      |
 | `golang.org/x/net` (`dns/dnsmessage`, `http2`) | DNS messages, HTTP/2 | BSD-3    |
@@ -2599,7 +2615,10 @@ In use:
 | `github.com/quic-go/qpack`              | HTTP/3 header compression | MIT        |
 
 kcp-go is held at v5.7.3: from v5.7.4 it depends on `juju/ratelimit`, which is
-LGPL-3.0. Its own dependencies (`reedsolomon`, `cpuid`, `tjfoc/gmsm`,
+LGPL-3.0. It is copied into internal/kcp, with Novra's change written in its
+NOVRA.md, because a `replace` would not hold for NovraServer and the app; the
+module is still required, by the test that the copy is v5.7.3 and that change
+alone. Its own dependencies (`reedsolomon`, `cpuid`, `tjfoc/gmsm`,
 `pkg/errors`, `x/crypto`, `x/sys`, `x/time`) are MIT, Apache-2.0 or BSD.
 
 uTLS is taken at v1.8.2 or later: earlier releases have published advisories

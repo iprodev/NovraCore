@@ -490,21 +490,21 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 	defer timer.Stop()
 
 	for {
-		if p := cq.takeKept(fits); p != nil {
-			payload = s.cfg.Profile.AppendFrame(payload, p)
+		if it, ok := cq.takeKept(fits); ok {
+			payload = s.cfg.Profile.AppendFrame(payload, cq.out.went(it))
 			continue
 		}
 		if len(cq.kept) >= maxKept {
 			return payload, nil // what waits does not fit this answer
 		}
-		p := cq.out.take()
-		for p == nil {
+		it, ok := cq.out.take()
+		for !ok {
 			if len(payload) > 0 {
 				return payload, nil // only the first packet is waited for
 			}
 			select {
 			case <-cq.out.ready:
-				p = cq.out.take()
+				it, ok = cq.out.take()
 			case <-timer.C:
 				return payload, nil
 			case r := <-s.pending:
@@ -514,12 +514,12 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 			}
 		}
 		switch {
-		case fits(p):
-			payload = s.cfg.Profile.AppendFrame(payload, p)
-		case s.cfg.Profile.FrameSize(len(p)) > roomiest:
-			// It can never fit; drop it.
+		case fits(it.p):
+			payload = s.cfg.Profile.AppendFrame(payload, cq.out.went(it))
+		case s.cfg.Profile.FrameSize(len(it.p)) > roomiest:
+			cq.out.drop(it) // it can never fit
 		default:
-			cq.kept = append(cq.kept, p)
+			cq.kept = append(cq.kept, it)
 		}
 	}
 }
@@ -582,6 +582,7 @@ type sessionConn struct {
 	// classify is how the session over the link knows its packets, for
 	// each client's queue (packetQueue).
 	classify func([]byte) transport.PacketClass
+	left     func(to net.Addr, p []byte, waited time.Duration)
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -599,21 +600,21 @@ type clientQueue struct {
 	out *packetQueue
 	// kept are packets that did not fit the answer they were taken for,
 	// oldest first.
-	kept     [][]byte
+	kept     []queued
 	lastSeen time.Time
 	// record is the type of the client's latest query.
 	record Record
 }
 
 // takeKept takes the oldest kept packet that fits.
-func (q *clientQueue) takeKept(fits func([]byte) bool) []byte {
-	for i, p := range q.kept {
-		if fits(p) {
+func (q *clientQueue) takeKept(fits func([]byte) bool) (queued, bool) {
+	for i, it := range q.kept {
+		if fits(it.p) {
 			q.kept = append(q.kept[:i], q.kept[i+1:]...)
-			return p
+			return it, true
 		}
 	}
-	return nil
+	return queued{}, false
 }
 
 func newSessionConn() *sessionConn {
@@ -630,8 +631,9 @@ func (c *sessionConn) queue(id ClientID) *clientQueue {
 	defer c.mu.Unlock()
 	q, ok := c.clients[id]
 	if !ok {
-		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now()}
+		q = &clientQueue{out: newPacketQueue(queueSize, ClientAddr(id)), lastSeen: time.Now()}
 		q.out.classifyWith(c.classify)
+		q.out.onLeave(c.left)
 		c.clients[id] = q
 	}
 	return q
@@ -697,6 +699,30 @@ func (c *sessionConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	c.queue(ClientID(to)).out.push(p)
 	return len(p), nil
+}
+
+// OnLeave has left told of each packet as it leaves a client's queue for
+// an answer, with how long it waited (transport.Departures).
+func (c *sessionConn) OnLeave(left func(to net.Addr, p []byte, waited time.Duration)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.left = left
+	for _, q := range c.clients {
+		q.out.onLeave(left)
+	}
+}
+
+// Holds reports whether a packet of key waits for an answer to the client
+// at to (transport.Departures).
+func (c *sessionConn) Holds(to net.Addr, key uint64) bool {
+	a, ok := to.(ClientAddr)
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	q := c.clients[ClientID(a)]
+	c.mu.Unlock()
+	return q != nil && q.out.holds(key)
 }
 
 // ClassifyWith has each client's queue of packets waiting for an answer

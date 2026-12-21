@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtaci/kcp-go/v5"
+	"github.com/iprodev/novracore/internal/kcp"
 
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/phase"
@@ -128,10 +128,24 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		link.Close()
 		return nil, err
 	}
+	if d, ok := link.(transport.Departures); ok {
+		conv := conn.GetConv()
+		d.OnLeave(func(_ net.Addr, p []byte, waited time.Duration) {
+			kcpLeft(p, waited, func(c, sn, ts uint32) {
+				if c == conv {
+					conn.Left(sn, ts)
+				}
+			})
+		})
+		conn.SetWaiting(func(sn uint32) bool { return d.Holds(nil, kcpKey(conv, sn)) })
+	}
 	if err := configureKCP(conn, mtu); err != nil {
 		conn.Close()
 		link.Close()
 		return nil, err
+	}
+	if kcpOpened != nil {
+		kcpOpened(conn, false)
 	}
 
 	deadline, ok := ctx.Deadline()
@@ -174,6 +188,18 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 	if c, ok := pc.(transport.Classifier); ok {
 		c.ClassifyWith(kcpClass)
 	}
+	d, departs := pc.(transport.Departures)
+	var served kcpSessions
+	if departs {
+		d.OnLeave(func(to net.Addr, p []byte, waited time.Duration) {
+			conn := served.get(to)
+			kcpLeft(p, waited, func(conv, sn, ts uint32) {
+				if conn != nil && conv == conn.GetConv() {
+					conn.Left(sn, ts)
+				}
+			})
+		})
+	}
 	ln, err := kcp.ServeConn(nil, 0, 0, pc)
 	if err != nil {
 		return err
@@ -199,9 +225,18 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 			conn.Close()
 			return err
 		}
+		if departs {
+			to, conv := conn.RemoteAddr(), conn.GetConv()
+			conn.SetWaiting(func(sn uint32) bool { return d.Holds(to, kcpKey(conv, sn)) })
+			served.put(to, conn)
+		}
+		if kcpOpened != nil {
+			kcpOpened(conn, true)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer served.drop(conn)
 			serveKCP(ctx, conn, cfg, handle)
 		}()
 	}
@@ -262,6 +297,64 @@ const (
 	kcpOverhead = 24
 )
 
+// kcpOpened, if set, is told of each KCP session opened over a link, at
+// the client or the server: for tests.
+var kcpOpened func(conn *kcp.UDPSession, server bool)
+
+// kcpSessions are the sessions served over a link whose queue tells of
+// departures (transport.Departures), by where each one's packets go.
+type kcpSessions struct {
+	mu sync.Mutex
+	by map[string]*kcp.UDPSession
+}
+
+func (s *kcpSessions) put(to net.Addr, conn *kcp.UDPSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.by == nil {
+		s.by = map[string]*kcp.UDPSession{}
+	}
+	s.by[to.String()] = conn
+}
+
+func (s *kcpSessions) get(to net.Addr) *kcp.UDPSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.by[to.String()]
+}
+
+func (s *kcpSessions) drop(conn *kcp.UDPSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if to := conn.RemoteAddr().String(); s.by[to] == conn {
+		delete(s.by, to)
+	}
+}
+
+// kcpKey is the key of segment sn of conversation conv (kcpClass).
+func kcpKey(conv, sn uint32) uint64 { return uint64(conv)<<32 | uint64(sn) }
+
+// kcpLeft is told of a packet KCP wrote as it leaves the queue of a way
+// over DNS, having waited there: each segment of data in it is dated as
+// sent now, so that KCP measures the round trip from when it went, not from
+// when it was put in the queue, and is told to each(conv, sn, its date).
+// Acknowledgements are left as they are: their dates are the other end's.
+func kcpLeft(p []byte, waited time.Duration, each func(conv, sn, ts uint32)) {
+	ms := uint32(waited / time.Millisecond)
+	for len(p) >= kcpOverhead {
+		n := binary.LittleEndian.Uint32(p[20:24])
+		if uint64(n) > uint64(len(p)-kcpOverhead) {
+			return
+		}
+		if p[4] == kcpPush {
+			ts := binary.LittleEndian.Uint32(p[8:12]) + ms
+			binary.LittleEndian.PutUint32(p[8:12], ts)
+			each(binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[12:16]), ts)
+		}
+		p = p[kcpOverhead+int(n):]
+	}
+}
+
 // kcpClass is what a packet KCP writes is, for the queue of a way over DNS
 // (transport.PacketClass): keyed by its conversation and the segment's
 // number when it carries one segment of data and nothing else, which KCP
@@ -282,7 +375,7 @@ func kcpClass(p []byte) transport.PacketClass {
 		switch p[4] {
 		case kcpPush:
 			pushes++
-			c.Key = uint64(binary.LittleEndian.Uint32(p[0:4]))<<32 | uint64(binary.LittleEndian.Uint32(p[12:16]))
+			c.Key = kcpKey(binary.LittleEndian.Uint32(p[0:4]), binary.LittleEndian.Uint32(p[12:16]))
 		case kcpAck:
 			acks++
 		default:

@@ -41,9 +41,10 @@ fmt-check:
 
 license-check: header-check deps-check
 
-# Every Go file starts with the SPDX line.
+# Every Go file starts with the SPDX line, but kcp-go's own (MIT), copied in
+# internal/kcp (internal/kcp/NOVRA.md).
 header-check:
-	@bad=$$(find . -name '*.go' -not -path './.git/*' | sort | while read -r f; do \
+	@bad=$$(find . -name '*.go' -not -path './.git/*' -not \( -path './internal/kcp/*' -not -name 'novra*' \) | sort | while read -r f; do \
 	  [ "$$(head -n 1 "$$f")" = "$(SPDX)" ] || echo "$$f"; done); \
 	if [ -n "$$bad" ]; then echo "missing SPDX header:"; echo "$$bad"; exit 1; fi
 

@@ -5,6 +5,7 @@ package transport
 import (
 	"context"
 	"net"
+	"time"
 )
 
 // Kind is the role a stage plays in a chain.
@@ -131,6 +132,20 @@ type PacketClass struct {
 // the session over it.
 type Classifier interface {
 	ClassifyWith(classify func(p []byte) PacketClass)
+}
+
+// Departures is a link whose queue tells the session over it when each
+// packet leaves, and whether one of a segment still waits: the session
+// then counts a segment as sent when it has gone, not when it was put in
+// the queue.
+type Departures interface {
+	// OnLeave has left told of each packet as it leaves the queue toward
+	// to, with how long it waited there, before it goes: left may change
+	// it.
+	OnLeave(left func(to net.Addr, p []byte, waited time.Duration))
+	// Holds reports whether a packet of key (PacketClass) waits in the
+	// queue toward to.
+	Holds(to net.Addr, key uint64) bool
 }
 
 // PeerAddr is the net.Addr of the fixed peer at the other end of a link.
