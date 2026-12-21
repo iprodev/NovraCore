@@ -877,13 +877,15 @@ func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 		return nil
 	}
 	domestic := p.needDomestic(now)
-	var cands, waiting []*resolver
+	exploring := rand.IntN(p.explore) == 0
+	var cands, quiet, waiting []*resolver
 	for _, r := range all {
 		if r.svc == but || !domestic && r.svc.isDomestic() {
 			continue
 		}
 		r.svc.mu.Lock()
 		banned := !r.svc.bannedUntil.IsZero() && (now.Before(r.svc.bannedUntil) || r.svc.testing)
+		silent := r.svc.silentForLocked(now) > p.banSilence
 		r.svc.mu.Unlock()
 		if banned {
 			continue
@@ -891,11 +893,22 @@ func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 		r.mu.Lock()
 		ok := r.usable(now)
 		r.mu.Unlock()
-		if ok {
-			cands = append(cands, r)
-		} else {
+		switch {
+		case !ok:
 			waiting = append(waiting, r)
+		case silent:
+			quiet = append(quiet, r)
+		default:
+			cands = append(cands, r)
 		}
+	}
+	// A resolver of a service silent for longer than banSilence is asked
+	// only when none other can be, or to explore: its round trip, from
+	// before it fell silent, would otherwise have it chosen over one not
+	// yet asked, such as one inside the country when those outside are
+	// cut.
+	if len(cands) == 0 || exploring {
+		cands = append(cands, quiet...)
 	}
 	if len(cands) == 0 {
 		var soonest *resolver
@@ -915,7 +928,6 @@ func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 	}
 
 	picked := make([]*resolver, 0, n)
-	exploring := rand.IntN(p.explore) == 0
 	for len(picked) < n && len(cands) > 0 {
 		i := rand.IntN(len(cands))
 		if len(cands) > 1 && !(exploring && len(picked) == 0) {
