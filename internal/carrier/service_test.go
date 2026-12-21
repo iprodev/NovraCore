@@ -657,7 +657,7 @@ func (b *logBuffer) String() string {
 
 // TestDomesticOnlyWhenTheOthersDoNotAnswer: a resolver inside the country
 // is asked nothing while two services outside answer; once they are
-// silent, it is asked, and no more than domesticRate a second.
+// silent, it is asked, with the budget any service has.
 func TestDomesticOnlyWhenTheOthersDoNotAnswer(t *testing.T) {
 	a, b, home := newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0)
 	was := domesticOf
@@ -696,8 +696,8 @@ func TestDomesticOnlyWhenTheOthersDoNotAnswer(t *testing.T) {
 	if n == 0 {
 		t.Fatal("nothing asked inside the country with none outside answering")
 	}
-	if n > 4*domesticRate+domesticRate*bucket+1 {
-		t.Errorf("%d queries inside the country in 4 s: more than %d a second", n, domesticRate)
+	if n <= 4*modemRate+modemRate*bucket+1 {
+		t.Errorf("%d queries inside the country in 4 s: no more than the %d a second it once was held to", n, modemRate)
 	}
 }
 
@@ -725,5 +725,99 @@ func TestWhatIsInsideTheCountry(t *testing.T) {
 	}
 	if e, _ := ParseResolver("192.168.1.1"); domesticOf(e, nil) {
 		t.Error("a private address, the system not told, is inside the country")
+	}
+}
+
+// TestOneResolverInsideCarriesAsOneOutside: with every service outside cut
+// and one resolver of Iran's list answering, the DNS way is asked as much
+// as with one service outside answering: in a cut it is the way.
+func TestOneResolverInsideCarriesAsOneOutside(t *testing.T) {
+	answeredOver := func(p *pool, warm, d time.Duration) uint64 {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			buf := make([]byte, 4096)
+			for ctx.Err() == nil {
+				p.SetReadDeadline(time.Now().Add(time.Second))
+				p.ReadFrom(buf)
+			}
+		}()
+		answered := func() (n uint64) {
+			for _, s := range p.Stats() {
+				n += s.Answered
+			}
+			return n
+		}
+		ask := func(d time.Duration) {
+			for end := time.Now().Add(d); time.Now().Before(end); {
+				msg, _ := query(t)
+				p.WriteTo(msg, nil)
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		ask(warm)
+		before := answered()
+		ask(d)
+		return answered() - before
+	}
+
+	out := newBanningResolver(t, 0, 0)
+	p := newPool([]Endpoint{out.addr()}, poolConfig{fanout: 1, timeout: 2 * time.Second, twins: TwinsOff, log: discardLogger()})
+	outside := answeredOver(p, 4*time.Second, 6*time.Second)
+	p.Close()
+
+	a, b, home := newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0), newBanningResolver(t, 0, 0)
+	a.silent.Store(true)
+	b.silent.Store(true)
+	was := domesticOf
+	domesticOf = func(e Endpoint, _ func(netip.Addr) bool) bool { return e == home.addr() }
+	defer func() { domesticOf = was }()
+	q := newPool([]Endpoint{a.addr(), b.addr(), home.addr()}, poolConfig{fanout: 1, timeout: 2 * time.Second, twins: TwinsOff, log: discardLogger()})
+	q.banSilence, q.asideAfter = 2*time.Second, time.Second
+	defer q.Close()
+	inside := answeredOver(q, 4*time.Second, 6*time.Second)
+	t.Logf("answered in 6 s: %d with one service outside, %d with one resolver inside and those outside cut", outside, inside)
+	if float64(inside) < 0.8*float64(outside) {
+		t.Errorf("one resolver inside answered %d in 6 s, one service outside %d", inside, outside)
+	}
+}
+
+// TestTheModemStartsLow: a service with a resolver the system gives at a
+// private address, the home's modem, starts at modemRate queries a second
+// and grows from there as any other; one of the operator's, given by the
+// system at an address outside, starts as any other.
+func TestTheModemStartsLow(t *testing.T) {
+	system := SystemSet([]string{"192.168.1.1", "217.218.155.155"})
+	modem, _ := ParseResolver("192.168.1.1")
+	operator, _ := ParseResolver("217.218.155.155")
+	p := newPool([]Endpoint{modem}, poolConfig{fanout: 1, timeout: time.Second, twins: TwinsOff, log: discardLogger(), system: system})
+	defer p.Close()
+	svc := p.services.get(ServiceOf(modem, system), time.Now())
+	svc.mu.Lock()
+	limit := svc.limit
+	svc.mu.Unlock()
+	if limit != modemRate {
+		t.Errorf("the modem's service starts at %v a second, want %v", limit, modemRate)
+	}
+	now := time.Now()
+	svc.grow(now, false, time.Second)
+	svc.mu.Lock()
+	svc.held = 1
+	svc.mu.Unlock()
+	svc.grow(now.Add(2*time.Second), false, time.Second)
+	svc.mu.Lock()
+	limit = svc.limit
+	svc.mu.Unlock()
+	if limit <= modemRate {
+		t.Errorf("the modem's service, holding queries back, did not grow: %v a second", limit)
+	}
+	q := newPool([]Endpoint{operator}, poolConfig{fanout: 1, timeout: time.Second, twins: TwinsOff, log: discardLogger(), system: system})
+	defer q.Close()
+	svc = q.services.get(ServiceOf(operator, system), time.Now())
+	svc.mu.Lock()
+	limit = svc.limit
+	svc.mu.Unlock()
+	if limit != startRate {
+		t.Errorf("the operator's service starts at %v a second, want %v", limit, startRate)
 	}
 }
