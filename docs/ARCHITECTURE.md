@@ -512,7 +512,10 @@ Implemented:
   good resolvers without putting all load on one; of one service's resolvers,
   the same way (a lossy UDP loses to the same service's TCP: tested). Scores
   are comparable across transports: only the time to an answer counts. A
-  query fanned out goes to as many services, not to one twice.
+  query fanned out goes to as many services, not to one twice. A service
+  silent for longer than 10 s is asked only when no other can be, or to
+  explore: its round trip from before it fell silent would have it chosen
+  over a resolver not yet asked (core v0.72.1).
 - **Exploring.** One query in 32 goes to a resolver chosen without regard to
   its score, so that a resolver not tried yet, or one that looked bad a while
   ago, can prove better than the ones in use.
