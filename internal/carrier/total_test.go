@@ -22,6 +22,8 @@ type totalLine struct {
 	bySecond bool
 	second   time.Time
 	count    int
+	// empty: the answers bring none of the tunnel's packets.
+	empty bool
 }
 
 func (l *totalLine) passes(now time.Time) bool {
@@ -74,7 +76,7 @@ func runTotal(t *total, line *totalLine, demand float64, start time.Time, d time
 				dropped++
 			}
 			if line.passes(now) {
-				t.answeredAt(now, now.Add(300*time.Millisecond))
+				t.answeredAt(now, now.Add(300*time.Millisecond), !line.empty)
 			}
 		}
 		if at%(500*time.Millisecond) == 0 {
@@ -173,6 +175,44 @@ func TestTotalIsNotHeldBackByRandomLoss(t *testing.T) {
 		}
 		if last < 300 {
 			t.Errorf("seed %d: the total reached only %.0f in 5 minutes, asked for 400", seed, last)
+		}
+	}
+}
+
+// TestEmptyAnswersDoNotRaiseTheTotal: answers that bring none of the
+// tunnel's packets are no sign that the way carries more, however many
+// come: no step higher is tried on them, and one under way when they come
+// so is not kept. Once they bring packets again, it grows.
+func TestEmptyAnswersDoNotRaiseTheTotal(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		start := time.Unix(1e9, 0)
+		tot := newTotal(nil, start)
+		line := &totalLine{loss: 0.1, empty: true, rng: rand.New(rand.NewPCG(seed, 4))}
+		highest := 0.0
+		most := func(_ time.Duration, limit float64, _ bool, _ int) { highest = max(highest, limit) }
+		runTotal(tot, line, 400, start, 3*time.Minute, most)
+		if highest > totalStart {
+			t.Errorf("seed %d: on empty answers the total rose to %.0f", seed, highest)
+		}
+		line.empty = false
+		runTotal(tot, line, 400, start.Add(3*time.Minute), 2*time.Minute, most)
+		if highest < 1.5*totalStart {
+			t.Errorf("seed %d: answers that carry took the total only to %.0f", seed, highest)
+		}
+		// Empty from now on: the step under way is not kept, and none
+		// is tried after it.
+		at := start.Add(5 * time.Minute)
+		tot.mu.Lock()
+		kept := tot.limit
+		if tot.trying {
+			kept = tot.base.limit
+		}
+		tot.mu.Unlock()
+		line.empty = true
+		var last float64
+		runTotal(tot, line, 400, at, 2*time.Minute, func(_ time.Duration, limit float64, _ bool, _ int) { last = limit })
+		if last > kept*totalStep {
+			t.Errorf("seed %d: with the answers empty the total went on from %.0f to %.0f", seed, kept, last)
 		}
 	}
 }

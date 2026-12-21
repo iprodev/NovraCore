@@ -270,6 +270,17 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 		}
 	}
 	cfg.services = d.services
+	// Each resolver starts in the type it was found to carry, in the links
+	// closed and those open now, the open ones having the last word.
+	records := maps.Clone(cfg.records)
+	if records == nil {
+		records = map[string]string{}
+	}
+	maps.Copy(records, d.learned)
+	for p := range d.pools {
+		maps.Copy(records, learnedOf(p.Stats()))
+	}
+	cfg.records = records
 	p := newPool(d.resolvers, cfg)
 	p.setOff(d.off)
 	if d.pools == nil {

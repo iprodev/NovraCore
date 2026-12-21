@@ -554,7 +554,9 @@ Implemented:
   2 % of queries at random, such a line blocked in 46 runs of 300 of a
   simulation, at 5 % in 295; now in none, at 10 % too. Two steps over the
   limit in a row take 8 seconds of twenty. A measure in which the
-  queries did not fill the step says nothing. Random loss takes as much of
+  queries did not fill the step says nothing, nor does one whose answers
+  brought less than one of the tunnel's packets a second: an empty answer
+  is no sign that the way works (core v0.75.0). Random loss takes as much of
   a higher step as of a lower, so it never takes the budget down from a
   step it kept; only a stall of the line does (below), one that began
   while the queries went at 0.8 of the budget or more over the last 10 s
@@ -682,7 +684,20 @@ Implemented:
   The roomier type is tried again once it has given 20 answers in its own,
   not necessarily in a row, with three queries of no session in that type;
   one answer is enough to go back, and when none comes, twice as many
-  answers are waited for before the next try, up to 80. Before the server
+  answers are waited for before the next try, up to 80. A resolver that
+  was carrying its type and is then silent in it for 2 s (or three of its
+  round trips) over at least four queries is looked into at once, asked
+  twice in A and three times in its own (up to eight on a line that loses
+  many, so that one look in a hundred is lost whole), its own waited for a second more
+  (or as long again) once A is answered; with it up to five others asked
+  in the same type and as long unheard in it, whether asked or not, since
+  where the network stopped a type for one it did for them; and for a
+  minute after, one each half second of those in it not heard in it since
+  (core v0.75.0:
+  until then twelve queries had to come to nothing first, and the second
+  resolver of two was found out 9 s after the first). A link opened later
+  starts each resolver in the type those before it learned. Before the
+  server
   has answered, the client asks in the least roomy type of the usable
   resolvers, and starts again under a new client ID if that changes, so
   that the server sizes its packets for every resolver. `"records"` on the
@@ -793,9 +808,19 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   answer 15 times, the client's round trip from 80 ms to 12 s). So a
   packet of one segment of data that is waiting already is put in the
   place of its copy, with the newer header; packets of acknowledgements
-  alone go before the rest; and a full queue drops its oldest packet, not
-  the newest. A packet KCP did not write, or of other segments, waits in
-  turn.
+  alone go before the rest in an answer; and a full queue drops its
+  oldest packet, not the newest. A packet KCP did not write, or of other segments, waits in
+  turn. Since core v0.75.0 acknowledgements have a room of their own in
+  the queue, half as large as the data's, so that they never put data out,
+  and while both wait at the client every other query begins with data; an
+  answer is filled with whatever waits and fits what is left of it, past
+  what does not. While the client marks its
+  queries as ones that may come twice (it finds 5 % of them lost), two
+  copies of a segment may wait at the server, and the newer one's place is
+  taken: with one, over a line of 300 ms that lost 30 % each way, 32 KiB
+  took 3.4 s in the median instead of 2.4; with two, over a line that lost
+  nothing and carried 20 queries a second, 200 KB sent beside a download
+  took 97 s instead of 82.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
   packet size is 138. A response carries up to 932 bytes of downstream
@@ -822,11 +847,14 @@ server, the largest downstream packet is decided per client.
 
 An A record carries data the same way in four bytes: a lead byte of 11 plus
 its position (so 11 to 99, all public unicast), and three bytes of data. A
-set of up to 89 records holds a two-byte length and the payload. The server
-keeps a packet that does not fit the answer it is building (up to 64 per
-client, oldest first) for the next answer with room for it, rather than
-dropping it, so that clients whose resolvers ask in different types are
-served by each as far as it can be.
+set of up to 89 records holds a two-byte length and the payload. A packet
+that does not fit the answer the server is building waits in the client's
+queue, in its place, for an answer with room for it, and the smaller ones go
+past it, so that clients whose resolvers ask in different types are served
+by each as far as it can be, and a client none of whose resolvers carries
+the larger type any more still gets its acknowledgements. (Until core
+v0.75.0 up to 64 such packets were set aside per client, and with 64 there
+nothing more was sent, small packets neither.)
 
 `NULL` and `CNAME` are not planned for now: `NULL` is rarer in real traffic
 than TXT, and `CNAME` answers make resolvers chase the target.
@@ -1476,7 +1504,14 @@ Noise channel:
   after 25 s without a word, the server after 70 s; the client sooner, once
   a ping has gone unanswered and nothing at all has been heard on the way
   for 8 s (or eight round trips, if longer), as where the network it was on
-  is gone and nothing says so. A way that is slow and carries goes on, since
+  is gone and nothing says so, while another way has answered for a second
+  (six where the only others that answer are over DNS, core v0.75.0: a line
+  that stalled lets their fresh queries through at once, and what TCP sent
+  only once the system sends it again). So is a way judged that takes no
+  more, as KCP does when its window is full, while the write to it waits
+  (`watchWrite`, core v0.75.0): its writer, which looks at it otherwise,
+  is in that write, and until then such a way kept what it had under way
+  until it was given up. A way that is slow and carries goes on, since
   what it carries is heard. smux's own keep-alive is off for these sessions.
 - **Standby** (the default): a session's bytes go on its best way, the first
   one, or the quickest of those that answer when it is passed over or lost;
@@ -1521,7 +1556,34 @@ Noise channel:
   leaves DNS out while another way answers. Connecting, the chains over DNS
   are raced last, wherever they stand in the profile; kept beside, they come
   after every other; and when the chain chosen is over DNS, a chain kept
-  beside it whose way is up takes its place at once.
+  beside it whose way is up takes its place at once. A session has one way
+  over DNS: a newer one takes over what the older had under way, at once,
+  on both ends (core v0.75.0).
+- **Streams take turns over DNS** (core v0.75.0). A session's bytes go in
+  the order they were written, and each stream may have a mebibyte under
+  way before its far end reads it. Over DNS, at some tens of kilobytes a
+  second, a download put that mebibyte ahead of whatever came after it: a
+  new connection beside it opened after 22 s (20 queries a second and
+  resolver, TXT), 46 s (with 10 % lost each way), 93 s (40, in A) or not
+  within seven minutes (20, in A, 10 % lost), and nothing sent on it went
+  before that. Now, while a way over DNS carries the session, what the
+  streams have to say waits in them: a stream writes at most 4 KiB, then the
+  next has its turn, and at most 16 KiB wait in the session for the way
+  (`internal/session/room.go`), which is written to in pieces of 16 KiB, not
+  64, and in frames of 4, not 16, since a frame is read once all of it came. The same connections open in 3, 4, 9 and 19 s; what the way carries in
+  all is the same. What the session had taken in before it came to DNS from
+  another way still goes first.
+- **A way over DNS its answers have outgrown** (core v0.75.0). The server
+  sizes the packets of a KCP connection once, by the record type of its
+  first queries. Where the network then stops that type, and the resolvers
+  go on in a less roomy one, no answer has room for those packets. Until
+  v0.75.0 the connection stood still for good, its queries answered with
+  nothing. Now, once no resolver in use has carried a type as roomy for
+  0.75 s (`transport.Outgrower`), the client makes another DNS connection
+  at once, under an ID and in a type of its own, joins the same session
+  with it, and lets the old one go; nothing open through the tunnel is
+  lost. In the test (two resolvers, TXT dropped in a download), something
+  comes again within 5 to 7 s; before, nothing did.
 - The server keeps a session's pass from the connection that began it: what
   each way carries is counted under it, its cut ends the session (and tells
   the client, which does not wait), and a connection that adds a way lets
@@ -2126,7 +2188,8 @@ resolvers' pool tells a stalled line from resolvers that stop (§6.2) and
 where a second link would only ask the same services): if it answers while they stay
 silent, they were stopped, counted so, and the session moves to it at
 once; if it is not made either, the line stalls, nothing is counted, and
-no such trial is made for 20 s. A way lost young is made again once, at
+no such trial is made for 20 s. A way over DNS is in every such trial, on
+any network (below). A way lost young is made again once, at
 once; after the second in a row, not again, and the engine moves the
 session to another kind, the way left making no more connections from the
 moment that is decided. A way is kept ready beside the chosen one once that
@@ -2197,6 +2260,25 @@ kind is counted stopped and the session moves to DNS at once. A session
 back on a way over DNS has the ways tried to leave it again on the usual
 schedule (two minutes, doubling to eight), not after the half hour a look
 that took it off DNS before waits.
+
+**Reaching DNS soon** (implemented, core v0.75.0). Until then a way over DNS
+was in a trial only on a network where DNS had carried, so on a new one a
+kind that was stopped some seconds after it was made, all others being
+closed, left the session waiting: every trial was taken for a stalled line.
+Now a trial always makes one over DNS too, where the session is not on one:
+three seconds after the way of another kind, or as soon as that fails.
+Within ten seconds a way not over DNS that is up is taken; after that, or
+once none can come, the one over DNS, if the silent ways have stayed silent
+for six seconds since it was up. If the way it leaves had carried less than
+1 MB and lived under five minutes, its kind comes after the ways over DNS on
+that network from then on, as one that carries little (above), and rests at
+its address from this first time, not tried meanwhile to leave DNS either.
+In the test (a kind silent for 25 s after each 200 KB, all others closed,
+nothing known of the network) the session is on DNS 15 s after the download
+began, and stays. When connecting, a chain that waits for its turn under
+the cap on new connections does not hold the next up (`chain.Waiting`): with
+the cap used up, the ways over DNS, outside it and raced last, had their
+turn only after every other had waited for three seconds.
 
 A typical ladder:
 

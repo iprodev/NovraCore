@@ -13,6 +13,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,32 @@ const zone = "t.example.com"
 
 // startServer runs a DNS tunnel server whose streams echo their input.
 func startServer(t *testing.T, gate session.Gate) (addr string, public []byte) {
+	t.Helper()
+	return startServerWith(t, gate, nil, new(atomic.Bool))
+}
+
+// muted is a server's packets, all lost while mute is on.
+type muted struct {
+	net.PacketConn
+	mute *atomic.Bool
+}
+
+func (m muted) WriteTo(p []byte, to net.Addr) (int, error) {
+	if m.mute.Load() {
+		return len(p), nil
+	}
+	return m.PacketConn.WriteTo(p, to)
+}
+
+// MaxPacketSizeFor has the session's packets sized as without it.
+func (m muted) MaxPacketSizeFor(to net.Addr) int {
+	return m.PacketConn.(interface{ MaxPacketSizeFor(net.Addr) int }).MaxPacketSizeFor(to)
+}
+
+// startServerWith is startServer whose sessions may move, where they are
+// given, and send nothing while mute is on: its answers to the queries are
+// then empty.
+func startServerWith(t *testing.T, gate session.Gate, sessions *session.Sessions, mute *atomic.Bool) (addr string, public []byte) {
 	t.Helper()
 	priv, pub, err := noise.GenerateKey()
 	if err != nil {
@@ -48,8 +75,8 @@ func startServer(t *testing.T, gate session.Gate) (addr string, public []byte) {
 	go func() { defer wg.Done(); srv.Serve(ctx) }()
 	go func() {
 		defer wg.Done()
-		cfg := session.ServerConfig{PrivateKey: priv, Gate: gate, MTU: srv.MaxPacketSize()}
-		session.Serve(ctx, srv.Sessions(), cfg, func(_ context.Context, c net.Conn) { io.Copy(c, c) })
+		cfg := session.ServerConfig{PrivateKey: priv, Gate: gate, MTU: srv.MaxPacketSize(), Sessions: sessions}
+		session.Serve(ctx, muted{srv.Sessions(), mute}, cfg, func(_ context.Context, c net.Conn) { io.Copy(c, c) })
 	}()
 	t.Cleanup(func() { cancel(); wg.Wait() })
 	return conn.LocalAddr().String(), pub
@@ -201,6 +228,40 @@ func TestWhoIsTurnedAwayOverDNS(t *testing.T) {
 		cancel()
 		if err == nil || errors.As(err, &refused) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Answers to the queries that bring nothing of the session's are no word of
+// its server: the way is then heard no later than its last packet, by which
+// the engine tells a way that answers from one to be given up.
+func TestEmptyAnswersAreNoWordOfTheServer(t *testing.T) {
+	b := newBook()
+	userPriv, userPub, _ := noise.GenerateKey()
+	b.users[noise.FormatKey(userPub)] = noise.Admitted
+	var mute atomic.Bool
+	addr, key := startServerWith(t, b.gate, session.NewSessions(), &mute)
+	client := newClient(t, addr, map[string]any{"server_key": noise.FormatKey(key), "user_key": noise.FormatKey(userPriv)})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := echo(ctx, client, []byte("a word")); err != nil {
+		t.Fatal(err)
+	}
+	heard := client.(interface{ Heard() time.Time }).Heard
+	if since := time.Since(heard()); since > 5*time.Second {
+		t.Fatalf("heard %v ago, just after an echo", since)
+	}
+	mute.Store(true)
+	time.Sleep(time.Second) // what is on its way comes
+	last := heard()
+	time.Sleep(6 * time.Second)
+	if now := heard(); now.After(last) {
+		t.Errorf("heard again %v later, though every answer was empty", now.Sub(last))
+	}
+	mute.Store(false)
+	for deadline := time.Now().Add(10 * time.Second); !heard().After(last); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not heard again once the answers brought packets: the queries stopped")
 		}
 	}
 }

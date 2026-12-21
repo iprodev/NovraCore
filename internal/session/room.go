@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/deadline"
+)
+
+// Room for a session's streams over DNS.
+//
+// What a session carries goes in the order it was written, and each stream
+// may have a mebibyte on its way before its far end reads it. A way over
+// DNS carries some tens of kilobytes a second at best: a download put that
+// mebibyte ahead of everything else, and whatever came after it, the answer
+// to a new connection, a voice message's, waited half a minute to several
+// for its turn. So while a way over DNS carries the session, what the
+// streams have to say waits in them, not in the session: they are let write
+// a little at a time, in turn, as the way takes what was written.
+
+const (
+	// dnsAhead is how much may wait in the session for a way over DNS:
+	// what that way takes at once, so that it never waits for more.
+	dnsAhead = 16 << 10
+	// dnsTurn is the most a stream writes before the next has its turn.
+	dnsTurn = 4 << 10
+	// turnFor is for how long room is kept for a stream that was let
+	// write: one whose far end reads no more does not write then either,
+	// and must not keep the others from it.
+	turnFor = 50 * time.Millisecond
+)
+
+// turn is a stream waiting to write n bytes, or let write them.
+type turn struct {
+	n     int
+	ok    chan struct{} // closed once it may
+	kept  bool          // room is kept for it
+	timer *time.Timer
+}
+
+// overDNS reports whether a way over DNS carries the session. Under mu.
+func (d *durable) overDNS() bool { return d.primary != nil && d.primary.last && !d.closed }
+
+// waiting is how many bytes wait in the session for a way, and are to: what
+// was written and not yet sent, what is to be sent again, and what streams
+// were let write. Under mu.
+func (d *durable) waiting() int {
+	n := int(d.written-d.next) + d.letting
+	for _, s := range d.resend {
+		n += int(s.to - s.from)
+	}
+	return n
+}
+
+// letOn lets the streams that wait write, in the order they came, while
+// there is room, or no way over DNS carries the session any more. Under mu.
+func (d *durable) letOn() {
+	for len(d.queue) > 0 && (!d.overDNS() || d.waiting() < dnsAhead) {
+		t := d.queue[0]
+		d.queue[0] = nil
+		if d.queue = d.queue[1:]; len(d.queue) == 0 {
+			d.queue = nil
+		}
+		d.letting += t.n
+		t.kept = true
+		t.timer = time.AfterFunc(turnFor, func() { d.wrote(t) })
+		close(t.ok)
+	}
+}
+
+// wrote gives up the room kept for t: it wrote, or did not in its time.
+func (d *durable) wrote(t *turn) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if t.kept {
+		t.kept = false
+		t.timer.Stop()
+		d.letting -= t.n
+		d.letOn()
+	}
+}
+
+// await waits until a stream may write p, or the first bytes of it, and
+// returns how many, and its turn, given back with wrote once they are
+// written; nil where it need not wait for one. It gives up when over says
+// so, or gone is closed.
+func (d *durable) await(p int, over, gone <-chan struct{}) (n int, t *turn, err error) {
+	d.mu.Lock()
+	if !d.overDNS() {
+		d.mu.Unlock()
+		return p, nil, nil
+	}
+	t = &turn{n: min(p, dnsTurn), ok: make(chan struct{})}
+	d.queue = append(d.queue, t)
+	d.letOn()
+	d.mu.Unlock()
+	select {
+	case <-t.ok:
+		return t.n, t, nil
+	default:
+	}
+	select {
+	case <-t.ok:
+		return t.n, t, nil
+	case <-over:
+		err = os.ErrDeadlineExceeded
+	case <-gone:
+		err = net.ErrClosed
+	}
+	d.mu.Lock()
+	i := slices.Index(d.queue, t)
+	if i >= 0 {
+		d.queue = slices.Delete(d.queue, i, i+1)
+	}
+	d.mu.Unlock()
+	if i < 0 {
+		d.wrote(t) // its turn came as it gave up
+	}
+	return 0, nil, err
+}
+
+// roomy is a stream of a session that writes when the session has room for
+// it.
+type roomy struct {
+	net.Conn
+	d    *durable
+	over *deadline.Deadline // for writing
+	gone chan struct{}
+	once sync.Once
+}
+
+func newRoomy(s net.Conn, d *durable) *roomy {
+	return &roomy{Conn: s, d: d, over: deadline.New(), gone: make(chan struct{})}
+}
+
+func (r *roomy) Write(p []byte) (int, error) {
+	written := 0
+	for {
+		n, t, err := r.d.await(len(p)-written, r.over.Done(), r.gone)
+		if err != nil {
+			return written, err
+		}
+		m, err := r.Conn.Write(p[written : written+n])
+		if t != nil {
+			r.d.wrote(t)
+		}
+		if written += m; err != nil || written == len(p) {
+			return written, err
+		}
+	}
+}
+
+func (r *roomy) Close() error {
+	r.once.Do(func() { close(r.gone) })
+	return r.Conn.Close()
+}
+
+func (r *roomy) SetDeadline(t time.Time) error {
+	r.over.Set(t)
+	return r.Conn.SetDeadline(t)
+}
+
+func (r *roomy) SetWriteDeadline(t time.Time) error {
+	r.over.Set(t)
+	return r.Conn.SetWriteDeadline(t)
+}

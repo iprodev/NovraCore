@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 )
 
@@ -39,8 +40,8 @@ type bucket struct {
 
 // wait waits until another connection to server may be made, and returns
 // how long it waited; an error only if ctx ended first, its turn then given
-// back.
-func (l *limiter) wait(ctx context.Context, server string) (time.Duration, error) {
+// back. Waiting, if set, is called before a wait.
+func (l *limiter) wait(ctx context.Context, server string, waiting func()) (time.Duration, error) {
 	l.mu.Lock()
 	if l.servers == nil {
 		l.servers = map[string]*bucket{}
@@ -64,6 +65,9 @@ func (l *limiter) wait(ctx context.Context, server string) (time.Duration, error
 	l.mu.Unlock()
 	if wait <= 0 {
 		return 0, nil
+	}
+	if waiting != nil {
+		waiting()
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
@@ -92,19 +96,22 @@ func (e *Engine) paceOf(c config.Chain, paid bool) func(context.Context) (time.D
 		if first.CompareAndSwap(true, false) {
 			return 0, nil
 		}
-		return e.limit.wait(ctx, server)
+		return e.limit.wait(ctx, server, nil)
 	}
 }
 
 // waitCap waits, before chain c is built, for its first connection under
 // the cap, and says so if it waited; an error only if ctx ended first.
-// Built after it, c's stages are given paceOf(c, true).
+// Built after it, c's stages are given paceOf(c, true). In a race of
+// chains, one that waits here does not hold up the next (chain.Waiting):
+// the ways over DNS, outside the cap and last, would otherwise have their
+// turn only once every other had waited.
 func (e *Engine) waitCap(ctx context.Context, c config.Chain) error {
 	server := c.Peer()
 	if server == "" || c.OverDNS() {
 		return nil
 	}
-	waited, err := e.limit.wait(ctx, server)
+	waited, err := e.limit.wait(ctx, server, func() { chain.Waiting(ctx) })
 	if waited > 0 {
 		e.log.Info("many connections to the server were made lately: a way waited before it was made", "chain", c.Stages(), "for", waited.Round(time.Second).String())
 	}

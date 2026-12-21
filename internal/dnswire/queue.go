@@ -3,6 +3,7 @@
 package dnswire
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/iprodev/novracore/internal/transport"
@@ -19,16 +20,25 @@ import (
 //
 //   - a packet that sends again a segment still waiting takes that
 //     copy's place: it goes when the copy would have, with the newer
-//     header;
-//   - packets of nothing but acknowledgements go before the others;
-//   - and, as without, when the queue is full the oldest packet is
-//     dropped, not the newest.
+//     header. At the server two copies may wait, and the newer one's
+//     place is taken, while the client marks its queries as ones that may
+//     come twice (transport.Twinner), as over a line that loses much:
+//     there the second copy going too brings a download on more than the
+//     answer it takes would; over a good line it would only take one;
+//   - packets of nothing but acknowledgements go before the others where
+//     an answer takes them (takeFit); of the client's queries, while both
+//     wait, every other one is the others' (take): what the user sends is
+//     not held up by what they receive;
+//   - and each of the two has its own room, in which, when it is full, the
+//     oldest packet is dropped, not the newest: acknowledgements never put
+//     out data.
 type packetQueue struct {
 	mu       sync.Mutex
 	acks     []queued
 	data     []queued
-	seq      uint64
-	limit    int
+	limit    int  // of data; acknowledgements have half as many
+	copies   int  // of one segment that may wait (allow)
+	acked    bool // the last packet taken by take was acknowledgements
 	classify func([]byte) transport.PacketClass
 	// ready holds a token while a packet may be waiting: a taker that
 	// found none waits on it.
@@ -41,11 +51,17 @@ type queued struct {
 	p     []byte
 	key   uint64
 	keyed bool
-	seq   uint64
 }
 
 func newPacketQueue(limit int) *packetQueue {
-	return &packetQueue{limit: limit, ready: make(chan struct{}, 1)}
+	return &packetQueue{limit: limit, copies: 1, ready: make(chan struct{}, 1)}
+}
+
+// allow has up to copies of one segment wait from now on.
+func (q *packetQueue) allow(copies int) {
+	q.mu.Lock()
+	q.copies = copies
+	q.mu.Unlock()
 }
 
 // classifyWith has the queue know its packets by classify.
@@ -66,18 +82,16 @@ func (q *packetQueue) push(p []byte) {
 	}
 	switch {
 	case c.AckOnly:
-		q.seq++
-		q.acks = append(q.acks, queued{p: p, seq: q.seq})
+		q.acks = append(q.acks, queued{p: p})
+		if len(q.acks) > max(q.limit/2, 1) {
+			q.dropped++
+			q.acks = q.acks[1:]
+		}
 	case c.Keyed && q.replace(c.Key, p):
 	default:
-		q.seq++
-		q.data = append(q.data, queued{p: p, key: c.Key, keyed: c.Keyed, seq: q.seq})
-	}
-	for len(q.acks)+len(q.data) > q.limit {
-		q.dropped++
-		if len(q.data) == 0 || len(q.acks) > 0 && q.acks[0].seq < q.data[0].seq {
-			q.acks = q.acks[1:]
-		} else {
+		q.data = append(q.data, queued{p: p, key: c.Key, keyed: c.Keyed})
+		if len(q.data) > q.limit {
+			q.dropped++
 			q.data = q.data[1:]
 		}
 	}
@@ -88,26 +102,42 @@ func (q *packetQueue) push(p []byte) {
 	}
 }
 
-// replace puts p in the place of the waiting copy of the segment key, if
-// there is one; q.mu is held.
+// replace puts p in the place of the newest waiting copy of the segment
+// key, if as many wait as may; q.mu is held.
 func (q *packetQueue) replace(key uint64, p []byte) bool {
+	newest, waiting := 0, 0
 	for i := range q.data {
 		if q.data[i].keyed && q.data[i].key == key {
-			q.data[i].p = p
-			q.replaced++
-			return true
+			newest = i
+			waiting++
 		}
 	}
-	return false
+	if waiting < q.copies {
+		return false
+	}
+	q.data[newest].p = p
+	q.replaced++
+	return true
 }
 
-// take takes the next packet, nil if none waits.
+// take takes the next packet, nil if none waits: acknowledgements and the
+// others in turn while both wait, each the oldest first.
 func (q *packetQueue) take() []byte {
-	return q.takeIf(nil)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	from := &q.data
+	if len(q.acks) > 0 && (len(q.data) == 0 || !q.acked) {
+		from = &q.acks
+	}
+	if len(*from) == 0 {
+		return nil
+	}
+	q.acked = from == &q.acks
+	return q.takeAt(from, 0)
 }
 
-// takeIf takes the next packet if fits says it fits, or fits is nil; it
-// leaves it first in the queue otherwise.
+// takeIf takes the packet next in line, acknowledgements first, if fits says
+// it fits; nil if it does not, or none waits.
 func (q *packetQueue) takeIf(fits func([]byte) bool) []byte {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -115,15 +145,38 @@ func (q *packetQueue) takeIf(fits func([]byte) bool) []byte {
 	if len(q.acks) > 0 {
 		from = &q.acks
 	}
-	if len(*from) == 0 {
+	if len(*from) == 0 || !fits((*from)[0].p) {
 		return nil
 	}
-	p := (*from)[0].p
-	if fits != nil && !fits(p) {
-		return nil
+	return q.takeAt(from, 0)
+}
+
+// takeFit takes the oldest packet that fits says fits, of acknowledgements
+// first, nil if none does: what does not fit stays where it is, and holds
+// up nothing behind it.
+func (q *packetQueue) takeFit(fits func([]byte) bool) []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, from := range []*[]queued{&q.acks, &q.data} {
+		for i := range *from {
+			if fits((*from)[i].p) {
+				return q.takeAt(from, i)
+			}
+		}
 	}
-	(*from)[0] = queued{}
-	*from = (*from)[1:]
+	return nil
+}
+
+// takeAt takes the packet at i of from, one of the queue's two; q.mu is
+// held.
+func (q *packetQueue) takeAt(from *[]queued, i int) []byte {
+	p := (*from)[i].p
+	if i == 0 {
+		(*from)[0] = queued{}
+		*from = (*from)[1:]
+	} else {
+		*from = slices.Delete(*from, i, i+1)
+	}
 	if len(q.acks)+len(q.data) > 0 {
 		select {
 		case q.ready <- struct{}{}:

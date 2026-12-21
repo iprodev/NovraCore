@@ -55,25 +55,25 @@ func TestTheQueueDropsTheOldest(t *testing.T) {
 }
 
 // A segment sent again while its copy waits takes the copy's place, with
-// the newer bytes; acknowledgements go first; a full queue drops the
-// oldest of all.
+// the newer bytes; acknowledgements go in turn with the rest; a full queue
+// drops its oldest, of each its own.
 func TestTheQueueKnowsItsPackets(t *testing.T) {
 	q := newPacketQueue(8)
 	q.classifyWith(byFirstByte)
 	for _, p := range []string{"1 old", "2 old", "x", "a1", "1 new", "3", "a2", "2 new"} {
 		q.push([]byte(p))
 	}
-	same(t, drain(q), "a1", "a2", "1 new", "2 new", "x", "3")
+	same(t, drain(q), "a1", "1 new", "a2", "2 new", "x", "3")
 	if put, replaced, _ := q.counts(); put != 8 || replaced != 2 {
 		t.Errorf("%d put, %d took a copy's place; want 8 and 2", put, replaced)
 	}
 
 	q = newPacketQueue(3)
 	q.classifyWith(byFirstByte)
-	for _, p := range []string{"x", "a1", "y", "a2"} {
+	for _, p := range []string{"x", "a1", "y", "a2", "z", "v"} {
 		q.push([]byte(p))
 	}
-	same(t, drain(q), "a1", "a2", "y")
+	same(t, drain(q), "a2", "y", "z", "v")
 
 	// Once a copy went, the segment sent again waits as any packet.
 	q.push([]byte("4 first"))
@@ -83,13 +83,49 @@ func TestTheQueueKnowsItsPackets(t *testing.T) {
 	same(t, drain(q), "x", "4 again")
 }
 
-// takeIf leaves the next packet first when it does not fit.
-func TestTheQueueKeepsWhatDoesNotFit(t *testing.T) {
-	q := newPacketQueue(4)
-	q.push([]byte("long packet"))
-	q.push([]byte("s"))
-	if p := q.takeIf(func(p []byte) bool { return len(p) < 4 }); p != nil {
-		t.Fatalf("took %q, which does not fit", p)
+// Where two copies of a segment may wait, the third takes the second's
+// place.
+func TestTheQueueHoldsTwoCopies(t *testing.T) {
+	q := newPacketQueue(8)
+	q.allow(2)
+	q.classifyWith(byFirstByte)
+	for _, p := range []string{"1 first", "2 first", "1 second", "3", "1 third"} {
+		q.push([]byte(p))
 	}
-	same(t, drain(q), "long packet", "s")
+	q.allow(1)
+	q.push([]byte("1 fourth"))
+	same(t, drain(q), "1 first", "2 first", "1 fourth", "3")
+}
+
+// takeFit takes the oldest packet that fits, acknowledgements first, past
+// those that do not, which stay in their order.
+func TestTheQueueLetsWhatFitsPast(t *testing.T) {
+	q := newPacketQueue(8)
+	q.classifyWith(byFirstByte)
+	for _, p := range []string{"1 long packet", "s", "a long acks", "2 long packet", "r", "a1"} {
+		q.push([]byte(p))
+	}
+	var got []string
+	for p := q.takeFit(func(p []byte) bool { return len(p) < 4 }); p != nil; p = q.takeFit(func(p []byte) bool { return len(p) < 4 }) {
+		got = append(got, string(p))
+	}
+	same(t, got, "a1", "s", "r")
+	same(t, drain(q), "a long acks", "1 long packet", "2 long packet")
+}
+
+// While data and acknowledgements both wait, every other query is the
+// data's; and however many acknowledgements come, none puts out data.
+func TestAcknowledgementsLeaveRoomForData(t *testing.T) {
+	q := newPacketQueue(4)
+	q.classifyWith(byFirstByte)
+	for _, p := range []string{"1", "2", "3", "4"} {
+		q.push([]byte(p))
+	}
+	for i := 0; i < 20; i++ {
+		q.push([]byte{'a', byte('a' + i)})
+	}
+	same(t, drain(q), "as", "1", "at", "2", "3", "4")
+	if _, _, dropped := q.counts(); dropped != 18 {
+		t.Errorf("%d dropped, want the 18 oldest acknowledgements", dropped)
+	}
 }

@@ -62,7 +62,7 @@ type ClientConfig struct {
 type ClientConn struct {
 	cfg   ClientConfig
 	link  net.PacketConn
-	idMu  sync.Mutex
+	idMu  sync.Mutex // for id and first
 	id    ClientID
 	shape shape
 	mtu   int
@@ -76,8 +76,12 @@ type ClientConn struct {
 	// with the downstream packet size the first queries told it.
 	chooser transport.RecordChooser
 	heard   atomic.Bool
-	// first is the type the queries before that went in.
+	// first is the type the queries before that went in: the one the
+	// server sized its packets by.
 	first Record
+	// outgrown is closed once no resolver in use carries that type any
+	// more (roomLoop).
+	outgrown chan struct{}
 	// packets are those the query being made carries, and twin whether
 	// it is marked as one that may come twice.
 	packets [][]byte
@@ -125,6 +129,7 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		poll:         make(chan struct{}, pollBurst),
 		readDeadline: deadline.New(),
 		closed:       make(chan struct{}),
+		outgrown:     make(chan struct{}),
 	}
 	if rc, ok := link.(transport.RecordChooser); ok {
 		valid := func(resp []byte) bool {
@@ -161,6 +166,10 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 	c.wg.Add(2)
 	go c.sendLoop()
 	go c.recvLoop()
+	if c.chooser != nil {
+		c.wg.Add(1)
+		go c.roomLoop()
+	}
 	return c, nil
 }
 
@@ -261,9 +270,7 @@ func (c *ClientConn) sendLoop() {
 		var packets [][]byte
 		timedOut, polled := false, false
 
-		// Real data first; consider polling only when idle. A packet
-		// that did not fit in the previous query is still first in the
-		// queue.
+		// Real data first; consider polling only when idle.
 		first := c.out.take()
 		for first == nil && !polled && !timedOut {
 			select {
@@ -353,7 +360,9 @@ func (c *ClientConn) send(packets [][]byte) error {
 					return err
 				}
 			}
+			c.idMu.Lock()
 			c.first = rec
+			c.idMu.Unlock()
 		}
 	}
 	msg, err := buildQuery(name, rec)
@@ -374,6 +383,56 @@ func (c *ClientConn) strayPoll(rec uint16) ([]byte, error) {
 		return nil, err
 	}
 	return buildQuery(name, Record(rec))
+}
+
+// How often a link looks whether its answers still have room for the
+// packets of its session, and for how long they must have had none.
+const (
+	roomEvery = 250 * time.Millisecond
+	roomAfter = 750 * time.Millisecond
+)
+
+// Outgrown implements transport.Outgrower.
+func (c *ClientConn) Outgrown() <-chan struct{} { return c.outgrown }
+
+// roomLoop looks whether a resolver in use still carries the record type
+// the server sized its packets by. Once none does, no answer has room for
+// a packet of the size the session fills, and the server cannot make its
+// session's packets smaller: the session is to be made anew over another
+// link, under an ID, and in a type, of its own.
+func (c *ClientConn) roomLoop() {
+	defer c.wg.Done()
+	tick := time.NewTicker(roomEvery)
+	defer tick.Stop()
+	var since time.Time
+	for {
+		select {
+		case <-c.closed:
+			return
+		case <-tick.C:
+		}
+		if !c.heard.Load() {
+			continue
+		}
+		c.idMu.Lock()
+		made := c.first
+		c.idMu.Unlock()
+		now := Record(c.chooser.RoomiestRecord())
+		switch {
+		case made == 0 || now == 0 || !roomier(made, now):
+			since = time.Time{}
+			continue
+		case since.IsZero():
+			since = time.Now()
+			continue
+		case time.Since(since) < roomAfter:
+			continue
+		}
+		c.cfg.Logger.Info("no resolver in use carries the record type this connection was made in: its packets fit no answer any more",
+			"made in", made.String(), "carried now", now.String())
+		close(c.outgrown)
+		return
+	}
 }
 
 // repack is the payload of the query being made, under the ID now.
