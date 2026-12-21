@@ -119,6 +119,7 @@ func TestATwinGoesToAnotherService(t *testing.T) {
 	a, b := newFakeResolver(t, 0), newFakeResolver(t, 0)
 	p := newPool([]Endpoint{a.addr(), b.addr()}, poolConfig{fanout: 1, timeout: time.Second, log: discardLogger(), twins: TwinsAlways})
 	defer p.Close()
+	roomyTotal(p)
 	for i := 0; i < 20; i++ {
 		msg, _ := query(t)
 		if _, err := p.WriteTo(msg, nil); err != nil {

@@ -62,9 +62,12 @@ const (
 	totalHalveEvery = totalMeasure
 	totalNear       = 0.8
 	// totalBucket is how many seconds of it may be asked at once after a
-	// pause: as many as two services' buckets (bucket), which the
-	// services were before it.
-	totalBucket = 2 * bucket
+	// pause: a fifth, so that what was saved in a short pause, between
+	// two downloads, takes a second asked at the total at most a fifth
+	// over it, not a line's limit near it far over (4 s before, which
+	// in a second after a pause asked up to 137 of a line that let 80
+	// through).
+	totalBucket = 0.2
 	// diedAfter is how long a stall lasts that the DNS way is taken to
 	// have died in (the client's session is given up on after 25 s);
 	// the rate it was sent at is remembered for the network if it was at

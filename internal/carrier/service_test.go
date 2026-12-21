@@ -100,6 +100,7 @@ func TestOneBudgetForAService(t *testing.T) {
 	tcp := Endpoint{Scheme: SchemeTCP, Addr: udp.addr().Addr}
 	p := newPool([]Endpoint{udp.addr(), tcp}, poolConfig{fanout: 1, timeout: 300 * time.Millisecond, log: discardLogger()})
 	defer p.Close()
+	roomyTotal(p)
 	if n := len(p.Services()); n != 1 {
 		t.Fatalf("%d services", n)
 	}
@@ -606,6 +607,7 @@ func TestOneBudgetForTheLinksOfACarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
+	roomyTotal(a.(*pool))
 	var msgs [][]byte
 	for i := 0; i < 4*startRate*bucket; i++ {
 		msg, _ := query(t)
@@ -820,4 +822,16 @@ func TestTheModemStartsLow(t *testing.T) {
 	if limit != startRate {
 		t.Errorf("the operator's service starts at %v a second, want %v", limit, startRate)
 	}
+}
+
+// roomyTotal has the budget of all of p's services together allow what
+// any of them may ask: a test of a service's own budget, or of where its
+// queries go, is not held to the total's.
+func roomyTotal(p *pool) {
+	t := p.services.total
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.limit = totalMax
+	t.tokens = t.burstLocked()
+	t.refilled = time.Now()
 }
