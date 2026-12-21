@@ -101,11 +101,11 @@ const (
 	// than of what the service allows, and holding the service at half of
 	// it for days would leave the way next to nothing.
 	rememberAtLeast = 10
-	// domesticRate is the most a service inside the country is asked a
-	// second: it is there for when those outside do not answer, and a
-	// resolver of the operator's that a tunnel's queries go to by the
-	// hundred is one the operator looks at.
-	domesticRate = 5
+	// modemRate is where the budget of a service with a resolver the
+	// system gives at a private address (the home's modem) starts: filled,
+	// the modem fails the DNS of every device in the home. It grows from
+	// there as any other.
+	modemRate = 5
 	// foreignEnough is how many services outside the country answering
 	// leave those inside unasked; one outside answers while it has been
 	// silent no longer than banSilence.
@@ -163,8 +163,9 @@ type service struct {
 	bannedAt time.Time
 	// banKept is that banRate is remembered for the network.
 	banKept bool
-	// domestic is that it is inside the country (setDomestic).
-	domestic bool
+	// domestic is that it is inside the country (setDomestic); modem,
+	// that one of its resolvers is the home's modem (setModem).
+	domestic, modem bool
 
 	// Queries sent, counted by rateWindow, for the rate it is asked at;
 	// first is when the first was sent.
@@ -204,12 +205,33 @@ func newService(name string) *service {
 // setDomestic marks the service as one inside the country the device is
 // in: the network's own resolvers, or those of the list of resolvers
 // inside Iran (resolverlists). It is asked only while fewer than two
-// services outside answer (pool.needDomestic), and at most domesticRate
-// queries a second.
+// services outside answer (pool.needDomestic), with the budget any service
+// has: where those outside are all cut, it is the DNS way.
 func (s *service) setDomestic() {
 	s.mu.Lock()
 	s.domestic = true
 	s.mu.Unlock()
+}
+
+// setModem marks the service as one with the home's modem among its
+// resolvers: its budget starts at modemRate, if it has not been used yet,
+// and again at it after a leave.
+func (s *service) setModem() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modem = true
+	if s.refilled.IsZero() && s.limit > modemRate {
+		s.limit = modemRate
+	}
+}
+
+// startLocked is where its budget starts, and starts again after a leave;
+// s.mu is held.
+func (s *service) startLocked() float64 {
+	if s.modem {
+		return modemRate
+	}
+	return startRate
 }
 
 // isDomestic reports whether the service is one inside the country.
@@ -359,9 +381,6 @@ func (s *service) refillLocked(now time.Time, fixed int) (burst float64) {
 	if fixed > 0 {
 		rate = float64(fixed)
 	}
-	if s.domestic {
-		rate = min(rate, domesticRate)
-	}
 	burst = s.burstLocked(rate)
 	if s.refilled.IsZero() {
 		s.tokens = burst
@@ -392,9 +411,6 @@ func (s *service) untilToken(now time.Time, fixed int) (wait time.Duration, ok b
 	rate := s.limit
 	if fixed > 0 {
 		rate = float64(fixed)
-	}
-	if s.domestic {
-		rate = min(rate, domesticRate)
 	}
 	tokens := s.tokens
 	if !s.refilled.IsZero() {
@@ -468,7 +484,7 @@ func (s *service) answered(now time.Time, rtt time.Duration) (back bool) {
 	if s.testing {
 		s.testing = false
 		s.bannedUntil, s.backAt = time.Time{}, now
-		s.limit = startRate
+		s.limit = s.startLocked()
 		if s.ceiling > 0 {
 			s.limit = min(s.limit, s.ceiling)
 		}

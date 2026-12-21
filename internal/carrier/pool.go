@@ -562,6 +562,9 @@ func (p *pool) add(endpoints []Endpoint, hints map[string]string) []Endpoint {
 		if domesticOf(e, p.system) {
 			svc.setDomestic()
 		}
+		if isModem(e, p.system) {
+			svc.setModem()
+		}
 		r := &resolver{endpoint: e, client: NewClient(e, p.options), svc: svc}
 		r.rec = p.hintFor(e)
 		p.resolvers = append(p.resolvers, r)
@@ -831,6 +834,14 @@ func (p *pool) pick(n int, now time.Time) []*resolver {
 var domesticOf = func(e Endpoint, system func(netip.Addr) bool) bool {
 	a := e.Addr.Addr().Unmap()
 	return system != nil && system(a) || resolverlists.InIran(a)
+}
+
+// isModem reports whether a resolver is one the system gives at a private
+// or link-local address: the home's modem, which the DNS of every device
+// in the home goes through.
+func isModem(e Endpoint, system func(netip.Addr) bool) bool {
+	a := e.Addr.Addr().Unmap()
+	return system != nil && system(a) && (a.IsPrivate() || a.IsLinkLocalUnicast())
 }
 
 // needDomestic reports whether the services inside the country are to be
