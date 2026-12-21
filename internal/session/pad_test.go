@@ -2,7 +2,11 @@
 
 package session
 
-import "testing"
+import (
+	"io"
+	"testing"
+	"time"
+)
 
 // A handshake is seen beginning as a stream carries it, and in the
 // relay's frame, as a connection through a Novra server goes; other
@@ -28,5 +32,45 @@ func TestHelloSeen(t *testing.T) {
 		if got := tlsHello(c.p); got != c.want {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+// A way over DNS is not padded, at either end; another way's first writes
+// are. Both take pad frames.
+func TestNoPadsOverDNS(t *testing.T) {
+	carried := func(last bool) int64 {
+		a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+		defer a.Close()
+		defer b.Close()
+		g := newGate()
+		if _, err := a.attachWay(g.a, 0, wayOptions{last: last, pads: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.attachWay(g.b, 0, wayOptions{last: last, pads: true}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 4; i++ {
+			if _, err := a.Write([]byte("a few bytes")); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, 11)
+			if _, err := io.ReadFull(b, got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Write([]byte("an answer!!")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(a, got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		return g.carried.Load()
+	}
+	if n := carried(true); n > 1500 {
+		t.Errorf("a way over DNS carried %d bytes for 88 written: padded", n)
+	}
+	if n := carried(false); n < 8*padSmall {
+		t.Errorf("another way carried %d bytes for 88 written: its first writes not padded", n)
 	}
 }

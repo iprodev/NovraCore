@@ -6,6 +6,7 @@ package session
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,6 +120,9 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		mtu = ps.MaxPacketSize()
 	}
 
+	if c, ok := link.(transport.Classifier); ok {
+		c.ClassifyWith(kcpClass)
+	}
 	conn, err := kcp.NewConn2(transport.PeerAddr{}, nil, 0, 0, link)
 	if err != nil {
 		link.Close()
@@ -166,6 +170,9 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func(context.Context, net.Conn)) error {
 	if _, err := noise.PublicKey(cfg.PrivateKey); err != nil {
 		return err
+	}
+	if c, ok := pc.(transport.Classifier); ok {
+		c.ClassifyWith(kcpClass)
 	}
 	ln, err := kcp.ServeConn(nil, 0, 0, pc)
 	if err != nil {
@@ -245,4 +252,48 @@ func configureKCP(conn *kcp.UDPSession, mtu int) error {
 // kcpSendWindow is the send window, in packets, for packets of mtu bytes.
 func kcpSendWindow(mtu int) int {
 	return min(kcpMaxWindow, max(kcpMinWindow, kcpWindowBytes/(mtu-24)))
+}
+
+// KCP's commands and the size of a segment's header, as kcp-go writes
+// them (no encryption, no FEC: Noise is over KCP).
+const (
+	kcpPush     = 81
+	kcpAck      = 82
+	kcpOverhead = 24
+)
+
+// kcpClass is what a packet KCP writes is, for the queue of a way over DNS
+// (transport.PacketClass): keyed by its conversation and the segment's
+// number when it carries one segment of data and nothing else, which KCP
+// sends again while a copy of it may still wait; of acknowledgements alone
+// when that is all it carries. A packet KCP did not write, or one of other
+// segments, is neither.
+func kcpClass(p []byte) transport.PacketClass {
+	var c transport.PacketClass
+	pushes, acks, others := 0, 0, 0
+	for len(p) > 0 {
+		if len(p) < kcpOverhead {
+			return transport.PacketClass{}
+		}
+		n := binary.LittleEndian.Uint32(p[20:24])
+		if uint64(n) > uint64(len(p)-kcpOverhead) {
+			return transport.PacketClass{}
+		}
+		switch p[4] {
+		case kcpPush:
+			pushes++
+			c.Key = uint64(binary.LittleEndian.Uint32(p[0:4]))<<32 | uint64(binary.LittleEndian.Uint32(p[12:16]))
+		case kcpAck:
+			acks++
+		default:
+			others++
+		}
+		p = p[kcpOverhead+int(n):]
+	}
+	c.Keyed = pushes == 1 && acks == 0 && others == 0
+	c.AckOnly = acks > 0 && pushes == 0 && others == 0
+	if !c.Keyed {
+		c.Key = 0
+	}
+	return c
 }

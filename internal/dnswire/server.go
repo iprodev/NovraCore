@@ -18,6 +18,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/deadline"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 const (
@@ -496,15 +497,14 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 		if len(cq.kept) >= maxKept {
 			return payload, nil // what waits does not fit this answer
 		}
-		var p []byte
-		select {
-		case p = <-cq.out:
-		default:
+		p := cq.out.take()
+		for p == nil {
 			if len(payload) > 0 {
 				return payload, nil // only the first packet is waited for
 			}
 			select {
-			case p = <-cq.out:
+			case <-cq.out.ready:
+				p = cq.out.take()
 			case <-timer.C:
 				return payload, nil
 			case r := <-s.pending:
@@ -579,6 +579,9 @@ type sessionConn struct {
 
 	mu      sync.Mutex
 	clients map[ClientID]*clientQueue
+	// classify is how the session over the link knows its packets, for
+	// each client's queue (packetQueue).
+	classify func([]byte) transport.PacketClass
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -593,7 +596,7 @@ type inbound struct {
 // clientQueue holds downstream packets for one client. kept is only
 // touched by the responder goroutine.
 type clientQueue struct {
-	out chan []byte
+	out *packetQueue
 	// kept are packets that did not fit the answer they were taken for,
 	// oldest first.
 	kept     [][]byte
@@ -627,7 +630,8 @@ func (c *sessionConn) queue(id ClientID) *clientQueue {
 	defer c.mu.Unlock()
 	q, ok := c.clients[id]
 	if !ok {
-		q = &clientQueue{out: make(chan []byte, queueSize), lastSeen: time.Now()}
+		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now()}
+		q.out.classifyWith(c.classify)
 		c.clients[id] = q
 	}
 	return q
@@ -691,11 +695,20 @@ func (c *sessionConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, net.ErrClosed
 	default:
 	}
-	select {
-	case c.queue(ClientID(to)).out <- append([]byte(nil), p...):
-	default:
-	}
+	c.queue(ClientID(to)).out.push(p)
 	return len(p), nil
+}
+
+// ClassifyWith has each client's queue of packets waiting for an answer
+// know them by classify (packetQueue), as the session over the link tells
+// it.
+func (c *sessionConn) ClassifyWith(classify func([]byte) transport.PacketClass) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.classify = classify
+	for _, q := range c.clients {
+		q.out.classifyWith(classify)
+	}
 }
 
 func (c *sessionConn) Close() error {

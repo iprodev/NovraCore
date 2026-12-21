@@ -535,14 +535,16 @@ Implemented:
   the carrier also has one budget for all its services, shared by its
   links: 50 queries a second at first, with bursts of four seconds' worth
   (as two services' buckets were).
-  While it holds queries back it is tried a step higher (×1.25) for one
-  measure of 10 s (its answers waited for two round trips, 1 to 5 s): if
-  the answers a second grew by at least three quarters of what the queries
-  did, and the share of them answered fell by no more than chance (two
-  standard errors and a hundredth: a step a little over a line's limit
-  that loses nothing else drops a few in every second, which a line that
-  blocks on that blocks for), the step is kept and the next tried at once;
-  if not, the
+  While it holds queries back, after a measure of 10 s, it is tried a
+  step higher (×1.25) for 5 s, and set back to the step below while that
+  step's answers come (two round trips, 1 to 5 s): a line that blocks all
+  when it had to drop queries in half the seconds of twenty sees a step
+  over its limit for 5 of them (core v0.73.0; 10 to 15 s before, which
+  such a line blocked for). If the share of the step's queries answered
+  fell by no more than chance (three standard errors and a hundredth: a
+  step a little over a line's limit that loses nothing else drops a few
+  in every second, which a line that blocks on that blocks for), the
+  step is kept and the next tried at once; if not, the
   line drops what is over its limit, and the budget goes back to 0.9 of
   the answers a second over the share answered at the step below (under
   the line's limit), and no step is tried for 30 s. A measure in which the
@@ -774,6 +776,20 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   no data in A and AAAA, nothing delivered. Client and server are updated
   together.
 - A query carries as many waiting packets as fit, not just one.
+- The packets waiting for a query, at the client, and for an answer, at
+  the server (per client), are in a queue of 256 that KCP over it is told
+  how to read (core v0.73.0): KCP takes a segment as sent once it is in
+  the queue, and writes it again when no acknowledgement comes in time,
+  while the first copy may still wait for a query the budget has not
+  allowed; copies of the same segments then filled the queue ahead of
+  what was new, the acknowledgements most (traced on a DNS way held to 5
+  queries a second: 109 to 167 packets waiting, the server sending its
+  answer 15 times, the client's round trip from 80 ms to 12 s). So a
+  packet of one segment of data that is waiting already is put in the
+  place of its copy, with the newer header; packets of acknowledgements
+  alone go before the rest; and a full queue drops its oldest packet, not
+  the newest. A packet KCP did not write, or of other segments, waits in
+  turn.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
   packet size is 138. A response carries up to 932 bytes of downstream
@@ -1970,7 +1986,12 @@ way, and the next 6 after a ClientHello or ServerHello is seen going
 through any stream (either way), carry a pad frame of random bytes: a
 write under 900 bytes becomes one of 900 to 2,200, a bigger one grows by
 64 to 1,364. What is sent is never held back for it. An end without
-`Pad` gets none, so old and new clients and servers work together.
+`Pad` gets none, so old and new clients and servers work together. A
+way over DNS is not padded, at either end (core v0.73.0): a filter there
+sees queries of about one size each, not the sizes of writes, and a pad
+cost the way what it can carry (a session's first writes alone, 6 kB:
+44 packets of 139 bytes, which on a DNS way held to 5 queries a second
+had connecting take 11 s). Both ends still take pad frames on one.
 
 **A way's own certificate** (implemented, core v0.52.0). A `tls`, `xhttp`
 over TLS, `quic` or `cdn` way can be given a certificate an authority

@@ -20,7 +20,9 @@ import (
 // padded, and so are the next writes after a stream is seen to start or
 // answer a TLS handshake: each grows by a pad frame to a size drawn at
 // random, which the far end reads and throws away. What is carried is not
-// held back for it: a write is padded as it goes.
+// held back for it: a write is padded as it goes. Ways over DNS are not
+// padded: there a filter sees the queries, of about one size each, and not
+// the sizes of writes.
 const (
 	// padFirst is how many of a way's first writes are padded.
 	padFirst = 4
@@ -34,6 +36,15 @@ const (
 	padSpread = 1300
 )
 
+// padOverDNS has ways over DNS padded too: only the bench sets it, to
+// measure what padding costs there. Neither end pads a way over DNS, and
+// both still take pad frames on one.
+var padOverDNS = false
+
+// padNoted, if set, is told how many bytes each pad frame adds: for the
+// bench.
+var padNoted func(n int)
+
 // padded is batch with a pad frame after it, of a size drawn at random.
 func padded(batch []byte) []byte {
 	n := len(batch)
@@ -43,6 +54,9 @@ func padded(batch []byte) []byte {
 	}
 	size := max(target-n-3, 0)
 	at := len(batch)
+	if padNoted != nil {
+		padNoted(3 + size)
+	}
 	batch = append(batch, framePad, byte(size>>8), byte(size))
 	batch = append(batch, make([]byte, size)...)
 	rand.Read(batch[at+3:])
