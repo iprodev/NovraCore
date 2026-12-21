@@ -559,7 +559,7 @@ func (p *pool) add(endpoints []Endpoint, hints map[string]string) []Endpoint {
 		have[e] = true
 		name := ServiceOf(e, p.system)
 		svc := p.services.get(name, now)
-		if domesticOf(name, e) {
+		if domesticOf(e, p.system) {
 			svc.setDomestic()
 		}
 		r := &resolver{endpoint: e, client: NewClient(e, p.options), svc: svc}
@@ -823,10 +823,14 @@ func (p *pool) pick(n int, now time.Time) []*resolver {
 	return p.pickBut(n, now, nil)
 }
 
-// domesticOf reports whether a resolver, of service name, is inside the
-// country: the network's own, or one of the list of those inside Iran.
-var domesticOf = func(name string, e Endpoint) bool {
-	return name == LocalService || resolverlists.InIran(e.Addr.Addr())
+// domesticOf reports whether a resolver is inside the country: one the
+// system gives for the network the device is on (system), or one of the
+// list of those inside Iran. A resolver at a private address that the
+// system does not give (a server on the same network, as a test has) is
+// not.
+var domesticOf = func(e Endpoint, system func(netip.Addr) bool) bool {
+	a := e.Addr.Addr().Unmap()
+	return system != nil && system(a) || resolverlists.InIran(a)
 }
 
 // needDomestic reports whether the services inside the country are to be
