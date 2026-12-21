@@ -66,7 +66,13 @@ func TestTheCandidatesOfARunningSearch(t *testing.T) {
 // answers back: one service, by its own address.
 func relayResolver(t *testing.T, target string) string {
 	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	return relayResolverAt(t, net.IPv4(127, 0, 0, 1), target)
+}
+
+// relayResolverAt is relayResolver, at ip.
+func relayResolverAt(t *testing.T, ip net.IP, target string) string {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,10 +171,18 @@ func TestMoreServicesWhileFewAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := fmt.Sprintf("127.0.0.1:%d", dnsPort)
+	// The network's resolvers are at an address of their own: the system
+	// gives resolvers by address, and the profile's own is not one of them.
 	own := relayResolver(t, target)
+	apart := net.IPv4(127, 0, 0, 2)
+	if pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: apart}); err != nil {
+		t.Skipf("no loopback address %v here: %v", apart, err)
+	} else {
+		pc.Close()
+	}
 	var network []string
 	for i := 0; i < 7; i++ {
-		network = append(network, relayResolver(t, target))
+		network = append(network, relayResolverAt(t, apart, target))
 	}
 	if p.Chains[0], err = discover.WithResolvers(p.Chains[0], []string{own}); err != nil {
 		t.Fatal(err)
