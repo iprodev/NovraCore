@@ -121,7 +121,7 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 	if v, ok := cdnGood.Load(host); !ok || v.(transport.Address).String() != "127.0.0.2:"+strconv.Itoa(port) {
 		t.Fatalf("the address that answered is not remembered: %v", v)
 	}
-	if list := s.addresses(); list[0].String() != "127.0.0.2:"+strconv.Itoa(port) {
+	if list := s.places.addresses(); list[0].String() != "127.0.0.2:"+strconv.Itoa(port) {
 		t.Fatalf("the address that answered last is not tried first: %v", list)
 	}
 
@@ -137,7 +137,7 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 	s = st.(*CDN)
 	defer s.Close()
 	want := []string{"127.0.0.2:" + strconv.Itoa(port), "127.0.0.3:" + strconv.Itoa(port), "127.0.0.1:" + strconv.Itoa(port)}
-	list := s.addresses()
+	list := s.places.addresses()
 	if len(list) != len(want) {
 		t.Fatalf("addresses %v, want %v", list, want)
 	}

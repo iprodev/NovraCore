@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 
 	utls "github.com/refraction-networking/utls"
 
@@ -65,31 +64,38 @@ func (o Options) dialTLS(ctx context.Context, e Endpoint, protocols []string) (n
 	if _, err := ParseFingerprint(string(o.Fingerprint)); err != nil {
 		return nil, "", err
 	}
-	raw, err := o.dial(ctx, e.Addr)
-	if err != nil {
-		return nil, "", err
-	}
-	if o.Fragment != nil && o.Dial == nil {
-		if tcp, ok := raw.(*net.TCPConn); ok {
-			tcp.SetNoDelay(true)
+	return o.DialTLS(ctx, e.serverName(), protocols, func(ctx context.Context) (net.Conn, error) {
+		raw, err := o.dial(ctx, e.Addr)
+		if err != nil {
+			return nil, err
 		}
-		raw = tlsfrag.Client(raw, *o.Fragment)
-	}
-	return o.HandshakeTLS(ctx, raw, e.serverName(), protocols)
+		if o.Fragment != nil && o.Dial == nil {
+			if tcp, ok := raw.(*net.TCPConn); ok {
+				tcp.SetNoDelay(true)
+			}
+			raw = tlsfrag.Client(raw, *o.Fragment)
+		}
+		return raw, nil
+	})
 }
 
 // HandshakeTLS completes a TLS handshake over raw that looks like the chosen
 // client's, with the certificate verified for name (or its key pinned).
 // protocols is what to offer by ALPN; nil means what a browser offers. It
 // returns the connection and the protocol the server chose; on failure raw
-// is closed.
+// is closed. A name with an ECH configuration goes encrypted; DialTLS also
+// asks again where the server gives another configuration.
 func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, protocols []string) (net.Conn, string, error) {
 	fingerprint, err := ParseFingerprint(string(o.Fingerprint))
 	if err != nil {
 		raw.Close()
 		return nil, "", err
 	}
-	ech := o.ECH[strings.ToLower(name)]
+	if err := checkECH(fingerprint, o.ECH); err != nil {
+		raw.Close()
+		return nil, "", fmt.Errorf("carrier: %w", err)
+	}
+	ech := o.ECHFor(name)
 	// With pins, the certificate is checked here: one an authority signed
 	// for the name passes, and so does one with a pinned key.
 	skip, verify := false, (func([][]byte, [][]*x509.Certificate) error)(nil)
@@ -133,6 +139,10 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 	cfg := &utls.Config{ServerName: name, RootCAs: o.Roots, InsecureSkipVerify: skip, VerifyPeerCertificate: verify}
 	if ech != nil {
 		cfg.EncryptedClientHelloConfigList, cfg.MinVersion = ech, utls.VersionTLS13
+		// Of a server that refuses the encrypted hello, the library checks
+		// the certificate for the name asked for, which that server did
+		// not see: refusedBy checks it instead, below.
+		cfg.EncryptedClientHelloRejectionVerify = func(utls.ConnectionState) error { return nil }
 	}
 	conn := utls.UClient(raw, cfg, utls.HelloCustom)
 	if err := conn.ApplyPreset(&spec); err != nil {
@@ -140,6 +150,9 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		return nil, "", err
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
+		if rejected := (*utls.ECHRejectionError)(nil); errors.As(err, &rejected) {
+			err = o.refusedBy(ech, conn.ConnectionState().PeerCertificates, err)
+		}
 		raw.Close()
 		return nil, "", err
 	}

@@ -266,6 +266,9 @@ func xhttpChain(exit string, in Inbound, pin, public, user []byte) (config.Chain
 		return config.Chain{}, err
 	}
 	so := map[string]any{"type": session.XHTTPName, "server": addr.String(), "path": in.Path}
+	if in.viaCDN() && len(in.Clean) > 0 {
+		so["servers"] = in.Clean
+	}
 	if in.Plain {
 		so["plain"] = true
 		if in.Mode != "" {
@@ -345,8 +348,9 @@ func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain,
 // server's name alone.
 var tinyPieces = map[string]any{"size": []int{1, 4}, "delay_ms": []int{5, 15}, "name_only": true}
 
-// withForm is chain c whose session sends its ClientHello in form.
-func withForm(c config.Chain, form string) (config.Chain, error) {
+// withForm is chain c whose session sends its ClientHello in form; ech is
+// the "ech" option of the forms whose name goes encrypted.
+func withForm(c config.Chain, form string, ech map[string]string) (config.Chain, error) {
 	var so map[string]any
 	if err := json.Unmarshal(c.Session.Options, &so); err != nil {
 		return config.Chain{}, err
@@ -375,6 +379,15 @@ func withForm(c config.Chain, form string) (config.Chain, error) {
 		// QUIC's ClientHello goes whole, in QUIC's own packets.
 		so["http3"] = true
 		delete(so, "fragment")
+	case config.FormECH:
+		so["ech"], so["fragment"] = ech, false
+	case config.FormH3ECH:
+		so["ech"], so["http3"] = ech, true
+		delete(so, "fragment")
+	}
+	if so["ech"] != nil && so["fingerprint"] == string(carrier.FingerprintSafari) {
+		// Safari's hello has no place for it: the usual browser's.
+		delete(so, "fingerprint")
 	}
 	st, err := stage(so)
 	if err != nil {
@@ -449,9 +462,10 @@ func serverName(f *File) string {
 
 // UserProfile returns the profile of a user: one chain for each way in,
 // in the file's order, each with the server's key and the user's. pins are
-// the TLS inbounds' pins, by their index in f.Inbounds; a user nil gives
-// the profile of keyless clients.
-func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.Profile, error) {
+// the TLS inbounds' pins, by their index in f.Inbounds; ech, by name, the
+// ECH configurations of the names CDNs serve the server under, those that
+// have one; a user nil gives the profile of keyless clients.
+func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]byte, u *User) (config.Profile, error) {
 	var userKey []byte
 	if u != nil {
 		k, err := noise.ParseKey(u.Key)
@@ -479,7 +493,7 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 			}
 		}
 		for _, in := range reaches {
-			cs, err := wayChains(f, i, in, exit, pins[i], public, userKey, u)
+			cs, err := wayChains(f, i, in, exit, pins[i], public, userKey, ech, u)
 			if err != nil {
 				return config.Profile{}, fmt.Errorf("inbounds[%d]: %w", i, err)
 			}
@@ -496,11 +510,24 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, u *User) (config.P
 }
 
 // wayChains are the chains of way in i, as in reaches it: one for each of
-// its forms, and through each of its relays.
-func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []byte, u *User) ([]config.Chain, error) {
+// its forms, and through each of its relays. The name a way through a CDN
+// asks for goes encrypted in the first, where the CDN takes it so: only the
+// chains that are tried are reported on, and last, it would be tried
+// nowhere that another gets through; where it does not, the client puts it
+// behind the others by itself.
+func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []byte, ech map[string][]byte, u *User) ([]config.Chain, error) {
 	var c config.Chain
 	var err error
-	forms := in.forms()
+	var echFor map[string]string
+	if config := ech[strings.ToLower(in.Host)]; config != nil && in.viaCDN() {
+		echFor = echOption(in.Host, config)
+	}
+	forms := in.forms(echFor != nil)
+	if len(forms) == 0 && len(in.Forms) > 0 {
+		// Encrypted alone was asked for, and the CDN does not take the
+		// name so: it does not go in the clear instead.
+		return nil, nil
+	}
 	switch in.Type {
 	case InboundTLS:
 		c, err = tlsChain(exit, in, pin, public, userKey)
@@ -538,18 +565,27 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 		return chains, nil
 	}
 	for _, form := range forms {
-		fc, err := withForm(c, form)
+		fc, err := withForm(c, form, echFor)
 		if err != nil {
 			return nil, err
 		}
 		chains = append(chains, fc)
 	}
 	if in.Type == InboundXHTTP && in.HTTP3 {
-		fc, err := withForm(c, config.FormH3)
-		if err != nil {
-			return nil, err
+		over3 := []string{config.FormH3}
+		if slices.Contains(forms, config.FormECH) {
+			over3 = []string{config.FormH3ECH, config.FormH3}
 		}
-		chains = append(chains, fc)
+		if len(in.Forms) == 1 {
+			over3 = over3[:1] // encrypted alone
+		}
+		for _, form := range over3 {
+			fc, err := withForm(c, form, echFor)
+			if err != nil {
+				return nil, err
+			}
+			chains = append(chains, fc)
+		}
 	}
 	return chains, nil
 }
@@ -592,7 +628,7 @@ func (s *Server) UserLink(name string) (string, error) {
 	if !f.hasWays() {
 		return "", errNoWays
 	}
-	p, err := UserProfile(f, s.public, s.pins(f), &u)
+	p, err := UserProfile(f, s.public, s.pins(f), s.ech.configs(), &u)
 	if err != nil {
 		return "", err
 	}
@@ -614,7 +650,7 @@ func (s *Server) KeylessLink() (string, error) {
 	if !f.hasWays() {
 		return "", errNoWays
 	}
-	p, err := UserProfile(f, s.public, s.pins(f), nil)
+	p, err := UserProfile(f, s.public, s.pins(f), s.ech.configs(), nil)
 	if err != nil {
 		return "", err
 	}

@@ -219,3 +219,49 @@ func TestAWriteThatWaitsForItsTurn(t *testing.T) {
 		t.Errorf("%d writes wait, %d bytes are let write, with none under way", len(a.queue), a.letting)
 	}
 }
+
+// Streams whose programs stopped reading do not stop the others of the
+// session.
+func TestStreamsNotReadStopNoOthers(t *testing.T) {
+	const unread = 16
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	joinWay(t, a, b, 0, false)
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	var came atomic.Int32
+	open := streamsOver(t, a, b, func(s net.Conn) {
+		held := came.Add(1) <= unread
+		io.ReadFull(s, make([]byte, 1)) // its window opens whole
+		if held {
+			<-hold
+			runtime.KeepAlive(s)
+			return
+		}
+		s.Write([]byte("here"))
+	})
+	var wrote atomic.Int64
+	for range unread {
+		s := open()
+		go func() {
+			for {
+				n, err := s.Write(make([]byte, 32<<10))
+				if wrote.Add(int64(n)); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	for deadline := time.Now().Add(20 * time.Second); wrote.Load() < unread<<20*9/10; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d streams that are not read wrote only %d bytes: the session stopped", unread, wrote.Load())
+		}
+	}
+	start := time.Now()
+	s := open()
+	s.SetDeadline(start.Add(5 * time.Second))
+	s.Write([]byte("q"))
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(s, got); err != nil || string(got) != "here" {
+		t.Errorf("beside %d streams that are not read: %q, %v", unread, got, err)
+	}
+}

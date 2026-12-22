@@ -101,7 +101,7 @@ func TestPinsAndAnAuthorityOfOnesOwn(t *testing.T) {
 	if o, err = TLSOptions(raw); err != nil || ask(e, o) != nil {
 		t.Errorf("an authority from the options: %v", err)
 	}
-	for _, bad := range []string{`{"pins":["xyz"]}`, `{"ca":"nothing"}`, `{"ech":{"a":"%%"}}`, `{"fragment":"yes"}`} {
+	for _, bad := range []string{`{"pins":["xyz"]}`, `{"ca":"nothing"}`, `{"ech":{"a":"%%"}}`, `{"fragment":"yes"}`, `{"fingerprint":"safari","ech":{"a":"AAAAAAAA"}}`} {
 		if _, err := TLSOptions(json.RawMessage(bad)); err == nil {
 			t.Errorf("%s was taken", bad)
 		}
@@ -154,7 +154,7 @@ func TestPastACensorOfResolverNames(t *testing.T) {
 	}
 	list := binary.BigEndian.AppendUint16(nil, uint16(len(config)))
 	list = append(list, config...)
-	for _, fp := range []Fingerprint{FingerprintChrome, FingerprintGo} {
+	for _, fp := range []Fingerprint{FingerprintChrome, FingerprintFirefox, FingerprintGo} {
 		for len(inner) > 0 {
 			<-inner
 		}
@@ -170,6 +170,11 @@ func TestPastACensorOfResolverNames(t *testing.T) {
 		if got := <-inner; got != "dns.example" {
 			t.Errorf("%s: the resolver was asked for %q", fp, got)
 		}
+	}
+	// Safari's hello has no place for it: refused, not sent as no server
+	// can read it.
+	if err := ask(e, Options{Roots: roots, Fingerprint: FingerprintSafari, ECH: map[string][]byte{"dns.example": list}}); err == nil || !strings.Contains(err.Error(), "safari") {
+		t.Errorf("as Safari, with ECH: %v", err)
 	}
 }
 

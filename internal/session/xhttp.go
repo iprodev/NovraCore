@@ -75,6 +75,10 @@ const (
 type xhttpOptions struct {
 	// Server is where the server, or the CDN, is reached, as host:port.
 	Server string `json:"server"`
+	// Servers are more of the CDN's addresses, for a way through one
+	// (Host), as for cdn: they and the user's own (transport.Env's CDN)
+	// are tried before Server.
+	Servers []string `json:"servers,omitempty"`
 	// Host is the name a CDN serves the server under: asked for in the
 	// handshake and the requests, and checked as a browser checks it.
 	Host string `json:"host"`
@@ -106,6 +110,10 @@ type xhttpOptions struct {
 	// device's (transport.Env.Web) takes TCP where UDP does not get
 	// through; the engine's own does not. Not with Plain.
 	HTTP3 bool `json:"http3"`
+	// ECH is the ECH configuration to ask a CDN for Host with, as for
+	// cdn, over HTTP/3 too. The requests are then the engine's own: a web
+	// stack of the device's cannot be told of it.
+	ECH map[string]string `json:"ech,omitempty"`
 }
 
 // XHTTP is the client side of the session over HTTP requests.
@@ -114,8 +122,9 @@ type XHTTP struct {
 	names    *names.Resolver
 	below    transport.StreamDialer
 	server   transport.Address
-	host     string // the Host of the requests
-	sni      string // the name asked for in the handshake
+	places   cdnPlaces // where it is reached: server alone, but through a CDN
+	host     string    // the Host of the requests
+	sni      string    // the name asked for in the handshake
 	viaCDN   bool
 	plain    bool // plain HTTP/1.1, without TLS
 	path     string
@@ -176,12 +185,15 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 			return nil, bad("http3 goes over QUIC, which has TLS; plain has none")
 		}
 	}
+	if opts.Host == "" && (len(opts.Servers) > 0 || len(opts.ECH) > 0) {
+		return nil, bad("servers and ech are for a way through a CDN (host)")
+	}
 	fingerprint, err := carrier.ParseFingerprint(opts.Fingerprint)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName && !opts.Plain && !opts.HTTP3 {
+	if below.Name() == carrier.DirectName && !opts.Plain && !opts.HTTP3 && len(opts.ECH) == 0 {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
@@ -195,7 +207,11 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	if err != nil {
 		return nil, err
 	}
-	tlsOpts := carrier.Options{Fingerprint: fingerprint}
+	ech, err := echOf(opts.ECH, opts.Host, fingerprint, fragment)
+	if err != nil {
+		return nil, bad("%v", err)
+	}
+	tlsOpts := carrier.Options{Fingerprint: fingerprint, ECH: ech}
 	for _, p := range opts.Pins {
 		b, err := hex.DecodeString(p)
 		if err != nil || len(b) != 32 {
@@ -214,7 +230,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		tlsOpts.Roots = roots
 	}
 	s := &XHTTP{names: env.Names, below: dialer, server: server, path: strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, tls: tlsOpts, fragment: fragment, keys: ks,
-		web: env.Web, direct: below.Name() == carrier.DirectName, http3: opts.HTTP3}
+		web: env.Web, direct: below.Name() == carrier.DirectName, http3: opts.HTTP3, places: cdnPlaces{server: server, only: true}}
 	switch {
 	case opts.Plain:
 		// The server is known by its key; the requests name it as a
@@ -231,6 +247,12 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 			return nil, bad("host: the name the CDN serves the server under")
 		}
 		s.host, s.sni, s.viaCDN = opts.Host, opts.Host, true
+		if s.places, err = newCDNPlaces(opts.Host, server, opts.Servers, env.CDN); err != nil {
+			return nil, bad("servers: %v", err)
+		}
+		// The device's web stack goes over TCP where UDP does not get
+		// through.
+		s.places.udp = opts.HTTP3 && !s.usesWeb()
 	default:
 		s.sni = opts.Name
 		if _, isIP := server.IP(); s.sni == "" && !isIP {
@@ -294,39 +316,81 @@ func h3TLS(name string, o carrier.Options) *tls.Config {
 func (s *XHTTP) Name() string                       { return XHTTPName }
 func (s *XHTTP) Capabilities() transport.Capability { return transport.CapTunnel }
 
-// connect makes one TLS connection to the server or the CDN, offering
+// xhttpConnection is one connection to the server or the CDN: where it
+// goes, and what is spoken on it.
+type xhttpConnection struct {
+	net.Conn
+	at    transport.Address
+	proto string
+}
+
+// connect makes one TLS connection to the server or the CDN at at, offering
 // protocols; a plain connection, of HTTP/1.1, where the way is plain.
-func (s *XHTTP) connect(ctx context.Context, protocols []string) (net.Conn, string, error) {
-	raw, err := s.below.DialStream(ctx, s.server)
-	if err != nil {
-		return nil, "", err
-	}
+func (s *XHTTP) connect(ctx context.Context, at transport.Address, protocols []string) (*xhttpConnection, error) {
 	if s.plain {
-		return raw, "http/1.1", nil
-	}
-	stream := raw
-	if s.fragment != nil {
-		if tcp, ok := raw.(*net.TCPConn); ok {
-			tcp.SetNoDelay(true)
+		raw, err := s.below.DialStream(ctx, at)
+		if err != nil {
+			return nil, err
 		}
-		stream = tlsfrag.Client(raw, *s.fragment)
+		return &xhttpConnection{raw, at, "http/1.1"}, nil
 	}
-	conn, proto, err := s.tls.HandshakeTLS(ctx, stream, s.sni, protocols)
+	conn, proto, err := s.tls.DialTLS(ctx, s.sni, protocols, func(ctx context.Context) (net.Conn, error) {
+		return inPieces(ctx, s.below, at, s.fragment)
+	})
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
+			return nil, ctx.Err()
 		}
-		return nil, "", fmt.Errorf("session xhttp: TLS: %w", err)
+		return nil, fmt.Errorf("session xhttp: TLS: %w", err)
 	}
-	return conn, proto, nil
+	return &xhttpConnection{conn, at, proto}, nil
 }
 
 // usesWeb says whether the host's web stack makes the way's requests: a
 // browser's, where the server is reached straight, needs no pin or
 // authority of the link's own (a browser trusts its certificate, or it
-// is plain HTTP), and its hello is sent whole.
+// is plain HTTP), its hello is sent whole, and its name is not encrypted
+// with a configuration of the link's.
 func (s *XHTTP) usesWeb() bool {
-	return s.web != nil && s.direct && len(s.tls.Pins) == 0 && s.tls.Roots == nil && s.fragment == nil
+	return s.web != nil && s.direct && len(s.tls.Pins) == 0 && s.tls.Roots == nil && s.fragment == nil && len(s.tls.ECH) == 0
+}
+
+// h3Connection is one QUIC connection, and what is under it.
+type h3Connection struct {
+	conn  *quic.Conn
+	under []io.Closer
+}
+
+// connectH3 makes one QUIC connection to the server or the CDN at at. Where
+// the server refuses the ECH configuration it was asked with and gives
+// another, it is asked once more, with that.
+func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls.Config, qcfg *quic.Config) (h3Connection, error) {
+	for tried := false; ; tried = true {
+		if ech := s.tls.ECHFor(s.sni); ech != nil {
+			tlsCfg = tlsCfg.Clone()
+			tlsCfg.EncryptedClientHelloConfigList = ech
+		}
+		pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, at)
+		if err != nil {
+			return h3Connection{}, err
+		}
+		// QUIC needs an address for its peer; the socket has only the one.
+		peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
+		tr := &quic.Transport{Conn: peerFixed{pc, peer}}
+		conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
+		if err == nil {
+			return h3Connection{conn, []io.Closer{tr, pc}}, nil
+		}
+		tr.Close()
+		pc.Close()
+		again, err := carrier.AgainWithECH(s.sni, err)
+		if again && tried {
+			err = fmt.Errorf("%w: %w", carrier.ErrECHRejected, err)
+		}
+		if !again || tried {
+			return h3Connection{}, fmt.Errorf("session xhttp: QUIC: %w", err)
+		}
+	}
 }
 
 // roundTripperH3 is the engine's own HTTP/3: one QUIC connection over
@@ -338,23 +402,22 @@ func (s *XHTTP) roundTripperH3() (http.RoundTripper, func()) {
 		TLSClientConfig: s.h3,
 		QUICConfig:      quicConfig(false),
 		Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
-			pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
+			c, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (h3Connection, error) {
+				return s.connectH3(ctx, at, tlsCfg, qcfg)
+			}, func(c h3Connection) {
+				c.conn.CloseWithError(0, "")
+				for _, u := range c.under {
+					u.Close()
+				}
+			})
 			if err != nil {
 				return nil, err
 			}
-			// QUIC needs an address for its peer; the socket has only
-			// the one.
-			peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
-			tr := &quic.Transport{Conn: peerFixed{pc, peer}}
 			mu.Lock()
-			opened = append(opened, tr, pc)
+			opened = append(opened, c.under...)
 			mu.Unlock()
-			conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
-			if err != nil {
-				return nil, fmt.Errorf("session xhttp: QUIC: %w", err)
-			}
 			phase.Mark(ctx, phase.Handshake)
-			return conn, nil
+			return c.conn, nil
 		},
 	}
 	return t, func() {
@@ -387,32 +450,35 @@ func (s *XHTTP) webHost() string {
 	return host
 }
 
-// roundTripper is how one leg's requests go: over the one HTTP/2
-// connection it opened, or over HTTP/1.1 connections, the first of which
-// is the one it opened; or by the host's web stack, which makes its own.
-func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func(), error) {
-	if s.usesWeb() {
-		// Packet-up: a body that is sent as it is written is not a
-		// browser's. The web stack connects to the address it is given:
-		// the server's name looked up here, as every way's is.
-		at := s.server.String()
-		if _, ok := s.server.IP(); !ok && s.names != nil {
-			if ip, err := resolveOne(ctx, s.names, s.server); err == nil {
-				at = netip.AddrPortFrom(ip, s.server.Port()).String()
-			}
+// webTo is the host's web stack, connecting to at. It connects to the
+// address it is given: a name is looked up here, as every way's is.
+func (s *XHTTP) webTo(ctx context.Context, at transport.Address) http.RoundTripper {
+	to := at.String()
+	if _, ok := at.IP(); !ok && s.names != nil {
+		if ip, err := resolveOne(ctx, s.names, at); err == nil {
+			to = netip.AddrPortFrom(ip, at.Port()).String()
 		}
-		return s.web(at, s.http3), false, func() {}, nil
 	}
+	return s.web(to, s.http3)
+}
+
+// roundTripper is how one leg's requests go, where the engine makes them:
+// over the one HTTP/2 connection it opened, or over HTTP/1.1 connections,
+// the first of which is the one it opened.
+func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func(), error) {
 	if s.http3 {
 		rt, closeRT := s.roundTripperH3()
 		return rt, true, closeRT, nil
 	}
-	conn, proto, err := s.connect(ctx, []string{"h2", "http/1.1"})
+	conn, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (*xhttpConnection, error) {
+		return s.connect(ctx, at, []string{"h2", "http/1.1"})
+	}, func(c *xhttpConnection) { c.Close() })
 	if err != nil {
 		return nil, false, nil, err
 	}
-	if proto == "h2" {
-		cc, err := (&http2.Transport{ReadIdleTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}).NewClientConn(conn)
+	at := conn.at
+	if conn.proto == "h2" {
+		cc, err := (&http2.Transport{ReadIdleTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}).NewClientConn(conn.Conn)
 		if err != nil {
 			conn.Close()
 			return nil, false, nil, fmt.Errorf("session xhttp: HTTP/2: %w", err)
@@ -421,13 +487,16 @@ func (s *XHTTP) roundTripper(ctx context.Context) (http.RoundTripper, bool, func
 	}
 	var first sync.Once
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var c net.Conn
+		var c *xhttpConnection
 		first.Do(func() { c, conn = conn, nil })
 		if c != nil {
-			return c, nil
+			return c.Conn, nil
 		}
-		c, _, err := s.connect(ctx, []string{"http/1.1"})
-		return c, err
+		c, err := s.connect(ctx, at, []string{"http/1.1"})
+		if err != nil {
+			return nil, err
+		}
+		return c.Conn, nil
 	}
 	t := &http.Transport{
 		MaxIdleConnsPerHost: xhttpPosts + 1,
@@ -453,24 +522,65 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	rt, h2, closeRT, err := s.roundTripper(ctx)
+	var c *xhttpClient
+	var err error
+	h2 := false
+	if s.usesWeb() {
+		// The web stack makes its own connections: an address of the
+		// CDN's answers once the request over it does.
+		c, err = reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (*xhttpClient, error) {
+			return s.ask(ctx, s.webTo(ctx, at), func() {}, true)
+		}, func(c *xhttpClient) { c.close() })
+	} else {
+		var rt http.RoundTripper
+		var closeRT func()
+		if rt, h2, closeRT, err = s.roundTripper(ctx); err != nil {
+			return nil, err
+		}
+		c, err = s.ask(ctx, rt, closeRT, false)
+	}
 	if err != nil {
 		return nil, err
 	}
+	// Packet-up with the web stack: a body that is sent as it is written
+	// is not a browser's, nor can one that never ends go without HTTP/2.
 	mode := s.mode
-	if mode == "" {
+	if mode == "" && h2 && !s.viaCDN {
+		mode = XHTTPStreamUp
+	}
+	if !h2 {
 		mode = XHTTPPacketUp
-		if h2 && !s.viaCDN {
-			mode = XHTTPStreamUp
+	}
+	go c.download()
+	if mode == XHTTPStreamUp {
+		if err := c.streamUp(); err != nil {
+			c.close()
+			return nil, err
 		}
+	} else {
+		go c.packetsUp()
 	}
-	if mode == XHTTPStreamUp && !h2 {
-		mode = XHTTPPacketUp // a body that never ends needs HTTP/2
+	if dl, ok := ctx.Deadline(); ok {
+		c.conn.SetDeadline(dl)
 	}
+	stop := context.AfterFunc(ctx, func() { c.conn.SetDeadline(time.Now()) })
+	secure, agreed, err := s.keys.secure(c.conn)
+	stop()
+	c.conn.SetDeadline(time.Time{})
+	if err != nil {
+		c.close()
+		return nil, handshakeError(ctx, err)
+	}
+	return (&leg{conn: secure, raw: c.conn, close: func() { c.close() }}).agreedOn(agreed), nil
+}
+
+// ask begins a leg over rt: its long GET, answered. The GET comes first:
+// the server keeps what comes up until it has it. The leg outlives ctx,
+// which bounds the wait for the answer alone.
+func (s *XHTTP) ask(ctx context.Context, rt http.RoundTripper, closeRT func(), web bool) (*xhttpClient, error) {
 	id := make([]byte, 16)
 	rand.Read(id)
 	host := s.host
-	web := s.usesWeb()
 	if web {
 		host = s.webHost()
 	}
@@ -480,8 +590,6 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.conn.closeFn = c.close
-	// The long GET comes first: the server keeps what comes up until it
-	// has it.
 	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.base+padding(), nil)
 	if err != nil {
 		c.close()
@@ -515,27 +623,7 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 		return nil, fmt.Errorf("session xhttp: the server answered %s (is the path right?)", resp.Status)
 	}
 	c.down = resp.Body
-	go c.download()
-	if mode == XHTTPStreamUp {
-		if err := c.streamUp(); err != nil {
-			c.close()
-			return nil, err
-		}
-	} else {
-		go c.packetsUp()
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		c.conn.SetDeadline(dl)
-	}
-	stop := context.AfterFunc(ctx, func() { c.conn.SetDeadline(time.Now()) })
-	secure, agreed, err := s.keys.secure(c.conn)
-	stop()
-	c.conn.SetDeadline(time.Time{})
-	if err != nil {
-		c.close()
-		return nil, handshakeError(ctx, err)
-	}
-	return (&leg{conn: secure, raw: c.conn, close: func() { c.close() }}).agreedOn(agreed), nil
+	return c, nil
 }
 
 // scheme is what the requests' addresses begin with.

@@ -291,7 +291,7 @@ type Try struct {
 	OK bool `json:"ok,omitempty"`
 	MS int  `json:"ms,omitempty"`
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
-	// "tls", "dns", "no_traffic", "account" or "other".
+	// "tls", "dns", "no_traffic", "account", "ech_rejected" or "other".
 	Why string `json:"why,omitempty"`
 	// Phases are the steps of connecting it got through, each by when it
 	// was done, in milliseconds from the start (phase.Name, phase.Connect,

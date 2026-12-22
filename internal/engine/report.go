@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/exit"
@@ -143,6 +144,8 @@ func why(err error) string {
 		return "account"
 	case errors.Is(err, errCarriesNothing):
 		return "no_traffic"
+	case errors.Is(err, carrier.ErrECHRejected):
+		return "ech_rejected"
 	case errors.As(err, &dnsErr):
 		return "dns"
 	case errors.As(err, &certErr), errors.As(err, &alert), errors.As(err, &header):
