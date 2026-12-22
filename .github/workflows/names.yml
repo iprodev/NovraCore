@@ -1,0 +1,75 @@
+name: names
+
+# This repository is public. No address of a real server or connection, no
+# link of a server's, and none of our domains is to be in it, in a commit's
+# message or in a pull request (scripts/check-names.py). The names come from
+# the secret OUR_NAMES (Settings, Secrets and variables, Actions), space or
+# newline between, and are not printed. Every branch is looked at, as a
+# branch is public before it has a pull request.
+#
+# The other public repositories call this one, each with its own secret.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_call:
+    secrets:
+      OUR_NAMES:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - if: github.repository != 'iprodev/NovraCore'
+        uses: actions/checkout@v7
+        with:
+          repository: iprodev/NovraCore
+          path: .novracore
+          sparse-checkout: scripts
+      - name: what is looked at
+        id: at
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          # The commits of the pull request; else those pushed, or, of a new
+          # or rewritten branch, all it has more than the default one.
+          from=$BASE
+          if [ -z "$from" ] && git merge-base --is-ancestor "$BEFORE" "$HEAD" 2>/dev/null; then
+            from=$BEFORE
+          fi
+          [ -n "$from" ] || from="origin/$DEFAULT"
+          echo "range=$from..$HEAD" >> "$GITHUB_OUTPUT"
+          script=scripts/check-names.py
+          [ ! -d .novracore ] || script=.novracore/$script
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          python3 "$script" self-test
+      - name: addresses
+        env:
+          SCRIPT: ${{ steps.at.outputs.script }}
+          RANGE: ${{ steps.at.outputs.range }}
+          TEXT: |
+            ${{ github.event.pull_request.title }}
+            ${{ github.event.pull_request.body }}
+        run: python3 "$SCRIPT" addresses --range "$RANGE"
+      - name: names
+        # A pull request from a fork is not given the secret.
+        if: ${{ !cancelled() && steps.at.outcome == 'success' && !github.event.pull_request.head.repo.fork }}
+        env:
+          SCRIPT: ${{ steps.at.outputs.script }}
+          RANGE: ${{ steps.at.outputs.range }}
+          OUR_NAMES: ${{ secrets.OUR_NAMES }}
+          TEXT: |
+            ${{ github.event.pull_request.title }}
+            ${{ github.event.pull_request.body }}
+        run: python3 "$SCRIPT" names --range "$RANGE"
