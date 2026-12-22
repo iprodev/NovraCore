@@ -181,6 +181,14 @@ const FormPlain = "plain"
 // UDP, whose ClientHello goes in QUIC's own packets.
 const FormH3 = "h3"
 
+// FormECH is the form of a session through a CDN whose name goes encrypted
+// ("ech", Encrypted ClientHello): on the way only the CDN's own name is
+// seen. FormH3ECH is the same over HTTP/3.
+const (
+	FormECH   = "ech"
+	FormH3ECH = "h3-ech"
+)
+
 // FormRelay is the form of a WebRTC session through TURN relays alone
 // ("relays").
 const FormRelay = "relay"
@@ -188,13 +196,15 @@ const FormRelay = "relay"
 // Form is the form the stage sends its TLS ClientHello in, where its
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
-// TLS at all, FormH3 where it goes over HTTP/3, FormRelay where it goes
-// through relays; "" where they say nothing.
+// TLS at all, FormH3 where it goes over HTTP/3, FormECH and FormH3ECH where
+// its name goes encrypted, FormRelay where it goes through relays; "" where
+// they say nothing.
 func (s Stage) Form() string {
 	var o struct {
 		Fragment json.RawMessage   `json:"fragment"`
 		Plain    bool              `json:"plain"`
 		HTTP3    bool              `json:"http3"`
+		ECH      map[string]string `json:"ech"`
 		Relays   []json.RawMessage `json:"relays"`
 		First    string            `json:"first"`
 	}
@@ -210,8 +220,13 @@ func (s Stage) Form() string {
 	if o.Plain {
 		return FormPlain
 	}
-	if o.HTTP3 {
+	switch {
+	case o.HTTP3 && len(o.ECH) > 0:
+		return FormH3ECH
+	case o.HTTP3:
 		return FormH3
+	case len(o.ECH) > 0 && s.Type != "dns":
+		return FormECH
 	}
 	raw := bytes.TrimSpace(o.Fragment)
 	switch string(raw) {
@@ -229,6 +244,22 @@ func (s Stage) Form() string {
 		return FormSNI
 	}
 	return FormPieces
+}
+
+// withoutECHKeys is the stage with its ECH configurations left out, the
+// names they are for kept.
+func (s Stage) withoutECHKeys() *Stage {
+	var fields map[string]json.RawMessage
+	var ech map[string]string
+	if json.Unmarshal(s.Options, &fields) != nil || json.Unmarshal(fields["ech"], &ech) != nil {
+		return &s
+	}
+	for name := range ech {
+		ech[name] = ""
+	}
+	fields["ech"], _ = json.Marshal(ech)
+	s.Options, _ = json.Marshal(fields)
+	return &s
 }
 
 // UnmarshalJSON reads a stage object such as {"type":"dns","zone":"t.x"}.
@@ -357,9 +388,14 @@ func (c Chain) Stages() string {
 // configuration: the same chain has the same digest wherever it stands in
 // a profile, and a chain that was changed has another. It is what the
 // engine files its memory of a chain under. Whether it is turned off is
-// not part of it.
+// not part of it, nor what ECH configuration a session's name goes
+// encrypted with: a CDN changes its keys every few hours, and the way is
+// the same.
 func (c Chain) Digest() string {
 	c.Off = false // the same way, on or off
+	if c.Session != nil && bytes.Contains(c.Session.Options, []byte(`"ech"`)) {
+		c.Session = c.Session.withoutECHKeys()
+	}
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return ""

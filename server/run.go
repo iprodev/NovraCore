@@ -102,6 +102,8 @@ type Server struct {
 	hints                       hintsCache
 	// cover is what the ways that speak HTTP show whoever is not a user.
 	cover *cover
+	// ech is what is known of the ECH of the names ways ask CDNs for.
+	ech *echBook
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
@@ -125,7 +127,7 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{path: path, dir: filepath.Dir(path), log: logger, now: time.Now}
+	s := &Server{path: path, dir: filepath.Dir(path), log: logger, now: time.Now, ech: newECHBook()}
 	s.key, err = ReadKey(f.keyFile(s.dir))
 	if err != nil {
 		return nil, err
@@ -272,6 +274,7 @@ func (s *Server) apply(f *File) error {
 		// The ways in as the file has them now: those gone or changed
 		// stop, those new or changed start, the others go on.
 		live.apply(f)
+		s.ech.again()
 	}
 	if !sameStart(started, f) {
 		s.log.Warn("the key, the API or the state file changed in the file: they take effect when the server is started again")
@@ -380,6 +383,12 @@ func (s *Server) Run(ctx context.Context) error {
 				live.retry()
 			}
 		}
+	})
+	starts = append(starts, func() error {
+		s.ech.run(ctx, func() []string { return cdnNames(s.File()) }, func(st ECHStatus) {
+			s.log.Info("the ECH of a name asked of a CDN", "name", st.Name, "state", st.State, "seen on the way", st.Public)
+		})
+		return nil
 	})
 	if f.API != nil {
 		var apiTLS *tls.Config

@@ -1,0 +1,36 @@
+name: ech
+
+# Encrypted names (ECH) with Cloudflare itself, by hand. Each host is asked
+# with its name encrypted, over HTTP/2 and HTTP/3; then a server on this
+# runner is reached through a quick tunnel, over its way through a CDN.
+on:
+  workflow_dispatch:
+    inputs:
+      hosts:
+        description: Names behind Cloudflare, space separated
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  ech:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: names encrypted
+        env:
+          NOVRA_ECH_HOSTS: ${{ inputs.hosts }}
+        run: go test -count=1 -v -run TestLiveECH ./server
+      - name: cloudflared
+        run: |
+          curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+      - name: a way through a quick tunnel
+        env:
+          NOVRA_CLOUDFLARED: /tmp/cloudflared
+        run: go test -count=1 -v -run TestLiveWaysThroughCloudflare ./server

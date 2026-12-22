@@ -221,9 +221,10 @@ type Inbound struct {
 	// on Listen's UDP port too and says so to its TCP clients (Alt-Svc),
 	// as a site that offers it does; or, through a CDN, to the CDN.
 	Host string `json:"host,omitempty"`
-	// Clean, for a CDN way, are addresses of the CDN that work where its
-	// name does not (clean IPs): links have clients try them before the
-	// name, sending the name as before.
+	// Clean, for a way through a CDN (CDN, or XHTTP with a Host), are
+	// addresses of the CDN that work where its name does not (clean IPs):
+	// links have clients try them before the name, sending the name as
+	// before.
 	Clean []string `json:"clean,omitempty"`
 	// Hosts are more ways to reach the way: other addresses, or other
 	// names the CDN serves it under. Each gives its own chains in links,
@@ -272,8 +273,10 @@ type Inbound struct {
 	// Forms are the forms of the TLS ClientHello that links have clients
 	// try, each as a way of its own: "whole", "pieces" (cut into pieces,
 	// a filter that reads names in one piece does not see the name) and
-	// "sni" (tiny pieces over the name alone); all three, in that order,
-	// if none are given. For the ways over TLS: tls, reality and cdn.
+	// "sni" (tiny pieces over the name alone); and, through a CDN, "ech":
+	// the name encrypted, only the CDN's own seen, where the name's DNS
+	// record says that the CDN takes it so. All, ech first, if none are
+	// given. For the ways over TLS: tls, reality, cdn and xhttp.
 	Forms []string `json:"forms,omitempty"`
 }
 
@@ -296,8 +299,9 @@ func (in Inbound) viaCDN() bool {
 
 // forms are the forms links give for the inbound: those it names, or all
 // for a way over TLS; for a way over QUIC, those it names, or none (one
-// chain, which sends nothing first).
-func (in Inbound) forms() []string {
+// chain, which sends nothing first). Ech is that it goes through a CDN that
+// takes the name encrypted: that form is then the first, else left out.
+func (in Inbound) forms(ech bool) []string {
 	if in.Type == InboundQUIC {
 		return in.Forms
 	}
@@ -306,7 +310,10 @@ func (in Inbound) forms() []string {
 	}
 	forms := in.Forms
 	if len(forms) == 0 {
-		forms = []string{config.FormWhole, config.FormPieces, config.FormSNI}
+		forms = []string{config.FormECH, config.FormWhole, config.FormPieces, config.FormSNI}
+	}
+	if !ech {
+		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormECH })
 	}
 	if !in.sendsName() {
 		// No name is sent to cut the hello around.
@@ -913,6 +920,17 @@ func (in Inbound) validate() error {
 	if len(in.Forms) > 0 && !in.overTLS() && in.Type != InboundQUIC {
 		return errors.New("forms are for the ways over TLS and QUIC")
 	}
+	if len(in.Clean) > 0 && !in.viaCDN() {
+		return errors.New("clean is for the ways through a CDN (host)")
+	}
+	if len(in.Clean) > config.MaxCDNAddresses {
+		return fmt.Errorf("clean: at most %d addresses", config.MaxCDNAddresses)
+	}
+	for _, a := range in.Clean {
+		if err := config.CheckCDNAddress(a); err != nil {
+			return fmt.Errorf("clean: %v", err)
+		}
+	}
 	seen := map[string]bool{}
 	for _, form := range in.Forms {
 		switch {
@@ -921,8 +939,13 @@ func (in Inbound) validate() error {
 			if form != config.FormWhole && form != config.FormSTUN && form != config.FormDNS {
 				return fmt.Errorf("forms: %q is not whole, stun or dns", form)
 			}
+		case form == config.FormECH:
+			// The name goes encrypted: where a CDN takes it so.
+			if !in.viaCDN() {
+				return errors.New("forms: ech is for the ways through a CDN")
+			}
 		case form != config.FormWhole && form != config.FormPieces && form != config.FormSNI:
-			return fmt.Errorf("forms: %q is not whole, pieces or sni", form)
+			return fmt.Errorf("forms: %q is not whole, pieces, sni or ech", form)
 		}
 		if seen[form] {
 			return fmt.Errorf("forms: %q twice", form)
@@ -1016,14 +1039,6 @@ func (in Inbound) validate() error {
 		}
 		if _, err := in.address(); err != nil {
 			return fmt.Errorf("address: %v", err)
-		}
-		if len(in.Clean) > config.MaxCDNAddresses {
-			return fmt.Errorf("clean: at most %d addresses", config.MaxCDNAddresses)
-		}
-		for _, a := range in.Clean {
-			if err := config.CheckCDNAddress(a); err != nil {
-				return fmt.Errorf("clean: %v", err)
-			}
 		}
 		if err := otherCertificate(in); err != nil {
 			return err

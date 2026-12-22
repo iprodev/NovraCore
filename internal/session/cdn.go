@@ -12,9 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -69,16 +67,18 @@ type cdnOptions struct {
 	// CA, in PEM, are certificate authorities trusted beside the system's:
 	// for a CDN of one's own.
 	CA string `json:"ca"`
+	// ECH is the ECH configuration to ask for Host with (an ECHConfigList
+	// in base64, as its DNS HTTPS record gives it), by name: only the
+	// configuration's public name, the CDN's, is seen on the way. Not with
+	// Fragment, nor with the fingerprint of safari.
+	ECH map[string]string `json:"ech,omitempty"`
 }
 
 // CDN is the client side of the session through a CDN.
 type CDN struct {
 	tunnel
 	below    transport.StreamDialer
-	server   transport.Address
-	servers  []transport.Address // the link's other addresses
-	own      func() []string     // the user's (transport.Env's CDN)
-	only     bool                // Server alone (cdnOptions.Only)
+	places   cdnPlaces
 	host     string
 	location *url.URL
 	tls      carrier.Options
@@ -110,14 +110,11 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: server: %v", transport.ErrBadOptions, err)
 	}
-	var servers []transport.Address
-	for _, a := range opts.Servers {
-		at, err := cdnAddress(a, server.Port())
-		if err != nil {
-			return nil, fmt.Errorf("%w: session cdn: servers: %v", transport.ErrBadOptions, err)
-		}
-		servers = append(servers, at)
+	places, err := newCDNPlaces(opts.Host, server, opts.Servers, env.CDN)
+	if err != nil {
+		return nil, fmt.Errorf("%w: session cdn: servers: %v", transport.ErrBadOptions, err)
 	}
+	places.only = opts.Only
 	location, err := url.Parse("wss://" + opts.Host + opts.Path)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: path: %v", transport.ErrBadOptions, err)
@@ -127,18 +124,22 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName {
+	if below.Name() == carrier.DirectName && len(opts.ECH) == 0 {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: fragment: %v", transport.ErrBadOptions, err)
 	}
+	ech, err := echOf(opts.ECH, opts.Host, fingerprint, fragment)
+	if err != nil {
+		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
+	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
 		return nil, err
 	}
-	tlsOpts := carrier.Options{Fingerprint: fingerprint}
+	tlsOpts := carrier.Options{Fingerprint: fingerprint, ECH: ech}
 	if opts.CA != "" {
 		roots, err := x509.SystemCertPool()
 		if err != nil || roots == nil {
@@ -155,10 +156,7 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	}
 	s := &CDN{
 		below:    dialer,
-		server:   server,
-		servers:  servers,
-		own:      env.CDN,
-		only:     opts.Only,
+		places:   places,
 		host:     opts.Host,
 		location: location,
 		tls:      tlsOpts,
@@ -170,137 +168,10 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	return s, nil
 }
 
-// cdnAddress reads an address of the CDN: an IP alone (port given), or
-// with its port.
-func cdnAddress(a string, port uint16) (transport.Address, error) {
-	if _, _, err := net.SplitHostPort(a); err != nil {
-		a = net.JoinHostPort(a, strconv.Itoa(int(port)))
-	}
-	at, err := transport.ParseAddress(a)
-	if err != nil {
-		return transport.Address{}, err
-	}
-	if _, ok := at.IP(); !ok {
-		return transport.Address{}, fmt.Errorf("%q is not an IP address", a)
-	}
-	return at, nil
-}
-
-// cdnGood is, by the name a CDN serves a server under, the address of it
-// that last answered: tried first next time.
-var cdnGood sync.Map
-
-// cdnStagger is how long an address is given alone before the next is
-// tried beside it; cdnSpread, within how long all are under way, however
-// many there are.
-var (
-	cdnStagger = 1200 * time.Millisecond
-	cdnSpread  = 6 * time.Second
-)
-
-// addresses are where the CDN is tried, in turn: the one that answered
-// last, the user's own, the link's, and the server's name.
-func (s *CDN) addresses() []transport.Address {
-	if s.only {
-		return []transport.Address{s.server}
-	}
-	var list []transport.Address
-	seen := map[string]bool{}
-	add := func(a transport.Address) {
-		if k := a.String(); !seen[k] {
-			seen[k] = true
-			list = append(list, a)
-		}
-	}
-	if v, ok := cdnGood.Load(s.host); ok {
-		add(v.(transport.Address))
-	}
-	if s.own != nil {
-		for _, a := range s.own() {
-			if at, err := cdnAddress(a, s.server.Port()); err == nil {
-				add(at)
-			}
-		}
-	}
-	for _, a := range s.servers {
-		add(a)
-	}
-	add(s.server)
-	return list
-}
-
-// reach makes TLS to the CDN for the server's name: at one of its
-// addresses, each given a while alone (cdnStagger, less when there are
-// many, so that all are under way within cdnSpread) before the next is
-// tried beside it, the first to finish the handshake taken and
-// remembered.
+// reach makes TLS to the CDN for the server's name, at one of its addresses
+// (reachCDN).
 func (s *CDN) reach(ctx context.Context) (net.Conn, error) {
-	list := s.addresses()
-	if len(list) == 1 {
-		return s.handshake(ctx, list[0])
-	}
-	stagger := min(cdnStagger, cdnSpread/time.Duration(len(list)))
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type result struct {
-		conn net.Conn
-		at   transport.Address
-		err  error
-	}
-	results := make(chan result, len(list))
-	started, failed := 0, 0
-	// The others that finish anyway are let go.
-	letGo := func(left int) {
-		go func() {
-			for range left {
-				if o := <-results; o.conn != nil {
-					o.conn.Close()
-				}
-			}
-		}()
-	}
-	var errs []error
-	next := time.NewTimer(0)
-	defer next.Stop()
-	for {
-		select {
-		case <-next.C:
-			if started < len(list) {
-				at := list[started]
-				started++
-				go func() {
-					c, err := s.handshake(ctx, at)
-					results <- result{c, at, err}
-				}()
-				next.Reset(stagger)
-			}
-		case r := <-results:
-			if r.err == nil {
-				cancel()
-				letGo(started - failed - 1)
-				if r.at != s.server {
-					s.logger.Debug("the CDN answered at another of its addresses", "address", r.at.String())
-				}
-				cdnGood.Store(s.host, r.at)
-				return r.conn, nil
-			}
-			failed++
-			errs = append(errs, r.err)
-			if failed == len(list) {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				return nil, errors.Join(errs...)
-			}
-			if failed == started && started < len(list) {
-				// None is on its way: the next at once.
-				next.Reset(0)
-			}
-		case <-ctx.Done():
-			letGo(started - failed)
-			return nil, ctx.Err()
-		}
-	}
+	return reachCDN(ctx, s.places, s.logger, s.handshake, func(c net.Conn) { c.Close() })
 }
 
 // CDNProbe makes TLS to the CDN of a CDN way at at, as the way does and
@@ -338,29 +209,52 @@ func CDNWay(raw json.RawMessage) (host string, server transport.Address, err err
 	return opts.Host, server, err
 }
 
+// echOf reads the ECH configuration a way through a CDN asks for host with,
+// if it has one.
+func echOf(configs map[string]string, host string, f carrier.Fingerprint, fragment *tlsfrag.Fragment) (map[string][]byte, error) {
+	if len(configs) == 0 {
+		return nil, nil
+	}
+	ech, err := carrier.ParseECH(configs)
+	switch {
+	case err != nil:
+		return nil, err
+	case ech[strings.ToLower(host)] == nil:
+		return nil, fmt.Errorf("ech: no configuration for %s", host)
+	case fragment != nil:
+		return nil, errors.New("ech: the name goes encrypted, and the hello is not cut besides (fragment)")
+	case f == carrier.FingerprintSafari:
+		return nil, errors.New("ech: not with the fingerprint of safari, whose hello has no place for it")
+	}
+	return ech, nil
+}
+
 // handshake makes TLS to the CDN at at, for the server's name.
 func (s *CDN) handshake(ctx context.Context, at transport.Address) (net.Conn, error) {
-	raw, err := s.below.DialStream(ctx, at)
-	if err != nil {
-		return nil, err
-	}
-	stream := raw
-	if s.fragment != nil {
-		if tcp, ok := raw.(*net.TCPConn); ok {
-			tcp.SetNoDelay(true)
-		}
-		stream = tlsfrag.Client(raw, *s.fragment)
-	}
 	// A WebSocket is opened over HTTP/1.1.
-	conn, _, err := s.tls.HandshakeTLS(ctx, stream, s.host, []string{"http/1.1"})
+	conn, _, err := s.tls.DialTLS(ctx, s.host, []string{"http/1.1"}, func(ctx context.Context) (net.Conn, error) {
+		return inPieces(ctx, s.below, at, s.fragment)
+	})
 	if err != nil {
-		raw.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("session cdn: TLS at %s: %w", at.String(), err)
 	}
 	return conn, nil
+}
+
+// inPieces is a connection to at, whose first message is cut as fragment
+// says, if it is given.
+func inPieces(ctx context.Context, below transport.StreamDialer, at transport.Address, fragment *tlsfrag.Fragment) (net.Conn, error) {
+	raw, err := below.DialStream(ctx, at)
+	if err != nil || fragment == nil {
+		return raw, err
+	}
+	if tcp, ok := raw.(*net.TCPConn); ok {
+		tcp.SetNoDelay(true)
+	}
+	return tlsfrag.Client(raw, *fragment), nil
 }
 
 func (s *CDN) Name() string                       { return CDNName }

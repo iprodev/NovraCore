@@ -138,6 +138,8 @@ func runServer(t *testing.T, path string) *testServer {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// No test asks the internet for the names it makes up.
+	s.ech.look = func(context.Context, string) ([]byte, error) { return nil, errors.New("not looked up in tests") }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
@@ -319,7 +321,7 @@ func TestUsersOverEveryWay(t *testing.T) {
 
 	// A user the server does not know is not answered, over either way.
 	stranger, _ := NewUser("stranger")
-	sp, err := UserProfile(ts.File(), ts.PublicKey(), ts.pins(ts.File()), &stranger)
+	sp, err := UserProfile(ts.File(), ts.PublicKey(), ts.pins(ts.File()), nil, &stranger)
 	if err != nil {
 		t.Fatal(err)
 	}

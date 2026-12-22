@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -89,7 +88,8 @@ type dnsOptions struct {
 //   - "ca": certificates in PEM of authorities trusted besides the
 //     system's, for resolvers of one's own;
 //   - "ech": ECH configurations, in base64 (an ECHConfigList, as a DNS
-//     HTTPS record gives it), by the name a resolver is asked by.
+//     HTTPS record gives it), by the name a resolver is asked by; not
+//     with the fingerprint of safari.
 func TLSOptions(raw json.RawMessage) (Options, error) {
 	var o struct {
 		Fingerprint string            `json:"fingerprint"`
@@ -128,15 +128,11 @@ func TLSOptions(raw json.RawMessage) (Options, error) {
 		}
 		out.Roots = roots
 	}
-	for name, config := range o.ECH {
-		b, err := base64.StdEncoding.DecodeString(config)
-		if err != nil || len(b) < 4 {
-			return Options{}, fmt.Errorf("ech: the configuration of %q is not an ECHConfigList in base64", name)
-		}
-		if out.ECH == nil {
-			out.ECH = map[string][]byte{}
-		}
-		out.ECH[strings.ToLower(name)] = b
+	if out.ECH, err = ParseECH(o.ECH); err != nil {
+		return Options{}, err
+	}
+	if err := checkECH(out.Fingerprint, out.ECH); err != nil {
+		return Options{}, err
 	}
 	return out, nil
 }

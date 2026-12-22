@@ -1251,7 +1251,40 @@ bytes:
   for always the server's. `cdn.scan` looks for such
   addresses in the CDN's ranges (Cloudflare's by default): a handshake
   for the name at each of a few hundred, in as many /24s, then the way
-  itself carried through the soonest.
+  itself carried through the soonest. An XHTTP way through a CDN takes
+  `clean` addresses as well (core v0.76.0), over HTTP/2 and HTTP/3 (the
+  address that answered last kept for each on its own) and where the
+  device's web stack makes the requests; there an address counts as
+  answering once the way's first request over it does.
+- **The name encrypted, through a CDN** (ECH, core v0.76.0). The ways through
+  a CDN, `cdn` and `xhttp` over HTTP/2 and HTTP/3, can ask for the server's
+  name with Encrypted ClientHello: in the clear is the configuration's
+  public name, `cloudflare-ech.com` for everything behind Cloudflare. (A
+  name of another site in the clear and the server's in the request,
+  fronting, Cloudflare refuses between zones, with 403.) The session takes
+  `"ech": {"<name>": "<base64 ECHConfigList>"}`, not with `fragment` nor
+  with Safari's hello, which has no place for it; the engine then makes
+  the requests itself, not the device's web stack, which cannot be told of
+  it. A server that refuses the configuration gives its new one, under a
+  certificate that must be for the public name, as a browser checks it:
+  it is asked once more with that, which is kept for the name as long as
+  the program runs and goes before the link's. (uTLS checks that
+  certificate for the hidden name, which cannot fit; `carrier` checks it
+  itself.) One that refuses and gives none fails the way
+  (`ech_rejected` in reports): the name is never sent in the clear instead.
+  The server looks for the configuration in the DNS HTTPS record of each
+  name its ways ask a CDN for, over HTTPS at three resolvers, every hour,
+  the last found kept while looks fail (`server/ech.go`); the ways' `ech`
+  in the API says for each name `on`, `off` or `lookup_failed`. Where it
+  is on, links have the form `ech` first of the way's, and `h3-ech` before
+  `h3`: only the chains that are tried are reported on, and behind forms
+  that get through it would never be; where a network stops ECH, as
+  Russia's do, the client puts it behind the others itself. It is a kind
+  of way of its own (what is seen on the wire is another name), and its
+  digest leaves the keys out, which Cloudflare changes. Tried with
+  Cloudflare itself from GitHub's machines (`.github/workflows/ech.yml`):
+  taken over HTTP/2 as Chrome, Firefox and Go and over HTTP/3, with an old
+  configuration too, and the CDN way carried through it.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for

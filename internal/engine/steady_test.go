@@ -52,6 +52,9 @@ func TestKindsOfWay(t *testing.T) {
 		{"xhttp", nil, "xhttp"},
 		{"xhttp", map[string]any{"http3": true}, "xhttp·h3"},
 		{"xhttp", map[string]any{"plain": true}, "xhttp·plain"},
+		{"cdn", map[string]any{"fragment": false}, "cdn"},
+		{"cdn", map[string]any{"fragment": false, "ech": map[string]any{"a.test": "AAAA"}}, "cdn·ech"},
+		{"xhttp", map[string]any{"http3": true, "ech": map[string]any{"a.test": "AAAA"}}, "xhttp·h3-ech"},
 		{"webrtc", nil, "webrtc"},
 		{"webrtc", map[string]any{"relays": []any{map[string]any{"own": true}}}, "webrtc·relay"},
 	} {
@@ -67,13 +70,13 @@ func TestKindsOfWay(t *testing.T) {
 // kind held there. Losses that do not count, a way that lived long, and a
 // way that held, break nothing.
 func TestKindsThatDoNotHold(t *testing.T) {
-	ip := netip.MustParseAddr("57.128.222.30")
+	ip := netip.MustParseAddr("203.0.113.30")
 	chains := []config.Chain{
 		steadyChain(t, "tls", "pl.example.org:443", nil),                                        // 0
 		steadyChain(t, "tls", "pl.example.org:443", map[string]any{"fragment": true}),           // 1
 		steadyChain(t, "webrtc", "pl.example.org:443", nil),                                     // 2
 		steadyChain(t, "reality", "pl.example.org:8443", nil),                                   // 3
-		steadyChain(t, "quic", "57.128.222.30:443", nil),                                        // 4
+		steadyChain(t, "quic", "203.0.113.30:443", nil),                                         // 4
 		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org"}), // 5
 	}
 	var st steady
@@ -135,7 +138,7 @@ func TestKindsThatDoNotHold(t *testing.T) {
 	if r, ok := lost(chains[4], later.Add(5*time.Second), time.Second, true); ok {
 		t.Fatalf("one way of quic rested it: %+v", r)
 	}
-	q := steadyChain(t, "quic", "57.128.222.30:443", map[string]any{"ports": "443-450"})
+	q := steadyChain(t, "quic", "203.0.113.30:443", map[string]any{"ports": "443-450"})
 	if r, ok := lost(q, later.Add(10*time.Second), time.Second, true); !ok || r.kind != "quic" || r.addr {
 		t.Fatalf("two forms of quic lost young: %+v %v", r, ok)
 	}

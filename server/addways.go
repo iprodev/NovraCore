@@ -36,7 +36,8 @@ type WaySpec struct {
 	// Host is the name a CDN serves the server under: for a CDN way, and
 	// for an XHTTP way that is reached through a CDN.
 	Host string `json:"host,omitempty"`
-	// Clean are a CDN way's clean addresses of the CDN (Inbound.Clean).
+	// Clean are the clean addresses of the CDN of a way through one
+	// (Inbound.Clean).
 	Clean []string `json:"clean,omitempty"`
 	// Plain has an XHTTP way reached over plain HTTP, without TLS (on
 	// port 80, if free). HTTP3 has an XHTTP way over TLS offer HTTP/3 too
@@ -311,7 +312,7 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 		case spec.Plain:
 			in.Plain, in.Address = true, at(p)
 		case spec.Host != "":
-			in.Host = strings.TrimSpace(spec.Host)
+			in.Host, in.Clean = strings.TrimSpace(spec.Host), cleaned(spec.Clean)
 		default:
 			in.Name, in.Address = name, at(p)
 		}
@@ -323,12 +324,7 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 		if err != nil {
 			return Inbound{}, err
 		}
-		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Host: strings.TrimSpace(spec.Host), Path: "/" + randomHex(8)}
-		for _, a := range spec.Clean {
-			if a = strings.TrimSpace(a); a != "" {
-				in.Clean = append(in.Clean, a)
-			}
-		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Host: strings.TrimSpace(spec.Host), Clean: cleaned(spec.Clean), Path: "/" + randomHex(8)}
 	case InboundSSH:
 		p, err := pick("tcp")
 		if err != nil {
@@ -474,8 +470,10 @@ type WayView struct {
 	Name  string `json:"name,omitempty"`
 	Zone  string `json:"zone,omitempty"`
 	Host  string `json:"host,omitempty"`
-	// Clean are a CDN way's clean addresses of the CDN.
-	Clean []string `json:"clean,omitempty"`
+	// Clean are the clean addresses of the CDN of a way through one, and
+	// ECH, whether the CDN takes the names asked for encrypted, by name.
+	Clean []string    `json:"clean,omitempty"`
+	ECH   []ECHStatus `json:"ech,omitempty"`
 	// Hosts are more ways to reach the way (Inbound.Hosts).
 	Hosts []WayHost `json:"hosts,omitempty"`
 	// Spares and Watch are a reality way's spare targets and whether it
@@ -534,6 +532,17 @@ func (in Inbound) reach() string {
 	return ""
 }
 
+// cleaned is a list of addresses without the empty ones.
+func cleaned(list []string) []string {
+	var out []string
+	for _, a := range list {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // wayView shows the way at index i of f.
 func (s *Server) wayView(f *File, i int) WayView {
 	in := f.Inbounds[i]
@@ -549,6 +558,15 @@ func (s *Server) wayView(f *File, i int) WayView {
 		v.Peers, v.Secret = in.Peers, in.Secret
 	case InboundWebRTC:
 		v.Relays = in.Relays
+	}
+	if in.viaCDN() {
+		names := []string{in.Host}
+		for _, h := range in.Hosts {
+			if h.Name != "" && !h.Off && !slices.Contains(names, h.Name) {
+				names = append(names, h.Name)
+			}
+		}
+		v.ECH = s.ech.status(names)
 	}
 	if in.hasCertificate() {
 		switch in.Certificate {

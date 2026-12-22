@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
@@ -91,6 +92,7 @@ func TestWhy(t *testing.T) {
 		errors.New("i/o timeout"):                                            "timeout",
 		fmt.Errorf("x is up and %w: %w", errCarriesNothing, errors.New("y")): "no_traffic",
 		errors.New("something else at 162.159.192.9"):                        "other",
+		fmt.Errorf("TLS: %w: %w", carrier.ErrECHRejected, errors.New("tls")): "ech_rejected",
 	} {
 		if got := why(err); got != want {
 			t.Errorf("%v: %q, want %q", err, got, want)

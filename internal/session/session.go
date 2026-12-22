@@ -538,6 +538,11 @@ func smuxConfig() *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveTimeout = idleTimeout
 	cfg.MaxStreamBuffer = 1 << 20
+	// What all streams together may have come and not yet read. Once it is
+	// full smux reads nothing more, for any stream: at its usual 4 MiB,
+	// four streams whose programs had stopped reading (videos paused)
+	// stopped the whole session, though its ways still answered.
+	cfg.MaxReceiveBuffer = 32 << 20
 	return cfg
 }
 

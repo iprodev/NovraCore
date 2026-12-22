@@ -24,7 +24,7 @@ type orderBench struct {
 
 func newOrderBench(t *testing.T, chains ...config.Chain) *orderBench {
 	t.Helper()
-	b := &orderBench{e: New(Config{}), net: "fixed 58224", ip: netip.MustParseAddr("57.128.222.30"), chains: chains, now: time.Now()}
+	b := &orderBench{e: New(Config{}), net: "fixed 58224", ip: netip.MustParseAddr("203.0.113.30"), chains: chains, now: time.Now()}
 	b.e.status.Network = b.net
 	return b
 }
@@ -56,13 +56,13 @@ func (b *orderBench) young(i int) {
 // rests, nor one lost young here, nor a way over DNS.
 func TestTheReadyWayIsAnotherKind(t *testing.T) {
 	b := newOrderBench(t,
-		steadyChain(t, "tls", "57.128.222.30:443", map[string]any{"fragment": false}), // 0 chosen
-		steadyChain(t, "tls", "57.128.222.30:443", map[string]any{"fragment": true}),  // 1 another form
-		steadyChain(t, "quic", "57.128.222.30:443", nil),                              // 2 not tried here
-		steadyChain(t, "ssh", "57.128.222.30:22", nil),                                // 3 held here
-		steadyChain(t, "xhttp", "57.128.222.30:2053", nil),                            // 4 lost young here
-		steadyChain(t, "reality", "57.128.222.30:8443", nil),                          // 5 rests
-		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}),      // 6 over DNS
+		steadyChain(t, "tls", "203.0.113.30:443", map[string]any{"fragment": false}), // 0 chosen
+		steadyChain(t, "tls", "203.0.113.30:443", map[string]any{"fragment": true}),  // 1 another form
+		steadyChain(t, "quic", "203.0.113.30:443", nil),                              // 2 not tried here
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),                                // 3 held here
+		steadyChain(t, "xhttp", "203.0.113.30:2053", nil),                            // 4 lost young here
+		steadyChain(t, "reality", "203.0.113.30:8443", nil),                          // 5 rests
+		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}),     // 6 over DNS
 	)
 	b.made(0)
 	b.held(0)
@@ -100,14 +100,14 @@ func TestTheReadyWayIsAnotherKind(t *testing.T) {
 // of which once in its rest, in one form.
 func TestAnAddressThatRests(t *testing.T) {
 	b := newOrderBench(t,
-		steadyChain(t, "reality", "57.128.222.30:8443", nil),                                    // 0 rests
-		steadyChain(t, "quic", "57.128.222.30:443", map[string]any{"first": "dns"}),             // 1 rests
-		steadyChain(t, "ssh", "57.128.222.30:22", nil),                                          // 2 not tried here
-		steadyChain(t, "webrtc", "57.128.222.30:443", nil),                                      // 3 held here
+		steadyChain(t, "reality", "203.0.113.30:8443", nil),                                     // 0 rests
+		steadyChain(t, "quic", "203.0.113.30:443", map[string]any{"first": "dns"}),              // 1 rests
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),                                           // 2 not tried here
+		steadyChain(t, "webrtc", "203.0.113.30:443", nil),                                       // 3 held here
 		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}),                // 4 over DNS
 		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org"}), // 5 elsewhere
-		steadyChain(t, "reality", "57.128.222.30:8443", map[string]any{"short_id": "ab"}),       // 6 rests, another form
-		steadyChain(t, "xhttp", "57.128.222.30:2053", nil),                                      // 7 tried, did not hold
+		steadyChain(t, "reality", "203.0.113.30:8443", map[string]any{"short_id": "ab"}),        // 6 rests, another form
+		steadyChain(t, "xhttp", "203.0.113.30:2053", nil),                                       // 7 tried, did not hold
 	)
 	// On a network where nothing held at the address before, two kinds
 	// rest there: the address rests.
@@ -149,12 +149,12 @@ func TestAnAddressThatRests(t *testing.T) {
 // the ways over DNS, before that one where they carried on the network.
 func TestMovingAndTrying(t *testing.T) {
 	b := newOrderBench(t,
-		steadyChain(t, "tls", "57.128.222.30:443", nil),                          // 0 chosen, stopped
-		steadyChain(t, "xhttp", "57.128.222.30:2053", nil),                       // 1 not tried here
-		steadyChain(t, "ssh", "57.128.222.30:22", nil),                           // 2 held here
+		steadyChain(t, "tls", "203.0.113.30:443", nil),                           // 0 chosen, stopped
+		steadyChain(t, "xhttp", "203.0.113.30:2053", nil),                        // 1 not tried here
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),                            // 2 held here
 		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}), // 3 over DNS
 		steadyChain(t, "tls", "198.51.100.9:443", nil),                           // 4 the same kind elsewhere
-		steadyChain(t, "reality", "57.128.222.30:8443", nil),                     // 5 lost young here
+		steadyChain(t, "reality", "203.0.113.30:8443", nil),                      // 5 lost young here
 	)
 	b.made(2)
 	b.held(2)
@@ -162,7 +162,7 @@ func TestMovingAndTrying(t *testing.T) {
 	if got := b.e.moveOrder(b.net, b.chains, 0, b.now); !slices.Equal(got, []int{2, 1, 4, 3}) {
 		t.Errorf("moved to, in order: %v", got)
 	}
-	silent := []string{"57.128.222.30 tls"}
+	silent := []string{"203.0.113.30 tls"}
 	if got := b.e.trialOrder(b.net, b.chains, 0, silent, b.now); !slices.Equal(got, []int{2, 1, 4, 0, 3}) {
 		t.Errorf("tried beside the silent ways, in order: %v", got)
 	}
@@ -186,9 +186,9 @@ func TestMovingAndTrying(t *testing.T) {
 // a network where DNS carried, keeps its place.
 func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	b := newOrderBench(t,
-		steadyChain(t, "xhttp", "57.128.222.30:2053", nil),                       // 0 carries little
-		steadyChain(t, "tls", "57.128.222.30:443", nil),                          // 1 held
-		steadyChain(t, "quic", "57.128.222.30:443", nil),                         // 2 not tried
+		steadyChain(t, "xhttp", "203.0.113.30:2053", nil),                        // 0 carries little
+		steadyChain(t, "tls", "203.0.113.30:443", nil),                           // 1 held
+		steadyChain(t, "quic", "203.0.113.30:443", nil),                          // 2 not tried
 		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}), // 3 over DNS
 	)
 	b.made(0)
@@ -224,7 +224,7 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 			t.Errorf("the kind that carried little lately is made beside the connection")
 		}
 	}
-	if got := b.e.trialOrder(b.net, b.chains, 1, []string{"57.128.222.30 tls"}, b.now); slices.Contains(got, 0) {
+	if got := b.e.trialOrder(b.net, b.chains, 1, []string{"203.0.113.30 tls"}, b.now); slices.Contains(got, 0) {
 		t.Errorf("a trial takes the kind that carried little lately: %v", got)
 	}
 
