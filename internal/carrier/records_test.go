@@ -347,7 +347,7 @@ func TestLossDoesNotMoveACarriedType(t *testing.T) {
 		t.Error("looked into again while it is")
 	}
 	// Neither answered: the resolver, or the line, is silent.
-	r.probed(0, false, false, types, log)
+	r.probed(0, time.Now(), false, false, types, log)
 	if r.rec != 0 || r.recFails != 0 {
 		t.Fatalf("moved to %v though the least roomy type went unanswered too", types[r.rec])
 	}
@@ -355,20 +355,27 @@ func TestLossDoesNotMoveACarriedType(t *testing.T) {
 	for i := 0; i < typeFailAfterCarried; i++ {
 		miss(r)
 	}
-	r.probed(0, true, true, types, log)
+	r.probed(0, time.Now(), true, true, types, log)
 	if r.rec != 0 {
 		t.Fatalf("moved to %v though its own type was answered", types[r.rec])
+	}
+	// Its own not, but another query in its type was, since it was asked.
+	asked := time.Now().Add(-time.Second)
+	r.held(dnsmessage.TypeTXT, types)
+	r.probed(0, asked, true, false, types, log)
+	if r.rec != 0 {
+		t.Fatalf("moved to %v though a query in its own type was answered meanwhile", types[r.rec])
 	}
 	// The least roomy answered, its own not: its type is not let through.
 	for i := 0; i < typeFailAfterCarried; i++ {
 		miss(r)
 	}
-	r.probed(0, true, false, types, log)
+	r.probed(0, time.Now(), true, false, types, log)
 	if r.rec != 1 {
 		t.Errorf("A answered and TXT not: asked in %v, not AAAA", types[r.rec])
 	}
 	// What was asked when it was in another type says nothing now.
-	r.probed(0, true, false, types, log)
+	r.probed(0, time.Now(), true, false, types, log)
 	if r.rec != 1 {
 		t.Errorf("an old look moved it on to %v", types[r.rec])
 	}
@@ -434,6 +441,24 @@ func TestBackToTheRoomierType(t *testing.T) {
 	}
 }
 
+// The more a line loses, the more queries a look at a resolver's type takes:
+// one in a hundred is lost whole, not one in eight.
+func TestALookTakesMoreQueriesWhereMoreAreLost(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct{ known, lost, want int }{
+		{0, 0, trialQueries}, {twinsSample - 1, twinsSample - 1, trialQueries}, {100, 0, trialQueries}, {100, 5, trialQueries},
+		{100, 30, 4}, {100, 51, 7}, {100, 90, lookMost}, {100, 100, lookMost},
+	} {
+		p := &pool{}
+		for i := range tc.known {
+			p.loss.add(now, i < tc.lost)
+		}
+		if got := p.lookQueries(now); got != tc.want {
+			t.Errorf("%d of %d lost: asked %d times, want %d", tc.lost, tc.known, got, tc.want)
+		}
+	}
+}
+
 // A query the wire asks in a less roomy type than a resolver's own goes in
 // that type, and what comes of it is learned of that type; one in a roomier
 // type goes in the resolver's.
@@ -451,7 +476,7 @@ func TestTheTypeAskedIn(t *testing.T) {
 	for i := 0; i < typeFailAfter-1; i++ {
 		r.missed(dnsmessage.TypeAAAA, types, false, log)
 	}
-	r.probed(1, true, false, types, log)
+	r.probed(1, time.Now(), true, false, types, log)
 	if r.rec != 2 {
 		t.Errorf("after AAAA went unanswered and A was answered, asked in %v", types[r.rec])
 	}

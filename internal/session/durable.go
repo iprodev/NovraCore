@@ -296,6 +296,8 @@ type durable struct {
 	written uint64
 	next    uint64 // the first byte not yet sent on any way
 	resend  []span // to send again, in order
+	letting int    // bytes streams were let write and have not yet (room.go)
+	queue   []*turn
 	resent  uint64 // bytes sent again, for what tests see
 	peerHas uint64 // received in order by the far end, as it said
 
@@ -555,6 +557,7 @@ func (d *durable) closeWith(err error, bye bool) {
 		return
 	}
 	d.closed, d.err = true, err
+	d.letOn()
 	ways := d.ways
 	d.ways, d.primary = nil, nil
 	for _, w := range ways {
@@ -662,12 +665,24 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		d.resend = []span{{peerHas, d.next}}
 	}
 	d.notePeerHas(peerHas, now)
+	if last {
+		// A client has one way over DNS, and makes another in its place
+		// where the one before carries no more: what that had under way
+		// goes again on the new one, now, and not once the old is found
+		// silent.
+		for _, o := range d.ways {
+			if o.last && !o.leaving {
+				d.passOver(o)
+			}
+		}
+	}
 	d.ways = append(d.ways, w)
-	if d.primary == nil || d.primary.last && !last {
+	if d.primary == nil || d.primary.last && (!last || d.primary.stalled) {
 		// A way that is not over DNS takes the session's bytes from
 		// one that is as soon as it comes: it was just made, and so it
-		// works. Should it stall, they go back.
-		if d.primary != nil {
+		// works. Should it stall, they go back. So does a newer way
+		// over DNS from the one before.
+		if d.primary != nil && !last {
 			d.log.Debug("a way not over DNS carries the session")
 		}
 		d.primary = w
@@ -679,6 +694,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	if d.toldRead < d.consumed || d.toldHas < d.received {
 		d.since = now.Add(-d.cfg.ackDelay)
 	}
+	d.letOn()
 	d.mu.Unlock()
 	go d.readLoop(w)
 	go d.writeLoop(w)
@@ -725,6 +741,80 @@ func (d *durable) retire(w *way) {
 			d.leave(w)
 		}
 	})
+}
+
+// passOver has the session's other ways carry its bytes, what w had under
+// way too, until w answers again. Under mu.
+func (d *durable) passOver(w *way) {
+	w.stalled = true
+	d.addResend(w.inflight)
+	w.inflight, w.inflightLen = nil, 0
+	if d.primary == w {
+		d.primary = d.best()
+	}
+	d.kickCarriers()
+}
+
+// blockedLook is how often a way is looked at while a write to it waits.
+const blockedLook = 500 * time.Millisecond
+
+// watchWrite watches w while a write to it waits, from now until the
+// function returned is called: its writer, which looks whether the way
+// answers, cannot meanwhile. A way that takes no more and on which nothing
+// comes is passed over while another answers, and given up after
+// deadAfter, as one whose ping goes unanswered.
+func (d *durable) watchWrite(w *way) (stop func()) {
+	began := time.Now()
+	var mu sync.Mutex
+	over := false
+	var t *time.Timer
+	look := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if over {
+			return
+		}
+		if d.blocked(w, began, time.Now()) {
+			over = true
+			go d.loseCounted(w, errSilent, false)
+			return
+		}
+		t.Reset(blockedLook)
+	}
+	mu.Lock()
+	t = time.AfterFunc(blockedLook, look)
+	mu.Unlock()
+	return func() {
+		mu.Lock()
+		over = true
+		t.Stop()
+		mu.Unlock()
+	}
+}
+
+// blocked looks at w, a write to which has waited since began: it passes
+// it over where nothing has come on it since while another way answered,
+// and reports whether it is to be given up.
+func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if w.gone || d.closed {
+		return false
+	}
+	since := began
+	if w.heard.After(since) {
+		since = w.heard
+	}
+	if !w.stalled && now.Sub(since) >= d.stallAfter(w) {
+		for _, o := range d.ways {
+			if o != w && !o.gone && !o.leaving && o.heard.After(since) && o.silentFor(now) < d.stallAfter(o) {
+				d.log.Debug("a way takes no more and does not answer; the others carry the session", w.said("rtt", w.rtt)...)
+				d.passOver(w)
+				break
+			}
+		}
+	}
+	return now.Sub(w.heard) >= d.cfg.deadAfter
 }
 
 // stopCarrying marks w as being let go: the session's bytes go on the
@@ -871,6 +961,7 @@ func (d *durable) reconsider() {
 		}
 		if to != nil {
 			d.primary = to
+			d.letOn()
 			d.log.Debug("a way not over DNS answers again and carries the session", "rtt", to.base())
 		}
 		return
@@ -961,6 +1052,7 @@ func (d *durable) kickCarriers() {
 			w.kick()
 		}
 	}
+	d.letOn()
 }
 
 // ackWay is the way acks go on: the one carrying the bytes, or else one
@@ -1273,6 +1365,28 @@ const silentLook = 250 * time.Millisecond
 // stopped.
 const answeredFor = time.Second
 
+// answeredForDNS is answeredFor where the only ways that answer are over
+// DNS and the silent one is not: a line that stalled whole lets their
+// queries, asked afresh each second, through at once, while what a TCP
+// connection sent waits for the system to send it again, some seconds
+// later.
+const answeredForDNS = 6 * time.Second
+
+// answeredEnough reports whether another way has answered for long enough
+// while w is silent for w to be stopped, not the line stalling. Under mu.
+func (d *durable) answeredEnough(w *way, now time.Time) bool {
+	if w.othersSince.IsZero() {
+		return false
+	}
+	least := answeredForDNS
+	for _, o := range d.ways {
+		if d.answersWhile(o, w, now) && (!o.last || w.last) {
+			least = answeredFor
+		}
+	}
+	return now.Sub(w.othersSince) >= max(least, 2*w.base())
+}
+
 // silentFor is how long w has owed an answer to a ping and had no word:
 // 0 while it owes none. Under mu.
 func (w *way) silentFor(now time.Time) time.Duration {
@@ -1391,7 +1505,14 @@ func (d *durable) writeLoop(w *way) {
 	// writeBatch bytes: a way below that speaks TLS sends it in records
 	// of its own size, as a web server's answer goes, and not a small
 	// record for each frame.
-	batch := make([]byte, 0, writeBatch+cap(frame))
+	// Over DNS writes are small: what is in one is sent in its order,
+	// however soon something smaller comes after it (room.go). And so are
+	// the frames, whose bytes are read once the whole frame has come.
+	most, chunk := writeBatch, uint64(dataChunk)
+	if w.last {
+		most, chunk = dataChunk, dnsTurn
+	}
+	batch := make([]byte, 0, most+cap(frame))
 	flush := func() bool {
 		if len(batch) == 0 {
 			return true
@@ -1410,7 +1531,9 @@ func (d *durable) writeLoop(w *way) {
 				batch = padded(batch)
 			}
 		}
+		stop := d.watchWrite(w)
 		_, err := w.rw.Write(batch)
+		stop()
 		if err != nil {
 			d.lose(w, err)
 			return false
@@ -1481,13 +1604,13 @@ func (d *durable) writeLoop(w *way) {
 				switch {
 				case len(d.resend) > 0:
 					s = d.resend[0]
-					s.to = min(s.to, s.from+dataChunk)
+					s.to = min(s.to, s.from+chunk)
 					if d.resend[0].from = s.to; d.resend[0].from == d.resend[0].to {
 						d.resend = d.resend[1:]
 					}
 					d.resent += s.to - s.from
 				case d.next < d.written && w.inflightLen < d.cfg.wayWindow:
-					s = span{d.next, min(d.written, d.next+dataChunk)}
+					s = span{d.next, min(d.written, d.next+chunk)}
 					d.next = s.to
 				}
 				if n := int(s.to - s.from); n > 0 {
@@ -1500,6 +1623,7 @@ func (d *durable) writeLoop(w *way) {
 					w.inflight = append(w.inflight, s)
 					w.inflightLen += n
 					sent = n
+					d.letOn()
 				}
 			}
 			if !w.pingAt.IsZero() {
@@ -1526,23 +1650,17 @@ func (d *durable) writeLoop(w *way) {
 				w.othersSince = now
 			}
 			if !w.pingAt.IsZero() && !w.stalled && now.Sub(w.pingAt) >= d.stallAfter(w) && d.answersBesides(w, now) && !d.movesBesideDNS(w, now) {
-				w.stalled = true
-				d.addResend(w.inflight)
-				w.inflight, w.inflightLen = nil, 0
-				if d.primary == w {
-					d.primary = d.best()
-				}
+				d.passOver(w)
 				d.log.Debug("a way does not answer; the others carry the session", w.said("rtt", w.rtt)...)
-				d.kickCarriers()
 			}
 			// Given up after deadAfter without a word, whatever the others
 			// do; sooner only while another has answered as ways do for a
 			// moment (answeredFor): this one is stopped, not the line
 			// stalling. As a stall ends, every way answers again within a
-			// moment of the first.
+			// moment of the first, or a few seconds where that is over DNS
+			// (answeredForDNS).
 			dead, counted := now.Sub(w.heard) >= d.cfg.deadAfter, false
-			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.pingAt) >= q && now.Sub(w.heard) >= q &&
-				!w.othersSince.IsZero() && now.Sub(w.othersSince) >= max(answeredFor, 2*w.base()) {
+			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.pingAt) >= q && now.Sub(w.heard) >= q && d.answeredEnough(w, now) {
 				dead, counted = true, true
 			}
 			d.mu.Unlock()
@@ -1557,7 +1675,7 @@ func (d *durable) writeLoop(w *way) {
 			if sent == 0 {
 				break
 			}
-			if len(batch) >= writeBatch && !flush() {
+			if len(batch) >= most && !flush() {
 				return
 			}
 		}

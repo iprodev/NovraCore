@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -39,11 +40,27 @@ type Result struct {
 	Done <-chan struct{}
 }
 
+// waitingKey is the context's key of what an attempt of a race calls when
+// it waits (Waiting).
+type waitingKey struct{}
+
+// Waiting tells the race, from a Try and with the ctx it was given, that
+// the attempt is not under way yet, but waits for something of its own (a
+// cap on how often its server is knocked on): the next chain is started
+// now, not once this one has had its time alone. It does nothing outside a
+// race.
+func Waiting(ctx context.Context) {
+	if f, ok := ctx.Value(waitingKey{}).(func()); ok {
+		f()
+	}
+}
+
 // Race tries the chains whose indexes are in order, in that order and a
 // little apart, and returns the first that connects. The first is started
 // at once. The next is started when the one started last has been tried
-// for after on its own, or at once when an attempt fails; with after zero,
-// only when an attempt fails, so that one chain is tried at a time.
+// for after on its own, or at once when an attempt fails, or says that it
+// waits (Waiting); with after zero, only when an attempt fails, so that one
+// chain is tried at a time.
 //
 // holds says what each chain holds (see Holds), by its index; nil holds
 // nothing. A chain that holds a name an attempt in progress holds is not
@@ -63,8 +80,10 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 		ch  *Chain
 		err error
 	}
-	// Room for every attempt, so that none waits to say how it went.
+	// Room for every attempt, so that none waits to say how it went, or
+	// that it waits.
 	outcomes := make(chan outcome, len(order))
+	waits := make(chan struct{}, len(order))
 	done := make(chan struct{})
 	// over closes what the attempts still running build, once they have
 	// ended, and then says that it is all over.
@@ -116,6 +135,11 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 		}
 		running++
 		go func() {
+			ctx := ctx
+			if after > 0 {
+				var once sync.Once
+				ctx = context.WithValue(ctx, waitingKey{}, func() { once.Do(func() { waits <- struct{}{} }) })
+			}
 			ch, err := try(ctx, order[at])
 			switch {
 			case err != nil && ch != nil:
@@ -161,6 +185,8 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 			over(running)
 			return Result{Index: -1, Failures: failed(order, failures), Done: done}
 		case <-tick:
+			due = true
+		case <-waits:
 			due = true
 		case o := <-outcomes:
 			running--

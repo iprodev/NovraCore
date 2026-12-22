@@ -72,9 +72,32 @@ const (
 	// are waited for before the next try, up to needMost. Queries of no
 	// session touch no session's packets, nor the size the server makes
 	// them by.
+	//
+	// A resolver silent for typeSilent, or three of its round trips if
+	// that is longer, while typeSilentAfter queries or more went to it in
+	// its type, is looked into so at once, not when they are given up: a
+	// type a network stops letting through stops all that the tunnel
+	// carries. With it, up to typeWith others asked in the same type and
+	// not answered in it for as long, asked or not: where the network
+	// stopped it for one, it did for them. Those in it that were not looked
+	// into then, or could not be told of, are one after another for
+	// typeFellFor after one was found so, until each has answered in it or
+	// left it: with one of them taken to carry the type still, the link
+	// would be kept for it. Its own type is then asked in trialQueries
+	// times, or more, to lookMost, where the line loses many, and once
+	// the least roomy is answered the others are waited for typeWait
+	// more, or as long again as that took. The least roomy is asked in
+	// twice: a server that holds a query until it has something to answer
+	// answers the first as the second comes.
 	typeFailAfter        = 3
 	typeFailAfterCarried = 12
+	typeSilent           = 2 * time.Second
+	typeSilentAfter      = 4
+	typeWait             = time.Second
+	typeWith             = 5
+	typeFellFor          = time.Minute
 	trialQueries         = 3
+	lookMost             = 8
 	needFirst            = 20
 	needMost             = 80
 
@@ -90,7 +113,7 @@ const (
 	// paceAtMost is how long a query waits for a service's budget before
 	// it is dropped.
 	paceAtMost = time.Second
-	// lookEvery is the least time between two looks at a resolver's
+	// lookEvery is the least time between two looks of a kind at a resolver's
 	// record type (pool.ask).
 	lookEvery = 5 * time.Second
 )
@@ -128,9 +151,16 @@ type resolver struct {
 	carried  uint8 // types (by index, as bits) it has carried
 	probing  bool
 	lookedAt time.Time // the last look at its type
-	good     int
-	need     int
-	trying   bool
+	triedAt  time.Time // the last try of a roomier one
+	// quietFrom is when the first query in its type was sent since the
+	// last answer in it, at typedAt; quiet, how many were.
+	quietFrom time.Time
+	quiet     int
+	typedAt   time.Time
+	fell      bool // it came down to its type from a roomier one
+	good      int
+	need      int
+	trying    bool
 
 	// off leaves it out: the user does not want it asked.
 	off bool
@@ -169,7 +199,7 @@ func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, answered b
 		// Asked in a less roomy type than its own, as the wire asks
 		// before the server has answered: that is the type it is
 		// tried in now.
-		r.rec, r.recFails = i, 0
+		r.rec, r.recFails, r.quietFrom, r.quiet = i, 0, time.Time{}, 0
 		r.answeringLocked()
 	case i != r.rec:
 		return false, false
@@ -199,10 +229,57 @@ func (r *resolver) missed(t dnsmessage.Type, types []dnsmessage.Type, answered b
 	return false, true
 }
 
-// probed records what came of the two queries of no session asked of the
-// resolver while it was asked in type index rec: one in the least roomy
-// type (least: answered with the tunnel's records), one in its own (own).
-func (r *resolver) probed(rec int, least, own bool, types []dnsmessage.Type, log *slog.Logger) {
+// sentIn notes a query sent to the resolver in type t, at now.
+func (r *resolver) sentIn(t dnsmessage.Type, types []dnsmessage.Type, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(types) < 2 || types[r.rec] != t {
+		return
+	}
+	if r.quiet++; r.quietFrom.IsZero() {
+		r.quietFrom = now
+	}
+}
+
+// silentIn reports whether the resolver has been silent in its type, one it
+// has carried or came down to, long enough to look into it (typeSilent),
+// and marks it as being looked into.
+func (r *resolver) silentIn(types []dnsmessage.Type, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.quiet < typeSilentAfter || now.Sub(r.quietFrom) < max(typeSilent, 3*r.srtt) || !r.mayLookLocked(types, now) {
+		return false
+	}
+	r.probing = true
+	return true
+}
+
+// unheardIn reports whether the resolver, asked in type index rec, has not
+// answered in it for as long as one silent in it, asked meanwhile or not,
+// nor since fell, if that is set, and marks it as being looked into.
+func (r *resolver) unheardIn(rec int, fell time.Time, types []dnsmessage.Type, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rec != rec || now.Sub(r.typedAt) < max(typeSilent, 3*r.srtt) || !fell.IsZero() && r.typedAt.After(fell) || !r.mayLookLocked(types, now) {
+		return false
+	}
+	r.probing = true
+	return true
+}
+
+// mayLookLocked reports whether the resolver's type may be looked into
+// now; r.mu is held.
+func (r *resolver) mayLookLocked(types []dnsmessage.Type, now time.Time) bool {
+	return !r.off && !r.aside && !r.probing && r.rec < len(types)-1 && (r.fell || r.carried&(1<<r.rec) != 0) && now.Sub(r.lookedAt) >= lookEvery
+}
+
+// probed records what came of the queries of no session asked of the
+// resolver from asked on, while it was asked in type index rec: one in
+// the least roomy type (least: answered with the tunnel's records), the
+// others in its own (own: one was). An answer in its own type to another
+// query meanwhile is as good. It reports whether the resolver is asked in
+// a less roomy type from now on.
+func (r *resolver) probed(rec int, asked time.Time, least, own bool, types []dnsmessage.Type, log *slog.Logger) (fell bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.probing = false
@@ -210,16 +287,22 @@ func (r *resolver) probed(rec int, least, own bool, types []dnsmessage.Type, log
 		return
 	}
 	r.recFails = 0
-	if least && !own {
+	if least && !own && !r.typedAt.After(asked) {
 		r.carried |= 1 << (len(types) - 1)
 		r.downLocked(types, log, "unanswered in it while the least roomy type is answered")
+		return true
 	}
+	if own {
+		r.typedAt = time.Now()
+	}
+	return false
 }
 
 // downLocked moves the resolver to the next less roomy type; r.mu is held.
 func (r *resolver) downLocked(types []dnsmessage.Type, log *slog.Logger, why string) {
 	r.rec++
-	r.recFails = 0
+	r.fell = true
+	r.recFails, r.quietFrom, r.quiet = 0, time.Time{}, 0
 	r.answeringLocked()
 	r.good, r.need = 0, needFirst
 	log.Info("resolver does not carry this record type; asking it in another", "resolver", r.endpoint.String(),
@@ -235,6 +318,7 @@ func (r *resolver) held(t dnsmessage.Type, types []dnsmessage.Type) (try bool) {
 	switch {
 	case i == r.rec:
 		r.recFails = 0
+		r.typedAt, r.quietFrom, r.quiet = time.Now(), time.Time{}, 0
 		r.carried |= 1 << r.rec
 		if r.rec > 0 && !r.trying {
 			if r.need == 0 {
@@ -263,7 +347,7 @@ func (r *resolver) tried(rec int, ok bool, types []dnsmessage.Type, log *slog.Lo
 	}
 	if ok && r.rec > 0 {
 		r.rec--
-		r.recFails = 0
+		r.recFails, r.quietFrom, r.quiet = 0, time.Time{}, 0
 		r.carried |= 1 << r.rec
 		r.good, r.need = 0, needFirst
 		log.Info("resolver carries a roomier record type again", "resolver", r.endpoint.String(), "type", typeName(types[r.rec]))
@@ -440,7 +524,10 @@ type pool struct {
 	carried func([]byte) bool
 	// prober, if set, makes a query of no session in a record type
 	// (transport.Prober).
-	prober     func(rec uint16) ([]byte, error)
+	prober func(rec uint16) ([]byte, error)
+	// fellAt is, by record type, when a resolver was last found not to
+	// carry it any more.
+	fellAt     map[int]time.Time
 	fanout     int
 	timeout    time.Duration
 	rate       int
@@ -699,6 +786,79 @@ func (p *pool) SmallestRecord() uint16 {
 	return uint16(types[worst])
 }
 
+// RoomiestRecord is the roomiest record type a resolver in use has carried
+// and is asked in now; 0 where the pool does not choose, or while no
+// resolver answers. In use is one a query may go to: not left out nor set
+// aside, not of a service on its leave or silent for longer than
+// banSilence, nor inside the country where those outside answer.
+func (p *pool) RoomiestRecord() uint16 {
+	p.rmu.Lock()
+	types := p.types
+	p.rmu.Unlock()
+	if len(types) < 2 {
+		return 0
+	}
+	now := time.Now()
+	domestic := p.needDomestic(now)
+	best := -1
+	for _, r := range p.inUse() {
+		if !domestic && r.svc.isDomestic() {
+			continue
+		}
+		r.svc.mu.Lock()
+		ok := !r.svc.bannedLocked(now) && r.svc.silentForLocked(now) <= p.banSilence
+		r.svc.mu.Unlock()
+		r.mu.Lock()
+		if ok && !r.aside && r.carried&(1<<r.rec) != 0 && (best < 0 || r.rec < best) {
+			best = r.rec
+		}
+		r.mu.Unlock()
+	}
+	if best < 0 {
+		return 0
+	}
+	return uint16(types[best])
+}
+
+// lookIntoTypes looks into the record type of the resolvers that went
+// silent in theirs (resolver.silentIn).
+func (p *pool) lookIntoTypes(now time.Time) {
+	p.rmu.Lock()
+	types := p.types
+	p.rmu.Unlock()
+	if len(types) < 2 {
+		return
+	}
+	all := p.list()
+	silent := make([]bool, len(types))
+	for _, r := range all {
+		if r.silentIn(types, now) {
+			r.mu.Lock()
+			silent[r.rec] = true
+			r.mu.Unlock()
+			p.probe(r, types)
+		}
+	}
+	for rec, is := range silent {
+		var fell time.Time
+		left := typeWith
+		if !is {
+			p.rmu.Lock()
+			fell = p.fellAt[rec]
+			p.rmu.Unlock()
+			if left = 1; fell.IsZero() || now.Sub(fell) > typeFellFor {
+				continue
+			}
+		}
+		for _, r := range all {
+			if left > 0 && r.unheardIn(rec, fell, types, now) {
+				left--
+				p.probe(r, types)
+			}
+		}
+	}
+}
+
 // serviceLoop looks at the line every half second, and grows the
 // services' budgets, where no rate is set.
 func (p *pool) serviceLoop() {
@@ -710,6 +870,7 @@ func (p *pool) serviceLoop() {
 			return
 		case now := <-t.C:
 			p.stalledSince(now, now)
+			p.lookIntoTypes(now)
 			p.twinsDecide(now)
 			p.say(now)
 			if p.rate > 0 {
@@ -1125,6 +1286,7 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	r.mu.Lock()
 	r.sent++
 	r.mu.Unlock()
+	r.sentIn(t, types, sent)
 	r.svc.sent(sent)
 	p.said.sent.Add(1)
 	tot := p.total()
@@ -1163,13 +1325,14 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	p.rmu.Lock()
 	carried := p.carried
 	p.rmu.Unlock()
-	if carried != nil && !carried(resp) {
+	brought := carried == nil || carried(resp)
+	if !brought {
 		rtt = 0
 	}
 	p.loss.add(now, false)
 	p.said.answered.Add(1)
 	if tot != nil {
-		tot.answeredAt(sent, now)
+		tot.answeredAt(sent, now, brought)
 	}
 	if r.success(rtt) {
 		p.said.back(r.endpoint.String())
@@ -1184,22 +1347,67 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	}
 }
 
-// probe asks r two queries of no session at once: one in the least roomy
-// type, one in its own; what comes of them tells whether its type is what
-// is not let through (resolver.probed). When it cannot be asked now, it is
-// when the next query in its type comes to nothing.
+// lookQueries is in how many queries a resolver is asked in its own type
+// where it is looked into: as many as leave one chance in a hundred that
+// the line loses them all, by what it lost of the last queries, between
+// trialQueries and lookMost. A line that loses every other query would
+// otherwise move one resolver in eight looks down for nothing.
+func (p *pool) lookQueries(now time.Time) int {
+	known, lost := p.loss.over(now, twinsOffWindow)
+	if known < twinsSample || lost == 0 {
+		return trialQueries
+	}
+	if lost >= known {
+		return lookMost
+	}
+	n := math.Ceil(math.Log(0.01) / math.Log(float64(lost)/float64(known)))
+	return min(max(int(n), trialQueries), lookMost)
+}
+
+// probe asks r queries of no session at once: two in the least roomy type,
+// lookQueries in its own; what comes of them tells whether its type is
+// what is not let through (resolver.probed). When it cannot be asked now,
+// it is when the next query in its type comes to nothing.
 func (p *pool) probe(r *resolver, types []dnsmessage.Type) {
 	r.mu.Lock()
 	rec := r.rec
 	r.mu.Unlock()
-	answers, ok := p.ask(r, []dnsmessage.Type{types[len(types)-1], types[rec]})
+	asked := time.Now()
+	const leasts = 2
+	answers, ok := p.ask(r, &r.lookedAt, append(slices.Repeat([]dnsmessage.Type{types[len(types)-1]}, leasts), slices.Repeat([]dnsmessage.Type{types[rec]}, p.lookQueries(asked))...))
 	if !ok {
-		r.probed(-1, false, false, types, p.log)
+		r.probed(-1, asked, false, false, types, p.log)
 		return
 	}
 	p.spawn(func() {
-		got := answers()
-		r.probed(rec, got[0], got[1], types, p.log)
+		least, own := false, false
+		wait := time.NewTimer(p.timeout + typeWait)
+		defer wait.Stop()
+		for going := true; going && !own; {
+			select {
+			case a, more := <-answers:
+				switch {
+				case !more:
+					going = false
+				case !a.ok:
+				case a.at >= leasts:
+					own = true
+				case !least:
+					least = true
+					wait.Reset(max(typeWait, time.Since(asked)))
+				}
+			case <-wait.C:
+				going = false
+			}
+		}
+		if r.probed(rec, asked, least, own, types, p.log) {
+			p.rmu.Lock()
+			if p.fellAt == nil {
+				p.fellAt = map[int]time.Time{}
+			}
+			p.fellAt[rec] = asked
+			p.rmu.Unlock()
+		}
 	})
 }
 
@@ -1214,7 +1422,7 @@ func (p *pool) try(r *resolver, types []dnsmessage.Type) {
 		r.tried(rec, false, types, p.log)
 		return
 	}
-	answers, ok := p.ask(r, slices.Repeat([]dnsmessage.Type{types[rec-1]}, trialQueries))
+	answers, ok := p.ask(r, &r.triedAt, slices.Repeat([]dnsmessage.Type{types[rec-1]}, trialQueries))
 	if !ok {
 		// Not now: when the next answer in its type comes.
 		r.mu.Lock()
@@ -1224,15 +1432,26 @@ func (p *pool) try(r *resolver, types []dnsmessage.Type) {
 		return
 	}
 	p.spawn(func() {
-		r.tried(rec, slices.Contains(answers(), true), types, p.log)
+		any := false
+		for a := range answers {
+			any = any || a.ok
+		}
+		r.tried(rec, any, types, p.log)
 	})
 }
 
-// ask sends r a query of no session in each of the types, and returns how
-// to wait for what comes of them: for each, whether it was answered with
-// the tunnel's records. ok is false when it looked at r less than
+// looked is what came of one query of no session: the one at at of those
+// asked, and whether it was answered with the tunnel's records.
+type looked struct {
+	at int
+	ok bool
+}
+
+// ask sends r a query of no session in each of the types; what comes of
+// each is told on answers as it comes, which is closed after the last. ok
+// is false when it looked at r so (last, one of its times) less than
 // lookEvery ago, or there is no wire to make them.
-func (p *pool) ask(r *resolver, asked []dnsmessage.Type) (wait func() []bool, ok bool) {
+func (p *pool) ask(r *resolver, last *time.Time, asked []dnsmessage.Type) (answers <-chan looked, ok bool) {
 	p.rmu.Lock()
 	prober, valid := p.prober, p.valid
 	p.rmu.Unlock()
@@ -1252,16 +1471,16 @@ func (p *pool) ask(r *resolver, asked []dnsmessage.Type) (wait func() []bool, ok
 	// carry the tunnel would otherwise always take the room first.
 	now := time.Now()
 	r.mu.Lock()
-	if !r.lookedAt.IsZero() && now.Sub(r.lookedAt) < lookEvery {
+	if !last.IsZero() && now.Sub(*last) < lookEvery {
 		r.mu.Unlock()
 		return nil, false
 	}
-	r.lookedAt = now
+	*last = now
 	r.mu.Unlock()
 	for range queries {
 		r.svc.allow(now, p.rate)
 	}
-	got := make([]bool, len(asked))
+	got := make(chan looked, len(asked))
 	var wg sync.WaitGroup
 	for i, q := range queries {
 		wg.Add(1)
@@ -1276,13 +1495,14 @@ func (p *pool) ask(r *resolver, asked []dnsmessage.Type) (wait func() []bool, ok
 			}
 			// An answer, whatever it holds, is the service answering.
 			r.svc.answered(time.Now(), 0)
-			got[i] = valid == nil || valid(resp)
+			got <- looked{i, valid == nil || valid(resp)}
 		})
 		if !started {
 			wg.Done()
 		}
 	}
-	return func() []bool { wg.Wait(); return got }, true
+	go func() { wg.Wait(); close(got) }()
+	return got, true
 }
 
 // resend sends msg once more, at once, after the connection it went over

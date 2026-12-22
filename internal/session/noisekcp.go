@@ -151,8 +151,12 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 	phase.Mark(ctx, phase.Handshake)
 	conv, made := conn.GetConv(), time.Now()
 	s.logger.Debug("handshake made", "conv", conv, "mtu", mtu)
+	var outgrown <-chan struct{}
+	if o, ok := link.(transport.Outgrower); ok {
+		outgrown = o.Outgrown()
+	}
 	var closing sync.Once
-	return (&leg{conn: secure, raw: conn, close: func() {
+	return (&leg{conn: secure, raw: conn, outgrown: outgrown, close: func() {
 		closing.Do(func() {
 			conn.Close()
 			link.Close()

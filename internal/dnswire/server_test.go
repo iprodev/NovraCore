@@ -432,3 +432,51 @@ func TestTunnelBothWays(t *testing.T) {
 		})
 	}
 }
+
+// A server sizes a client's packets by the type of its first queries. Asked
+// afterwards in a less roomy type, it holds back those that fit no answer
+// in it, and lets what fits by them, however many they are; asked in the
+// first type again, it sends them too.
+func TestPacketsThatFitNoAnswerLetTheOthersBy(t *testing.T) {
+	srv, addr, got := startTwinServer(t, 300*time.Millisecond, 0)
+	id := clientID()
+	link := dialLink(t, addr)
+	defer link.Close()
+	ask := func(rec Record, packets ...[]byte) [][]byte {
+		t.Helper()
+		name, err := fullShape.encode(Native.AppendUpstream(nil, id, false, packets), mustZone(t, "t.example.com"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := buildQuery(name, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link.WriteTo(q, nil)
+		answered, _ := answerOn(t, link, 3*time.Second)
+		return answered
+	}
+	ask(RecordTXT, []byte("hello"))
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not get the client's packet")
+	}
+	size := srv.MaxPacketSizeFor(ClientAddr(id))
+	const big = 100
+	for i := range big {
+		srv.Sessions().WriteTo(append([]byte{byte(i)}, bytes.Repeat([]byte("d"), size-1)...), ClientAddr(id))
+	}
+	for i := range 5 {
+		small := fmt.Sprintf("small %d", i)
+		srv.Sessions().WriteTo([]byte(small), ClientAddr(id))
+		if ps := ask(RecordA); len(ps) != 1 || string(ps[0]) != small {
+			t.Fatalf("asked in A, the server answered with %d packets %.20q, not the one that fits", len(ps), ps)
+		}
+	}
+	for i := range big {
+		if ps := ask(RecordTXT); len(ps) != 1 || ps[0][0] != byte(i) || len(ps[0]) != size {
+			t.Fatalf("asked in TXT again, answer %d holds %d packets", i, len(ps))
+		}
+	}
+}

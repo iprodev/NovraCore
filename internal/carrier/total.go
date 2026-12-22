@@ -30,6 +30,11 @@ import (
 // lower, so it does not hold the total back. Only a stall of the line
 // (pool.stalled), most services silent together, while it was asked at
 // the total, halves it.
+//
+// An answer with nothing in it tells that the line let its query through,
+// not that the way carries: a measure whose answers brought fewer packets
+// than totalBrought a second is no reason to try a step, nor to keep one,
+// however many of its queries were answered.
 const (
 	totalStart = 50
 	totalFloor = 10
@@ -40,7 +45,8 @@ const (
 	// over its limit, the answers do not grow with the queries. A measure
 	// in which the queries grew by less than totalNoTry of the step says
 	// nothing: they were not there to fill it.
-	totalNoTry = 0.4
+	totalNoTry   = 0.4
+	totalBrought = 1
 	// After a step that brought nothing, the total goes back to
 	// totalBack of the answers a second over the share of queries that
 	// were answered at the step below: under the line's limit.
@@ -91,6 +97,7 @@ type total struct {
 	from     time.Time
 	sent     int
 	answered int
+	brought  int // of answered, those that carried the tunnel's packets
 	held     int
 	spoiled  bool
 	trying   bool
@@ -212,12 +219,15 @@ func (t *total) sentAt(now time.Time) {
 }
 
 // answeredAt counts the answer, at now, of a query sent at sent: it ends a
-// stall.
-func (t *total) answeredAt(sent, now time.Time) {
+// stall. Brought is that it carried the tunnel's packets.
+func (t *total) answeredAt(sent, now time.Time, brought bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.from.IsZero() && !sent.Before(t.from) && sent.Sub(t.from) < t.dur {
 		t.answered++
+		if brought {
+			t.brought++
+		}
 	}
 	t.stallFrom = time.Time{}
 }
@@ -251,7 +261,7 @@ func (t *total) rateLocked(now time.Time) float64 {
 
 // startLocked begins a measure at now at the total's limit; t.mu is held.
 func (t *total) startLocked(now time.Time, trying bool) {
-	t.from, t.sent, t.answered, t.held, t.spoiled, t.trying, t.backed = now, 0, 0, 0, false, trying, false
+	t.from, t.sent, t.answered, t.brought, t.held, t.spoiled, t.trying, t.backed = now, 0, 0, 0, 0, false, trying, false
 	t.dur = totalMeasure
 	if trying {
 		t.dur = totalTrial
@@ -345,6 +355,7 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 		return t.lastChanged, was, t.limit
 	}
 	secs := t.dur.Seconds()
+	carries := float64(t.brought) >= totalBrought*secs
 	m := totalMeasured{limit: t.limit, sent: float64(t.sent) / secs, answered: float64(t.answered) / secs, secs: secs}
 	if t.trying {
 		m.limit = t.tryLimit
@@ -353,9 +364,10 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 	case t.trying && t.hasBase && t.base.sent > 0 && t.base.answered > 0:
 		grewSent := m.sent/t.base.sent - 1
 		switch {
-		case grewSent < totalNoTry*(totalStep-1):
-			// The queries did not fill the step: it says nothing, and
-			// the last step kept is what they need.
+		case grewSent < totalNoTry*(totalStep-1) || !carries:
+			// The queries did not fill the step, or their answers came
+			// back empty: it says nothing, and the last step kept is
+			// what they need.
 			t.hasBase = false
 			t.setLocked(t.base.limit, "")
 		case !shareFell(t.heldToLocked(), m):
@@ -372,7 +384,7 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 			t.hasBase = false
 			t.nextTry = now.Add(totalRetry)
 		}
-	case t.held > 0:
+	case t.held > 0 && carries:
 		t.base, t.hasBase, t.safe = m, true, m
 		if !now.Before(t.nextTry) {
 			t.tryLocked(now, t.limit*totalStep, "trying a step higher")

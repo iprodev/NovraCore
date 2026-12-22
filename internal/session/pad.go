@@ -7,6 +7,7 @@ import (
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"runtime"
 )
 
 // Padding (noise.Pad). A filter that cannot read a way can still see the
@@ -88,12 +89,12 @@ func (d *durable) padSoon() {
 }
 
 // watch is s, which tells d when a TLS handshake goes through it either
-// way, so that d pads what goes next.
+// way, so that d pads what goes next, and writes when d has room (room.go).
 func (d *durable) watch(s net.Conn) net.Conn {
 	if d == nil {
 		return s
 	}
-	return &watched{Conn: s, d: d}
+	return &watched{Conn: newRoomy(s, d), d: d}
 }
 
 // watched is a stream of a session that tells it of the TLS handshakes it
@@ -121,7 +122,14 @@ func (w *watched) Read(p []byte) (int, error) {
 // WriteTo keeps what the stream below does to write itself out at once,
 // looking at what goes.
 func (w *watched) WriteTo(dst io.Writer) (int64, error) {
-	if wt, ok := w.Conn.(io.WriterTo); ok {
+	// smux closes a stream once nothing holds it, and while it writes
+	// itself out nothing does but this.
+	defer runtime.KeepAlive(w)
+	from := w.Conn
+	if r, ok := from.(*roomy); ok {
+		from = r.Conn
+	}
+	if wt, ok := from.(io.WriterTo); ok {
 		return wt.WriteTo(&lookout{Writer: dst, d: w.d})
 	}
 	return io.Copy(dst, struct{ io.Reader }{w})

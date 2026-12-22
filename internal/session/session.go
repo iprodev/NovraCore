@@ -106,6 +106,9 @@ type leg struct {
 	resume bool // the server keeps sessions that can move
 	leaves bool // and lets their ways go when asked (noise.Leave)
 	pads   bool // and takes pad frames (noise.Pad)
+	// outgrown, if set, is closed once the link below has no room any
+	// more for the packets the server sends on it (transport.Outgrower).
+	outgrown <-chan struct{}
 }
 
 // agreedOn sets what l's handshake agreed on, and returns l.

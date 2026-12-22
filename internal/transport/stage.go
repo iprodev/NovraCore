@@ -84,6 +84,18 @@ type RecordChooser interface {
 	// SmallestRecord is the least roomy type a resolver is asked in now
 	// (0 where the link does not choose): what every answer can carry.
 	SmallestRecord() uint16
+	// RoomiestRecord is the roomiest type a resolver in use has carried
+	// the tunnel in and is asked in now: what no answer has more room
+	// than. 0 while none answers, or where the link does not choose.
+	RoomiestRecord() uint16
+}
+
+// Outgrower is a link whose far end sizes the packets it sends once, when
+// the session over it is made, by what an answer had room for then.
+// Outgrown is closed once no answer has room for them any more: the
+// session over it is to be made anew over another link.
+type Outgrower interface {
+	Outgrown() <-chan struct{}
 }
 
 // CarryTeller is a link that can be told which answers carried the

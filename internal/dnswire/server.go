@@ -475,36 +475,39 @@ func (s *Server) respondLoop(ctx context.Context) {
 // if one arrived while waiting, the next query to answer.
 //
 // A client may ask in records of several types (each resolver in the type
-// it lets through), so a packet that does not fit this answer is kept for
-// a roomier one, and smaller packets go first; only one that would not fit
-// even in TXT is dropped.
+// it lets through), so a packet that does not fit this answer waits for a
+// roomier one, and those that fit go before it: a client whose answers
+// have no room any more for the packets its session was made with still
+// gets the acknowledgements, and all else that is small, until it has made
+// another (transport.Outgrower). Only a packet that would not fit even in
+// TXT is dropped.
 func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pendingResponse) {
 	room, roomiest, err := responseRoom(rec.q)
 	if err != nil {
 		return []byte{}, nil
 	}
 	cq := s.sessions.queue(rec.id)
+	if rec.twin {
+		cq.out.allow(2)
+	} else {
+		cq.out.allow(1)
+	}
 	payload := []byte{}
-	fits := func(p []byte) bool { return len(payload)+s.cfg.Profile.FrameSize(len(p)) <= room }
+	size := func(p []byte) int { return s.cfg.Profile.FrameSize(len(p)) }
+	// One that can never fit is taken, to be dropped.
+	fits := func(p []byte) bool { n := size(p); return len(payload)+n <= room || n > roomiest }
 	timer := time.NewTimer(s.cfg.ResponseDelay)
 	defer timer.Stop()
 
 	for {
-		if p := cq.takeKept(fits); p != nil {
-			payload = s.cfg.Profile.AppendFrame(payload, p)
-			continue
-		}
-		if len(cq.kept) >= maxKept {
-			return payload, nil // what waits does not fit this answer
-		}
-		p := cq.out.take()
+		p := cq.out.takeFit(fits)
 		for p == nil {
 			if len(payload) > 0 {
 				return payload, nil // only the first packet is waited for
 			}
 			select {
 			case <-cq.out.ready:
-				p = cq.out.take()
+				p = cq.out.takeFit(fits)
 			case <-timer.C:
 				return payload, nil
 			case r := <-s.pending:
@@ -513,19 +516,11 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 				return payload, nil
 			}
 		}
-		switch {
-		case fits(p):
+		if size(p) <= roomiest {
 			payload = s.cfg.Profile.AppendFrame(payload, p)
-		case s.cfg.Profile.FrameSize(len(p)) > roomiest:
-			// It can never fit; drop it.
-		default:
-			cq.kept = append(cq.kept, p)
 		}
 	}
 }
-
-// maxKept is how many packets of a client are kept for a roomier answer.
-const maxKept = 64
 
 func (s *Server) expireLoop(ctx context.Context) {
 	t := time.NewTicker(s.cfg.IdleTimeout / 4)
@@ -593,27 +588,12 @@ type inbound struct {
 	from ClientAddr
 }
 
-// clientQueue holds downstream packets for one client. kept is only
-// touched by the responder goroutine.
+// clientQueue holds downstream packets for one client.
 type clientQueue struct {
-	out *packetQueue
-	// kept are packets that did not fit the answer they were taken for,
-	// oldest first.
-	kept     [][]byte
+	out      *packetQueue
 	lastSeen time.Time
 	// record is the type of the client's latest query.
 	record Record
-}
-
-// takeKept takes the oldest kept packet that fits.
-func (q *clientQueue) takeKept(fits func([]byte) bool) []byte {
-	for i, p := range q.kept {
-		if fits(p) {
-			q.kept = append(q.kept[:i], q.kept[i+1:]...)
-			return p
-		}
-	}
-	return nil
 }
 
 func newSessionConn() *sessionConn {

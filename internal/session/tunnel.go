@@ -502,6 +502,7 @@ func (t *tunnel) took(ln *lane, cs *clientSession, own *way, sh *shared, l *leg)
 		ln.addr = addrOf(l)
 		t.tell(transport.WayNews{Addr: ln.addr, Lane: ln.n})
 		t.heldLocked(ln, cs, own)
+		t.outgrows(ln, cs, own, l)
 	}
 	t.renewForLocked(ln, cs, l)
 	if want := t.lanesWanted(); ln.n == 0 && cs.d != nil && !t.last && len(t.lanes) < want {
@@ -790,6 +791,7 @@ func (t *tunnel) restore(ln *lane, cs *clientSession) {
 				if ln.cs == cs && !t.closed {
 					ln.own, ln.addr = own, addrOf(l)
 					t.heldLocked(ln, cs, own)
+					t.outgrows(ln, cs, own, l)
 					t.mu.Unlock()
 					t.log.Info("the way came back; it carries the session again", "attempt", attempt, "connection", connectionOf(ln.n, t.lanesWanted()))
 					t.tell(transport.WayNews{Addr: addrOf(l), Lane: ln.n})
@@ -954,6 +956,95 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way) error {
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
 	cs.d.retire(old)
+	return nil
+}
+
+// outgrownRetry is how long after a connection could not be made in the
+// place of one that was outgrown it is tried again, the first time.
+const outgrownRetry = time.Second
+
+// outgrows waits for the link own runs over, l's, to have no room any more
+// for the packets the server sends on it (transport.Outgrower), and then
+// makes another connection, whose packets are sized anew, in its place: a
+// way over DNS whose resolvers stopped letting its record type through
+// carries nothing but what is small, for as long as it is kept.
+func (t *tunnel) outgrows(ln *lane, cs *clientSession, own *way, l *leg) {
+	if l.outgrown == nil || cs.d == nil || own == nil {
+		return
+	}
+	go func() {
+		select {
+		case <-l.outgrown:
+		case <-own.done:
+			return
+		case <-t.done:
+			return
+		}
+		for wait := outgrownRetry; ; wait = min(2*wait, 8*time.Second) {
+			t.mu.Lock()
+			mine := ln.cs == cs && ln.own == own && !t.closed
+			t.mu.Unlock()
+			if !mine || cs.dead() || !cs.d.carries(own) {
+				return // left, or lost, and being made again
+			}
+			err := t.replaceWay(ln, cs, own)
+			if err == nil {
+				return
+			}
+			t.log.Info("another connection could not be made in the place of the one that has no room any more; tried again", "in", wait, "err", err)
+			select {
+			case <-time.After(wait):
+			case <-own.done:
+				return
+			case <-t.done:
+				return
+			}
+		}
+	}()
+}
+
+// replaceWay makes a new connection over the lane's way, joins it to cs,
+// and gives old up at once: what old had under way goes again on the new
+// one, for it would not arrive.
+func (t *tunnel) replaceWay(ln *lane, cs *clientSession, old *way) error {
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-t.done:
+			cancel()
+		case <-old.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	l, err := t.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if !l.resume {
+		l.close()
+		return errors.New("the server no longer keeps sessions that can move")
+	}
+	own, err := t.join(ln, cs, l)
+	if err != nil {
+		if errors.Is(err, errGone) {
+			l.close()
+		}
+		return err
+	}
+	t.mu.Lock()
+	if ln.cs != cs || t.closed || ln.own != old {
+		t.mu.Unlock()
+		cs.d.leave(own)
+		return nil
+	}
+	ln.own, ln.addr = own, addrOf(l)
+	t.heldLocked(ln, cs, own)
+	t.outgrows(ln, cs, own, l)
+	t.mu.Unlock()
+	cs.d.leave(old)
+	t.log.Info("another connection, its packets sized for what the resolvers carry now, took the place of the one before", "connection", connectionOf(ln.n, t.lanesWanted()))
 	return nil
 }
 

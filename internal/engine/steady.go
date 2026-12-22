@@ -103,6 +103,9 @@ type pairAt struct {
 	rests     int       // how often it rested
 	// triedResting is when it was tried while it rested: once a rest.
 	triedResting time.Time
+	// byDNS: it rests for having been stopped while a way over DNS
+	// answered (stoppedByDNS); it is not tried to leave DNS meanwhile.
+	byDNS bool
 }
 
 type youngLoss struct {
@@ -287,10 +290,7 @@ func (st *steady) youngLocked(ns *netSteady, key, kind, digest string, now time.
 	if now.Before(p.until) || (ch.inRow < 2 && len(forms) < 2) {
 		return rested{}, false
 	}
-	d := min(restFirst<<min(p.rests, 8), restMax)
-	p.rests++
-	p.until, p.young, p.triedResting = now.Add(d), nil, time.Time{}
-	r := rested{key: key, kind: kind, until: p.until, for_: d}
+	r := p.rest(key, kind, now)
 	// The address rests as a whole once two kinds or more rest at it and
 	// none held there lately.
 	resting, held := 0, false
@@ -315,6 +315,46 @@ func (st *steady) youngLocked(ns *netSteady, key, kind, digest string, now time.
 		r.addr = true
 	}
 	return r, true
+}
+
+// rest has the pair, of kind at key, rest from now: for restFirst, twice as
+// long each time after, to restMax.
+func (p *pairAt) rest(key, kind string, now time.Time) rested {
+	d := min(restFirst<<min(p.rests, 8), restMax)
+	p.rests++
+	p.until, p.young, p.triedResting, p.byDNS = now.Add(d), nil, time.Time{}, false
+	return rested{key: key, kind: kind, until: p.until, for_: d}
+}
+
+// stoppedByDNS has c's kind of way rest at its address on network, as one
+// that the network stops a little after it is made: the session's way of
+// it went silent having carried little, no other way answered, and one over
+// DNS did. It rests from the first time: made again, it would connect,
+// carry as little, and leave the session waiting once more.
+func (st *steady) stoppedByDNS(network string, c config.Chain, now time.Time) (rested, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	key := st.keyLocked(c)
+	if key == "" {
+		return rested{}, false
+	}
+	p := st.net(network).pair(key + " " + kindOf(c))
+	var r rested
+	fresh := !now.Before(p.until)
+	if fresh {
+		r = p.rest(key, kindOf(c), now)
+	}
+	p.byDNS = true
+	return r, fresh
+}
+
+// restsByDNS reports whether c's kind rests at its address on network for
+// having been stopped while a way over DNS answered.
+func (st *steady) restsByDNS(network string, c config.Chain, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && p.byDNS && now.Before(p.until)
 }
 
 // keyOfPair is the address of a pair.
