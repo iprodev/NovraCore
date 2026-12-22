@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Looks for what must not be in a public repository: the address of a real
-machine, a link of a real server's, and the names in $OUR_NAMES (space or
-newline between), which come from the repository's secret of that name.
+machine, a link of a real server's, and the names in $OUR_NAMES (space, comma
+or newline between), which come from the repository's secret of that name.
 
 It reads every file, and what the commits of --range added and say, as a
 name that a later commit takes out is public all the same; and $TEXT, for a
@@ -102,10 +102,12 @@ def names(line, ours):
 
 
 def check(what, span):
-    ours = sorted(set(os.environ.get("OUR_NAMES", "").lower().split()))
+    ours = sorted(set(re.split(r"[\s,;]+", os.environ.get("OUR_NAMES", "").lower())) - {""})
     if what == "names" and not ours:
         print("::error::The repository has no secret OUR_NAMES: nothing was looked for")
         return 1
+    if what == "names":
+        print(f"{len(ours)} names looked for")
     nets, said = allowed(), set()
     for where, n, line in lines(span):
         for found in names(line, ours) if what == "names" else addresses(where, line, nets):
@@ -139,7 +141,7 @@ def self_test():
             git("-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "--allow-empty", "-m", message)
 
         def run(what, span="", **env):
-            r = subprocess.run([sys.executable, "-I", me, what, *(["--range", span] if span else [])], capture_output=True, text=True, env={**os.environ, "TEXT": "", "OUR_NAMES": name + " other.example", **env})
+            r = subprocess.run([sys.executable, "-I", me, what, *(["--range", span] if span else [])], capture_output=True, text=True, env={**os.environ, "TEXT": "", "OUR_NAMES": name + ", other.example", **env})
             if real in r.stdout or six in r.stdout or name in r.stdout.lower():
                 sys.exit("self-test: what was found is printed")
             return r.returncode, r.stdout
