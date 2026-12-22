@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -136,9 +137,9 @@ func line(trace, key string) string {
 }
 
 // The ways of a real server through Cloudflare, of the link in NOVRA_LINK:
-// each comes up with its name encrypted, and carries 5 MB down and 1 MB up;
-// the same ways without, for their times. The link is to be one the server
-// made since it knows ECH.
+// each comes up and carries 5 MB down and 1 MB up, with its name encrypted
+// and without. A way whose form is not in the link, as the server's owner
+// chose others, is tried with the configuration of the name's DNS record.
 func TestLiveLink(t *testing.T) {
 	link := strings.TrimSpace(os.Getenv("NOVRA_LINK"))
 	if link == "" {
@@ -152,24 +153,54 @@ func TestLiveLink(t *testing.T) {
 	if at := os.Getenv("NOVRA_LINK_FROM"); at != "" {
 		down, up = at, at
 	}
-	encrypted := 0
-	for _, c := range p.Chains {
+	type options struct {
+		Server string            `json:"server"`
+		Host   string            `json:"host"`
+		Path   string            `json:"path"`
+		HTTP3  bool              `json:"http3"`
+		ECH    map[string]string `json:"ech"`
+	}
+	read := func(c config.Chain) (o options, throughCDN bool) {
 		if c.Session == nil || c.Session.Type != "cdn" && c.Session.Type != "xhttp" {
-			continue
-		}
-		var o struct {
-			Server string `json:"server"`
-			Host   string `json:"host"`
-			Path   string `json:"path"`
+			return o, false
 		}
 		json.Unmarshal(c.Session.Options, &o)
-		if o.Host == "" {
-			continue // not through a CDN
+		return o, o.Host != ""
+	}
+	way := func(c config.Chain, o options) string { return fmt.Sprint(c.Session.Type, o.Host, o.HTTP3) }
+	encrypted := map[string]bool{}
+	for _, c := range p.Chains {
+		if o, ok := read(c); ok && len(o.ECH) > 0 {
+			encrypted[way(c, o)] = true
+		}
+	}
+	chains := p.Chains
+	for _, c := range p.Chains {
+		o, ok := read(c)
+		if !ok || encrypted[way(c, o)] {
+			continue
+		}
+		encrypted[way(c, o)] = true
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		list, err := lookupECH(ctx, o.Host)
+		cancel()
+		if err != nil || list == nil {
+			t.Errorf("no ECH configuration was found for the name of a %s way", c.Session.Type)
+			continue
+		}
+		chains = append(chains, withOptions(t, c, func(so map[string]any) {
+			so["ech"], so["fragment"] = map[string]string{o.Host: base64.StdEncoding.EncodeToString(list)}, false
+		}))
+	}
+	if len(encrypted) == 0 {
+		t.Error("the link has no way through a CDN")
+	}
+	for _, c := range chains {
+		o, ok := read(c)
+		if !ok {
+			continue
 		}
 		form := c.Session.Form()
-		if form == config.FormECH || form == config.FormH3ECH {
-			encrypted++
-		}
 		names := []string{strings.ToLower(o.Host)}
 		if at, _, err := net.SplitHostPort(o.Server); err == nil && !strings.EqualFold(at, o.Host) {
 			names = append(names, strings.ToLower(at))
@@ -206,9 +237,6 @@ func TestLiveLink(t *testing.T) {
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
 		})
-	}
-	if encrypted == 0 {
-		t.Error("the link has no way with its name encrypted: is it from before the server's update, or is ECH off at Cloudflare?")
 	}
 }
 
