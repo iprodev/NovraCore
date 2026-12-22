@@ -20,7 +20,7 @@ func TestAddress(t *testing.T) {
 		case "first.test":
 			http.Error(w, "too many", http.StatusTooManyRequests)
 		case "second.test":
-			fmt.Fprint(w, `{"status":"success","query":"185.105.244.10","country":"Sweden","countryCode":"SE","regionName":"Norrbotten","city":"Boden","lat":65.8252,"lon":21.6886,"as":"AS35790 Aktiebolaget Sappa","org":"Sappa"}`)
+			fmt.Fprint(w, `{"status":"success","query":"203.0.113.10","country":"Sweden","countryCode":"SE","regionName":"Stockholm","city":"Stockholm","lat":59.3293,"lon":18.0686,"as":"AS64500 Example Net AB","org":"Example Net"}`)
 		case "six.test":
 			fmt.Fprint(w, "2001:db8::10\n")
 		}
@@ -56,7 +56,7 @@ func TestAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Address{IPv4: "185.105.244.10", IPv6: "2001:db8::10", ASN: 35790, Org: "Aktiebolaget Sappa", Country: "Sweden", CountryCode: "SE", Region: "Norrbotten", City: "Boden", Lat: 65.8252, Lon: 21.6886, Source: "second"}
+	want := Address{IPv4: "203.0.113.10", IPv6: "2001:db8::10", ASN: 64500, Org: "Example Net AB", Country: "Sweden", CountryCode: "SE", Region: "Stockholm", City: "Stockholm", Lat: 59.3293, Lon: 18.0686, Source: "second"}
 	if a != want {
 		t.Errorf("the address:\n%+v\nwant\n%+v", a, want)
 	}

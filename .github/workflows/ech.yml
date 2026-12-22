@@ -1,14 +1,18 @@
 name: ech
 
-# Encrypted names (ECH) with Cloudflare itself, by hand. Each host is asked
-# with its name encrypted, over HTTP/2 and HTTP/3; then a server on this
-# runner is reached through a quick tunnel, over its way through a CDN.
+# Encrypted names (ECH) with Cloudflare itself, by hand.
+#
+# What is tried of a real server comes from the repository's secrets alone
+# (Settings, Secrets and variables, Actions), never from an input or a file:
+# the logs here are public. The tests print neither names nor addresses.
+#   ECH_HOSTS  names behind Cloudflare, space separated. Each is asked with
+#              its name encrypted, over HTTP/2 and HTTP/3.
+#   ECH_LINK   a link of a user of the server's, made for this, or nothing.
+#              Its ways through Cloudflare carry 5 MB down and 1 MB up.
+# Then a server on this runner is reached through a quick tunnel, over its
+# way through a CDN.
 on:
   workflow_dispatch:
-    inputs:
-      hosts:
-        description: Names behind Cloudflare, space separated
-        required: true
 
 permissions:
   contents: read
@@ -21,10 +25,29 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: hide the names
+        env:
+          HOSTS: ${{ secrets.ECH_HOSTS }}
+        run: |
+          # GitHub hides a secret as it is written, whole: each name in it
+          # is told of too.
+          if [ -z "$HOSTS" ]; then
+            echo "::error::The repository has no secret ECH_HOSTS"
+            exit 1
+          fi
+          set -f
+          for name in $HOSTS; do
+            echo "::add-mask::$name"
+          done
       - name: names encrypted
         env:
-          NOVRA_ECH_HOSTS: ${{ inputs.hosts }}
-        run: go test -count=1 -v -run TestLiveECH ./server
+          NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
+        run: go test -count=1 -v -run 'TestHidden|TestLiveECH' ./server
+      - name: a real server's ways
+        if: ${{ !cancelled() }}
+        env:
+          NOVRA_LINK: ${{ secrets.ECH_LINK }}
+        run: go test -count=1 -v -timeout 20m -run TestLiveLink ./server
       - name: cloudflared
         run: |
           curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64

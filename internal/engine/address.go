@@ -165,7 +165,7 @@ func getPage(ctx context.Context, raw string, dial func(context.Context, string)
 	return io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 }
 
-// asNumber reads "AS35790 Some Name" into 35790 and "Some Name".
+// asNumber reads "AS64500 Some Name" into 64500 and "Some Name".
 func asNumber(s string) (int, string) {
 	s = strings.TrimSpace(s)
 	num, rest, _ := strings.Cut(s, " ")

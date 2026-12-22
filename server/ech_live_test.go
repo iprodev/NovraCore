@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -23,7 +24,37 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/config"
 )
+
+// hidden is what the live tests may print of a real server, as the logs of
+// a public repository are read by anyone: each of names by its number, and
+// no address.
+func hidden(names []string) func(format string, args ...any) string {
+	var of []string
+	for i, n := range names {
+		of = append(of, n, fmt.Sprintf("name %d", i+1))
+	}
+	named := strings.NewReplacer(of...)
+	return func(format string, args ...any) string {
+		return anyAddress.ReplaceAllString(named.Replace(strings.ToLower(fmt.Sprintf(format, args...))), "(address)")
+	}
+}
+
+var anyAddress = regexp.MustCompile(`\b(\d{1,3}\.){3}\d{1,3}\b|\[?\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,7}\b\]?`)
+
+func TestHidden(t *testing.T) {
+	say := hidden([]string{"cdn.a.test", "b.test"})
+	for in, want := range map[string]string{
+		"lookup CDN.a.test on 192.0.2.7:53: no such host": "lookup name 1 on (address):53: no such host",
+		"dial tcp [2001:db8::7]:443: b.test refused":      "dial tcp (address):443: name 2 refused",
+		"up in 1.2s, 5 mb in 3s":                          "up in 1.2s, 5 mb in 3s",
+	} {
+		if got := say("%s", in); got != want {
+			t.Errorf("%q is said as %q, want %q", in, got, want)
+		}
+	}
+}
 
 // Encrypted names with Cloudflare itself, for each name in NOVRA_ECH_HOSTS
 // (space between): its record gives a configuration, and what Cloudflare
@@ -35,14 +66,15 @@ func TestLiveECH(t *testing.T) {
 	if len(hosts) == 0 {
 		t.Skip("NOVRA_ECH_HOSTS names no host")
 	}
+	say := hidden(hosts)
 	for _, host := range hosts {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		list, err := lookupECH(ctx, host)
 		if err != nil || list == nil {
-			t.Fatalf("%s: its ECH configuration: %d bytes, %v", host, len(list), err)
+			t.Fatal(say("%s: its ECH configuration: %d bytes, %v", host, len(list), err))
 		}
-		t.Logf("%s: %d bytes of configuration, %s seen in its place", host, len(list), carrier.ECHPublicName(list))
+		t.Log(say("%s: %d bytes of configuration, %s seen in its place", host, len(list), carrier.ECHPublicName(list)))
 		req := func() *http.Request {
 			r, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/cdn-cgi/trace", nil)
 			return r
@@ -50,15 +82,15 @@ func TestLiveECH(t *testing.T) {
 		check := func(what, want string, resp *http.Response, err error) {
 			t.Helper()
 			if err != nil {
-				t.Errorf("%s, %s: %v", host, what, err)
+				t.Error(say("%s, %s: %v", host, what, err))
 				return
 			}
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			trace := string(body)
-			t.Logf("%s, %s: %s %s", host, what, line(trace, "sni"), line(trace, "http"))
+			t.Log(say("%s, %s: %s %s", host, what, line(trace, "sni"), line(trace, "http")))
 			if line(trace, "sni") != "sni=encrypted" || line(trace, "http") != want {
-				t.Errorf("%s, %s: %s, %s", host, what, line(trace, "sni"), line(trace, "http"))
+				t.Error(say("%s, %s: %s, %s", host, what, line(trace, "sni"), line(trace, "http")))
 			}
 		}
 		old := bytes.Clone(list)
@@ -74,12 +106,12 @@ func TestLiveECH(t *testing.T) {
 					return d.DialContext(ctx, "tcp", host+":443")
 				})
 				if err != nil || proto != "h2" {
-					t.Errorf("%s, %s%s: %q, %v", host, f, what, proto, err)
+					t.Error(say("%s, %s%s: %q, %v", host, f, what, proto, err))
 					continue
 				}
 				cc, err := (&http2.Transport{}).NewClientConn(conn)
 				if err != nil {
-					t.Error(err)
+					t.Error(say("%s, %s%s: %v", host, f, what, err))
 					continue
 				}
 				resp, err := cc.RoundTrip(req())
@@ -101,6 +133,83 @@ func line(trace, key string) string {
 		}
 	}
 	return ""
+}
+
+// The ways of a real server through Cloudflare, of the link in NOVRA_LINK:
+// each comes up with its name encrypted, and carries 5 MB down and 1 MB up;
+// the same ways without, for their times. The link is to be one the server
+// made since it knows ECH.
+func TestLiveLink(t *testing.T) {
+	link := strings.TrimSpace(os.Getenv("NOVRA_LINK"))
+	if link == "" {
+		t.Skip("NOVRA_LINK holds no link")
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal("NOVRA_LINK holds no link that can be read") // the error may quote it
+	}
+	down, up := "https://speed.cloudflare.com/__down?bytes=5000000", "https://speed.cloudflare.com/__up"
+	if at := os.Getenv("NOVRA_LINK_FROM"); at != "" {
+		down, up = at, at
+	}
+	encrypted := 0
+	for _, c := range p.Chains {
+		if c.Session == nil || c.Session.Type != "cdn" && c.Session.Type != "xhttp" {
+			continue
+		}
+		var o struct {
+			Server string `json:"server"`
+			Host   string `json:"host"`
+			Path   string `json:"path"`
+		}
+		json.Unmarshal(c.Session.Options, &o)
+		if o.Host == "" {
+			continue // not through a CDN
+		}
+		form := c.Session.Form()
+		if form == config.FormECH || form == config.FormH3ECH {
+			encrypted++
+		}
+		names := []string{strings.ToLower(o.Host)}
+		if at, _, err := net.SplitHostPort(o.Server); err == nil && !strings.EqualFold(at, o.Host) {
+			names = append(names, strings.ToLower(at))
+		}
+		if o.Path != "" && o.Path != "/" {
+			names = append(names, strings.ToLower(o.Path))
+		}
+		say := hidden(names)
+		t.Run(c.Session.Type+" "+form, func(t *testing.T) {
+			start := time.Now()
+			ch, err := build(t, c, 40*time.Second)
+			if err != nil {
+				t.Fatal(say("not up: %v", err))
+			}
+			defer ch.Close()
+			took := func() time.Duration {
+				d := time.Since(start).Round(time.Millisecond)
+				start = time.Now()
+				return d
+			}
+			made := took()
+			got, err := fetch(t, ch, down)
+			if err != nil || len(got) < 5_000_000 {
+				t.Fatal(say("up in %v, then %d bytes down: %v", made, len(got), err))
+			}
+			came := took()
+			resp, err := clientOver(t, ch).Post(up, "application/octet-stream", bytes.NewReader(make([]byte, 1_000_000)))
+			if err != nil {
+				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %v", made, came, err))
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %s", made, came, resp.Status))
+			}
+			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
+		})
+	}
+	if encrypted == 0 {
+		t.Error("the link has no way with its name encrypted: is it from before the server's update, or is ECH off at Cloudflare?")
+	}
 }
 
 var quickTunnel = regexp.MustCompile(`https://([a-z0-9-]+\.trycloudflare\.com)`)
