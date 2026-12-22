@@ -142,6 +142,8 @@ func profileCmd(ctx context.Context, args []string, stdin io.Reader, stdout io.W
 			// A subscription: a page that gives the link, fetched
 			// again now and then.
 			params.URL = arg
+		} else if config.IsLink(arg) {
+			params.Link = arg // whole: it may say which page it is from
 		} else {
 			// A profile in a file goes the way a link goes: as a link.
 			p, err := loadProfile(arg, stdin)
