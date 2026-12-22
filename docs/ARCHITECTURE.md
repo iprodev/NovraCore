@@ -1282,7 +1282,8 @@ bytes:
   Russia's do, the client puts it behind the others itself. It is a kind
   of way of its own (what is seen on the wire is another name), and its
   digest leaves the keys out, which Cloudflare changes. Tried with
-  Cloudflare itself from GitHub's machines (`.github/workflows/ech.yml`):
+  Cloudflare itself from GitHub's machines (`.github/workflows/ech.yml`,
+  which has names and links from the repository's secrets and prints none):
   taken over HTTP/2 as Chrome, Firefox and Go and over HTTP/3, with an old
   configuration too, and the CDN way carried through it.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,

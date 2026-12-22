@@ -20,7 +20,6 @@ import (
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
-	"github.com/iprodev/novracore/internal/transport"
 )
 
 // XHTTP: to the server itself over HTTP/2 (both ways of sending up, every
@@ -144,21 +143,7 @@ func TestXHTTP(t *testing.T) {
 // read.
 func upload(t *testing.T, ch *chain.Chain, url string, n int) error {
 	t.Helper()
-	d, err := ch.Dialer()
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			a, err := transport.ParseAddress(addr)
-			if err != nil {
-				return nil, err
-			}
-			return d.DialStream(ctx, a)
-		},
-		DisableKeepAlives: true,
-	}}
-	resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("u"), n)))
+	resp, err := clientOver(t, ch).Post(url, "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("u"), n)))
 	if err != nil {
 		return err
 	}

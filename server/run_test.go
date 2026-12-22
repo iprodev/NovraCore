@@ -244,11 +244,22 @@ func connectWithin(t *testing.T, link string, index int, d time.Duration) (*chai
 // fetch gets url through a chain.
 func fetch(t *testing.T, ch *chain.Chain, url string) ([]byte, error) {
 	t.Helper()
+	resp, err := clientOver(t, ch).Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+// clientOver is an HTTP client whose connections go through ch.
+func clientOver(t *testing.T, ch *chain.Chain) *http.Client {
+	t.Helper()
 	d, err := ch.Dialer()
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
+	return &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			a, err := transport.ParseAddress(addr)
 			if err != nil {
@@ -258,12 +269,6 @@ func fetch(t *testing.T, ch *chain.Chain, url string) ([]byte, error) {
 		},
 		DisableKeepAlives: true,
 	}}
-	resp, err := client.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
 }
 
 type accounter interface {
