@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -19,11 +20,13 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/iprodev/novracore/certs"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/geo"
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // saveEvery is how often what users have used is written to the state
@@ -177,7 +180,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, exitHooks{account: s.accountFor, fill: s.fillFor, report: s.reportFor, hints: s.hintsFor}, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, exitHooks{account: s.accountFor, fill: s.fillFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor}, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
 }
 
 // fillsPerHour is how often a user is sent relay.FillSize bytes in an
@@ -223,6 +226,24 @@ func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
 		return relay.Account{}, false
 	}
 	return s.book.accountOf(p)
+}
+
+// waysFor returns the link of the stream's user, as the ways are now, ""
+// where they are those of tag (config.WaysTag): for a client connected with
+// an older link to take them up.
+func (s *Server) waysFor(ctx context.Context, tag []byte) (string, error) {
+	a, ok := s.accountFor(ctx)
+	if !ok || a.Name == "" {
+		return "", &transport.DialError{Code: transport.DialNotAllowed}
+	}
+	p, err := s.userProfile(a.Name)
+	if err != nil {
+		return "", err
+	}
+	if bytes.Equal(config.WaysTag(p.Chains), tag) {
+		return "", nil
+	}
+	return config.EncodeLink(p)
 }
 
 // handle passes a stream to the exit the file now names.

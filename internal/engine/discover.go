@@ -248,7 +248,7 @@ func (e *Engine) systemResolvers() []string {
 // server and the settings allow it, others are searched for, and what is
 // found goes first. Any other chain is returned as it is.
 func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network string) config.Chain {
-	c := s.profile.Chains[i]
+	c := s.held().Chains[i]
 	t, err := discover.TunnelOf(c)
 	if err != nil {
 		return c
@@ -261,7 +261,7 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 	}
 	var remembered []string
 	if m := e.foundMemory(); m != nil {
-		remembered = m.RecallFound(s.profile.ID, network, digest)
+		remembered = m.RecallFound(s.held().ID, network, digest)
 	}
 	resolvers := discover.Without(discover.Merge(remembered, own), dt.Off)
 	record := dt.RecordType()
@@ -282,10 +282,10 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 		out, err = discover.WithRecord(out, record)
 	}
 	if err == nil && t.Auto {
-		out, err = discover.WithRecordHints(out, e.recallRecords(s.profile.ID, network, digest))
+		out, err = discover.WithRecordHints(out, e.recallRecords(s.held().ID, network, digest))
 	}
 	if err == nil {
-		out, err = discover.WithBans(out, e.recallBans(s.profile.ID, network, digest))
+		out, err = discover.WithBans(out, e.recallBans(s.held().ID, network, digest))
 	}
 	if err != nil {
 		return c
@@ -297,7 +297,7 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 // the lists the settings name, and remembers what it finds for this
 // network, and the record type each carries the tunnel in.
 func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunnel, tried []string, network, digest string) []string {
-	if !e.searches.may(s.profile.ID+"\x00"+network+"\x00"+digest, e.searchEvery) {
+	if !e.searches.may(s.held().ID+"\x00"+network+"\x00"+digest, e.searchEvery) {
 		e.log.Debug("none of the chain's resolvers reaches the tunnel's server, and it was searched for a short while ago", "chain", i)
 		return nil
 	}
@@ -321,12 +321,12 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 	resolvers := discover.Strings(found)
 	e.log.Info("found resolvers that carry the tunnel", "chain", i, "found", len(resolvers), "tried", looked)
 	if m := e.foundMemory(); m != nil {
-		if err := m.RememberFound(s.profile.ID, network, digest, resolvers); err != nil {
+		if err := m.RememberFound(s.held().ID, network, digest, resolvers); err != nil {
 			e.log.Debug("the resolvers found could not be noted", "err", err)
 		}
 	}
 	if t.Auto {
-		e.rememberRecords(s.profile.ID, network, digest, discover.RecordHints(found))
+		e.rememberRecords(s.held().ID, network, digest, discover.RecordHints(found))
 	}
 	return resolvers
 }
@@ -361,9 +361,9 @@ func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.C
 	if err != nil {
 		return c, foundWay{}, nil
 	}
-	key := "wg " + s.profile.Chains[i].Digest()
+	key := "wg " + s.held().Chains[i].Digest()
 	if m := e.foundMemory(); m != nil {
-		if found := m.RecallFound(s.profile.ID, network, key); len(found) > 0 {
+		if found := m.RecallFound(s.held().ID, network, key); len(found) > 0 {
 			if out, err := discover.WithWireGuard(c, found); err == nil {
 				c = out
 				w, _ = discover.WireGuardOf(c)
@@ -373,7 +373,7 @@ func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.C
 	if !s.settings.Discovery.Enabled || w.Answers(ctx, wireGuardProbeTimeout) || ctx.Err() != nil {
 		return c, foundWay{}, nil
 	}
-	rkey := s.profile.ID + "\x00" + network + "\x00" + key
+	rkey := s.held().ID + "\x00" + network + "\x00" + key
 	rec, fresh := e.searches.begin(rkey, e.searchEvery)
 	for !fresh {
 		got, ok := e.searches.take(ctx, rkey, rec)
@@ -454,7 +454,7 @@ func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.C
 // MASQUE, if it has one for the same device: so that the chain over MASQUE
 // need not ask the API for it, where the API may not be reached.
 func (e *Engine) backToMASQUE(ctx context.Context, s *session, i int, w discover.WireGuard) {
-	for _, c := range s.profile.Chains {
+	for _, c := range s.held().Chains {
 		back, err := w.BackToMASQUE(ctx, c)
 		if errors.Is(err, discover.ErrNotTheDevice) {
 			continue
@@ -507,8 +507,8 @@ func (e *Engine) masqueFor(ctx, ahead context.Context, s *session, i int, c conf
 	if err != nil {
 		return c, foundWay{}, nil
 	}
-	key := "mq " + s.profile.Chains[i].Digest()
-	c, m = e.recallMASQUE(s.profile.ID, network, key, c, m)
+	key := "mq " + s.held().Chains[i].Digest()
+	c, m = e.recallMASQUE(s.held().ID, network, key, c, m)
 	if !s.settings.Discovery.Enabled || ctx.Err() != nil {
 		return c, foundWay{}, nil
 	}
@@ -516,7 +516,7 @@ func (e *Engine) masqueFor(ctx, ahead context.Context, s *session, i int, c conf
 	if m.H2 {
 		over = "HTTP/2"
 	}
-	rkey := s.profile.ID + "\x00" + network + "\x00" + key
+	rkey := s.held().ID + "\x00" + network + "\x00" + key
 	rec, fresh := e.searches.begin(rkey, e.searchEvery)
 	for !fresh {
 		// Searched for a short while ago, or being searched for ahead
@@ -594,7 +594,7 @@ func (e *Engine) recallMASQUE(profile, network, key string, c config.Chain, m di
 // a short while ago, so that their search is over, or under way, when
 // their turn comes: one that answers as it is is noted as such.
 func (e *Engine) searchAhead(ahead context.Context, s *session, i int, network string) {
-	for j, c := range s.profile.Chains {
+	for j, c := range s.held().Chains {
 		if j == i || c.Off {
 			continue
 		}
@@ -603,8 +603,8 @@ func (e *Engine) searchAhead(ahead context.Context, s *session, i int, network s
 			continue
 		}
 		key := "mq " + c.Digest()
-		c, m = e.recallMASQUE(s.profile.ID, network, key, c, m)
-		rkey := s.profile.ID + "\x00" + network + "\x00" + key
+		c, m = e.recallMASQUE(s.held().ID, network, key, c, m)
+		rkey := s.held().ID + "\x00" + network + "\x00" + key
 		rec, fresh := e.searches.begin(rkey, e.searchEvery)
 		if !fresh {
 			continue

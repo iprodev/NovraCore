@@ -46,6 +46,7 @@ const (
 
 // builtDNS is the DNS carrier of a chain that was built.
 type builtDNS struct {
+	s       *session
 	gen     uint64
 	index   int
 	profile string
@@ -54,6 +55,10 @@ type builtDNS struct {
 	tunnel  discover.Tunnel
 	dns     *carrier.DNS
 }
+
+// place is the chain's index in its profile as it is now, -1 where the
+// profile no longer has it.
+func (b *builtDNS) place() int { return slices.Index(b.s.held().order, b.index) }
 
 // noteDNS notes the DNS carrier of chain i of a session, built as c on
 // network, if it has one.
@@ -69,7 +74,7 @@ func (e *Engine) noteDNS(s *session, i int, c config.Chain, ch *chain.Chain, net
 		}
 		e.mu.Lock()
 		e.dns = slices.DeleteFunc(e.dns, func(b *builtDNS) bool { return b.gen != e.current || len(b.dns.Stats()) == 0 })
-		e.dns = append(e.dns, &builtDNS{gen: s.gen, index: i, profile: s.profile.ID, network: network, digest: s.profile.Chains[i].Digest(), tunnel: t, dns: d})
+		e.dns = append(e.dns, &builtDNS{s: s, gen: s.gen, index: i, profile: s.held().ID, network: network, digest: s.held().Chains[i].Digest(), tunnel: t, dns: d})
 		e.mu.Unlock()
 		return
 	}
@@ -145,7 +150,7 @@ func (e *Engine) Resolvers() []ResolverStatus {
 		})
 		for _, st := range stats {
 			r := ResolverStatus{
-				Chain: b.index, Address: st.Endpoint.String(), Record: st.Record, RTTMS: st.RTT.Milliseconds(),
+				Chain: b.place(), Address: st.Endpoint.String(), Record: st.Record, RTTMS: st.RTT.Milliseconds(),
 				Loss: st.Loss, Rate: st.Rate, Alive: st.Alive && !st.Off, Off: st.Off, Sent: st.Sent, Answered: st.Answered,
 				Service: st.Service, Banned: st.Banned,
 			}

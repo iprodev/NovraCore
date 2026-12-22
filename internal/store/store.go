@@ -11,10 +11,12 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -182,34 +184,114 @@ func (s *Store) PutProfile(p config.Profile, replace bool) error {
 		return err
 	}
 	if oldErr == nil && reordered(old.Chains, p.Chains) {
-		// The user's order is tried from now on: what connected before,
-		// and what the ways did before (engine.OrderMemory), do not
-		// stand before it.
+		// The user's order is tried from now on.
 		m := s.readMemory()
-		pm := m.Profiles[p.ID]
-		if pm == nil {
-			if m.Profiles == nil {
-				m.Profiles = map[string]*profileMemory{}
-			}
-			pm = &profileMemory{}
-			m.Profiles[p.ID] = pm
-		}
-		pm.Last = ""
-		for _, r := range pm.Networks {
-			r.Chain = ""
-		}
-		pm.Ordered = time.Now().UTC()
+		m.reordered(p.ID).Ordered = time.Now().UTC()
 		return s.writeMemory(m)
 	}
 	return nil
 }
 
-// OrderedAt returns when the user last put a profile's ways in another
-// order, or the zero time.
+// reordered notes that a profile's chains stand in another order, which is
+// what is tried: what connected before, and what the ways did before
+// (engine.OrderMemory), do not stand before it.
+func (m *memory) reordered(id string) *profileMemory {
+	pm := m.Profiles[id]
+	if pm == nil {
+		if m.Profiles == nil {
+			m.Profiles = map[string]*profileMemory{}
+		}
+		pm = &profileMemory{}
+		m.Profiles[id] = pm
+	}
+	pm.Last = ""
+	for _, r := range pm.Networks {
+		r.Chain = ""
+	}
+	return pm
+}
+
+// RenewProfile takes up a profile's ways as they are given now, the user's
+// choices of them kept (config.Profile.Renewed), and its name, unless name
+// is "". It returns the profile, and whether its ways or its name are not
+// what they were: keys given anew are kept without a word.
+//
+// What the user ordered and what searches found the store knows, and, for
+// the ways a page gives (r.Peer is ""), which connected last: the old ones
+// stay until one that is given now does. A profile whose page the user
+// asked never to fetch again is left as it is by its servers too.
+func (s *Store) RenewProfile(id, name string, r config.Renewal) (config.Profile, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before, err := s.readProfile(id)
+	if err != nil {
+		return config.Profile{}, false, err
+	}
+	if r.Peer != "" && s.readSubscriptions()[id].Hours < 0 {
+		return before, false, nil
+	}
+	m := s.readMemory()
+	pm := m.Profiles[id]
+	if pm != nil {
+		r.Ordered = !pm.Ordered.IsZero()
+		if r.Peer == "" {
+			r.Works = pm.Last
+		}
+		r.Found = map[string][]string{}
+		for _, c := range before.Chains {
+			if c.OverDNS() {
+				d := c.Digest()
+				r.Found[d] = slices.Collect(maps.Keys(pm.foundAnywhere(d)))
+			}
+		}
+	}
+	after, became := before.Renewed(r)
+	if name != "" {
+		after.Name = name
+	}
+	if err := after.Validate(); err != nil {
+		return config.Profile{}, false, err
+	}
+	was, err := json.Marshal(before)
+	if err != nil {
+		return config.Profile{}, false, err
+	}
+	if is, err := json.Marshal(after); err != nil || bytes.Equal(is, was) {
+		return before, false, err
+	}
+	raw, err := json.MarshalIndent(after, "", "  ")
+	if err != nil {
+		return config.Profile{}, false, err
+	}
+	if err := s.write(s.profilePath(id), raw); err != nil {
+		return config.Profile{}, false, err
+	}
+	if !r.Ordered && reordered(before.Chains, after.Chains) {
+		// The same ways, given in another order: that of who gives them.
+		m.reordered(id).Given = time.Now().UTC()
+		err = s.writeMemory(m)
+	} else if pm != nil && len(became) > 0 {
+		for old, new := range became {
+			stays := slices.ContainsFunc(after.Chains, func(c config.Chain) bool { return c.Digest() == old })
+			pm.rename(old, new, stays)
+		}
+		err = s.writeMemory(m)
+	}
+	if err != nil {
+		return config.Profile{}, false, err
+	}
+	return after, before.Name != after.Name || !config.SameWays(before.Chains, after.Chains), nil
+}
+
+// OrderedAt returns when a profile's ways were last put in another order,
+// by the user or by who gives them, or the zero time.
 func (s *Store) OrderedAt(profile string) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.readMemory().Profiles[profile]; p != nil {
+		if p.Given.After(p.Ordered) {
+			return p.Given
+		}
 		return p.Ordered
 	}
 	return time.Time{}
@@ -421,6 +503,9 @@ type profileMemory struct {
 	// Ordered is when the user last put the profile's ways in another
 	// order.
 	Ordered time.Time `json:"ordered,omitzero"`
+	// Given is when who gives the ways (its page, or its server) last
+	// did, the user having ordered nothing.
+	Given time.Time `json:"given,omitzero"`
 }
 
 // maxPins is how many keys of WARP's endpoints are kept for a profile.
@@ -580,11 +665,14 @@ func (s *Store) RememberPins(profile string, pins []string) error {
 func (s *Store) FoundAnywhere(profile, chain string) map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := map[string]bool{}
-	p := s.readMemory().Profiles[profile]
-	if p == nil {
-		return out
+	if p := s.readMemory().Profiles[profile]; p != nil {
+		return p.foundAnywhere(chain)
 	}
+	return map[string]bool{}
+}
+
+func (p *profileMemory) foundAnywhere(chain string) map[string]bool {
+	out := map[string]bool{}
 	for _, r := range p.Networks {
 		if f := r.Found[chain]; f != nil {
 			for _, resolver := range f.Resolvers {
@@ -610,21 +698,32 @@ func (s *Store) RenameChain(profile, old, new string) error {
 	if p == nil {
 		return nil
 	}
-	if p.Last == old {
+	p.rename(old, new, false)
+	return s.writeMemory(m)
+}
+
+// rename carries what is remembered of the chain named old over to the one
+// named new. Where the old one stays, so does what is remembered of it, and
+// the new one is only given what searches found.
+func (p *profileMemory) rename(old, new string, stays bool) {
+	if p.Last == old && !stays {
 		p.Last = new
 	}
 	for _, r := range p.Networks {
-		if r.Chain == old {
+		if r.Chain == old && !stays {
 			r.Chain = new
 		}
 		for _, prefix := range []string{"", "wg ", "mq "} {
-			if f, ok := r.Found[prefix+old]; ok {
+			f, ok := r.Found[prefix+old]
+			if !ok {
+				continue
+			}
+			r.Found[prefix+new] = f
+			if !stays {
 				delete(r.Found, prefix+old)
-				r.Found[prefix+new] = f
 			}
 		}
 	}
-	return s.writeMemory(m)
 }
 
 // Remember notes that a chain of a profile connected on a network.

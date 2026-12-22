@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,45 @@ func TestAccount(t *testing.T) {
 		if transport.CodeOf(err) != tc.code || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %+v, %v", tc.name, got, err)
 		}
+	}
+}
+
+// Asked for the user's ways, a server is told the tag of those the client
+// has, and answers with the link, with nothing where they are the same, or
+// with why it does not.
+func TestWays(t *testing.T) {
+	long := "novra://" + strings.Repeat("a", 40000)
+	for _, tc := range []struct {
+		name string
+		ways func(context.Context, []byte) (string, error)
+		want string
+		code transport.DialCode
+	}{
+		{"others", func(context.Context, []byte) (string, error) { return long, nil }, long, transport.DialOK},
+		{"the same", func(_ context.Context, tag []byte) (string, error) {
+			if string(tag) != "the tag" {
+				return "another tag came: " + string(tag), nil
+			}
+			return "", nil
+		}, "", transport.DialOK},
+		{"no user", func(context.Context, []byte) (string, error) {
+			return "", &transport.DialError{Code: transport.DialNotAllowed}
+		}, "", transport.DialNotAllowed},
+		{"too long", func(context.Context, []byte) (string, error) { return strings.Repeat("a", 70000), nil }, "", transport.DialGeneralFailure},
+		{"no say", nil, "", transport.DialCommandNotSupported},
+	} {
+		a, b := net.Pipe()
+		s := &Server{Ways: tc.ways}
+		go func() { s.Handle(context.Background(), b); b.Close() }()
+		a.SetDeadline(time.Now().Add(5 * time.Second))
+		got, err := AskWays(a, []byte("the tag"))
+		a.Close()
+		if got != tc.want || transport.CodeOf(err) != tc.code {
+			t.Errorf("%s: %d letters, %v", tc.name, len(got), err)
+		}
+	}
+	if _, err := AskWays(nil, make([]byte, maxTag+1)); err == nil {
+		t.Error("a tag too long was sent")
 	}
 }
 

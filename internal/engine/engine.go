@@ -355,9 +355,11 @@ type command struct {
 	connect    *connectCommand
 	disconnect bool
 	// look asks what is connected; swap puts a chain in the place of
-	// the one that is (Faster).
+	// the one that is (Faster); take gives the session the ways its
+	// profile has now (given.go).
 	look  chan<- lookReply
 	swap  *swapCommand
+	take  *takeCommand
 	reply chan error
 }
 
@@ -556,9 +558,9 @@ func (e *Engine) attempting(s *session, i int, by int) {
 		return
 	}
 	var trying []string
-	for k := range s.profile.Chains {
+	for k := range s.held().Chains {
 		if s.trying[k] > 0 {
-			trying = append(trying, s.profile.Chains[k].Stages())
+			trying = append(trying, s.held().Chains[k].Stages())
 		}
 	}
 	e.status.Trying = trying
@@ -575,9 +577,10 @@ func (e *Engine) Subscribe() *Subscription {
 // session is what belongs to one connection, from connect to idle.
 type session struct {
 	gen      uint64
-	profile  config.Profile
 	settings config.Settings
 	options  ConnectOptions
+	// has is the profile as the session has it (held).
+	has atomic.Pointer[held]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -744,12 +747,13 @@ func (e *Engine) Run(ctx context.Context) {
 					// Its end is told with its own generation, which
 					// is past by then.
 					teardown(before, EventStopped)
-					e.log.Info("switching", "from", before.profile.Name, "to", c.connect.profile.Name, "device_kept", kept != nil)
+					e.log.Info("switching", "from", before.held().Name, "to", c.connect.profile.Name, "device_kept", kept != nil)
 				}
 				gen++
 				e.out.reset()
 				e.routes.reset()
-				s = &session{gen: gen, profile: c.connect.profile, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1), bestPoke: make(chan struct{}, 1)}
+				s = &session{gen: gen, settings: c.connect.settings, options: c.connect.options, router: c.connect.router, waysPoke: make(chan struct{}, 1), bestPoke: make(chan struct{}, 1)}
+				s.hold(c.connect.profile)
 				e.mu.Lock()
 				e.current, e.status.Trying = gen, nil
 				e.mu.Unlock()
@@ -797,8 +801,16 @@ func (e *Engine) Run(ctx context.Context) {
 				if state != StateConnected || s == nil || s.chain == nil {
 					c.look <- lookReply{err: ErrNotConnected}
 				} else {
-					c.look <- lookReply{gen: s.gen, index: s.index, since: s.since, profile: s.profile, settings: s.settings}
+					c.look <- lookReply{gen: s.gen, index: s.index, since: s.since, profile: s.held().Profile, settings: s.settings}
 				}
+				c.reply <- nil
+
+			case c.take != nil:
+				if state != StateConnected || s == nil || s.gen != c.take.gen {
+					c.reply <- ErrChanged
+					continue
+				}
+				s.take(c.take.profile)
 				c.reply <- nil
 
 			case c.swap != nil:
@@ -813,14 +825,14 @@ func (e *Engine) Run(ctx context.Context) {
 				if sw.why != "" {
 					s.index = sw.to
 				}
-				e.out.ridesOnDNS(s.index >= 0 && s.index < len(s.profile.Chains) && s.profile.Chains[s.index].OverDNS())
+				e.out.ridesOnDNS(s.index >= 0 && s.index < len(s.held().Chains) && s.held().Chains[s.index].OverDNS())
 				if e.out.overDNS() {
 					s.pokeBest()
 				}
 				if old != nil {
 					old.Close()
 				}
-				e.keepPins(s.profile.ID, sw.chain)
+				e.keepPins(s.held().ID, sw.chain)
 				// The new chain is watched from now; what the watch of
 				// the old one may have said is of the old one.
 				e.monitorFor(s)
@@ -829,9 +841,9 @@ func (e *Engine) Run(ctx context.Context) {
 				e.mu.Unlock()
 				e.publishStatus()
 				if sw.why != "" {
-					e.log.Info("moved to another way", "profile", s.profile.Name, "chain", sw.chain.String(), "why", sw.why)
+					e.log.Info("moved to another way", "profile", s.held().Name, "chain", sw.chain.String(), "why", sw.why)
 				} else {
-					e.log.Info("moved to the faster way", "profile", s.profile.Name, "chain", sw.chain.String())
+					e.log.Info("moved to the faster way", "profile", s.held().Name, "chain", sw.chain.String())
 				}
 				c.reply <- nil
 
@@ -877,14 +889,14 @@ func (e *Engine) Run(ctx context.Context) {
 				if old := e.out.set(ev.chain); old != nil {
 					old.Close()
 				}
-				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.profile.Chains) && s.profile.Chains[ev.index].OverDNS())
+				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.held().Chains) && s.held().Chains[ev.index].OverDNS())
 				if e.out.overDNS() {
 					s.pokeBest()
 				}
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
 				})
-				attrs := []any{"profile", s.profile.Name, "chain", ev.chain.String()}
+				attrs := []any{"profile", s.held().Name, "chain", ev.chain.String()}
 				if now := e.Status(); now.SOCKS5 != "" {
 					attrs = append(attrs, "socks5", now.SOCKS5)
 				}
@@ -907,7 +919,7 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				e.log.Warn("the connection was lost; connecting again", "err", ev.err)
-				if time.Since(s.since) < shortLived && len(s.profile.Chains) > 1 {
+				if time.Since(s.since) < shortLived && len(s.held().Chains) > 1 {
 					// As where a censor lets a tunnel come up and
 					// stops it soon after: the others go first.
 					e.log.Info("the chain was lost soon after it connected: the others are tried first for a while", "chain", s.index)
@@ -1076,7 +1088,7 @@ func (e *Engine) serveHTTP(s *session) error {
 		return fmt.Errorf("the HTTP proxy cannot listen: %w", err)
 	}
 	s.httpListener = ln
-	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes}
+	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes}
 	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http")}
 	s.work.Add(1)
 	go func() {
@@ -1099,7 +1111,7 @@ func (e *Engine) serveSOCKS5(s *session) error {
 		return fmt.Errorf("the SOCKS5 proxy cannot listen: %w", err)
 	}
 	s.listener = ln
-	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes}
+	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes}
 	proxy := &socks5.Server{
 		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
 		Username: settings.Username, Password: settings.Password,
@@ -1159,8 +1171,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	default:
 	}
 	split := s.settings.Ways.Kind() == config.WaysSplit
-	holds := make([][]string, len(s.profile.Chains))
-	for i, c := range s.profile.Chains {
+	holds := make([][]string, len(s.held().Chains))
+	for i, c := range s.held().Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
 	}
 	// The network of the round being made, for what was found on it.
@@ -1174,11 +1186,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// Its first connection waits for the cap, not counted in the
 		// time it may take, nor as a failure where another connects
 		// meanwhile.
-		if err := e.waitCap(ctx, s.profile.Chains[i]); err != nil {
+		if err := e.waitCap(ctx, s.held().Chains[i]); err != nil {
 			return nil, err
 		}
-		if e.steady.kindRests(network, s.profile.Chains[i], time.Now()) {
-			e.steady.triedResting(network, s.profile.Chains[i], time.Now())
+		if e.steady.kindRests(network, s.held().Chains[i], time.Now()) {
+			e.steady.triedResting(network, s.held().Chains[i], time.Now())
 		}
 		e.log.Debug("trying a chain", "chain", i)
 		start := time.Now()
@@ -1188,7 +1200,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		defer e.attempting(s, i, -1)
 		c := e.resolversFor(ctx, s, i, network)
 		// The keys of WARP's MASQUE endpoints learned before.
-		c = discover.WithMASQUEPins(c, e.recallPins(s.profile.ID))
+		c = discover.WithMASQUEPins(c, e.recallPins(s.held().ID))
 		c = discover.WithMASQUEConnections(c, s.settings.Experimental.MASQUEConnections)
 		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
 		if err == nil && found.key == "" {
@@ -1197,7 +1209,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		var ch *chain.Chain
 		if err == nil {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, s.profile.Chains[i], split, true), c)
+			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, s.held().Chains[i], split, true), c)
 			cancel()
 			if err == nil {
 				steps.Mark(phase.Up)
@@ -1244,7 +1256,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		remembered := ""
 		if e.cfg.Memory != nil {
-			remembered = e.cfg.Memory.Recall(s.profile.ID, network)
+			remembered = e.cfg.Memory.Recall(s.held().ID, network)
 		}
 		if round == 1 && s.options.First != "" {
 			remembered = s.options.First
@@ -1252,12 +1264,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// The ways over DNS are tried last, after the others, even
 		// those lost lately: they carry little.
 		// What the ways did here lately decides their order (fresh.go).
-		e.userOrdered(s.profile, network)
-		tries := config.DNSLast(s.profile.Chains, e.lastTheLost(s, e.orderFresh(s.profile.Chains, remembered, network, time.Now())))
+		has := s.held()
+		e.userOrdered(has.Profile, network)
+		// Those the server no longer gives come after those it does.
+		tries := config.DNSLast(has.Chains, config.OldLast(has.Chains, e.lastTheLost(s, has.places(e.orderFresh(has.now(), remembered, network, time.Now())))))
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
-		first, later := e.split(network, s.profile.Chains, tries, time.Now())
+		first, later := e.split(network, s.held().Chains, tries, time.Now())
 		if len(first) == 0 {
 			first, later = later, nil
 		}
@@ -1281,10 +1295,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		for _, f := range r.Failures {
 			failed = append(failed, failureOf{f.Index, f.Err})
 		}
-		e.noteRace(network, s.profile.Chains, won, failed, time.Now())
+		e.noteRace(network, s.held().Chains, won, failed, time.Now())
 		if r.Chain != nil {
 			if e.cfg.Memory != nil {
-				if err := e.cfg.Memory.Remember(s.profile.ID, network, s.profile.Chains[r.Index].Digest()); err != nil {
+				if err := e.cfg.Memory.Remember(s.held().ID, network, s.held().Chains[r.Index].Digest()); err != nil {
 					e.log.Debug("which chain connected could not be noted", "err", err)
 				}
 			}
@@ -1293,14 +1307,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			s.found = nil
 			e.mu.Unlock()
 			if m := e.foundMemory(); m != nil && found.key != "" {
-				if err := m.RememberFound(s.profile.ID, network, found.key, found.values); err != nil {
+				if err := m.RememberFound(s.held().ID, network, found.key, found.values); err != nil {
 					e.log.Debug("the way found could not be noted", "err", err)
 				}
 			}
-			e.keepPins(s.profile.ID, r.Chain)
+			e.keepPins(s.held().ID, r.Chain)
 			inherit(ctx, r.Chain)
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network,
-				report: done.report(s.profile.Chains, r.Index, network)}
+				report: done.report(s.held().Chains, r.Index, network)}
 		}
 		errs := make([]error, len(r.Failures))
 		for k, f := range r.Failures {
@@ -1510,12 +1524,17 @@ func (e *Engine) monitorFor(s *session) {
 		defer s.work.Done()
 		e.watchAccount(ctx, s.gen, ch)
 	}()
-	if s.index >= 0 && s.index < len(s.profile.Chains) {
-		peer, network := s.profile.Chains[s.index].Peer(), s.network
+	if s.index >= 0 && s.index < len(s.held().Chains) {
+		c, network := s.held().Chains[s.index], s.network
 		s.work.Add(1)
 		go func() {
 			defer s.work.Done()
-			e.askHints(ctx, ch, peer, network)
+			e.askHints(ctx, ch, c.Peer(), network)
+		}()
+		s.work.Add(1)
+		go func() {
+			defer s.work.Done()
+			e.keepGiven(ctx, s, ch, c)
 		}()
 	}
 	s.work.Add(1)
@@ -1533,8 +1552,8 @@ func (e *Engine) monitorFor(s *session) {
 	var enough func(uint64) bool
 	strict := false
 	s.carriedBig.Store(false)
-	if s.index >= 0 && s.index < len(s.profile.Chains) {
-		c, network, chains := s.profile.Chains[s.index], s.network, s.profile.Chains
+	if s.index >= 0 && s.index < len(s.held().Chains) {
+		c, network, chains := s.held().Chains[s.index], s.network, s.held().Chains
 		carried = func(big bool) {
 			if big {
 				s.carriedBig.Store(true)

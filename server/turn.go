@@ -102,20 +102,21 @@ func (in Inbound) relayURLs() ([]string, error) {
 // TURN REST makes them: the name is when they end and the user's name,
 // the password its HMAC.
 func turnCredentials(secret, user string, until time.Time) (string, string, error) {
-	d := time.Until(until)
-	if d < time.Hour {
-		d = time.Hour
+	if least := time.Now().Add(time.Hour); until.Before(least) {
+		until = least
 	}
-	name := strconv.FormatInt(time.Now().Add(d).Unix(), 10) + ":" + user
+	name := strconv.FormatInt(until.Unix(), 10) + ":" + user
 	mac := hmac.New(sha1.New, []byte(secret))
 	mac.Write([]byte(name))
 	return name, base64.StdEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 // relayUntil is how long a user's credentials for a relay last: as long
-// as the user, at most a year.
+// as the user, at most about a year, to the end of a month of 30 days, so
+// that links made in the same month have the same.
 func relayUntil(u *User) time.Time {
-	until := time.Now().Add(365 * 24 * time.Hour)
+	const month = 30 * 24 * time.Hour
+	until := time.Now().Add(365 * 24 * time.Hour).Truncate(month)
 	if u != nil {
 		if exp, err := ParseExpires(u.Expires); err == nil && !exp.IsZero() && exp.Before(until) {
 			until = exp

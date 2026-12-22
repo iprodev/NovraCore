@@ -7,6 +7,8 @@ import (
 	"compress/flate"
 	"encoding/base64"
 	"errors"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -74,6 +76,59 @@ func TestDecodeLinkRejects(t *testing.T) {
 				t.Fatalf("DecodeLink error = %v, want ErrBadLink", err)
 			}
 		})
+	}
+}
+
+// A link that says where its profiles are fetched from again gives them,
+// the address, pin and all, and the page's name; one that is not a page's
+// address, or holds a profile that cannot be read, gives nothing.
+func TestPageLink(t *testing.T) {
+	first, second := parseExample(t), parseExample(t)
+	second.ID = "second"
+	second.Chains = slices.Clone(second.Chains)
+	second.Chains[0].Old = true
+	var links []string
+	for _, p := range []Profile{first, second} {
+		l, err := EncodeLink(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		links = append(links, l)
+	}
+	const page = "https://panel.test:8443/s/token#pin=00ff"
+	link, err := EncodePageLink(page, "Novra & co", links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, err := url.Parse(link); err != nil || u.Scheme != "novra" || u.String() != link {
+		t.Errorf("as an address: %v, %v", u, err)
+	}
+	host, query, _ := strings.Cut(link, "?")
+	for _, l := range []string{link, " " + link + "\n", host + "/?" + query} {
+		got, err := DecodePageLink(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Page != page || got.Name != "Novra & co" || len(got.Profiles) != 2 || got.Profiles[0].ID != first.ID || got.Profiles[1].ID != "second" || got.Profiles[1].Chains[0].Old {
+			t.Errorf("%+v", got)
+		}
+	}
+	if p, err := DecodeLink(link); err != nil || p.ID != first.ID {
+		t.Errorf("its first profile: %s, %v", p.ID, err)
+	}
+	if got, err := DecodePageLink(links[0]); err != nil || got.Page != "" || len(got.Profiles) != 1 {
+		t.Errorf("a plain link: %+v, %v", got, err)
+	}
+	for name, l := range map[string]string{
+		"not a page's address": links[0] + "?sub=novra%3A%2F%2Fx",
+		"no host":              links[0] + "?sub=https%3A%2F%2F",
+		"too long an address":  links[0] + "?sub=https%3A%2F%2Fpanel.test%2F" + strings.Repeat("a", maxPage),
+		"a bad second profile": links[0] + ".AAAA?sub=https%3A%2F%2Fpanel.test%2F",
+		"too many":             LinkScheme + strings.Repeat(links[0][len(LinkScheme):]+".", maxLinkProfiles) + links[0][len(LinkScheme):],
+	} {
+		if _, err := DecodePageLink(l); !errors.Is(err, ErrBadLink) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

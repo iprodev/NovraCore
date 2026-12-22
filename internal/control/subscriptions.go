@@ -3,10 +3,12 @@
 package control
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	neturl "net/url"
 	"slices"
@@ -98,7 +100,6 @@ func (s *Server) fetchProfiles(ctx context.Context, url string) ([]config.Profil
 	}
 	var profiles []config.Profile
 	var bad error
-	ids := map[string]bool{}
 	for line := range strings.Lines(string(f.Body)) {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "novra://") {
@@ -109,12 +110,6 @@ func (s *Server) fetchProfiles(ctx context.Context, url string) ([]config.Profil
 			bad = err
 			continue
 		}
-		// IDs as the page gives them, each once.
-		base := p.ID
-		for n := 2; ids[p.ID]; n++ {
-			p.ID = fmt.Sprintf("%s-%d", base, n)
-		}
-		ids[p.ID] = true
 		profiles = append(profiles, p)
 		if len(profiles) == maxSubscriptionLinks {
 			break
@@ -129,7 +124,7 @@ func (s *Server) fetchProfiles(ctx context.Context, url string) ([]config.Profil
 	}
 	sub := store.Subscription{URL: url, Fetched: time.Now()}
 	userinfo(f.Header, &sub)
-	return profiles, sub, nil
+	return eachOnce(profiles), sub, nil
 }
 
 // userinfo reads Subscription-Userinfo, Profile-Update-Interval and
@@ -249,19 +244,52 @@ func (s *Server) importURL(ctx context.Context, p ImportParams) (any, error) {
 		return nil, err
 	}
 	if p.ID != "" {
-		// One profile, under the ID asked for.
-		profile := profiles[0]
-		sub.Origin = profile.ID
-		profile.ID = p.ID
-		if err := s.Store.PutProfile(profile, p.Replace); err != nil {
-			return nil, err
-		}
-		if err := s.Store.PutSubscription(profile.ID, sub); err != nil {
-			return nil, err
-		}
-		return ImportResult{ID: profile.ID, Name: profile.Name, IDs: []string{profile.ID}}, nil
+		return s.importAs(profiles[0], sub, p)
 	}
-	ids, _, err := s.takeUp(p.URL, profiles, sub)
+	return s.imported(s.takeUp(p.URL, profiles, sub))
+}
+
+// importAs stores one of a page's profiles, under the ID asked for.
+func (s *Server) importAs(profile config.Profile, sub store.Subscription, p ImportParams) (any, error) {
+	sub.Origin = profile.ID
+	profile.ID = p.ID
+	if err := s.Store.PutProfile(profile, p.Replace); err != nil {
+		return nil, err
+	}
+	if err := s.Store.PutSubscription(profile.ID, sub); err != nil {
+		return nil, err
+	}
+	return ImportResult{ID: profile.ID, Name: profile.Name, IDs: []string{profile.ID}}, nil
+}
+
+// importPage stores the profiles of a link that says which page they are
+// from, as if the page had given them, whether or not it can be reached
+// now; it is fetched as soon as it can be.
+func (s *Server) importPage(l config.PageLink, p ImportParams) (any, error) {
+	defer func() {
+		select {
+		case s.dueNow() <- struct{}{}:
+		default:
+		}
+	}()
+	fresh := store.Subscription{URL: l.Page, Title: titleOf(l.Name)}
+	if p.ID != "" {
+		return s.importAs(l.Profiles[0], fresh, p)
+	}
+	for _, sub := range s.Store.Subscriptions() {
+		if sub.URL == l.Page {
+			// What the page said last of the account is still what is known.
+			sub.Title = cmp.Or(fresh.Title, sub.Title)
+			sub.Fetched = time.Time{}
+			fresh = sub
+			break
+		}
+	}
+	return s.imported(s.takeUp(l.Page, eachOnce(l.Profiles), fresh))
+}
+
+// imported is what is told of the profiles takeUp stored.
+func (s *Server) imported(ids []string, _ bool, err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +300,33 @@ func (s *Server) importURL(ctx context.Context, p ImportParams) (any, error) {
 	return ImportResult{ID: ids[0], Name: first.Name, IDs: ids}, nil
 }
 
+// eachOnce gives a page's profiles IDs of their own: those it gives, each
+// once.
+func eachOnce(profiles []config.Profile) []config.Profile {
+	ids := map[string]bool{}
+	for i := range profiles {
+		base := profiles[i].ID
+		for n := 2; ids[profiles[i].ID]; n++ {
+			profiles[i].ID = fmt.Sprintf("%s-%d", base, n)
+		}
+		ids[profiles[i].ID] = true
+	}
+	return profiles
+}
+
+// dueNow is what wakes KeepSubscriptions.
+func (s *Server) dueNow() chan struct{} {
+	s.dueOnce.Do(func() { s.due = make(chan struct{}, 1) })
+	return s.due
+}
+
 // takeUp stores what the page at url gives: each profile in the place of
-// the one the page gave under the same ID before (the ways turned off
-// staying off), or as a new one; those it no longer gives are taken away.
-// It returns the profiles' IDs, in the page's order, and whether any
-// profile is not what it was.
+// the one the page gave under the same ID before, or of one added by hand
+// that reaches the same servers as the same user, or as a new one. In the
+// place of another, the user's choice of ways stays, and so do the old ways
+// until a new one connects (store.RenewProfile). Those the page no longer
+// gives are taken away. It returns the profiles' IDs, in the page's order,
+// and whether any profile is not what it was.
 func (s *Server) takeUp(url string, profiles []config.Profile, fresh store.Subscription) ([]string, bool, error) {
 	had := map[string]string{} // the page's ID: the stored one
 	hours, name := 0, ""
@@ -309,34 +359,21 @@ func (s *Server) takeUp(url string, profiles []config.Profile, fresh store.Subsc
 			}
 		}
 	}
+	if err := s.adopt(had, profiles); err != nil {
+		return nil, false, err
+	}
 	changed := false
 	var ids []string
 	kept := map[string]bool{}
 	for _, profile := range profiles {
 		origin := profile.ID
 		if id, ok := had[origin]; ok {
-			before, err := s.Store.Profile(id)
+			_, other, err := s.Store.RenewProfile(id, profile.Name, config.Renewal{Ways: profile.Chains})
 			if err != nil {
 				return nil, false, err
 			}
 			profile.ID = id
-			var off []string
-			for _, c := range before.Chains {
-				if c.Off {
-					off = append(off, c.Digest())
-				}
-			}
-			for i, c := range profile.Chains {
-				if slices.Contains(off, c.Digest()) {
-					profile.Chains[i].Off = true
-				}
-			}
-			if !sameChains(before, profile) || before.Name != profile.Name {
-				if err := s.Store.PutProfile(profile, true); err != nil {
-					return nil, false, err
-				}
-				changed = true
-			}
+			changed = changed || other
 		} else {
 			id, err := s.Store.FreeID(origin)
 			if err != nil {
@@ -365,6 +402,48 @@ func (s *Server) takeUp(url string, profiles []config.Profile, fresh store.Subsc
 		}
 	}
 	return ids, changed, nil
+}
+
+// adopt adds to had, for each of a page's profiles that is not there, the
+// profile added by hand that reaches the same servers as the same user, if
+// there is one: it is the same, and from now on the page's.
+func (s *Server) adopt(had map[string]string, profiles []config.Profile) error {
+	if !slices.ContainsFunc(profiles, func(p config.Profile) bool { return had[p.ID] == "" }) {
+		return nil
+	}
+	all, err := s.Store.Profiles()
+	if err != nil {
+		return err
+	}
+	subs := s.Store.Subscriptions()
+	taken := map[string]bool{}
+	for _, p := range profiles {
+		peers := peersOf(p)
+		if had[p.ID] != "" || peers == nil {
+			continue
+		}
+		for _, hand := range all {
+			if _, ok := subs[hand.ID]; !ok && !taken[hand.ID] && maps.Equal(peersOf(hand), peers) {
+				had[p.ID], taken[hand.ID] = hand.ID, true
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// peersOf are the servers a profile's ways reach, each with the user it
+// reaches it as (config.Chain.Peer); nil where a way reaches none.
+func peersOf(p config.Profile) map[string]bool {
+	peers := map[string]bool{}
+	for _, c := range p.Chains {
+		peer := c.Peer()
+		if peer == "" {
+			return nil
+		}
+		peers[peer] = true
+	}
+	return peers
 }
 
 // refresh fetches the page a profile came from again, and takes up what
@@ -452,15 +531,7 @@ func (s *Server) setSubscription(ctx context.Context, p SubscriptionParams) (any
 			}
 		}
 	}
-	ids, _, err := s.takeUp(p.NewURL, profiles, fresh)
-	if err != nil {
-		return nil, err
-	}
-	first, err := s.Store.Profile(ids[0])
-	if err != nil {
-		return nil, err
-	}
-	return ImportResult{ID: ids[0], Name: first.Name, IDs: ids}, nil
+	return s.imported(s.takeUp(p.NewURL, profiles, fresh))
 }
 
 // deleteSubscription takes away every profile the page at URL gave.
@@ -479,18 +550,6 @@ func (s *Server) deleteSubscription(p SubscriptionURLParams) error {
 		return &Error{Code: CodeNotFound, Message: "no profile came from that page"}
 	}
 	return nil
-}
-
-func sameChains(a, b config.Profile) bool {
-	if len(a.Chains) != len(b.Chains) {
-		return false
-	}
-	for i := range a.Chains {
-		if a.Chains[i].Digest() != b.Chains[i].Digest() || a.Chains[i].Off != b.Chains[i].Off {
-			return false
-		}
-	}
-	return true
 }
 
 // dueEvery is how long after it was fetched a subscription is due again;
@@ -533,13 +592,20 @@ func (s *Server) KeepSubscriptions(ctx context.Context) {
 				if errors.Is(err, store.ErrNotFound) {
 					s.Store.PutSubscription(id, store.Subscription{})
 				}
-			case r.Changed:
-				s.logger().Info("a subscription gave new links", "profile", id)
+			default:
+				if r.Changed {
+					s.logger().Info("a subscription gave new links", "profile", id)
+				}
+				// What it says of the account is new, if nothing else is.
+				if s.Engine != nil {
+					s.Engine.TellProfile(r.ID)
+				}
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.dueNow():
 		case <-time.After(subscriptionsLook):
 		}
 	}
