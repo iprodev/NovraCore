@@ -187,7 +187,7 @@ func (e *Engine) CancelScan() bool {
 func (e *Engine) bannedServices(profile string, index int) map[string]bool {
 	out := map[string]bool{}
 	for _, b := range e.activeDNS() {
-		if b.profile != profile || b.index != index {
+		if b.profile != profile || b.place() != index {
 			continue
 		}
 		for _, st := range b.dns.Stats() {

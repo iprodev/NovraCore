@@ -211,6 +211,6 @@ func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 	for _, c := range cfg.Tunnel {
 		looks.clients = append(looks.clients, c)
 	}
-	r.dial = tunDialer{routed: &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.profile.ID, log: e.log.With("component", "router"), c: &e.routes, lookup: looks.resolve}, noIPv6: s.settings.TUN.IPv4Only}
+	r.dial = tunDialer{routed: &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes, lookup: looks.resolve}, noIPv6: s.settings.TUN.IPv4Only}
 	return r, nil
 }

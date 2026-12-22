@@ -213,6 +213,26 @@ func (e *tunnelExit) Hints(ctx context.Context) (relay.Hints, error) {
 	return h, nil
 }
 
+// Ways asks the server for the user's link, as its ways are now: "" where
+// they are those of tag. Only the relay exit can; a server older than this
+// answers "command not supported".
+func (e *tunnelExit) Ways(ctx context.Context, tag []byte) (string, error) {
+	if e.name != RelayName {
+		return "", errors.ErrUnsupported
+	}
+	var link string
+	stream, err := e.open(ctx, transport.Address{}, func(rw io.ReadWriter, _ transport.Address) error {
+		var err error
+		link, err = relay.AskWays(rw, tag)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	stream.Close()
+	return link, nil
+}
+
 // open opens a tunnel stream and runs handshake on it for dst.
 func (e *tunnelExit) open(ctx context.Context, dst transport.Address, handshake func(io.ReadWriter, transport.Address) error) (net.Conn, error) {
 	stream, err := e.below.OpenStream(ctx)

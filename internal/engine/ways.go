@@ -201,6 +201,8 @@ func (e *Engine) keepWays(s *session) {
 			switch {
 			case x.index >= len(at.profile.Chains) || at.profile.Chains[x.index].Peer() != peer:
 				letGo(x, "it reaches another server")
+			case at.profile.Chains[x.index].Off:
+				letGo(x, "the profile no longer has it")
 			case e.steady.shaky(network, at.profile.Chains[x.index], now) || e.steady.kindRests(network, at.profile.Chains[x.index], now):
 				letGo(x, "its ways do not hold on this network")
 				resting[x.index] = now.Add(steadyWindow)

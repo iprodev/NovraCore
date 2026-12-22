@@ -108,7 +108,7 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 
 	st := e.Status()
 	connected := ""
-	current := -1
+	current := "" // the way in use, by its digest
 	var inUse, inUseWay []string
 	if st.State == StateConnected {
 		connected = st.Profile
@@ -123,7 +123,7 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 			look := make(chan lookReply, 1)
 			if err := e.send(ctx, command{look: look}); err == nil {
 				if at := <-look; at.err == nil && at.profile.ID == connected && at.index < len(at.profile.Chains) {
-					current = at.index
+					current = at.profile.Chains[at.index].Digest()
 					inUseWay = chain.Holds(e.cfg.Registry, at.profile.Chains[at.index])
 				}
 			}
@@ -175,7 +175,7 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 			if o.Ways {
 				way, held := -1, inUse
 				if p.ID == connected {
-					way, held = current, inUseWay
+					way, held = slices.IndexFunc(p.Chains, func(c config.Chain) bool { return c.Digest() == current }), inUseWay
 				}
 				e.pingWays(ctx, p, o, r, way, held, lockAll)
 				return

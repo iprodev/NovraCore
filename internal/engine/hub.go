@@ -26,6 +26,9 @@ type Update struct {
 	Scan *ScanUpdate `json:"scan,omitempty"`
 	// CDNScan tells how a search of a CDN goes (ScanCDN).
 	CDNScan *CDNScanUpdate `json:"cdn_scan,omitempty"`
+	// Profile is the ID of a profile that is not what it was: its server
+	// gave other ways (given.go), or its page was fetched again.
+	Profile string `json:"profile,omitempty"`
 }
 
 // maxBacklog is how many updates wait for a subscriber that is slow. Log
@@ -128,6 +131,9 @@ func (h *hub) publish(u Update) {
 		s.push(u)
 	}
 }
+
+// TellProfile tells subscribers that a profile is not what it was.
+func (e *Engine) TellProfile(id string) { e.hub.publish(Update{Profile: id}) }
 
 func (h *hub) publishState(status Status) {
 	h.publish(Update{Status: &status})

@@ -178,7 +178,8 @@ func (o *others) build(id string, sd *side) {
 		// A session of its own, which is never the engine's current one:
 		// its attempts do not show in the status as the connected
 		// profile's.
-		alone := &session{gen: notCurrent, profile: sd.profile, settings: s.settings, ctx: s.ctx}
+		alone := &session{gen: notCurrent, settings: s.settings, ctx: s.ctx}
+		alone.hold(sd.profile)
 		ev := o.e.connect(s.ctx, alone, false, 0)
 		o.mu.Lock()
 		switch {

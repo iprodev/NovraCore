@@ -976,6 +976,10 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   - Command 6 asks how the server's ways did for the clients that told it,
     by network (§8.5, hints): the reply is followed by the hints as JSON
     with a two-byte length in front.
+  - Command 8 asks for the user's ways as they are now (§8.5, the ways
+    given again): the request is followed by a tag of those the client has,
+    its length in one byte in front, and the reply by the user's link, its
+    length in two, 0 where the tag is that of the ways they are now.
 - A raw stream cannot say "nothing more from here" and stay open for the
   answer: smux ends a stream in both directions at once. Where a connection
   is carried raw (command 1, or the `socks5` exit) and the application has
@@ -1365,6 +1369,23 @@ for none), a date their access ends (none for never), and can be turned off.
   mobile codes on a mobile network, else by the provider and country a
   server last saw it in, else by the country the server last saw the
   device in.
+- **The ways given again.** Once connected, after every move and every
+  6 hours, the engine asks the server, through the tunnel that is up
+  (command 8), whether the ways its profile has to it are those the server
+  has now, and takes up what it answers (`internal/engine/given.go`): a
+  link added by hand does not grow old, and one from a page is fresh where
+  the page cannot be reached. Only the ways to that server, as that user
+  (`Chain.Peer`), are changed. Of the user's choices, one turned off stays
+  off (as does one given in its place at another address, and a new form
+  of a kind turned off altogether), an order they made stays, new ways
+  beside their like or last, and resolvers searches put into a way stay in
+  it (`config.Profile.Renewed`; subscriptions are taken up the same way).
+  A way the server no longer gives stays, marked `old` and tried after the
+  others but those over DNS, until the connection is on one that it gives:
+  until then none of those is known to connect. The connection goes on
+  with the ways as they are now, nothing open lost; the app is told
+  (`profile`, control-api.md). A profile whose page the user set never to
+  be fetched again is left as it is.
 - **A user on several servers.** A panel that keeps a customer on several
   servers tells each server, in one request for all its users
   (`PUT /api/shared`), what each used on the others, their whole quota and
@@ -2457,7 +2478,9 @@ stage down:
 
 Each stage decodes its own options and rejects fields it does not know. A
 chain with `"off": true` is a way the user turned off: it is kept and not
-tried, and whether a chain is off is not part of its digest (§9.3). A
+tried, and whether a chain is off is not part of its digest (§9.3). One
+with `"old": true` is a way its server no longer gives, kept for a while
+and tried after the others (§8.5, the ways given again). A
 profile with every chain off is not valid. The server writes users' links
 (§13); links made before users existed have no `user_key`, and may name
 `"protocol": "novra"` on the session and `"profile": "native"` on the wire,
@@ -2498,6 +2521,15 @@ DEFLATE-compressed profile JSON. The same payload is used for QR codes.
 Secrets in links are limited to what a client needs: the server's public
 key, never its private one, and the user's own private key, which makes the
 link the user's secret.
+
+A page that gives links (a subscription: a panel's page for a customer) can
+offer one that holds them all and says where they came from:
+`novra://A.B?sub=ADDRESS&name=TITLE`, the payloads of its links with a dot
+between two, the page's address (with its `#pin=`) and what the page calls
+them, both escaped as in a web address. Opened, it gives the profiles at
+once, whether or not the page can be reached then, and they are the page's
+from then on: fetched from it as soon as it answers, and now and then
+after. An app older than v0.67.0 cannot read it.
 
 ---
 

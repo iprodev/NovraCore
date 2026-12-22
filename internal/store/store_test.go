@@ -296,6 +296,123 @@ func TestAnOrderIsAChoice(t *testing.T) {
 	}
 }
 
+// A profile's ways given again: what the user chose stays, the old ways
+// stay until one given now connects, and what is remembered goes on.
+func TestRenewProfile(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	way := func(kind, server string) config.Chain {
+		o := fmt.Sprintf(`{"type":%q,"server":%q,"server_key":"k","user_key":"u"}`, kind, server)
+		return config.Chain{Exit: config.Stage{Type: "relay", Options: []byte(`{"type":"relay"}`)},
+			Session: &config.Stage{Type: kind, Options: []byte(o)},
+			Carrier: config.Stage{Type: "direct", Options: []byte(`{"type":"direct"}`)}}
+	}
+	ways := func(p config.Profile) string {
+		var out []string
+		for _, c := range p.Chains {
+			w := c.Session.Type + "@" + c.Server()
+			if c.Off {
+				w = "-" + w
+			}
+			if c.Old {
+				w = "old " + w
+			}
+			out = append(out, w)
+		}
+		return strings.Join(out, ", ")
+	}
+	p := profile("a")
+	p.Chains = []config.Chain{way("tls", "a.test:1"), way("quic", "a.test:1"), way("ssh", "a.test:1")}
+	if err := s.PutProfile(p, false); err != nil {
+		t.Fatal(err)
+	}
+	renew := func(name string, r config.Renewal, want string, changed bool) {
+		t.Helper()
+		got, did, err := s.RenewProfile("a", name, r)
+		if err != nil || ways(got) != want || did != changed {
+			t.Fatalf("%s (%v), %v; want %s (%v)", ways(got), did, err, want, changed)
+		}
+		if kept, _ := s.Profile("a"); ways(kept) != want {
+			t.Fatalf("kept %s, want %s", ways(kept), want)
+		}
+	}
+
+	// Given in another order, before the user ordered anything: tried so.
+	s.Remember("a", "wifi", p.Chains[0].Digest())
+	other := []config.Chain{p.Chains[1], p.Chains[0], p.Chains[2]}
+	renew("", config.Renewal{Ways: other}, "quic@a.test, tls@a.test, ssh@a.test", true)
+	if got := s.Recall("a", "wifi"); got != "" || s.OrderedAt("a").IsZero() {
+		t.Errorf("remembered after another order was given: %q", got)
+	}
+	renew("", config.Renewal{Ways: other}, "quic@a.test, tls@a.test, ssh@a.test", false)
+
+	// The user's order and choice, then a new way.
+	p.Chains[1].Off = true
+	if err := s.PutProfile(p, true); err != nil {
+		t.Fatal(err)
+	}
+	renew("new name", config.Renewal{Peer: "k/u", Ways: append(other, way("http2", "a.test:1"))}, "tls@a.test, -quic@a.test, ssh@a.test, http2@a.test", true)
+	if got, _ := s.Profile("a"); got.Name != "new name" {
+		t.Errorf("the name: %q", got.Name)
+	}
+
+	// Elsewhere, from its page: the old ways stay until one of those given
+	// now connects.
+	now := []config.Chain{way("tls", "b.test:1"), way("quic", "b.test:1")}
+	s.Remember("a", "wifi", p.Chains[0].Digest())
+	both := "tls@b.test, -quic@b.test, old tls@a.test, old -quic@a.test, old ssh@a.test, old http2@a.test"
+	renew("", config.Renewal{Ways: now}, both, true)
+	renew("", config.Renewal{Ways: now}, both, false)
+	s.Remember("a", "mobile", now[0].Digest())
+	renew("", config.Renewal{Ways: now}, "tls@b.test, -quic@b.test", true)
+
+	// The user asked for nothing new by itself: its server gives nothing.
+	if err := s.PutSubscription("a", Subscription{URL: "https://panel.test/", Hours: -1}); err != nil {
+		t.Fatal(err)
+	}
+	renew("", config.Renewal{Peer: "k/u", Ways: other}, "tls@b.test, -quic@b.test", false)
+	if _, _, err := s.RenewProfile("none", "", config.Renewal{Ways: now}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a profile that is not there: %v", err)
+	}
+}
+
+// What searches found for a way over DNS goes with it when its server gives
+// it with other resolvers.
+func TestRenewedWayOverDNS(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	way := func(resolvers string) config.Chain {
+		return config.Chain{Exit: config.Stage{Type: "relay", Options: []byte(`{"type":"relay"}`)},
+			Session: &config.Stage{Type: "noise-kcp", Options: []byte(`{"type":"noise-kcp","server_key":"k","user_key":"u"}`)},
+			Wire:    &config.Stage{Type: "dns", Options: []byte(`{"type":"dns"}`)},
+			Carrier: config.Stage{Type: "dns", Options: []byte(`{"type":"dns","resolvers":[` + resolvers + `]}`)}}
+	}
+	p := profile("a")
+	p.Chains = []config.Chain{way(`"192.0.2.9:53","192.0.2.1:53"`)}
+	if err := s.PutProfile(p, false); err != nil {
+		t.Fatal(err)
+	}
+	digest := p.Chains[0].Digest()
+	s.Remember("a", "wifi", digest)
+	s.RememberFound("a", "wifi", digest, []string{"192.0.2.9:53"})
+	for _, given := range []string{`"192.0.2.1:53"`, `"192.0.2.2:53"`} {
+		got, _, err := s.RenewProfile("a", "", config.Renewal{Peer: "k/u", Ways: []config.Chain{way(given)}, Works: digest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := way(`"192.0.2.9:53",` + given).Digest(); got.Chains[0].Digest() != want {
+			t.Errorf("given %s: %s", given, got.Chains[0].Carrier.Options)
+		}
+		if found := s.RecallFound("a", "wifi", got.Chains[0].Digest()); len(found) != 1 {
+			t.Errorf("found, after %s: %q", given, found)
+		}
+	}
+}
+
 // The directory used when none is named is the one in NOVRA_DIR, where
 // that is set.
 func TestDefaultDir(t *testing.T) {

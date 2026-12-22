@@ -620,19 +620,24 @@ func (s *Server) pins(f *File) map[int][]byte {
 
 // UserLink returns the novra:// link of a user.
 func (s *Server) UserLink(name string) (string, error) {
-	f := s.File()
-	u, ok := f.User(name)
-	if !ok {
-		return "", fmt.Errorf("%w: there is no user %q", ErrConfig, name)
-	}
-	if !f.hasWays() {
-		return "", errNoWays
-	}
-	p, err := UserProfile(f, s.public, s.pins(f), s.ech.configs(), &u)
+	p, err := s.userProfile(name)
 	if err != nil {
 		return "", err
 	}
 	return config.EncodeLink(p)
+}
+
+// userProfile is the profile a user's link holds.
+func (s *Server) userProfile(name string) (config.Profile, error) {
+	f := s.File()
+	u, ok := f.User(name)
+	if !ok {
+		return config.Profile{}, fmt.Errorf("%w: there is no user %q", ErrConfig, name)
+	}
+	if !f.hasWays() {
+		return config.Profile{}, errNoWays
+	}
+	return UserProfile(f, s.public, s.pins(f), s.ech.configs(), &u)
 }
 
 // errNoWays is why a server with no way in on gives no links.
@@ -655,6 +660,16 @@ func (s *Server) KeylessLink() (string, error) {
 		return "", err
 	}
 	return config.EncodeLink(p)
+}
+
+// PageLink makes one link of those a page gives, which says too that they
+// are fetched again from page, and what the page calls them: opened, it
+// gives their profiles at once, and the client keeps them fresh from there.
+func PageLink(page, name string, links []string) (string, error) {
+	if len(links) == 0 {
+		return "", errors.New("server: no links for the page's")
+	}
+	return config.EncodePageLink(page, name, links)
 }
 
 // JoinLinks makes one link of several: the ways of each, in the order the

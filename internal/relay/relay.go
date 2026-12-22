@@ -33,6 +33,11 @@
 //     way carries more than a censor lets the first bytes of a connection
 //     through; the address is not used. Only a known user is answered so,
 //     a few times an hour (Server.Fill); others, "not allowed".
+//   - CmdWays (8): no connection, but the user's link as the server makes
+//     it now, with its length in front, or a length of 0 where the ways
+//     are those the client has: it sends their tag (config.WaysTag), its
+//     length in front, after the request and before the reply. The
+//     address is not used.
 //
 // A server older than CmdFramed answers it with "command not supported",
 // and the client asks again with CmdConnect.
@@ -74,6 +79,8 @@ const (
 	CmdHints = 6
 	// CmdFill asks for FillSize bytes, to see them come.
 	CmdFill = 7
+	// CmdWays asks for the user's link, as the server's ways are now.
+	CmdWays = 8
 	// FillSize is what CmdFill is answered with.
 	FillSize = 64 << 10
 
@@ -102,7 +109,7 @@ func ReadRequest(r io.Reader) (command byte, dst transport.Address, err error) {
 	if hdr[0] != Version {
 		return 0, transport.Address{}, fmt.Errorf("%w: %d", ErrVersion, hdr[0])
 	}
-	if hdr[1] < CmdConnect || hdr[1] > CmdFill {
+	if hdr[1] < CmdConnect || hdr[1] > CmdWays {
 		return 0, transport.Address{}, &transport.DialError{Code: transport.DialCommandNotSupported}
 	}
 	dst, err = transport.ReadAddress(r)
@@ -427,6 +434,51 @@ func writeHints(w io.Writer, h Hints) error {
 	return err
 }
 
+// maxTag bounds the tag of a client's ways, and maxLink a link.
+const (
+	maxTag  = 64
+	maxLink = 0xffff
+)
+
+// AskWays runs the client side of the protocol on a fresh stream, asking
+// for the user's link: "" where the ways are still those of tag. A server
+// older than this answers "command not supported", and one that does not
+// know the user "not allowed" (*transport.DialError).
+func AskWays(stream io.ReadWriter, tag []byte) (string, error) {
+	if len(tag) > maxTag {
+		return "", fmt.Errorf("relay: a tag of %d bytes", len(tag))
+	}
+	req := transport.AppendAddress([]byte{Version, CmdWays}, noAddress)
+	if _, err := stream.Write(append(append(req, byte(len(tag))), tag...)); err != nil {
+		return "", err
+	}
+	if err := ReadReply(stream); err != nil {
+		return "", err
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
+		return "", err
+	}
+	link := make([]byte, int(hdr[0])<<8|int(hdr[1]))
+	if _, err := io.ReadFull(stream, link); err != nil {
+		return "", err
+	}
+	return string(link), nil
+}
+
+func readTag(r io.Reader) ([]byte, error) {
+	var n [1]byte
+	if _, err := io.ReadFull(r, n[:]); err != nil {
+		return nil, err
+	}
+	if n[0] > maxTag {
+		return nil, fmt.Errorf("relay: a tag of %d bytes", n[0])
+	}
+	tag := make([]byte, n[0])
+	_, err := io.ReadFull(r, tag)
+	return tag, err
+}
+
 // Policy limits where a relay connects.
 type Policy struct {
 	// AllowPrivate permits loopback, private, link-local and similar
@@ -484,6 +536,11 @@ type Server struct {
 	// the client whose stream it is; unset, hints are answered "command
 	// not supported".
 	Hints func(ctx context.Context) Hints
+	// Ways, if set, returns the link of the user whose stream it is, ""
+	// where its ways are still those of tag; a *transport.DialError says
+	// why there is none. Unset, such requests are answered "command not
+	// supported".
+	Ways func(ctx context.Context, tag []byte) (string, error)
 	// Route, if set, decides where each destination is reached from:
 	// the server's own network, a proxy, or nowhere.
 	Route Router
@@ -601,6 +658,30 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 			if err := WriteReply(stream, transport.DialOK); err == nil {
 				writeFill(stream, FillSize)
 			}
+		}
+		return
+	}
+	if command == CmdWays {
+		stream.SetReadDeadline(time.Now().Add(requestTimeout))
+		tag, err := readTag(stream)
+		stream.SetReadDeadline(time.Time{})
+		if err != nil {
+			WriteReply(stream, transport.DialGeneralFailure)
+			return
+		}
+		if s.Ways == nil {
+			WriteReply(stream, transport.DialCommandNotSupported)
+			return
+		}
+		link, err := s.Ways(ctx, tag)
+		if err == nil && len(link) > maxLink {
+			err = fmt.Errorf("a link of %d bytes", len(link))
+		}
+		if err != nil {
+			log.Debug("a user's ways could not be told", "err", err)
+		}
+		if werr := WriteReply(stream, transport.CodeOf(err)); werr == nil && err == nil {
+			stream.Write(append([]byte{byte(len(link) >> 8), byte(len(link))}, link...))
 		}
 		return
 	}

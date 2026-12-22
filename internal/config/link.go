@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -28,6 +30,10 @@ var ErrBadLink = errors.New("config: invalid share link")
 func EncodeLink(p Profile) (string, error) {
 	if err := p.Validate(); err != nil {
 		return "", err
+	}
+	p.Chains = slices.Clone(p.Chains)
+	for i := range p.Chains {
+		p.Chains[i].Old = false // what this device knows, not whoever it is for
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -63,15 +69,99 @@ func IsLink(s string) bool {
 	return len(s) >= len(LinkScheme) && strings.EqualFold(s[:len(LinkScheme)], LinkScheme)
 }
 
-// DecodeLink parses and validates a share link. Surrounding whitespace is
-// ignored and the scheme is matched case-insensitively.
-func DecodeLink(link string) (Profile, error) {
+// A PageLink is a link that says too where its profiles are fetched from
+// again, for a page to offer: opened, it gives them at once, whether or not
+// the page can be reached then, and they are kept fresh from there. It is
+// the links the page gives, a dot between two, then the page's address as
+// the parameter sub, and as name what the page calls them, if anything:
+// novra://A.B?sub=https%3A%2F%2F…&name=….
+type PageLink struct {
+	Profiles []Profile
+	// Page is the address they are fetched from, "" for a plain link.
+	Page string
+	Name string
+}
+
+// maxLinkProfiles is the most profiles a link may hold, and maxPage how
+// long a page's address may be.
+const (
+	maxLinkProfiles = 64
+	maxPage         = 2048
+)
+
+// EncodePageLink makes a PageLink of the links a page gives.
+func EncodePageLink(page, name string, links []string) (string, error) {
+	var b strings.Builder
+	b.WriteString(LinkScheme)
+	for i, l := range links {
+		if _, err := DecodeLink(l); err != nil {
+			return "", err
+		}
+		if i > 0 {
+			b.WriteByte('.')
+		}
+		payload, _, _ := strings.Cut(trimLink(l)[len(LinkScheme):], "?")
+		b.WriteString(payload)
+	}
+	v := url.Values{"sub": {page}}
+	if name != "" {
+		v.Set("name", name)
+	}
+	b.WriteString("?" + v.Encode())
+	if _, err := DecodePageLink(b.String()); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// DecodePageLink reads a link of either kind.
+func DecodePageLink(link string) (PageLink, error) {
 	link = trimLink(link)
 	if !IsLink(link) {
-		return Profile{}, fmt.Errorf("%w: missing %s prefix", ErrBadLink, LinkScheme)
+		return PageLink{}, fmt.Errorf("%w: missing %s prefix", ErrBadLink, LinkScheme)
 	}
+	payloads, query, _ := strings.Cut(link[len(LinkScheme):], "?")
+	// A program that takes the link for an address with a host may end the
+	// host with a slash.
+	payloads = strings.TrimSuffix(payloads, "/")
+	v, err := url.ParseQuery(query)
+	if err != nil {
+		return PageLink{}, fmt.Errorf("%w: %v", ErrBadLink, err)
+	}
+	l := PageLink{Page: v.Get("sub"), Name: v.Get("name")}
+	if l.Page != "" {
+		u, err := url.Parse(l.Page)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || len(l.Page) > maxPage {
+			return PageLink{}, fmt.Errorf("%w: what it says its page is, is no page's address", ErrBadLink)
+		}
+	}
+	all := strings.Split(payloads, ".")
+	if len(all) > maxLinkProfiles {
+		return PageLink{}, fmt.Errorf("%w: it holds %d profiles, more than %d", ErrBadLink, len(all), maxLinkProfiles)
+	}
+	for _, payload := range all {
+		p, err := decodePayload(payload)
+		if err != nil {
+			return PageLink{}, err
+		}
+		l.Profiles = append(l.Profiles, p)
+	}
+	return l, nil
+}
 
-	compressed, err := base64.RawURLEncoding.DecodeString(link[len(LinkScheme):])
+// DecodeLink parses and validates a share link. Surrounding whitespace is
+// ignored and the scheme is matched case-insensitively. Of a PageLink it
+// gives the first profile.
+func DecodeLink(link string) (Profile, error) {
+	l, err := DecodePageLink(link)
+	if err != nil {
+		return Profile{}, err
+	}
+	return l.Profiles[0], nil
+}
+
+func decodePayload(payload string) (Profile, error) {
+	compressed, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
 		return Profile{}, fmt.Errorf("%w: %v", ErrBadLink, err)
 	}

@@ -50,6 +50,10 @@ type Server struct {
 	// the settings name nothing else: the app and its version, as
 	// "Novra/1.2.3 (android)", for a panel to see; "Novra" if empty.
 	Agent string
+
+	// due wakes KeepSubscriptions: a page is to be fetched now.
+	dueOnce sync.Once
+	due     chan struct{}
 }
 
 // Access is what a connection may do.
@@ -452,10 +456,14 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if p.URL != "" {
 			return s.importURL(ctx, p)
 		}
-		profile, err := config.DecodeLink(p.Link)
+		link, err := config.DecodePageLink(p.Link)
 		if err != nil {
 			return nil, &Error{Code: CodeInvalid, Message: err.Error()}
 		}
+		if link.Page != "" {
+			return s.importPage(link, p)
+		}
+		profile := link.Profiles[0]
 		if p.ID != "" {
 			profile.ID = p.ID
 		}

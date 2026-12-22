@@ -50,6 +50,9 @@ type Chain struct {
 	Carrier Stage   `json:"carrier"`
 	// Off is a way the user turned off: it is kept, and not tried.
 	Off bool `json:"off,omitempty"`
+	// Old is a way its server no longer gives, kept until one that it
+	// gives now connects, and tried after those (Profile.Renewed).
+	Old bool `json:"old,omitempty"`
 }
 
 // Peer names whom the chain's session reaches: its server's key and the
@@ -246,18 +249,29 @@ func (s Stage) Form() string {
 	return FormPieces
 }
 
-// withoutECHKeys is the stage with its ECH configurations left out, the
-// names they are for kept.
-func (s Stage) withoutECHKeys() *Stage {
+// withoutKeys is the stage without what is given anew while the way stays
+// the same: its ECH configurations, the names they are for kept, and the
+// credentials for its relays.
+func (s Stage) withoutKeys() *Stage {
 	var fields map[string]json.RawMessage
-	var ech map[string]string
-	if json.Unmarshal(s.Options, &fields) != nil || json.Unmarshal(fields["ech"], &ech) != nil {
+	if json.Unmarshal(s.Options, &fields) != nil {
 		return &s
 	}
-	for name := range ech {
-		ech[name] = ""
+	var ech map[string]string
+	if json.Unmarshal(fields["ech"], &ech) == nil {
+		for name := range ech {
+			ech[name] = ""
+		}
+		fields["ech"], _ = json.Marshal(ech)
 	}
-	fields["ech"], _ = json.Marshal(ech)
+	var relays []map[string]json.RawMessage
+	if json.Unmarshal(fields["relays"], &relays) == nil {
+		for _, r := range relays {
+			delete(r, "username")
+			delete(r, "credential")
+		}
+		fields["relays"], _ = json.Marshal(relays)
+	}
 	s.Options, _ = json.Marshal(fields)
 	return &s
 }
@@ -387,14 +401,15 @@ func (c Chain) Stages() string {
 // Digest returns a short name for a chain that depends on nothing but its
 // configuration: the same chain has the same digest wherever it stands in
 // a profile, and a chain that was changed has another. It is what the
-// engine files its memory of a chain under. Whether it is turned off is
-// not part of it, nor what ECH configuration a session's name goes
-// encrypted with: a CDN changes its keys every few hours, and the way is
-// the same.
+// engine files its memory of a chain under. Whether it is turned off, or
+// no longer given, is not part of it, nor what ECH configuration a session's name goes
+// encrypted with, nor its credentials for relays: a CDN changes its keys
+// every few hours, a link made another day has other credentials, and the
+// way is the same.
 func (c Chain) Digest() string {
-	c.Off = false // the same way, on or off
-	if c.Session != nil && bytes.Contains(c.Session.Options, []byte(`"ech"`)) {
-		c.Session = c.Session.withoutECHKeys()
+	c.Off, c.Old = false, false // the same way, on or off, given still or not
+	if c.Session != nil && (bytes.Contains(c.Session.Options, []byte(`"ech"`)) || bytes.Contains(c.Session.Options, []byte(`"relays"`))) {
+		c.Session = c.Session.withoutKeys()
 	}
 	raw, err := json.Marshal(c)
 	if err != nil {
