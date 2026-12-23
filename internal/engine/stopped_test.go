@@ -25,7 +25,7 @@ import (
 
 // burstWay passes a TCP way to the server, and of each connection, after
 // each burst bytes from the server, nothing either way for pause.
-func burstWay(t *testing.T, target string, burst int64, pause time.Duration) (addr string, made *atomic.Int64) {
+func burstWay(t *testing.T, target string, burst *atomic.Int64, pause time.Duration) (addr string, made *atomic.Int64) {
 	t.Helper()
 	made = &atomic.Int64{}
 	return serveTCP(t, func(c net.Conn) {
@@ -68,7 +68,7 @@ func burstWay(t *testing.T, target string, burst int64, pause time.Duration) (ad
 			if _, err := c.Write(buf[:n]); err != nil {
 				return
 			}
-			if came += int64(n); came >= burst {
+			if came += int64(n); came >= burst.Load() {
 				came = 0
 				mu.Lock()
 				until = time.Now().Add(pause)
@@ -134,48 +134,6 @@ func serveWays(t *testing.T, ctx context.Context, front func(at string) string, 
 		t.Fatal(err)
 	}
 	return p
-}
-
-// Connecting while the cap on new connections to the server is used up, and
-// no direct way answers: the way over DNS, which is outside the cap, has
-// its turn at once, not after each of the others had its own waiting.
-func TestTheCapDoesNotHoldUpDNS(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	var ways []server.Inbound
-	for i := range 4 {
-		ways = append(ways, server.Inbound{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t),
-			Name: fmt.Sprintf("t%d.novra.test", i), Forms: []string{config.FormWhole}})
-	}
-	p := serveWays(t, ctx, nil, ways...)
-	echo := serveTCP(t, func(c net.Conn) { io.Copy(c, c) })
-	e := New(Config{Registry: builtin.Registry(), Network: func() string { return "wifi:cafe" }})
-	for range capBurst {
-		if _, err := e.limit.wait(ctx, p.Chains[0].Peer(), nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ectx, stopEngine := context.WithCancel(ctx)
-	stopped := make(chan struct{})
-	go func() { e.Run(ectx); close(stopped) }()
-	t.Cleanup(func() { stopEngine(); <-stopped })
-	settings := config.DefaultSettings()
-	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Health.Targets = []string{echo}
-	settings.Discovery.Enabled = false
-	began := time.Now()
-	if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	awaitThat(t, 30*time.Second, "not connected", func() bool { return e.Status().State == StateConnected })
-	took := time.Since(began)
-	if c := e.Status().Chain; !strings.Contains(c, "dns") {
-		t.Fatalf("connected over %s", c)
-	}
-	t.Logf("connected over DNS after %v", took.Round(100*time.Millisecond))
-	if took > 6*time.Second {
-		t.Errorf("connected over DNS only after %v, with every other way waiting for the cap", took)
-	}
 }
 
 // loaded is an engine connected with the profile, on a network of which
@@ -246,9 +204,11 @@ func loaded(t *testing.T, ctx context.Context, p config.Profile) (e *Engine, got
 	return e, got
 }
 
-// A network that stops the one direct kind of way that connects, for 25 s
-// after each 200 KB, lets no other through at all, and lets DNS through; and
-// of which nothing is known. The session is on DNS within a minute, and
+// A network that stops each connection of the one direct kind of way that
+// connects after 200 KB, for 25 s, lets no other kind through at all, and
+// lets DNS through; and of which nothing is known. Each is made again as it
+// is stopped, and the download goes on over that kind, faster than over DNS.
+// Then it stops each after 20 KB: the session is on DNS within a minute, and
 // stays there: the kind that connects is not taken again to leave it.
 func TestAStoppedKindLeavesTheSessionToDNS(t *testing.T) {
 	first, off, most, look := bestFirst, bestOffDNS, bestDNSMax, bestLook
@@ -262,18 +222,33 @@ func TestAStoppedKindLeavesTheSessionToDNS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	xAt := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	burst, made := burstWay(t, xAt, 200<<10, 25*time.Second)
+	var burst atomic.Int64
+	burst.Store(200 << 10)
+	at, made := burstWay(t, xAt, &burst, 25*time.Second)
 	p := serveWays(t, ctx, nil,
 		server.Inbound{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), Name: "t.novra.test", Forms: []string{config.FormWhole}},
-		server.Inbound{Type: server.InboundXHTTP, Listen: xAt, Address: burst, Name: "x.novra.test", Path: "/k3v9q2m7x1", Forms: []string{config.FormWhole}},
+		server.Inbound{Type: server.InboundXHTTP, Listen: xAt, Address: at, Name: "x.novra.test", Path: "/k3v9q2m7x1", Forms: []string{config.FormWhole}},
 		server.Inbound{Type: server.InboundSSH, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), User: "ops", Secret: "a-long-enough-secret"},
 	)
 
 	e, got := loaded(t, ctx, p)
-	began := time.Now()
 	onDNS := func() bool { st := e.Status(); return st.State == StateConnected && strings.Contains(st.Chain, "dns") }
-	awaitThat(t, time.Minute, "not on DNS a minute after the direct way began to be stopped", onDNS)
-	t.Logf("on DNS %v after the download began, %d connections of the stopped kind made", time.Since(began).Round(100*time.Millisecond), made.Load())
+	was := got.Load()
+	for end := time.Now().Add(40 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		if st := e.Status(); st.State != StateConnected || onDNS() {
+			t.Fatalf("%s, %s, though the kind that connects carries 200 KB each time", st.StateName, st.Chain)
+		}
+	}
+	n := (got.Load() - was) >> 10
+	t.Logf("%d KiB came in 40 s over the kind stopped after each 200 KB, %d connections of it made", n, made.Load())
+	if n < 1500 {
+		t.Errorf("%d KiB came in 40 s over connections made again as each is stopped", n)
+	}
+
+	burst.Store(20 << 10)
+	began := time.Now()
+	awaitThat(t, time.Minute, "not on DNS a minute after the direct way began to carry little", onDNS)
+	t.Logf("on DNS %v after that", time.Since(began).Round(100*time.Millisecond))
 
 	was, ways := got.Load(), made.Load()
 	for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {

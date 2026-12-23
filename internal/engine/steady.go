@@ -38,8 +38,8 @@ import (
 const (
 	youngIncident  = 3 * time.Second
 	steadyWindow   = 2 * time.Minute
-	restFirst      = 10 * time.Minute
-	restMax        = 2 * time.Hour
+	restFirst      = 2 * time.Minute
+	restMax        = 20 * time.Minute
 	addrHeldWithin = 30 * time.Minute
 	// heldWithin: a kind of way that held on a network within it is one
 	// that holds there.
@@ -53,9 +53,11 @@ var heldAfter = time.Minute
 
 // A network is unsteady while ways keep being lost there, whatever
 // address and kind: unsteadyLosses counted losses of ways that lived less
-// than unsteadyLived, within unsteadyWithin. Then no new way is kept ready
-// beside the one in use (ways.go), and none is changed for a faster one
-// (best.go), until it has been calm for calmFor.
+// than unsteadyLived, within unsteadyWithin. Then the way in use is not
+// changed for a faster one, nor the others checked (best.go, check.go),
+// until it has been calm for calmFor. A way is kept ready beside it all the
+// same: where connections are stopped one after the other, it is most
+// needed.
 const (
 	unsteadyLosses = 3
 	unsteadyWithin = 10 * time.Minute
@@ -103,6 +105,8 @@ type pairAt struct {
 	rests     int       // how often it rested
 	// triedResting is when it was tried while it rested: once a rest.
 	triedResting time.Time
+	// carried is what the last of them lost young had brought.
+	carried uint64
 	// byDNS: it rests for having been stopped while a way over DNS
 	// answered (stoppedByDNS); it is not tried to leave DNS meanwhile.
 	byDNS bool
@@ -139,6 +143,28 @@ func kindOf(c config.Chain) string {
 	switch f := c.Session.Form(); f {
 	case config.FormSTUN, config.FormDNS, config.FormH3, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH:
 		return c.Session.Type + "·" + f
+	}
+	return c.Session.Type
+}
+
+// familyOf is what c's kind of way is on the wire, more broadly: "quic" for
+// every way over QUIC, however its packets begin, XHTTP over HTTP/3 among
+// them; "tls" for every one that is TLS over TCP; else the session's type.
+// What a network does to one it mostly does to the others of its family.
+func familyOf(c config.Chain) string {
+	if c.Session == nil {
+		return c.Stages()
+	}
+	switch c.Session.Type {
+	case "quic":
+		return "quic"
+	case "xhttp":
+		if f := c.Session.Form(); f == config.FormH3 || f == config.FormH3ECH {
+			return "quic"
+		}
+		return "tls"
+	case "tls", "reality", "cdn":
+		return "tls"
 	}
 	return c.Session.Type
 }
@@ -268,6 +294,7 @@ func (st *steady) news(network string, c config.Chain, n transport.WayNews, now 
 		ch.inRow = 0
 		return rested{}, false
 	}
+	p.carried = n.Received
 	return st.youngLocked(ns, key, kindOf(c), c.Digest(), now)
 }
 
@@ -430,6 +457,17 @@ func (st *steady) kindRests(network string, c config.Chain, now time.Time) bool 
 	return p != nil && now.Before(p.until)
 }
 
+// carries reports whether the last way of c's kind that was lost young at
+// c's address on network had brought as much as a way is filled with
+// (prove.go): stopped, and made again each time, it carries more than a way
+// over DNS does.
+func (st *steady) carries(network string, c config.Chain) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && !p.lastYoung.IsZero() && p.carried >= transport.ProofSize
+}
+
 // addrRests reports whether c's address rests as a whole on network.
 func (st *steady) addrRests(network string, c config.Chain, now time.Time) bool {
 	st.mu.Lock()
@@ -557,34 +595,39 @@ func (e *Engine) setSteadiness(v string) {
 	}
 }
 
-// setGuarded says whether the network is unsteady (Status.Guarded).
-func (e *Engine) setGuarded(v bool) {
-	e.mu.Lock()
-	changed := e.status.Guarded != v
-	e.status.Guarded = v
-	e.mu.Unlock()
-	if changed {
-		e.publishStatus()
-	}
+// wayNews is what the stages of chain c of session s tell of their ways
+// (transport.Env.Ways). A way that held is one that carried more than its
+// first bytes too: one that only said its own small words for a minute
+// tells nothing of what it would carry.
+func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
+	return func(n transport.WayNews) { e.newsOf(s, e.netNow(), c, n) }
 }
 
-// wayNews is what the stages of chain c of session s tell of their ways
-// (transport.Env.Ways).
-func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
-	return func(n transport.WayNews) {
-		now := time.Now()
-		e.noteWay(e.netNow(), c, n, now)
-		e.noteLostCarried(e.netNow(), s.held().Chains, c, n, now)
-		r, ok := e.steady.news(e.netNow(), c, n, now)
-		if !ok {
-			return
-		}
-		e.saidRested(r)
-		select {
-		case s.waysPoke <- struct{}{}:
-		default:
-		}
+// newsOf takes the news n of a way of chain c on network.
+func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.WayNews) {
+	now := time.Now()
+	e.fateOf(s, network, c, n)
+	if n.Left || n.Held && n.Received < transport.ProofSize {
+		return
 	}
+	e.noteWay(network, c, n, now)
+	e.noteLostCarried(network, s.held().Chains, c, n, now)
+	r, ok := e.steady.news(network, c, n, now)
+	if !ok {
+		return
+	}
+	e.saidRested(r)
+	s.pokeWays()
+}
+
+// wayStopped counts own, a way of chain c on network, as one the network
+// stopped: nothing came on it, or only its own small words, while another
+// connection answered what it did not; and has the server told so.
+func (e *Engine) wayStopped(s *session, network string, c config.Chain, own transport.OwnWay) {
+	e.newsOf(s, network, c, transport.WayNews{
+		Lost: true, Counted: true, Choked: true, Err: errChoked,
+		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count,
+	})
 }
 
 // saidRested logs that a kind of way came to rest at an address.

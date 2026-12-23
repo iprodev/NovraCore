@@ -81,28 +81,25 @@ func TestWays(t *testing.T) {
 	}
 }
 
-// Asked for bytes, a server sends FillSize where it allows it, says "not
-// allowed" where it does not, and "command not supported" where it has no
-// say.
-func TestFill(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		fill func(context.Context) bool
-		want int64
-		code transport.DialCode
-	}{
-		{"allowed", func(context.Context) bool { return true }, FillSize, transport.DialOK},
-		{"not now", func(context.Context) bool { return false }, 0, transport.DialNotAllowed},
-		{"no say", nil, 0, transport.DialCommandNotSupported},
-	} {
-		a, b := net.Pipe()
-		s := &Server{Fill: tc.fill}
-		go func() { s.Handle(context.Background(), b); b.Close() }()
-		a.SetDeadline(time.Now().Add(5 * time.Second))
-		got, err := AskFill(a)
-		a.Close()
-		if got != tc.want || transport.CodeOf(err) != tc.code {
-			t.Errorf("%s: %d came, %v", tc.name, got, err)
-		}
+// A report comes as it was sent, but for what makes no sense in it.
+func TestAReportOfWhatBecameOfTheWays(t *testing.T) {
+	var got Report
+	a, b := net.Pipe()
+	s := &Server{Report: func(_ context.Context, r Report) bool { got = r; return true }}
+	go func() { s.Handle(context.Background(), b); b.Close() }()
+	a.SetDeadline(time.Now().Add(5 * time.Second))
+	choked := Try{Way: "tls", Port: 443, OK: true, MS: 240, Fate: FateChoked, LivedMS: 900, Packets: []int{9, 10}, KB: []int{2, 13}}
+	err := SendReport(a, Report{Engine: "v0.78.0", Tries: []Try{
+		choked,
+		{Way: "quic", OK: true, Fate: "splendid", LivedMS: -4, Packets: []int{1}, KB: []int{-1, 4}},
+		{Way: "ssh", Why: "timeout", Fate: FateHealthy},
+	}})
+	a.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Try{choked, {Way: "quic", OK: true}, {Way: "ssh", Why: "timeout"}}
+	if !reflect.DeepEqual(got.Tries, want) {
+		t.Errorf("came as %+v", got.Tries)
 	}
 }

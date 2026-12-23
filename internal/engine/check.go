@@ -11,13 +11,12 @@ import (
 
 // While connected and calm, the engine tries another way or two now and
 // then, each for a moment (built on its own, with a session of its own,
-// and closed: a few kilobytes): what it knows of the ways here then is
+// and closed: some eighty kilobytes): what it knows of the ways here then is
 // fresh when the one in use is lost, rather than what was so this morning.
 // The ways it knows least of lately go first. Not while the device saves
 // its battery or data (SetSaving), not where ways keep being lost, nor
 // soon after the line stalled, not while a way over DNS is in use (the
-// faster look does that), and never with ways.check "off". Each is a new
-// connection to the server, under the cap (limit.go).
+// faster look does that), and never with ways.check "off".
 var (
 	checkFirst = 5 * time.Minute                                      // connected this long, the first check
 	checkEvery = [2]time.Duration{20 * time.Minute, 30 * time.Minute} // between two, at random
@@ -52,7 +51,7 @@ func (e *Engine) keepChecking(s *session) {
 }
 
 // checkOthers tries up to checkMost of the profile's other ways once, and
-// notes how each did (fresh.go). It returns how many it tried.
+// notes how each did (fresh.go), and has the server told (told.go). It returns how many it tried.
 func (e *Engine) checkOthers(s *session) int {
 	look := make(chan lookReply, 1)
 	if err := e.send(s.ctx, command{look: look}); err != nil {
@@ -106,17 +105,16 @@ func (e *Engine) checkOthers(s *session) int {
 			}
 		}
 		c := at.profile.Chains[i]
-		took, err := e.measureWay(s.ctx, c)
+		did := e.measureWay(s.ctx, s, c)
 		if s.ctx.Err() != nil {
 			return k
 		}
-		if err != nil {
-			e.noteRace(network, at.profile.Chains, -1, []failureOf{{i, err}}, time.Now())
-			e.log.Info("another way was checked: it did not connect", "chain", c.Stages(), "err", err)
+		e.checked(s, network, at.profile.Chains, i, did)
+		if did.err != nil {
+			e.log.Info("another way was checked: it does not carry", append([]any{"chain", c.Stages(), "after", did.took.Round(time.Millisecond).String(), "err", did.err}, did.proof.attrs()...)...)
 			continue
 		}
-		e.note(network, c, connectedOnce, time.Now())
-		e.log.Info("another way was checked: it connects", "chain", c.Stages(), "took", took.Round(time.Millisecond).String())
+		e.log.Info("another way was checked: it connects", append([]any{"chain", c.Stages(), "took", did.took.Round(time.Millisecond).String(), "carries", did.proof.said()}, did.proof.attrs()...)...)
 	}
 	return len(ways)
 }

@@ -44,6 +44,12 @@ func (r *recorder) Stream(flow Flow, accept func() (net.Conn, error), refuse fun
 	io.Copy(conn, conn)
 }
 
+func (r *recorder) Refuses(flow Flow) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refused[flow.Dst]
+}
+
 func (r *recorder) Datagrams(flow Flow, conn net.Conn) {
 	r.mu.Lock()
 	r.flows = append(r.flows, flow)
@@ -166,7 +172,77 @@ func (e *ends) Stream(_ Flow, accept func() (net.Conn, error), _ func()) {
 	e.heard <- string(rest)
 }
 
+func (e *ends) Refuses(Flow) bool { return false }
+
 func (e *ends) Datagrams(Flow, net.Conn) {}
+
+// Datagrams the handler refuses are answered as a host where nobody listens
+// answers, with ICMP's port unreachable from the address they were sent to:
+// the application hears of it at once, over IPv4 and IPv6, and they are
+// handed to nobody.
+func TestGatewayRefusesDatagrams(t *testing.T) {
+	const mtu = 1400
+	v4, v6 := netip.MustParseAddrPort("192.0.2.36:443"), netip.MustParseAddrPort("[2001:db8::36]:443")
+	handler := &recorder{refused: map[netip.AddrPort]bool{v4: true, v6: true}}
+	host, err := New([]netip.Addr{netip.MustParseAddr("10.9.0.2"), netip.MustParseAddr("fd00:9::2")}, nil, mtu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	gateway, err := NewGateway(mtu, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	answers := make(chan []byte, 8)
+	go func() {
+		for buf := make([]byte, mtu); ; {
+			n, err := gateway.ReadPacket(buf)
+			if err != nil {
+				return
+			}
+			answers <- bytes.Clone(buf[:n])
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, dst := range []netip.AddrPort{v4, v6} {
+		conn, err := host.DialContext(ctx, "udp", dst.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.Write([]byte("hello"))
+		buf := make([]byte, mtu)
+		n, err := host.ReadPacket(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gateway.WritePacket(buf[:n])
+		select {
+		case p := <-answers:
+			var from netip.Addr
+			var icmp []byte
+			if dst.Addr().Is4() {
+				from, icmp = netip.AddrFrom4([4]byte(p[12:16])), p[20:]
+			} else {
+				from, icmp = netip.AddrFrom16([16]byte(p[8:24])), p[40:]
+			}
+			want := [2]byte{3, 3}
+			if dst.Addr().Is6() {
+				want = [2]byte{1, 4}
+			}
+			if from != dst.Addr() || [2]byte(icmp) != want {
+				t.Errorf("%s: answered from %s with ICMP %v", dst, from, icmp[:2])
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s: no answer", dst)
+		}
+	}
+	if len(handler.flows) != 0 {
+		t.Errorf("flows handed on: %v", handler.flows)
+	}
+}
 
 // A gateway answers for every destination: what an application sends to
 // any address comes to the handler, with where it was going.

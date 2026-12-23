@@ -67,8 +67,10 @@ type live struct {
 	cut     chan struct{}
 	once    sync.Once
 	account *account
-	// reports is how many reports its client has sent.
-	reports int
+	// reports is how many reports its client has sent, less those there
+	// has been time for since (reporter), and reported when it last asked.
+	reports  float64
+	reported time.Time
 
 	// device names the client's device: the name it gave, else where
 	// it came from.
@@ -482,11 +484,15 @@ func (b *book) accountOf(p *session.Pass) (relay.Account, bool) {
 	return acc, true
 }
 
-// reportsPerSession is how many reports one session's client may send.
-const reportsPerSession = 3
+// A session's client may send reportsAtOnce reports, and one more every
+// reportsEvery from then: what it tries while connected it tells too.
+const (
+	reportsAtOnce = 3
+	reportsEvery  = 4 * time.Minute
+)
 
 // reporter returns who sent a report in a session, and the address it
-// came from; false for a session that has sent its reports already.
+// came from; false for a session that has sent as many as it may.
 func (b *book) reporter(p *session.Pass) (user string, from netip.Addr, ok bool) {
 	l, isLive := p.Value.(*live)
 	if !isLive {
@@ -494,7 +500,10 @@ func (b *book) reporter(p *session.Pass) (user string, from netip.Addr, ok bool)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.reports >= reportsPerSession {
+	now := b.now()
+	l.reports = max(0, l.reports-now.Sub(l.reported).Seconds()/reportsEvery.Seconds())
+	l.reported = now
+	if l.reports > reportsAtOnce-1 {
 		return "", netip.Addr{}, false
 	}
 	l.reports++

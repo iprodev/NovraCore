@@ -17,6 +17,7 @@ import (
 	"github.com/xtaci/smux"
 
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // Every way to a Novra server carries the same session: the Noise
@@ -57,7 +58,7 @@ func parseKeys(server, user string) (keys, error) {
 // without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad, deviceName())
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad|noise.Fill, deviceName())
 		if agreed&noise.Ways == 0 {
 			agreed = 0
 		}
@@ -106,6 +107,9 @@ type leg struct {
 	resume bool // the server keeps sessions that can move
 	leaves bool // and lets their ways go when asked (noise.Leave)
 	pads   bool // and takes pad frames (noise.Pad)
+	fills  bool // and fills a way when asked (noise.Fill)
+	// meter counts the packets of the leg's connections.
+	meter *wire.Meter
 	// outgrown, if set, is closed once the link below has no room any
 	// more for the packets the server sends on it (transport.Outgrower).
 	outgrown <-chan struct{}
@@ -116,6 +120,7 @@ func (l *leg) agreedOn(agreed noise.Features) *leg {
 	l.resume = agreed&noise.Ways != 0
 	l.leaves = l.resume && agreed&noise.Leave != 0
 	l.pads = l.resume && agreed&noise.Pad != 0
+	l.fills = l.resume && agreed&noise.Fill != 0
 	return l
 }
 
@@ -304,6 +309,7 @@ type Secured struct {
 	resume bool // the session can move
 	leaves bool // and its ways be let go (noise.Leave)
 	pads   bool // and its ways take pad frames (noise.Pad)
+	fills  bool // and are filled when asked (noise.Fill)
 	way    Way
 	done   sync.Once
 }
@@ -358,7 +364,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		if serverLeaves {
 			offer |= noise.Leave
 		}
-		offer |= noise.Pad
+		offer |= noise.Pad | noise.Fill
 	}
 	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
@@ -369,7 +375,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 	}
 	conn.Cork(corkFor)
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, way: way}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, way: way}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

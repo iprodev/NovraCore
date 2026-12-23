@@ -185,7 +185,7 @@ func (s *Reality) handshake(ctx context.Context, raw net.Conn) (net.Conn, error)
 		return nil
 	}
 	cfg := &utls.Config{ServerName: s.name, InsecureSkipVerify: true, VerifyPeerCertificate: verify}
-	conn, err := carrier.BrowserConn(stream, cfg, s.fingerprint, nil)
+	conn, err := carrier.BrowserConn(phase.Answering(ctx, stream), cfg, s.fingerprint, nil)
 	if err != nil {
 		return nil, err
 	}

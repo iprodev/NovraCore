@@ -154,6 +154,7 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	places.ech = len(ech) > 0
 	s := &CDN{
 		below:    dialer,
 		places:   places,

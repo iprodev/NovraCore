@@ -28,11 +28,6 @@
 //   - CmdHints (6): no connection, but how the server's ways did for the
 //     clients that told it, by network (Hints), as JSON with its length in
 //     front; the address is not used.
-//   - CmdFill (7): no connection: the server sends FillSize bytes after
-//     its reply, all zero, and closes: for the client to learn whether a
-//     way carries more than a censor lets the first bytes of a connection
-//     through; the address is not used. Only a known user is answered so,
-//     a few times an hour (Server.Fill); others, "not allowed".
 //   - CmdWays (8): no connection, but the user's link as the server makes
 //     it now, with its length in front, or a length of 0 where the ways
 //     are those the client has: it sends their tag (config.WaysTag), its
@@ -77,12 +72,8 @@ const (
 	CmdReport = 5
 	// CmdHints asks how the server's ways did, by network.
 	CmdHints = 6
-	// CmdFill asks for FillSize bytes, to see them come.
-	CmdFill = 7
 	// CmdWays asks for the user's link, as the server's ways are now.
 	CmdWays = 8
-	// FillSize is what CmdFill is answered with.
-	FillSize = 64 << 10
 
 	defaultDialTimeout    = 15 * time.Second
 	requestTimeout        = 30 * time.Second
@@ -136,7 +127,7 @@ func ReadReply(r io.Reader) error {
 		return fmt.Errorf("%w: %d", ErrVersion, b[0])
 	}
 	if code := transport.DialCode(b[1]); code != transport.DialOK {
-		return &transport.DialError{Code: code}
+		return &transport.DialError{Code: code, Told: true}
 	}
 	return nil
 }
@@ -229,33 +220,6 @@ func AskAccount(stream io.ReadWriter) (Account, error) {
 	return a, nil
 }
 
-// AskFill runs the client side of CmdFill on a fresh stream, and returns
-// how many of the FillSize bytes came before the stream ended or failed.
-// A server that does not answer it says "command not supported"; one that
-// does not now, "not allowed" (*transport.DialError).
-func AskFill(stream io.ReadWriter) (int64, error) {
-	if err := WriteRequest(stream, CmdFill, noAddress); err != nil {
-		return 0, err
-	}
-	if err := ReadReply(stream); err != nil {
-		return 0, err
-	}
-	return io.Copy(io.Discard, io.LimitReader(stream, FillSize))
-}
-
-// writeFill answers CmdFill: n bytes, all zero.
-func writeFill(w io.Writer, n int) error {
-	buf := make([]byte, min(n, 16<<10))
-	for n > 0 {
-		k, err := w.Write(buf[:min(n, len(buf))])
-		if err != nil {
-			return err
-		}
-		n -= k
-	}
-	return nil
-}
-
 func writeAccount(w io.Writer, a Account) error {
 	b, err := json.Marshal(a)
 	if err != nil {
@@ -294,22 +258,42 @@ type Try struct {
 	Form string `json:"form,omitempty"`
 	// Port is the port it was reached on.
 	Port int `json:"port,omitempty"`
-	// OK says it connected and carried, in MS milliseconds.
+	// OK says it connected, in MS milliseconds.
 	OK bool `json:"ok,omitempty"`
 	MS int  `json:"ms,omitempty"`
+	// Fate is what became of one that connected: FateHealthy, FateChoked,
+	// or "" where that is not known, as of one let go at once. LivedMS is
+	// how long it lived, a choked one until something last came on it, a
+	// healthy one until this was told; Packets and KB, what went and came
+	// on that one connection, [up, down], where the client can tell.
+	Fate    string `json:"fate,omitempty"`
+	LivedMS int    `json:"lived_ms,omitempty"`
+	Packets []int  `json:"packets,omitempty"`
+	KB      []int  `json:"kb,omitempty"`
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
-	// "tls", "dns", "no_traffic", "account", "ech_rejected" or "other".
+	// "tls", "dns", "no_traffic", "account", "ech_rejected", "given_up"
+	// (the user called connecting off, having waited) or "other".
 	Why string `json:"why,omitempty"`
 	// Phases are the steps of connecting it got through, each by when it
 	// was done, in milliseconds from the start (phase.Name, phase.Connect,
-	// phase.Handshake, phase.Up): where the time went, or where a way
+	// phase.Answer, phase.Handshake, phase.Up): where the time went, or where a way
 	// that did not connect stopped. Clients from 0.66 on.
 	Phases map[string]int `json:"phases,omitempty"`
 }
 
+// What became of a way that connected (Try.Fate).
+const (
+	// FateHealthy: 64 KiB or more came over its one connection, and it
+	// answered when that was told, a minute on, or when it was let go.
+	FateHealthy = "healthy"
+	// FateChoked: nothing more came on it, though another connection
+	// answered: the network stopped it.
+	FateChoked = "choked"
+)
+
 // maxReport bounds a report's JSON, and maxTries its tries.
 const (
-	maxReport = 8192
+	maxReport = 16 << 10
 	maxTries  = 32
 )
 
@@ -355,7 +339,23 @@ func readReport(r io.Reader) (Report, error) {
 	if len(rep.Tries) > maxTries {
 		rep.Tries = rep.Tries[:maxTries]
 	}
+	for i := range rep.Tries {
+		// What a client says is kept and shown: only what makes sense.
+		t := &rep.Tries[i]
+		if t.Fate != FateHealthy && t.Fate != FateChoked || !t.OK {
+			t.Fate = ""
+		}
+		t.LivedMS, t.Packets, t.KB = max(t.LivedMS, 0), both(t.Packets), both(t.KB)
+	}
 	return rep, nil
+}
+
+// both is v where it is two counts, up and down.
+func both(v []int) []int {
+	if len(v) != 2 || v[0] < 0 || v[1] < 0 {
+		return nil
+	}
+	return v
 }
 
 // Hints are how a server's ways did for the clients that told it (their
@@ -525,13 +525,11 @@ type Server struct {
 	// is; false when there is none to tell (a client without a key).
 	// Unset, account requests are answered "command not supported".
 	Account func(ctx context.Context) (Account, bool)
-	// Fill, if set, says whether the stream's user may be sent FillSize
-	// bytes now (CmdFill): a known user, a few times an hour. Unset, fill
-	// requests are answered "command not supported".
-	Fill func(ctx context.Context) bool
-	// Report, if set, is told each report a client sends; unset, they
-	// are answered "command not supported".
-	Report func(ctx context.Context, r Report)
+	// Report, if set, is told each report a client sends, and says
+	// whether it took it: one it did not (too many through one session)
+	// is answered "not allowed", and the client keeps it for later.
+	// Unset, they are answered "command not supported".
+	Report func(ctx context.Context, r Report) bool
 	// Hints, if set, returns how the server's ways did by network, for
 	// the client whose stream it is; unset, hints are answered "command
 	// not supported".
@@ -644,21 +642,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 			log.Debug("a report could not be read", "err", err)
 			return
 		}
-		s.Report(ctx, rep)
-		WriteReply(stream, transport.DialOK)
-		return
-	}
-	if command == CmdFill {
-		switch {
-		case s.Fill == nil:
-			WriteReply(stream, transport.DialCommandNotSupported)
-		case !s.Fill(ctx):
+		if !s.Report(ctx, rep) {
 			WriteReply(stream, transport.DialNotAllowed)
-		default:
-			if err := WriteReply(stream, transport.DialOK); err == nil {
-				writeFill(stream, FillSize)
-			}
+			return
 		}
+		WriteReply(stream, transport.DialOK)
 		return
 	}
 	if command == CmdWays {

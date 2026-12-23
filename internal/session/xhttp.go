@@ -34,6 +34,7 @@ import (
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // XHTTPName is the name of the session over plain HTTP requests in
@@ -253,6 +254,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		// The device's web stack goes over TCP where UDP does not get
 		// through.
 		s.places.udp = opts.HTTP3 && !s.usesWeb()
+		s.places.ech, s.places.web = len(tlsOpts.ECH) > 0, s.usesWeb()
 	default:
 		s.sni = opts.Name
 		if _, isIP := server.IP(); s.sni == "" && !isIP {
@@ -376,7 +378,7 @@ func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls
 		}
 		// QUIC needs an address for its peer; the socket has only the one.
 		peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
-		tr := &quic.Transport{Conn: peerFixed{pc, peer}}
+		tr := &quic.Transport{Conn: wire.Datagrams(ctx, peerFixed{pc, peer})}
 		conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
 		if err == nil {
 			return h3Connection{conn, []io.Closer{tr, pc}}, nil

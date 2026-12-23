@@ -28,7 +28,10 @@ type world struct {
 	streams []string // "dst name"
 	packets []string
 	refused map[string]bool
+	nowhere map[string]bool // datagrams to it go nowhere
 }
+
+func (w *world) RefusesPacket(dst transport.Address) bool { return w.nowhere[dst.String()] }
 
 func (w *world) Sniffs() bool { return w.names }
 
@@ -514,6 +517,21 @@ func TestTheDevicesOwnAddresses(t *testing.T) {
 		t.Errorf("the resolver: %q %v", got[:n], err)
 	}
 	conn.Close()
+	// Datagrams to them, and to where the dialer says they go nowhere, are
+	// not asked of the tunnel either.
+	w.nowhere = map[string]bool{"192.0.2.36:443": true}
+	for _, dst := range []string{"198.18.110.2:853", "192.0.2.36:443"} {
+		conn, err := apps.DialContext(ctx, "udp", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Write([]byte("hello"))
+		conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if n, err := conn.Read(got); err == nil {
+			t.Errorf("%s: %d bytes came back", dst, n)
+		}
+		conn.Close()
+	}
 	if streams, flows := w.asked(); len(streams)+len(flows) != 0 {
 		t.Errorf("asked of the tunnel: %q %q", streams, flows)
 	}

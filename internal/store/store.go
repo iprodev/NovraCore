@@ -464,6 +464,9 @@ type memory struct {
 	// Fresh is what the ways did lately, by network, as the engine keeps
 	// it (engine.FreshMemory).
 	Fresh json.RawMessage `json:"fresh,omitempty"`
+	// Kept is what else the engine keeps between runs, by names of its
+	// own (engine.KeptMemory).
+	Kept map[string]json.RawMessage `json:"kept,omitempty"`
 }
 
 type namesMemory struct {
@@ -880,6 +883,28 @@ func (s *Store) RecallFresh() json.RawMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readMemory().Fresh
+}
+
+// Keep keeps raw under name, a name of the engine's.
+func (s *Store) Keep(name string, raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.readMemory()
+	if bytes.Equal(m.Kept[name], raw) {
+		return nil
+	}
+	if m.Kept == nil {
+		m.Kept = map[string]json.RawMessage{}
+	}
+	m.Kept[name] = raw
+	return s.writeMemory(m)
+}
+
+// Kept returns what is kept under name, nil if nothing is.
+func (s *Store) Kept(name string) json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readMemory().Kept[name]
 }
 
 // oldest returns the key of m whose time is earliest, never keep.

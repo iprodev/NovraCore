@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // A session that can move (noise.Ways agreed in the handshake) does not
@@ -49,6 +50,13 @@ import (
 // What either sent on it has then arrived, and is known to have. A client
 // renews its ways so: a new connection takes the session up, and the old
 // one is let go.
+//
+// Some networks let the first packets of each connection through and then
+// stop carrying it, without a word. The client finds such a way out by what
+// was asked on it and got no answer (chokeAfter), makes another connection
+// beside it, and says in its hello that it comes in place of the one the
+// session was on; and it has a way it has just made filled by the server
+// (FILL), to see that more than the first packets come through (noise.Fill).
 const (
 	frameData    = 1 // 8 bytes: where in the session; then its bytes
 	frameAck     = 2 // 8 bytes read; 8 bytes received in order
@@ -59,12 +67,17 @@ const (
 	frameWelcome = 7 // the server's answer: welcomeSize bytes
 	frameLeave   = 8 // the way is let go: an ack's 16 bytes (noise.Leave)
 	framePad     = 9 // nothing: bytes to be thrown away (noise.Pad)
+	// frameFill asks the far end to send so many bytes (four bytes, big
+	// endian) of pad frames on the way it comes on, once nothing else is to
+	// go (noise.Fill).
+	frameFill = 10
 )
 
 const (
 	helloVersion = 2
 	helloJoin    = 1 << 0 // carry the session the hello names
 	helloSplit   = 1 << 1 // the session's bytes go over all its ways
+	helloInstead = 1 << 2 // with helloJoin: in place of the way that carried them, which stopped (noise.Fill)
 
 	helloSize   = 1 + 1 + idSize + 8
 	welcomeSize = 1 + 8
@@ -78,6 +91,9 @@ const (
 	// writeBatch is the most a way's writer puts in one write.
 	writeBatch = 64 << 10
 	maxFrame   = 1<<16 - 1
+	// fillMost is how much a way is filled in all, however often it is
+	// asked: none of it is counted as the user's.
+	fillMost = transport.ProofSize
 )
 
 // durableConfig sets how a durable connection waits and keeps.
@@ -113,6 +129,14 @@ type durableConfig struct {
 	// another kind. A way that is slow but carries goes on, since what
 	// it carries is heard. 0: never.
 	quietDead time.Duration
+	// soonPing pings a way on which the session's bytes went, either way,
+	// and nothing has come for this long since, or for two round trips if
+	// longer: once after each such burst. What was asked may have been
+	// answered, and the answer not let through: only this end can tell.
+	// chokeAfter is how long nothing comes, from when an answer was due,
+	// before the way is taken for choked (wayOptions.onChoke), or four
+	// round trips if longer. 0: neither.
+	soonPing, chokeAfter time.Duration
 	// linger ends the session after that long without a way.
 	linger time.Duration
 	// A way is young for youngFor after it is made: one that does not
@@ -143,6 +167,7 @@ var (
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
 		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second, pingJitter: 0.4,
+		soonPing: 800 * time.Millisecond, chokeAfter: 2500 * time.Millisecond,
 	}
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
@@ -182,6 +207,12 @@ type WayLoss struct {
 	// (transport.WayNews.Counted): it went silent while another way of
 	// the session answered as it does, or it was broken.
 	Counted bool
+	// Count is what went and came on the way, on the wire; zero where that
+	// is not known.
+	Count wire.Count
+	// Told: the way was told of as one that held. Made is when it was made.
+	Told bool
+	Made time.Time
 }
 
 // attrs are what a log says of the loss: why the way was lost, how long it
@@ -219,6 +250,10 @@ func (d *durable) pingAfter(w *way, now time.Time) time.Duration {
 	every := d.cfg.pingEvery
 	if d.young(w, now) && d.cfg.youngPing > 0 {
 		every = min(d.cfg.youngPing, d.cfg.pingEvery)
+	}
+	if !w.stalled && !w.settled() {
+		// Whether it goes on answering is to be known.
+		every = min(every, settleFirst/2)
 	}
 	if w.spread > 0 {
 		every = time.Duration(float64(every) * w.spread)
@@ -331,6 +366,16 @@ type way struct {
 	read   chan struct{} // closed when its reader stops
 	once   sync.Once
 	onLost func(error)
+	// told: its stage said that it held (transport.WayNews.Told).
+	told atomic.Bool
+	// onChoke is wayOptions'; chokeSaid, that it was called and nothing has
+	// come on the way since. dataAt is when a frame of the session's bytes
+	// last went on the way, either way; owedAt, since when the answer to the
+	// ping under way is due: the ping's time, or that of what it was sent
+	// after.
+	onChoke        func(*way)
+	chokeSaid      bool
+	dataAt, owedAt time.Time
 	// last is a way over DNS: it answers soon, its queries being small,
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
@@ -367,9 +412,24 @@ type way struct {
 	// many of the way's first writes are still to be padded.
 	pads     bool
 	padFirst int
+	// fills, meter: wayOptions'. ask is what is still to be asked for, of
+	// askedFor in all; fillLeft, how much of what the far end asked
+	// for is still to go, and filled, how much went or is to.
+	fills    bool
+	meter    *wire.Meter
+	ask      uint32
+	askedFor uint64
+	fillLeft int
+	filled   int
 	progress time.Time // when what it carried last arrived, or it began to carry
 	arrived  time.Time // when what it carried last arrived
 	stalled  bool
+	// stalls is how often in a row it was passed over, each time before it
+	// had answered for stallForgotten; upSince, when it answered again last;
+	// sample, its last round trip.
+	stalls  int
+	upSince time.Time
+	sample  time.Duration
 	// pingNow: another way of the session went silent, and this one owed
 	// nothing: it is pinged at once, so that its answer, or its silence,
 	// tells a way that is stopped from a line that stalls (askOthers).
@@ -398,6 +458,31 @@ func (w *way) base() time.Duration {
 		return w.minRTT
 	}
 	return w.rtt
+}
+
+// How long a way that was passed over must have answered again before the
+// session's bytes go back to it from one that carries them: settleFirst, and
+// twice as long for each time more in a row, to stallForgotten; answering
+// for that long, it is as good as new. A way that stops for a few seconds
+// again and again answers soon in between, and would take the bytes back
+// each time only to hold them up.
+const (
+	settleFirst    = 5 * time.Second
+	stallForgotten = time.Minute
+)
+
+// settled reports whether the way, if it was passed over, has answered for
+// long enough since. Off a way over DNS, which carries little, one that
+// stopped once is taken back at once (reconsider).
+func (w *way) settled() bool {
+	return w.stalls == 0 || !w.stalled && w.heard.Sub(w.upSince) >= min(settleFirst<<min(w.stalls-1, 4), stallForgotten)
+}
+
+// takes is how long the way takes for a round trip now: what it takes to
+// carry the bytes of another. Its shortest of late (base) is what it took
+// before it slowed down.
+func (w *way) takes() time.Duration {
+	return max(w.rtt, w.sample)
 }
 
 // minRTTWindow is how long the shortest round trip of a way stands: a way
@@ -611,9 +696,20 @@ func (d *durable) closeWith(err error, bye bool) {
 // (noise.Leave).
 type wayOptions struct {
 	onLost func(error)
-	last   bool
-	leaves bool
-	pads   bool
+	// onChoke, if set, is called each time the way goes silent while an
+	// answer is due on it (durableConfig.chokeAfter).
+	onChoke func(*way)
+	last    bool
+	leaves  bool
+	pads    bool
+	// fills: the ends agreed on noise.Fill. ask is how many bytes the way
+	// is to be filled with, asked with its first frames (Proof); instead,
+	// that it comes in place of the one that carried the session.
+	fills   bool
+	ask     uint32
+	instead bool
+	// meter counts the packets of the way's connections.
+	meter *wire.Meter
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -645,9 +741,12 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, last: last, leaves: o.leaves, pads: o.pads, name: o.name, from: o.from, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, name: o.name, from: o.from, began: now, heard: now, progress: now}
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
+	}
+	if w.fills && w.pads && !w.last {
+		w.ask = o.ask
 	}
 	// Split between its ways, the session needs each way's round trip
 	// from the start, to share its bytes between them by it.
@@ -677,6 +776,12 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		}
 	}
 	d.ways = append(d.ways, w)
+	if o.instead && d.primary != nil {
+		// Nothing came on it any more at the end that says so: the other
+		// may not know.
+		d.passOver(d.primary)
+		d.primary = w
+	}
 	if d.primary == nil || d.primary.last && (!last || d.primary.stalled) {
 		// A way that is not over DNS takes the session's bytes from
 		// one that is as soon as it comes: it was just made, and so it
@@ -746,7 +851,11 @@ func (d *durable) retire(w *way) {
 // passOver has the session's other ways carry its bytes, what w had under
 // way too, until w answers again. Under mu.
 func (d *durable) passOver(w *way) {
+	if w.stalls > 0 && w.heard.Sub(w.upSince) >= stallForgotten {
+		w.stalls = 0
+	}
 	w.stalled = true
+	w.stalls++
 	d.addResend(w.inflight)
 	w.inflight, w.inflightLen = nil, 0
 	if d.primary == w {
@@ -814,7 +923,56 @@ func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
 			}
 		}
 	}
+	if w.onChoke != nil && !w.chokeSaid && now.Sub(since) >= d.chokeAfter(w) {
+		w.chokeSaid = true
+		go w.onChoke(w)
+	}
 	return now.Sub(w.heard) >= d.cfg.deadAfter
+}
+
+// dueSince is since when a word is due on w, the session's bytes having
+// gone on it since it was last pinged: when the last of them went, or
+// something last came; zero while none is. Under mu.
+func (d *durable) dueSince(w *way) time.Time {
+	if d.cfg.soonPing <= 0 || w.last || !w.dataAt.After(w.lastPing) {
+		return time.Time{}
+	}
+	if w.heard.After(w.dataAt) {
+		return w.heard
+	}
+	return w.dataAt
+}
+
+// soonAfter is how long nothing comes on w, after bytes of the session's,
+// before it is pinged.
+func (d *durable) soonAfter(w *way) time.Duration {
+	soon := d.cfg.soonPing
+	if w.spread > 0 {
+		soon = time.Duration(float64(soon) * w.spread)
+	}
+	return max(soon, 2*w.rtt)
+}
+
+// chokeAfter is how long an answer is due on w before it is taken for
+// choked.
+func (d *durable) chokeAfter(w *way) time.Duration {
+	return max(d.cfg.chokeAfter, 4*w.rtt)
+}
+
+// choked reports whether w is to be said to be choked now: an answer is due
+// on it, for longer than one takes, and nothing has come since. Under mu.
+func (d *durable) choked(w *way, now time.Time) bool {
+	return w.onChoke != nil && d.cfg.chokeAfter > 0 && !w.chokeSaid && !w.leaving && !w.pingAt.IsZero() &&
+		now.Sub(w.owedSince()) >= d.chokeAfter(w)
+}
+
+// owedSince is since when the answer under way is owed and nothing has come:
+// since it was due, or since something else last came.
+func (w *way) owedSince() time.Time {
+	if w.heard.After(w.owedAt) {
+		return w.heard
+	}
+	return w.owedAt
 }
 
 // stopCarrying marks w as being let go: the session's bytes go on the
@@ -882,6 +1040,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 	closed := d.closed
 	left := len(d.ways)
 	d.mu.Unlock()
+	count, _ := w.meter.Count() // before it is closed
 	w.end()
 	if closed {
 		return
@@ -892,7 +1051,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		if errors.Is(err, errSilent) {
 			lived = max(lived-quiet, 0)
 		}
-		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted}
+		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began}
 		if w.onLost != nil {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
@@ -916,7 +1075,8 @@ func (w *way) said(attrs ...any) []any {
 }
 
 // best is the way to carry the session's bytes in standby: of those that
-// answer, one not over DNS, and of those the quickest. Under mu.
+// answer, one not over DNS, of those one that did not stop lately
+// (settled), and of those the quickest. Under mu.
 func (d *durable) best() *way {
 	var b *way
 	for _, w := range d.ways {
@@ -932,6 +1092,10 @@ func (d *durable) best() *way {
 			if b.last {
 				b = w
 			}
+		case b.settled() != w.settled():
+			if w.settled() {
+				b = w
+			}
 		case w.base() > 0 && (b.base() == 0 || w.base() < b.base()):
 			b = w
 		}
@@ -942,8 +1106,10 @@ func (d *durable) best() *way {
 // reconsider moves the session's bytes off a way over DNS to any other
 // that answers; and off any other way to one that takes much less time
 // (muchSooner) than it does, one that came, or came back, since it took
-// over, but never to a way over DNS. Ways alike stay as they are. Under
-// mu.
+// over, but never to a way over DNS. Not to one that stopped lately, until
+// it has answered for a while (settled), nor off DNS to one that stopped
+// again and again; and by how long that takes now, not how long it took
+// once. Ways alike stay as they are. Under mu.
 func (d *durable) reconsider() {
 	p := d.primary
 	if p == nil {
@@ -952,7 +1118,7 @@ func (d *durable) reconsider() {
 	if p.last {
 		var to *way
 		for _, w := range d.ways {
-			if w.last || w.stalled || w.gone || w.leaving {
+			if w.last || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() {
 				continue
 			}
 			if to == nil || w.base() > 0 && (to.base() == 0 || w.base() < to.base()) {
@@ -971,16 +1137,16 @@ func (d *durable) reconsider() {
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.last || w.stalled || w.gone || w.leaving || !muchSooner(w.base(), p.base()) {
+		if w == p || w.last || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) {
 			continue
 		}
-		if to == nil || w.base() < to.base() {
+		if to == nil || w.takes() < to.takes() {
 			to = w
 		}
 	}
 	if to != nil {
 		d.primary = to
-		d.log.Debug("a way that answers much sooner carries the session", to.said("rtt", to.base(), "before", p.base(), "the way before", p.name)...)
+		d.log.Debug("a way that answers much sooner carries the session", to.said("rtt", to.takes(), "before", p.base(), "the way before", p.name)...)
 	}
 }
 
@@ -992,14 +1158,14 @@ func (d *durable) reconsider() {
 func (d *durable) slowBesides(w *way) bool {
 	b := w.base()
 	for _, o := range d.ways {
-		if o == w || o.stalled || o.gone || o.leaving {
+		if o == w || o.stalled || o.gone || o.leaving || !o.settled() && !(w.last && o.stalls < 2) {
 			continue
 		}
 		switch {
 		case w.last && !o.last:
 			return true
 		case o.last && !w.last:
-		case b > 0 && muchSooner(o.base(), b):
+		case b > 0 && muchSooner(o.takes(), b):
 			return true
 		}
 	}
@@ -1255,10 +1421,11 @@ func (d *durable) readLoop(w *way) {
 			d.mu.Unlock()
 			continue
 		}
-		w.heard = now
+		w.heard, w.chokeSaid = now, false
 		ok := true
 		switch typ {
 		case frameData:
+			w.dataAt = now
 			ok = len(p) > 8 && d.take(binary.BigEndian.Uint64(p), p[8:])
 		case frameAck:
 			ok = len(p) == 16 && d.ackFrom(binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), now)
@@ -1273,6 +1440,7 @@ func (d *durable) readLoop(w *way) {
 			}
 			if tok := binary.BigEndian.Uint64(p); !w.pingAt.IsZero() && tok == w.pingToken {
 				sample := now.Sub(w.pingAt)
+				w.sample = sample
 				if w.rtt == 0 {
 					w.rtt = sample
 				} else {
@@ -1285,7 +1453,9 @@ func (d *durable) readLoop(w *way) {
 				w.askedOthers = false
 				w.progress = now
 				if w.stalled {
-					w.stalled = false
+					// What it took before it stopped says nothing of now.
+					w.stalled, w.upSince = false, now
+					w.minRTT, w.minAt = sample, now
 					d.log.Debug("a way answers again", w.said("rtt", w.rtt)...)
 				}
 				d.reconsider()
@@ -1296,7 +1466,15 @@ func (d *durable) readLoop(w *way) {
 			d.peerEnd = true
 			d.cond.Broadcast()
 		case framePad:
-			ok = w.pads
+			if ok = w.pads; w.askedFor > 0 {
+				w.dataAt = now // the rest of what was asked for is due
+			}
+		case frameFill:
+			if ok = w.fills && len(p) == 4; ok && !w.gone {
+				n := int(min(binary.BigEndian.Uint32(p), uint32(fillMost-w.filled)))
+				w.fillLeft, w.filled = w.fillLeft+n, w.filled+n
+				w.kick()
+			}
 		case frameWelcome:
 			// A new session's answer, which comes before its bytes.
 			ok = len(p) == welcomeSize && p[0] == welcomeNew
@@ -1390,11 +1568,22 @@ func (d *durable) answeredEnough(w *way, now time.Time) bool {
 // silentFor is how long w has owed an answer to a ping and had no word:
 // 0 while it owes none. Under mu.
 func (w *way) silentFor(now time.Time) time.Duration {
-	if w.pingAt.IsZero() || w.heard.After(w.pingAt) {
+	if w.pingAt.IsZero() {
+		return 0
+	}
+	if w.heard.After(w.pingAt) {
+		if s := now.Sub(w.heard); s >= silentAfterWord {
+			return s
+		}
 		return 0
 	}
 	return now.Sub(w.pingAt)
 }
+
+// silentAfterWord is how long nothing comes on a way that owes an answer,
+// something else having come since it was asked, before it counts as silent:
+// a network that stops it may do so between the two.
+const silentAfterWord = 1500 * time.Millisecond
 
 // answersBesides reports whether, while w is silent, another way of the
 // session answers as ways do: one heard since w's ping went, and not late
@@ -1489,6 +1678,44 @@ func (d *durable) wayState(w *way) (made, heard time.Time, silent time.Duration,
 		return time.Time{}, time.Time{}, 0, 0, false
 	}
 	return w.began, w.heard, w.silentFor(time.Now()), w.got.Load(), true
+}
+
+// proof is what is known of whether w carries more than its first bytes
+// (transport.Prover).
+func (d *durable) proof(w *way) (transport.Proof, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if w == nil || !w.fills || w.last || w.askedFor == 0 && w.ask == 0 {
+		return transport.Proof{}, false
+	}
+	asked := max(w.askedFor, uint64(w.ask))
+	count, _ := w.meter.Count()
+	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.heard, RTT: w.rtt, Gone: w.gone, Count: count}, true
+}
+
+// isChoked reports whether w is silent though an answer is due on it, and
+// was told to be (wayOptions.onChoke).
+func (d *durable) isChoked(w *way) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !w.gone && w.chokeSaid
+}
+
+// heardSince reports whether a word has come on w after t.
+func (d *durable) heardSince(w *way, t time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return w.heard.After(t)
+}
+
+// state is how long w lived, until it was last heard, what its frames
+// carried, and came, and what went and came on the wire.
+func (d *durable) state(w *way) (lived time.Duration, carried, got uint64, count wire.Count) {
+	d.mu.Lock()
+	lived = max(w.heard.Sub(w.began), 0)
+	d.mu.Unlock()
+	count, _ = w.meter.Count()
+	return lived, w.carried.Load(), w.got.Load(), count
 }
 
 // holding reports whether w carries the session and answers: it is not
@@ -1586,6 +1813,11 @@ func (d *durable) writeLoop(w *way) {
 				ack(frameLeave, 0)
 				w.sayLeave = false
 			}
+			if w.ask > 0 {
+				frame = append(frame, frameFill, 0, 4)
+				frame = binary.BigEndian.AppendUint32(frame, w.ask)
+				w.askedFor, w.ask, w.dataAt = uint64(w.ask), 0, now
+			}
 			if w.pong {
 				ack(framePong, w.pongToken)
 				w.pong = false
@@ -1622,22 +1854,37 @@ func (d *durable) writeLoop(w *way) {
 					}
 					w.inflight = append(w.inflight, s)
 					w.inflightLen += n
+					w.dataAt = now
 					sent = n
 					d.letOn()
 				}
 			}
+			if sent == 0 && w.fillLeft > 0 && !w.leaving {
+				// Nothing of the session's is to go: some of what the way
+				// is to be filled with.
+				n := min(w.fillLeft, dataChunk)
+				w.fillLeft -= n
+				frame = append(frame, framePad, byte(n>>8), byte(n))
+				frame = append(frame, make([]byte, n)...)
+				sent = n
+			}
 			if !w.pingAt.IsZero() {
 				w.pingNow = false
 			}
+			due := d.dueSince(w)
 			if every := d.pingAfter(w, now); w.pingAt.IsZero() && (w.lastPing.IsZero() && !now.Before(w.firstPing) ||
 				(every > 0 && now.Sub(w.heard) >= every && now.Sub(w.lastPing) >= every) ||
-				(w.inflightLen > 0 && now.Sub(w.progress) >= d.probeAfter(w)) || w.pingNow) {
+				(w.inflightLen > 0 && now.Sub(w.progress) >= d.probeAfter(w)) ||
+				(!due.IsZero() && now.Sub(due) >= d.soonAfter(w)) || w.pingNow) {
+				if w.owedAt = now; !due.IsZero() {
+					w.owedAt = due
+				}
 				w.pingAt, w.lastPing, w.pingToken, w.pingNow = now, now, uint64(now.UnixNano()), false
 				d.spreadPing(w)
 				frame = append(frame, framePing, 0, 8)
 				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)
 			}
-			late := !w.pingAt.IsZero() && now.Sub(w.pingAt) >= d.stallAfter(w) && !w.heard.After(w.pingAt)
+			late := w.silentFor(now) >= d.stallAfter(w)
 			if late && !w.askedOthers {
 				// Late: are the others? Their answers tell.
 				w.askedOthers = true
@@ -1659,6 +1906,10 @@ func (d *durable) writeLoop(w *way) {
 			// stalling. As a stall ends, every way answers again within a
 			// moment of the first, or a few seconds where that is over DNS
 			// (answeredForDNS).
+			if d.choked(w, now) {
+				w.chokeSaid = true
+				go w.onChoke(w)
+			}
 			dead, counted := now.Sub(w.heard) >= d.cfg.deadAfter, false
 			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.pingAt) >= q && now.Sub(w.heard) >= q && d.answeredEnough(w, now) {
 				dead, counted = true, true
@@ -1729,6 +1980,12 @@ func (d *durable) nextWake(w *way) time.Duration {
 	if w.inflightLen > 0 && w.pingAt.IsZero() {
 		next = min(next, d.probeAfter(w)-now.Sub(w.progress))
 	}
+	if due := d.dueSince(w); !due.IsZero() && w.pingAt.IsZero() {
+		next = min(next, d.soonAfter(w)-now.Sub(due))
+	}
+	if w.onChoke != nil && !w.chokeSaid && !w.pingAt.IsZero() {
+		next = min(next, max(d.chokeAfter(w)-now.Sub(w.owedSince()), 0))
+	}
 	if !d.since.IsZero() && d.ackWay() == w {
 		next = min(next, d.cfg.ackDelay-now.Sub(d.since))
 	}
@@ -1768,6 +2025,7 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 type hello struct {
 	join     bool
 	split    bool
+	instead  bool
 	id       [idSize]byte
 	received uint64
 }
@@ -1780,6 +2038,9 @@ func writeHello(w io.Writer, h hello) error {
 	}
 	if h.split {
 		p[1] |= helloSplit
+	}
+	if h.instead {
+		p[1] |= helloInstead
 	}
 	copy(p[2:], h.id[:])
 	binary.BigEndian.PutUint64(p[2+idSize:], h.received)
@@ -1798,6 +2059,7 @@ func readHello(r io.Reader) (hello, error) {
 	var h hello
 	h.join = p[1]&helloJoin != 0
 	h.split = p[1]&helloSplit != 0
+	h.instead = p[1]&helloInstead != 0
 	copy(h.id[:], p[2:])
 	h.received = binary.BigEndian.Uint64(p[2+idSize:])
 	return h, nil

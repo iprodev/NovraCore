@@ -56,6 +56,9 @@ type Dialer interface {
 	// DialStream opens a stream to dst, of which seen says what was
 	// learned; it is empty where nothing was looked at.
 	DialStream(ctx context.Context, dst transport.Address, seen Seen) (net.Conn, error)
+	// RefusesPacket says whether datagrams to dst go nowhere, as is known
+	// without opening anything: the application is told so at once.
+	RefusesPacket(dst transport.Address) bool
 	// DialPacket opens a datagram socket towards dst.
 	DialPacket(ctx context.Context, dst transport.Address, seen Seen) (net.PacketConn, error)
 }
@@ -297,6 +300,16 @@ func (in *Ingress) dnsStream(conn net.Conn) {
 	}
 }
 
+// Refuses implements netstack.Handler: datagrams to the device's own
+// networks, and those the dialer knows to go nowhere, but for the names
+// asked of the resolver, wherever they were sent.
+func (in *Ingress) Refuses(flow netstack.Flow) bool {
+	if in.resolver != nil && flow.Dst.Port() == 53 {
+		return false
+	}
+	return own(flow.Dst.Addr()) || in.dial.RefusesPacket(transport.AddressFromAddrPort(flow.Dst))
+}
+
 // Datagrams implements netstack.Handler: the first datagram of a flow.
 func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 	defer conn.Close()
@@ -308,9 +321,6 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 
 	if in.resolver != nil && flow.Dst.Port() == 53 {
 		in.dnsFlow(conn)
-		return
-	}
-	if own(flow.Dst.Addr()) {
 		return
 	}
 	dst := transport.AddressFromAddrPort(flow.Dst)

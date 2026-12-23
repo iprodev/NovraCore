@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
+)
+
+// That a way connected does not say that it carries. Networks in Iran let
+// the first ten packets or so of each connection to some hosts through, and
+// some tens of kilobytes of each to a CDN, and then stop it without a word.
+// So a way that is made, to connect over, to be kept ready, or to be pinged,
+// checked or measured, is filled by the server with transport.ProofSize over
+// that one connection (transport.Prover), none of it counted as the user's:
+// healthy once all of it came; choked where the way goes silent before; and
+// not known where the server fills nothing, being of an older version, or
+// the line is so slow that it takes longer than provesMost. A way over DNS
+// is not filled: that alone would take it half a minute.
+type health string
+
+const (
+	healthUnknown health = ""
+	healthy       health = "healthy"
+	choked        health = "choked"
+)
+
+// How long nothing comes, an answer being due, for a way to be choked; and
+// the longest a proof is waited for: of a way checked while another is in
+// use, of one the user waits for while connecting, and of one the session is
+// to be moved to, now.
+var (
+	provesSilent = 2500 * time.Millisecond
+	provesMost   = 10 * time.Second
+	provesRace   = 5 * time.Second
+	provesMove   = 3 * time.Second
+	// settleMost is the longest a way that went silent is waited for to
+	// answer once another connection does: a line that stalled lets a new
+	// one through first, and what was under way on an old one some seconds
+	// later.
+	settleMost = 6 * time.Second
+)
+
+// errChoked is a way that came up, and through which nothing more came after
+// the first bytes.
+var errChoked = errors.New("the network stopped the connection after its first packets")
+
+// proof is how a way fared, and what went and came on it by then.
+type proof struct {
+	health health
+	asked  bool          // the way was filled
+	lived  time.Duration // from when it was made until it was last heard
+	heard  time.Time
+	count  wire.Count
+	came   uint64 // of what it was filled with
+}
+
+// counts reports whether the way counts as one that worked, having
+// connected: it carried what it was filled with, or was not filled.
+func (p proof) counts() bool { return p.health == healthy || p.health == healthUnknown && !p.asked }
+
+// said is what a log says of whether the way carries.
+func (p proof) said() string {
+	if p.health == healthUnknown {
+		return "not known"
+	}
+	return string(p.health)
+}
+
+func (p proof) attrs() []any {
+	if !p.asked {
+		return nil
+	}
+	out := []any{"filled KB", p.came >> 10}
+	if p.count != (wire.Count{}) {
+		out = append(out, "packets up", p.count.PacketsUp, "packets down", p.count.PacketsDown,
+			"KB up", (p.count.BytesUp+512)>>10, "KB down", (p.count.BytesDown+512)>>10)
+	}
+	return append(out, "lived", p.lived.Round(100*time.Millisecond).String())
+}
+
+// provesOf is how the filling of ch's way stands, ok false where it is not
+// filled.
+func provesOf(ch *chain.Chain) (transport.Proof, bool) {
+	if ch == nil {
+		return transport.Proof{}, false
+	}
+	for _, st := range ch.Stages() {
+		if p, ok := st.(transport.Prover); ok {
+			return p.Proof()
+		}
+	}
+	return transport.Proof{}, false
+}
+
+// carriedFill reports whether ch's own way carried as much as a way is
+// filled with, whatever it was.
+func carriedFill(ch *chain.Chain) bool {
+	own, ok := ownOf(ch)
+	return ok && own.Received >= transport.ProofSize
+}
+
+// prove waits for how the filling of ch's way goes, most at the longest.
+// Its stages are to make the way no more meanwhile (quiet): the bytes must
+// come over the one connection.
+func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
+	end := time.NewTimer(most)
+	defer end.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		p, ok := provesOf(ch)
+		if !ok {
+			return proof{}
+		}
+		out := proof{asked: true, lived: max(p.Heard.Sub(p.Made), 0), heard: p.Heard, count: p.Count, came: p.Came}
+		own, _ := ownOf(ch)
+		switch {
+		case p.Came >= p.Asked:
+			out.health = healthy
+			return out
+		case p.Gone, own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT):
+			out.health = choked
+			return out
+		}
+		select {
+		case <-tick.C:
+		case <-end.C:
+			return out
+		case <-ctx.Done():
+			return out
+		}
+	}
+}
+
+// probeAndProve sees that ch, just built, carries: that a stream through it
+// is answered (probe), and that its way brings more than its first bytes.
+// Both are asked at once. Where the way is choked the error is errChoked.
+// On an error ch's stages are left quiet.
+func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string) (proof, error) {
+	quiet(ch, true)
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	probed := make(chan error, 1)
+	go func() {
+		err := e.probe(pctx, ch, targets)
+		probed <- err
+		if err != nil {
+			cancel()
+		}
+	}()
+	p := prove(pctx, ch, knob(&provesRace))
+	if p.health == choked {
+		cancel()
+		<-probed
+		return p, errChoked
+	}
+	if err := <-probed; err != nil {
+		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
+	}
+	if ctx.Err() != nil {
+		return p, ctx.Err()
+	}
+	quiet(ch, false)
+	return p, nil
+}
+
+// silentSince reports whether nothing has come on ch's own way since heard,
+// waiting for it as long again as it has been silent, settleMost at the most:
+// asked once another connection answered.
+func silentSince(ctx context.Context, ch *chain.Chain, heard time.Time) bool {
+	end := time.Now().Add(min(max(time.Since(heard), knob(&provesSilent)), knob(&settleMost)))
+	for {
+		p, ok := provesOf(ch)
+		switch {
+		case !ok || p.Gone:
+			return true
+		case p.Heard.After(heard):
+			return false
+		case !time.Now().Before(end):
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// surelyChoked reports whether ch's way, choked by did's proof beside the way
+// in use, was stopped by the network, and not silent with the whole line: the
+// way in use answers, asked after ch's was last heard, and ch's does not.
+func (e *Engine) surelyChoked(ctx context.Context, s *session, ch *chain.Chain, p proof) bool {
+	in := e.out.active()
+	if in == nil || in == ch {
+		return false
+	}
+	if !heardOf(in).After(p.heard.Add(time.Second)) && e.askAll(ctx, in, s.settings.Health.Targets, knob(&deadProbe)) != nil {
+		return false
+	}
+	return silentSince(ctx, ch, p.heard)
+}
+
+// round is one round of connecting: which of its ways answered, and when,
+// and those that went silent after their first bytes, each kept open until
+// it is told whether the network stopped it or the line stalled (settle).
+type round struct {
+	mu       sync.Mutex
+	over     bool
+	answered []wayAnswered
+	silent   []silentWay
+	tries    map[int]attempt // of those that connected
+}
+
+type wayAnswered struct {
+	index int
+	at    time.Time
+}
+
+type silentWay struct {
+	index int
+	ch    *chain.Chain
+	p     proof
+}
+
+func newRound() *round { return &round{} }
+
+// answers notes that chain index answered now.
+func (r *round) answers(index int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.answered = append(r.answered, wayAnswered{index, time.Now()})
+}
+
+// connected notes how chain index connected.
+func (r *round) connected(index int, a attempt) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tries == nil {
+		r.tries = map[int]attempt{}
+	}
+	r.tries[index] = a
+}
+
+// went notes that chain index, ch, went silent; ch is closed at once where
+// the round is over.
+func (r *round) went(index int, ch *chain.Chain, p proof) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.over {
+		go ch.Close()
+		return
+	}
+	r.silent = append(r.silent, silentWay{index, ch, p})
+}
+
+// end ends the round, and returns how chain index connected, if it did, and
+// the silent ways.
+func (r *round) end(index int) (attempt, []silentWay) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	silent := r.silent
+	r.over, r.silent = true, nil
+	return r.tries[index], silent
+}
+
+// besides reports whether another chain than index answered later than a
+// second after heard.
+func (r *round) besides(index int, heard time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range r.answered {
+		if a.index != index && a.at.After(heard.Add(time.Second)) {
+			return true
+		}
+	}
+	return false
+}
+
+// settle tells, of the ways of a round that went silent, which the network
+// stopped: those silent still, as long again, once another answered; and
+// closes them. Where none answered the line may have stalled: nothing is
+// counted against them.
+func (e *Engine) settle(ctx context.Context, s *session, network string, r *round, silent []silentWay) {
+	for _, w := range silent {
+		s.work.Go(func() {
+			defer w.ch.Close()
+			if ctx.Err() != nil || !r.besides(w.index, w.p.heard) {
+				return
+			}
+			own, ok := ownOf(w.ch)
+			if !silentSince(ctx, w.ch, w.p.heard) {
+				return
+			}
+			if !ok {
+				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count}
+			}
+			c := s.held().Chains[w.index]
+			e.log.Info("the network stopped a way after its first packets while another answered", append([]any{"chain", c.Stages()}, w.p.attrs()...)...)
+			e.wayStopped(s, network, c, own)
+		})
+	}
+}

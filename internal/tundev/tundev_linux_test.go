@@ -48,6 +48,8 @@ func (s *seen) has(what string) bool {
 
 func (s *seen) Sniffs() bool { return false }
 
+func (s *seen) RefusesPacket(transport.Address) bool { return false }
+
 func (s *seen) DialStream(_ context.Context, dst transport.Address, _ ingress.Seen) (net.Conn, error) {
 	s.note("tcp " + dst.String())
 	near, far := net.Pipe()

@@ -5,7 +5,9 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +86,112 @@ func startUsersServer(t *testing.T, ctx context.Context, users ...server.User) *
 	})
 	time.Sleep(100 * time.Millisecond) // listening by then
 	return s
+}
+
+// A way the user waited for, and then called connecting off, counts as one
+// that did not connect, here and in what the server is told, with how far it
+// got: told once a way connects, the application having been closed
+// meanwhile. One called off at once says nothing.
+func TestAWayGivenUpIsReported(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	hemn, _ := server.NewUser("hemn")
+	s := startUsersServer(t, ctx, hemn)
+	link, err := s.UserLink("hemn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A way that takes the connection and the hello, and never answers.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	go func() {
+		for {
+			c, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			go io.Copy(io.Discard, c)
+		}
+	}()
+	var opts map[string]any
+	json.Unmarshal(p.Chains[0].Session.Options, &opts)
+	opts["server"] = silent.Addr().String()
+	stage := *p.Chains[0].Session
+	stage.Options, _ = json.Marshal(opts)
+	stuck := p.Chains[0]
+	stuck.Session = &stage
+
+	dir := t.TempDir()
+	run := func(chains []config.Chain, do func(*engine.Engine)) {
+		mem, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng := engine.New(engine.Config{Registry: builtin.Registry(), Network: func() string { return "mobile 432-35" }, Memory: mem})
+		ectx, stop := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() { eng.Run(ectx); close(stopped) }()
+		defer func() { stop(); <-stopped }()
+		settings := config.DefaultSettings()
+		settings.SOCKS5.Listen = "127.0.0.1:0"
+		settings.Health.Targets = nil
+		settings.Discovery.Enabled = false
+		q := p
+		q.Chains = chains
+		if err := eng.Connect(ctx, q, settings, engine.ConnectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		do(eng)
+	}
+	givenUp := func(after time.Duration) func(*engine.Engine) {
+		return func(eng *engine.Engine) {
+			time.Sleep(after)
+			if err := eng.Disconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run([]config.Chain{stuck}, givenUp(700*time.Millisecond))
+	run([]config.Chain{stuck}, givenUp(3300*time.Millisecond))
+	var got []server.Report
+	told := func(reports int) func(*engine.Engine) {
+		return func(eng *engine.Engine) {
+			for range 500 {
+				if got = s.Reports(0, time.Time{}); len(got) >= reports {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if err := eng.Disconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run([]config.Chain{p.Chains[0]}, told(1))
+	if len(got) != 1 || len(got[0].Tries) != 1 {
+		t.Fatalf("the server was told: %+v", got)
+	}
+	up := got[0].Tries[0]
+	if up.OK || up.Why != "given_up" || up.Phases["connect"] == 0 || up.Phases["answer"] != 0 || up.Phases["handshake"] != 0 {
+		t.Errorf("the way given up: %+v", up)
+	}
+	// What became of the way that connected is told the next time: it was
+	// let go soon.
+	run([]config.Chain{p.Chains[0]}, told(2))
+	if len(got) != 2 || len(got[1].Tries) != 1 {
+		t.Fatalf("the server was told then: %+v", got)
+	}
+	ok := got[1].Tries[0]
+	if !ok.OK || ok.Phases["answer"] == 0 || ok.Phases["handshake"] < ok.Phases["answer"] || ok.Fate != "healthy" {
+		t.Errorf("the way that connected: %+v", ok)
+	}
 }
 
 // A user's link has every way the server has; the engine connects over
@@ -189,8 +297,9 @@ func TestARefusedUserIsNotTriedAgain(t *testing.T) {
 	}
 }
 
-// Once connected, the engine tells the server how the ways did, unless it
-// is told not to.
+// The engine tells the server how the ways did, unless it is told not to:
+// what became of one that connected, a minute on or once it is let go, over
+// the next connection.
 func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 	for _, off := range []bool{false, true} {
 		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
@@ -226,12 +335,22 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 			if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			for eng.Status().State != engine.StateConnected {
-				if st := eng.Status(); st.State == engine.StateFailed || ctx.Err() != nil {
-					t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+			connected := func() {
+				for eng.Status().State != engine.StateConnected {
+					if st := eng.Status(); st.State == engine.StateFailed || ctx.Err() != nil {
+						t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+					}
+					time.Sleep(20 * time.Millisecond)
 				}
-				time.Sleep(20 * time.Millisecond)
 			}
+			connected()
+			if err := eng.Disconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			connected()
 			var got []server.Report
 			for range 100 {
 				if got = s.Reports(0, time.Time{}); len(got) > 0 {
@@ -253,7 +372,7 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 				t.Fatalf("the report: %+v", r)
 			}
 			ok := r.Tries[len(r.Tries)-1]
-			if ok.Way != "tls" || ok.Form != "whole" || !ok.OK || ok.Port == 0 {
+			if ok.Way != "tls" || ok.Form != "whole" || !ok.OK || ok.Port == 0 || ok.Fate != "healthy" || ok.LivedMS < 0 {
 				t.Errorf("the way that connected: %+v", ok)
 			}
 			// The server was asked how its ways did, and the answer kept.

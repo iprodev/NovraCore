@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/version"
+	"github.com/iprodev/novracore/internal/wire"
+)
+
+// What was tried is told to the server it was tried towards (relay.Report),
+// through the first connection to it on the same network: at once after
+// connecting, and what is tried while connected, a way made ready beside
+// the one in use or checked now and then, a while later. A try the server
+// could not be told of yet is kept until it can be: one the user called
+// off, or that failed with all the others, is the one it most needs to
+// hear of, and there is no connection to tell it through then. Kept between
+// runs too, as an application is closed soon after a connection was given
+// up.
+var (
+	// givenUpAfter is how long a way has been tried when the user calls
+	// connecting off for it to count as one that did not connect.
+	givenUpAfter = 3 * time.Second
+	// tellEvery is how long after one report the next is sent, but for
+	// one of a connection just made.
+	tellEvery = 5 * time.Minute
+)
+
+const (
+	// untoldKept is how long a try is kept to be told, and untoldUnnamed,
+	// how long one on a network that has no name, which the next such
+	// network may not be.
+	untoldKept    = 12 * time.Hour
+	untoldUnnamed = time.Hour
+	// untoldMost is how many are kept, the newest.
+	untoldMost = 96
+	// triesTold is how many one report has, the newest.
+	triesTold = 32
+	// untoldName is what they are kept under between runs.
+	untoldName = "tries"
+)
+
+// errGivenUp is how a try ended that the user called off having waited.
+var errGivenUp = errors.New("the user did not wait for it")
+
+// attempt is one chain tried: how long it took, how it ended, the steps
+// it got through (phase), and how its way fared once made (prove.go).
+type attempt struct {
+	took   time.Duration
+	err    error
+	phases map[string]int
+	proof  proof
+}
+
+// KeptMemory keeps what the engine gives it between runs, by a name of the
+// engine's.
+type KeptMemory interface {
+	Keep(name string, raw json.RawMessage) error
+	Kept(name string) json.RawMessage
+}
+
+// untold are the tries no server was told of yet.
+type untold struct {
+	mu     sync.Mutex
+	list   []untoldTry
+	loaded bool
+	// made are the ways that connected and whose fate is not known yet;
+	// told, the last way of each chain whose fate was told: when it was
+	// made, and whether as choked.
+	made map[string]madeWay
+	told map[string]wayTold
+}
+
+type wayTold struct {
+	made   time.Time
+	choked bool
+}
+
+type untoldTry struct {
+	Peer    string    `json:"peer"`
+	Network string    `json:"network,omitempty"`
+	Try     relay.Try `json:"try"`
+	At      time.Time `json:"at"`
+}
+
+func (u untoldTry) stale(now time.Time) bool {
+	if u.Network == "" {
+		return now.Sub(u.At) > untoldUnnamed
+	}
+	return now.Sub(u.At) > untoldKept
+}
+
+// tryOf is what a server is told of a try of chain c; ok false where c is
+// not one of a Novra server's.
+func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
+	way, form, port, ok := wayOf(c)
+	if !ok || c.Peer() == "" {
+		return relay.Try{}, false
+	}
+	try = relay.Try{Way: way, Form: form, Port: port, Phases: a.phases}
+	switch {
+	case a.err == nil:
+		try.OK, try.MS, try.Fate = true, int(a.took.Milliseconds()), string(a.proof.health)
+	case errors.Is(a.err, errChoked):
+		try.OK, try.MS, try.Fate = true, int(a.took.Milliseconds()), relay.FateChoked
+	default:
+		try.Why = why(a.err)
+		return try, true
+	}
+	try.LivedMS = int(a.proof.lived.Milliseconds())
+	if c := a.proof.count; c != (wire.Count{}) {
+		try.Packets = []int{c.PacketsUp, c.PacketsDown}
+		try.KB = []int{int((c.BytesUp + 512) >> 10), int((c.BytesDown + 512) >> 10)}
+	}
+	return try, true
+}
+
+// madeWay is a way that connected, and of which its server is told once it
+// is known what became of it (fateOf), so that one connection is one try.
+type madeWay struct {
+	network string
+	chain   config.Chain
+	a       attempt
+	at      time.Time
+}
+
+// madeWay notes that chain c connected on network as a says.
+func (e *Engine) madeWay(s *session, network string, c config.Chain, a attempt) {
+	if s.settings.NoReport || c.OverDNS() {
+		// Of a way over DNS nothing more is told (transport.Env.Ways).
+		e.keepTry(s, network, c, a)
+		s.tellSoon(false)
+		return
+	}
+	u := &e.untold
+	u.mu.Lock()
+	before, had := u.made[c.Digest()]
+	if u.made == nil {
+		u.made = map[string]madeWay{}
+	}
+	u.made[c.Digest()] = madeWay{network, c, a, time.Now()}
+	u.mu.Unlock()
+	if had {
+		e.keepTry(s, before.network, before.chain, before.a)
+	}
+	// The application may be gone before more is known.
+	e.saveTries()
+}
+
+// fateOf has c's server told what became of one of its ways on network, by
+// the news of it: that it was choked, or stayed healthy, with how long it
+// lived and what went over it. Of one of which nothing is known, only that
+// it connected, if it was not told so.
+func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.WayNews) {
+	a := attempt{proof: proof{lived: n.Lived, count: n.Count}}
+	switch {
+	case n.Choked, n.Lost && n.Counted && (n.Lived < transport.YoungFor || n.Received < transport.ProofSize):
+		// Silent while another answered; or cut soon.
+		a.err, a.proof.health = errChoked, choked
+	case n.Lost && n.Told, !n.Lost && !n.Held && !n.Left:
+		return // told so; or made just now
+	case n.Received >= transport.ProofSize && (!n.Lost || n.Counted):
+		a.proof.health = healthy
+	}
+	d := c.Digest()
+	u := &e.untold
+	u.mu.Lock()
+	stopped := a.proof.health == choked
+	if before, ok := u.told[d]; ok && !n.Made.IsZero() && n.Made.Equal(before.made) && (before.choked || !stopped) {
+		u.mu.Unlock()
+		return // told so, and let go since
+	}
+	if !n.Made.IsZero() {
+		if u.told == nil || len(u.told) >= 256 {
+			u.told = map[string]wayTold{}
+		}
+		u.told[d] = wayTold{n.Made, stopped}
+	}
+	m, made := u.made[d]
+	if made = made && n.Lane == 0 && !n.Told; made {
+		delete(u.made, d)
+		a.took, a.phases = m.a.took, m.a.phases
+	}
+	u.mu.Unlock()
+	if !made && a.proof.health == healthUnknown {
+		return
+	}
+	e.keepTry(s, network, c, a)
+	s.tellSoon(made && n.Held)
+}
+
+// fateOfChosen has the server told, the session s about to end, what became
+// of the way in use, if it was not yet: that it was let go while it answered.
+func (e *Engine) fateOfChosen(s *session) {
+	if s.index < 0 || s.index >= len(s.held().Chains) {
+		return
+	}
+	if own, ok := ownOf(s.chain); ok && own.Silent == 0 {
+		e.fateOf(s, s.network, s.held().Chains[s.index], transport.WayNews{
+			Left: true, Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count,
+		})
+	}
+}
+
+// tellTheRest keeps, to be told, the ways that connected and of which
+// nothing more is known, the session being over.
+func (e *Engine) tellTheRest() {
+	u := &e.untold
+	u.mu.Lock()
+	e.untoldLocked()
+	u.list = u.withMade()
+	u.made = nil
+	u.mu.Unlock()
+	e.saveTries()
+}
+
+// withMade is the list, with the ways that connected and of which nothing
+// more is known yet. Under u.mu.
+func (u *untold) withMade() []untoldTry {
+	list := slices.Clone(u.list)
+	for _, m := range u.made {
+		if try, ok := tryOf(m.chain, m.a); ok {
+			list = append(list, untoldTry{Peer: m.chain.Peer(), Network: m.network, Try: try, At: m.at})
+		}
+	}
+	return list[max(0, len(list)-untoldMost):]
+}
+
+// keepTry keeps a try of chain c on network until c's server is told of it.
+func (e *Engine) keepTry(s *session, network string, c config.Chain, a attempt) {
+	if s.settings.NoReport {
+		return
+	}
+	try, ok := tryOf(c, a)
+	if !ok {
+		return
+	}
+	u := &e.untold
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	e.untoldLocked()
+	u.list = append(u.list, untoldTry{Peer: c.Peer(), Network: network, Try: try, At: time.Now()})
+	u.list = u.list[max(0, len(u.list)-untoldMost):]
+}
+
+// untoldLocked reads what the last run kept, the first time.
+func (e *Engine) untoldLocked() {
+	u := &e.untold
+	if u.loaded {
+		return
+	}
+	u.loaded = true
+	if m, ok := e.cfg.Memory.(KeptMemory); ok {
+		var kept []untoldTry
+		if raw := m.Kept(untoldName); len(raw) > 0 && json.Unmarshal(raw, &kept) == nil {
+			u.list = append(kept, u.list...)
+		}
+	}
+}
+
+// saveTries writes the tries not told yet to the memory.
+func (e *Engine) saveTries() {
+	m, ok := e.cfg.Memory.(KeptMemory)
+	if !ok {
+		return
+	}
+	u := &e.untold
+	u.mu.Lock()
+	e.untoldLocked()
+	raw, err := json.Marshal(u.withMade())
+	u.mu.Unlock()
+	if err == nil {
+		err = m.Keep(untoldName, raw)
+	}
+	if err != nil {
+		e.log.Debug("the tries not told to the server yet could not be kept", "err", err)
+	}
+}
+
+// takeTries takes the tries towards peer on network not told yet, the
+// newest triesTold of them.
+func (e *Engine) takeTries(peer, network string, now time.Time) []untoldTry {
+	u := &e.untold
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	e.untoldLocked()
+	var taken, left []untoldTry
+	for _, t := range u.list {
+		switch {
+		case t.stale(now):
+		case t.Peer == peer && t.Network == network:
+			taken = append(taken, t)
+		default:
+			left = append(left, t)
+		}
+	}
+	u.list = left
+	return taken[max(0, len(taken)-triesTold):]
+}
+
+// checked notes how a try of chain i made while connected ended: in what
+// the ways did here lately (fresh.go), and to be told to its server. Choked
+// is one that was silent while the way in use answered (measureWay).
+func (e *Engine) checked(s *session, network string, chains []config.Chain, i int, a attempt) {
+	e.noteTry(network, chains, i, a, time.Now())
+	e.keepTry(s, network, chains[i], a)
+	s.tellSoon(false)
+}
+
+// noteTry counts how a try of chain i ended in what the ways did here
+// lately: one that was made and of which it is not known whether it carries
+// counts for nothing.
+func (e *Engine) noteTry(network string, chains []config.Chain, i int, a attempt, now time.Time) {
+	switch {
+	case errors.Is(a.err, errChoked):
+		e.note(network, chains[i], failedOnce, now)
+		e.noteCarried(network, chains, chains[i], false, now)
+	case a.err != nil:
+		e.noteRace(network, chains, -1, []failureOf{{i, a.err}}, now)
+	case a.proof.counts():
+		e.note(network, chains[i], connectedOnce, now)
+	}
+}
+
+// tellSoon has the server told of what was tried: now, or, not now, a while
+// after it was last told.
+func (s *session) tellSoon(now bool) {
+	select {
+	case s.tell <- now:
+	default:
+	}
+}
+
+// keepTelling tells the server of the chain in use what was tried towards
+// it, for as long as the session lasts.
+func (e *Engine) keepTelling(s *session) {
+	defer s.work.Done()
+	var last time.Time
+	var due <-chan time.Time
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-s.tell:
+			switch {
+			case now:
+				due = time.After(0)
+			case due == nil:
+				due = time.After(time.Until(last.Add(knob(&tellEvery))))
+			}
+			continue
+		case <-due:
+			due = nil
+		}
+		last = time.Now()
+		if !e.tellTries(s) {
+			due = time.After(knob(&tellEvery))
+		}
+	}
+}
+
+// tellTries tells the server of the chain in use of the tries towards it on
+// this network. It returns false where it is to be told again later.
+func (e *Engine) tellTries(s *session) bool {
+	look := make(chan lookReply, 1)
+	if err := e.send(s.ctx, command{look: look}); err != nil {
+		return true
+	}
+	at := <-look
+	if at.err != nil || at.gen != s.gen || at.index < 0 || at.index >= len(at.profile.Chains) {
+		return true // told once connected again
+	}
+	ch, network := e.out.active(), e.netNow()
+	peer := at.profile.Chains[at.index].Peer()
+	if ch == nil || peer == "" {
+		return true
+	}
+	taken := e.takeTries(peer, network, time.Now())
+	if len(taken) == 0 {
+		return true
+	}
+	r := relay.Report{Engine: version.Version, OS: runtime.GOOS, Operator: operatorOf(network)}
+	for _, t := range taken {
+		r.Tries = append(r.Tries, t.Try)
+	}
+	err := sendReport(s.ctx, ch, r)
+	if err == nil || transport.CodeOf(err) == transport.DialCommandNotSupported {
+		e.saveTries()
+		return true
+	}
+	if s.ctx.Err() == nil {
+		e.log.Debug("how the ways did could not be told to the server yet", "err", err)
+	}
+	u := &e.untold
+	u.mu.Lock()
+	u.list = append(taken, u.list...)
+	u.list = u.list[max(0, len(u.list)-untoldMost):]
+	u.mu.Unlock()
+	return false
+}
+
+// reporter is a stage that can tell its server how the ways did: the
+// relay exit.
+type reporter interface {
+	Report(context.Context, relay.Report) error
+}
+
+// sendReport tells the server of ch how its ways did.
+func sendReport(ctx context.Context, ch *chain.Chain, r relay.Report) error {
+	for _, st := range ch.Stages() {
+		if rp, ok := st.(reporter); ok {
+			ctx, cancel := context.WithTimeout(ctx, reportTimeout)
+			defer cancel()
+			return rp.Report(ctx, r)
+		}
+	}
+	return nil
+}

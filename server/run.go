@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -57,11 +56,6 @@ type Server struct {
 	certs   map[string]*certificate
 	sshKey  ssh.Signer
 	rtcCert *tls.Certificate
-
-	// fills are when each user was last sent relay.FillSize bytes
-	// (fillFor), within the last hour.
-	fillMu sync.Mutex
-	fills  map[string][]time.Time
 
 	// editing is held while the file is changed or read again, so that
 	// one change is made on the other and none is lost.
@@ -180,44 +174,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, exitHooks{account: s.accountFor, fill: s.fillFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor}, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
-}
-
-// fillsPerHour is how often a user is sent relay.FillSize bytes in an
-// hour, at most: a client asks for them to try a kind of way again, once
-// an hour or less for each kind.
-const fillsPerHour = 6
-
-// fillFor reports whether the stream's user may be sent relay.FillSize
-// bytes now: a known user, not a keyless client, fewer than fillsPerHour
-// times in the last hour; and counts it.
-func (s *Server) fillFor(ctx context.Context) bool {
-	a, ok := s.accountFor(ctx)
-	return ok && a.Name != "" && s.mayFill(a.Name, s.now())
-}
-
-// mayFill reports whether user may be sent relay.FillSize bytes at now:
-// fewer than fillsPerHour times in the hour before; and counts it.
-func (s *Server) mayFill(user string, now time.Time) bool {
-	s.fillMu.Lock()
-	defer s.fillMu.Unlock()
-	if s.fills == nil {
-		s.fills = map[string][]time.Time{}
-	}
-	recent := slices.DeleteFunc(s.fills[user], func(t time.Time) bool { return now.Sub(t) >= time.Hour })
-	if len(recent) >= fillsPerHour {
-		s.fills[user] = recent
-		return false
-	}
-	s.fills[user] = append(recent, now)
-	if len(s.fills) > 4096 {
-		for name, ts := range s.fills {
-			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) >= time.Hour {
-				delete(s.fills, name)
-			}
-		}
-	}
-	return true
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor}, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {

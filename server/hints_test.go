@@ -68,6 +68,24 @@ func TestHintsOf(t *testing.T) {
 	}
 }
 
+// A way that connected and was then stopped by the network did not work: in
+// the hints it counts as one that failed.
+func TestAChokedWayIsNoHint(t *testing.T) {
+	var reports []Report
+	now := time.Now()
+	for range 4 {
+		choked := try("reality", 443, true, 200)
+		choked.Fate = relay.FateChoked
+		healthy := try("webrtc", 443, true, 900)
+		healthy.Fate = relay.FateHealthy
+		reports = append(reports, Report{Time: now, Country: "IR", Report: relay.Report{Tries: []relay.Try{choked, healthy}}})
+	}
+	ir := hintsOf(reports, now.Add(-hintsRecent))["IR"]
+	if len(ir) != 2 || ir[0].Way != "webrtc" || ir[0].OK != 4 || ir[0].MS != 900 || ir[1].OK != 0 || ir[1].Failed != 4 || ir[1].RecentFailed != 4 {
+		t.Errorf("Iran: %+v", ir)
+	}
+}
+
 // Reports are numbered, and asked for after a number; those kept before
 // they were numbered are numbered when read.
 func TestReportsNumbered(t *testing.T) {

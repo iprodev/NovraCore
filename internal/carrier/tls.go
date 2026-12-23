@@ -96,6 +96,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		return nil, "", fmt.Errorf("carrier: %w", err)
 	}
 	ech := o.ECHFor(name)
+	raw = phase.Answering(ctx, raw)
 	// With pins, the certificate is checked here: one an authority signed
 	// for the name passes, and so does one with a pinned key.
 	skip, verify := false, (func([][]byte, [][]*x509.Certificate) error)(nil)

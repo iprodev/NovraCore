@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/iprodev/novracore/internal/names"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +15,9 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // Errors returned by Registry and DecodeOptions.
@@ -56,15 +58,16 @@ type Env struct {
 	// that held HeldAfter: for the engine to tell ways that hold from
 	// those a network lets be made and then stops.
 	Ways func(WayNews)
+	// Trial lets one connection made on trial through at a time, of all the
+	// stages' that carry the session, and the engine's own.
+	Trial *Gate
+	// Prove has the stage's first way filled by its server, so that it can
+	// be told whether it carries more than the first bytes a network lets
+	// through (Prover).
+	Prove bool
 	// HeldAfter, if set, is how long a way is up and answering before
 	// Ways is told it held.
 	HeldAfter time.Duration
-	// Pace, if set, is waited for before each connection to the server
-	// a stage makes for a way not over DNS: a device that knocks on its
-	// server over and over is one a censor sees (the engine's cap on
-	// new connections). It returns how long it waited, or an error if
-	// ctx ended first.
-	Pace func(ctx context.Context) (time.Duration, error)
 	// Web, if set, is a web stack of the host's own, a browser's
 	// (Chrome's, in the Android app): the stages whose server needs no
 	// pin, reached straight, make their HTTP requests with it, connecting
@@ -116,6 +119,21 @@ type WayNews struct {
 	// way of its session was silent may have been lost to a line that
 	// stalled.
 	Counted bool
+	// Choked: it went silent while an answer was due on it, and another
+	// connection made in its place answered: the network stopped it, not
+	// the line.
+	Choked bool
+	// Left: the way was let go, renewed or no longer wanted, while it
+	// answered. Lived and Received are told of it, and of one that held.
+	Left bool
+	// Told: the way was told to have held before.
+	Told bool
+	// Made is when the way was made (OwnWay.Made), which tells one of a
+	// stage's ways from the next.
+	Made time.Time
+	// Count is what went and came on it, on the wire; zero where that is
+	// not known.
+	Count wire.Count
 }
 
 // Renewal is when a stage that carries a session that can move, over a

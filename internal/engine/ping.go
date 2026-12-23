@@ -24,7 +24,9 @@ import (
 // among many, as a subscription with a server each gives: each is built
 // alone, its ways raced as connecting does (over DNS last), and a page is
 // asked for through it; what it took, from the first packet to the page's
-// answer, is its time. The profile the engine is connected over is asked
+// answer, is its time. Its server fills it meanwhile, over the one
+// connection: a way the network stops after its first packets is not one
+// that answers (prove.go). The profile the engine is connected over is asked
 // through the tunnel it has, which is not built again. Profiles that hold
 // what another holds (a WARP device) are pinged one after the other, and
 // one that holds what the connected profile holds is left alone: building
@@ -43,8 +45,7 @@ type PingOptions struct {
 	// over. Ways over DNS are the soonest only when no other answered.
 	// Of each kind of way at each address only its best form is timed
 	// (the one in use, else as the ways did lately), the others said to
-	// be of the same kind: each way timed is a new connection to the
-	// server, under the cap (limit.go).
+	// be of the same kind.
 	Ways bool
 	// Forms, with Ways, times every form of each kind too.
 	Forms bool
@@ -65,9 +66,17 @@ type PingResult struct {
 	// MS is how long it took; 0 when it did not answer.
 	MS int64 `json:"ms,omitempty"`
 	// Reason says, in a word, why not: timeout, in_use (it holds what
-	// the tunnel in use holds), refused, no_way (every way off), other.
+	// the tunnel in use holds), refused, no_way (every way off), choked (it
+	// connected, and the network let nothing through after the first
+	// packets), other.
 	Reason string `json:"reason,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// Health is "healthy" where 64 KiB came over the one connection, and
+	// "choked" as in Reason; "unknown" where they did not all come, but
+	// nothing says that the way was stopped: the server does not send them,
+	// or the line is slow; "" where it is not asked: a way over DNS, or one
+	// that is not to a Novra server.
+	Health string `json:"health,omitempty"`
 	// Way, with PingOptions.Ways, is the index of the way that answered
 	// soonest, which MS is of; Ways how each did, in the profile's order.
 	Way  *int      `json:"way,omitempty"`
@@ -79,6 +88,7 @@ type WayPing struct {
 	Way    int    `json:"way"`
 	MS     int64  `json:"ms,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	Health string `json:"health,omitempty"`
 	// As, with Reason "same_kind", is the way of the same kind at the
 	// same address that was timed in its place.
 	As *int `json:"as,omitempty"`
@@ -272,7 +282,7 @@ func (e *Engine) pingWays(ctx context.Context, p config.Profile, o PingOptions, 
 				e.pingChain(ctx, p.Chains[i], o, &w)
 				unlock()
 			}
-			r.Ways[k] = WayPing{Way: i, MS: w.MS, Reason: w.Reason}
+			r.Ways[k] = WayPing{Way: i, MS: w.MS, Reason: w.Reason, Health: w.Health}
 			errs[k] = w.Error
 		})
 	}
@@ -290,13 +300,14 @@ func (e *Engine) pingWays(ctx context.Context, p config.Profile, o PingOptions, 
 		}
 		return
 	}
-	r.MS = r.Ways[best].MS
+	r.MS, r.Health = r.Ways[best].MS, r.Ways[best].Health
 	way := r.Ways[best].Way
 	r.Way = &way
 }
 
 // soonest returns the place in ways of the way that answered soonest, one
-// over DNS only when no other answered; -1 when none did.
+// not known to carry only when none that is answered, and one over DNS only
+// when no other did; -1 when none did.
 func soonest(chains []config.Chain, ways []WayPing) int {
 	best := -1
 	for k, w := range ways {
@@ -309,42 +320,96 @@ func soonest(chains []config.Chain, ways []WayPing) int {
 		}
 		b := ways[best]
 		dnsW, dnsB := chains[w.Way].OverDNS(), chains[b.Way].OverDNS()
-		if (dnsB && !dnsW) || (dnsW == dnsB && w.MS < b.MS) {
+		notW, notB := w.Health == "unknown", b.Health == "unknown"
+		switch {
+		case dnsW != dnsB:
+			if dnsB {
+				best = k
+			}
+		case notW != notB:
+			if notB {
+				best = k
+			}
+		case w.MS < b.MS:
 			best = k
 		}
 	}
 	return best
 }
 
-// pingChain builds one way alone, once the cap lets it be made, and asks
-// for the page through it.
-func (e *Engine) pingChain(ctx context.Context, c config.Chain, o PingOptions, r *PingResult) {
-	if err := e.waitCap(ctx, c); err != nil {
-		r.took(time.Now(), err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
-	defer cancel()
+// pingMore is how much longer than PingOptions.Timeout a way that answered
+// is waited for, to see that it carries more than its first bytes.
+const pingMore = 5 * time.Second
+
+// pinged is a way built alone, and how it answered.
+type pinged struct {
+	ch   *chain.Chain
+	took time.Duration // until the page's answer
+	// health is PingResult.Health.
+	health string
+}
+
+// ping builds one way alone, asks for the page through it, and has it filled
+// (prove.go) meanwhile. The way is the caller's to close.
+func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinged, error) {
 	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, c)
+	bctx, cancel := context.WithDeadline(ctx, start.Add(o.Timeout))
+	defer cancel()
+	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(), c)
 	if err != nil {
-		r.took(start, err)
-		return
+		return pinged{}, err
 	}
-	defer ch.Close()
+	quiet(ch, true)
 	d, err := ch.Dialer()
 	if err != nil {
-		r.took(start, err)
-		return
+		ch.Close()
+		return pinged{}, err
 	}
-	err = askPage(ctx, o.URL, func(ctx context.Context, address string) (net.Conn, error) {
-		dst, err := transport.ParseAddress(address)
+	did := pinged{ch: ch}
+	pctx, stop := context.WithCancel(ctx)
+	defer stop()
+	asked := make(chan error, 1)
+	go func() {
+		err := askPage(bctx, o.URL, func(ctx context.Context, address string) (net.Conn, error) {
+			dst, err := transport.ParseAddress(address)
+			if err != nil {
+				return nil, err
+			}
+			return d.DialStream(ctx, dst)
+		})
+		did.took = time.Since(start)
 		if err != nil {
-			return nil, err
+			stop()
 		}
-		return d.DialStream(ctx, dst)
-	})
-	r.took(start, err)
+		asked <- err
+	}()
+	p := prove(pctx, ch, pingMore)
+	if p.health == choked {
+		cancel()
+		<-asked
+		ch.Close()
+		return pinged{}, errChoked
+	}
+	if err := <-asked; err != nil {
+		ch.Close()
+		return pinged{}, err
+	}
+	switch {
+	case p.health == healthy:
+		did.health = string(healthy)
+	case c.Peer() != "" && !c.OverDNS():
+		did.health = "unknown"
+	}
+	return did, nil
+}
+
+// pingChain pings one way alone.
+func (e *Engine) pingChain(ctx context.Context, c config.Chain, o PingOptions, r *PingResult) {
+	did, err := e.ping(ctx, c, o)
+	if err == nil {
+		did.ch.Close()
+	}
+	r.took(did, err)
 }
 
 // pingThrough asks for the page through the tunnel in use.
@@ -359,13 +424,17 @@ func (e *Engine) pingThrough(ctx context.Context, o PingOptions, r *PingResult) 
 		}
 		return e.out.DialStream(ctx, dst)
 	})
-	r.took(start, err)
+	did := pinged{took: time.Since(start)}
+	if carriedFill(e.out.active()) {
+		did.health = string(healthy)
+	}
+	r.took(did, err)
 }
 
-// pingAlone builds p's ways, raced, and asks for the page through the
-// first that is built.
+// pingAlone pings p's ways, raced: the first that answers, and is not
+// stopped by the network after its first bytes, is what p is timed by.
 func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions, r *PingResult) {
-	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout+pingMore)
 	defer cancel()
 	var order []int
 	for i, c := range p.Chains {
@@ -378,13 +447,23 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 		return
 	}
 	order = config.DNSLast(p.Chains, order)
-	holds := make([][]string, len(p.Chains))
 	start := time.Now()
-	result := chain.Race(ctx, order, holds, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
-		if err := e.waitCap(ctx, p.Chains[i]); err != nil {
+	var mu sync.Mutex
+	did := map[int]pinged{}
+	result := chain.Race(ctx, order, make([][]string, len(p.Chains)), chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
+		// The time each has is what is left of the profile's.
+		o := o
+		o.Timeout = max(time.Until(start.Add(o.Timeout)), time.Millisecond)
+		before := time.Since(start)
+		one, err := e.ping(ctx, p.Chains[i], o)
+		if err != nil {
 			return nil, err
 		}
-		return chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(p.Chains[i], true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, p.Chains[i])
+		one.took += before
+		mu.Lock()
+		did[i] = one
+		mu.Unlock()
+		return one.ch, nil
 	})
 	if result.Chain == nil {
 		err := ctx.Err()
@@ -394,43 +473,28 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 		if err == nil {
 			err = errors.New("no way was built")
 		}
-		r.took(start, err)
+		r.took(pinged{}, err)
 		return
 	}
-	defer func() {
-		result.Chain.Close()
-	}()
-	d, err := result.Chain.Dialer()
-	if err != nil {
-		r.took(start, err)
-		return
-	}
-	err = askPage(ctx, o.URL, func(ctx context.Context, address string) (net.Conn, error) {
-		dst, err := transport.ParseAddress(address)
-		if err != nil {
-			return nil, err
-		}
-		return d.DialStream(ctx, dst)
-	})
-	r.took(start, err)
+	result.Chain.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	r.took(did[result.Index], nil)
 }
 
-func (r *PingResult) took(start time.Time, err error) {
+func (r *PingResult) took(did pinged, err error) {
 	if err == nil {
-		r.MS = max(1, time.Since(start).Milliseconds())
+		r.MS, r.Health = max(1, did.took.Milliseconds()), did.health
 		return
 	}
 	r.Error = err.Error()
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, errChoked):
+		r.Reason, r.Health = "choked", string(choked)
+	case timedOut(err):
 		r.Reason = "timeout"
 	default:
-		var t interface{ Timeout() bool }
-		if errors.As(err, &t) && t.Timeout() {
-			r.Reason = "timeout"
-		} else {
-			r.Reason = "other"
-		}
+		r.Reason = "other"
 	}
 }
 

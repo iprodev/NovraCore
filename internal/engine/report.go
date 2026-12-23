@@ -11,20 +11,15 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
-	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/noise"
-	"github.com/iprodev/novracore/internal/relay"
 	novrasession "github.com/iprodev/novracore/internal/session"
-	"github.com/iprodev/novracore/internal/version"
 )
 
 // errCarriesNothing is a chain that came up and carried nothing.
@@ -32,62 +27,6 @@ var errCarriesNothing = errors.New("carries nothing")
 
 // reportTimeout bounds telling the server how the ways did.
 const reportTimeout = 30 * time.Second
-
-// tried is what was tried while connecting, as it ended.
-type tried struct {
-	mu   sync.Mutex
-	list []attempt
-}
-
-// attempt is one chain tried: which, how long it took, and how it ended.
-type attempt struct {
-	index  int
-	took   time.Duration
-	err    error
-	phases map[string]int
-}
-
-func (t *tried) add(a attempt) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.list = append(t.list, a)
-}
-
-// report is what the server of the chain that won is told: how its ways
-// did, of what was tried. Nil when the chain is not one of a Novra
-// server's.
-func (t *tried) report(chains []config.Chain, won int, network string) *relay.Report {
-	if won < 0 || won >= len(chains) {
-		return nil
-	}
-	peer := chains[won].Peer()
-	if _, _, _, ok := wayOf(chains[won]); !ok || peer == "" {
-		return nil
-	}
-	r := &relay.Report{Engine: version.Version, OS: runtime.GOOS, Operator: operatorOf(network)}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, a := range t.list {
-		if a.index < 0 || a.index >= len(chains) || chains[a.index].Peer() != peer {
-			continue
-		}
-		way, form, port, ok := wayOf(chains[a.index])
-		if !ok {
-			continue
-		}
-		try := relay.Try{Way: way, Form: form, Port: port, Phases: a.phases}
-		if a.err == nil {
-			try.OK, try.MS = true, int(a.took.Milliseconds())
-		} else {
-			try.Why = why(a.err)
-		}
-		r.Tries = append(r.Tries, try)
-	}
-	if len(r.Tries) == 0 {
-		return nil
-	}
-	return r
-}
 
 // wayOf names a chain to a Novra server as its server names its ways in:
 // its kind, the form of its TLS, and the port it reaches.
@@ -142,6 +81,8 @@ func why(err error) string {
 	switch {
 	case errors.As(err, &refused):
 		return "account"
+	case errors.Is(err, errGivenUp):
+		return "given_up"
 	case errors.Is(err, errCarriesNothing):
 		return "no_traffic"
 	case errors.Is(err, carrier.ErrECHRejected):
@@ -169,27 +110,4 @@ func why(err error) string {
 		return "tls"
 	}
 	return "other"
-}
-
-// reporter is a stage that can tell its server how the ways did: the
-// relay exit.
-type reporter interface {
-	Report(context.Context, relay.Report) error
-}
-
-// sendReport tells the server of ch how its ways did, once. A server that
-// does not keep reports is told nothing more.
-func (e *Engine) sendReport(ctx context.Context, ch *chain.Chain, r *relay.Report) {
-	for _, st := range ch.Stages() {
-		rp, ok := st.(reporter)
-		if !ok {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(ctx, reportTimeout)
-		defer cancel()
-		if err := rp.Report(ctx, *r); err != nil && ctx.Err() == nil {
-			e.log.Debug("how the ways did could not be told to the server", "err", err)
-		}
-		return
-	}
 }

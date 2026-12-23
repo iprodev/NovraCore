@@ -34,7 +34,7 @@ func TestNamesOverPlainTCPOnADNSWay(t *testing.T) {
 		t.Fatalf("%d clients", len(clients))
 	}
 	for i, c := range clients {
-		if _, ok := c.(*overDNSClient); !ok {
+		if _, ok := c.(askingClient).Client.(*overDNSClient); !ok {
 			t.Errorf("resolver %d of the settings as they come is asked one way only", i)
 		}
 		c.Close()
@@ -47,7 +47,7 @@ func TestNamesOverPlainTCPOnADNSWay(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, c := range clients {
-			if _, ok := c.(*overDNSClient); ok {
+			if _, ok := c.(askingClient).Client.(*overDNSClient); ok {
 				t.Errorf("the user's own resolvers %v are asked otherwise over DNS", own)
 			}
 			c.Close()

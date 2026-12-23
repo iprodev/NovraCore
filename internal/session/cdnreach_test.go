@@ -3,6 +3,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,9 +13,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
 	"net"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -194,4 +198,105 @@ func mustAddr(t *testing.T, s string) transport.Address {
 		t.Fatal(err)
 	}
 	return a
+}
+
+// Each address tried is in the log with how far it got: TCP refused, a
+// hello with no answer, one cut, one answered; and where the user calls it
+// off, how far it had got by then.
+func TestCDNSaysHowFarEachAddressGot(t *testing.T) {
+	const host = "far.test"
+	cdnGood.Delete(host)
+	t.Cleanup(func() { cdnGood.Delete(host) })
+	// Listeners that take a connection and read a hello: one then says
+	// nothing, the other cuts it.
+	listen := func(ip string, cut bool) string {
+		ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+		if err != nil {
+			t.Skipf("no listening on %s: %v", ip, err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Read(make([]byte, 100))
+				if cut {
+					c.(*net.TCPConn).SetLinger(0)
+					c.Close()
+				} else {
+					t.Cleanup(func() { c.Close() })
+				}
+			}
+		}()
+		return ln.Addr().String()
+	}
+	silent, cutting := listen("127.0.0.4", false), listen("127.0.0.5", true)
+	refusing := "127.0.0.1:" + strconv.Itoa(closedPort(t))
+	port, ca := fakeCDN(t, "127.0.0.2", host)
+	answering := "127.0.0.2:" + strconv.Itoa(port)
+
+	reach := func(ctx context.Context, server string, servers ...string) string {
+		var said syncBuffer
+		raw := cdnOpts(t, map[string]any{"host": host, "ca": ca, "fragment": false, "server": server, "servers": servers})
+		st, err := newCDN(ctx, transport.Env{Logger: slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug}))}, carrier.Direct{}, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if conn, err := st.(*CDN).reach(ctx); err == nil {
+			conn.Close()
+		}
+		time.Sleep(200 * time.Millisecond) // the others end
+		return said.String()
+	}
+	expect := func(said, address string, wants ...string) {
+		t.Helper()
+		for _, line := range strings.Split(said, "\n") {
+			if !strings.Contains(line, "address="+address) {
+				continue
+			}
+			for _, want := range wants {
+				if !strings.Contains(line, want) {
+					t.Errorf("%s: %q is not in: %s", address, want, line)
+				}
+			}
+			return
+		}
+		t.Errorf("%s is not in the log:\n%s", address, said)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	said := reach(ctx, answering, refusing, cutting, silent)
+	expect(said, refusing, "TCP was refused")
+	expect(said, cutting, "cut at the hello", "tcp=")
+	expect(said, silent, "with no answer", "tcp=", "another address answered")
+	expect(said, answering, `far="it answered"`, "handshake=", "answer=")
+
+	// Called off by the user.
+	cdnGood.Delete(host)
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	said = reach(ctx, silent)
+	expect(said, silent, "with no answer", "called off", "tcp=")
+}
+
+// syncBuffer is a buffer written by several goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }

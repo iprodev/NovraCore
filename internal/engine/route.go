@@ -8,14 +8,8 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"slices"
 	"strconv"
-	"strings"
-	"sync"
 	"sync/atomic"
-	"time"
-
-	"golang.org/x/net/publicsuffix"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/ingress"
@@ -46,83 +40,12 @@ type routed struct {
 	// application found on the local network (falseAddress).
 	lookup func(ctx context.Context, name string) ([]netip.Addr, error)
 
-	mu      sync.Mutex
-	verdict map[string]falseVerdict
-}
-
-// falseVerdict is what was found of a name given an address on the local
-// network: whether that address is false, until when that is kept.
-type falseVerdict struct {
-	false bool
-	until time.Time
-}
-
-// How long a verdict on a name's address is kept, and how long looking
-// the name up may take.
-const (
-	falseKept   = 10 * time.Minute
-	falseLookup = 3 * time.Second
-)
-
-// falseAddress returns the name to reach instead of q's destination, where
-// that is an address of the local network an application was given for a
-// name the internet knows elsewhere: as networks that hide sites answer
-// for them, and as applications keep from before the tunnel was up. The
-// rules reach the local network directly; the site, by its name, they send
-// through the tunnel. The name is looked up through the tunnel first: a
-// name whose own address is on the local network (a router's, a media
-// server's) stays where it is. "" for any other destination.
-func (r *routed) falseAddress(ctx context.Context, q router.Query) string {
-	if q.Name == "" || r.lookup == nil {
-		return ""
-	}
-	ip, ok := q.Dst.IP()
-	if !ok || !ip.Unmap().IsPrivate() {
-		return ""
-	}
-	name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
-	if _, err := netip.ParseAddr(name); err == nil || !strings.Contains(name, ".") {
-		return ""
-	}
-	if _, icann := publicsuffix.PublicSuffix(name); !icann {
-		return ""
-	}
-	byName, err := transport.ParseAddress(net.JoinHostPort(name, strconv.Itoa(int(q.Dst.Port()))))
-	if err != nil {
-		return ""
-	}
-	if d := r.router.Decide(ctx, router.Query{Network: q.Network, Dst: byName, Protocol: q.Protocol}); d.Action != router.Tunnel || d.Outbound != "" {
-		return ""
-	}
-	key := name + " " + ip.String()
-	now := time.Now()
-	r.mu.Lock()
-	v, ok := r.verdict[key]
-	r.mu.Unlock()
-	if !ok || now.After(v.until) {
-		lctx, cancel := context.WithTimeout(ctx, falseLookup)
-		addrs, err := r.lookup(lctx, name)
-		cancel()
-		if err != nil || len(addrs) == 0 {
-			// Not known: as the application asks.
-			return ""
-		}
-		v = falseVerdict{false: !slices.ContainsFunc(addrs, func(a netip.Addr) bool { return a.Unmap().IsPrivate() }), until: now.Add(falseKept)}
-		r.mu.Lock()
-		if r.verdict == nil || len(r.verdict) >= 1024 {
-			r.verdict = map[string]falseVerdict{}
-		}
-		r.verdict[key] = v
-		r.mu.Unlock()
-		if v.false {
-			r.log.Info("an application was given an address on the local network for a site the internet knows elsewhere, as some networks answer for sites they hide: it goes through the tunnel by its name",
-				"name", name, "address", ip.String())
-		}
-	}
-	if !v.false {
-		return ""
-	}
-	return name
+	// falses is what was found of such addresses, by network; network is
+	// the one the device is on.
+	falses  *falsehoods
+	network func() string
+	// keepFalse, if set, keeps the false addresses between runs.
+	keepFalse func()
 }
 
 // routeCounters count what did not go through the tunnel.
@@ -191,6 +114,9 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 }
 
 func (r *routed) dialPacket(ctx context.Context, q router.Query) (net.PacketConn, error) {
+	if r.falsePacket(q.Dst) {
+		return nil, errFalseAddress
+	}
 	d := r.decide(ctx, q)
 	switch d.Action {
 	case router.Block:
@@ -240,6 +166,12 @@ func (t tunDialer) DialStream(ctx context.Context, dst transport.Address, seen i
 		return nil, errNoIPv6
 	}
 	return t.dialStream(ctx, router.Query{Network: "tcp", Dst: dst, Name: seen.Name, Protocol: seen.Protocol})
+}
+
+// RefusesPacket says whether datagrams to dst go nowhere: an IPv6
+// destination with IPv4 only, or an address known to be false.
+func (t tunDialer) RefusesPacket(dst transport.Address) bool {
+	return t.v6(dst) || t.falsePacket(dst)
 }
 
 // DialPacket opens a datagram socket to dst the way the rules say.

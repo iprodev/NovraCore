@@ -25,6 +25,7 @@ import (
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // QUICName is the name of the session over QUIC in profiles.
@@ -276,6 +277,7 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	if err != nil {
 		return nil, err
 	}
+	pc = wire.Datagrams(ctx, pc)
 	if s.obfs != "" {
 		pc = udpway.Scramble(pc, s.obfs)
 	}
