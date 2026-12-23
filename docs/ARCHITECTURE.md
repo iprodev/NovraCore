@@ -2254,8 +2254,8 @@ stalls were taken for cuts, and his device made some 80 connections to the
 server in 42 minutes. Now: what is noted of a network is how each kind of
 way fared at each address (a kind is the session stage's type, and the form
 where that is another protocol on the wire: QUIC that begins as STUN or DNS,
-XHTTP over HTTP/3 or without TLS, WebRTC through relays; the forms of TLS
-are one kind). A way's loss counts against it only where another way of
+scrambled TCP in its second form, XHTTP over HTTP/3 or without TLS, WebRTC
+through relays; the forms of TLS are one kind). A way's loss counts against it only where another way of
 its session answered as ways do meanwhile, or it was broken rather than
 silent (`transport.WayNews.Counted`); a way is given up for silence sooner
 than 25 s only while another answers, and a way that went silent lived
@@ -2489,6 +2489,33 @@ drawn before anything came. In links the way comes after the others
 that are not over DNS; in reports it is a way of its own, and so is a QUIC
 way with its packets scrambled (`quic-obfs`, since core v0.80.0), for the two
 to be compared.
+
+**Its second form** (implemented, core v0.81.0; off unless the way's `forms`
+name it). From November 2021 China's firewall was seen to stop a connection
+whose first packet from the client looks random: it is of no protocol the
+firewall knows, has little text in it, and has from 3.4 to 4.6 bits set in a
+byte, on average (Wu et al., "How the Great Firewall of China Detects and
+Blocks Fully Encrypted Traffic", USENIX Security 2023; the authors saw it stop
+doing so by 15 March 2023, and whether it does now is not known here). The
+first form begins with such a packet, by design. In the second
+(`"first": "uneven"`, `scramble.Uneven`) bytes with few of their bits set, or
+with many, are strewn among that packet's, so that it has fewer than 3.25 bits
+set in a byte, or more than 4.75, and so has as much of it as goes first where
+a network's segments are short (from 200 bytes on). It begins with a seed of
+24 bytes, as uneven as what is strewn; the seed and the way's secret say where
+in the packet the first form's bytes are, and how long it is. Which way it is
+uneven, how much is strewn and how long the packet is (up to 1300 bytes) are
+drawn anew for each connection. All that comes after that packet, all that the
+server sends, and the first form itself are as they were.
+
+The server reads either form on the way's one port, and looks at the proof,
+the clock and the nonce in the second's first packet as in the first's. The
+way's `forms` say which the links have: `whole`, the first, alone if none are
+given; `uneven`, the second. Each is a way of its own in the links, in what is
+learned of a network, and in the reports (the form `uneven`). In China a port
+where one connection was stopped stayed shut to that client for two or three
+minutes, whatever came next: there the second form wants a way, and a port, of
+its own.
 
 A typical ladder:
 

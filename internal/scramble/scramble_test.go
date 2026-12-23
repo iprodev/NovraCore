@@ -26,9 +26,18 @@ func (r *recorder) Write(p []byte) (int, error) {
 
 const password = "a password for a test"
 
+// The client's end in each form.
+var forms = map[string]func(net.Conn, string) *Conn{"the first form": Client, "the second form": Uneven}
+
 // What is written on one end is read on the other, both ways, whatever the
-// sizes, over TCP.
+// sizes, over TCP; the server is not told which form it comes in.
 func TestCarriesBothWays(t *testing.T) {
+	for form, client := range forms {
+		t.Run(form, func(t *testing.T) { carriesBothWays(t, client) })
+	}
+}
+
+func carriesBothWays(t *testing.T, client func(net.Conn, string) *Conn) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +91,7 @@ func TestCarriesBothWays(t *testing.T) {
 	}
 	defer raw.Close()
 	raw.SetDeadline(time.Now().Add(20 * time.Second))
-	if err := errors.Join(both(Client(raw, password), 5), <-errs); err != nil {
+	if err := errors.Join(both(client(raw, password), 5), <-errs); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -126,6 +135,12 @@ func TestAllOfItIsRandom(t *testing.T) {
 // what is sent is short or long; what comes after them is what is sent, and
 // nothing more.
 func TestTheFirstPacketsHaveRandomSizes(t *testing.T) {
+	for form, client := range forms {
+		t.Run(form, func(t *testing.T) { firstPacketsHaveRandomSizes(t, client) })
+	}
+}
+
+func firstPacketsHaveRandomSizes(t *testing.T, client func(net.Conn, string) *Conn) {
 	for _, length := range []int{60, 180, 700, 5000} {
 		var sizes [4]map[int]int
 		for i := range sizes {
@@ -134,7 +149,7 @@ func TestTheFirstPacketsHaveRandomSizes(t *testing.T) {
 		const n = 2000
 		for range n {
 			r := &recorder{}
-			c := Client(r, password)
+			c := client(r, password)
 			for len(r.writes) < len(sizes) {
 				c.Write(make([]byte, length))
 			}
@@ -156,7 +171,7 @@ func TestTheFirstPacketsHaveRandomSizes(t *testing.T) {
 		}
 	}
 	r := &recorder{}
-	c := Client(r, password)
+	c := client(r, password)
 	for range sized {
 		c.Write([]byte{1})
 	}

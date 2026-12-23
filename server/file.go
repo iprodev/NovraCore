@@ -282,6 +282,13 @@ type Inbound struct {
 	// the name encrypted, only the CDN's own seen, where the name's DNS
 	// record says that the CDN takes it so. All, ech first, if none are
 	// given. For the ways over TLS: tls, reality, cdn and xhttp.
+	//
+	// For QUIC and scrambled ways they are what goes first, "whole" for
+	// nothing but the way's own packets, which it is if none are given: for
+	// QUIC a STUN request ("stun") or a DNS query ("dns") to each port; for
+	// a scrambled way "uneven", its second form, whose first packet has few
+	// of its bits set or many, for a filter that stops what looks random.
+	// The server reads any of them, whichever links have.
 	Forms []string `json:"forms,omitempty"`
 }
 
@@ -303,11 +310,12 @@ func (in Inbound) viaCDN() bool {
 }
 
 // forms are the forms links give for the inbound: those it names, or all
-// for a way over TLS; for a way over QUIC, those it names, or none (one
-// chain, which sends nothing first). Ech is that it goes through a CDN that
-// takes the name encrypted: that form is then the first, else left out.
+// for a way over TLS; for a way over QUIC or a scrambled one, those it
+// names, or none (one chain, which sends nothing of the kind first). Ech is
+// that it goes through a CDN that takes the name encrypted: that form is
+// then the first, else left out.
 func (in Inbound) forms(ech bool) []string {
-	if in.Type == InboundQUIC {
+	if in.Type == InboundQUIC || in.Type == InboundScrambled {
 		return in.Forms
 	}
 	if !in.overTLS() {
@@ -922,8 +930,8 @@ func (in Inbound) validate() error {
 	if in.Type != InboundQUIC && in.Obfs != "" {
 		return errors.New("obfs is for QUIC")
 	}
-	if len(in.Forms) > 0 && !in.overTLS() && in.Type != InboundQUIC {
-		return errors.New("forms are for the ways over TLS and QUIC")
+	if len(in.Forms) > 0 && !in.overTLS() && in.Type != InboundQUIC && in.Type != InboundScrambled {
+		return errors.New("forms are for the ways over TLS and QUIC, and scrambled ways")
 	}
 	if len(in.Clean) > 0 && !in.viaCDN() {
 		return errors.New("clean is for the ways through a CDN (host)")
@@ -943,6 +951,11 @@ func (in Inbound) validate() error {
 			// Nothing first (whole), or a STUN request or a DNS query.
 			if form != config.FormWhole && form != config.FormSTUN && form != config.FormDNS {
 				return fmt.Errorf("forms: %q is not whole, stun or dns", form)
+			}
+		case in.Type == InboundScrambled:
+			// All of it random (whole), or the first packet uneven.
+			if form != config.FormWhole && form != config.FormUneven {
+				return fmt.Errorf("forms: %q is not whole or uneven", form)
 			}
 		case form == config.FormECH:
 			// The name goes encrypted: where a CDN takes it so.

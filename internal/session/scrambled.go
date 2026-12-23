@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"time"
 
 	"github.com/iprodev/novracore/internal/phase"
@@ -18,7 +19,8 @@ import (
 const ScrambledName = "scrambled"
 
 // ScrambledSpec registers the session over TCP scrambled as the quic way's
-// packets are (scramble): random from the first byte to the last.
+// packets are (scramble): random from the first byte to the last, or, in the
+// second form, all but the first packet.
 var ScrambledSpec = transport.Spec{
 	Kind:     transport.KindSession,
 	Name:     ScrambledName,
@@ -33,7 +35,10 @@ const ScrambledSecretLeast = 16
 type scrambledOptions struct {
 	Server string `json:"server"`
 	// Secret is what the way is scrambled with, the same for every user.
-	Secret    string `json:"secret"`
+	Secret string `json:"secret"`
+	// First is what the first packet is like: scramble.FirstUneven for the
+	// second form; "" for the first, random as the rest.
+	First     string `json:"first"`
 	ServerKey string `json:"server_key"`
 	UserKey   string `json:"user_key"`
 }
@@ -44,6 +49,7 @@ type Scrambled struct {
 	below  transport.StreamDialer
 	server transport.Address
 	secret string
+	client func(net.Conn, string) *scramble.Conn
 	keys   keys
 }
 
@@ -63,6 +69,14 @@ func newScrambled(ctx context.Context, env transport.Env, below transport.Stage,
 	if len(opts.Secret) < ScrambledSecretLeast {
 		return nil, fmt.Errorf("%w: session scrambled: secret: %d characters at least", transport.ErrBadOptions, ScrambledSecretLeast)
 	}
+	client := scramble.Client
+	switch opts.First {
+	case "":
+	case scramble.FirstUneven:
+		client = scramble.Uneven
+	default:
+		return nil, fmt.Errorf("%w: session scrambled: first: %q is not %s", transport.ErrBadOptions, opts.First, scramble.FirstUneven)
+	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
 		return nil, err
@@ -71,7 +85,7 @@ func newScrambled(ctx context.Context, env transport.Env, below transport.Stage,
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Scrambled{below: dialer, server: server, secret: opts.Secret, keys: ks}
+	s := &Scrambled{below: dialer, server: server, secret: opts.Secret, client: client, keys: ks}
 	s.tunnel.setup(s.dial, env, s.keys, logger.With("component", ScrambledName))
 	return s, nil
 }
@@ -93,7 +107,7 @@ func (s *Scrambled) dial(ctx context.Context) (*leg, error) {
 		raw.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { raw.SetDeadline(time.Now()) })
-	conn := scramble.Client(phase.Answering(ctx, raw), s.secret)
+	conn := s.client(phase.Answering(ctx, raw), s.secret)
 	secure, agreed, err := s.keys.secure(conn)
 	stop()
 	raw.SetDeadline(time.Time{})

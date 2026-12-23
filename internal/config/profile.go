@@ -173,6 +173,10 @@ const (
 	// query (the session's option "first").
 	FormSTUN = "stun"
 	FormDNS  = "dns"
+	// FormUneven is the second form of a way over scrambled TCP, whose
+	// first packet has few of its bits set, or many, where what is random
+	// has half (the session's option "first").
+	FormUneven = "uneven"
 )
 
 // FormPlain is the form of a session that speaks plain HTTP, without TLS

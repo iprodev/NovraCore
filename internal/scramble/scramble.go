@@ -19,6 +19,9 @@
 // the server knows, by a connection's first packet alone, whether it comes
 // from a holder of the password, and whether it was sent before: one
 // recorded and sent again is told by its nonce, or by its clock.
+//
+// There is a second form (Uneven), in which the client's first packet does
+// not have as many bits set as what is random has. A server reads either.
 package scramble
 
 import (
@@ -96,7 +99,9 @@ func Client(conn net.Conn, password string) *Conn {
 // taken; where it is not, or the first packet is not from a holder of the
 // password, Read says ErrNotOurs.
 func Server(conn net.Conn, password string, fresh func(nonce []byte, clock time.Time) bool) *Conn {
-	c := over(conn, password)
+	first := &either{Conn: conn, password: password}
+	c := over(first, password)
+	first.opens = c.opens
 	c.fresh = fresh
 	return c
 }
