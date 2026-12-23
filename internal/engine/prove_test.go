@@ -87,7 +87,9 @@ func TestAWayThatIsStoppedAtOnceIsNotTaken(t *testing.T) {
 
 // Every way stopped after its first 20 KB, and none over DNS: the engine
 // connects all the same, over one made again each time it is stopped, and
-// what is asked is answered now and then.
+// what is asked is answered. A connection has some 10 KB left after its
+// handshake, for the 2.5 s it takes to see it stopped: asked every 300 ms,
+// that is not enough, and what waits crowds out what is new.
 func TestEveryWayStoppedAtOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -98,7 +100,7 @@ func TestEveryWayStoppedAtOnce(t *testing.T) {
 	began := time.Now()
 	b.again(t)
 	t.Logf("connected over %s after %v", b.e.Status().Chain, time.Since(began).Round(100*time.Millisecond))
-	if answered, asked := b.askFor(20 * time.Second); answered < asked/3 {
+	if answered, asked := b.askEvery(600*time.Millisecond, 20*time.Second); answered < asked/2 {
 		t.Errorf("%d of %d asked were answered", answered, asked)
 	} else {
 		t.Logf("%d of %d asked were answered", answered, asked)
