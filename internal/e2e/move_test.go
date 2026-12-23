@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,11 +232,12 @@ func (b *moveBench) echoThrough(t *testing.T, size int, pace time.Duration, duri
 		}
 		sent <- nil
 	}()
-	began := time.Now()
+	var began atomic.Int64
+	began.Store(time.Now().UnixNano())
 	if during != nil {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
-			began = time.Now()
+			began.Store(time.Now().UnixNano())
 			during()
 		}()
 	}
@@ -250,7 +252,7 @@ func (b *moveBench) echoThrough(t *testing.T, size int, pace time.Duration, duri
 	if !bytes.Equal(got, data) {
 		t.Fatal("what came back is not what was sent")
 	}
-	return time.Since(began)
+	return time.Since(time.Unix(0, began.Load()))
 }
 
 // waitStatus waits, for at most within, for the engine's status to be as
