@@ -375,17 +375,19 @@ func quicChain(exit string, in Inbound, pin, public, user []byte) (config.Chain,
 // server's name alone.
 var tinyPieces = map[string]any{"size": []int{1, 4}, "delay_ms": []int{5, 15}, "name_only": true}
 
-// withForm is chain c whose session sends its ClientHello in form; ech is
-// the "ech" option of the forms whose name goes encrypted.
+// withForm is chain c whose session sends its ClientHello, or what goes
+// first, in form; ech is the "ech" option of the forms whose name goes
+// encrypted.
 func withForm(c config.Chain, form string, ech map[string]string) (config.Chain, error) {
 	var so map[string]any
 	if err := json.Unmarshal(c.Session.Options, &so); err != nil {
 		return config.Chain{}, err
 	}
-	if c.Session.Type == session.QUICName {
-		// What goes first, before QUIC: nothing for whole.
+	if c.Session.Type == session.QUICName || c.Session.Type == session.ScrambledName {
+		// What goes first: before QUIC, nothing for whole; of a scrambled
+		// way, the first packet, random as the rest for whole.
 		delete(so, "first")
-		if form == config.FormSTUN || form == config.FormDNS {
+		if form == config.FormSTUN || form == config.FormDNS || form == config.FormUneven {
 			so["first"] = form
 		}
 		st, err := stage(so)

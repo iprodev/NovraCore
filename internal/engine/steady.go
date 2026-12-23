@@ -132,16 +132,16 @@ type addrAt struct {
 
 // kindOf is the kind of way c is: its session stage's type, and where its
 // form is another protocol on the wire, the form too: QUIC that begins as
-// STUN or as DNS, XHTTP over HTTP/3 or without TLS, WebRTC through relays; or
-// where another name is seen on it: through a CDN with the server's name
-// encrypted. The other forms of TLS (whole, in pieces, the name in pieces)
-// are one kind.
+// STUN or as DNS, scrambled TCP that begins unevenly, XHTTP over HTTP/3 or
+// without TLS, WebRTC through relays; or where another name is seen on it:
+// through a CDN with the server's name encrypted. The other forms of TLS
+// (whole, in pieces, the name in pieces) are one kind.
 func kindOf(c config.Chain) string {
 	if c.Session == nil {
 		return c.Stages()
 	}
 	switch f := c.Session.Form(); f {
-	case config.FormSTUN, config.FormDNS, config.FormH3, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH:
+	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH:
 		return c.Session.Type + "·" + f
 	}
 	return c.Session.Type

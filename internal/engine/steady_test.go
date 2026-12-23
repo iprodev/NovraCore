@@ -49,6 +49,8 @@ func TestKindsOfWay(t *testing.T) {
 		{"quic", nil, "quic"},
 		{"quic", map[string]any{"first": "stun"}, "quic·stun"},
 		{"quic", map[string]any{"first": "dns"}, "quic·dns"},
+		{"scrambled", nil, "scrambled"},
+		{"scrambled", map[string]any{"first": "uneven"}, "scrambled·uneven"},
 		{"xhttp", nil, "xhttp"},
 		{"xhttp", map[string]any{"http3": true}, "xhttp·h3"},
 		{"xhttp", map[string]any{"plain": true}, "xhttp·plain"},

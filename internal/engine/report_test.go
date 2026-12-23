@@ -42,7 +42,8 @@ func novraChain(t *testing.T, kind string, opts map[string]any) config.Chain {
 }
 
 // A QUIC way with its packets scrambled is told of apart from a plain one,
-// with the form of its first packets as before.
+// with the form of its first packets as before; and scrambled TCP's second
+// form apart from its first.
 func TestAScrambledQUICWayIsToldApart(t *testing.T) {
 	for _, c := range []struct {
 		kind      string
@@ -54,6 +55,7 @@ func TestAScrambledQUICWayIsToldApart(t *testing.T) {
 		{"quic", map[string]any{"server": "s.example.org:443", "obfs": "x"}, "quic-obfs", ""},
 		{"quic", map[string]any{"server": "s.example.org:443", "obfs": "x", "first": "stun"}, "quic-obfs", "stun"},
 		{"scrambled", map[string]any{"server": "s.example.org:443", "secret": "x"}, "scrambled", ""},
+		{"scrambled", map[string]any{"server": "s.example.org:443", "secret": "x", "first": "uneven"}, "scrambled", "uneven"},
 	} {
 		try, ok := tryOf(novraChain(t, c.kind, c.opts), attempt{})
 		if !ok || try.Way != c.way || try.Form != c.form || try.Port != 443 {

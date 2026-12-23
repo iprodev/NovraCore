@@ -29,7 +29,7 @@ func TestEveryKindOfWayIsFilled(t *testing.T) {
 		server.Inbound{Type: server.InboundQUIC, Listen: quic, Address: quic, Name: "q.novra.test"},
 		server.Inbound{Type: server.InboundWebRTC, Listen: rtc, Address: rtc, User: "novraice", Secret: "alongenoughsecretforICE1"},
 		server.Inbound{Type: server.InboundXHTTP, Listen: x, Address: x, Name: "x.novra.test", Path: "/k3v9q2m7x1"},
-		server.Inbound{Type: server.InboundScrambled, Listen: plain, Address: plain, Secret: "a-long-enough-secret"},
+		server.Inbound{Type: server.InboundScrambled, Listen: plain, Address: plain, Secret: "a-long-enough-secret", Forms: []string{config.FormWhole, config.FormUneven}},
 	)
 	e := New(Config{Registry: builtin.Registry(), Logger: testLog(t)})
 	ectx, stopEngine := context.WithCancel(ctx)
@@ -53,7 +53,7 @@ func TestEveryKindOfWayIsFilled(t *testing.T) {
 		}
 		kinds[kindOf(c)] = true
 	}
-	if len(kinds) < 6 {
+	if len(kinds) < 7 {
 		t.Errorf("only %v were tried", kinds)
 	}
 }

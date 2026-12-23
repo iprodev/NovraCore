@@ -254,8 +254,9 @@ type Try struct {
 	// Way is its kind, as the server names its ways in: "tls",
 	// "reality", "xhttp", "cdn", "quic", "webrtc", "ssh", "scrambled" or
 	// "dns"; "quic-obfs" is a QUIC way with its packets scrambled. Form is
-	// how a TLS ClientHello was sent ("whole", "pieces"), where the way
-	// says.
+	// how a TLS ClientHello was sent ("whole", "pieces"), or what went
+	// first ("stun", "dns"; "uneven", scrambled TCP's second form), where
+	// the way says.
 	Way  string `json:"way"`
 	Form string `json:"form,omitempty"`
 	// Port is the port it was reached on.
