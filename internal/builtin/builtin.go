@@ -22,6 +22,7 @@ var Specs = []transport.Spec{
 	session.CDNSpec,
 	session.XHTTPSpec,
 	session.SSHSpec,
+	session.ScrambledSpec,
 	session.QUICSpec,
 	session.WebRTCSpec,
 	exit.RelaySpec,

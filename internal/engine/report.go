@@ -35,7 +35,7 @@ func wayOf(c config.Chain) (way, form string, port int, ok bool) {
 		return "", "", 0, false
 	}
 	switch c.Session.Type {
-	case novrasession.TLSName, novrasession.RealityName, novrasession.XHTTPName, novrasession.CDNName, novrasession.QUICName, novrasession.WebRTCName, novrasession.SSHName:
+	case novrasession.TLSName, novrasession.RealityName, novrasession.XHTTPName, novrasession.CDNName, novrasession.QUICName, novrasession.WebRTCName, novrasession.SSHName, novrasession.ScrambledName:
 		way = c.Session.Type
 	case novrasession.NoiseKCPName:
 		way = "dns"

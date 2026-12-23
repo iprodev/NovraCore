@@ -92,7 +92,7 @@ func newRealityInbound(in Inbound, key []byte, cfg session.ServerConfig, handle 
 	}
 	return &realityInbound{
 		key: priv, names: names, target: in.Target, cert: cert, session: cfg, handle: handle,
-		seen: newReplays(realityKept), log: log, now: time.Now, shapes: map[string]*siteShape{},
+		seen: newReplays(realityWindow, realityKept), log: log, now: time.Now, shapes: map[string]*siteShape{},
 	}, nil
 }
 
@@ -327,23 +327,25 @@ func (r *realityInbound) toTarget(ctx context.Context, conn net.Conn, read []byt
 	transport.Join(ctx, idle{conn, decoyTimeout}, idle{back, decoyTimeout})
 }
 
-// replays remembers the notes seen within the window, in two generations.
+// replays remembers the notes seen within the window a clock may be off by,
+// in two generations.
 type replays struct {
 	mu       sync.Mutex
+	window   time.Duration
 	max      int
 	now, old map[string]struct{}
 	turned   time.Time
 }
 
-func newReplays(max int) *replays {
-	return &replays{max: max, now: map[string]struct{}{}, old: map[string]struct{}{}}
+func newReplays(window time.Duration, max int) *replays {
+	return &replays{window: window, max: max, now: map[string]struct{}{}, old: map[string]struct{}{}}
 }
 
 // first reports whether id is seen for the first time, and remembers it.
 func (r *replays) first(id []byte, at time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if at.Sub(r.turned) > 2*realityWindow || len(r.now) >= r.max {
+	if at.Sub(r.turned) > 2*r.window || len(r.now) >= r.max {
 		r.old, r.now, r.turned = r.now, map[string]struct{}{}, at
 	}
 	k := string(id)

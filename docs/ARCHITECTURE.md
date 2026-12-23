@@ -2463,6 +2463,31 @@ connection that stopped is not to be waited for.
   due, for 3 s, the status says `stalled`: the app and its notification do
   not say that it is connected then.
 
+**Scrambled TCP** (implemented, core v0.79.0; experimental). The
+`scrambled` way (`internal/scramble`, `session.ScrambledName`) is there to
+try whether a network leaves alone what it does not know: it does to TCP
+what the quic way's scrambling does to QUIC's packets, so that the two can be
+compared. From the first byte to the last each side is random: a nonce, and
+then what is sent XORed with ChaCha20's stream under a key from the way's
+secret, which the links carry. No header, no name and no length is seen that
+is always the same. The first eight pieces each side writes say, in the
+stream, how long they are and how many bytes after them are to be thrown
+away, both drawn at random (up to 1300 bytes in all), so that the sizes of
+its first packets are other ones each time; after them the stream is what is
+sent and nothing more. The session inside is secured as on any way (§8.1),
+and who a user is, is checked there.
+
+Whoever does not hold the secret gets no answer. The client's stream begins
+with its clock and a proof of the clock and the nonce, made with the secret,
+as random to look at as the rest; the server looks at the first packet of a
+connection alone, as a reality way does at the hello, and takes it if the
+proof is right, the clock within six hours of its own, and the nonce not seen
+before (kept in memory for twice as long, until the server starts again).
+Anything else, a client's first packet recorded and sent again among it, is
+read and not answered, and the connection closed after 40 s to 3 min, a time
+drawn before anything came. In links the way comes after the others
+that are not over DNS; in reports it is a way of its own.
+
 A typical ladder:
 
 1. WARP over WireGuard
