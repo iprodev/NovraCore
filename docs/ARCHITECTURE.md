@@ -2486,7 +2486,9 @@ before (kept in memory for twice as long, until the server starts again).
 Anything else, a client's first packet recorded and sent again among it, is
 read and not answered, and the connection closed after 40 s to 3 min, a time
 drawn before anything came. In links the way comes after the others
-that are not over DNS; in reports it is a way of its own.
+that are not over DNS; in reports it is a way of its own, and so is a QUIC
+way with its packets scrambled (`quic-obfs`, since core v0.80.0), for the two
+to be compared.
 
 A typical ladder:
 

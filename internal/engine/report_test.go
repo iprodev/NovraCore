@@ -41,6 +41,27 @@ func novraChain(t *testing.T, kind string, opts map[string]any) config.Chain {
 	return config.Chain{Exit: stage(map[string]any{"type": "relay"}), Session: &sess, Carrier: stage(map[string]any{"type": "direct"})}
 }
 
+// A QUIC way with its packets scrambled is told of apart from a plain one,
+// with the form of its first packets as before.
+func TestAScrambledQUICWayIsToldApart(t *testing.T) {
+	for _, c := range []struct {
+		kind      string
+		opts      map[string]any
+		way, form string
+	}{
+		{"quic", map[string]any{"server": "s.example.org:443"}, "quic", ""},
+		{"quic", map[string]any{"server": "s.example.org:443", "obfs": ""}, "quic", ""},
+		{"quic", map[string]any{"server": "s.example.org:443", "obfs": "x"}, "quic-obfs", ""},
+		{"quic", map[string]any{"server": "s.example.org:443", "obfs": "x", "first": "stun"}, "quic-obfs", "stun"},
+		{"scrambled", map[string]any{"server": "s.example.org:443", "secret": "x"}, "scrambled", ""},
+	} {
+		try, ok := tryOf(novraChain(t, c.kind, c.opts), attempt{})
+		if !ok || try.Way != c.way || try.Form != c.form || try.Port != 443 {
+			t.Errorf("%s %v is told of as %q, %q, port %d", c.kind, c.opts, try.Way, try.Form, try.Port)
+		}
+	}
+}
+
 func TestReportOfWhatWasTried(t *testing.T) {
 	chains := []config.Chain{
 		novraChain(t, "reality", map[string]any{"server": "s1.example.org:443", "name": "www.example.com"}),
