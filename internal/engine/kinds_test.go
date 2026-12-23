@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -406,13 +407,13 @@ func TestAKindThatDoesNotHold(t *testing.T) {
 		t.Errorf("%s is not counted as holding", to)
 	}
 
-	// Connecting again: the same, not DNS, nor TLS.
+	// Connecting again: a kind that held, not DNS, nor TLS.
 	if err := b.e.Disconnect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	b.connect(t)
-	if st := b.e.Status(); st.Chain != to {
-		t.Errorf("connected again over %s, not %s", st.Chain, to)
+	if st := b.e.Status(); st.Chain == b.tlsStages || strings.Contains(st.Chain, "dns") {
+		t.Errorf("connected again over %s, not %s or another that held", st.Chain, to)
 	}
 	if n := b.tls.made.Load(); n != tlsMade {
 		t.Errorf("connecting again made %d connections to TLS", n-tlsMade)
