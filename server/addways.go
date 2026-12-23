@@ -66,13 +66,14 @@ type WaySpec struct {
 }
 
 // WayTypes are the types of ways in, in the order they are offered.
-var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundWebRTC, InboundSSH, InboundCDN, InboundDNS, InboundTURN}
+var WayTypes = []string{InboundTLS, InboundReality, InboundXHTTP, InboundQUIC, InboundWebRTC, InboundSSH, InboundScrambled, InboundCDN, InboundDNS, InboundTURN}
 
 // WebRTCPort is where a WebRTC way listens unless told: a media server's
 // (LiveKit's) one UDP port.
 const WebRTCPort = 7882
 
-// The ports each type of way is put on, if free, before one at random.
+// The ports each type of way is put on, if free, before one at random. A
+// scrambled way has none: it is no protocol that has a port.
 var usualPorts = map[string][]int{
 	InboundTLS:     {443, 8443, 2096, 2087},
 	InboundReality: {443, 8443, 2087},
@@ -335,6 +336,12 @@ func NewWay(f *File, spec WaySpec) (Inbound, error) {
 			user = "ubuntu"
 		}
 		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), User: user, Secret: randomHex(16)}
+	case InboundScrambled:
+		p, err := pick("tcp")
+		if err != nil {
+			return Inbound{}, err
+		}
+		in = Inbound{Type: kind, Listen: ":" + strconv.Itoa(p), Address: at(p), Secret: randomHex(16)}
 	case InboundWebRTC:
 		p, err := pick("udp")
 		if err != nil {
@@ -484,8 +491,8 @@ type WayView struct {
 	Target   string `json:"target,omitempty"`
 	Disabled bool   `json:"disabled"`
 	// What else the way is made with, as it can be changed (no secrets:
-	// an SSH way's password and a QUIC way's scrambling password are not
-	// shown).
+	// an SSH way's password, a scrambled way's secret and a QUIC way's
+	// scrambling password are not shown).
 	Address     string   `json:"address,omitempty"`
 	ServerNames []string `json:"server_names,omitempty"`
 	Path        string   `json:"path,omitempty"`
@@ -692,7 +699,8 @@ type ChangeWayRequest struct {
 	// Relays, the relays a WebRTC way is reached through (all of them).
 	Peers  *[]string `json:"peers,omitempty"`
 	Relays *[]Relay  `json:"relays,omitempty"`
-	// NewSecret gives an SSH way a new password, a WebRTC way a new ICE
+	// NewSecret gives an SSH way a new password, a scrambled way a new
+	// secret, a WebRTC way a new ICE
 	// name and password, a TURN way a new secret (its users'
 	// credentials change), a scrambled QUIC way a new scrambling password.
 	NewSecret bool `json:"new_secret,omitempty"`
@@ -779,7 +787,7 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	}
 	if req.NewSecret {
 		switch {
-		case in.Type == InboundSSH:
+		case in.Type == InboundSSH, in.Type == InboundScrambled:
 			in.Secret = randomHex(16)
 		case in.Type == InboundWebRTC:
 			c := rtc.NewCredentials()

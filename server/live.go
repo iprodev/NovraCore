@@ -284,6 +284,14 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		x := newSSHInbound(in, key, cfg, s.handle, s.log.With("component", "ssh"))
 		s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(key.PublicKey()), "congestion", ccName(cc))
 		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
+	case InboundScrambled:
+		ln, cc, err := listenTCP(in.listen(), s.log)
+		if err != nil {
+			return nil, nil, err
+		}
+		x := newScrambledInbound(in, cfg, s.handle, s.now, s.log.With("component", "scrambled"))
+		s.log.Info("serving scrambled TCP", "listen", ln.Addr().String(), "congestion", ccName(cc))
+		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundWebRTC:
 		rc, err := s.webrtcCertificate()
 		if err != nil {

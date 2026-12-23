@@ -128,6 +128,8 @@ const (
 	InboundSSH     = "ssh"
 	InboundWebRTC  = "webrtc"
 	InboundTURN    = "turn"
+	// InboundScrambled is TCP scrambled as a quic way's packets are.
+	InboundScrambled = "scrambled"
 )
 
 // maxHopPorts bounds the ports a QUIC inbound hops over.
@@ -254,6 +256,9 @@ type Inbound struct {
 	// clients from the link; its DTLS certificate, whose fingerprint links
 	// carry, is WebRTCCertificateFile beside the file. Address is where
 	// clients send to (UDP; port: Listen's).
+	//
+	// For a scrambled way, Secret is what it is scrambled with, which the
+	// links carry. Address is where clients connect (port: Listen's).
 	//
 	// For TURN, Secret is what users' credentials are made with (TURN
 	// REST); Ports, if given, the range the relay's own ports are taken
@@ -899,8 +904,8 @@ func (in Inbound) validate() error {
 	if in.Type != InboundSSH && in.Type != InboundWebRTC && in.User != "" {
 		return errors.New("user is for SSH and WebRTC")
 	}
-	if in.Type != InboundSSH && in.Type != InboundWebRTC && in.Type != InboundTURN && in.Secret != "" {
-		return errors.New("secret is for SSH, WebRTC and TURN")
+	if in.Type != InboundSSH && in.Type != InboundWebRTC && in.Type != InboundTURN && in.Type != InboundScrambled && in.Secret != "" {
+		return errors.New("secret is for SSH, WebRTC, TURN and scrambled ways")
 	}
 	if in.Type != InboundTURN && len(in.Peers) > 0 {
 		return errors.New("peers are for TURN")
@@ -1143,6 +1148,22 @@ func (in Inbound) validate() error {
 		if in.Banner != "" && (!strings.HasPrefix(in.Banner, "SSH-2.0-") || len(in.Banner) > 200 || strings.ContainsAny(in.Banner, "\r\n")) {
 			return errors.New("banner: what the server says it is, as SSH-2.0-OpenSSH_9.6")
 		}
+	case InboundScrambled:
+		if in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Decoy != "" || in.Fingerprint != "" {
+			return errors.New("name, certificate, decoy and fingerprint are not for a scrambled way")
+		}
+		if in.Listen == "" {
+			return errors.New("listen: the port, which has no usual one")
+		}
+		if in.Address == "" {
+			return errors.New("needs the address clients connect to")
+		}
+		if _, err := in.address(); err != nil {
+			return fmt.Errorf("address: %v", err)
+		}
+		if len(in.Secret) < session.ScrambledSecretLeast {
+			return fmt.Errorf("secret: what the way is scrambled with, %d characters at least", session.ScrambledSecretLeast)
+		}
 	case InboundWebRTC:
 		if in.Name != "" || in.Certificate != "" || in.CertificateKey != "" || in.Decoy != "" || in.Fingerprint != "" {
 			return errors.New("name, certificate, decoy and fingerprint are not for WebRTC")
@@ -1164,7 +1185,7 @@ func (in Inbound) validate() error {
 	case InboundTURN:
 		return in.checkTURN()
 	default:
-		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundWebRTC, InboundTURN, InboundDNS)
+		return fmt.Errorf("unknown type %q (want %s, %s, %s, %s, %s, %s, %s, %s, %s or %s)", in.Type, InboundTLS, InboundReality, InboundCDN, InboundXHTTP, InboundQUIC, InboundSSH, InboundWebRTC, InboundScrambled, InboundTURN, InboundDNS)
 	}
 	return nil
 }
@@ -1340,7 +1361,7 @@ func (in Inbound) checkHosts() error {
 			if in.viaCDN() && net.ParseIP(h.Name) != nil {
 				return bad("name: the name the CDN serves the server under, not an address")
 			}
-			if in.Type == InboundSSH || in.Type == InboundWebRTC || in.Plain {
+			if in.Type == InboundSSH || in.Type == InboundWebRTC || in.Type == InboundScrambled || in.Plain {
 				return bad("name: not for this way, which asks for no name")
 			}
 		}

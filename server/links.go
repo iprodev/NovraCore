@@ -308,6 +308,33 @@ func sshChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, 
 	return directChain(exit, so, public, user)
 }
 
+// scrambledChain is the chain of a scrambled way in.
+func scrambledChain(exit string, in Inbound, public, user []byte) (config.Chain, error) {
+	addr, err := in.address()
+	if err != nil {
+		return config.Chain{}, err
+	}
+	return directChain(exit, map[string]any{"type": session.ScrambledName, "server": addr.String(), "secret": in.Secret}, public, user)
+}
+
+// scrambledLater puts the chains over scrambled TCP behind the others that
+// are not over DNS: an experiment, it is not what is tried first where
+// nothing is known.
+func scrambledLater(chains []config.Chain) []config.Chain {
+	var out, scrambled []config.Chain
+	at := 0 // after the last that is not over DNS
+	for _, c := range chains {
+		if c.Session != nil && c.Session.Type == session.ScrambledName {
+			scrambled = append(scrambled, c)
+			continue
+		}
+		if out = append(out, c); !c.OverDNS() {
+			at = len(out)
+		}
+	}
+	return slices.Insert(out, at, scrambled...)
+}
+
 // webrtcChain is the chain of a WebRTC way in, its DTLS certificate's
 // fingerprint named.
 func webrtcChain(exit string, in Inbound, pin, public, user []byte) (config.Chain, error) {
@@ -500,6 +527,7 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]b
 			chains = append(chains, cs...)
 		}
 	}
+	chains = scrambledLater(chains)
 	host := serverName(f)
 	name := host
 	if u != nil {
@@ -539,6 +567,8 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 		c, err = xhttpChain(exit, in, pin, public, userKey)
 	case InboundSSH:
 		c, err = sshChain(exit, in, pin, public, userKey)
+	case InboundScrambled:
+		c, err = scrambledChain(exit, in, public, userKey)
 	case InboundWebRTC:
 		c, err = webrtcChain(exit, in, pin, public, userKey)
 	case InboundQUIC:
