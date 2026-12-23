@@ -28,8 +28,13 @@ var errCarriesNothing = errors.New("carries nothing")
 // reportTimeout bounds telling the server how the ways did.
 const reportTimeout = 30 * time.Second
 
-// wayOf names a chain to a Novra server as its server names its ways in:
-// its kind, the form of its TLS, and the port it reaches.
+// quicObfs is what a QUIC way whose packets are scrambled is called in the
+// reports: apart from one that is not, to be compared with scrambled TCP.
+const quicObfs = "quic-obfs"
+
+// wayOf names a chain to a Novra server as its server names its ways in
+// (a QUIC way scrambled: quicObfs): its kind, the form of its TLS, and the
+// port it reaches.
 func wayOf(c config.Chain) (way, form string, port int, ok bool) {
 	if c.Session == nil || c.Exit.Type != exit.RelayName {
 		return "", "", 0, false
@@ -44,12 +49,16 @@ func wayOf(c config.Chain) (way, form string, port int, ok bool) {
 	}
 	var o struct {
 		Server string `json:"server"`
+		Obfs   string `json:"obfs"`
 	}
-	if json.Unmarshal(c.Session.Options, &o) == nil && o.Server != "" {
+	if json.Unmarshal(c.Session.Options, &o) == nil {
 		if _, p, err := net.SplitHostPort(o.Server); err == nil {
 			if ap, err := netip.ParseAddrPort("0.0.0.0:" + p); err == nil {
 				port = int(ap.Port())
 			}
+		}
+		if way == novrasession.QUICName && o.Obfs != "" {
+			way = quicObfs
 		}
 	}
 	return way, c.Session.Form(), port, true
