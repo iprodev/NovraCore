@@ -302,9 +302,15 @@ func (b *kindsBench) ask() bool {
 // askFor asks every 300 ms for d, and returns how many were answered of
 // how many.
 func (b *kindsBench) askFor(d time.Duration) (answered, asked int) {
+	return b.askEvery(300*time.Millisecond, d)
+}
+
+// askEvery asks once in every for d, and returns how many were answered of
+// how many.
+func (b *kindsBench) askEvery(every, d time.Duration) (answered, asked int) {
 	var n, ok atomic.Int64
 	var wg sync.WaitGroup
-	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(every) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
