@@ -78,8 +78,12 @@ func TestLanesSpreadStreams(t *testing.T) {
 	}
 	defer busy.Close()
 	css := laneSessions(t, tn, 3)
-	if n := srv.sessions.Len(); n != 3 {
-		t.Errorf("the server has %d sessions, want 3", n)
+	// The server counts one once it has told the client that it is there.
+	for end := time.Now().Add(5 * time.Second); srv.sessions.Len() != 3; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Errorf("the server has %d sessions, want 3", srv.sessions.Len())
+			break
+		}
 	}
 	if got := streamsOf(css); got[0] != 1 || got[1] != 0 || got[2] != 0 {
 		t.Fatalf("streams by lane %v; the first stream is not on the first lane", got)
