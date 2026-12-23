@@ -76,9 +76,15 @@ type untold struct {
 	list   []untoldTry
 	loaded bool
 	// made are the ways that connected and whose fate is not known yet;
-	// ended, when the last way of each chain told to be choked was made.
-	made  map[string]madeWay
-	ended map[string]time.Time
+	// told, the last way of each chain whose fate was told: when it was
+	// made, and whether as choked.
+	made map[string]madeWay
+	told map[string]wayTold
+}
+
+type wayTold struct {
+	made   time.Time
+	choked bool
 }
 
 type untoldTry struct {
@@ -148,6 +154,8 @@ func (e *Engine) madeWay(s *session, network string, c config.Chain, a attempt) 
 	if had {
 		e.keepTry(s, before.network, before.chain, before.a)
 	}
+	// The application may be gone before more is known.
+	e.saveTries()
 }
 
 // fateOf has c's server told what became of one of its ways on network, by
@@ -168,15 +176,16 @@ func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.
 	d := c.Digest()
 	u := &e.untold
 	u.mu.Lock()
-	if !n.Made.IsZero() && n.Made.Equal(u.ended[d]) {
+	stopped := a.proof.health == choked
+	if before, ok := u.told[d]; ok && !n.Made.IsZero() && n.Made.Equal(before.made) && (before.choked || !stopped) {
 		u.mu.Unlock()
-		return // told to be choked, and let go since
+		return // told so, and let go since
 	}
-	if a.proof.health == choked && !n.Made.IsZero() {
-		if u.ended == nil || len(u.ended) >= 256 {
-			u.ended = map[string]time.Time{}
+	if !n.Made.IsZero() {
+		if u.told == nil || len(u.told) >= 256 {
+			u.told = map[string]wayTold{}
 		}
-		u.ended[d] = n.Made
+		u.told[d] = wayTold{n.Made, stopped}
 	}
 	m, made := u.made[d]
 	if made = made && n.Lane == 0 && !n.Told; made {

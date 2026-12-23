@@ -161,22 +161,35 @@ func TestAWayGivenUpIsReported(t *testing.T) {
 	run([]config.Chain{stuck}, givenUp(700*time.Millisecond))
 	run([]config.Chain{stuck}, givenUp(3300*time.Millisecond))
 	var got []server.Report
-	run([]config.Chain{p.Chains[0]}, func(eng *engine.Engine) {
-		for range 500 {
-			if got = s.Reports(0, time.Time{}); len(got) > 0 {
-				break
+	told := func(reports int) func(*engine.Engine) {
+		return func(eng *engine.Engine) {
+			for range 500 {
+				if got = s.Reports(0, time.Time{}); len(got) >= reports {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
 			}
-			time.Sleep(20 * time.Millisecond)
+			if err := eng.Disconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
 		}
-	})
-	if len(got) != 1 || len(got[0].Tries) != 2 {
+	}
+	run([]config.Chain{p.Chains[0]}, told(1))
+	if len(got) != 1 || len(got[0].Tries) != 1 {
 		t.Fatalf("the server was told: %+v", got)
 	}
-	up, ok := got[0].Tries[0], got[0].Tries[1]
+	up := got[0].Tries[0]
 	if up.OK || up.Why != "given_up" || up.Phases["connect"] == 0 || up.Phases["answer"] != 0 || up.Phases["handshake"] != 0 {
 		t.Errorf("the way given up: %+v", up)
 	}
-	if !ok.OK || ok.Phases["answer"] == 0 || ok.Phases["handshake"] < ok.Phases["answer"] {
+	// What became of the way that connected is told the next time: it was
+	// let go soon.
+	run([]config.Chain{p.Chains[0]}, told(2))
+	if len(got) != 2 || len(got[1].Tries) != 1 {
+		t.Fatalf("the server was told then: %+v", got)
+	}
+	ok := got[1].Tries[0]
+	if !ok.OK || ok.Phases["answer"] == 0 || ok.Phases["handshake"] < ok.Phases["answer"] || ok.Fate != "healthy" {
 		t.Errorf("the way that connected: %+v", ok)
 	}
 }
@@ -284,8 +297,9 @@ func TestARefusedUserIsNotTriedAgain(t *testing.T) {
 	}
 }
 
-// Once connected, the engine tells the server how the ways did, unless it
-// is told not to.
+// The engine tells the server how the ways did, unless it is told not to:
+// what became of one that connected, a minute on or once it is let go, over
+// the next connection.
 func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 	for _, off := range []bool{false, true} {
 		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
@@ -321,12 +335,22 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 			if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			for eng.Status().State != engine.StateConnected {
-				if st := eng.Status(); st.State == engine.StateFailed || ctx.Err() != nil {
-					t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+			connected := func() {
+				for eng.Status().State != engine.StateConnected {
+					if st := eng.Status(); st.State == engine.StateFailed || ctx.Err() != nil {
+						t.Fatalf("the engine is %s: %s", st.StateName, st.Error)
+					}
+					time.Sleep(20 * time.Millisecond)
 				}
-				time.Sleep(20 * time.Millisecond)
 			}
+			connected()
+			if err := eng.Disconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			connected()
 			var got []server.Report
 			for range 100 {
 				if got = s.Reports(0, time.Time{}); len(got) > 0 {
@@ -348,7 +372,7 @@ func TestTheEngineReportsHowTheWaysDid(t *testing.T) {
 				t.Fatalf("the report: %+v", r)
 			}
 			ok := r.Tries[len(r.Tries)-1]
-			if ok.Way != "tls" || ok.Form != "whole" || !ok.OK || ok.Port == 0 {
+			if ok.Way != "tls" || ok.Form != "whole" || !ok.OK || ok.Port == 0 || ok.Fate != "healthy" || ok.LivedMS < 0 {
 				t.Errorf("the way that connected: %+v", ok)
 			}
 			// The server was asked how its ways did, and the answer kept.
