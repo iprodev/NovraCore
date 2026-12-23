@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // Memory keeps a name's last good addresses between runs.
@@ -276,6 +277,7 @@ func connected(ctx context.Context, network string) func(net.Conn, error) (net.C
 	return func(c net.Conn, err error) (net.Conn, error) {
 		if err == nil && strings.HasPrefix(network, "tcp") {
 			phase.Mark(ctx, phase.Connect)
+			wire.TCP(ctx, c)
 		}
 		return c, err
 	}

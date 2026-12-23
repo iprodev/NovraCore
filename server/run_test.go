@@ -707,16 +707,17 @@ func TestReports(t *testing.T) {
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for range reportsPerSession + 2 {
-		if err := ch.Stages()[0].(reporter).Report(ctx, sent); err != nil {
-			t.Fatal(err)
+	for i := range reportsAtOnce + 2 {
+		err := ch.Stages()[0].(reporter).Report(ctx, sent)
+		if want := i < reportsAtOnce; (err == nil) != want {
+			t.Fatalf("report %d: %v", i, err)
 		}
 	}
 	var got struct{ Reports []Report }
 	if _, err := ts.call("GET", "/api/reports", nil, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Reports) != reportsPerSession {
+	if len(got.Reports) != reportsAtOnce {
 		t.Fatalf("%d reports kept", len(got.Reports))
 	}
 	r := got.Reports[0]
@@ -724,7 +725,7 @@ func TestReports(t *testing.T) {
 		t.Errorf("report: %+v", r)
 	}
 	last := got.Reports[len(got.Reports)-1]
-	if _, err := ts.call("GET", "/api/reports?after="+strconv.FormatInt(r.Seq, 10), nil, &got); err != nil || len(got.Reports) != reportsPerSession-1 {
+	if _, err := ts.call("GET", "/api/reports?after="+strconv.FormatInt(r.Seq, 10), nil, &got); err != nil || len(got.Reports) != reportsAtOnce-1 {
 		t.Errorf("after the first: %d, %v", len(got.Reports), err)
 	}
 	if _, err := ts.call("GET", "/api/reports?since="+last.Time.Add(time.Second).Format(time.RFC3339), nil, &got); err != nil || len(got.Reports) != 0 {

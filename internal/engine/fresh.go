@@ -356,14 +356,15 @@ func (e *Engine) orderFresh(chains []config.Chain, remembered, network string, n
 
 // noteRace counts a race's ending: the chain that connected, and those
 // that failed (not those called off because another connected, nor those
-// whose server refused the user: that is the account, not the way).
+// whose server refused the user: that is the account, not the way; those
+// that went silent once up are counted apart: settle).
 func (e *Engine) noteRace(network string, chains []config.Chain, won int, failures []failureOf, now time.Time) {
 	if won >= 0 {
 		e.note(network, chains[won], connectedOnce, now)
 	}
 	for _, f := range failures {
 		var refused *noise.RefusedError
-		if f.err == nil || errors.Is(f.err, context.Canceled) || errors.As(f.err, &refused) {
+		if f.err == nil || errors.Is(f.err, context.Canceled) || errors.Is(f.err, errChoked) || errors.As(f.err, &refused) {
 			continue
 		}
 		e.note(network, chains[f.index], failedOnce, now)
@@ -373,6 +374,27 @@ func (e *Engine) noteRace(network string, chains []config.Chain, won int, failur
 type failureOf struct {
 	index int
 	err   error
+}
+
+// failures are chains that failed in a round not over yet.
+type failures struct {
+	mu   sync.Mutex
+	list []failureOf
+}
+
+func (f *failures) add(one failureOf) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.list = append(f.list, one)
+}
+
+// take returns them, and forgets them.
+func (f *failures) take() []failureOf {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.list
+	f.list = nil
+	return list
 }
 
 // noteWay counts a way's news: one that held (its first connection's), or

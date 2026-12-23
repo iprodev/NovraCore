@@ -51,6 +51,10 @@ type Handler interface {
 	// returns the connection, or refuse to turn it away with a reset;
 	// one of the two, once.
 	Stream(flow Flow, accept func() (net.Conn, error), refuse func())
+	// Refuses says whether datagrams of flow go nowhere, as is known at
+	// once, without waiting for anything: the application is told so
+	// (ICMP port unreachable), and need not wait to learn it.
+	Refuses(flow Flow) bool
 	// Datagrams is called for the first datagram of a flow, with a
 	// socket that reads what the application sends to flow.Dst from
 	// flow.Src and writes what goes back. The handler closes it.
@@ -137,7 +141,12 @@ func NewGateway(mtu int, handler Handler) (*Gateway, error) {
 		}
 		go handler.Datagrams(flowOf(r.ID()), gonet.NewUDPConn(&queue, endpoint))
 	})
-	inner.SetTransportProtocolHandler(udp.ProtocolNumber, datagrams.HandlePacket)
+	inner.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, packet *stack.PacketBuffer) bool {
+		if handler.Refuses(flowOf(id)) {
+			return false // the stack answers for a port nobody is on
+		}
+		return datagrams.HandlePacket(id, packet)
+	})
 	return g, nil
 }
 

@@ -11,7 +11,6 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
-	"github.com/iprodev/novracore/internal/transport"
 )
 
 // ErrNoFaster is returned by Faster for a connection whose chain is not
@@ -183,7 +182,7 @@ func (e *Engine) buildAlone(ctx context.Context, c config.Chain, targets []strin
 		}
 	}
 	bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-	ch, err := chain.Build(bctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, false), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses}, c)
+	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(), c)
 	cancel()
 	if err != nil {
 		return nil, err

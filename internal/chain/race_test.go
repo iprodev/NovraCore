@@ -260,36 +260,6 @@ func TestRaceAFailureStartsTheNextAtOnce(t *testing.T) {
 	}
 }
 
-// A chain that says it waits for its turn does not take one: the next is
-// started at once, and has its head start; the one that waited is still in
-// the race.
-func TestRaceGoesPastAChainThatWaits(t *testing.T) {
-	const after = 500 * time.Millisecond
-	f := newField(t, 3)
-	results := make(chan Result, 1)
-	go func() {
-		results <- Race(context.Background(), []int{0, 1, 2}, nil, after, func(ctx context.Context, i int) (*Chain, error) {
-			if i == 0 {
-				Waiting(ctx)
-				Waiting(ctx) // said twice, it is one wait
-			}
-			return f.try(ctx, i)
-		})
-	}()
-	f.started()
-	f.started()
-	if gap := f.when(1) - f.when(0); gap >= after {
-		t.Errorf("the next started %v after one that waits", gap)
-	}
-	if i := f.started(); i != 2 || f.when(2)-f.when(1) < after {
-		t.Errorf("chain %d started %v after the one before, which did not wait", i, f.when(2)-f.when(1))
-	}
-	f.end[0] <- nil
-	if r := outcome(t, results); r.Index != 0 {
-		t.Errorf("the race came to %d, not the chain that waited and then connected", r.Index)
-	}
-}
-
 // What an attempt that lost builds after all is closed, and the race is
 // over only once it has been.
 func TestRaceClosesWhatTheLosersBuild(t *testing.T) {

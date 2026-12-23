@@ -133,8 +133,7 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 // (relay.Server); each nil for nothing.
 type exitHooks struct {
 	account func(context.Context) (relay.Account, bool)
-	fill    func(context.Context) bool
-	report  func(context.Context, relay.Report)
+	report  func(context.Context, relay.Report) bool
 	hints   func(context.Context) relay.Hints
 	ways    func(context.Context, []byte) (string, error)
 }
@@ -145,7 +144,7 @@ func exitHandler(mode, upstream string, policy Policy, route relay.Router, hooks
 		p := &relay.Pipe{Upstream: upstream, Logger: log.With("component", "pipe")}
 		return p.Handle
 	}
-	r := &relay.Server{Policy: policy, Route: route, Account: hooks.account, Fill: hooks.fill, Report: hooks.report, Hints: hooks.hints, Ways: hooks.ways, Idle: idle, Logger: log.With("component", "relay")}
+	r := &relay.Server{Policy: policy, Route: route, Account: hooks.account, Report: hooks.report, Hints: hooks.hints, Ways: hooks.ways, Idle: idle, Logger: log.With("component", "relay")}
 	if !plainNames {
 		r.NamesOverHTTPS = relay.PublicNamesOverHTTPS
 	}

@@ -25,11 +25,13 @@ const (
 type stand struct {
 	pair      string // its kind at its address; "" over DNS
 	kind      string
+	family    string // familyOf
 	dns       bool
 	kindRests bool // its kind rests at its address
 	byDNS     bool // for having been stopped while DNS answered
 	addrRests bool // its address rests as a whole
 	held      bool // its kind held on the network, at any address
+	passed    bool // the chain carried lately what it was filled with (prove.go)
 	untested  bool // no way of its kind was tried at its address
 	youngHere bool // a way of its kind at its address was lost young, and none held there since
 	shaky     bool // the chain itself was lost young lately
@@ -41,7 +43,7 @@ type stand struct {
 // standOf is how chain i of chains stands on network at now.
 func (e *Engine) standOf(network string, chains []config.Chain, i int, now time.Time) stand {
 	c := chains[i]
-	st := stand{kind: kindOf(c), dns: c.OverDNS()}
+	st := stand{kind: kindOf(c), family: familyOf(c), dns: c.OverDNS()}
 	if st.dns {
 		return st
 	}
@@ -52,6 +54,8 @@ func (e *Engine) standOf(network string, chains []config.Chain, i int, now time.
 	st.byDNS = e.steady.restsByDNS(network, c, now)
 	st.addrRests = e.steady.addrRests(network, c, now)
 	st.held = e.heldHere(network, chains, c, now)
+	t := e.tally(network, c, now)
+	st.passed = t.OK >= heldTally && t.OK > t.Failed+t.Young
 	st.untested = e.untested(network, chains, c, now)
 	st.youngHere = e.steady.youngHere(network, c)
 	st.shaky = e.steady.shaky(network, c, now)
@@ -145,17 +149,21 @@ func (e *Engine) untestedFirst(network string, chains []config.Chain, ways []int
 
 // nextWay is the chain to add beside the chosen one next, -1 for none, of
 // the profile's ways to the same server not over DNS, whose kind does not
-// rest and which were not lost young lately, in this order: a kind other
-// than the chosen one's that held on the network; then another not tried
-// at its address yet, at an address that does not rest first; then the
-// chosen one's own kind, at another address, in another form, and last the
-// chosen chain itself again. A way of the chosen kind lost young at its
-// address is not taken, nor one of a kind that carried little here lately,
-// which comes after the ways over DNS (small.go), and one that did before
-// is taken last. The same kind as the chosen one is cut with it;
-// another kind takes over when it is, and only so does the engine learn
-// which other kinds hold here. Split, the chosen chain comes first, unless
-// it is over DNS.
+// rest and which were not lost young lately. Those of another family than
+// the chosen one's come first (familyOf): two ways over QUIC side by side
+// are stopped together, or lose their packets together, and a way kept
+// ready is to answer when the chosen one does not. Of them, those to another
+// address than the chosen one's before those to its own, through a CDN or to
+// another address of the server's; and of each, the kinds that held on the
+// network, then those that carried lately what they were filled with, then
+// those not tried at their address yet, and at last those not tried at an
+// address that rests. Then the same, of other kinds of the chosen one's
+// family; its own kind at another address; the chosen kind in another form,
+// and last the chosen chain itself again. A way of the chosen kind lost
+// young at its address is not taken, nor one of a kind that carried little
+// here lately, which comes after the ways over DNS (small.go), and one that
+// did before is taken last. Split, the chosen chain comes first, unless it
+// is over DNS.
 func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map[int]time.Time, now time.Time) int {
 	chains := at.profile.Chains
 	chosen := chains[at.index]
@@ -174,31 +182,50 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
 	}
 	e.userOrdered(at.profile, network)
-	chosenKind := kindOf(chosen)
+	chosenKind, chosenFamily := kindOf(chosen), familyOf(chosen)
 	chosenKey := e.steady.key(chosen)
-	var held, untried, behind, otherAddr, otherForm, little []int
+	// Each of these by whether it is of the chosen one's family, and to the
+	// chosen one's address: 0 of another, elsewhere, 1 of the same, there.
+	var held, passed, untried [2][2][]int
+	var behind [2][]int
+	var otherAddr, otherForm, little []int
 	for _, i := range e.orderFresh(chains, "", network, now) {
 		if i == at.index || !usable(i) {
 			continue
 		}
-		st := e.standOf(network, chains, i, now)
+		st, here, same := e.standOf(network, chains, i, now), 0, 0
+		if e.steady.key(chains[i]) == chosenKey {
+			here = 1
+		}
+		if st.family == chosenFamily {
+			same = 1
+		}
 		switch {
 		case st.littleLately:
 		case st.little:
 			little = append(little, i)
 		case st.kind != chosenKind && st.held:
-			held = append(held, i)
+			held[same][here] = append(held[same][here], i)
+		case st.kind != chosenKind && st.passed:
+			passed[same][here] = append(passed[same][here], i)
 		case st.kind != chosenKind && st.untested && !st.addrRests:
-			untried = append(untried, i)
+			untried[same][here] = append(untried[same][here], i)
 		case st.kind != chosenKind && st.untested:
-			behind = append(behind, i)
-		case st.kind == chosenKind && !st.youngHere && e.steady.key(chains[i]) != chosenKey:
+			behind[same] = append(behind[same], i)
+		case st.kind == chosenKind && !st.youngHere && here == 0:
 			otherAddr = append(otherAddr, i)
 		case st.kind == chosenKind && !st.youngHere:
 			otherForm = append(otherForm, i)
 		}
 	}
-	order := slices.Concat(held, untried, behind, otherAddr, otherForm, little)
+	var order []int
+	for same := range 2 {
+		for here := range 2 {
+			order = slices.Concat(order, held[same][here], passed[same][here], untried[same][here])
+		}
+		order = append(order, behind[same]...)
+	}
+	order = slices.Concat(order, otherAddr, otherForm, little)
 	if mode == config.WaysSplit && !chosen.OverDNS() {
 		order = append([]int{at.index}, order...)
 	} else if !chosen.OverDNS() {
@@ -316,9 +343,11 @@ func (e *Engine) exitOrder(network string, chains []config.Chain, from int, now 
 // trialOrder is the order the ways are taken in to tell whether the
 // session's silent ways are stopped or the line stalls (ways.go), on
 // network: of the server in use, none over DNS and none whose kind rests:
-// a kind none of the silent ways is that held on the network, then one not
-// tried at its address; then the silent ways' kinds at other addresses,
-// held, then not tried; and last the chosen chain itself, a new connection
+// a kind none of the silent ways is that held on the network, then one that
+// carried lately what it was filled with, then one not tried at its address,
+// those of another family than the silent ones' first of all (familyOf);
+// then the silent ways' kinds at other addresses, held, then not tried; and
+// last the chosen chain itself, a new connection
 // of it, unless its kind rests. None of a kind that carried little here
 // lately (small.go). The ways over DNS come last, on any network: often
 // the only way that answers where a censor stops a kind of way that was
@@ -334,7 +363,13 @@ func (e *Engine) trialOrder(network string, chains []config.Chain, chosen int, s
 	}
 	seen := map[string]bool{}
 	dnsCarried := e.dnsCarried(network, chains, now)
-	var heldOther, untriedOther, heldSame, untriedSame, dns []int
+	families := map[string]bool{}
+	for _, c := range chains {
+		if kinds[kindOf(c)] {
+			families[familyOf(c)] = true
+		}
+	}
+	var heldOther, passedOther, untriedOther, heldSame, untriedSame, dns []int
 	for _, i := range e.orderFresh(chains, "", network, now) {
 		c := chains[i]
 		if i == chosen || c.Off || c.Peer() != peer {
@@ -354,6 +389,8 @@ func (e *Engine) trialOrder(network string, chains []config.Chain, chosen int, s
 		switch {
 		case !kinds[st.kind] && st.held:
 			heldOther = append(heldOther, i)
+		case !kinds[st.kind] && st.passed:
+			passedOther = append(passedOther, i)
 		case !kinds[st.kind] && st.untested:
 			untriedOther = append(untriedOther, i)
 		case kinds[st.kind] && st.held:
@@ -362,7 +399,18 @@ func (e *Engine) trialOrder(network string, chains []config.Chain, chosen int, s
 			untriedSame = append(untriedSame, i)
 		}
 	}
-	order := slices.Concat(heldOther, untriedOther, heldSame, untriedSame)
+	other := slices.Concat(heldOther, passedOther, untriedOther)
+	slices.SortStableFunc(other, func(a, b int) int {
+		fa, fb := families[familyOf(chains[a])], families[familyOf(chains[b])]
+		switch {
+		case fa == fb:
+			return 0
+		case fb:
+			return -1
+		}
+		return 1
+	})
+	order := slices.Concat(other, heldSame, untriedSame)
 	// The chosen chain made again, after the others; not one over DNS,
 	// whose own resolvers' pool tells a stalled line from resolvers that
 	// stop (carrier), and a second link would only ask the same services.

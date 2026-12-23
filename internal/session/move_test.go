@@ -18,6 +18,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // cutWay is a way to the server a censor can work on: a TCP relay whose
@@ -200,6 +201,7 @@ func newTestTunnel(t *testing.T, way string, ks keys, env transport.Env) *tunnel
 		if err != nil {
 			return nil, err
 		}
+		wire.TCP(ctx, c)
 		if dl, ok := ctx.Deadline(); ok {
 			c.SetDeadline(dl)
 		}
@@ -683,9 +685,10 @@ func TestQuietWayIsGivenUp(t *testing.T) {
 	}
 }
 
-// A way lost young twice in a row is not made again: the engine takes the
-// session to another kind of way.
-func TestAWayLostYoungTwice(t *testing.T) {
+// A way lost young again and again is made again each time, until the engine
+// takes the session to another kind of way (Quiet): at once the first two
+// times, then after a pause that grows.
+func TestAWayLostYoungIsMadeAgain(t *testing.T) {
 	srv := startEchoServer(t, true)
 	w := newCutWay(t, srv.addr)
 	tn := newTestTunnel(t, w.addr(), userKeys(t, srv.public), transport.Env{})
@@ -698,23 +701,34 @@ func TestAWayLostYoungTwice(t *testing.T) {
 	if err := echoBack(stream, "x"); err != nil {
 		t.Fatal(err)
 	}
-	w.cut()
-	for deadline := time.Now().Add(10 * time.Second); w.connections() < 2; {
-		if time.Now().After(deadline) {
-			t.Fatal("the way lost young once was not made again")
+	standing := func(made int) time.Duration {
+		t.Helper()
+		began := time.Now()
+		for deadline := began.Add(10 * time.Second); w.connections() < made || !tn.Standing(); {
+			if time.Now().After(deadline) {
+				t.Fatalf("the way was not made again: %d connections", w.connections())
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(20 * time.Millisecond)
+		return time.Since(began)
 	}
-	for deadline := time.Now().Add(10 * time.Second); !tn.Standing(); {
-		if time.Now().After(deadline) {
-			t.Fatal("the way made again does not stand")
+	for lost, atOnce := range []bool{true, true, false} {
+		w.cut()
+		if took := standing(lost + 2); (took < 700*time.Millisecond) != atOnce {
+			t.Errorf("lost %d times in a row, it was made again after %v", lost+1, took)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
+	tn.Quiet(true)
+	n := w.connections()
 	w.cut()
-	time.Sleep(3 * time.Second)
-	if n := w.connections(); n != 2 {
-		t.Errorf("%d connections: a way lost young twice in a row was made again", n)
+	time.Sleep(4 * time.Second)
+	if m := w.connections(); m != n {
+		t.Errorf("%d more connections once the engine left the way", m-n)
+	}
+	for young, want := range map[int]time.Duration{0: 0, 2: 0, 3: time.Second, 7: 5 * time.Second, 40: 5 * time.Second} {
+		if got := againWait(young); got != want {
+			t.Errorf("lost %d times in a row, a pause of %v, want %v", young, got, want)
+		}
 	}
 }
 

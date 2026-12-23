@@ -17,17 +17,14 @@ import (
 	"github.com/iprodev/novracore/server"
 )
 
-// Where ways keep being lost, the engine says so, and keeps no new way
-// ready beside the one in use while it is: each would be one more
-// connection lost; what is asked through the tunnel is answered all the
-// same, the session moving to a way of another kind each time the one in
-// use goes silent.
+// Where every connection is stopped again and again, whatever its kind and
+// address, each is made again as it is, and a way is kept ready beside it:
+// what is asked through the tunnel is answered all along, the engine staying
+// connected.
 //
 // The server's TLS and XHTTP ways are reached through four addresses, and
-// at every one each connection fades 22 seconds after it is made: not
-// young (no kind rests, nothing is left), but lost again and again, as on
-// a network in trouble.
-func TestUnsteadyKeepsNoNewWayReady(t *testing.T) {
+// at every one each connection fades 22 seconds after it is made.
+func TestWaysThatFadeAgainAndAgain(t *testing.T) {
 	if testing.Short() {
 		t.Skip("takes a minute")
 	}
@@ -101,33 +98,44 @@ func TestUnsteadyKeepsNoNewWayReady(t *testing.T) {
 	}
 	b := &holdBench{eng: eng, echo: echo, socks: waitConnected(t, ctx, eng, "").SOCKS5}
 
-	start := time.Now()
-	for !eng.Status().Guarded {
-		if time.Since(start) > 90*time.Second {
-			st := eng.Status()
-			t.Fatalf("not guarded: %s, %s, extra %v, steadiness %q", st.StateName, st.Chain, st.Extra, st.Steadiness)
-		}
-		b.ask()
-		time.Sleep(300 * time.Millisecond)
-	}
-	t.Logf("guarded after %v", time.Since(start).Round(100*time.Millisecond))
-	extras := len(eng.Status().Extra)
-	most := extras
+	stopWatch := make(chan struct{})
 	watched := make(chan struct{})
+	var stalled, looked, down, ready int
 	go func() {
 		defer close(watched)
-		for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-			if n := len(eng.Status().Extra); n > most {
-				most = n
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+			st := eng.Status()
+			looked++
+			if st.Stalled {
+				stalled++
+			}
+			if st.State != engine.StateConnected {
+				down++
+			}
+			if len(st.Extra) > 0 {
+				ready++
 			}
 		}
 	}()
-	answered, asked := b.askFor(30 * time.Second)
+	answered, asked := b.askFor(80 * time.Second)
+	close(stopWatch)
 	<-watched
-	if most > extras {
-		t.Errorf("a way was kept ready while the network was unsteady: %d, then %d", extras, most)
-	}
-	if answered*3 < asked*2 {
+	t.Logf("%d of %d answered; of %d looks, stalled in %d, not connected in %d, a way ready in %d", answered, asked, looked, stalled, down, ready)
+	if answered*10 < asked*9 {
 		t.Errorf("answered %d of %d", answered, asked)
+	}
+	if down > 0 {
+		t.Errorf("not connected in %d of %d looks", down, looked)
+	}
+	if stalled*10 > looked {
+		t.Errorf("stalled in %d of %d looks", stalled, looked)
+	}
+	if ready*2 < looked {
+		t.Errorf("a way ready in %d of %d looks", ready, looked)
 	}
 }

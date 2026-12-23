@@ -46,6 +46,8 @@ type outbound struct {
 	sets atomic.Uint64
 	// dns is that the chain set rides on DNS.
 	dns atomic.Bool
+	// asks are what was asked through the tunnel and waits (asks.go).
+	asks asks
 
 	counters
 }
@@ -77,6 +79,7 @@ func (o *outbound) set(ch *chain.Chain) *chain.Chain {
 		o.lastGood.Store(time.Now().UnixNano())
 	}
 	o.doubts.Store(0)
+	o.asks.reset(time.Now(), o.received.Load())
 	return old
 }
 
@@ -139,8 +142,19 @@ func (o *outbound) judge(ctx context.Context, err error) {
 	}
 }
 
-// DialStream opens a stream through the active chain.
+// DialStream opens a stream through the active chain, for an application.
 func (o *outbound) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+	if !o.carriesStreams() {
+		return o.dialStream(ctx, dst)
+	}
+	ended := o.ask()
+	conn, err := o.dialStream(ctx, dst)
+	ended(err)
+	return conn, err
+}
+
+// dialStream is DialStream, not counted among what applications ask.
+func (o *outbound) dialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
 	streams, _ := o.current()
 	if streams == nil {
 		o.failed.Add(1)

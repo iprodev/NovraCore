@@ -11,16 +11,21 @@ package phase
 
 import (
 	"context"
+	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // The steps, in the order a way goes through them; a way need not go
 // through all (a name given as an address is not looked up, UDP makes no
-// connection).
+// connection). Answer is the first byte of an answer to the hello, over
+// TLS: a hello that a censor drops, or cuts, has none.
 const (
 	Name      = "name"
 	Connect   = "connect"
+	Answer    = "answer"
 	Handshake = "handshake"
 	Up        = "up"
 )
@@ -29,6 +34,7 @@ const (
 // first done, from the start.
 type Phases struct {
 	start time.Time
+	above *Phases // told each step too (Branch)
 	mu    sync.Mutex
 	at    map[string]time.Duration
 }
@@ -41,6 +47,15 @@ type key struct{}
 // With is ctx carrying p.
 func With(ctx context.Context, p *Phases) context.Context {
 	return context.WithValue(ctx, key{}, p)
+}
+
+// Branch is ctx carrying Phases of its own, which starts now, for one of
+// several tries under way at once: what is marked in it is marked in what
+// ctx carries too.
+func Branch(ctx context.Context) (context.Context, *Phases) {
+	p := New()
+	p.above, _ = ctx.Value(key{}).(*Phases)
+	return With(ctx, p), p
 }
 
 // Mark notes that step was done now, in the Phases ctx carries, if it was
@@ -59,6 +74,7 @@ func (p *Phases) Mark(step string) {
 	if p == nil {
 		return
 	}
+	p.above.Mark(step)
 	took := time.Since(p.start)
 	p.mu.Lock()
 	if _, done := p.at[step]; !done {
@@ -84,4 +100,45 @@ func (p *Phases) Milliseconds() map[string]int {
 		out[step] = max(int(took.Milliseconds()), 1)
 	}
 	return out
+}
+
+// String is the steps done and when, in order, for a log: "connect 85ms,
+// answer 210ms"; "none" if none.
+func (p *Phases) String() string {
+	at := p.Milliseconds()
+	var out []string
+	for _, step := range []string{Name, Connect, Answer, Handshake, Up} {
+		if ms, ok := at[step]; ok {
+			out = append(out, step+" "+(time.Duration(ms)*time.Millisecond).String())
+		}
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(out, ", ")
+}
+
+// Answering is conn, whose first byte read marks Answer in the Phases ctx
+// carries; conn itself where ctx carries none.
+func Answering(ctx context.Context, conn net.Conn) net.Conn {
+	p, _ := ctx.Value(key{}).(*Phases)
+	if p == nil {
+		return conn
+	}
+	c := &answering{Conn: conn}
+	c.p.Store(p)
+	return c
+}
+
+type answering struct {
+	net.Conn
+	p atomic.Pointer[Phases] // nil once marked
+}
+
+func (c *answering) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && c.p.Load() != nil {
+		c.p.Swap(nil).Mark(Answer)
+	}
+	return n, err
 }

@@ -396,6 +396,20 @@ that name. With Encrypted ClientHello the name found is the one sent in the
 clear, not the real one. UDP flows are routed by address, port and
 protocol; the name inside a QUIC Initial is not read.
 
+**False addresses** (`internal/engine/falseaddr.go`). Networks that hide
+sites answer for their names with an address on the local network, and
+applications keep it from before the tunnel was up; the rules would reach it
+directly. A connection to such an address with a name the internet knows
+elsewhere, as looked up through the tunnel, goes through the tunnel by its
+name. From core v0.78.0 what was found is kept by network, for a day, and so
+stands while a new connection answers no name yet. An address false for two
+sites that share no address on the internet (two names of a server in the
+house do) is false for every name on that network: nothing is looked up for
+it any more, and datagrams to it are refused at once with ICMP's port
+unreachable, so that what tries QUIC goes on to TCP, but for the ports of
+what is asked of the local network itself (DHCP, SSDP, mDNS, NAT-PMP). Such
+addresses are kept between runs, the names never.
+
 What is reached directly does not wait for the tunnel: it works while the
 engine is connecting or reconnecting. A name reached directly is looked up by
 the system's resolver, as any direct connection is. Putting `private` in
@@ -1334,17 +1348,35 @@ for none), a date their access ends (none for never), and can be turned off.
   `5`, how that server's ways did: each way it tried (its kind, its TLS
   form, its port), which connected and in how many milliseconds, and why
   the others did not, in a word (`timeout`, `refused`, `reset`, `tls`,
-  `dns`, `no_traffic`, `account`, `other`), never the error's text; from
+  `dns`, `no_traffic`, `account`, `ech_rejected`, `given_up`, `other`),
+  never the error's text; from 0.78, what became of each that connected
+  (`fate`): `healthy`, 64 KiB or more having come over the one connection,
+  told a minute after it was made or when it was let go; `choked`, nothing
+  more having come on it while another connection answered, or cut soon; or
+  neither, where that is not known; with how long it lived (`lived_ms`, a
+  choked one until something last came on it), and the `packets` and `kb`
+  that went and came on that connection, `[up, down]`, as the system counts
+  them (Linux, Android, macOS and iOS, for TCP; the engine itself, for
+  QUIC); from
   0.66, the steps each got through and when, in milliseconds from its
-  start (`phases`: `name` looked up, TCP `connect`ed, the `handshake` of
+  start (`phases`: `name` looked up, TCP `connect`ed, the first byte of an
+  `answer` to the hello over TLS (from 0.78), the `handshake` of
   TLS, QUIC, SSH, DTLS or Noise done, the way `up`; `internal/phase`, the
   stages marking what they do in the context the engine connects with), so
   that where the time goes, and where a way that fails stops, can be seen
   by network; with
   the engine's version, the system, and the mobile network by its codes
   (`432-11`) when the device is on one. The setting `no_report` turns it
-  off; the app has a switch for it, on at first. The server keeps the
-  last 5,000, three at most from one session, in `reports.json` beside its
+  off; the app has a switch for it, on at first. From 0.78 a way the user
+  called off, having waited three seconds or more, is told too
+  (`given_up`, with how far it got), and what is tried while connected, a
+  way made ready or checked beside the one in use: at most every five
+  minutes. A try its server cannot be told of yet, there being no
+  connection to it, is kept, between runs too, until there is one on the
+  same network: for twelve hours, or for one hour on a network without a
+  name (`internal/engine/told.go`). The server keeps the
+  last 5,000, three at once and then one every four minutes from one
+  session, in `reports.json` beside its
   state file, each with the time, the user and the country the client came
   from, told by the geoip list; the address it came from is not kept. The
   management API serves them (`GET /api/reports?after=SEQ`, each report
@@ -1555,7 +1587,8 @@ Noise channel:
   it carries has not arrived after twice its round trip (at least 300 ms).
   A way whose ping goes unanswered for four round trips, at least 1.5 s,
   while another answers, is passed over: what it had under way goes on the
-  others, and it carries again when it answers. The client gives a way up
+  others, and it carries again when it answers, beside others only once it
+  has answered for a while (§9.3). The client gives a way up
   after 25 s without a word, the server after 70 s; the client sooner, once
   a ping has gone unanswered and nothing at all has been heard on the way
   for 8 s (or eight round trips, if longer), as where the network it was on
@@ -2228,9 +2261,9 @@ silent (`transport.WayNews.Counted`); a way is given up for silence sooner
 than 25 s only while another answers, and a way that went silent lived
 until it was last heard. A kind rests at an address when one of its ways
 was lost young twice in a row, or two of its forms once each within two
-minutes: every form of it there, for ten minutes, twice as long each time
-after, to two hours, and while it rests it is tried at most once, in its
-best form. An address rests as a whole only when two kinds rest at it and
+minutes: every form of it there, for two minutes (ten until core v0.78.0),
+twice as long each time after, to twenty (two hours until then), and while
+it rests it is tried at most once, in its best form. An address rests as a whole only when two kinds rest at it and
 no kind held there within half an hour. A way held once it was up and
 answering for a minute, which its stage says as it happens. Connecting,
 the first race is the ways whose kind does not rest, at an address that
@@ -2242,30 +2275,22 @@ addresses, then the chosen chain itself, unless it runs over DNS, whose
 resolvers' pool tells a stalled line from resolvers that stop (§6.2) and
 where a second link would only ask the same services): if it answers while they stay
 silent, they were stopped, counted so, and the session moves to it at
-once; if it is not made either, the line stalls, nothing is counted, and
-no such trial is made for 20 s. A way over DNS is in every such trial, on
-any network (below). A way lost young is made again once, at
-once; after the second in a row, not again, and the engine moves the
-session to another kind, the way left making no more connections from the
-moment that is decided. A way is kept ready beside the chosen one once that
-has carried the session for about a minute, with one connection: of
-another kind that held here, then of one not tried here, then of the chosen
-kind; never of a kind that rests, nor over DNS; and none new while the
-network is unsteady. The chosen way's further connections
-(`settings.ways.lanes`, still 2 by default) open once it has held a minute.
+once; if it is not made either, the line stalls, and nothing is counted. A
+way over DNS is in every such trial, on any network (below). How a way that
+was lost is made again, and when one is kept ready beside the chosen one, has
+changed since (core v0.78.0, "Connections let through and then stopped").
+The chosen way's further connections (`settings.ways.lanes`, still 2 by
+default) open once it has held a minute.
 Off a way over DNS, the other ways are tried one at a time, each with one
 connection: kinds that held here, then those not tried here (whether their
 address rests or not), the kinds that rest last. Nothing is measured for
 speed, nor the other ways checked, within two minutes of a stall. Where the
 check of the connection fails while a way of it answered within 25 s, the
 connection is kept and another way made beside it; it is given up once no
-way answers, or the check has failed for two minutes. Every new connection
-to a server, from whatever part of the engine (connecting, a way made
-again, a connection renewed, a way kept ready, moved to or tried, the ways
-checked, measured or pinged, and the last check of a search for a CDN's
-addresses), waits its turn in one bucket for that server: six at once,
-then four a minute; a way over DNS is outside it, and waiting is not
-failing. A ping of the ways times one form of each kind at each address
+way answers, or the check has failed for two minutes. (Until core
+v0.78.0 every new connection to a server waited its turn in one bucket, six
+at once and then four a minute; it is gone: where a network stops each
+connection after its first packets, the next must be made at once.) A ping of the ways times one form of each kind at each address
 unless asked for every form (`forms`).
 
 **Kinds that carry little, and the way back to DNS** (implemented, core
@@ -2283,12 +2308,11 @@ the ways over DNS: when connecting it is raced only once the first round
 failed, and the session is moved to it only after the ways over DNS. For
 an hour it is not made beside the connection, nor tried to leave DNS, nor
 in a trial; after that, off DNS, it is tried last, on its own, with a
-session of its own, the session left on DNS: the server is asked for
-64 KiB through it (relay `CmdFill`: a fixed 64 KiB, only for a known
-user, at most six times an hour each), over that one connection (the
-session there makes its way again no more: on a line that cuts each
-connection after a few KiB, the rest would otherwise come over a new
-one), and only if all of it comes does the kind take the session, nothing open through the tunnel lost. Lines do
+session of its own, the session left on DNS: its way is filled with
+64 KiB over that one connection (core v0.78.0, below; the session there
+makes its way again no more: on a line that cuts each connection after a few
+KiB, the rest would otherwise come over a new one), and only if all of it
+comes does the kind take the session, nothing open through the tunnel lost. Lines do
 not all stop a connection after as much: the kind is then on trial until
 a connection of it has brought 1 MiB over five minutes; one that goes
 silent, or is given up, before is back behind DNS, and is waited for
@@ -2320,20 +2344,124 @@ that took it off DNS before waits.
 was in a trial only on a network where DNS had carried, so on a new one a
 kind that was stopped some seconds after it was made, all others being
 closed, left the session waiting: every trial was taken for a stalled line.
-Now a trial always makes one over DNS too, where the session is not on one:
-three seconds after the way of another kind, or as soon as that fails.
-Within ten seconds a way not over DNS that is up is taken; after that, or
-once none can come, the one over DNS, if the silent ways have stayed silent
-for six seconds since it was up. If the way it leaves had carried less than
+Now a trial always tries one over DNS too, where the session is not on one:
+once a way of another kind did not answer, one connection at a time (core
+v0.78.0; beside it, three seconds later, until then). The one over DNS is
+taken if the silent ways stay silent for as long again as they were, six
+seconds at most, once it is up. If the way it leaves had carried less than
 1 MB and lived under five minutes, its kind comes after the ways over DNS on
 that network from then on, as one that carries little (above), and rests at
 its address from this first time, not tried meanwhile to leave DNS either.
-In the test (a kind silent for 25 s after each 200 KB, all others closed,
-nothing known of the network) the session is on DNS 15 s after the download
-began, and stays. When connecting, a chain that waits for its turn under
-the cap on new connections does not hold the next up (`chain.Waiting`): with
-the cap used up, the ways over DNS, outside it and raced last, had their
-turn only after every other had waited for three seconds.
+
+**Connections that answer nothing, and ways that stop again and again**
+(implemented, core v0.78.0). Twenty minutes on a mobile network in Iran
+showed five things, and what was done about each:
+
+- *Up, and answering nothing.* Three times the connection was up while no
+  name and no destination asked through it was answered, for 32 to 63
+  seconds: its way answered its pings, slowly, or a trickle came, and either
+  counted as news that it worked. Now what is asked through the tunnel is
+  kept count of (`asks.go`): streams opened and names looked up. Once three
+  in a row have waited, the first for three seconds, with less than 4 KiB a
+  second coming, the connection is checked at once, every target together,
+  for four seconds, and another connection of the same way is made in its
+  place meanwhile. An answer that comes after more than five seconds counts
+  as none; one the server gives counts, whatever it says. If the check gets
+  no answer either, the connection is left (`dead.go`), some seven seconds
+  after the first thing asked: the session moves, nothing open through it
+  lost, to a way kept beside it that answers, or to another made now, one to
+  another address first. Only where another connection answers what it did
+  not is the way counted as stopped, and not taken again for five minutes
+  while another can be. Where there is no other, or none within ten seconds,
+  it is connected again. If that answers nothing within a minute, the
+  session itself is taken to be stuck: the next connection has a new one;
+  and the next after that waits 30 seconds, then twice as long each time, to
+  four minutes, as the server itself may not reach the internet. Where every
+  way is silent the trial above tells what it is, and a way over DNS, whose
+  answers take seconds, is not judged so.
+- *To and fro.* A way that took 153 ms once, and by then 370, stopped every
+  two or three seconds, and was taken back each time it answered again, five
+  times in 16 seconds, from one that answered all along in two seconds. Now
+  a way that was passed over must have answered for five seconds before it
+  carries again beside one that does, twice as long for each stop more in a
+  row, to a minute; a minute without a stop, and they are forgotten; and
+  ways are compared by what the one to move to takes now, not by the
+  shortest it took of late (`way.settled`, `way.takes`). Off a way over DNS,
+  one that stopped once is taken back at once. Both ends do so.
+- *Two ways, one address.* The way in use and the one kept ready, both QUIC,
+  went to one address, and were stopped together. The one kept ready now is
+  of another family (`familyOf`: every way over QUIC, XHTTP over HTTP/3
+  among them; every one that is TLS over TCP; WebRTC; SSH), and of those to
+  another address first, through a CDN or to another address of the
+  server's; of the same family, or to the same address, only where none
+  else can be made.
+- *The cap.* Four ways pinged used up the cap on new connections, and the
+  user who then pressed connect waited for it. The cap is gone.
+- *Tries nobody heard of.* The user tried a way for 14 seconds and called it
+  off, and neither the server nor the device's own tally had it; nor did the
+  server hear of the ways checked beside the one in use. Both do now
+  (§8.5), and the tally counts a way called off after three seconds or more
+  as one that failed. For a way through a CDN the log says of each of its
+  addresses how far it got: TCP refused, or not made; TCP made and the hello
+  sent, with no answer, or cut; the hello answered, but the handshake not
+  ended; answered.
+
+**Connections let through and then stopped** (implemented, core v0.78.0).
+Networks in Iran let the first packets of each connection through and then
+stop it without a word: ten packets of one to some hosts (net4people/bbs
+#692, for OVH and Hetzner), some tens or hundreds of kilobytes of one to a
+CDN. That a way connected says nothing of whether it carries, and a
+connection that stopped is not to be waited for.
+
+- *A way is proved.* Each way the engine makes, to connect over, to keep
+  ready, to move to, to check, measure or ping, is filled by the server with
+  64 KiB (`transport.Prover`, `internal/engine/prove.go`): the client asks
+  for them on that very connection (frame type 10, FILL, four bytes of how
+  many, where the handshake agreed on `noise.Fill`), and the server answers
+  with PAD frames, on that connection alone. They are part of the session's
+  framing, not of a stream: none of them counts against the user's quota,
+  and there is no limit on how many ways can be proved, as each connection
+  is filled once. All of them come: the way is healthy. Nothing comes for
+  2.5 s (or four round trips) though they are due, or it is cut: choked.
+  Neither: not known, as on a slow line, or with a server that does not fill
+  (older ones, which do not agree on `noise.Fill`): such a way is taken and
+  not blamed. A way over DNS is not filled: that alone would take it long.
+  Connecting, a choked way is not taken, and the next is tried; where every
+  way that connects is choked and no other does, the one that brought the
+  most is taken all the same. A ping says `choked` of such a way, and gives
+  it no time.
+- *A stopped connection is made again.* The session's stage finds that its
+  way stopped by what is due on it: an answer to a stream's bytes, or to a
+  ping, for which nothing has come for 2.5 s. It makes another connection of
+  the same way beside it, within three to eight seconds, joins it to the
+  session saying that it comes in place of the other, and the session goes
+  on over it: what was under way goes again on the new one, and nothing the
+  user has open is closed. The one that stopped is kept until the new one
+  answers. If it answers again meanwhile, the line had stalled, and it is
+  kept; if the new one does not answer either, the line may be stalling, and
+  it is tried again a second later, then two, to five. In the test, a way
+  that stops each connection after 200 KB carries a download on so at some
+  70 KB a second.
+- *One at a time.* Of such connections, made on trial while the ways are
+  silent, one is under way at a time in the whole session
+  (`transport.Gate`): the stage's own first, and where nothing comes on any
+  way for 4 s, one of another kind the engine makes ("Ways that hold",
+  above), then one over DNS.
+- *Blame.* A way counts as stopped only where another connection answered
+  while it stayed silent, and for as long again as it had been silent, six
+  to ten seconds at most, after: as a stall ends, a new connection is often
+  the first to get through. Connecting, the ways that went silent are held
+  open until that is known. A way that held (a minute, answering) counts as
+  one that holds only if 64 KiB or more came on it.
+- *Leaving a kind.* Two such in a row, or two forms, and the kind rests as
+  before (for less long), and the session moves to another kind; but not to
+  one over DNS from a kind whose connections bring 64 KiB or more before
+  each stops: made again each time, it brings more than DNS does.
+- *Ready soon.* A way is kept ready from 4 to 8 s after the session is on the
+  one in use (50 to 70 until then), also where ways keep being lost.
+- *What the user is told.* While nothing comes through though something is
+  due, for 3 s, the status says `stalled`: the app and its notification do
+  not say that it is connected then.
 
 A typical ladder:
 

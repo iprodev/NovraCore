@@ -109,9 +109,11 @@ func hintsOf(reports []Report, recent time.Time) map[string][]relay.WayDid {
 					n.ways[id] = w
 				}
 				lately := !r.Time.Before(recent)
-				if t.OK {
+				if t.OK && t.Fate != relay.FateChoked {
 					w.did.OK++
-					w.times = append(w.times, t.MS)
+					if t.MS > 0 {
+						w.times = append(w.times, t.MS)
+					}
 					if lately {
 						w.did.RecentOK++
 					}

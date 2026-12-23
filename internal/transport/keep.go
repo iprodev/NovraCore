@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // Keeper holds, for as long as the engine is connected, what the stages of
@@ -115,6 +117,41 @@ type OwnWay struct {
 	Silent time.Duration
 	// Received is how many bytes have come on it from the far end.
 	Received uint64
+	// Count is what went and came on it, on the wire; zero where that is
+	// not known.
+	Count wire.Count
+}
+
+// ProofSize is how many bytes a way must bring over its one connection to
+// be taken for one that carries: a network that stops a connection after
+// its first packets, ten or a few dozen, has stopped it by then.
+const ProofSize = 64 << 10
+
+// Prover is implemented by stages whose own way is filled by the server
+// when it is made (Env.Prove): Proof says how that goes; ok false where it
+// was not asked for, the server not knowing how, or the way being over DNS.
+type Prover interface {
+	Proof() (p Proof, ok bool)
+}
+
+// Proof is how the filling of a way goes.
+type Proof struct {
+	// Asked is how many bytes were asked for, Came how many came.
+	Asked, Came uint64
+	// Made is when the way was made, Heard when a word last came on it,
+	// RTT how soon it answers.
+	Made, Heard time.Time
+	RTT         time.Duration
+	// Gone: the way was lost meanwhile.
+	Gone  bool
+	Count wire.Count
+}
+
+// Freshener is implemented by stages that can make the connection of their
+// way anew, the session going on over the new one: Fresh begins it, and
+// returns false where it cannot.
+type Freshener interface {
+	Fresh() bool
 }
 
 // Quieter is implemented by stages that make their way again when it is

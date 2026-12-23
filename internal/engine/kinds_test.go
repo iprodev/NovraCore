@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,8 @@ type lineWay struct {
 	fade   time.Duration
 	made   atomic.Int64
 	off    atomic.Bool
+	drip   atomic.Pointer[time.Time] // the connections made before it carry 100 bytes a second
+	most   atomic.Int64              // each connection carries so many bytes, and then nothing; 0: all
 	mu     sync.Mutex
 	stall  chan struct{} // closed when the stall ends; nil while none
 	closed []net.Conn
@@ -68,15 +71,15 @@ func newLineWay(t *testing.T, target string, fade time.Duration) *lineWay {
 			w.mu.Lock()
 			w.closed = append(w.closed, c, s)
 			w.mu.Unlock()
-			began := time.Now()
-			go w.pass(c, s, began)
-			go w.pass(s, c, began)
+			began, passed := time.Now(), &atomic.Int64{}
+			go w.pass(c, s, began, passed)
+			go w.pass(s, c, began, passed)
 		}
 	}()
 	return w
 }
 
-func (w *lineWay) pass(from, to net.Conn, began time.Time) {
+func (w *lineWay) pass(from, to net.Conn, began time.Time, passed *atomic.Int64) {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := from.Read(buf)
@@ -93,11 +96,29 @@ func (w *lineWay) pass(from, to net.Conn, began time.Time) {
 		if w.off.Load() || w.fade > 0 && time.Since(began) >= w.fade {
 			continue
 		}
-		if _, err := to.Write(buf[:n]); err != nil {
-			from.Close()
-			return
+		if most := w.most.Load(); most > 0 && passed.Add(int64(n)) > most {
+			continue
+		}
+		for rest := buf[:n]; len(rest) > 0; {
+			k := len(rest)
+			if before := w.drip.Load(); before != nil && began.Before(*before) {
+				k = min(k, 10)
+				time.Sleep(100 * time.Millisecond)
+			}
+			if _, err := to.Write(rest[:k]); err != nil {
+				from.Close()
+				return
+			}
+			rest = rest[k:]
 		}
 	}
+}
+
+// dripNow has the connections made so far carry next to nothing, though
+// they stay up and what they carry comes through in the end.
+func (w *lineWay) dripNow() {
+	now := time.Now()
+	w.drip.Store(&now)
 }
 
 func (w *lineWay) addr() string { return w.ln.Addr().String() }
@@ -336,12 +357,12 @@ func waitFor(t *testing.T, within time.Duration, what string, cond func() bool) 
 }
 
 // On an address, TLS is stopped a second and a half after each of its
-// ways is made while XHTTP holds there. The TLS way connected first, alone:
-// silent, a way of another kind is made beside it, XHTTP, which answers,
-// and the session moves to it within seconds; TLS is counted stopped, not
-// the address, which does not rest; two connections at most are made to
-// TLS, none once the session left it; and connecting again takes XHTTP,
-// not the way over DNS, nor TLS.
+// ways is made while the others hold there. The TLS way connected first,
+// alone: silent, it is made again beside itself, and the session goes on; and
+// stopped again, the session moves to another kind within seconds. TLS is
+// counted stopped, not the address, which does not rest; no connection is
+// made to TLS once the session left it; and connecting again takes the kind
+// that held, not the way over DNS, nor TLS.
 func TestAKindThatDoesNotHold(t *testing.T) {
 	saved := heldAfter
 	heldAfter = 3 * time.Second
@@ -355,39 +376,43 @@ func TestAKindThatDoesNotHold(t *testing.T) {
 		t.Fatalf("connected over %s, not TLS first", st.Chain)
 	}
 	b.askBeside(20 * time.Second)
-	waitFor(t, 20*time.Second, "the session moved to XHTTP", func() bool { return b.e.Status().Chain == b.xS })
-	moved := time.Since(start)
-	t.Logf("moved %v after connecting; %d connections to TLS", moved.Round(100*time.Millisecond), b.tls.made.Load())
+	waitFor(t, 20*time.Second, "the session moved", func() bool { return b.e.Status().Chain != b.tlsStages })
+	moved, to := time.Since(start), b.e.Status().Chain
+	t.Logf("moved %v after connecting to %s; %d connections to TLS", moved.Round(100*time.Millisecond), to, b.tls.made.Load())
 	if moved > 15*time.Second {
 		t.Errorf("the session moved %v after TLS was stopped", moved)
+	}
+	at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == to })
+	if at < 0 || b.p.Chains[at].OverDNS() {
+		t.Fatalf("moved to %s", to)
 	}
 	tlsMade := b.tls.made.Load()
 	answered, asked := b.askFor(10 * time.Second)
 	if answered < asked*9/10 {
 		t.Errorf("%d of %d asked were answered after the move", answered, asked)
 	}
-	if n := b.tls.made.Load(); n > 2 || n != tlsMade {
+	if n := b.tls.made.Load(); n > 5 || n != tlsMade {
 		t.Errorf("%d connections to TLS, %d of them after the session left it", n, n-tlsMade)
 	}
 	now := time.Now()
 	tlsChain := b.p.Chains[b.tlsAt]
 	if b.e.steady.addrRests("test", tlsChain, now) {
-		t.Error("the address rests, XHTTP holding there")
+		t.Error("the address rests, another kind holding there")
 	}
 	if !b.e.steady.youngHere("test", tlsChain) {
 		t.Error("TLS is not counted stopped")
 	}
-	if !b.e.steady.kindHeld("test", b.p.Chains[b.xAt], now) {
-		t.Error("XHTTP is not counted as holding")
+	if !b.e.steady.kindHeld("test", b.p.Chains[at], now) {
+		t.Errorf("%s is not counted as holding", to)
 	}
 
-	// Connecting again: XHTTP, not DNS, nor TLS.
+	// Connecting again: the same, not DNS, nor TLS.
 	if err := b.e.Disconnect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	b.connect(t)
-	if st := b.e.Status(); st.Chain != b.xS {
-		t.Errorf("connected again over %s, not XHTTP", st.Chain)
+	if st := b.e.Status(); st.Chain != to {
+		t.Errorf("connected again over %s, not %s", st.Chain, to)
 	}
 	if n := b.tls.made.Load(); n != tlsMade {
 		t.Errorf("connecting again made %d connections to TLS", n-tlsMade)
@@ -425,8 +450,8 @@ func TestTheLineStalls(t *testing.T) {
 	if st.Chain != chosen || st.State != StateConnected {
 		t.Errorf("the session is %s over %s, not over %s", st.StateName, st.Chain, chosen)
 	}
-	if made := b.made() - before; made > 1 {
-		t.Errorf("%d connections were made while the line stalled (TLS %d, XHTTP %d, SSH %d in all); one at most, beside the silent ways",
+	if made := b.made() - before; made > 6 {
+		t.Errorf("%d connections were made in the 10 s the line stalled (TLS %d, XHTTP %d, SSH %d in all); one at a time, beside the silent ways, each given some seconds",
 			made, b.tls.made.Load(), b.x.made.Load(), b.ssh.made.Load())
 	}
 	now := time.Now()
@@ -440,9 +465,9 @@ func TestTheLineStalls(t *testing.T) {
 	}
 }
 
-// Every way goes off for good: in the sixty seconds after, ten connections
-// to the server at most are made, whatever the engine tries (the cap: six
-// at once, then four a minute).
+// Every way goes off for twenty seconds, what it carried lost, and comes back:
+// nothing is given up on, however often it was tried, and what is asked is
+// answered within some seconds of it.
 func TestAllWaysGoOff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -450,14 +475,19 @@ func TestAllWaysGoOff(t *testing.T) {
 	b := newKindsBench(t, ctx, 0, false)
 	time.Sleep(5 * time.Second)
 	before := b.made()
-	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+	ways := []*lineWay{b.tls, b.x, b.ssh}
+	for _, w := range ways {
 		w.off.Store(true)
 	}
-	b.askBeside(60 * time.Second)
-	time.Sleep(60 * time.Second)
-	made := b.made() - before
-	t.Logf("%d connections in the 60 s after every way went off; the engine is %s", made, b.e.Status().StateName)
-	if made > int64(capBurst+4) {
-		t.Errorf("%d connections in 60 s, more than the cap's %d", made, capBurst+4)
+	b.askBeside(40 * time.Second)
+	waitFor(t, 6*time.Second, "said to be stalled", func() bool { st := b.e.Status(); return st.Stalled || st.State != StateConnected })
+	time.Sleep(15 * time.Second)
+	t.Logf("%d connections in the 20 s every way was off; the engine is %s", b.made()-before, b.e.Status().StateName)
+	for _, w := range ways {
+		w.off.Store(false)
 	}
+	back := time.Now()
+	waitFor(t, 20*time.Second, "answered again", b.ask)
+	t.Logf("answered again %v after the ways came back", time.Since(back).Round(100*time.Millisecond))
+	waitFor(t, 5*time.Second, "said to carry again", func() bool { st := b.e.Status(); return !st.Stalled && st.State == StateConnected })
 }

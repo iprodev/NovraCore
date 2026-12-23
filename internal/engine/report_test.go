@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"reflect"
-	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -53,37 +52,86 @@ func TestReportOfWhatWasTried(t *testing.T) {
 	other.Session.Options = json.RawMessage(`{"type":"tls","server":"s2.example.org:443","server_key":"b3RoZXI","user_key":"dXNlcg"}`)
 	chains = append(chains, other)
 
-	var done tried
-	done.add(attempt{index: 0, took: 15 * time.Second, err: fmt.Errorf("reality: %w", context.DeadlineExceeded), phases: map[string]int{"connect": 120}})
-	done.add(attempt{index: 3, took: time.Second, err: errors.New("no")})
-	done.add(attempt{index: 4, took: time.Second, err: errors.New("no")})
-	done.add(attempt{index: 2, took: 2 * time.Second, err: fmt.Errorf("x is up and %w: %w", errCarriesNothing, io.EOF)})
-	done.add(attempt{index: 1, took: 640 * time.Millisecond, phases: map[string]int{"connect": 110, "handshake": 300, "up": 420}})
+	e := New(Config{Memory: &keptMemory{}})
+	on := &session{settings: config.DefaultSettings()}
+	const network = "mobile 432-11"
+	e.keepTry(on, network, chains[0], attempt{took: 15 * time.Second, err: fmt.Errorf("reality: %w", context.DeadlineExceeded), phases: map[string]int{"connect": 120}})
+	e.keepTry(on, network, chains[3], attempt{took: time.Second, err: errors.New("no")})
+	e.keepTry(on, network, chains[4], attempt{took: time.Second, err: errors.New("no")})
+	e.keepTry(on, network, chains[2], attempt{took: 2 * time.Second, err: fmt.Errorf("x is up and %w: %w", errCarriesNothing, io.EOF)})
+	e.keepTry(on, "wifi 1a2b", chains[0], attempt{took: 9 * time.Second, err: errGivenUp})
+	e.keepTry(on, network, chains[1], attempt{took: 640 * time.Millisecond, phases: map[string]int{"connect": 110, "handshake": 300, "up": 420}})
 
-	r := done.report(chains, 1, "mobile 432-11")
-	if r == nil {
-		t.Fatal("no report")
+	// Kept between runs, one with nothing to add too.
+	e.saveTries()
+	e = New(Config{Memory: e.cfg.Memory})
+	e.saveTries()
+	e = New(Config{Memory: e.cfg.Memory})
+
+	take := func(c config.Chain, network string, at time.Time) (tries []relay.Try) {
+		for _, u := range e.takeTries(c.Peer(), network, at) {
+			tries = append(tries, u.Try)
+		}
+		return tries
 	}
+	now := time.Now()
 	want := []relay.Try{
 		{Way: "reality", Port: 443, Why: "timeout", Phases: map[string]int{"connect": 120}},
 		{Way: "dns", Why: "no_traffic"},
 		{Way: "tls", Form: "pieces", Port: 8443, OK: true, MS: 640, Phases: map[string]int{"connect": 110, "handshake": 300, "up": 420}},
 	}
-	if !reflect.DeepEqual(r.Tries, want) || r.Operator != "432-11" || r.OS != runtime.GOOS || r.Engine == "" {
-		t.Errorf("report: %+v", r)
+	if got := take(chains[1], network, now); !reflect.DeepEqual(got, want) {
+		t.Errorf("tries on the mobile network: %+v", got)
 	}
-	if done.report(chains, 3, "") != nil {
-		t.Error("a chain that is not a Novra server's has a report")
+	if got := take(chains[1], network, now); got != nil {
+		t.Errorf("taken twice: %+v", got)
 	}
-	if r := done.report(chains, 1, "wifi 1a2b"); r == nil || r.Operator != "" {
-		t.Errorf("operator off a mobile network: %+v", r)
+	// Another server's, and another network's, wait for theirs; not for
+	// ever.
+	if got := take(other, network, now); len(got) != 1 || got[0].Port != 443 {
+		t.Errorf("the other server's: %+v", got)
 	}
+	if got := take(chains[0], "wifi 1a2b", now.Add(untoldKept/2)); len(got) != 1 || got[0].Why != "given_up" {
+		t.Errorf("the other network's: %+v", got)
+	}
+	e.keepTry(on, "", chains[0], attempt{took: 9 * time.Second, err: errGivenUp})
+	if got := take(chains[0], "", now.Add(2*untoldUnnamed)); got != nil {
+		t.Errorf("on some network without a name, two hours later: %+v", got)
+	}
+	on.settings.NoReport = true
+	e.keepTry(on, network, chains[0], attempt{})
+	if got := take(chains[0], network, now); got != nil {
+		t.Errorf("kept when told not to report: %+v", got)
+	}
+}
+
+// keptMemory is a KeptMemory in a map.
+type keptMemory struct {
+	memoryOf
+	kept map[string]json.RawMessage
+}
+
+func (m *keptMemory) Keep(name string, raw json.RawMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.kept == nil {
+		m.kept = map[string]json.RawMessage{}
+	}
+	m.kept[name] = raw
+	return nil
+}
+
+func (m *keptMemory) Kept(name string) json.RawMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.kept[name]
 }
 
 func TestWhy(t *testing.T) {
 	for err, want := range map[error]string{
-		&noise.RefusedError{Reason: noise.Expired}:                           "account",
-		fmt.Errorf("a: %w", context.DeadlineExceeded):                        "timeout",
+		&noise.RefusedError{Reason: noise.Expired}:    "account",
+		fmt.Errorf("a: %w", context.DeadlineExceeded): "timeout",
+		errGivenUp: "given_up",
 		&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}:                  "refused",
 		&net.OpError{Op: "read", Err: syscall.ECONNRESET}:                    "reset",
 		fmt.Errorf("handshake: %w", io.ErrUnexpectedEOF):                     "reset",

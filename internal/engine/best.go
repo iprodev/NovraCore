@@ -5,13 +5,12 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
-	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -219,10 +218,12 @@ func (e *Engine) best(s *session) int {
 				return bestDone
 			}
 		}
-		took, err := e.measureWay(s.ctx, at.profile.Chains[i])
+		did := e.measureWay(s.ctx, s, at.profile.Chains[i])
+		took, err := did.took, did.err
 		if s.ctx.Err() != nil {
 			return bestDone
 		}
+		e.checked(s, network, at.profile.Chains, i, did)
 		if err != nil {
 			e.log.Debug("a way could not be measured", "chain", i, "err", err)
 			continue
@@ -230,6 +231,9 @@ func (e *Engine) best(s *session) int {
 		answered++
 		if i == at.index {
 			own = took
+		}
+		if i != at.index && !did.proof.counts() {
+			continue // not known to carry more than its first bytes
 		}
 		if fastest.index < 0 || took < fastest.took {
 			fastest = measured{index: i, took: took}
@@ -338,70 +342,37 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 
 // proveLittle tries chain i, of a kind that carried little on the network
 // (small.go), on its own, with a session of its own, the session in use
-// over DNS left as it is: the server is asked for smallCarried bytes
-// through it (relay.CmdFill), over one connection, the session not making
-// its way again. It reports whether they all came within proveFor: then the kind carries again, and takes the session as any way
-// would. One that is built but does not bring them while the way over DNS
-// answers carries little still.
+// over DNS left as it is: its way is filled by the server (prove), over one
+// connection. It reports whether all of it came within proveFor: then the
+// kind carries again, and takes the session as any way would. One that is
+// choked while the way over DNS answers carries little still.
 func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
 	c := at.profile.Chains[i]
 	network := e.netNow()
-	if err := e.waitCap(s.ctx, c); err != nil {
-		return false
-	}
+	e.log.Info("a kind of way that carried little here is tried on its own, the session left on DNS", "chain", c.Stages())
 	ctx, cancel := context.WithTimeout(s.ctx, proveFor)
 	defer cancel()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, c)
-	if err != nil {
-		e.log.Info("a way not over DNS did not answer", "chain", c.Stages(), "err", err)
+	did := e.measureWay(ctx, s, c)
+	switch {
+	case s.ctx.Err() != nil:
 		return false
-	}
-	defer ch.Close()
-	// The bytes must come over this one connection: a session that made
-	// its way again when it went silent would bring the rest over a new
-	// one, and a kind cut after a few KiB on each would pass.
-	quiet(ch, true)
-	var fill filler
-	for _, st := range ch.Stages() {
-		if f, ok := st.(filler); ok {
-			fill = f
-			break
-		}
-	}
-	if fill == nil {
-		return false
-	}
-	e.log.Info("a kind of way that carried little here is tried on its own, the session left on DNS: the server is asked for bytes through it",
-		"chain", c.Stages(), "bytes", relay.FillSize)
-	got, err := fill.Fill(ctx)
-	if s.ctx.Err() != nil {
-		return false
-	}
-	if got >= relay.FillSize {
+	case did.proof.health == healthy:
 		e.noteProven(network, c, time.Now())
 		e.log.Info("the kind of way carries again: it takes the session, on trial until it has carried enough", "chain", c.Stages(),
 			"enough", trialCarried, "for", trialTime.String())
 		return true
+	case errors.Is(did.err, errChoked):
+		e.checked(s, network, at.profile.Chains, i, did)
+		e.log.Info("the kind of way still carries little here: the way over DNS keeps the session", append([]any{"chain", c.Stages()}, did.proof.attrs()...)...)
+		return false
 	}
-	if own, ok := ownOf(e.out.inUse()); ok && own.Silent < littleSilent {
-		e.noteCarried(network, at.profile.Chains, c, false, time.Now())
-	}
-	e.log.Info("the kind of way still carries little here: the way over DNS keeps the session", "chain", c.Stages(), "came", got, "err", err)
+	e.log.Info("a way not over DNS did not answer, or did not show that it carries", append([]any{"chain", c.Stages(), "err", did.err}, did.proof.attrs()...)...)
 	return false
-}
-
-// filler is a stage that can ask its server for relay.FillSize bytes
-// (relay.CmdFill).
-type filler interface {
-	Fill(ctx context.Context) (int64, error)
 }
 
 // buildWay builds chain i of the session's profile on its own, as
 // connecting does, and sees that it carries traffic.
 func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error) {
-	if err := e.waitCap(s.ctx, at.profile.Chains[i]); err != nil {
-		return nil, err
-	}
 	network := e.Status().Network
 	if e.steady.kindRests(network, at.profile.Chains[i], time.Now()) {
 		e.steady.triedResting(network, at.profile.Chains[i], time.Now())
@@ -409,14 +380,14 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	ctx, cancel := context.WithTimeout(s.ctx, buildTimeout)
 	defer cancel()
 	c := e.resolversFor(ctx, s, i, network)
-	env := e.envFor(s, at.settings, at.profile.Chains[i], at.settings.Ways.Kind() == config.WaysSplit, true)
+	env := e.envFor(s, at.settings, at.profile.Chains[i], at.settings.Ways.Kind() == config.WaysSplit)
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.probe(ctx, ch, at.settings.Health.Targets); err != nil {
+	if _, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets); err != nil {
 		ch.Close()
-		return nil, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
+		return nil, err
 	}
 	inherit(ctx, ch)
 	return ch, nil
@@ -432,23 +403,32 @@ func fasterBy(took, own time.Duration) bool {
 	return float64(took) <= fasterShare*float64(own) && own-took >= fasterMargin
 }
 
-// measureWay builds a chain alone, with a session of its own, and closes
-// it: how long that took, once the cap let it be made. The way in use is
-// measured the same way.
-func (e *Engine) measureWay(ctx context.Context, c config.Chain) (time.Duration, error) {
-	if err := e.waitCap(ctx, c); err != nil {
-		return 0, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, bestBuild)
+// measureWay builds a chain alone, with a session of its own, sees whether
+// it carries more than its first bytes (prove), and closes it: how long it
+// took to be built. The way in use is measured the same way. One that went
+// silent is choked only where the way in use answered meanwhile
+// (surelyChoked); else nothing is known of it.
+func (e *Engine) measureWay(ctx context.Context, s *session, c config.Chain) attempt {
+	bctx, cancel := context.WithTimeout(ctx, bestBuild)
 	defer cancel()
-	start := time.Now()
-	ch, err := chain.Build(ctx, e.cfg.Registry, transport.Env{Logger: e.log, Pace: e.paceOf(c, true), Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}, c)
+	start, steps := time.Now(), phase.New()
+	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, e.envAlone(), c)
 	if err != nil {
-		return 0, err
+		return attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	}
-	took := time.Since(start)
-	ch.Close()
-	return took, nil
+	defer ch.Close()
+	quiet(ch, true)
+	steps.Mark(phase.Up)
+	did := attempt{took: time.Since(start), phases: steps.Milliseconds()}
+	did.proof = prove(ctx, ch, knob(&provesMost))
+	if did.proof.health == choked {
+		if e.surelyChoked(ctx, s, ch, did.proof) {
+			did.err = errChoked
+		} else {
+			did.proof.health = healthUnknown
+		}
+	}
+	return did
 }
 
 // chainRTT is how soon the way of ch answers, as its stages know it; 0

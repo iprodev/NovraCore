@@ -20,10 +20,12 @@ func TestReport(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		keep bool
+		full bool
 		code transport.DialCode
 	}{
-		{"kept", true, transport.DialOK},
-		{"not kept", false, transport.DialCommandNotSupported},
+		{"kept", true, false, transport.DialOK},
+		{"to come later", true, true, transport.DialNotAllowed},
+		{"not kept", false, false, transport.DialCommandNotSupported},
 	} {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -32,7 +34,7 @@ func TestReport(t *testing.T) {
 		var got []Report
 		s := &Server{}
 		if tc.keep {
-			s.Report = func(_ context.Context, r Report) { got = append(got, r) }
+			s.Report = func(_ context.Context, r Report) bool { got = append(got, r); return !tc.full }
 		}
 		served := make(chan struct{})
 		go func() {
@@ -70,7 +72,7 @@ func TestReportKeepsTheLastTries(t *testing.T) {
 	}
 	a, b := net.Pipe()
 	got := make(chan Report, 1)
-	s := &Server{Report: func(_ context.Context, r Report) { got <- r }}
+	s := &Server{Report: func(_ context.Context, r Report) bool { got <- r; return true }}
 	go func() { s.Handle(context.Background(), b); b.Close() }()
 	a.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := SendReport(a, r); err != nil {

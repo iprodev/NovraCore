@@ -92,6 +92,38 @@ func TestTheReadyWayIsAnotherKind(t *testing.T) {
 	}
 }
 
+// The way kept ready is of another family than the chosen one's where one can
+// be, not another over QUIC beside one over QUIC, though that held here; and
+// of those, one to another address before one to its own, through a CDN or to
+// another address of the server's; one that did not connect there is not
+// tried again and again.
+func TestTheReadyWayIsAtAnotherAddress(t *testing.T) {
+	b := newOrderBench(t,
+		steadyChain(t, "quic", "203.0.113.30:443", map[string]any{"first": "dns"}),              // 0 chosen
+		steadyChain(t, "quic", "203.0.113.30:443", nil),                                         // 1 held, same address
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),                                           // 2 not tried, same address
+		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org"}), // 3 not tried, elsewhere
+		steadyChain(t, "tls", "198.51.100.9:443", nil),                                          // 4 not tried, elsewhere
+	)
+	b.made(0)
+	b.held(0)
+	b.made(1)
+	b.held(1)
+	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
+	resting := map[int]time.Time{}
+	for _, want := range []int{3, 4, 2, 1, 0} {
+		if got := b.e.nextWay(at, config.WaysStandby, nil, resting, b.now); got != want {
+			t.Fatalf("with %d that could not be made, the next is %d, not %d", len(resting), got, want)
+		}
+		resting[want] = b.now.Add(time.Minute)
+	}
+	// On the way through the CDN, the ready one is to the server itself.
+	at.index = 3
+	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, b.now); got != 0 {
+		t.Errorf("beside the way through the CDN: %d, not 0", got)
+	}
+}
+
 // Where an address rests as a whole, the ways to it of kinds that did not
 // hold on the network wait behind the ways over DNS when connecting, those
 // not tried there first; a kind that held is not held back by it, and a

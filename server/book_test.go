@@ -330,24 +330,3 @@ func TestBlockedDevicesAndLastOnline(t *testing.T) {
 		t.Error("a blocked device that is no short name")
 	}
 }
-
-// A user is sent the bytes of a fill request at most fillsPerHour times
-// in an hour.
-func TestFillsPerHour(t *testing.T) {
-	s := &Server{}
-	now := time.Unix(1e9, 0)
-	for i := range fillsPerHour {
-		if !s.mayFill("alice", now.Add(time.Duration(i)*time.Minute)) {
-			t.Fatalf("fill %d of the hour refused", i+1)
-		}
-	}
-	if s.mayFill("alice", now.Add(10*time.Minute)) {
-		t.Error("a fill beyond fillsPerHour in the hour was allowed")
-	}
-	if !s.mayFill("bob", now.Add(10*time.Minute)) {
-		t.Error("another user's fill was refused for alice's")
-	}
-	if !s.mayFill("alice", now.Add(time.Hour+time.Minute)) {
-		t.Error("an hour on, a fill was refused")
-	}
-}

@@ -53,6 +53,9 @@ func (c DialCode) String() string {
 type DialError struct {
 	Code DialCode
 	Err  error
+	// Told is that the far end of a tunnel said so: the destination was
+	// not reached, but the tunnel answers.
+	Told bool
 }
 
 func (e *DialError) Error() string {

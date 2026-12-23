@@ -37,7 +37,7 @@ func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, er
 	opts := carrier.Options{
 		Fingerprint: carrier.FingerprintGo,
 		Dial: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
-			return e.out.DialStream(ctx, transport.AddressFromAddrPort(addr))
+			return e.out.dialStream(ctx, transport.AddressFromAddrPort(addr))
 		},
 		// A resolver asked over UDP is asked over the way's datagrams;
 		// over TCP where the way carries none.
@@ -64,7 +64,7 @@ func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, er
 			plain := carrier.Endpoint{Scheme: carrier.SchemeTCP, Addr: netip.AddrPortFrom(endpoint.Addr.Addr(), 53)}
 			client = &overDNSClient{usual: client, plain: carrier.NewClient(plain, opts), overDNS: e.out.overDNS}
 		}
-		clients = append(clients, client)
+		clients = append(clients, askingClient{client, e.out})
 	}
 	return clients, nil
 }

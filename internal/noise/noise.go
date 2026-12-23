@@ -83,6 +83,11 @@ const (
 	// writes, and the handshakes of the connections it carries, would
 	// show of their sizes is blurred (see the session package).
 	Pad Features = 1 << 3
+	// Fill: with Ways, the client may ask the server to fill a way, to see
+	// that it carries more than the first bytes a network lets through; and
+	// may say of a way it adds that it comes in place of the one that
+	// carried the session (see the session package).
+	Fill Features = 1 << 4
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in

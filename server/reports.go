@@ -151,15 +151,16 @@ func (s *Server) countries() *geo.Countries {
 	return s.countriesOf
 }
 
-// reportFor keeps a report a client sent in its session.
-func (s *Server) reportFor(ctx context.Context, rep relay.Report) {
+// reportFor keeps a report a client sent in its session; false for one it
+// is to send again later.
+func (s *Server) reportFor(ctx context.Context, rep relay.Report) bool {
 	p, ok := session.PassOf(ctx)
 	if !ok {
-		return
+		return false
 	}
 	user, from, ok := s.book.reporter(p)
 	if !ok {
-		return
+		return false
 	}
 	out := Report{Time: s.now().UTC().Truncate(time.Second), User: user, Report: rep}
 	if from.IsValid() {
@@ -169,6 +170,7 @@ func (s *Server) reportFor(ctx context.Context, rep relay.Report) {
 		}
 	}
 	s.reports.add(out)
+	return true
 }
 
 // Reports returns the reports clients sent numbered after seq and made

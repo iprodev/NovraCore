@@ -24,8 +24,12 @@ import (
 // ways.check off.
 func TestCheckTheOtherWays(t *testing.T) {
 	// Put back after the engines stopped (cleanups run last first).
-	first, every := checkFirst, checkEvery
-	t.Cleanup(func() { checkFirst, checkEvery = first, every })
+	first, every, tell := checkFirst, checkEvery, tellEvery
+	t.Cleanup(func() {
+		checkFirst, checkEvery = first, every
+		setKnobs(func() { tellEvery = tell })
+	})
+	setKnobs(func() { tellEvery = 200 * time.Millisecond })
 	checkFirst, checkEvery = 200*time.Millisecond, [2]time.Duration{300 * time.Millisecond, 400 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -133,6 +137,18 @@ func TestCheckTheOtherWays(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+
+	// The server is told of them too, not only of the way that connected.
+	awaitThat(t, 20*time.Second, "the server was not told what the checks found", func() bool {
+		quic, dead := false, false
+		for _, r := range srv.Reports(0, time.Time{}) {
+			for _, try := range r.Tries {
+				quic = quic || try.Way == "quic" && try.OK && try.MS > 0
+				dead = dead || try.Way == "tls" && !try.OK && try.Why == "refused"
+			}
+		}
+		return quic && dead
+	})
 
 	// Saving, and turned off: no check.
 	for name, run := range map[string]func() *Engine{
