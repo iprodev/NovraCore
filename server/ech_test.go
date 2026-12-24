@@ -224,7 +224,7 @@ func (e *edge) at(t *testing.T, c config.Chain) config.Chain {
 func TestWaysWithTheNameEncrypted(t *testing.T) {
 	ts, ws, x := cdnServer(t, "ech1.novra.test", nil)
 	names, _ := waysOf(t, ts)
-	plain := "cdn:whole, cdn:decoy, cdn:oob, cdn:pieces, cdn:sni, xhttp:whole, xhttp:pieces, xhttp:sni, xhttp:h3"
+	plain := "cdn:whole, cdn:decoy, cdn:oob, cdn:pieces, cdn:sni, xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3"
 	if got := strings.Join(names, ", "); got != plain {
 		t.Fatalf("with no configuration known, the ways: %s", got)
 	}
@@ -234,7 +234,7 @@ func TestWaysWithTheNameEncrypted(t *testing.T) {
 		}
 	}
 	names, by := waysOf(t, ts)
-	if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:ech, cdn:pieces, cdn:sni, xhttp:ech, xhttp:whole, xhttp:pieces, xhttp:sni, xhttp:h3-ech, xhttp:h3" {
+	if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:ech, cdn:pieces, cdn:sni, xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:ech, xhttp:pieces, xhttp:sni, xhttp:h3-ech, xhttp:h3-stun, xhttp:h3" {
 		t.Fatalf("with the configurations, the ways: %s", got)
 	}
 	var ways []WayView

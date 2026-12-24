@@ -100,9 +100,9 @@ const (
 	cdnCheckParallel = 4
 )
 
-// cdnChain is the index and the session options of p's way through a CDN
-// at index, or, if index is -1, of its first whose own name is seen, else of
-// its first.
+// cdnChain is the index and the session options of p's way through a CDN, over a
+// WebSocket, at index, or, if index is -1, of its first whose own name is seen,
+// else of its first.
 func cdnChain(p config.Profile, index int) (int, config.Chain, error) {
 	is := func(c config.Chain) bool { return c.Session != nil && c.Session.Type == nsession.CDNName }
 	if index >= 0 {

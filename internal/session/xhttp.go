@@ -428,32 +428,36 @@ type xhttpRequests struct {
 	http.RoundTripper
 	h2    bool // over HTTP/2 or HTTP/3, many at once on one connection
 	close func()
-	// first is the connection they began on, over TCP.
-	first net.Conn
+	// settled is called once the leg is up: the connection it began on is
+	// waited for from then on as any is.
+	settled func()
 }
 
 // requests makes what a leg's requests go over: the one HTTP/2 connection it
 // opens, or HTTP/1.1 connections, the first of which is the one it opens; or one
-// of QUIC's.
-func (s *XHTTP) requests(ctx context.Context) (*xhttpRequests, error) {
+// of QUIC's. shown is the name a decoy showed on the one opened, where one did.
+func (s *XHTTP) requests(ctx context.Context) (rt *xhttpRequests, shown string, err error) {
 	if s.http3 {
 		rt, closeRT := s.roundTripperH3()
-		return &xhttpRequests{RoundTripper: rt, h2: true, close: closeRT}, nil
+		return &xhttpRequests{RoundTripper: rt, h2: true, close: closeRT, settled: func() {}}, "", nil
 	}
 	conn, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (*xhttpConnection, error) {
 		return s.connect(ctx, at, []string{"h2", "http/1.1"})
 	}, func(c *xhttpConnection) { c.Close() })
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	at, begun := conn.at, conn.Conn
+	shown, until := shownOn(begun)
+	begun.SetDeadline(until)
+	settled := func() { begun.SetDeadline(time.Time{}) }
 	if conn.proto == "h2" {
-		cc, err := (&http2.Transport{ReadIdleTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}).NewClientConn(conn.Conn)
+		cc, err := (&http2.Transport{ReadIdleTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}).NewClientConn(begun)
 		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("session xhttp: HTTP/2: %w", err)
+			begun.Close()
+			return nil, shown, fmt.Errorf("session xhttp: HTTP/2: %w", err)
 		}
-		return &xhttpRequests{RoundTripper: cc, h2: true, close: func() { cc.Close() }, first: begun}, nil
+		return &xhttpRequests{RoundTripper: cc, h2: true, close: func() { cc.Close() }, settled: settled}, shown, nil
 	}
 	var first sync.Once
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -477,13 +481,13 @@ func (s *XHTTP) requests(ctx context.Context) (*xhttpRequests, error) {
 	} else {
 		t.DialTLSContext = dial
 	}
-	return &xhttpRequests{RoundTripper: t, first: begun, close: func() {
+	return &xhttpRequests{RoundTripper: t, settled: settled, close: func() {
 		first.Do(func() {})
 		if conn != nil {
 			conn.Close()
 		}
 		t.CloseIdleConnections()
-	}}, nil
+	}}, shown, nil
 }
 
 func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
@@ -498,17 +502,9 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 // dialOnce opens a leg, and the session's own connection over it. shown is the
 // name a decoy showed on its connection, where one did, whatever became of it.
 func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
-	rt, err := s.requests(ctx)
+	rt, shown, err := s.requests(ctx)
 	if err != nil {
-		return nil, "", err
-	}
-	settled := func() {}
-	if rt.first != nil {
-		var until time.Time
-		if shown, until = shownOn(rt.first); shown != "" {
-			rt.first.SetDeadline(until)
-			settled = func() { rt.first.SetDeadline(time.Time{}) }
-		}
+		return nil, shown, err
 	}
 	c, err := s.ask(ctx, rt)
 	if err != nil {
@@ -541,13 +537,14 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 		c.close()
 		return nil, shown, handshakeError(ctx, err)
 	}
-	settled()
+	rt.settled()
 	return (&leg{conn: secure, raw: c.conn, shown: shown, close: func() { c.close() }}).agreedOn(agreed), shown, nil
 }
 
 // ask begins a leg over rt: its long GET, answered. The GET comes first:
 // the server keeps what comes up until it has it. The leg outlives ctx,
-// which bounds the wait for the answer alone.
+// which bounds the wait for the answer alone; its connections are noted in what
+// ctx carries (phase, wire).
 func (s *XHTTP) ask(ctx context.Context, rt *xhttpRequests) (*xhttpClient, error) {
 	id := make([]byte, 16)
 	rand.Read(id)
@@ -555,7 +552,7 @@ func (s *XHTTP) ask(ctx context.Context, rt *xhttpRequests) (*xhttpClient, error
 		s: s, rt: rt, base: s.scheme() + s.asked + s.path + "/" + hex.EncodeToString(id),
 		conn: newXHTTPConn(nil, nil),
 	}
-	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.ctx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	c.conn.closeFn = c.close
 	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.base+padding(), nil)
 	if err != nil {
@@ -636,7 +633,7 @@ func (c *xhttpClient) header(req *http.Request) {
 
 func (c *xhttpClient) close() error { return c.closeWith(net.ErrClosed) }
 
-// closeWith ends the leg, for what waits on it with why.
+// closeWith ends the leg: what waits on it ends with why.
 func (c *xhttpClient) closeWith(why error) error {
 	c.once.Do(func() {
 		c.cancel()
@@ -746,12 +743,14 @@ func (c *xhttpClient) streamUp() error {
 		}
 	}()
 	go func() {
-		resp, err := c.rt.RoundTrip(req)
-		if err == nil {
+		why := net.ErrClosed
+		if resp, err := c.rt.RoundTrip(req); err != nil {
+			why = err
+		} else {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 		}
-		c.close()
+		c.closeWith(why)
 	}()
 	return nil
 }

@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"slices"
@@ -194,7 +193,7 @@ func (p cdnPlaces) say(ctx context.Context, log *slog.Logger, at transport.Addre
 // far says how far a try got.
 func (p cdnPlaces) far(steps map[string]int, err error) string {
 	done := func(step string) bool { _, ok := steps[step]; return ok }
-	cut := errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	cut := cut(err)
 	switch {
 	case err == nil:
 		return "it answered"

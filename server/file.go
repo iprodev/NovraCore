@@ -289,15 +289,15 @@ type Inbound struct {
 	// a filter that reads names in one piece does not see the name) and
 	// "sni" (tiny pieces over the name alone); and, through a CDN, "ech":
 	// the name encrypted, only the CDN's own seen, where the name's DNS
-	// record says that the CDN takes it so. All, ech first, if none are
-	// given. For the ways over TLS: tls, reality, cdn and xhttp.
+	// record says that the CDN takes it so. All if none are given. For the ways
+	// over TLS: tls, reality, cdn and xhttp.
 	//
-	// For CDN alone, two in which the ClientHello goes whole and a filter does
-	// not read its name: "decoy", another that shows another name (File.CDN)
-	// going ahead of it, not to arrive; and "oob", with a byte of the name
-	// marked urgent, which the CDN leaves out. Of them all, whole is the first
-	// there, and those two after it; clients try them only where the network
-	// stopped one that showed its name.
+	// Through a CDN there are two more, in which the ClientHello goes whole and
+	// a filter does not read its name: "decoy", another that shows another name
+	// (File.CDN) going ahead of it, not to arrive; and "oob", with a byte of the
+	// name marked urgent, which the CDN leaves out. Of them all, whole is the
+	// first there, and those two after it; clients try them only where the
+	// network stopped one that showed its name.
 	//
 	// For QUIC and scrambled ways they are what goes first, "whole" for
 	// nothing but the way's own packets, which it is if none are given: for
@@ -328,8 +328,8 @@ func (in Inbound) viaCDN() bool {
 // forms are the forms links give for the inbound: those it names, or all
 // for a way over TLS; for a way over QUIC or a scrambled one, those it
 // names, or none (one chain, which sends nothing of the kind first). Ech is
-// that it goes through a CDN that takes the name encrypted: that form is
-// then the first, else left out.
+// that it goes through a CDN that takes the name encrypted: that form is left
+// out where it does not.
 func (in Inbound) forms(ech bool) []string {
 	if in.Type == InboundQUIC || in.Type == InboundScrambled {
 		return in.Forms
@@ -339,10 +339,10 @@ func (in Inbound) forms(ech bool) []string {
 	}
 	forms := in.Forms
 	if len(forms) == 0 {
-		if in.Type == InboundCDN {
+		if in.viaCDN() {
 			forms = hellos.Forms
 		} else {
-			forms = []string{config.FormECH, config.FormWhole, config.FormPieces, config.FormSNI}
+			forms = []string{config.FormWhole, config.FormPieces, config.FormSNI}
 		}
 	}
 	if !ech {
@@ -986,8 +986,8 @@ func (in Inbound) validate() error {
 				return errors.New("forms: ech is for the ways through a CDN")
 			}
 		case form == config.FormDecoy, form == config.FormOOB:
-			if in.Type != InboundCDN {
-				return fmt.Errorf("forms: %s is for the ways through a CDN over a WebSocket (cdn)", form)
+			if !in.viaCDN() {
+				return fmt.Errorf("forms: %s is for the ways through a CDN", form)
 			}
 		case form != config.FormWhole && form != config.FormPieces && form != config.FormSNI:
 			return fmt.Errorf("forms: %q is not whole, pieces, sni, ech, decoy or oob", form)

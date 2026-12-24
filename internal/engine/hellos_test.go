@@ -4,11 +4,13 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,6 +143,79 @@ func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 	if !again.knownOn(network).Stops() || again.knownOn("wifi elsewhere").Stops() {
 		t.Error("the next run does not know where ways are stopped by their names")
 	}
+}
+
+// XHTTP through a CDN over TCP is one of these ways too: its forms go in turn with
+// those of the ways over a WebSocket, and wait as they do. Over HTTP/3, and
+// straight to the server, it is not.
+func TestTheFormsOfXHTTPThroughACDN(t *testing.T) {
+	const network = "mobile 432-11"
+	way := func(kind string, o map[string]any) config.Chain {
+		o["server"], o["host"], o["path"] = "cdn.example.test:443", "cdn.example.test", "/x"
+		return novraChain(t, kind, o)
+	}
+	as := func(form string) map[string]any { return map[string]any{"hello": map[string]any{"as": form}} }
+	direct := way("xhttp", map[string]any{"fragment": false})
+	direct = withoutOption(t, direct, "host")
+	chains := []config.Chain{
+		way("cdn", map[string]any{"fragment": false}),
+		way("cdn", as(config.FormOOB)),
+		way("cdn", as(config.FormDecoy)),
+		way("cdn", map[string]any{"fragment": true}),
+		way("xhttp", as(config.FormDecoy)), // 4
+		way("xhttp", map[string]any{"fragment": false}),
+		way("xhttp", as(config.FormOOB)),
+		way("xhttp", map[string]any{"fragment": true}),
+		way("xhttp", map[string]any{"http3": true, "first": "stun"}), // 8
+		way("xhttp", map[string]any{"http3": true}),
+		direct,
+	}
+	for i, c := range chains {
+		if got := throughCDN(c); got != (i < 8) {
+			t.Errorf("chain %d (%s) is one of these ways: %v", i, c.Stages(), got)
+		}
+	}
+	e := &Engine{log: quietLog(), cfg: Config{Network: func() string { return network }}}
+	e.noteHellos("p", chains)
+	forms := func() (out []string) {
+		for _, i := range e.orderFresh(chains, "", network, time.Now()) {
+			if throughCDN(chains[i]) {
+				out = append(out, chains[i].Session.Type+":"+chains[i].Session.Form())
+			}
+		}
+		return out
+	}
+	if got := forms(); !slices.Equal(got, []string{"cdn:whole", "xhttp:whole", "cdn:pieces", "xhttp:pieces"}) {
+		t.Errorf("where nothing was stopped: %v", got)
+	}
+	// Both learn from either.
+	if e.helloFailed(network, chains[5], io.EOF, map[string]int{phase.Connect: 20}, false); !e.knownOn(network).Stops() {
+		t.Fatal("XHTTP was cut at the name it showed, and the network is not known to")
+	}
+	want := []string{"cdn:whole", "xhttp:whole", "cdn:decoy", "xhttp:decoy", "cdn:oob", "xhttp:oob", "cdn:pieces", "xhttp:pieces"}
+	if !decoy.Supported() {
+		want = slices.DeleteFunc(want, func(f string) bool { return strings.HasSuffix(f, ":decoy") })
+	}
+	if got := forms(); !slices.Equal(got, want) {
+		t.Errorf("once one was stopped: %v", got)
+	}
+	if now := e.CDNNow(config.Profile{ID: "p", Chains: chains[4:8]}); len(now) != 1 || now[0].Host != "cdn.example.test" || !now[0].Stops {
+		t.Errorf("what holds for a server that has no other: %+v", now)
+	}
+}
+
+// withoutOption is c without one of its session's options.
+func withoutOption(t *testing.T, c config.Chain, name string) config.Chain {
+	t.Helper()
+	var o map[string]any
+	if err := json.Unmarshal(c.Session.Options, &o); err != nil {
+		t.Fatal(err)
+	}
+	delete(o, name)
+	st := config.Stage{Type: c.Session.Type}
+	st.Options, _ = json.Marshal(o)
+	c.Session = &st
+	return c
 }
 
 // What a server gives for a mobile network, a provider or a country holds there

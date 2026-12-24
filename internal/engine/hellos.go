@@ -173,9 +173,23 @@ func givenOf(c config.Chain) hellos.Given {
 	return o.Hello.Given
 }
 
-// throughCDN reports whether c is a way of the kind whose forms these are.
+// throughCDN reports whether c is a way of the kind whose forms these are:
+// through a CDN over TCP, in a WebSocket or in the requests of XHTTP.
 func throughCDN(c config.Chain) bool {
-	return c.Session != nil && c.Session.Type == nsession.CDNName
+	if c.Session == nil {
+		return false
+	}
+	switch c.Session.Type {
+	case nsession.CDNName:
+		return true
+	case nsession.XHTTPName:
+		var o struct {
+			Host  string `json:"host"`
+			HTTP3 bool   `json:"http3"`
+		}
+		return json.Unmarshal(c.Session.Options, &o) == nil && o.Host != "" && !o.HTTP3
+	}
+	return false
 }
 
 // showsItself reports whether c, through a CDN, begins with its own name to be
