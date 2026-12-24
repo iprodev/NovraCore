@@ -162,12 +162,12 @@ func (w WireGuard) BackToMASQUE(ctx context.Context, c config.Chain) (bool, erro
 // Noises are the kinds of noise a search tries, in this order, after the
 // chain's own: the first datagram as the first packet of a QUIC
 // connection, which a third-party scanner finds does the most, then as a
-// DNS question, then as a STUN request, then random bytes alone, then none
+// DNS question, then the flow as a call, then random bytes alone, then none
 // at all.
 func Noises() []warp.Noise {
-	quic, dns, stun, none := warp.DefaultNoise, warp.DefaultNoise, warp.DefaultNoise, warp.Noise{}
-	quic.First, dns.First, stun.First = warp.NoiseQUIC, warp.NoiseDNS, warp.NoiseSTUN
-	return []warp.Noise{quic, dns, stun, warp.DefaultNoise, none}
+	quic, dns := warp.DefaultNoise, warp.DefaultNoise
+	quic.First, dns.First = warp.NoiseQUIC, warp.NoiseDNS
+	return []warp.Noise{quic, dns, {First: warp.NoiseSTUN}, warp.DefaultNoise, {}}
 }
 
 // FoundWireGuard is an endpoint that answered the device's handshake, and

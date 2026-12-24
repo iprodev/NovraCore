@@ -113,7 +113,7 @@ func (m MASQUE) probe(ctx context.Context, w MASQUEWay, timeout time.Duration) (
 		return masque.ProbeH2(ctx, c, masque.Config{ServerName: m.sni, NoServerName: w.NoSNI, Pins: m.pins})
 	}
 	p := &masque.Prober{ServerName: m.sni, NoServerName: w.NoSNI, Pins: m.pins}
-	if w.Noise.Count > 0 || w.Noise.First != "" {
+	if !w.Noise.None() {
 		noise := w.Noise
 		p.Before = func(ctx context.Context, write func([]byte) error) error { return noise.Send(ctx, write) }
 	}
@@ -139,7 +139,7 @@ var tinyPieces = tlsfrag.Fragment{MinSize: 1, MaxSize: 4, MinDelay: 5 * time.Mil
 // ways returns the ways a search tries at each endpoint, the chain's own
 // first: with and without a server name, and over HTTP/2 with the
 // ClientHello in pieces, in tiny pieces, and whole; over HTTP/3 with no
-// noise first, or a DNS question, a STUN request or random bytes first.
+// noise first, or a DNS question, a call's beginning or random bytes first.
 func (m MASQUE) ways() []MASQUEWay {
 	var shapes []MASQUEWay
 	for _, noSNI := range []bool{false, true} {
@@ -389,10 +389,8 @@ func (w MASQUEWay) Describe(h2 bool) string {
 		return name + ", the ClientHello in tiny pieces"
 	case h2:
 		return name + ", the ClientHello in pieces"
-	case w.Noise.First != "":
-		return name + ", after a " + w.Noise.First + " packet and random bytes"
-	case w.Noise.Count > 0:
-		return name + ", after random bytes"
+	case !w.Noise.None():
+		return name + ", after " + w.Noise.String()
 	}
 	return name
 }

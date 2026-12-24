@@ -7,8 +7,12 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"strings"
 	"time"
+
+	"github.com/iprodev/novracore/internal/stunmsg"
+	"github.com/iprodev/novracore/internal/udpway"
 )
 
 // Noise is a few datagrams of random bytes sent to a WireGuard endpoint
@@ -23,14 +27,19 @@ import (
 // (First), so that a censor that classifies a flow by its first datagram
 // takes it for that.
 //
-// Where it helps is not known from here: it is what tools used against
-// censors do for WARP (AmneziaWG's junk packets and its imitated first
-// packet), and it was not tried from inside Iran.
+// Where random bytes help is not known from here: they are what tools used
+// against censors send for WARP (AmneziaWG's junk packets and its imitated
+// first packet), and were not tried from inside Iran. A call's beginning was,
+// by others, over HTTP/3: there a flow over UDP that begins as nothing known
+// is stopped after 13 to 19 packets, and one that begins so is not.
 type Noise struct {
 	// First, if set, is what the first datagram imitates: NoiseQUIC, the
-	// first packet of a QUIC connection, NoiseDNS, a DNS question, or
-	// NoiseSTUN, a STUN binding request. It comes before the Count
-	// datagrams of random bytes.
+	// first packet of a QUIC connection, or NoiseDNS, a DNS question. It
+	// comes before the Count datagrams of random bytes. With NoiseSTUN the
+	// flow begins as a call does, and nothing else is sent, which would be
+	// no call's: that goes on each path to the endpoint, ahead of whatever is
+	// first on it, and again after a silence (Over), not before each
+	// handshake.
 	First string
 	// Count is how many datagrams of random bytes go before each
 	// initiation; zero sends none.
@@ -57,7 +66,7 @@ const (
 // What the first datagram of noise may imitate.
 const (
 	NoiseDNS  = "dns"
-	NoiseSTUN = "stun"
+	NoiseSTUN = udpway.FirstSTUN
 )
 
 // Validate says what is wrong with n, if anything.
@@ -77,9 +86,44 @@ func (n Noise) Validate() error {
 	return nil
 }
 
+// None reports whether n sends nothing.
+func (n Noise) None() bool { return n.First == "" && n.Count == 0 }
+
+// String says n in a few words, for the log.
+func (n Noise) String() string {
+	switch {
+	case n.First == NoiseSTUN:
+		return "a call's first packets (stun)"
+	case n.First != "" && n.Count > 0:
+		return "a " + n.First + " packet and random bytes"
+	case n.First != "":
+		return "a " + n.First + " packet"
+	case n.Count > 0:
+		return "random bytes"
+	}
+	return "none"
+}
+
+// Over returns link, a path to the endpoint, as n has it begin, and what of n
+// is left to go before each handshake.
+func (n Noise) Over(link net.PacketConn) (net.PacketConn, Noise) {
+	if n.First != NoiseSTUN {
+		return link, n
+	}
+	return udpway.Greeting(link, udpway.FirstSTUN), Noise{}
+}
+
 // Send writes the noise with write, pausing between datagrams, until it is
 // all sent, write fails, or ctx ends.
 func (n Noise) Send(ctx context.Context, write func([]byte) error) error {
+	if n.First == NoiseSTUN {
+		for _, b := range stunmsg.CallStart() {
+			if err := write(b); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
 	if n.First != "" {
 		first, err := imitation(n.First)
 		if err != nil {
@@ -133,16 +177,11 @@ var imitatedNames = []string{"www.google.com", "www.apple.com", "www.microsoft.c
 // imitation returns a datagram that looks like the start of the protocol
 // named. Its first byte is never one of WireGuard's message types.
 func imitation(kind string) ([]byte, error) {
-	var id [12]byte
+	var id [1]byte
 	rand.Read(id[:])
 	switch kind {
 	case NoiseQUIC:
 		return quicInitial(imitatedNames[between(0, len(imitatedNames)-1)])
-	case NoiseSTUN:
-		// A binding request (RFC 8489): type 1, no attributes, the
-		// magic cookie, a random transaction ID.
-		b := []byte{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42}
-		return append(b, id[:]...), nil
 	default:
 		// A recursive question for an A record, with a random ID whose
 		// first byte is 5 or more.

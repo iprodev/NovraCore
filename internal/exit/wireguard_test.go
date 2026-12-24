@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/stunmsg"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -130,6 +131,17 @@ func TestWireGuardNoise(t *testing.T) {
 	if after, _ := peer.Noise(); after-before < 2 {
 		t.Errorf("%d datagrams of noise", after-before)
 	}
+	// As a call: its two packets once on the path, whatever else is said, as
+	// releases that sent random bytes after them did.
+	peer.RequireFirst(func(b []byte) bool { return len(b) == 96 && stunmsg.Is(b) })
+	before, _ = peer.Noise()
+	if err := warm(withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", map[string]any{"first": "stun", "count": 5})); err != nil {
+		t.Fatalf("beginning as a call: %v", err)
+	}
+	if after, _ := peer.Noise(); after-before != 2 {
+		t.Errorf("%d datagrams before a call's", after-before)
+	}
+	peer.RequireFirst(nil)
 	for _, bad := range []map[string]any{
 		{"count": 33}, {"count": 2, "size": []int{10}}, {"count": 2, "size": []int{50, 10}},
 		{"count": 2, "size": []int{10, 2000}}, {"count": 2, "delay_ms": []int{0, 900}},

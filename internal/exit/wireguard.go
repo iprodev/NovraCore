@@ -97,7 +97,8 @@ type wireGuardOptions struct {
 
 // noiseOptions are those of warp.Noise; what is left out is the default's.
 type noiseOptions struct {
-	// First is what the first datagram imitates: "dns" or "stun".
+	// First is what the first datagram imitates: "quic", "dns" or "stun",
+	// with which nothing of the rest is sent.
 	First *string `json:"first"`
 	Count *int    `json:"count"`
 	// Size and DelayMS are each the least and the most.
@@ -137,6 +138,9 @@ func (o *noiseOptions) noise() (warp.Noise, error) {
 	n := warp.DefaultNoise
 	if o.First != nil {
 		n.First = *o.First
+	}
+	if n.First == warp.NoiseSTUN {
+		return warp.Noise{First: warp.NoiseSTUN}, nil
 	}
 	if o.Count != nil {
 		n.Count = *o.Count
@@ -253,9 +257,15 @@ func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, r
 	if err != nil {
 		return nil, fmt.Errorf("exit %s: %w", WarpWGName, err)
 	}
+	_, before := noise.Over(nil)
 	bind := newLinkBind(func(ctx context.Context) (net.PacketConn, error) {
-		return dialer.DialPacket(ctx, endpoint)
-	}, endpoint.String(), reserved, noise, log)
+		link, err := dialer.DialPacket(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		link, _ = noise.Over(link)
+		return link, nil
+	}, endpoint.String(), reserved, before, log)
 	dev := device.NewDevice(stack.TUN(), bind, &device.Logger{
 		Verbosef: func(format string, args ...any) { log.Debug(fmt.Sprintf(format, args...)) },
 		Errorf:   func(format string, args ...any) { log.Warn(fmt.Sprintf(format, args...)) },
