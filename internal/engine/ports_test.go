@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/wire"
@@ -34,7 +35,7 @@ func TestPortLimitsAreKeptByNetwork(t *testing.T) {
 	on := func(name string) *udpway.Limits {
 		network = name
 		e.onNetwork.at = time.Time{} // looked at anew
-		return e.envAlone().PortLimits()
+		return e.envAlone(config.Chain{}).PortLimits()
 	}
 	if l := on("mobile 432-11"); l.Learned().After != 15 || on("mobile 432-11") != l {
 		t.Errorf("on the mobile network: %+v", l.Learned())

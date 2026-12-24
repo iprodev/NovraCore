@@ -50,11 +50,15 @@ type Result struct {
 // started until that attempt has ended, and the next one that holds
 // nothing in use is started in its place.
 //
+// ready, if not nil, says whether a chain may be started now, by its index: one
+// that may not is passed over until it may, as a failure before it can tell, or
+// until nothing else is left to try.
+//
 // When a chain connects, every other attempt is cancelled and what they
 // build is closed, which Race does not wait for: Result.Done says when it
 // is over. When ctx ends first, every attempt is cancelled and Race
 // returns no chain.
-func Race(ctx context.Context, order []int, holds [][]string, after time.Duration, try Try) Result {
+func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) bool, after time.Duration, try Try) Result {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -102,10 +106,13 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 		}
 		return true
 	}
-	// start starts the first chain waiting that holds nothing in use, and
-	// says whether there was one.
+	// start starts the first chain waiting that holds nothing in use and is
+	// ready, or, with none under way, any, and says whether there was one.
 	start := func() bool {
-		k := slices.IndexFunc(waiting, free)
+		k := slices.IndexFunc(waiting, func(at int) bool { return free(at) && (ready == nil || ready(order[at])) })
+		if k < 0 && running == 0 {
+			k = slices.IndexFunc(waiting, free)
+		}
 		if k < 0 {
 			return false
 		}

@@ -120,6 +120,8 @@ type OwnWay struct {
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count
+	// Shown is the name a decoy showed on it (Shows).
+	Shown string
 }
 
 // Mover is implemented by stages whose own way can go on over another of its

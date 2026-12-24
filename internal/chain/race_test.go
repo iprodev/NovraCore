@@ -41,6 +41,7 @@ func (s *stand) isClosed() bool {
 type field struct {
 	t     *testing.T
 	holds [][]string
+	ready func(i int) bool
 
 	mu        sync.Mutex
 	began     time.Time
@@ -158,7 +159,7 @@ func (f *field) chainOf(i int) *stand {
 // race runs Race in the background, and gives its result when it ends.
 func (f *field) race(ctx context.Context, order []int, after time.Duration) <-chan Result {
 	out := make(chan Result, 1)
-	go func() { out <- Race(ctx, order, f.holds, after, f.try) }()
+	go func() { out <- Race(ctx, order, f.holds, f.ready, after, f.try) }()
 	return out
 }
 
@@ -356,7 +357,7 @@ func TestRaceInWhichEveryChainFails(t *testing.T) {
 	}
 
 	// Nothing to try is a race nothing wins.
-	if r := Race(context.Background(), nil, nil, time.Second, f.try); r.Index != -1 || len(r.Failures) != 0 {
+	if r := Race(context.Background(), nil, nil, nil, time.Second, f.try); r.Index != -1 || len(r.Failures) != 0 {
 		t.Errorf("a race of nothing came to %d, %v", r.Index, r.Failures)
 	} else {
 		over(t, r)
@@ -388,7 +389,7 @@ func TestRaceCalledOff(t *testing.T) {
 // and the chain is closed; nothing and no error is a failure.
 func TestRaceTakesNoNonsense(t *testing.T) {
 	built := &stand{closed: make(chan struct{})}
-	r := Race(context.Background(), []int{0, 1}, nil, time.Hour, func(_ context.Context, i int) (*Chain, error) {
+	r := Race(context.Background(), []int{0, 1}, nil, nil, time.Hour, func(_ context.Context, i int) (*Chain, error) {
 		if i == 0 {
 			return &Chain{stages: []transport.Stage{built}}, errors.New("half built")
 		}

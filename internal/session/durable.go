@@ -400,6 +400,7 @@ type way struct {
 	// nothing having come on the one it was on.
 	ports   ports
 	movedAt time.Time
+	shown   string // wayOptions'
 	// last is a way over DNS: it answers soon, its queries being small,
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
@@ -737,6 +738,8 @@ type wayOptions struct {
 	meter *wire.Meter
 	// ports, if set, is what goes on over another of the server's ports.
 	ports ports
+	// shown is the name a decoy showed on it (transport.Shows).
+	shown string
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -768,7 +771,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, name: o.name, from: o.from, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, shown: o.shown, name: o.name, from: o.from, began: now, heard: now, progress: now}
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}

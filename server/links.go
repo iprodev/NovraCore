@@ -15,6 +15,7 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/session"
@@ -408,6 +409,9 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 		// QUIC's ClientHello goes whole, in QUIC's own packets.
 		so["http3"] = true
 		delete(so, "fragment")
+	case config.FormDecoy, config.FormOOB:
+		so["hello"] = hellos.Option{As: form}
+		delete(so, "fragment")
 	case config.FormECH:
 		so["ech"], so["fragment"] = ech, false
 	case config.FormH3ECH:
@@ -424,6 +428,35 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 	}
 	c.Session = &st
 	return c, nil
+}
+
+// withGiven puts what the server gives for how its ways through a CDN begin in
+// the first of chains whose form has a place for it: it holds for them all.
+func withGiven(chains []config.Chain, given hellos.Given) error {
+	if given.Empty() {
+		return nil
+	}
+	for i, c := range chains {
+		if c.Session == nil {
+			continue
+		}
+		form := c.Session.Form()
+		if form != config.FormDecoy && form != config.FormOOB {
+			continue
+		}
+		var so map[string]any
+		if err := json.Unmarshal(c.Session.Options, &so); err != nil {
+			return err
+		}
+		so["hello"] = hellos.Option{As: form, Given: given}
+		st, err := stage(so)
+		if err != nil {
+			return err
+		}
+		chains[i].Session = &st
+		return nil
+	}
+	return nil
 }
 
 // withRelays is chain c whose WebRTC session goes through relays alone.
@@ -530,6 +563,9 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]b
 		}
 	}
 	chains = scrambledLater(chains)
+	if err := withGiven(chains, f.CDN); err != nil {
+		return config.Profile{}, err
+	}
 	host := serverName(f)
 	name := host
 	if u != nil {

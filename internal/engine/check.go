@@ -77,8 +77,9 @@ func (e *Engine) checkOthers(s *session) int {
 	// those resting or shaky here, nor over DNS.
 	seen := map[string]bool{e.steady.key(at.profile.Chains[at.index]) + " " + kindOf(at.profile.Chains[at.index]): true}
 	var ways []int
+	not := e.notUsed(network, at.profile.Chains)
 	for i, c := range at.profile.Chains {
-		if i == at.index || c.Off || c.Peer() == "" || c.OverDNS() {
+		if i == at.index || c.Off || c.Peer() == "" || c.OverDNS() || not[i] {
 			continue
 		}
 		if e.steady.restsFor(network, c, now) || e.steady.shaky(network, c, now) {

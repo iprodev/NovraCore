@@ -219,6 +219,9 @@ type round struct {
 	answered []wayAnswered
 	silent   []silentWay
 	tries    map[int]attempt // of those that connected
+	// suspects: a way through a CDN may have been stopped for the name it
+	// showed (hellos.go).
+	suspects bool
 }
 
 type wayAnswered struct {
@@ -249,6 +252,20 @@ func (r *round) connected(index int, a attempt) {
 		r.tries = map[int]attempt{}
 	}
 	r.tries[index] = a
+}
+
+// suspect notes that a way may have been stopped for the name it showed.
+func (r *round) suspect() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.suspects = true
+}
+
+// suspected reports whether one may have been.
+func (r *round) suspected() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.suspects
 }
 
 // went notes that chain index, ch, went silent; ch is closed at once where
@@ -302,7 +319,7 @@ func (e *Engine) settle(ctx context.Context, s *session, network string, r *roun
 				return
 			}
 			if !ok {
-				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count}
+				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count, Shown: shownOf(w.ch)}
 			}
 			c := s.held().Chains[w.index]
 			e.log.Info("the network stopped a way after its first packets while another answered", append([]any{"chain", c.Stages()}, w.p.attrs()...)...)

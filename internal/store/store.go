@@ -297,6 +297,15 @@ func (s *Store) OrderedAt(profile string) time.Time {
 	return time.Time{}
 }
 
+// OwnOrder reports whether the user put a profile's ways in an order of their
+// own, which stands before the one they are given in.
+func (s *Store) OwnOrder(profile string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.readMemory().Profiles[profile]
+	return p != nil && !p.Ordered.IsZero()
+}
+
 // reordered reports whether two lists of chains hold the same chains in
 // another order.
 func reordered(before, after []config.Chain) bool {

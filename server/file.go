@@ -23,6 +23,7 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/rtc"
@@ -64,6 +65,14 @@ type File struct {
 	// or name: where the ways added later are reached. The ways' own
 	// addresses say it if not given.
 	Address string `json:"address,omitempty"`
+	// CDN is what links give their clients of how the ways through a CDN
+	// begin, for all networks and for a mobile network, a provider or a
+	// country alone: the names shown in the place of the server's own, the
+	// CDN's addresses tried first, and which forms are used, in what order.
+	// It goes with the forms "decoy" and "oob" (Inbound.Forms). What it leaves
+	// out is what comes with the client; and what a client's user set goes
+	// before it.
+	CDN hellos.Given `json:"cdn,omitzero"`
 	// Panel is the NovraPanel that manages the server's users, as the
 	// panel named itself when it took the server on: the command line
 	// says so before it changes a user. Empty for none.
@@ -283,6 +292,13 @@ type Inbound struct {
 	// record says that the CDN takes it so. All, ech first, if none are
 	// given. For the ways over TLS: tls, reality, cdn and xhttp.
 	//
+	// For CDN alone, two in which the ClientHello goes whole and a filter does
+	// not read its name: "decoy", another that shows another name (File.CDN)
+	// going ahead of it, not to arrive; and "oob", with a byte of the name
+	// marked urgent, which the CDN leaves out. Of them all, whole is the first
+	// there, and those two after it; clients try them only where the network
+	// stopped one that showed its name.
+	//
 	// For QUIC and scrambled ways they are what goes first, "whole" for
 	// nothing but the way's own packets, which it is if none are given: for
 	// QUIC a STUN request ("stun") or a DNS query ("dns") to each port; for
@@ -323,7 +339,11 @@ func (in Inbound) forms(ech bool) []string {
 	}
 	forms := in.Forms
 	if len(forms) == 0 {
-		forms = []string{config.FormECH, config.FormWhole, config.FormPieces, config.FormSNI}
+		if in.Type == InboundCDN {
+			forms = hellos.Forms
+		} else {
+			forms = []string{config.FormECH, config.FormWhole, config.FormPieces, config.FormSNI}
+		}
 	}
 	if !ech {
 		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormECH })
@@ -681,6 +701,9 @@ func (f *File) Validate() error {
 	if f.LogMax < 0 || f.LogMax > 1000 {
 		return bad("log_max_mb: %d is not from 1 to 1000", f.LogMax)
 	}
+	if err := f.CDN.Validate(); err != nil {
+		return bad("cdn: %v", err)
+	}
 	if l := f.Limits.Streams; l < -1 || l > 0 && l < 16 || l > 65535 {
 		return bad("limits: streams: %d is not -1 or from 16 to 65535", l)
 	}
@@ -962,8 +985,12 @@ func (in Inbound) validate() error {
 			if !in.viaCDN() {
 				return errors.New("forms: ech is for the ways through a CDN")
 			}
+		case form == config.FormDecoy, form == config.FormOOB:
+			if in.Type != InboundCDN {
+				return fmt.Errorf("forms: %s is for the ways through a CDN over a WebSocket (cdn)", form)
+			}
 		case form != config.FormWhole && form != config.FormPieces && form != config.FormSNI:
-			return fmt.Errorf("forms: %q is not whole, pieces, sni or ech", form)
+			return fmt.Errorf("forms: %q is not whole, pieces, sni, ech, decoy or oob", form)
 		}
 		if seen[form] {
 			return fmt.Errorf("forms: %q twice", form)

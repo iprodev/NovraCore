@@ -133,15 +133,16 @@ type addrAt struct {
 // kindOf is the kind of way c is: its session stage's type, and where its
 // form is another protocol on the wire, the form too: QUIC that begins as
 // STUN or as DNS, scrambled TCP that begins unevenly, XHTTP over HTTP/3 or
-// without TLS, WebRTC through relays; or where another name is seen on it:
-// through a CDN with the server's name encrypted. The other forms of TLS
-// (whole, in pieces, the name in pieces) are one kind.
+// without TLS, WebRTC through relays; or where another name is seen on it, or
+// none: through a CDN with the server's name encrypted, behind a decoy, or with
+// an urgent byte in it. The other forms of TLS (whole, in pieces, the name in
+// pieces) are one kind.
 func kindOf(c config.Chain) string {
 	if c.Session == nil {
 		return c.Stages()
 	}
 	switch f := c.Session.Form(); f {
-	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH:
+	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH, config.FormDecoy, config.FormOOB:
 		return c.Session.Type + "·" + f
 	}
 	return c.Session.Type
@@ -468,8 +469,13 @@ func (st *steady) carries(network string, c config.Chain) bool {
 	return p != nil && !p.lastYoung.IsZero() && p.carried >= transport.ProofSize
 }
 
-// addrRests reports whether c's address rests as a whole on network.
+// addrRests reports whether c's address rests as a whole on network: not to a
+// way through a CDN behind a decoy, or with an urgent byte in its name, as what
+// is stopped there is what the others show.
 func (st *steady) addrRests(network string, c config.Chain, now time.Time) bool {
+	if throughCDN(c) && !showsItself(c) {
+		return false
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	ns, ok := st.nets[network]
@@ -610,6 +616,11 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 	if n.Left || n.Held && n.Received < transport.ProofSize {
 		return
 	}
+	if e.helloNews(network, c, n) {
+		// It is made again behind another name.
+		s.pokeWays()
+		return
+	}
 	e.noteWay(network, c, n, now)
 	e.noteLostCarried(network, s.held().Chains, c, n, now)
 	r, ok := e.steady.news(network, c, n, now)
@@ -617,6 +628,7 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 		return
 	}
 	e.saidRested(r)
+	e.helloStopped(network, c, "")
 	s.pokeWays()
 }
 
@@ -626,7 +638,7 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 func (e *Engine) wayStopped(s *session, network string, c config.Chain, own transport.OwnWay) {
 	e.newsOf(s, network, c, transport.WayNews{
 		Lost: true, Counted: true, Choked: true, Err: errChoked,
-		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count,
+		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count, Shown: own.Shown,
 	})
 }
 

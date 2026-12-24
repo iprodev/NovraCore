@@ -164,13 +164,13 @@ func (e *Engine) best(s *session) int {
 	network := e.netNow()
 	now := time.Now()
 	var ways, others []int
-	seen := map[string]bool{}
+	seen, not := map[string]bool{}, e.notUsed(network, at.profile.Chains)
 	for i, c := range at.profile.Chains {
 		if c.Off || c.Peer() == "" {
 			continue
 		}
 		if i != at.index {
-			if e.steady.restsFor(network, c, now) || e.steady.shaky(network, c, now) {
+			if not[i] || e.steady.restsFor(network, c, now) || e.steady.shaky(network, c, now) {
 				continue
 			}
 			k := e.steady.key(c) + " " + kindOf(c)
@@ -412,7 +412,7 @@ func (e *Engine) measureWay(ctx context.Context, s *session, c config.Chain) att
 	bctx, cancel := context.WithTimeout(ctx, bestBuild)
 	defer cancel()
 	start, steps := time.Now(), phase.New()
-	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, e.envAlone(), c)
+	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, e.envAlone(c), c)
 	if err != nil {
 		return attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	}

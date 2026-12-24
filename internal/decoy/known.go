@@ -33,6 +33,9 @@ const (
 	// restsFor.
 	silentMost = 2
 	restsFor   = 6 * time.Hour
+	// stopsFor is how long a network that stopped a connection by its name is
+	// one that does so: it is seen again as long as it does.
+	stopsFor = 7 * 24 * time.Hour
 	// keptRoads and keptNames are the most kept of each.
 	keptRoads = 32
 	keptNames = 64
@@ -194,22 +197,35 @@ func (k *Known) Stopped() {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.kept.Stopped.IsZero() {
+	if time.Since(k.kept.Stopped) >= stopsFor {
 		k.log.Info("the network stopped a connection that showed its name: other forms are tried for the first message")
 	}
 	k.kept.Stopped = time.Now()
 	k.keepLocked()
 }
 
-// Stops reports whether the network was seen to stop connections by their
-// names.
+// Stops reports whether the network was seen lately to stop connections by
+// their names.
 func (k *Known) Stops() bool {
 	if k == nil {
 		return false
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return !k.kept.Stopped.IsZero()
+	return !k.kept.Stopped.IsZero() && time.Since(k.kept.Stopped) < stopsFor
+}
+
+// Left reports whether one of names has not failed lately.
+func (k *Known) Left(names []string) bool {
+	if k == nil {
+		return len(names) > 0
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.ContainsFunc(names, func(n string) bool {
+		f := k.kept.Names[n]
+		return f.Failed.IsZero() || f.Worked.After(f.Failed) || time.Since(f.Failed) >= failedFor
+	})
 }
 
 // Rests reports whether no decoy goes on the network, those sent not having

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/router"
 )
 
@@ -67,39 +68,43 @@ type Settings struct {
 	// on. Nothing else is told, the device's address included.
 	NoReport bool `json:"no_report,omitempty"`
 	// Subscriptions is how the pages profiles come from are fetched.
-	Subscriptions SubscriptionSettings `json:"subscriptions,omitzero"`
+	Subscriptions SubscriptionSettings `json:"subscriptions"`
 	// Log is how much the engine says of what it does.
 	Log LogSettings `json:"log,omitzero"`
 	// CDN is how ways through a CDN reach it.
 	CDN CDNSettings `json:"cdn,omitzero"`
 }
 
-// CDNSettings are how ways through a CDN reach it.
+// CDNSettings are how ways through a CDN reach it. What the user leaves out of
+// Names, TTL and Forms is what the way's server gives, else what comes with
+// Novra (hellos.On).
 type CDNSettings struct {
 	// Addresses are the user's own addresses of the CDN that work on
 	// their network (clean IPs): a way through a CDN tries them first,
 	// sending the name it is for as before. An address alone, port 443,
 	// or with its port. At most MaxCDNAddresses.
 	Addresses []string `json:"addresses,omitempty"`
+	// Names are those that are shown in the place of the server's own, by the
+	// form decoy, in the order they are tried in.
+	Names []string `json:"names,omitempty"`
+	// TTL is how many routers what shows them goes through, not to arrive; 0,
+	// as many as is measured.
+	TTL int `json:"ttl,omitempty"`
+	// Forms are the forms a way through a CDN begins in, in the order they are
+	// tried in; one that is not among them is not used.
+	Forms []string `json:"forms,omitempty"`
+}
+
+// Hellos are the settings as package hellos has them.
+func (c CDNSettings) Hellos() hellos.Settings {
+	return hellos.Settings{Names: c.Names, Clean: c.Addresses, TTL: c.TTL, Forms: c.Forms}
 }
 
 // MaxCDNAddresses is how many addresses of the CDN may be given.
-const MaxCDNAddresses = 64
+const MaxCDNAddresses = hellos.MostClean
 
 // CheckCDNAddress says what is wrong with a for an address of the CDN.
-func CheckCDNAddress(a string) error {
-	host := a
-	if h, port, err := net.SplitHostPort(a); err == nil {
-		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("%q: the port is from 1 to 65535", a)
-		}
-		host = h
-	}
-	if _, err := netip.ParseAddr(host); err != nil {
-		return fmt.Errorf("%q is not an IP address, or one with a port", a)
-	}
-	return nil
-}
+func CheckCDNAddress(a string) error { return hellos.CheckAddress(a) }
 
 // LogSettings are how much the engine logs.
 type LogSettings struct {
@@ -128,8 +133,8 @@ type SubscriptionSettings struct {
 	// pages give what they give by who asks.
 	UserAgent string `json:"user_agent,omitempty"`
 	// OnOpen asks an app to fetch every subscription again when it is
-	// opened; the engine itself does not read it.
-	OnOpen bool `json:"on_open,omitempty"`
+	// opened, as it does unless told not to; the engine itself does not read it.
+	OnOpen bool `json:"on_open"`
 }
 
 // DNSTunnelSettings shape every chain over DNS.
@@ -389,6 +394,8 @@ func DefaultSettings() Settings {
 		// The network's own resolvers first: in a shutdown they are what
 		// still reaches the outside.
 		Discovery: DiscoverySettings{Enabled: true, Lists: append([]string(nil), DiscoveryLists...)},
+		// What a server gives changes with what its networks let through.
+		Subscriptions: SubscriptionSettings{OnOpen: true},
 	}
 }
 
@@ -429,6 +436,9 @@ func (s *Settings) Validate() error {
 		if err := CheckCDNAddress(a); err != nil {
 			return bad("cdn.addresses: %v", err)
 		}
+	}
+	if err := (hellos.Settings{Names: s.CDN.Names, TTL: s.CDN.TTL, Forms: s.CDN.Forms}).Validate(); err != nil {
+		return bad("cdn.%v", err)
 	}
 	if s.SOCKS5.Listen != SOCKS5Off {
 		host, _, err := splitHostPort(s.SOCKS5.Listen)

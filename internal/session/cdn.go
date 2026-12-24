@@ -18,6 +18,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -67,6 +68,10 @@ type cdnOptions struct {
 	// CA, in PEM, are certificate authorities trusted beside the system's:
 	// for a CDN of one's own.
 	CA string `json:"ca"`
+	// Hello, if given, has the ClientHello go whole behind a decoy, or with an
+	// urgent byte in its name (package decoy): not with Fragment, nor ECH. What
+	// it says beyond which of them is the engine's to read (Env.CDN).
+	Hello *hellos.Option `json:"hello,omitempty"`
 	// ECH is the ECH configuration to ask for Host with (an ECHConfigList
 	// in base64, as its DNS HTTPS record gives it), by name: only the
 	// configuration's public name, the CDN's, is seen on the way. Not with
@@ -83,6 +88,8 @@ type CDN struct {
 	location *url.URL
 	tls      carrier.Options
 	fragment *tlsfrag.Fragment
+	hello    string // hellos.Decoy, hellos.Urgent, or neither
+	ways     func() transport.CDNWays
 	keys     keys
 	logger   *slog.Logger
 }
@@ -115,6 +122,9 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		return nil, fmt.Errorf("%w: session cdn: servers: %v", transport.ErrBadOptions, err)
 	}
 	places.only = opts.Only
+	if below.Name() == carrier.DirectName {
+		places.six = cdnSix(env.Names, opts.Host, server)
+	}
 	location, err := url.Parse("wss://" + opts.Host + opts.Path)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: path: %v", transport.ErrBadOptions, err)
@@ -124,7 +134,7 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName && len(opts.ECH) == 0 {
+	if below.Name() == carrier.DirectName && len(opts.ECH) == 0 && opts.Hello == nil {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
@@ -134,6 +144,16 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	ech, err := echOf(opts.ECH, opts.Host, fingerprint, fragment)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
+	}
+	form := ""
+	if opts.Hello != nil {
+		if err := opts.Hello.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: session cdn: hello: %v", transport.ErrBadOptions, err)
+		}
+		if fragment != nil || ech != nil {
+			return nil, fmt.Errorf("%w: session cdn: hello: the ClientHello goes whole, its name as it is (fragment, ech)", transport.ErrBadOptions)
+		}
+		form = opts.Hello.As
 	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
@@ -162,8 +182,14 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		location: location,
 		tls:      tlsOpts,
 		fragment: fragment,
+		hello:    form,
+		ways:     env.CDN,
 		keys:     ks,
 		logger:   logger.With("component", CDNName),
+	}
+	if s.ways == nil {
+		first := hellos.Initial()
+		s.ways = func() transport.CDNWays { return transport.CDNWays{Names: first.Names, TTL: first.TTL} }
 	}
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
@@ -232,10 +258,16 @@ func echOf(configs map[string]string, host string, f carrier.Fingerprint, fragme
 
 // handshake makes TLS to the CDN at at, for the server's name.
 func (s *CDN) handshake(ctx context.Context, at transport.Address) (net.Conn, error) {
-	// A WebSocket is opened over HTTP/1.1.
-	conn, _, err := s.tls.DialTLS(ctx, s.host, []string{"http/1.1"}, func(ctx context.Context) (net.Conn, error) {
-		return inPieces(ctx, s.below, at, s.fragment)
-	})
+	var conn net.Conn
+	var err error
+	switch s.hello {
+	case hellos.Decoy:
+		conn, err = s.behindDecoy(ctx, at)
+	case hellos.Urgent:
+		conn, err = s.tlsOver(ctx, func(ctx context.Context) (net.Conn, error) { return urgently(ctx, s.below, at) })
+	default:
+		conn, err = s.tlsOver(ctx, func(ctx context.Context) (net.Conn, error) { return inPieces(ctx, s.below, at, s.fragment) })
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -243,6 +275,13 @@ func (s *CDN) handshake(ctx context.Context, at transport.Address) (net.Conn, er
 		return nil, fmt.Errorf("session cdn: TLS at %s: %w", at.String(), err)
 	}
 	return conn, nil
+}
+
+// tlsOver makes TLS for the server's name over what dial makes. A WebSocket
+// is opened over HTTP/1.1.
+func (s *CDN) tlsOver(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	conn, _, err := s.tls.DialTLS(ctx, s.host, []string{"http/1.1"}, dial)
+	return conn, err
 }
 
 // inPieces is a connection to at, whose first message is cut as fragment
@@ -291,10 +330,14 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 		conn.Close()
 		return nil, handshakeError(ctx, err)
 	}
-	return (&leg{conn: secure, raw: conn, close: func() {
+	l := &leg{conn: secure, raw: conn, close: func() {
 		ws.Close()
 		conn.Close()
-	}}).agreedOn(agreed), nil
+	}}
+	if c, ok := conn.(shownConn); ok {
+		l.shown = c.name
+	}
+	return l.agreedOn(agreed), nil
 }
 
 // open opens the WebSocket on conn.

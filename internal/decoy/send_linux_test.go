@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-package decoy
+package decoy_test
 
 import (
 	"bytes"
@@ -29,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/decoy"
 )
 
 // road is a network of its own between two namespaces, through routers that
@@ -278,7 +279,7 @@ func TestSend(t *testing.T) {
 			t.Fatalf("%s: %v", tc.network, err)
 		}
 		began := time.Now()
-		if err := send(c.(*net.TCPConn), real, fake, 10); err != nil {
+		if err := decoy.Send(c.(*net.TCPConn), real, fake, 10); err != nil {
 			t.Fatalf("%s: %v", tc.network, err)
 		}
 		went := time.Since(began)
@@ -294,7 +295,7 @@ func TestSend(t *testing.T) {
 		if _, err := io.ReadFull(c, b); err != nil || string(b) != "after" {
 			t.Errorf("%s: %q, %v", tc.network, b, err)
 		}
-		n, all, ok := again(c.(*net.TCPConn))
+		n, all, ok := decoy.Again(c.(*net.TCPConn))
 		mu.Lock()
 		if len(seen) == 0 || !bytes.Equal(seen[0], fake) {
 			t.Errorf("%s: seen first: %.40q", tc.network, seen)
@@ -379,9 +380,9 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			}()
 		}
 	}()
-	n, err := distance(context.Background(), func(ctx context.Context, ttl int) (c net.Conn, err error) {
+	n, err := decoy.DistanceWith(context.Background(), func(ctx context.Context, ttl int) (c net.Conn, err error) {
 		r.near.in(t, func() {
-			c, err = (&net.Dialer{Control: ttlControl(ttl, nil)}).DialContext(ctx, "tcp4", farIP+":443")
+			c, err = (&net.Dialer{Control: decoy.TTLControl(ttl, nil)}).DialContext(ctx, "tcp4", farIP+":443")
 		})
 		return c, err
 	})
@@ -397,11 +398,11 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		fp   carrier.Fingerprint
 	}{
 		{"as it is", func(c *net.TCPConn) net.Conn { return c }, real, carrier.FingerprintSafari},
-		{"a decoy", func(c *net.TCPConn) net.Conn { return Client(c, fake, 11) }, seenName, carrier.FingerprintChrome},
-		{"a decoy, before a short hello", func(c *net.TCPConn) net.Conn { return Client(c, fake, 11) }, seenName, carrier.FingerprintSafari},
-		{"an urgent byte", func(c *net.TCPConn) net.Conn { return Urgent(c) }, "", carrier.FingerprintSafari},
+		{"a decoy", func(c *net.TCPConn) net.Conn { return decoy.Client(c, fake, 11) }, seenName, carrier.FingerprintChrome},
+		{"a decoy, before a short hello", func(c *net.TCPConn) net.Conn { return decoy.Client(c, fake, 11) }, seenName, carrier.FingerprintSafari},
+		{"an urgent byte", func(c *net.TCPConn) net.Conn { return decoy.Urgent(c) }, "", carrier.FingerprintSafari},
 		{"a decoy that cannot be made", func(c *net.TCPConn) net.Conn {
-			return Client(c, func(int) ([]byte, error) { return nil, errors.New("none") }, 11)
+			return decoy.Client(c, func(int) ([]byte, error) { return nil, errors.New("none") }, 11)
 		}, real, carrier.FingerprintSafari},
 	} {
 		var mu sync.Mutex
@@ -447,7 +448,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			t.Errorf("%s: the filter reads %q, want %q", tc.name, name, tc.sees)
 		}
 		mu.Unlock()
-		if d, ok := c.(*Conn); ok && d.Arrived() && tc.sees == seenName {
+		if d, ok := c.(*decoy.Conn); ok && d.Arrived() && tc.sees == seenName {
 			t.Errorf("%s: taken to have arrived", tc.name)
 		}
 		t.Logf("%s: the handshake took %v", tc.name, took.Round(time.Millisecond))
@@ -461,7 +462,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := Client(raw.(*net.TCPConn), fake, 13)
+	c := decoy.Client(raw.(*net.TCPConn), fake, 13)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil {

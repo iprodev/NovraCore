@@ -217,8 +217,8 @@ func (e *edge) at(t *testing.T, c config.Chain) config.Chain {
 	return withOptions(t, c, func(o map[string]any) { o["server"], o["ca"] = e.addr, string(e.ca) })
 }
 
-// The ways through a CDN with the server's name encrypted: the form is the
-// first of a way's in links, once the name's DNS record gives a
+// The ways through a CDN with the server's name encrypted: the form is among a
+// way's in links, once the name's DNS record gives a
 // configuration; over it the ways carry, over TCP and over HTTP/3, and the
 // name is not on the wire; a CDN that changed its key is asked again with
 // the new one, once, which is kept; one that takes none is not asked in the
@@ -226,7 +226,7 @@ func (e *edge) at(t *testing.T, c config.Chain) config.Chain {
 func TestWaysWithTheNameEncrypted(t *testing.T) {
 	ts, ws, x := cdnServer(t, "ech1.novra.test", nil)
 	names, _ := waysOf(t, ts)
-	plain := "cdn:whole, cdn:pieces, cdn:sni, xhttp:whole, xhttp:pieces, xhttp:sni, xhttp:h3"
+	plain := "cdn:whole, cdn:decoy, cdn:oob, cdn:pieces, cdn:sni, xhttp:whole, xhttp:pieces, xhttp:sni, xhttp:h3"
 	if got := strings.Join(names, ", "); got != plain {
 		t.Fatalf("with no configuration known, the ways: %s", got)
 	}
@@ -236,7 +236,7 @@ func TestWaysWithTheNameEncrypted(t *testing.T) {
 		}
 	}
 	names, by := waysOf(t, ts)
-	if got := strings.Join(names, ", "); got != "cdn:ech, cdn:whole, cdn:pieces, cdn:sni, xhttp:ech, xhttp:whole, xhttp:pieces, xhttp:sni, xhttp:h3-ech, xhttp:h3" {
+	if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:ech, cdn:pieces, cdn:sni, xhttp:ech, xhttp:whole, xhttp:pieces, xhttp:sni, xhttp:h3-ech, xhttp:h3" {
 		t.Fatalf("with the configurations, the ways: %s", got)
 	}
 	var ways []WayView
@@ -515,7 +515,7 @@ func TestTheCleanAddressesOfXHTTP(t *testing.T) {
 			env.Web = hostwebtest.New(roots).Bridge.For
 		}
 		if tc.own {
-			env.CDN = func() []string { return []string{x.addr} }
+			env.CDN = func() transport.CDNWays { return transport.CDNWays{Own: []string{x.addr}} }
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		ch, err := chain.Build(ctx, builtin.Registry(), env, c)

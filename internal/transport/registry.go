@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/wire"
@@ -36,9 +37,9 @@ type Env struct {
 	// the ways that ask at once, and a name's last good addresses where
 	// its lookup fails (names.Resolver). Unset, the system looks up.
 	Names *names.Resolver
-	// CDN, if set, returns the user's own addresses of a CDN that work on
-	// their network (clean IPs), which a way through a CDN tries first.
-	CDN func() []string
+	// CDN, if set, returns how a way through a CDN is to reach it on the
+	// network the device is on now.
+	CDN func() CDNWays
 	// Keep, if set, holds what the stages of the engine's chains have
 	// together (Keeper).
 	Keep *Keeper
@@ -96,6 +97,29 @@ type Env struct {
 	RTC func(ctx context.Context, answer, servers string) (net.Conn, error)
 }
 
+// CDNWays is how ways through a CDN reach it on a network.
+type CDNWays struct {
+	// Network names it, "" where it cannot be told.
+	Network string
+	// Own are the user's own addresses of the CDN that work there (clean IPs),
+	// and Clean those the way's server gives for there: tried before the way's
+	// own.
+	Own, Clean []string
+	// Names are those a decoy shows (package decoy), as they are to be tried;
+	// TTL, through how many routers it goes, 0 for as many as is measured.
+	Names []string
+	TTL   int
+	// Known is what was learned there of names and distances; nil, nothing.
+	Known *decoy.Known
+}
+
+// Shows is a stage that may show another name than its way's own to who reads
+// its first message.
+type Shows interface {
+	// Shown is that name, on the way it has made; "" where its own is seen.
+	Shown() string
+}
+
 // YoungFor is how long a stage's way to its server is young after it is
 // made: one lost sooner did not hold.
 const YoungFor = 20 * time.Second
@@ -132,6 +156,8 @@ type WayNews struct {
 	// Left: the way was let go, renewed or no longer wanted, while it
 	// answered. Lived and Received are told of it, and of one that held.
 	Left bool
+	// Shown is the name a decoy showed on it (Shows).
+	Shown string
 	// Told: the way was told to have held before.
 	Told bool
 	// Made is when the way was made (OwnWay.Made), which tells one of a

@@ -153,7 +153,7 @@ func (t *tunnel) connect(ctx context.Context) (*leg, error) {
 // optionsOf are the options of the lane's own way in cs, over l. The stage's
 // first way is filled by the server where that is asked for (Env.Prove).
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, ports: l.ports}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, ports: l.ports, shown: l.shown}
 	if !t.last {
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
@@ -196,7 +196,7 @@ func (t *tunnel) tellLeft(cs *clientSession, own *way, addr netip.Addr, lane int
 		return
 	}
 	lived, carried, got, count := cs.d.state(own)
-	t.tell(transport.WayNews{Left: true, Made: own.began, Addr: addr, Lane: lane, Lived: lived, Carried: carried, Received: got, Count: count})
+	t.tell(transport.WayNews{Left: true, Made: own.began, Addr: addr, Shown: own.shown, Lane: lane, Lived: lived, Carried: carried, Received: got, Count: count})
 }
 
 // againWait is how long a lane waits before it makes its way again, the last
@@ -742,9 +742,9 @@ func (t *tunnel) joinAs(ln *lane, cs *clientSession, l *leg, instead bool) (*way
 }
 
 // lost is what the tunnel does when its own way in a lane's cs, which
-// reached addr, is lost: it tells the engine, notes whether the way was
-// lost young, and makes the way again.
-func (t *tunnel) lost(ln *lane, cs *clientSession, addr netip.Addr) func(error) {
+// reached addr and showed the name shown, is lost: it tells the engine, notes
+// whether the way was lost young, and makes the way again.
+func (t *tunnel) lost(ln *lane, cs *clientSession, addr netip.Addr, shown string) func(error) {
 	return func(err error) {
 		var wl *WayLoss
 		if errors.As(err, &wl) {
@@ -757,7 +757,7 @@ func (t *tunnel) lost(ln *lane, cs *clientSession, addr netip.Addr) func(error) 
 				ln.young++
 			}
 			t.mu.Unlock()
-			t.tell(transport.WayNews{Lost: true, Addr: addr, Lane: ln.n, Lived: wl.Lived, Carried: wl.Carried, Received: wl.Received, Err: wl.Err, Counted: wl.Counted, Choked: wl.Counted && errors.Is(wl.Err, errSilent), Count: wl.Count, Told: wl.Told, Made: wl.Made})
+			t.tell(transport.WayNews{Lost: true, Addr: addr, Shown: shown, Lane: ln.n, Lived: wl.Lived, Carried: wl.Carried, Received: wl.Received, Err: wl.Err, Counted: wl.Counted, Choked: wl.Counted && errors.Is(wl.Err, errSilent), Count: wl.Count, Told: wl.Told, Made: wl.Made})
 		}
 		t.restore(ln, cs)
 	}
@@ -1197,7 +1197,7 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 	t.mu.Unlock()
 	cs.d.leave(old)
 	t.log.Info("the network stopped the connection before, not the line", append(countAttrs(count), "lived", roundTime(lived), "connection", connectionOf(ln.n, t.lanesWanted()))...)
-	t.tell(transport.WayNews{Lost: true, Addr: addr, Lane: ln.n, Lived: lived, Carried: carried, Received: got, Err: errSilent, Counted: true, Choked: true, Told: old.told.Load(), Made: old.began, Count: count})
+	t.tell(transport.WayNews{Lost: true, Addr: addr, Shown: old.shown, Lane: ln.n, Lived: lived, Carried: carried, Received: got, Err: errSilent, Counted: true, Choked: true, Told: old.told.Load(), Made: old.began, Count: count})
 }
 
 // countAttrs are what a log says of what went and came on a connection.
@@ -1232,6 +1232,16 @@ func (t *tunnel) Proof() (transport.Proof, bool) {
 		return transport.Proof{}, false
 	}
 	return cs.d.proof(own)
+}
+
+// Shown implements transport.Shows.
+func (t *tunnel) Shown() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if own := t.lane0().own; own != nil {
+		return own.shown
+	}
+	return ""
 }
 
 // outgrownRetry is how long after a connection could not be made in the
@@ -1337,7 +1347,7 @@ func (t *tunnel) heldLocked(ln *lane, cs *clientSession, own *way) {
 		t.mu.Unlock()
 		if mine && cs.d.holding(own) && !own.told.Swap(true) {
 			lived, carried, got, count := cs.d.state(own)
-			t.tell(transport.WayNews{Held: true, Made: own.began, Addr: addr, Lane: ln.n, Lived: lived, Carried: carried, Received: got, Count: count})
+			t.tell(transport.WayNews{Held: true, Made: own.began, Addr: addr, Shown: own.shown, Lane: ln.n, Lived: lived, Carried: carried, Received: got, Count: count})
 		}
 	})
 }
@@ -1424,7 +1434,7 @@ func (t *tunnel) Own() (transport.OwnWay, bool) {
 		return transport.OwnWay{}, false
 	}
 	count, _ := own.meter.Count()
-	return transport.OwnWay{Addr: addr, Made: made, Heard: heard, Silent: silent, Received: received, Count: count}, true
+	return transport.OwnWay{Addr: addr, Made: made, Heard: heard, Silent: silent, Received: received, Count: count, Shown: own.shown}, true
 }
 
 // Moving implements transport.Mover: of the stage's own way in its first lane.

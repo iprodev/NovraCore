@@ -549,7 +549,7 @@ func TestARaceWaitsForTheOneBefore(t *testing.T) {
 	// The first race: 0 holds on after it is called off, until let go;
 	// 1 wins.
 	letGo, let := make(chan struct{}), make(chan struct{})
-	first, ok := e.race(s.ctx, s, []int{0, 1}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+	first, ok := e.race(s.ctx, s, []int{0, 1}, nil, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
 		if i == 0 {
 			<-ctx.Done()
 			close(letGo)
@@ -568,7 +568,7 @@ func TestARaceWaitsForTheOneBefore(t *testing.T) {
 	began := make(chan struct{})
 	second := make(chan chain.Result, 1)
 	go func() {
-		r, _ := e.race(s.ctx, s, []int{0}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+		r, _ := e.race(s.ctx, s, []int{0}, nil, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
 			close(began)
 			return stand(), nil
 		})
@@ -593,7 +593,7 @@ func TestARaceWaitsForTheOneBefore(t *testing.T) {
 	// A race called off while it waits says so, and the one after it
 	// still waits for all before.
 	held := make(chan struct{})
-	third, _ := e.race(s.ctx, s, []int{0, 1}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+	third, _ := e.race(s.ctx, s, []int{0, 1}, nil, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
 		if i == 0 {
 			<-ctx.Done()
 			<-held
@@ -604,7 +604,7 @@ func TestARaceWaitsForTheOneBefore(t *testing.T) {
 	defer third.Chain.Close()
 	ctx, cancel := context.WithCancel(s.ctx)
 	cancel()
-	if r, ok := e.race(ctx, s, []int{0}, nil, func(context.Context, int) (*chain.Chain, error) {
+	if r, ok := e.race(ctx, s, []int{0}, nil, nil, func(context.Context, int) (*chain.Chain, error) {
 		t.Error("a race that was called off began")
 		return nil, errors.New("no")
 	}); ok || r.Chain != nil {

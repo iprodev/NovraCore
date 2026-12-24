@@ -86,6 +86,30 @@ type hint struct {
 	ms    int
 }
 
+// placeKeys are the names network goes by in what servers say of networks, the
+// one that names it most nearly first: its mobile codes, its provider's number,
+// its country. Where a server has not seen the device on it, a mobile network's
+// codes tell its country; else that is where the server whose names these are
+// last saw the device, you.
+func (e *Engine) placeKeys(network string, you relay.Place) []string {
+	var keys []string
+	op := operatorOf(network)
+	if op != "" {
+		keys = append(keys, op)
+	}
+	var at relay.Place
+	if m, ok := e.cfg.Memory.(HintMemory); ok {
+		at, _ = m.RecallPlace(network)
+	}
+	if at.ASN != 0 {
+		keys = append(keys, fmt.Sprintf("AS%d", at.ASN))
+	}
+	if country := cmp.Or(at.Country, countryOf(op), you.Country); country != "" {
+		keys = append(keys, country)
+	}
+	return keys
+}
+
 // hintsFor returns what the servers' hints say of each chain, on the
 // network.
 func (e *Engine) hintsFor(chains []config.Chain, network string) map[int]hint {
@@ -93,7 +117,6 @@ func (e *Engine) hintsFor(chains []config.Chain, network string) map[int]hint {
 	if !ok {
 		return nil
 	}
-	place, placed := m.RecallPlace(network)
 	out := map[int]hint{}
 	hints := map[string]relay.Hints{}
 	for i, c := range chains {
@@ -116,22 +139,7 @@ func (e *Engine) hintsFor(chains []config.Chain, network string) map[int]hint {
 		if !ok {
 			continue
 		}
-		// The network by what names it most nearly.
-		var keys []string
-		if op := operatorOf(network); op != "" {
-			keys = append(keys, op)
-		}
-		at := place
-		if !placed {
-			at = relay.Place{Country: h.You.Country} // where the server saw the device last
-		}
-		if at.ASN != 0 {
-			keys = append(keys, fmt.Sprintf("AS%d", at.ASN))
-		}
-		if at.Country != "" {
-			keys = append(keys, at.Country)
-		}
-		for _, k := range keys {
+		for _, k := range e.placeKeys(network, h.You) {
 			i2 := slices.IndexFunc(h.Networks[k], func(d relay.WayDid) bool {
 				return d.Way == way && d.Form == form && d.Port == port
 			})

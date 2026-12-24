@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package hello is what is set of how the ways through a CDN begin: the names
+// Package hellos is what is set of how the ways through a CDN begin: the names
 // that decoys show (package decoy), how far they go, the CDN's addresses tried
 // first, and which forms the first message is sent in, in what order. How it is
 // done is in the code; what it is done with changes from one week and one
@@ -8,7 +8,7 @@
 // else from the way's server, which its panel tells, for all or for a country,
 // a provider or a mobile network alone, else from what comes with Novra
 // (initial.json).
-package hello
+package hellos
 
 import (
 	_ "embed"
