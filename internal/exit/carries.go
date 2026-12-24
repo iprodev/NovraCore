@@ -7,60 +7,179 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// Carries asks resolver, inside the tunnel of an exit, a question through
-// it and waits for an answer, any answer, for up to ten seconds. A
-// WireGuard endpoint that answers the handshake has proved nothing more:
-// a censor may let handshakes through and drop what follows. This is what
-// novra warp scan checks an endpoint with before it puts it into a link.
-// The MASQUE exits ask the same question when they connect (Warm).
-func Carries(ctx context.Context, st transport.Stage, resolver netip.Addr) error {
+// Carries asks resolvers, one after another, inside the tunnel of an exit, a
+// question through it and waits for an answer, any answer, for up to ten seconds.
+// A WireGuard endpoint that answers the handshake has proved nothing more: a
+// censor may let handshakes through and drop what follows. This is what novra
+// warp scan checks an endpoint with before it puts it into a link. The MASQUE
+// exits ask the same when they connect (Warm).
+func Carries(ctx context.Context, st transport.Stage, resolvers ...netip.Addr) error {
 	d, ok := st.(transport.PacketDialer)
 	if !ok || !st.Capabilities().Has(transport.CapDatagram) {
 		return fmt.Errorf("exit %s carries no datagrams", st.Name())
 	}
+	ask := newAsker("", resolvers, func(ctx context.Context, to netip.AddrPort) (io.ReadWriteCloser, error) {
+		conn, err := d.DialPacket(ctx, transport.AddressFromAddrPort(to))
+		if err != nil {
+			return nil, err
+		}
+		return packets{conn, net.UDPAddrFromAddrPort(to)}, nil
+	})
+	defer ask.close()
 	ctx, cancel := context.WithTimeout(ctx, masqueProbeTimeout)
 	defer cancel()
-	dst := netip.AddrPortFrom(resolver, 53)
-	conn, err := d.DialPacket(ctx, transport.AddressFromAddrPort(dst))
-	if err != nil {
-		return fmt.Errorf("exit %s: %w", st.Name(), err)
+	if ask.untilAnswered(ctx) == nil {
+		return fmt.Errorf("exit %s: nothing came back through the tunnel: no resolver inside it answered in %s", st.Name(), masqueProbeTimeout)
 	}
-	defer conn.Close()
-	if askThrough(ctx, conn, dst) {
-		return nil
-	}
-	return fmt.Errorf("exit %s: nothing came back through the tunnel: no answer from %s inside it in %s", st.Name(), resolver, masqueProbeTimeout)
+	return nil
 }
 
-// askThrough asks the resolver at dst, over conn, for cloudflare.com every
-// masqueProbeInterval until an answer comes or ctx is done, and reports
-// whether one came.
-func askThrough(ctx context.Context, conn net.PacketConn, dst netip.AddrPort) bool {
-	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	defer stop()
-	// cloudflare.com, type A, recursion desired; the ID is random.
-	query := []byte{0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
-		10, 'c', 'l', 'o', 'u', 'd', 'f', 'l', 'a', 'r', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
-	rand.Read(query[:2])
-	to := net.UDPAddrFromAddrPort(dst)
-	answer := make([]byte, 512)
-	for ctx.Err() == nil {
-		if _, err := conn.WriteTo(query, to); err != nil {
-			return false
+// packets is a datagram socket with one peer, as a connection to it.
+type packets struct {
+	net.PacketConn
+	to net.Addr
+}
+
+func (p packets) Read(b []byte) (int, error) {
+	n, _, err := p.ReadFrom(b)
+	return n, err
+}
+
+func (p packets) Write(b []byte) (int, error) { return p.WriteTo(b, p.to) }
+
+// asker asks resolvers through a tunnel where a name is, each question of the
+// next of them: one that is out of reach, or answers for the tunnel's endpoint
+// alone, does not say that nothing else is reached.
+type asker struct {
+	name      dnsmessage.Name
+	resolvers []netip.Addr
+	dial      func(ctx context.Context, to netip.AddrPort) (io.ReadWriteCloser, error)
+	answers   chan []byte // one that came, until it is taken
+
+	mu     sync.Mutex
+	next   int
+	conns  map[netip.Addr]io.ReadWriteCloser
+	closed bool
+}
+
+// newAsker returns what asks resolvers for host's addresses; for those of a name
+// everyone asks for where host is none.
+func newAsker(host string, resolvers []netip.Addr, dial func(context.Context, netip.AddrPort) (io.ReadWriteCloser, error)) *asker {
+	name, err := dnsmessage.NewName(host + ".")
+	if _, address := netip.ParseAddr(host); err != nil || host == "" || address == nil {
+		name = dnsmessage.MustNewName("cloudflare.com.")
+	}
+	return &asker{name: name, resolvers: resolvers, dial: dial, answers: make(chan []byte, 1), conns: map[netip.Addr]io.ReadWriteCloser{}}
+}
+
+// ask sends one question, to the resolver whose turn it is.
+func (a *asker) ask(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || len(a.resolvers) == 0 {
+		return net.ErrClosed
+	}
+	to := a.resolvers[a.next%len(a.resolvers)]
+	a.next++
+	conn := a.conns[to]
+	if conn == nil {
+		var err error
+		if conn, err = a.dial(ctx, netip.AddrPortFrom(to, 53)); err != nil {
+			return err
 		}
-		conn.SetReadDeadline(time.Now().Add(masqueProbeInterval))
-		if _, _, err := conn.ReadFrom(answer); err == nil {
-			return true
-		} else if !errors.Is(err, context.DeadlineExceeded) && !isTimeout(err) {
-			return false
+		a.conns[to] = conn
+		go a.read(conn)
+	}
+	var id [2]byte
+	rand.Read(id[:])
+	question := dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: uint16(id[0])<<8 | uint16(id[1]), RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: a.name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+	}
+	raw, err := question.Pack()
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(raw)
+	return err
+}
+
+func (a *asker) read(conn io.Reader) {
+	for {
+		b := make([]byte, 1500)
+		n, err := conn.Read(b)
+		if err != nil {
+			return
+		}
+		select {
+		case a.answers <- b[:n]:
+		default:
 		}
 	}
-	return false
+}
+
+// untilAnswered asks every masqueProbeInterval until an answer comes, and returns
+// it; nil where ctx is done first.
+func (a *asker) untilAnswered(ctx context.Context) []byte {
+	for ctx.Err() == nil {
+		if err := a.ask(ctx); errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		select {
+		case answer := <-a.answers:
+			return answer
+		case <-time.After(masqueProbeInterval):
+		case <-ctx.Done():
+		}
+	}
+	return nil
+}
+
+// goOn goes on asking, every masqueProbeInterval, until ctx is done or a closed.
+func (a *asker) goOn(ctx context.Context) {
+	for {
+		select {
+		case <-time.After(masqueProbeInterval):
+		case <-ctx.Done():
+			return
+		}
+		if errors.Is(a.ask(ctx), net.ErrClosed) {
+			return
+		}
+	}
+}
+
+func (a *asker) close() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.closed = true
+	for _, c := range a.conns {
+		c.Close()
+	}
+}
+
+// addressIn returns the first address an answer to a question for one gives, if
+// it gives any.
+func addressIn(answer []byte) netip.Addr {
+	var m dnsmessage.Message
+	if m.Unpack(answer) != nil {
+		return netip.Addr{}
+	}
+	for _, r := range m.Answers {
+		if a, ok := r.Body.(*dnsmessage.AResource); ok {
+			return netip.AddrFrom4(a.A)
+		}
+	}
+	return netip.Addr{}
 }

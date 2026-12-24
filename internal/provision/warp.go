@@ -21,6 +21,7 @@ import (
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // WARPOptions say what WARP profile to make.
@@ -88,7 +89,7 @@ func WARP(ctx context.Context, o WARPOptions) (config.Profile, error) {
 	// knows a device by one key at a time, and it is what lets the exit
 	// that is used bring the device over to its tunnel.
 	named := map[string]any{"id": device.ID, "token": device.Token}
-	if client.BaseURL != "" && client.BaseURL != warp.DefaultAPI {
+	if client.BaseURL != "" {
 		named["api"] = client.BaseURL
 	}
 	inside := make([]string, len(device.Addresses))
@@ -119,7 +120,7 @@ func WARP(ctx context.Context, o WARPOptions) (config.Profile, error) {
 	}
 	viaMASQUE := map[string]any{
 		"private_key": base64.StdEncoding.EncodeToString(private),
-		"endpoint":    warp.DefaultMASQUEEndpoint.String(),
+		"endpoint":    places.Initial().HTTP3.Endpoints(1, false)[0].String(), // where WARP's clients go that are told nothing
 		"addresses":   inside,
 		"device":      named,
 	}

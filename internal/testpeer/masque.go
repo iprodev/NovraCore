@@ -57,6 +57,7 @@ type MASQUE struct {
 	silent   atomic.Bool
 	prefixed atomic.Bool
 	cut      atomic.Int32 // attempts still to cut short
+	bad      atomic.Int32 // requests over HTTP/2 still to call bad
 	// one ends the tunnel over HTTP/2 that is open when another opens,
 	// and ending is what ends it.
 	one    atomic.Bool
@@ -116,6 +117,10 @@ func (m *MASQUE) Silence(on bool) { m.silent.Store(on) }
 // CutShort makes the stand-in close the next n connections that ask for a
 // tunnel, with an error that is no verdict on the device.
 func (m *MASQUE) CutShort(n int) { m.cut.Store(int32(n)) }
+
+// BadRequests makes the stand-in answer the next n requests over HTTP/2 as a
+// machine that is no endpoint does: 400.
+func (m *MASQUE) BadRequests(n int) { m.bad.Store(int32(n)) }
 
 // DropConnections closes every connection, as an endpoint that restarts
 // does.
@@ -277,6 +282,10 @@ func (m *MASQUE) handleH2(w http.ResponseWriter, r *http.Request) {
 	if m.cut.Add(-1) >= 0 {
 		// The request is reset, with an error that is no verdict.
 		panic(http.ErrAbortHandler)
+	}
+	if m.bad.Add(-1) >= 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
 	if !m.admits(w, r) {
 		return

@@ -50,10 +50,13 @@ type Noise struct {
 	MinDelay, MaxDelay time.Duration
 }
 
-// DefaultNoise is the noise of a WARP link that does not say otherwise:
-// five datagrams of 16 to 64 bytes, 5 to 20 ms apart, which delays a
-// handshake by about 60 ms.
-var DefaultNoise = Noise{Count: 5, MinSize: 16, MaxSize: 64, MinDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
+// CallNoise is the noise of a WARP link that does not say otherwise: the flow
+// begins as a call does.
+var CallNoise = Noise{First: NoiseSTUN}
+
+// RandomNoise is five datagrams of 16 to 64 bytes, 5 to 20 ms apart, which delays
+// a handshake by about 60 ms: what is left out of a link's noise is as in it.
+var RandomNoise = Noise{Count: 5, MinSize: 16, MaxSize: 64, MinDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
 
 // Limits of Noise, so that a link cannot make a handshake wait long or
 // send much.

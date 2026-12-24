@@ -29,6 +29,7 @@ const (
 	Decoy     = "decoy"
 	Answer    = "answer"
 	Handshake = "handshake"
+	Device    = "device" // WARP's API was asked about the device
 	Up        = "up"
 )
 
@@ -85,6 +86,17 @@ func (p *Phases) Mark(step string) {
 	p.mu.Unlock()
 }
 
+// Done reports whether step was done.
+func (p *Phases) Done(step string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, done := p.at[step]
+	return done
+}
+
 // Milliseconds are the steps done and when, in milliseconds from the
 // start (at least 1, so that a step done at once is not taken for one not
 // done); nil if none.
@@ -117,7 +129,7 @@ func (p *Phases) Took() time.Duration {
 func (p *Phases) String() string {
 	at := p.Milliseconds()
 	var out []string
-	for _, step := range []string{Name, Connect, Decoy, Answer, Handshake, Up} {
+	for _, step := range []string{Name, Connect, Decoy, Answer, Handshake, Device, Up} {
 		if ms, ok := at[step]; ok {
 			out = append(out, step+" "+(time.Duration(ms)*time.Millisecond).String())
 		}

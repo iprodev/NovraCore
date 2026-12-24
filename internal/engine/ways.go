@@ -704,7 +704,7 @@ func (e *Engine) envAlone(c config.Chain) transport.Env {
 func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split bool) transport.Env {
 	return transport.Env{Logger: e.log, Keep: s.keep.Load(), Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
 		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Prove: true, Trial: s.trial, PortLimits: e.limitsHere,
-		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}
+		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), WARP: e.warpWays, System: e.systemResolvers}
 }
 
 // addWay builds chain i to carry the session too: its session stage finds

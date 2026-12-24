@@ -25,8 +25,10 @@ import (
 	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/redact"
+	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // warpCmd handles "novra warp".
@@ -53,7 +55,7 @@ func warpRegister(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	fs.SetOutput(io.Discard)
 	over := fs.String("over", "", "")
 	endpoint := fs.String("endpoint", "", "")
-	api := fs.String("api", warp.DefaultAPI, "")
+	api := fs.String("api", "", "")
 	masqueFirst := fs.Bool("masque", false, "")
 	if err := cli.Parse(fs, args, 0, 0, ""); err != nil {
 		return err
@@ -240,12 +242,12 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 
 	var (
-		prober     warp.EndpointProber
-		candidates []netip.AddrPort
-		ports      []uint16
-		// resolver is what a trial of a WireGuard endpoint asks through
-		// the tunnel; the MASQUE exit asks one of its own.
-		resolver netip.Addr
+		prober warp.EndpointProber
+		// from is where endpoints are looked for.
+		from = places.Initial().HTTP3
+		// resolvers are what a trial of a WireGuard endpoint asks through
+		// the tunnel; the MASQUE exit asks by itself.
+		resolvers []netip.Addr
 	)
 	if c.Exit.Type == exit.WarpMASQUEName {
 		var options struct {
@@ -259,8 +261,12 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		if err != nil {
 			return fmt.Errorf("the link's pins: %v", err)
 		}
-		prober = &masque.Prober{ServerName: options.SNI, Pins: pins}
-		candidates, ports = warp.MASQUECandidates(*count), warp.MASQUEPorts
+		noise, err := exit.NoiseOf(c.Exit.Options)
+		if err != nil {
+			return fmt.Errorf("the link's noise: %v", err)
+		}
+		// The probe's flow begins as the tunnel's does.
+		prober = &masque.Prober{ServerName: options.SNI, Pins: pins, Before: noise.Send}
 	} else {
 		var device struct {
 			PrivateKey    string   `json:"private_key"`
@@ -288,7 +294,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 		// The noise the tunnel sends before its handshake goes before
 		// the probe's too.
-		if wg.Noise, err = exit.WireGuardNoise(c.Exit.Options); err != nil {
+		if wg.Noise, err = exit.NoiseOf(c.Exit.Options); err != nil {
 			return fmt.Errorf("the link's noise: %v", err)
 		}
 		// Endpoints answer the handshake of a key they know, and a
@@ -300,25 +306,32 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			}
 		}
 		prober = wg
-		candidates, ports = warp.Candidates(*count), warp.EndpointPorts
-		// What a trial asks inside the tunnel: the first resolver of
-		// the link's of a family every WARP device has an address in.
-		resolver = netip.MustParseAddr("1.1.1.1")
-		for _, text := range device.DNS {
-			if a, err := netip.ParseAddr(text); err == nil && a.Is4() {
-				resolver = a
+		from = places.Initial().WireGuard
+		// What a trial asks inside the tunnel: the link's own resolvers, or
+		// those there are, of the family every WARP device has an address in.
+		for _, list := range [][]string{device.DNS, places.Initial().Resolvers} {
+			for _, text := range list {
+				if a, err := netip.ParseAddr(text); err == nil && a.Is4() && len(resolvers) < 4 {
+					resolvers = append(resolvers, a)
+				}
+			}
+			if len(resolvers) > 0 {
 				break
 			}
 		}
 	}
 	tunnel := tunnelName(c.Exit.Type)
 
+	if *count == 0 {
+		*count = 1 << 16 // as good as all
+	}
+	candidates := from.Endpoints(*count, sockmark.HasIPv6(ctx))
 	if fs.NArg() == 2 {
 		raw, err := readInput(fs.Arg(1), stdin)
 		if err != nil {
 			return err
 		}
-		if candidates, err = warp.ParseEndpoints(bytes.NewReader(raw), ports); err != nil {
+		if candidates, err = warp.ParseEndpoints(bytes.NewReader(raw), from.Ports); err != nil {
 			return err
 		}
 	}
@@ -366,7 +379,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 		return json.Marshal(fields)
 	}
-	t := trial{spec: exit.WarpMASQUESpec, resolver: resolver, withEndpoint: withEndpoint, stderr: stderr}
+	t := trial{spec: exit.WarpMASQUESpec, resolvers: resolvers, withEndpoint: withEndpoint, stderr: stderr}
 	if c.Exit.Type == exit.WarpWGName {
 		t.spec = exit.WarpWGSpec
 	}
@@ -420,9 +433,9 @@ const (
 // question through it: what novra connect would find.
 type trial struct {
 	spec transport.Spec
-	// resolver is asked inside a WireGuard tunnel; the MASQUE exit asks
-	// a resolver of its own as it connects.
-	resolver     netip.Addr
+	// resolvers are asked inside a WireGuard tunnel; the MASQUE exit asks
+	// by itself as it connects.
+	resolvers    []netip.Addr
 	withEndpoint func(netip.AddrPort) (json.RawMessage, error)
 	stderr       io.Writer
 }
@@ -447,7 +460,7 @@ func (t trial) try(ctx context.Context, endpoint netip.AddrPort) error {
 		return err
 	}
 	if t.spec.Name == exit.WarpWGName {
-		return exit.Carries(ctx, st, t.resolver)
+		return exit.Carries(ctx, st, t.resolvers...)
 	}
 	return nil
 }

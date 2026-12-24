@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -28,7 +27,6 @@ import (
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/transport"
-	"github.com/iprodev/novracore/internal/warp"
 )
 
 const (
@@ -287,7 +285,9 @@ type Engine struct {
 	browserOff atomic.Bool
 	// hellos is how the ways through a CDN begin (hellos.go).
 	hellos helloNets
-	hub    *hub
+	// warp is what is known of the ways to WARP (warp.go).
+	warp warpNets
+	hub  *hub
 	// publishing orders the status updates (publishStatus).
 	publishing sync.Mutex
 	// steady is what is known of the ways that hold, by network.
@@ -339,14 +339,10 @@ type Engine struct {
 	busy atomic.Bool
 
 	// For tests: shorter waits than a person is given.
-	retryFirst, recheckAfter, probeTimeout     time.Duration
-	healthInterval, raceAfter, accountInterval time.Duration
-	searchTimeout, searchEvery                 time.Duration
-	wireGuardSearchTimeout                     time.Duration
-	wireGuardCandidates                        func() []netip.AddrPort
-	masqueSearchTimeout                        time.Duration
-	masqueCandidates                           func(h2 bool) []netip.AddrPort
-	dnsKeepEvery                               time.Duration
+	retryFirst, recheckAfter, probeTimeout        time.Duration
+	healthInterval, raceAfter, accountInterval    time.Duration
+	searchTimeout, warpSearchTimeout, searchEvery time.Duration
+	dnsKeepEvery                                  time.Duration
 }
 
 type command struct {
@@ -411,18 +407,9 @@ func New(cfg Config) *Engine {
 		probeTimeout: probeTimeout,
 		raceAfter:    chain.RaceAfter,
 
-		searchTimeout: searchTimeout,
-		searchEvery:   searchEvery,
-
-		wireGuardSearchTimeout: wireGuardSearchTimeout,
-		wireGuardCandidates:    func() []netip.AddrPort { return warp.Candidates(wireGuardCandidates) },
-		masqueSearchTimeout:    masqueSearchTimeout,
-		masqueCandidates: func(h2 bool) []netip.AddrPort {
-			if h2 {
-				return warp.MASQUEH2Candidates(masqueCandidates)
-			}
-			return warp.MASQUECandidates(masqueCandidates)
-		},
+		searchTimeout:     searchTimeout,
+		warpSearchTimeout: warpSearchTimeout,
+		searchEvery:       searchEvery,
 	}
 	// What the engine logs, wherever it goes, names no address, and is
 	// as much as the settings ask (SetLogLevel).
@@ -448,6 +435,7 @@ var ErrStopped = errors.New("engine: not running")
 func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Settings, o ConnectOptions) error {
 	e.ApplyBrowser(s.Ways)
 	e.ApplyCDN(s.CDN)
+	e.ApplyWARP(s.WARP)
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -593,10 +581,10 @@ type session struct {
 
 	// trying counts the attempts under way, by chain; e.mu guards it.
 	trying map[int]int
-	// found is what searches found for chains that connected in the
-	// round under way, by chain, to be remembered for the one kept; e.mu
-	// guards it.
-	found map[int]foundWay
+	// warps are the ways to WARP chains connected over in the round under
+	// way, by chain, e.mu guarding them, and warp the one in use, if any.
+	warps map[int]warpUse
+	warp  *warpUse
 	// index is the chain in use and since when, and lost when chains
 	// were lost soon after they connected, by index; e.mu guards lost.
 	index int
@@ -810,7 +798,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if state != StateConnected || s == nil || s.chain == nil {
 					c.look <- lookReply{err: ErrNotConnected}
 				} else {
-					c.look <- lookReply{gen: s.gen, index: s.index, since: s.since, profile: s.held().Profile, settings: s.settings}
+					c.look <- lookReply{gen: s.gen, index: s.index, since: s.since, profile: s.held().Profile, settings: s.settings, warp: s.warp}
 				}
 				c.reply <- nil
 
@@ -831,7 +819,7 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				old := e.out.set(sw.chain)
-				s.chain, s.since = sw.chain, time.Now()
+				s.chain, s.since, s.warp = sw.chain, time.Now(), sw.warp
 				if sw.why != "" {
 					s.index = sw.to
 				}
@@ -895,6 +883,13 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				s.chain, s.index, s.since, s.network = ev.chain, ev.index, time.Now(), ev.net
+				e.mu.Lock()
+				s.warp = nil
+				if u, ok := s.warps[ev.index]; ok {
+					s.warp = &u
+				}
+				s.warps = nil
+				e.mu.Unlock()
 				s.kindFrom = time.Time{}
 				if old := e.out.set(ev.chain); old != nil {
 					old.Close()
@@ -923,6 +918,9 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				e.log.Warn("the connection was lost; connecting again", "err", ev.err)
+				if u := s.warp; u != nil {
+					e.warpLost(u.network, u.w.Kind, u.way.Endpoint, time.Since(s.since))
+				}
 				if time.Since(s.since) < shortLived && len(s.held().Chains) > 1 && silenceOf(s.chain) < trialAfter {
 					// As where a censor lets a tunnel come up and
 					// stops it soon after: the others go first. Not where
@@ -1219,16 +1217,13 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// The keys of WARP's MASQUE endpoints learned before.
 		c = discover.WithMASQUEPins(c, e.recallPins(s.held().ID))
 		c = discover.WithMASQUEConnections(c, s.settings.Experimental.MASQUEConnections)
-		c, found, err := e.wireGuardFor(ctx, s, i, c, network)
-		if err == nil && found.key == "" {
-			c, found, err = e.masqueFor(ctx, ahead, s, i, c, network)
-		}
 		this := s.held().Chains[i]
 		var (
 			ch    *chain.Chain
 			took  time.Duration
 			did   proof
 			doubt func()
+			err   error
 		)
 		switch {
 		case !throughCDN(this):
@@ -1239,15 +1234,19 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		case this.Session.Form() == config.FormDecoy:
 			defer now.behindDecoy(i)()
 		}
-		for tries := 1; ; tries++ {
+		toWARP, notWARP := discover.WARPOf(c)
+		if notWARP == nil {
+			// Through one way to WARP after another (warp.go).
+			ch, steps, did, err = e.connectWARP(ctx, ahead, s, i, c, toWARP, network, anyWay, func() { now.answers(i) })
+			took = time.Since(start)
+		}
+		for tries := 1; notWARP != nil; tries++ {
+			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, this, split), c)
+			cancel()
 			if err == nil {
-				bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-				ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, this, split), c)
-				cancel()
-				if err == nil {
-					steps.Mark(phase.Up)
-					e.noteDNS(s, i, c, ch, network)
-				}
+				steps.Mark(phase.Up)
+				e.noteDNS(s, i, c, ch, network)
 			}
 			took = time.Since(start)
 			if err != nil {
@@ -1262,7 +1261,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			ch, err = nil, nil
 		}
 		if ch != nil {
-			if errors.Is(err, errChoked) && anyWay {
+			if errors.Is(err, errChoked) && anyWay && notWARP != nil {
 				quiet(ch, false)
 				if e.probe(ctx, ch, s.settings.Health.Targets) == nil {
 					did.health, err = healthUnknown, nil
@@ -1298,15 +1297,6 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		switch {
 		case err == nil:
-			if found.key != "" {
-				// Remembered if this chain is the one kept.
-				e.mu.Lock()
-				if s.found == nil {
-					s.found = map[int]foundWay{}
-				}
-				s.found[i] = found
-				e.mu.Unlock()
-			}
 		case givenUp:
 			e.log.Info("connecting was called off while a chain was tried: it counts as one that did not connect", "chain", i,
 				"steps", steps.String(), "took", took.Round(100*time.Millisecond).String())
@@ -1428,15 +1418,6 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if e.cfg.Memory != nil {
 				if err := e.cfg.Memory.Remember(s.held().ID, network, s.held().Chains[r.Index].Digest()); err != nil {
 					e.log.Debug("which chain connected could not be noted", "err", err)
-				}
-			}
-			e.mu.Lock()
-			found := s.found[r.Index]
-			s.found = nil
-			e.mu.Unlock()
-			if m := e.foundMemory(); m != nil && found.key != "" {
-				if err := m.RememberFound(s.held().ID, network, found.key, found.values); err != nil {
-					e.log.Debug("the way found could not be noted", "err", err)
 				}
 			}
 			e.keepPins(s.held().ID, r.Chain)

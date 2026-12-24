@@ -73,8 +73,8 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("ttl: from 1 to %d, or 0 to measure it", MostTTL)
 	}
 	for i, n := range s.Names {
-		if len(n) > 253 || !name.MatchString(n) {
-			return fmt.Errorf("names: %q is not a host's name", n)
+		if err := CheckName(n); err != nil {
+			return fmt.Errorf("names: %w", err)
 		}
 		if slices.Contains(s.Names[:i], n) {
 			return fmt.Errorf("names: %q twice", n)
@@ -92,6 +92,14 @@ func (s Settings) Validate() error {
 		if slices.Contains(s.Forms[:i], f) {
 			return fmt.Errorf("forms: %q twice", f)
 		}
+	}
+	return nil
+}
+
+// CheckName says what is wrong with n for a name to show.
+func CheckName(n string) error {
+	if len(n) > 253 || !name.MatchString(n) {
+		return fmt.Errorf("%q is not a host's name", n)
 	}
 	return nil
 }
@@ -253,7 +261,7 @@ func (s Settings) known() Settings {
 	keep := func(list []string, one func(string) bool) []string {
 		return slices.DeleteFunc(list, func(v string) bool { return !one(v) })
 	}
-	s.Names = keep(s.Names, func(n string) bool { return len(n) <= 253 && name.MatchString(n) })
+	s.Names = keep(s.Names, func(n string) bool { return CheckName(n) == nil })
 	s.Clean = keep(s.Clean, func(a string) bool { return CheckAddress(a) == nil })
 	s.Forms = keep(s.Forms, func(f string) bool { return slices.Contains(Forms, f) })
 	if s.TTL < 0 || s.TTL > MostTTL {

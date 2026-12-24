@@ -24,7 +24,8 @@ import (
 // healthy once all of it came; choked where the way goes silent before; and
 // not known where the server fills nothing, being of an older version, or
 // the line is so slow that it takes longer than provesMost. A way over DNS
-// is not filled: that alone would take it half a minute.
+// is not filled: that alone would take it half a minute. A tunnel to WARP is
+// filled by a server that is asked through it.
 type health string
 
 const (
@@ -130,10 +131,10 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 		case p.Came >= p.Asked:
 			out.health = healthy
 			return out
-		case p.Gone, own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
+		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
 			out.health = choked
 			return out
-		case doubt != nil && own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT):
+		case doubt != nil && (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT):
 			doubt()
 			doubt = nil
 		}

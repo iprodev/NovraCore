@@ -15,6 +15,7 @@ import (
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/router"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // SettingsVersion is the settings schema this build reads and writes.
@@ -73,6 +74,9 @@ type Settings struct {
 	Log LogSettings `json:"log,omitzero"`
 	// CDN is how ways through a CDN reach it.
 	CDN CDNSettings `json:"cdn,omitzero"`
+	// WARP is where WARP is looked for: the user's own lists, each in the place of
+	// the one that comes with Novra. No server gives any of it.
+	WARP places.Lists `json:"warp,omitzero"`
 }
 
 // CDNSettings are how ways through a CDN reach it. What the user leaves out of
@@ -439,6 +443,9 @@ func (s *Settings) Validate() error {
 	}
 	if err := (hellos.Settings{Names: s.CDN.Names, TTL: s.CDN.TTL, Forms: s.CDN.Forms}).Validate(); err != nil {
 		return bad("cdn.%v", err)
+	}
+	if err := s.WARP.Validate(); err != nil {
+		return bad("warp.%v", err)
 	}
 	if s.SOCKS5.Listen != SOCKS5Off {
 		host, _, err := splitHostPort(s.SOCKS5.Listen)

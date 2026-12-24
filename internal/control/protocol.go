@@ -22,6 +22,7 @@ import (
 	"github.com/iprodev/novracore/internal/geo"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // The methods.
@@ -60,6 +61,7 @@ const (
 	MethodCDNScan             = "cdn.scan"
 	MethodCDNCancel           = "cdn.cancel"
 	MethodCDNNow              = "cdn.now"
+	MethodWARPNow             = "warp.now"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -168,6 +170,13 @@ type ProfileSummary struct {
 	// Servers are the servers its ways reach (hosts, CDN names, zones),
 	// each once, in order.
 	Servers []string `json:"servers,omitempty"`
+}
+
+// WARPView is what warp.now returns: what WARP is looked for with and where each
+// list comes from, and the lists that come with Novra.
+type WARPView struct {
+	places.Now
+	Initial places.Lists `json:"initial"`
 }
 
 // CDNView is what cdn.now returns.

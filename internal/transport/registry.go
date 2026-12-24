@@ -19,6 +19,7 @@ import (
 	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/udpway"
+	"github.com/iprodev/novracore/internal/warp/places"
 	"github.com/iprodev/novracore/internal/wire"
 )
 
@@ -40,6 +41,8 @@ type Env struct {
 	// CDN, if set, returns how a way through a CDN is to reach it on the
 	// network the device is on now.
 	CDN func() CDNWays
+	// WARP, if set, returns what an exit to WARP goes by.
+	WARP func() WARPWays
 	// Keep, if set, holds what the stages of the engine's chains have
 	// together (Keeper).
 	Keep *Keeper
@@ -111,6 +114,27 @@ type CDNWays struct {
 	TTL   int
 	// Known is what was learned there of names and distances; nil, nothing.
 	Known *decoy.Known
+}
+
+// WARPWays is what an exit to WARP goes by, besides its own options, and whom it
+// tells how its tunnel fares.
+type WARPWays struct {
+	// Lists are where the registration API is asked, the resolvers that are asked
+	// through a tunnel whether it carries, and the server that fills one; those of
+	// names and endpoints are for the search, which gives the exit its own.
+	places.Lists
+	// Lost, if set, is told of a tunnel that was lost, having lived so long, and
+	// says whether its endpoint is to be left: the exit then opens none there
+	// again, and says that it is in trouble (Troubler).
+	Lost func(lived time.Duration) (leave bool)
+}
+
+// WARPOf is what env's exits to WARP go by.
+func (env Env) WARPOf() WARPWays {
+	if env.WARP != nil {
+		return env.WARP()
+	}
+	return WARPWays{Lists: places.Initial()}
 }
 
 // Shows is a stage that may show another name than its way's own to who reads

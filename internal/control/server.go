@@ -24,6 +24,7 @@ import (
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/warp"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // maxMessage is the longest line a peer may send: profiles are small, and
@@ -284,7 +285,7 @@ func decode(raw json.RawMessage, v any) error {
 func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
-		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers, MethodCDNScan, MethodCDNCancel, MethodCDNNow:
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers, MethodCDNScan, MethodCDNCancel, MethodCDNNow, MethodWARPNow:
 			return nil, errNoEngine
 		}
 	}
@@ -500,8 +501,13 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err := decode(params, &p); err != nil {
 			return nil, err
 		}
+		client := s.WARP
+		if client == nil && s.Engine != nil {
+			c := s.Engine.WARPClient()
+			client = &c
+		}
 		profile, err := provision.WARP(ctx, provision.WARPOptions{
-			Client: s.WARP, Name: p.Name, MASQUEFirst: p.MASQUEFirst,
+			Client: client, Name: p.Name, MASQUEFirst: p.MASQUEFirst,
 			Note: func(text string) { s.logger().Warn(text) },
 		})
 		if err != nil {
@@ -597,6 +603,12 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		}
 		return view, nil
 
+	case MethodWARPNow:
+		if err := decode(params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return WARPView{Now: s.Engine.WARPNow(), Initial: places.Initial()}, nil
+
 	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate, MethodGeoReset:
 		return s.routingCall(ctx, method, params)
 
@@ -630,6 +642,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 			// The browser's stack, for the ways built from now on.
 			s.Engine.ApplyBrowser(p.Settings.Ways)
 			s.Engine.ApplyCDN(p.Settings.CDN)
+			s.Engine.ApplyWARP(p.Settings.WARP)
 			// And the log is kept at the level asked for from now on.
 			s.Engine.SetLogLevel(p.Settings.Log.Level)
 		}

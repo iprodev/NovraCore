@@ -213,7 +213,7 @@ func TestMASQUEExitWarm(t *testing.T) {
 	defer st.Close()
 	start := time.Now()
 	err = st.(transport.Warmer).Warm(ctx)
-	if err == nil || !strings.Contains(err.Error(), "nothing came back") || !strings.Contains(err.Error(), "10.9.0.1") {
+	if err == nil || !strings.Contains(err.Error(), "nothing came back") {
 		t.Errorf("warming a tunnel that carries nothing: %v", err)
 	}
 	if d := time.Since(start); d < masqueProbeTimeout-time.Second || d > masqueProbeTimeout+5*time.Second {

@@ -4,7 +4,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -18,11 +17,9 @@ import (
 	"github.com/iprodev/novracore/internal/scan"
 )
 
-// FoundMemory is where the engine keeps what a search found for a chain on
-// a network, so that the chain starts from it there the next time: the
-// resolvers of a chain over DNS, or the endpoint and noise of WARP over
-// WireGuard (under the chain's digest with "wg " in front). The store
-// implements it; a Memory that does not, keeps none.
+// FoundMemory is where the engine keeps the resolvers a search found for a chain
+// over DNS on a network, so that the chain starts from them there the next time.
+// The store implements it; a Memory that does not, keeps none.
 type FoundMemory interface {
 	// RecallFound returns what was found for the chain (by its
 	// digest) of a profile on a network, or nothing.
@@ -95,22 +92,19 @@ const (
 // searches keeps the searches made for chains, by profile, network and
 // chain: when each began and, once it is over, what it found. Within its
 // window a search is not made again: what it found is used once, and where
-// it found nothing the chain is given up at once.
+// that came to nothing, or it found nothing, the chain is given up at once.
 type searches struct {
 	mu   sync.Mutex
 	last map[string]*searched
 }
 
-// searched is one search. Its outcome is set, under searches.mu, before
+// searched is one search. What it found is set, under searches.mu, before
 // done is closed.
 type searched struct {
 	at   time.Time
 	done chan struct{}
-	// found is the way found, as it is remembered; nil when nothing was.
-	found []string
-	// asIs is that the chain answered as it was, so nothing was looked
-	// for: said by a search made ahead of the chain's turn.
-	asIs bool
+	// ways are the ways to WARP found; nil when none was.
+	ways []discover.Way
 	// used is that what was found was handed to an attempt.
 	used bool
 	// abandoned is that the search was called off before it was over.
@@ -118,12 +112,6 @@ type searched struct {
 	// rationed is that only when it was made is kept (may), and that
 	// asking to connect again does not forget it.
 	rationed bool
-}
-
-// outcome is what a search came to, for the chain whose turn it is.
-type outcome struct {
-	found []string
-	asIs  bool
 }
 
 // may reports whether a search may be made now, and notes that one was:
@@ -135,7 +123,7 @@ func (s *searches) may(key string, every time.Duration) bool {
 		s.mu.Lock()
 		rec.rationed = true
 		s.mu.Unlock()
-		s.end(rec, nil, false)
+		s.end(rec, nil)
 	}
 	return fresh
 }
@@ -156,17 +144,26 @@ func (s *searches) begin(key string, every time.Duration) (*searched, bool) {
 	return rec, true
 }
 
-// end says what a search found: a way, nothing (nil), or that the chain
-// answered as it was.
-func (s *searches) end(rec *searched, found []string, asIs bool) {
+// made returns the search made for key within every, if there is one.
+func (s *searches) made(key string, every time.Duration) *searched {
 	s.mu.Lock()
-	rec.found, rec.asIs = found, asIs
+	defer s.mu.Unlock()
+	if rec, ok := s.last[key]; ok && time.Since(rec.at) < every {
+		return rec
+	}
+	return nil
+}
+
+// end says what a search found: ways, or nothing.
+func (s *searches) end(rec *searched, ways []discover.Way) {
+	s.mu.Lock()
+	rec.ways = ways
 	s.mu.Unlock()
 	close(rec.done)
 }
 
-// abandon forgets a search that was called off, or that was not needed
-// after all: the next one for its chain is made afresh.
+// abandon forgets a search that was called off: the next one for its chain is
+// made afresh.
 func (s *searches) abandon(key string, rec *searched) {
 	s.mu.Lock()
 	rec.abandoned = true
@@ -177,42 +174,48 @@ func (s *searches) abandon(key string, rec *searched) {
 	close(rec.done)
 }
 
-// take waits for a search to be over and returns what it came to: a way
-// found is handed out once, and after that counts as nothing found; a
-// chain that answered as it was counts once, and the search is forgotten.
-// It reports false when the search was called off, or ctx ended first.
-func (s *searches) take(ctx context.Context, key string, rec *searched) (outcome, bool) {
+// forget forgets the search made for key, what it found having carried.
+func (s *searches) forget(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.last, key)
+}
+
+// over reports whether rec is over, and how many ways it found that are not used.
+func (s *searches) over(rec *searched) (over bool, ways int) {
 	select {
 	case <-rec.done:
-	case <-ctx.Done():
-		return outcome{}, false
+	default:
+		return false, 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	switch {
-	case rec.abandoned:
-		return outcome{}, false
-	case rec.asIs:
-		if s.last[key] == rec {
-			delete(s.last, key)
-		}
-		return outcome{asIs: true}, true
-	case rec.found != nil && !rec.used:
-		rec.used = true
-		return outcome{found: rec.found}, true
+	if rec.used {
+		return true, 0
 	}
-	return outcome{}, true
+	return true, len(rec.ways)
 }
 
-// forgetNothing forgets the searches for WARP's endpoints that found
-// nothing: when the user asks to connect again, they are looked for again.
+// take returns what a search that is over found; nothing the second time.
+func (s *searches) take(rec *searched) []discover.Way {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec.used {
+		return nil
+	}
+	rec.used = true
+	return rec.ways
+}
+
+// forgetNothing forgets the searches for ways to WARP that came to nothing: when
+// the user asks to connect again, they are made again.
 func (s *searches) forgetNothing() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, rec := range s.last {
 		select {
 		case <-rec.done:
-			if rec.found == nil && !rec.asIs && !rec.rationed {
+			if !rec.rationed && (rec.used || len(rec.ways) == 0) {
 				delete(s.last, key)
 			}
 		default:
@@ -330,311 +333,3 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 	}
 	return resolvers
 }
-
-const (
-	// wireGuardSearchTimeout bounds a search for a WireGuard endpoint,
-	// and wireGuardCandidates is how many of WARP's addresses and ports
-	// it tries with each kind of noise.
-	wireGuardSearchTimeout = 30 * time.Second
-	wireGuardCandidates    = 48
-	// wireGuardProbeTimeout is how long one handshake is waited for.
-	wireGuardProbeTimeout = 2 * time.Second
-)
-
-// wireGuardFor returns chain i of a session as it is to be tried when it
-// is WARP over WireGuard straight over the network, and what was found for
-// it if a search found something. It starts from the endpoint and noise
-// found for it on this network. When the endpoint does not answer the
-// device's handshake, the device is brought back to WireGuard if it is on
-// MASQUE, and, if the settings allow it, the chain's endpoint with other
-// noise and then other endpoints of WARP's are tried until one answers.
-// What answers is remembered once the chain has connected through it (a
-// handshake that is answered is not yet data that passes). When a search
-// found nothing, the chain is not built: it would wait for a handshake that
-// no endpoint gives, and keep what it holds from the next chain meanwhile;
-// a device moved for the search is put back on MASQUE; and until the
-// search may be made again on this network, the chain is given up as soon
-// as its endpoint does not answer, without asking the API anything. Any
-// other chain is returned as it is.
-func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.Chain, network string) (config.Chain, foundWay, error) {
-	w, err := discover.WireGuardOf(c)
-	if err != nil {
-		return c, foundWay{}, nil
-	}
-	key := "wg " + s.held().Chains[i].Digest()
-	if m := e.foundMemory(); m != nil {
-		if found := m.RecallFound(s.held().ID, network, key); len(found) > 0 {
-			if out, err := discover.WithWireGuard(c, found); err == nil {
-				c = out
-				w, _ = discover.WireGuardOf(c)
-			}
-		}
-	}
-	if !s.settings.Discovery.Enabled || w.Answers(ctx, wireGuardProbeTimeout) || ctx.Err() != nil {
-		return c, foundWay{}, nil
-	}
-	rkey := s.held().ID + "\x00" + network + "\x00" + key
-	rec, fresh := e.searches.begin(rkey, e.searchEvery)
-	for !fresh {
-		got, ok := e.searches.take(ctx, rkey, rec)
-		if ctx.Err() != nil {
-			return c, foundWay{}, nil
-		}
-		switch {
-		case !ok:
-			rec, fresh = e.searches.begin(rkey, e.searchEvery)
-			continue
-		case got.found != nil:
-			out, err := discover.WithWireGuard(c, got.found)
-			if err != nil {
-				return c, foundWay{}, nil
-			}
-			return out, foundWay{key: key, values: got.found}, nil
-		case got.asIs:
-			return c, foundWay{}, nil
-		}
-		e.log.Info("no WARP endpoint answered the handshake here a short while ago: not looking again yet", "chain", i, "again in", again(rec.at, e.searchEvery))
-		return c, foundWay{}, errNoWireGuard
-	}
-	moved, apiErr := w.ToWireGuard(ctx)
-	if apiErr != nil {
-		// A device on MASQUE would answer no WireGuard handshake: what
-		// the search finds then says nothing of WireGuard.
-		e.log.Info("the API could not be asked whether the device is on WireGuard", "chain", i, "err", apiErr)
-	} else if moved {
-		e.log.Info("the device was on MASQUE and was brought back to WireGuard", "chain", i)
-		if w.Answers(ctx, wireGuardProbeTimeout) {
-			e.searches.abandon(rkey, rec)
-			return c, foundWay{}, nil
-		}
-	}
-	if ctx.Err() != nil {
-		e.searches.abandon(rkey, rec)
-		return c, foundWay{}, nil
-	}
-	e.log.Info("WARP's WireGuard endpoint does not answer from here: looking for one that does", "chain", i, "endpoint", w.Endpoint.String())
-	sctx, cancel := context.WithTimeout(ctx, e.wireGuardSearchTimeout)
-	defer cancel()
-	found, ok := w.FindWireGuard(sctx, e.wireGuardCandidates(), wireGuardProbeTimeout)
-	if ctx.Err() != nil {
-		e.searches.abandon(rkey, rec)
-		return c, foundWay{}, nil
-	}
-	if !ok {
-		e.searches.end(rec, nil, false)
-		if apiErr != nil {
-			e.log.Warn("no WARP endpoint answered the handshake: WireGuard may be blocked here, or the device may be on MASQUE, which the API could not be asked", "chain", i)
-		} else {
-			e.log.Warn("no WARP endpoint answered the handshake: WireGuard may be blocked here", "chain", i)
-		}
-		if moved {
-			e.backToMASQUE(ctx, s, i, w)
-		}
-		return c, foundWay{}, errNoWireGuard
-	}
-	e.searches.end(rec, found.Strings(), false)
-	e.searches.take(ctx, rkey, rec) // handed to this attempt
-	e.log.Info("found a WARP endpoint that answers the handshake", "chain", i, "endpoint", found.Endpoint.String(), "noise", found.Noise.String(), "rtt", found.RTT.Round(time.Millisecond).String())
-	out, err := discover.WithWireGuard(c, found.Strings())
-	if err != nil {
-		return c, foundWay{}, nil
-	}
-	return out, foundWay{key: key, values: found.Strings()}, nil
-}
-
-// backToMASQUE puts the device of chain i, moved to WireGuard for a search
-// that found nothing, back on the MASQUE key of the profile's chain over
-// MASQUE, if it has one for the same device: so that the chain over MASQUE
-// need not ask the API for it, where the API may not be reached.
-func (e *Engine) backToMASQUE(ctx context.Context, s *session, i int, w discover.WireGuard) {
-	for _, c := range s.held().Chains {
-		back, err := w.BackToMASQUE(ctx, c)
-		if errors.Is(err, discover.ErrNotTheDevice) {
-			continue
-		}
-		if err != nil {
-			e.log.Info("the device could not be put back on MASQUE", "chain", i, "err", err)
-		} else if back {
-			e.log.Info("the device was put back on MASQUE", "chain", i)
-		}
-		return
-	}
-}
-
-// foundWay is what a search found for a chain, to be remembered under key
-// once the chain has carried traffic.
-type foundWay struct {
-	key    string
-	values []string
-}
-
-// errNoWireGuard is why a WARP chain over WireGuard is not built when a
-// search found no endpoint that answers.
-var errNoWireGuard = errors.New("no WARP endpoint answers the WireGuard handshake from here, with or without noise")
-
-const (
-	// masqueSearchTimeout bounds a search for a way to a MASQUE endpoint,
-	// masqueProbeTimeout one handshake, and masqueCandidates is how many
-	// other endpoints are tried in each way.
-	masqueSearchTimeout = 30 * time.Second
-	masqueProbeTimeout  = 4 * time.Second
-	masqueCandidates    = 12
-)
-
-// masqueFor returns chain i of a session as it is to be tried when it is
-// WARP over MASQUE straight over the network, and what was found for it if
-// a search found something. It starts from the way found for it on this
-// network. When the endpoint does not present its key as the chain reaches
-// it, and the settings allow it, the endpoint is tried with and without a
-// server name, with the ClientHello in pieces of other sizes or whole
-// (HTTP/2), or with noise before QUIC (HTTP/3), and then other endpoints
-// in each way, until one answers. No device is needed for that: a key made
-// for the purpose is presented. So the profile's other chains over MASQUE
-// are searched for at the same time, ahead of their turn, until ahead
-// ends. What answers is remembered once the chain has connected through
-// it. When nothing answers, the chain is not built, and until it may be
-// searched for again on this network, it is given up as soon as its
-// endpoint does not answer. Any other chain is returned as it is.
-func (e *Engine) masqueFor(ctx, ahead context.Context, s *session, i int, c config.Chain, network string) (config.Chain, foundWay, error) {
-	m, err := discover.MASQUEOf(c)
-	if err != nil {
-		return c, foundWay{}, nil
-	}
-	key := "mq " + s.held().Chains[i].Digest()
-	c, m = e.recallMASQUE(s.held().ID, network, key, c, m)
-	if !s.settings.Discovery.Enabled || ctx.Err() != nil {
-		return c, foundWay{}, nil
-	}
-	over := "HTTP/3"
-	if m.H2 {
-		over = "HTTP/2"
-	}
-	rkey := s.held().ID + "\x00" + network + "\x00" + key
-	rec, fresh := e.searches.begin(rkey, e.searchEvery)
-	for !fresh {
-		// Searched for a short while ago, or being searched for ahead
-		// of its turn.
-		e.log.Debug("waiting for the search made for the chain", "chain", i)
-		got, ok := e.searches.take(ctx, rkey, rec)
-		if ctx.Err() != nil {
-			return c, foundWay{}, nil
-		}
-		switch {
-		case !ok:
-			rec, fresh = e.searches.begin(rkey, e.searchEvery)
-			continue
-		case got.asIs:
-			return c, foundWay{}, nil
-		case got.found != nil:
-			out, err := discover.WithMASQUE(c, got.found)
-			if err != nil {
-				return c, foundWay{}, nil
-			}
-			e.log.Info("trying the way to WARP over MASQUE that was found", "chain", i, "over", over)
-			return out, foundWay{key: key, values: got.found}, nil
-		}
-		if m.Answers(ctx, masqueProbeTimeout) || ctx.Err() != nil {
-			return c, foundWay{}, nil
-		}
-		e.log.Info("no way to WARP over MASQUE was found here a short while ago: not looking again yet", "chain", i, "over", over, "again in", again(rec.at, e.searchEvery))
-		return c, foundWay{}, errNoMASQUE
-	}
-	if m.Answers(ctx, masqueProbeTimeout) || ctx.Err() != nil {
-		e.searches.abandon(rkey, rec)
-		return c, foundWay{}, nil
-	}
-	e.searchAhead(ahead, s, i, network)
-	e.log.Info("WARP's MASQUE endpoint does not answer from here: looking for a way that does", "chain", i, "over", over, "endpoint", m.Way.Endpoint.String())
-	sctx, cancel := context.WithTimeout(ctx, e.masqueSearchTimeout)
-	defer cancel()
-	found, ok := m.FindMASQUE(sctx, e.masqueCandidates(m.H2), masqueProbeTimeout)
-	if ctx.Err() != nil {
-		e.searches.abandon(rkey, rec)
-		return c, foundWay{}, nil
-	}
-	if !ok {
-		e.searches.end(rec, nil, false)
-		e.log.Warn("no WARP endpoint answered over MASQUE, in any way tried: it may be blocked here", "chain", i, "over", over)
-		return c, foundWay{}, errNoMASQUE
-	}
-	e.searches.end(rec, found.Strings(m.H2), false)
-	e.searches.take(ctx, rkey, rec) // handed to this attempt
-	e.log.Info("found a way to WARP over MASQUE", "chain", i, "over", over, "endpoint", found.Endpoint.String(), "how", found.Describe(m.H2), "rtt", found.RTT.Round(time.Millisecond).String())
-	out, err := discover.WithMASQUE(c, found.Strings(m.H2))
-	if err != nil {
-		return c, foundWay{}, nil
-	}
-	return out, foundWay{key: key, values: found.Strings(m.H2)}, nil
-}
-
-// recallMASQUE returns chain c of a profile, whose MASQUE is m, with the
-// way found for it on this network, if one was.
-func (e *Engine) recallMASQUE(profile, network, key string, c config.Chain, m discover.MASQUE) (config.Chain, discover.MASQUE) {
-	if mem := e.foundMemory(); mem != nil {
-		if found := mem.RecallFound(profile, network, key); len(found) > 0 {
-			if out, err := discover.WithMASQUE(c, found); err == nil {
-				if again, err := discover.MASQUEOf(out); err == nil {
-					return out, again
-				}
-			}
-		}
-	}
-	return c, m
-}
-
-// searchAhead searches, until ahead ends, for the profile's chains over
-// MASQUE other than chain i that have not been searched for on this network
-// a short while ago, so that their search is over, or under way, when
-// their turn comes: one that answers as it is is noted as such.
-func (e *Engine) searchAhead(ahead context.Context, s *session, i int, network string) {
-	for j, c := range s.held().Chains {
-		if j == i || c.Off {
-			continue
-		}
-		m, err := discover.MASQUEOf(c)
-		if err != nil {
-			continue
-		}
-		key := "mq " + c.Digest()
-		c, m = e.recallMASQUE(s.held().ID, network, key, c, m)
-		rkey := s.held().ID + "\x00" + network + "\x00" + key
-		rec, fresh := e.searches.begin(rkey, e.searchEvery)
-		if !fresh {
-			continue
-		}
-		s.work.Add(1)
-		go func() {
-			defer s.work.Done()
-			if m.Answers(ahead, masqueProbeTimeout) {
-				e.searches.end(rec, nil, true)
-				return
-			}
-			if ahead.Err() != nil {
-				e.searches.abandon(rkey, rec)
-				return
-			}
-			over := "HTTP/3"
-			if m.H2 {
-				over = "HTTP/2"
-			}
-			e.log.Info("looking at the same time for a way for the chain over MASQUE that comes later", "chain", j, "over", over)
-			sctx, cancel := context.WithTimeout(ahead, e.masqueSearchTimeout)
-			defer cancel()
-			found, ok := m.FindMASQUE(sctx, e.masqueCandidates(m.H2), masqueProbeTimeout)
-			switch {
-			case ahead.Err() != nil:
-				e.searches.abandon(rkey, rec)
-			case ok:
-				e.log.Info("found a way to WARP over MASQUE for the chain that comes later", "chain", j, "over", over, "endpoint", found.Endpoint.String(), "how", found.Describe(m.H2), "rtt", found.RTT.Round(time.Millisecond).String())
-				e.searches.end(rec, found.Strings(m.H2), false)
-			default:
-				e.log.Info("no way to WARP over MASQUE was found for the chain that comes later either", "chain", j, "over", over)
-				e.searches.end(rec, nil, false)
-			}
-		}()
-	}
-}
-
-// errNoMASQUE is why a WARP chain over MASQUE is not built when a search
-// found no way to an endpoint.
-var errNoMASQUE = errors.New("no WARP endpoint answers over MASQUE from here, in any way tried")

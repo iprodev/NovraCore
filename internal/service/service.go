@@ -139,6 +139,8 @@ func Run(ctx context.Context, o Options) error {
 		SystemProxy: SystemProxyIn(st.Dir(), o.Logger),
 	})
 	eng.SetLogLevel(settings.Log.Level)
+	eng.ApplyCDN(settings.CDN)
+	eng.ApplyWARP(settings.WARP)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup

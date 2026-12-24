@@ -20,9 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
@@ -61,8 +61,9 @@ var WarpMASQUESpec = transport.Spec{
 // stage below.
 //
 // A tunnel on a stream is slower and takes loss badly; this exit is for
-// where the others do not connect. It has been tested against a stand-in
-// built from what another client sends, not against Cloudflare.
+// where the others do not connect. What its first message shows is a browser's
+// connection to whatever name the sni option says: the endpoint is known by its
+// key, and takes any.
 var WarpMASQUEH2Spec = transport.Spec{
 	Kind:     transport.KindExit,
 	Name:     WarpMASQUEH2Name,
@@ -84,8 +85,13 @@ const (
 	// as long each time that fails, up to masqueRetryMax.
 	masqueRetry    = time.Second
 	masqueRetryMax = 30 * time.Second
-	// Warm asks a resolver inside the tunnel a question every
-	// masqueProbeInterval, and gives up after masqueProbeTimeout.
+	// masqueOthers is how many connections are made in a row, at first, to an
+	// endpoint over HTTP/2 that answers as something else than an endpoint of
+	// WARP's: at one address there are many machines, and about one connection
+	// in four comes to one that is none.
+	masqueOthers = 4
+	// Warm asks a resolver inside the tunnel, each time the next, a question
+	// every masqueProbeInterval, and gives up after masqueProbeTimeout.
 	masqueProbeInterval = 700 * time.Millisecond
 	masqueProbeTimeout  = 10 * time.Second
 )
@@ -95,6 +101,7 @@ const (
 var masquePins = []string{
 	"eb591b36ab26ba617e98371918c10bcdeae3742db6e76543f94be524dce1d555",
 	"2a38b69b256696c09a11fbf1474fe3902363633ab00dd9c297b2de649b72d72e",
+	"3fbb1d7452d32b3881eb4b5d48421445b6b9d8f5225959f033532d502637b040",
 }
 
 // MASQUEPins returns the keys a MASQUE endpoint may present: the ones built
@@ -133,17 +140,16 @@ type masqueOptions struct {
 	// gives the key of the endpoints of the day.
 	Pins []string `json:"pins"`
 	// DNS are the resolvers used inside the tunnel (default
-	// Cloudflare's).
+	// Cloudflare's). Those given are asked whether the tunnel carries, too;
+	// without any, those of WARP's lists (places.Lists.Resolvers).
 	DNS []string `json:"dns"`
 	// Device, if given, is the WARP device the key belongs to: when the
 	// endpoint does not know the key because the device is on
 	// WireGuard, the exit asks the API to enrol the key.
 	Device *deviceOptions `json:"device"`
 	// Fragment, for the tunnel over HTTP/2, says how its TLS ClientHello
-	// is cut into pieces (tlsfrag): false for not at all, or {"size":
-	// [least, most], "delay_ms": [least, most]}. Without it, the
-	// ClientHello is cut as tlsfrag.Default says when the stage below is
-	// the network itself, and not through a tunnel.
+	// is cut into pieces (tlsfrag): {"size": [least, most], "delay_ms":
+	// [least, most]}. Without it, or with false, it goes whole.
 	Fragment json.RawMessage `json:"fragment"`
 	// Connections, for the tunnel over HTTP/2, is how many TCP
 	// connections it spreads its packets over, the packets of a flow all
@@ -154,40 +160,14 @@ type masqueOptions struct {
 	// Noise, for the tunnel over HTTP/3, is datagrams sent to the
 	// endpoint before QUIC's first packet, shaped as WireGuard's noise
 	// is (warp.Noise), so that a censor that judges a flow by its first
-	// datagram does not see QUIC first. None unless it is given; over a
-	// tunnel none is sent.
+	// datagram does not see QUIC first. Without it the flow begins as a call
+	// does (warp.CallNoise); over a tunnel none is sent.
 	Noise *noiseOptions `json:"noise"`
 }
 
 // MASQUEFragment returns how the "fragment" option of the tunnel over
-// HTTP/2 cuts its ClientHello straight over the network, or nil for not
-// at all.
-func MASQUEFragment(raw json.RawMessage) (*tlsfrag.Fragment, error) {
-	return fragmentOf(raw, carrier.DirectName)
-}
-
-// MASQUENoise returns the noise the options of the tunnel over HTTP/3 say
-// goes before QUIC straight over the network: none unless they give some.
-func MASQUENoise(options json.RawMessage) (warp.Noise, error) {
-	var o struct {
-		Noise *noiseOptions `json:"noise"`
-	}
-	if err := json.Unmarshal(options, &o); err != nil || o.Noise == nil {
-		return warp.Noise{}, err
-	}
-	return o.Noise.noise()
-}
-
-// fragmentOf returns how options say a ClientHello is cut over the stage
-// named below, or nil for not at all: in pieces over the network itself
-// unless they say otherwise, and not through a tunnel.
-func fragmentOf(raw json.RawMessage, below string) (*tlsfrag.Fragment, error) {
-	var def *tlsfrag.Fragment
-	if below == carrier.DirectName {
-		def = &tlsfrag.Default
-	}
-	return tlsfrag.Parse(raw, def)
-}
+// HTTP/2 cuts its ClientHello, or nil for not at all.
+func MASQUEFragment(raw json.RawMessage) (*tlsfrag.Fragment, error) { return tlsfrag.Parse(raw, nil) }
 
 // masqueTunnel is an open tunnel, over either HTTP.
 type masqueTunnel interface {
@@ -212,13 +192,18 @@ type warpMASQUE struct {
 	endpoint    transport.Address
 	config      masque.Config
 	addresses   []netip.Addr
-	resolvers   []netip.Addr
 	log         *slog.Logger
 
 	net *netstack.Stack
 
 	// device is the WARP device the key belongs to, if the link says.
 	device *warpDevice
+	// filler fills the first tunnel, if asked to; leave says of one that was
+	// lost whether the endpoint is left (transport.WARPWays.Lost), which
+	// trouble tells the engine.
+	*filler
+	leave   func(lived time.Duration) bool
+	trouble chan struct{}
 
 	ctx    context.Context // done when the stage is closed
 	cancel context.CancelFunc
@@ -226,6 +211,7 @@ type warpMASQUE struct {
 
 	mu     sync.Mutex
 	tunnel masqueTunnel // nil while there is none
+	opened time.Time    // when it was
 	// learned are the endpoints' keys the API named that were not known
 	// before: the engine keeps them for the profile (LearnedPins).
 	learned []masque.Pin
@@ -280,7 +266,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		if opts.Noise != nil {
 			return nil, fmt.Errorf("%w: exit %s: noise: only the tunnel over HTTP/3 sends datagrams of its own to go before", transport.ErrBadOptions, name)
 		}
-		fragment, err := fragmentOf(opts.Fragment, below.Name())
+		fragment, err := MASQUEFragment(opts.Fragment)
 		if err != nil {
 			return nil, fmt.Errorf("%w: exit %s: fragment: %v", transport.ErrBadOptions, name, err)
 		}
@@ -295,7 +281,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 				}
 				stream = tlsfrag.Client(stream, *fragment)
 			}
-			t, err := masque.OpenH2(ctx, stream, m.config)
+			t, err := masque.OpenH2(ctx, phase.Answering(ctx, stream), m.config)
 			if err != nil {
 				return nil, err
 			}
@@ -310,13 +296,9 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		if opts.Connections > 1 {
 			return nil, fmt.Errorf("%w: exit %s: connections: only the tunnel over HTTP/2 spreads over several", transport.ErrBadOptions, name)
 		}
-		var noise warp.Noise
-		if opts.Noise != nil && below.Name() == carrier.DirectName {
-			n, err := opts.Noise.noise()
-			if err != nil {
-				return nil, fmt.Errorf("%w: exit %s: noise: %v", transport.ErrBadOptions, name, err)
-			}
-			noise = n
+		noise, err := noiseOf(opts.Noise, below.Name())
+		if err != nil {
+			return nil, fmt.Errorf("%w: exit %s: noise: %v", transport.ErrBadOptions, name, err)
 		}
 		m.dial = func(ctx context.Context) (masqueTunnel, error) {
 			link, err := dialer.DialPacket(ctx, m.endpoint)
@@ -372,7 +354,8 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		return nil, bad("pins: %v", err)
 	}
 
-	account, err := newWarpDevice(name, opts.Device, below)
+	lists := env.WARPOf()
+	account, err := newWarpDevice(name, opts.Device, below, lists.API)
 	if err != nil {
 		return nil, err
 	}
@@ -386,8 +369,14 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 	if err != nil {
 		return nil, fmt.Errorf("exit %s: %w", name, err)
 	}
-	m.endpoint, m.addresses, m.resolvers = endpoint, addresses, resolvers
+	m.endpoint, m.addresses = endpoint, addresses
 	m.log, m.net, m.device = log, stack, account
+	m.leave, m.trouble = lists.Lost, make(chan struct{}, 1)
+	if len(opts.DNS) == 0 {
+		resolvers = nil
+	}
+	m.filler = newFiller(env, below, stack, resolvers, lists.Lists, log)
+	m.filler.lost = func() bool { return m.current() == nil }
 	var ech []byte
 	if opts.ECH != "" {
 		if ech, err = base64.StdEncoding.DecodeString(opts.ECH); err != nil || len(ech) < 4 {
@@ -405,7 +394,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		stack.Close()
 		return nil, fmt.Errorf("exit %s: %s: %w", name, endpoint, err)
 	}
-	m.tunnel = m.spreading(first)
+	m.tunnel, m.opened = m.spreading(first), time.Now()
 	m.wg.Add(2)
 	go m.outbound()
 	go m.inbound()
@@ -498,15 +487,21 @@ func (m *warpMASQUE) askPin(ctx context.Context) bool {
 }
 
 // openFirst opens the first tunnel. It tries again when the endpoint cut
-// the attempt short without a verdict on it. When the endpoint turned the
+// the attempt short without a verdict on it, and at once when the connection
+// came to a machine that is no endpoint. When the endpoint turned the
 // device down and the link names the device, the API is asked once to
 // enrol this exit's key, and the tunnel is tried again.
 func (m *warpMASQUE) openFirst(ctx context.Context) (masqueTunnel, error) {
 	enrolled, asked := false, false
-	for attempt := 1; ; attempt++ {
+	for attempt, others := 1, 1; ; attempt++ {
 		t, err := m.open(ctx)
 		if err == nil {
 			return t, nil
+		}
+		if m.name == WarpMASQUEH2Name && others < masqueOthers && masque.Elsewhere(err) && ctx.Err() == nil {
+			m.log.Debug("the connection came to a machine that is no endpoint of WARP's; making another", "endpoint", m.endpoint, "err", err)
+			others++
+			continue
 		}
 		if attempt < masqueAttempts && m.transient(err) {
 			m.log.Debug("the endpoint cut the attempt short; trying again", "endpoint", m.endpoint, "err", err)
@@ -520,6 +515,7 @@ func (m *warpMASQUE) openFirst(ctx context.Context) (masqueTunnel, error) {
 		if m.device == nil || enrolled || !turnedDown(err) || ctx.Err() != nil {
 			return nil, err
 		}
+		phase.Mark(ctx, phase.Device)
 		// A key not known may be one WARP's endpoints have come to
 		// present: the API is asked which, before the device is moved.
 		if !asked && errors.Is(err, masque.ErrUntrusted) {
@@ -601,7 +597,7 @@ func (m *warpMASQUE) inbound() {
 				next.Close()
 				return
 			}
-			m.tunnel = m.spreading(next)
+			m.tunnel, m.opened = m.spreading(next), time.Now()
 			m.mu.Unlock()
 			retry = masqueRetry
 			m.log.Info("tunnel open again", "endpoint", m.endpoint)
@@ -612,56 +608,49 @@ func (m *warpMASQUE) inbound() {
 			if m.ctx.Err() != nil {
 				return
 			}
-			m.log.Info("tunnel lost", "endpoint", m.endpoint, "err", err)
 			m.mu.Lock()
+			lived := time.Since(m.opened)
 			m.tunnel = nil
 			m.mu.Unlock()
 			t.Close()
+			m.log.Info("tunnel lost", "endpoint", m.endpoint, "lived", lived.Round(time.Second).String(), "err", err)
+			if m.leave != nil && m.leave(lived) {
+				// What is dialled through it fails now, not once it is
+				// waited for in vain.
+				m.net.Close()
+				m.trouble <- struct{}{}
+				return
+			}
 			continue
 		}
 		m.net.WritePacket(packet)
 	}
 }
 
-// Warm asks a resolver inside the tunnel a question and waits for an
-// answer, any answer. An endpoint can accept a tunnel and then carry
-// nothing through it; this is where that shows.
+// Trouble implements transport.Troubler: the endpoint was left.
+func (m *warpMASQUE) Trouble() <-chan struct{} { return m.trouble }
+
+// Warm asks a resolver inside the tunnel a question, each time the next of them,
+// and waits for an answer, any answer. An endpoint can accept a tunnel and then
+// carry nothing through it; this is where that shows. A tunnel that is filled
+// shows it by that.
 func (m *warpMASQUE) Warm(ctx context.Context) error {
-	resolver, ok := m.probeResolver()
-	if !ok {
-		return nil // no resolver the device has an address to reach
-	}
-	ctx, cancel := context.WithTimeout(ctx, masqueProbeTimeout)
-	defer cancel()
-	dst := netip.AddrPortFrom(resolver, 53)
-	conn, err := m.net.DialContext(ctx, "udp", dst.String())
-	if err != nil {
-		return fmt.Errorf("exit %s: %w", m.name, err)
-	}
-	defer conn.Close()
-	if askThrough(ctx, transport.ConnectedPacketConn(conn), dst) {
+	if m.on {
+		m.begin(m.ctx)
 		return nil
 	}
-	return fmt.Errorf("exit %s: %s accepted the tunnel, but nothing came back through it: no answer from %s inside it in %s",
-		m.name, m.endpoint, resolver, masqueProbeTimeout)
-}
-
-// probeResolver picks the resolver Warm asks: the first of a family the
-// device has an address in.
-func (m *warpMASQUE) probeResolver() (netip.Addr, bool) {
-	for _, r := range m.resolvers {
-		for _, a := range m.addresses {
-			if r.Is4() == a.Is4() {
-				return r, true
-			}
-		}
+	if len(m.resolvers) == 0 {
+		return nil // none the device has an address to reach
 	}
-	return netip.Addr{}, false
-}
-
-func isTimeout(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+	ask := m.asker()
+	defer ask.close()
+	ctx, cancel := context.WithTimeout(ctx, masqueProbeTimeout)
+	defer cancel()
+	if ask.untilAnswered(ctx) != nil {
+		return nil
+	}
+	return fmt.Errorf("exit %s: %s accepted the tunnel, but nothing came back through it: no resolver inside it answered in %s",
+		m.name, m.endpoint, masqueProbeTimeout)
 }
 
 func (m *warpMASQUE) Name() string { return m.name }

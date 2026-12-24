@@ -19,6 +19,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/transport"
@@ -61,6 +62,9 @@ type Stack struct {
 	ctx    context.Context // done when the stack is closed
 	cancel context.CancelFunc
 	once   sync.Once
+
+	came  atomic.Uint64 // bytes of packets that arrived
+	heard atomic.Int64  // when the last did, in nanoseconds since the epoch
 }
 
 // newStack makes gVisor's stack and the link its one interface will sit
@@ -137,7 +141,7 @@ func New(addresses, resolvers []netip.Addr, mtu int) (*Stack, error) {
 	// A resolver of a family the stack has no address in is out of its
 	// reach.
 	for _, r := range resolvers {
-		if r = r.Unmap(); (r.Is4() && s.v4) || (r.Is6() && s.v6) {
+		if r = r.Unmap(); s.Reaches(r) {
 			s.dns = append(s.dns, r)
 		}
 	}
@@ -177,9 +181,29 @@ func (s *Stack) WritePacket(p []byte) {
 	default:
 		return
 	}
+	s.came.Add(uint64(len(p)))
+	s.heard.Store(time.Now().UnixNano())
 	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(p)})
 	s.link.InjectInbound(protocol, packet)
 	packet.DecRef()
+}
+
+// Came returns how many bytes of packets have arrived for the stack, and when the
+// last of them did; the zero time if none has.
+func (s *Stack) Came() (uint64, time.Time) {
+	if at := s.heard.Load(); at != 0 {
+		return s.came.Load(), time.Unix(0, at)
+	}
+	return 0, time.Time{}
+}
+
+// Reaches reports whether the stack has an address of a's family, and so a way
+// to it.
+func (s *Stack) Reaches(a netip.Addr) bool {
+	if a = a.Unmap(); a.Is4() {
+		return s.v4
+	}
+	return s.v6
 }
 
 // Close shuts the stack down. Everything dialled from it fails from then

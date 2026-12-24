@@ -40,6 +40,8 @@ type linkBind struct {
 	// noise goes before every handshake initiation (warp.Noise).
 	noise warp.Noise
 	log   *slog.Logger
+	// answered, if set, is called with each message that comes.
+	answered func()
 
 	mu     sync.Mutex
 	link   net.PacketConn
@@ -149,6 +151,9 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 		}
 		if n >= 4 {
 			packets[0][1], packets[0][2], packets[0][3] = 0, 0, 0
+		}
+		if b.answered != nil {
+			b.answered()
 		}
 		sizes[0], eps[0] = n, b.endpoint
 		return 1, nil

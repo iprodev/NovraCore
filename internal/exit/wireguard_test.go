@@ -114,17 +114,24 @@ func TestWireGuardNoise(t *testing.T) {
 	if err := warm(wireGuardOptionsFor(peer, private, [3]byte{})); err != nil {
 		t.Fatalf("with the default noise: %v", err)
 	}
-	datagrams, initiations := peer.Noise()
-	if initiations < 1 || datagrams < 5*initiations || datagrams > 5*initiations+5 {
-		t.Errorf("%d datagrams of noise before %d initiations", datagrams, initiations)
+	if datagrams, initiations := peer.Noise(); initiations != 1 || datagrams != 2 {
+		t.Errorf("%d datagrams of noise before %d initiations, want a call's two", datagrams, initiations)
 	}
 
 	without := withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", map[string]any{"count": 0})
 	if err := warm(without); err == nil || !strings.Contains(err.Error(), "no handshake") {
 		t.Errorf("without noise, past a censor of handshakes: %v", err)
 	}
+	random := withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", map[string]any{"count": 5})
+	before, again := peer.Noise()
+	if err := warm(random); err != nil {
+		t.Fatalf("with random noise: %v", err)
+	}
+	if datagrams, initiations := peer.Noise(); initiations == again || datagrams-before < 5*(initiations-again) {
+		t.Errorf("%d datagrams of random noise before %d initiations", datagrams-before, initiations-again)
+	}
 	shaped := withOption(wireGuardOptionsFor(peer, private, [3]byte{}), "noise", map[string]any{"count": 2, "size": []int{100, 100}, "delay_ms": []int{0, 0}})
-	before, _ := peer.Noise()
+	before, _ = peer.Noise()
 	if err := warm(shaped); err != nil {
 		t.Fatalf("with noise of its own: %v", err)
 	}

@@ -14,12 +14,14 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.zx2c4.com/wireguard/device"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
 )
@@ -88,14 +90,15 @@ type wireGuardOptions struct {
 	// handshake comes because the device is on MASQUE, the exit asks the
 	// API to bring it back to WireGuard.
 	Device *deviceOptions `json:"device"`
-	// Noise shapes the datagrams of random bytes sent before each
-	// handshake (warp.Noise). Without it, warp.DefaultNoise is sent when
-	// the stage below is the network itself; {"count": 0} sends none.
-	// Through a tunnel nothing is sent: no censor sees the handshake.
+	// Noise is what goes before the handshake (warp.Noise): without it the
+	// flow begins as a call does (warp.CallNoise); {"count": 0} sends
+	// nothing. Through a tunnel nothing is sent: no censor sees the
+	// handshake.
 	Noise *noiseOptions `json:"noise"`
 }
 
-// noiseOptions are those of warp.Noise; what is left out is the default's.
+// noiseOptions are those of warp.Noise; what is left out is as in
+// warp.RandomNoise.
 type noiseOptions struct {
 	// First is what the first datagram imitates: "quic", "dns" or "stun",
 	// with which nothing of the rest is sent.
@@ -106,10 +109,10 @@ type noiseOptions struct {
 	DelayMS []int `json:"delay_ms"`
 }
 
-// WireGuardNoise returns the noise the options of a WireGuard exit say for
-// a tunnel over the network itself: what a probe of its endpoints sends
-// too, so as to be seen as the tunnel is.
-func WireGuardNoise(options json.RawMessage) (warp.Noise, error) {
+// NoiseOf returns the noise the options of an exit to WARP over WireGuard, or over
+// MASQUE over HTTP/3, say for a tunnel over the network itself: what a probe of
+// its endpoints sends too, so as to be seen as the tunnel is.
+func NoiseOf(options json.RawMessage) (warp.Noise, error) {
 	var opts struct {
 		Noise *noiseOptions `json:"noise"`
 	}
@@ -119,23 +122,25 @@ func WireGuardNoise(options json.RawMessage) (warp.Noise, error) {
 	return noiseOf(opts.Noise, carrier.DirectName)
 }
 
-// noiseOf returns the noise options say for WireGuard, over the stage
-// named below.
+// noiseOf returns the noise options say for a flow over the stage named below:
+// none but over the network itself.
 func noiseOf(o *noiseOptions, below string) (warp.Noise, error) {
-	if o == nil {
-		n := warp.DefaultNoise
-		if below != carrier.DirectName {
-			n.Count = 0
+	n := warp.CallNoise
+	if o != nil {
+		var err error
+		if n, err = o.noise(); err != nil {
+			return n, err
 		}
-		return n, nil
 	}
-	return o.noise()
+	if below != carrier.DirectName {
+		return warp.Noise{}, nil
+	}
+	return n, nil
 }
 
-// noise returns the noise o says, what it leaves out as
-// warp.DefaultNoise has it.
+// noise returns the noise o says.
 func (o *noiseOptions) noise() (warp.Noise, error) {
-	n := warp.DefaultNoise
+	n := warp.RandomNoise
 	if o.First != nil {
 		n.First = *o.First
 	}
@@ -174,9 +179,14 @@ type wireGuard struct {
 	// firstWait and wait are how long Warm waits for the handshake
 	// before it asks the API, and in all.
 	firstWait, wait time.Duration
+	// filler fills the tunnel once it is up, if asked to, until ctx, done when
+	// the stage is closed, is.
+	*filler
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
+func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 	dialer, ok := below.(transport.PacketDialer)
 	if !ok || !below.Capabilities().Has(transport.CapDatagram) {
 		return nil, fmt.Errorf("exit %s: stage below (%T) carries no datagrams", WarpWGName, below)
@@ -238,7 +248,8 @@ func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, r
 		return nil, bad("mtu: want %d to %d", defaultWireGuardMTU, maxWireGuardMTU)
 	}
 
-	account, err := newWarpDevice(WarpWGName, opts.Device, below)
+	lists := env.WARPOf()
+	account, err := newWarpDevice(WarpWGName, opts.Device, below, lists.API)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +277,7 @@ func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, r
 		link, _ = noise.Over(link)
 		return link, nil
 	}, endpoint.String(), reserved, before, log)
+	bind.answered = sync.OnceFunc(func() { phase.Mark(ctx, phase.Answer) })
 	dev := device.NewDevice(stack.TUN(), bind, &device.Logger{
 		Verbosef: func(format string, args ...any) { log.Debug(fmt.Sprintf(format, args...)) },
 		Errorf:   func(format string, args ...any) { log.Warn(fmt.Sprintf(format, args...)) },
@@ -286,11 +298,17 @@ func newWireGuard(_ context.Context, env transport.Env, below transport.Stage, r
 		dev.Close()
 		return nil, fmt.Errorf("exit %s: reaching %s: %w", WarpWGName, endpoint, err)
 	}
-	return &wireGuard{
+	if len(opts.DNS) == 0 {
+		resolvers = nil
+	}
+	w := &wireGuard{
 		dev: dev, net: stack, endpoint: endpoint, log: log,
 		device: account, public: own.PublicKey().Bytes(),
 		firstWait: wireGuardFirstWait, wait: wireGuardHandshakeTimeout,
-	}, nil
+		filler: newFiller(env, below, stack, resolvers, lists.Lists, log),
+	}
+	w.ctx, w.cancel = context.WithCancel(context.Background())
+	return w, nil
 }
 
 // wireGuardKey decodes a key written the way WireGuard writes them.
@@ -322,6 +340,7 @@ func (w *wireGuard) Capabilities() transport.Capability {
 
 // Close ends the tunnel and everything dialled through it.
 func (w *wireGuard) Close() error {
+	w.cancel()
 	w.dev.Close()
 	return nil
 }
@@ -339,6 +358,16 @@ func (w *wireGuard) Close() error {
 // as long as it is without the device's name, or until the API has
 // answered, whichever is later.
 func (w *wireGuard) Warm(ctx context.Context) error {
+	if err := w.handshake(ctx); err != nil {
+		return err
+	}
+	phase.Mark(ctx, phase.Handshake)
+	w.begin(w.ctx)
+	return nil
+}
+
+// handshake waits for the first handshake, as Warm says.
+func (w *wireGuard) handshake(ctx context.Context) error {
 	if w.device == nil {
 		return w.awaitHandshake(ctx, w.wait)
 	}
