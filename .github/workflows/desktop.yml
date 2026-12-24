@@ -4,10 +4,9 @@ name: desktop
 # desktop app runs. The packages written for these systems are tested, and
 # then the programs themselves with the whole system's traffic in the
 # tunnel device and with the system's proxy pointed at them
-# (internal/e2e/system_desktop_test.go).
+# (internal/e2e/system_desktop_test.go). Once for a pull request, not again
+# for main after it.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
