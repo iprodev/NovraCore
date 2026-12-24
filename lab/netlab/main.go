@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Netlab runs Novra's client and server over a network of its own, as a
+// filter has it: two network namespaces, joined by a line with a rule
+// (line.go). A user sends a message every half second and opens a page of
+// 211 KB in 15 pieces again and again; it says how they fared.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const (
+	clientAddr = "192.0.2.2"
+	serverAddr = "203.0.113.1"
+	siteAddr   = "203.0.113.2"
+)
+
+// probed are what the client asks through a way to know that it carries.
+var probed = []string{"1.1.1.1", "8.8.8.8"}
+
+type options struct {
+	client, server, work, home, way string
+	ports, first                    string
+	rtt                             time.Duration
+	down, up, loss                  float64
+	lasts                           time.Duration
+	rule                            rule
+	stands                          string
+	openAt                          time.Duration
+	sleep                           string
+	idle                            bool
+	verbose                         bool
+	name                            string
+}
+
+func main() {
+	var o options
+	var count, till string
+	flag.StringVar(&o.client, "client", "", "the client `program`")
+	flag.StringVar(&o.server, "server", "", "the server `program`")
+	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
+	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled")
+	flag.StringVar(&o.ports, "ports", "20000-20099", "the server's ports")
+	flag.StringVar(&o.first, "first", "", "what goes first: stun or dns")
+	flag.DurationVar(&o.rtt, "rtt", 140*time.Millisecond, "")
+	flag.Float64Var(&o.down, "down", 12, "Mbit/s to the client")
+	flag.Float64Var(&o.up, "up", 3, "Mbit/s from it")
+	flag.Float64Var(&o.loss, "loss", 0.2, "per cent of the packets lost, each way")
+	flag.DurationVar(&o.lasts, "for", 100*time.Second, "how long the user is there")
+	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, time, or nothing")
+	flag.StringVar(&count, "count", "40-56", "how many packets it lets through, both ways together")
+	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
+	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
+	flag.BoolVar(&o.rule.any, "any", false, "a packet to the client keeps it from forgetting too")
+	flag.BoolVar(&o.rule.plain, "plain", false, "a STUN request with nothing in it is a call to it as well")
+	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
+	flag.DurationVar(&o.openAt, "open-at", 0, "when the rule ends")
+	flag.StringVar(&o.sleep, "sleep", "", "`at/for`: when the client's machine sleeps, and how long")
+	flag.BoolVar(&o.idle, "idle", false, "the user does nothing, but for a message a second in the last ten")
+	flag.BoolVar(&o.verbose, "v", false, "")
+	flag.StringVar(&o.name, "name", "", "what the run is called")
+	flag.Parse()
+	if _, err := fmt.Sscanf(count, "%d-%d", &o.rule.lo, &o.rule.hi); err != nil {
+		if _, err := fmt.Sscanf(count, "%d", &o.rule.lo); err != nil {
+			fatal(err)
+		}
+		o.rule.hi = o.rule.lo
+	}
+	if o.rule.kind == "time" {
+		o.rule.from, o.rule.to = span(till, "-")
+	}
+	if err := run(&o); err != nil {
+		fatal(err)
+	}
+}
+
+func span(s, by string) (a, b time.Duration) {
+	x, y, _ := strings.Cut(s, by)
+	a, err := time.ParseDuration(x)
+	if err != nil {
+		fatal(err)
+	}
+	if b, err = time.ParseDuration(y); err != nil {
+		fatal(err)
+	}
+	return a, b
+}
+
+func fatal(err error) {
+	fmt.Fprintln(os.Stderr, "netlab:", err)
+	os.Exit(1)
+}
+
+func run(o *options) error {
+	runtime.LockOSThread()
+	work, err := os.MkdirTemp("", "netlab")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	o.work = work
+	if o.home == "" {
+		o.home = filepath.Join(work, "home")
+	}
+	os.MkdirAll(o.home, 0o700)
+	cl, err := newSpace("192.0.2.1", clientAddr+"/24")
+	if err != nil {
+		return fmt.Errorf("the client's network: %w", err)
+	}
+	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", probed[0]+"/32", probed[1]+"/32")
+	if err != nil {
+		return fmt.Errorf("the server's network: %w", err)
+	}
+	o.rule.flows = map[flowKey]*flowSeen{}
+	mbit := func(v float64) float64 { return v * 1e6 / 8 }
+	l := &line{rule: &o.rule, began: time.Now(),
+		up:   pipe{out: sv.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.up), loss: o.loss / 100},
+		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
+	if o.stands != "" {
+		l.standsEvery, l.standsFor = span(o.stands, "/")
+	}
+	go l.up.run()
+	go l.down.run()
+	go l.read(cl.tun, true)
+	go l.read(sv.tun, false)
+
+	if err := sv.in(site); err != nil {
+		return fmt.Errorf("the site: %w", err)
+	}
+	link, err := startServer(o, sv)
+	if err != nil {
+		return err
+	}
+	log := filepath.Join(work, "client.log")
+	began := time.Now()
+	c, err := cl.start(log, []string{"HOME=" + o.home, "XDG_CONFIG_HOME=" + o.home, "XDG_STATE_HOME=" + o.home, "XDG_CACHE_HOME=" + o.home},
+		o.client, "connect", "-v", "-listen", "127.0.0.1:1080", link)
+	if err != nil {
+		return err
+	}
+	stopClient := func() {
+		c.Process.Signal(syscall.SIGTERM)
+		t := time.AfterFunc(5*time.Second, func() { c.Process.Kill() })
+		c.Wait()
+		t.Stop()
+	}
+	if err := waitSOCKS(cl, 90*time.Second); err != nil {
+		stopClient()
+		b, _ := os.ReadFile(log)
+		return fmt.Errorf("%w; the client says:\n%s", err, tail(b, 40))
+	}
+	connected := time.Since(began)
+	since := time.Now()
+	if o.openAt > 0 {
+		time.AfterFunc(o.openAt, func() { l.open.Store(true) })
+	}
+	u := &user{cl: cl, began: since}
+	ctx, cancel := context.WithTimeout(context.Background(), o.lasts)
+	defer cancel()
+	var slept string
+	if o.sleep != "" {
+		at, long := span(o.sleep, "/")
+		time.AfterFunc(at, func() {
+			before := u.count()
+			c.Process.Signal(syscall.SIGSTOP)
+			time.Sleep(long)
+			c.Process.Signal(syscall.SIGCONT)
+			woke := time.Now()
+			slept = u.afterSleep(before, woke)
+		})
+	}
+	u.live(ctx, o.idle)
+	b, _ := os.ReadFile(log)
+	stopClient()
+	if o.verbose {
+		fmt.Println(string(b))
+	}
+	report(o, u, l, b, connected, since, slept)
+	return nil
+}
+
+func tail(b []byte, n int) string {
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	return strings.Join(lines[max(0, len(lines)-n):], "\n")
+}
+
+// startServer starts the server with one way, and returns its user's link.
+func startServer(o *options, sv *space) (string, error) {
+	dir := filepath.Join(o.work, "server")
+	os.MkdirAll(dir, 0o700)
+	in := map[string]any{"type": "quic", "listen": ":443", "address": serverAddr, "name": "lab.test"}
+	if o.ports != "" {
+		in["ports"] = o.ports
+	}
+	if o.way == "quic" {
+		in["obfs"] = "the lab's own password"
+	}
+	switch o.first {
+	case "stun", "dns":
+		in["forms"] = []string{o.first}
+	}
+	file := map[string]any{"address": serverAddr, "key_file": filepath.Join(dir, "server.key"), "state": filepath.Join(dir, "state.json"),
+		"isp_list": "off", "exit": map[string]any{"allow_private": true}, "inbounds": []any{in}, "users": []any{}}
+	b, _ := json.MarshalIndent(file, "", " ")
+	config := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(config, b, 0o600); err != nil {
+		return "", err
+	}
+	out := filepath.Join(o.work, "add.log")
+	key, err := sv.start(filepath.Join(o.work, "key.log"), nil, o.server, "keygen", "-key", filepath.Join(dir, "server.key"))
+	if err != nil {
+		return "", err
+	}
+	if err := key.Wait(); err != nil {
+		b, _ := os.ReadFile(filepath.Join(o.work, "key.log"))
+		return "", fmt.Errorf("the server's key: %w: %s", err, b)
+	}
+	add, err := sv.start(out, nil, o.server, "user", "add", "lab", "-config", config)
+	if err != nil {
+		return "", err
+	}
+	if err := add.Wait(); err != nil {
+		b, _ := os.ReadFile(out)
+		return "", fmt.Errorf("adding the user: %w: %s", err, b)
+	}
+	said, _ := os.ReadFile(out)
+	link := regexp.MustCompile(`novra://\S+`).FindString(string(said))
+	if link == "" {
+		return "", fmt.Errorf("no link: %s", said)
+	}
+	if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, "run", "-config", config); err != nil {
+		return "", err
+	}
+	time.Sleep(700 * time.Millisecond)
+	return link, nil
+}
+
+// site is what the user talks to, beyond the server: an echo and a page.
+func site() error {
+	echo, err := net.Listen("tcp4", siteAddr+":7")
+	if err != nil {
+		return err
+	}
+	web, err := net.Listen("tcp4", siteAddr+":80")
+	if err != nil {
+		return err
+	}
+	answer := func(l net.Listener) {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}
+	go answer(echo)
+	for _, a := range probed {
+		l, err := net.Listen("tcp4", a+":443")
+		if err != nil {
+			return err
+		}
+		go answer(l)
+	}
+	go http.Serve(web, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var n int
+		fmt.Sscanf(r.URL.Path, "/%d", &n)
+		w.Header().Set("Content-Length", fmt.Sprint(n))
+		b := make([]byte, 16<<10)
+		for i := range b {
+			b[i] = byte(i * 7)
+		}
+		for n > 0 {
+			k, err := w.Write(b[:min(n, len(b))])
+			if err != nil {
+				return
+			}
+			n -= k
+		}
+	}))
+	return nil
+}
+
+// dial connects to the site through the client's SOCKS5.
+func dial(cl *space, port uint16, within time.Duration) (net.Conn, error) {
+	var c net.Conn
+	err := cl.in(func() (err error) {
+		c, err = net.DialTimeout("tcp4", "127.0.0.1:1080", time.Second)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.SetDeadline(time.Now().Add(within))
+	a := netip.MustParseAddr(siteAddr).As4()
+	req := append([]byte{5, 1, 0, 5, 1, 0, 1}, a[:]...)
+	req = binary.BigEndian.AppendUint16(req, port)
+	if _, err := c.Write(req); err != nil {
+		c.Close()
+		return nil, err
+	}
+	var res [12]byte
+	if _, err := io.ReadFull(c, res[:]); err != nil {
+		c.Close()
+		return nil, err
+	}
+	if res[3] != 0 {
+		c.Close()
+		return nil, fmt.Errorf("SOCKS5 says %d", res[3])
+	}
+	return c, nil
+}
+
+func waitSOCKS(cl *space, within time.Duration) error {
+	for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		c, err := dial(cl, 7, 10*time.Second)
+		if err != nil {
+			continue
+		}
+		c.Write([]byte{1})
+		_, err = io.ReadFull(c, make([]byte, 1))
+		c.Close()
+		if err == nil {
+			return nil
+		}
+	}
+	return errors.New("not connected in time")
+}
+
+// user is someone who chats, and opens a page again and again.
+type user struct {
+	cl    *space
+	began time.Time
+
+	mu    sync.Mutex
+	sent  []time.Time
+	took  map[int]time.Duration // the messages answered
+	pages []time.Duration       // how long each took; 0, not whole in time
+	bytes atomic.Int64
+}
+
+const (
+	messageEvery = 500 * time.Millisecond
+	inTime       = 3 * time.Second
+	pageWithin   = 60 * time.Second
+)
+
+// sizes are the page's pieces, 211 KB together.
+var sizes = []int{42000, 31000, 24000, 20000, 17000, 14000, 12000, 11000, 9000, 8000, 7000, 6000, 5000, 3000, 2000}
+
+func (u *user) live(ctx context.Context, idle bool) {
+	u.took = map[int]time.Duration{}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); u.chat(ctx, idle) }()
+	if !idle {
+		wg.Add(1)
+		go func() { defer wg.Done(); u.browse(ctx) }()
+	}
+	wg.Wait()
+}
+
+// chat sends a message every half second over one connection, opened again
+// where it ended.
+func (u *user) chat(ctx context.Context, idle bool) {
+	type one struct {
+		c net.Conn
+	}
+	var conn atomic.Pointer[one]
+	open := func() {
+		c, err := dial(u.cl, 7, inTime)
+		if err != nil {
+			return
+		}
+		c.SetDeadline(time.Time{})
+		o := &one{c}
+		conn.Store(o)
+		go func() {
+			r := bufio.NewReader(c)
+			for {
+				var b [64]byte
+				if _, err := io.ReadFull(r, b[:]); err != nil {
+					conn.CompareAndSwap(o, nil)
+					c.Close()
+					return
+				}
+				i := int(binary.BigEndian.Uint64(b[:]))
+				u.mu.Lock()
+				u.took[i] = time.Since(u.sent[i])
+				u.mu.Unlock()
+			}
+		}()
+	}
+	open()
+	var opening atomic.Bool
+	tick := time.NewTicker(messageEvery)
+	defer tick.Stop()
+	end, _ := ctx.Deadline()
+	for {
+		select {
+		case <-ctx.Done():
+			time.Sleep(inTime)
+			if o := conn.Load(); o != nil {
+				o.c.Close()
+			}
+			return
+		case <-tick.C:
+		}
+		if idle && time.Until(end) > 10*time.Second {
+			continue
+		}
+		u.mu.Lock()
+		i := len(u.sent)
+		u.sent = append(u.sent, time.Now())
+		// A message without an answer for ten seconds: the connection is
+		// opened again, as an application does.
+		stuck := false
+		for j := i - 1; j >= 0 && !stuck; j-- {
+			if _, ok := u.took[j]; ok {
+				break
+			}
+			stuck = time.Since(u.sent[j]) > 10*time.Second
+		}
+		u.mu.Unlock()
+		o := conn.Load()
+		if o == nil || stuck {
+			if !opening.Swap(true) {
+				go func() {
+					if o != nil {
+						conn.CompareAndSwap(o, nil)
+						o.c.Close()
+					}
+					open()
+					opening.Store(false)
+				}()
+			}
+			continue
+		}
+		var b [64]byte
+		binary.BigEndian.PutUint64(b[:], uint64(i))
+		o.c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+		o.c.Write(b[:])
+	}
+}
+
+func (u *user) browse(ctx context.Context) {
+	for ctx.Err() == nil {
+		began := time.Now()
+		ok := u.page(ctx)
+		if ctx.Err() != nil && !ok {
+			return
+		}
+		u.mu.Lock()
+		if ok {
+			u.pages = append(u.pages, time.Since(began))
+		} else {
+			u.pages = append(u.pages, 0)
+		}
+		u.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// page opens the page: its first piece, then the others six at a time.
+func (u *user) page(ctx context.Context) bool {
+	end := time.Now().Add(pageWithin)
+	piece := func(n int) bool {
+		for ctx.Err() == nil && time.Now().Before(end) {
+			c, err := dial(u.cl, 80, 10*time.Second)
+			if err != nil {
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			c.SetDeadline(end)
+			stop := context.AfterFunc(ctx, func() { c.Close() })
+			fmt.Fprintf(c, "GET /%d HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n", n)
+			res, err := http.ReadResponse(bufio.NewReader(c), nil)
+			var got int64
+			if err == nil {
+				got, err = io.Copy(io.Discard, res.Body)
+			}
+			stop()
+			c.Close()
+			u.bytes.Add(got)
+			if err == nil && got == int64(n) {
+				return true
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		return false
+	}
+	if !piece(sizes[0]) {
+		return false
+	}
+	rest := make(chan int, len(sizes))
+	for _, n := range sizes[1:] {
+		rest <- n
+	}
+	close(rest)
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := range rest {
+				if !piece(n) {
+					failed.Store(true)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return !failed.Load()
+}
+
+func (u *user) count() int { u.mu.Lock(); defer u.mu.Unlock(); return len(u.sent) }
+
+// afterSleep waits for the first message answered of those sent after the
+// machine woke, and says how long that was.
+func (u *user) afterSleep(before int, woke time.Time) string {
+	for time.Since(woke) < 60*time.Second {
+		u.mu.Lock()
+		for i := before; i < len(u.sent); i++ {
+			if d, ok := u.took[i]; ok && u.sent[i].After(woke) {
+				s := fmt.Sprintf("answered again %.1f s after it woke", u.sent[i].Add(d).Sub(woke).Seconds())
+				u.mu.Unlock()
+				return s
+			}
+		}
+		u.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	return "no answer within a minute after it woke"
+}
+
+func report(o *options, u *user, l *line, log []byte, connected time.Duration, since time.Time, slept string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	ok := 0
+	var took []time.Duration
+	for i := range u.sent {
+		if d, answered := u.took[i]; answered && d <= inTime {
+			ok++
+			took = append(took, d)
+		}
+	}
+	slices.Sort(took)
+	var pages []time.Duration
+	unfinished := 0
+	for _, p := range u.pages {
+		if p == 0 {
+			unfinished++
+		} else {
+			pages = append(pages, p)
+		}
+	}
+	slices.Sort(pages)
+	mid := func(d []time.Duration, q float64) float64 {
+		if len(d) == 0 {
+			return -1
+		}
+		return d[int(q*float64(len(d)-1))].Seconds()
+	}
+	share := 0.0
+	if len(u.sent) > 0 {
+		share = 100 * float64(ok) / float64(len(u.sent))
+	}
+	fmt.Printf("%-34s messages %5.1f %% (mid %.2f s, 95 %% %.2f s)  pages %d, %d not whole, mid %.2f s, 90 %% %.2f s  %4.0f KB/s  connected in %.1f s  up %d KB, down %d KB\n",
+		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
+	told := o.rule.told(since.Add(-time.Hour))
+	if slept != "" {
+		told += "; " + slept
+	}
+	learned := map[string]int{}
+	for _, line := range strings.Split(string(log), "\n") {
+		for _, w := range []string{"stops each of the server's ports", "ports no more", "when the server's ports are left has changed", "nothing came on the server's port", "begins as a call"} {
+			if strings.Contains(line, w) {
+				learned[w]++
+			}
+		}
+	}
+	fmt.Printf("%-34s filter: %s; log: %v\n", "", told, learned)
+}
