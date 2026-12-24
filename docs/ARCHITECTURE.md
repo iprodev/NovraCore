@@ -1309,9 +1309,12 @@ bytes:
   ALPN `h3` and the server's own certificate, pinned in the link as for
   `tls`; the session runs in the connection's first stream. The server can
   listen on a range of ports as well (`ports`, at most 1000), read as one:
-  the client sends from one socket to one port at a time and moves to
-  another at random every 30 seconds, so a port blocked or slowed is soon
-  left, and the server answers from the port each packet came to. Where the
+  the client sends to one port at a time and moves on every 30 seconds, in an
+  order drawn for the connection, each port once and then, from another
+  socket, again in another order, so a port blocked or slowed is soon left,
+  and the server answers from the port each packet came to. Where the network
+  stops each port after so many packets, each is left before ("A port left
+  before it is stopped", §9.3). Where the
   QUIC way is to look like nothing, `obfs` gives a password: every packet is
   a random nonce and the packet XORed with ChaCha20 under a key from it, so
   that no QUIC header or name is seen. A steady sending rate, as some tools
@@ -1357,7 +1360,9 @@ for none), a date their access ends (none for never), and can be turned off.
   choked one until something last came on it), and the `packets` and `kb`
   that went and came on that connection, `[up, down]`, as the system counts
   them (Linux, Android, macOS and iOS, for TCP; the engine itself, for
-  QUIC); from
+  QUIC); from 0.82, of a QUIC way, how often it went on over another of the
+  server's ports (`moves`), how many of those the network had stopped
+  (`stops`) and after how many packets each (`stops_at`); from
   0.66, the steps each got through and when, in milliseconds from its
   start (`phases`: `name` looked up, TCP `connect`ed, the first byte of an
   `answer` to the hello over TLS (from 0.78), the `handshake` of
@@ -2462,6 +2467,83 @@ connection that stopped is not to be waited for.
 - *What the user is told.* While nothing comes through though something is
   due, for 3 s, the status says `stalled`: the app and its notification do
   not say that it is connected then.
+
+**A port left before it is stopped** (implemented, core v0.82.0). A network
+that stops each connection after its first packets counts them, it seems, by
+connection: one of the client's sockets and one of the server's ports. A QUIC
+connection is not tied to either. So a way over QUIC goes on over another of
+the server's ports first, with all that is under way on it, before another
+connection is made; and where a port was stopped, the next are left before
+they are. Only the client does so; the server, and what the packets look like,
+are as they were.
+
+- *A silent port.* An answer is due, the ping sent for it is not answered, and
+  no packet at all has come on the port since the ping went, for 0.7 s or four
+  round trips: the way goes on to the next port and asks there at once, three
+  times in a row at the most and for no more than 5 s in all
+  (`portsInARow`, `internal/session/durable.go`). Only where those are silent
+  too does what is said above begin. A way over QUIC is pinged half a second
+  after the session's bytes went on it, not 0.8 s. Packets that do come on the
+  port, though the answer does not, as behind one that was lost, are not
+  silence: the way keeps the port, and is not taken for choked before the 5 s
+  are over either. (Two round trips in place of four did no better on a line
+  that loses much.)
+- *What is learned* (`udpway.Limits`). Where the next port answers, the one
+  before was stopped; where it does not either, the line may be stalling, and
+  where something comes late on the one before, it was slow: nothing is learned
+  of those. L is how many packets, both ways together, the stopped port had let
+  through when the last came; the least of an hour counts. From then on ports
+  are left after a third of it, five packets at the least and 64 at the most.
+  Fewer than eight, or a third or less of what another port let through within
+  a minute, is a packet lost and nothing more; and 400 or more tells of no
+  count. A port stopped after a second or more has the next used for half as
+  long at the most, from 1 to 30 s, for a network that counts seconds.
+- *Off again by itself.* After 64 ports left and none stopped they are left
+  after twice as many, though for an hour after the last was stopped not after
+  more than half of L; after eight where a single port was ever stopped, which
+  may be chance; and at once where a connection leaves more than twenty in a
+  second, as a network that lets so much through counts nothing. Above 256
+  nothing is counted any more, and ports are left every 30 s as before. On a
+  network where no port was stopped nothing is ever counted.
+- *Known to all.* All the QUIC ways on a network have what is learned together,
+  for a day (`internal/engine/ports.go`), and it is kept between runs: a way
+  that learned for itself would be stopped once more after every new
+  connection.
+- *Ports and sockets.* Once all the ports have had their turn another socket is
+  opened, for a filter a connection it has not seen; what is under way to the
+  one before is still read for 3 s. With one port each move is to another
+  socket, which takes the server's QUIC a round trip to follow. What goes first
+  on a port (`first`) counts as any packet does.
+- *Told.* A report says of a QUIC way how often it went on over another port,
+  how many of those it left the network had stopped, and after how many packets
+  each (`moves`, `stops`, `stops_at`).
+
+Measured with the real programs over a line made for it (140 ms there and back,
+0.2 % lost, 12 Mbit/s down and 3 up; a message every half second and a page of
+211 KB in 15 pieces again and again, for 100 s, nothing learned before): the
+share of messages answered within 3 s, and how long a page takes.
+
+| Each connection stopped after | v0.81.0 | v0.82.0 |
+|---|---|---|
+| 40 to 56 packets | 16 to 32 %, 31 to 34 s | 100 %, 1.6 to 1.7 s |
+| 26 to 36 | 3 %, 75 s | 100 %, 1.9 to 2.4 s |
+| 16 to 24 | none | 96 to 100 %, 2.7 to 3.2 s |
+| 110 to 130 | 64 %, 13 s | 100 %, 1.2 to 1.3 s |
+| 40 to 56, 250 ms and 3 % lost | seldom connects | 85 to 96 %, 91 on average; 4.4 to 5.7 s |
+| 1.6 to 2.6 s | 95 %, 4.1 s | 100 %, 1.3 s |
+| nothing stopped | 100 %, 1.2 s | 100 %, 1.1 to 1.3 s |
+
+(The lossy line does 88 to 95 % with nothing stopped.) A line that stands still
+for 4 s of every 30, and one of 60 Mbit/s, do as before, and nothing is learned
+on them.
+
+**A session that stood still with its ways answering** (mended, core v0.82.0).
+Of two ways passed over one after the other, one could be left the one to carry
+the session's bytes while the other alone answered: neither carried any, until
+the first was pinged again, for up to half a minute; the server's end, which
+pings seldom, most of all. Seen after a line stood still, a connection having
+been made in the place of another. Now the bytes go on the best way that answers
+whenever the one they go on is passed over (`durable.relieve`).
 
 **Scrambled TCP** (implemented, core v0.79.0; experimental). The
 `scrambled` way (`internal/scramble`, `session.ScrambledName`) is there to

@@ -86,7 +86,7 @@ func dnsQuery() []byte {
 
 // Greeting is pc sending the packets kind sends first before its first
 // packet to each address: a socket to one port greets once. Hopper greets
-// each port it moves to itself (Greet).
+// each port it moves to itself.
 func Greeting(pc net.PacketConn, kind string) net.PacketConn {
 	if kind == "" {
 		return pc

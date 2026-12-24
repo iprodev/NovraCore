@@ -11,6 +11,7 @@ package wire
 import (
 	"context"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,11 +22,27 @@ import (
 type Count struct {
 	PacketsUp, PacketsDown int
 	BytesUp, BytesDown     uint64
+	// Ports is how a way that can go on over another of its server's ports
+	// did so; nil for one that never did.
+	Ports *Ports
 }
 
 func (c Count) and(d Count) Count {
-	return Count{c.PacketsUp + d.PacketsUp, c.PacketsDown + d.PacketsDown, c.BytesUp + d.BytesUp, c.BytesDown + d.BytesDown}
+	c.PacketsUp, c.PacketsDown = c.PacketsUp+d.PacketsUp, c.PacketsDown+d.PacketsDown
+	c.BytesUp, c.BytesDown = c.BytesUp+d.BytesUp, c.BytesDown+d.BytesDown
+	return c
 }
+
+// Ports is how often a way went on over another of its server's ports, how
+// many of those it left the network had stopped, and after how many packets,
+// both ways together, each of the last stopsKept of these.
+type Ports struct {
+	Moves, Stops int
+	After        []int
+}
+
+// stopsKept is how many of the ports stopped a Meter keeps the packets of.
+const stopsKept = 16
 
 // Meter counts the packets of the connections noted in it.
 type Meter struct {
@@ -33,8 +50,33 @@ type Meter struct {
 	up, down, upBytes, downBytes atomic.Int64
 	datagram                     atomic.Bool
 
-	mu  sync.Mutex
-	tcp []syscall.RawConn
+	mu    sync.Mutex
+	tcp   []syscall.RawConn
+	ports Ports
+}
+
+// Moved notes that the way goes on over another of its server's ports.
+func (m *Meter) Moved() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ports.Moves++
+}
+
+// Stopped notes that the network had stopped a port after so many packets.
+func (m *Meter) Stopped(packets int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ports.Stops++
+	m.ports.After = append(m.ports.After, packets)
+	if over := len(m.ports.After) - stopsKept; over > 0 {
+		m.ports.After = m.ports.After[over:]
+	}
 }
 
 type key struct{}
@@ -119,10 +161,13 @@ func (m *Meter) Count() (c Count, ok bool) {
 		return Count{}, false
 	}
 	if ok = m.datagram.Load(); ok {
-		c = Count{int(m.up.Load()), int(m.down.Load()), uint64(m.upBytes.Load()), uint64(m.downBytes.Load())}
+		c = Count{PacketsUp: int(m.up.Load()), PacketsDown: int(m.down.Load()), BytesUp: uint64(m.upBytes.Load()), BytesDown: uint64(m.downBytes.Load())}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ports.Moves > 0 {
+		c.Ports = &Ports{m.ports.Moves, m.ports.Stops, slices.Clone(m.ports.After)}
+	}
 	for _, raw := range m.tcp {
 		if one, has := connection(raw); has {
 			c, ok = c.and(one), true

@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package udpway
+
+import (
+	"errors"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/iprodev/novracore/internal/deadline"
+	"github.com/iprodev/novracore/internal/wire"
+)
+
+// Hopper is the client's end of the server's ports: it sends to one of them
+// at a time, going on to the next every so often, before the network stops
+// the one it is on where it was learned after how much that is (Limits), and
+// when it is told that nothing comes on it any more (Stopped); and takes what
+// comes from any of them as from the server. The ports come in an order drawn
+// for the connection, each once; after them all another socket is opened, to
+// a filter connections that were not seen before, and they come again in
+// another order. With one port each move is to another socket.
+type Hopper struct {
+	ip     netip.Addr
+	ports  []uint16
+	every  time.Duration // 0: a port is not left by time
+	open   func() (*net.UDPConn, error)
+	limits *Limits
+	meter  *wire.Meter
+	peer   *net.UDPAddr
+	// first is what is sent to each port before the first packet to it
+	// (FirstPackets).
+	first string
+
+	// on is where packets go now.
+	on atomic.Pointer[flow]
+
+	mu    sync.Mutex
+	order []uint16 // the ports of this round not yet used
+	// moves are when the last ports were left, for how fast they are.
+	moves [movesASecond + 1]time.Time
+	moved int
+	// silent is the port that was said to be stopped last, while it is not
+	// known whether the next answers. said counts how often one was, and
+	// inARow, those with nothing on any port gone on to since the first.
+	silent *silent
+	said   int
+	inARow atomic.Int32
+	socks  []*socket
+	closed bool
+	// What the sockets were asked to buffer.
+	readBuffer, writeBuffer int
+
+	// One socket is read by ReadFrom itself; once there are several (many)
+	// each is read by a goroutine of its own, the first too (readFirst), and
+	// what they get comes through in.
+	many      atomic.Bool
+	only      *socket
+	readFirst sync.Once
+	in        chan []byte
+	done      chan struct{}
+	deadline  *deadline.Deadline
+}
+
+// oldKept is how long a socket that was left is still read, for what was
+// under way.
+const oldKept = 3 * time.Second
+
+// HopperConfig is what a Hopper goes by.
+type HopperConfig struct {
+	// Addr is the server's, Ports its ports.
+	Addr  netip.Addr
+	Ports []uint16
+	// Every is how often to go on to another port; 0, never by time alone.
+	Every time.Duration
+	// Open opens a socket. Where it is connected, it is to the server's one
+	// port.
+	Open func() (*net.UDPConn, error)
+	// First is what is sent to each port before the first packet to it, a
+	// port being a flow of its own to a filter (FirstPackets).
+	First string
+	// Limits is what was learned on the network; nil, nothing.
+	Limits *Limits
+	// Meter, if not nil, is told of the ports left and stopped.
+	Meter *wire.Meter
+}
+
+// socket is one of the client's, and the flows from it.
+type socket struct {
+	conn      *net.UDPConn
+	connected bool
+	flows     map[uint16]*flow // under Hopper.mu
+}
+
+// flow is what goes between one of the client's sockets and one of the
+// server's ports: a connection, to the network.
+type flow struct {
+	sock *socket
+	port uint16
+	said int // Hopper.said, when it was gone on to
+	// up and down count its packets. passedUp is what up was when the last
+	// packet came, at heard; began, when the first went.
+	up, down, passedUp atomic.Int64
+	began, heard       atomic.Int64
+}
+
+// passed is how many packets, both ways together, the network let through as
+// far as is known: until the last that came.
+func (f *flow) passed() int { return int(f.passedUp.Load() + f.down.Load()) }
+
+// last is when a packet last came on f, or went first.
+func (f *flow) last() time.Time { return time.Unix(0, max(f.heard.Load(), f.began.Load())) }
+
+// silent is a port on which nothing came any more, though an answer was due.
+type silent struct {
+	f       *flow
+	next    *flow // the port gone on to
+	packets int
+	lived   time.Duration
+}
+
+// NewHopper opens the first socket.
+func NewHopper(c HopperConfig) (*Hopper, error) {
+	if len(c.Ports) == 0 {
+		return nil, errors.New("udpway: no ports to hop over")
+	}
+	ip := c.Addr.Unmap()
+	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First,
+		peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, c.Ports[0])),
+		in:   make(chan []byte, 512), done: make(chan struct{}), deadline: deadline.New()}
+	s, err := h.socket()
+	if err != nil {
+		return nil, err
+	}
+	h.only, h.socks = s, []*socket{s}
+	h.shuffle()
+	h.on.Store(h.flowTo(s, h.take()))
+	return h, nil
+}
+
+func (h *Hopper) socket() (*socket, error) {
+	conn, err := h.open()
+	if err != nil {
+		return nil, err
+	}
+	if h.readBuffer > 0 {
+		conn.SetReadBuffer(h.readBuffer)
+	}
+	if h.writeBuffer > 0 {
+		conn.SetWriteBuffer(h.writeBuffer)
+	}
+	return &socket{conn: conn, connected: conn.RemoteAddr() != nil, flows: map[uint16]*flow{}}, nil
+}
+
+// shuffle draws the order the ports come in.
+func (h *Hopper) shuffle() {
+	h.order = slices.Clone(h.ports)
+	rand.Shuffle(len(h.order), func(i, j int) { h.order[i], h.order[j] = h.order[j], h.order[i] })
+}
+
+func (h *Hopper) take() uint16 {
+	port := h.order[0]
+	h.order = h.order[1:]
+	return port
+}
+
+func (h *Hopper) flowTo(s *socket, port uint16) *flow {
+	f := &flow{sock: s, port: port, said: h.said}
+	s.flows[port] = f
+	return f
+}
+
+// moveLocked goes on to the next port of the round, or, after the last, to
+// the first of another over another socket. Under h.mu.
+func (h *Hopper) moveLocked() *flow {
+	s := h.on.Load().sock
+	if len(h.order) == 0 {
+		h.shuffle()
+		if fresh, err := h.socket(); err == nil {
+			h.replaceLocked(s, fresh)
+			s = fresh
+		}
+	}
+	f := h.flowTo(s, h.take())
+	h.on.Store(f)
+	h.meter.Moved()
+	return f
+}
+
+// replaceLocked has fresh be read too, and old no more after oldKept. Under
+// h.mu.
+func (h *Hopper) replaceLocked(old, fresh *socket) {
+	h.socks = append(h.socks, fresh)
+	if !h.many.Swap(true) {
+		// Whoever reads the first is woken, to read them all.
+		h.only.conn.SetReadDeadline(time.Now())
+	}
+	go h.read(fresh)
+	time.AfterFunc(oldKept, func() {
+		h.mu.Lock()
+		h.socks = slices.DeleteFunc(h.socks, func(s *socket) bool { return s == old })
+		h.mu.Unlock()
+		old.conn.Close()
+	})
+}
+
+// due reports whether f is to be left before the next packet.
+func (h *Hopper) due(f *flow, now time.Time) bool {
+	began := f.began.Load()
+	if began == 0 {
+		return false
+	}
+	after, within := h.limits.now()
+	if after > 0 && int(f.up.Load()+f.down.Load()) >= after {
+		return true
+	}
+	if within == 0 || h.every > 0 && h.every < within {
+		within = h.every
+	}
+	return within > 0 && now.UnixNano()-began >= int64(within)
+}
+
+func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
+	now := time.Now()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return 0, net.ErrClosed // and no other socket opened
+	}
+	f := h.on.Load()
+	if h.due(f, now) {
+		f = h.moveLocked()
+		h.moves[h.moved%len(h.moves)] = now
+		h.moved++
+		fast := h.moved >= len(h.moves) && now.Sub(h.moves[h.moved%len(h.moves)]) < time.Second
+		if fast {
+			h.moved = 0
+		}
+		h.limits.left(now, fast)
+	}
+	var first [][]byte
+	if f.began.Load() == 0 {
+		f.began.Store(now.UnixNano())
+		h.limits.began(f, now)
+		first = FirstPackets(h.first)
+		f.up.Add(int64(len(first)))
+	}
+	f.up.Add(1)
+	h.mu.Unlock()
+	for _, b := range first {
+		h.send(f, b)
+	}
+	return h.send(f, p)
+}
+
+func (h *Hopper) send(f *flow, p []byte) (int, error) {
+	if f.sock.connected {
+		return f.sock.conn.Write(p)
+	}
+	return f.sock.conn.WriteToUDPAddrPort(p, netip.AddrPortFrom(h.ip, f.port))
+}
+
+// Quiet is since when nothing has come on the port packets go to now: since
+// one last came, or since the first went; now where none has.
+func (h *Hopper) Quiet() time.Time {
+	f := h.on.Load()
+	if f.began.Load() == 0 {
+		return time.Now()
+	}
+	return f.last()
+}
+
+// InARow is how often Stopped was called with nothing having come since on any
+// port gone on to.
+func (h *Hopper) InARow() int { return int(h.inARow.Load()) }
+
+// Stopped has the next packet go to another port: nothing comes on this one
+// any more, though an answer is due. Whether the network stopped it is known
+// once the next answers: where that is silent too the line may be stalling,
+// and nothing is learned; nor where something comes on this one after all.
+func (h *Hopper) Stopped() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	h.said++
+	h.inARow.Add(1)
+	f := h.on.Load()
+	h.silent = nil
+	if heard := f.heard.Load(); heard > 0 {
+		h.silent = &silent{f: f, packets: f.passed(), lived: time.Duration(heard - f.began.Load())}
+	}
+	next := h.moveLocked()
+	if h.silent != nil {
+		h.silent.next = next
+	}
+}
+
+// came notes a packet that came to s from the server's port; false for one
+// that did not come from the server.
+func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
+	if from.Addr().Unmap() != h.ip {
+		return false
+	}
+	f, now := h.on.Load(), time.Now()
+	if f.sock != s || f.port != from.Port() {
+		h.mu.Lock()
+		f = s.flows[from.Port()]
+		h.mu.Unlock()
+		if f == nil {
+			return false
+		}
+	}
+	f.down.Add(1)
+	f.passedUp.Store(f.up.Load())
+	if f.heard.Swap(now.UnixNano()) == 0 || f != h.on.Load() {
+		h.answers(f, now)
+	}
+	return true
+}
+
+// answers takes that a packet came on f: whether the port that was silent was
+// stopped is known then.
+func (h *Hopper) answers(f *flow, now time.Time) {
+	h.mu.Lock()
+	if f.said == h.said {
+		h.inARow.Store(0)
+	}
+	s := h.silent
+	if s == nil || f != s.f && f != s.next {
+		h.mu.Unlock()
+		return
+	}
+	h.silent = nil
+	h.mu.Unlock()
+	if f == s.next && h.limits.stopped(s.f, s.packets, s.lived, now) {
+		h.meter.Stopped(s.packets)
+	}
+}
+
+func (h *Hopper) ReadFrom(p []byte) (int, net.Addr, error) {
+	for !h.many.Load() {
+		n, from, err := h.only.conn.ReadFromUDPAddrPort(p)
+		switch {
+		case err == nil:
+			if h.came(h.only, from) {
+				return n, h.peer, nil
+			}
+		case !h.many.Load():
+			return 0, h.peer, err
+		}
+	}
+	h.readFirst.Do(func() {
+		h.only.conn.SetReadDeadline(time.Time{})
+		go h.read(h.only)
+	})
+	select {
+	case <-h.deadline.Done():
+		return 0, h.peer, os.ErrDeadlineExceeded
+	case b := <-h.in:
+		n := copy(p, b)
+		packets.Put(&b)
+		return n, h.peer, nil
+	case <-h.done:
+		return 0, h.peer, net.ErrClosed
+	}
+}
+
+// packets are buffers for what is read of several sockets.
+var packets = sync.Pool{New: func() any { b := make([]byte, 2048); return &b }}
+
+// read reads s until it is closed.
+func (h *Hopper) read(s *socket) {
+	for {
+		b := (*packets.Get().(*[]byte))[:2048]
+		n, from, err := s.conn.ReadFromUDPAddrPort(b)
+		switch {
+		case errors.Is(err, net.ErrClosed):
+			return
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			// What woke whoever read it alone.
+			s.conn.SetReadDeadline(time.Time{})
+			continue
+		case err != nil:
+			// A packet that did not arrive, as the system was told.
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if !h.came(s, from) {
+			continue
+		}
+		select {
+		case h.in <- b[:n]:
+		case <-h.done:
+			return
+		}
+	}
+}
+
+func (h *Hopper) Close() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	close(h.done)
+	for _, s := range h.socks {
+		s.conn.Close()
+	}
+	return nil
+}
+
+func (h *Hopper) LocalAddr() net.Addr           { return h.on.Load().sock.conn.LocalAddr() }
+func (h *Hopper) SetDeadline(t time.Time) error { return h.SetReadDeadline(t) }
+
+// SetWriteDeadline does nothing: a datagram is sent or lost at once.
+func (h *Hopper) SetWriteDeadline(time.Time) error { return nil }
+
+func (h *Hopper) SetReadDeadline(t time.Time) error {
+	h.deadline.Set(t)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.many.Load() {
+		return nil
+	}
+	return h.only.conn.SetReadDeadline(t)
+}
+
+func (h *Hopper) SetReadBuffer(n int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.readBuffer = n
+	return h.on.Load().sock.conn.SetReadBuffer(n)
+}
+
+func (h *Hopper) SetWriteBuffer(n int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.writeBuffer = n
+	return h.on.Load().sock.conn.SetWriteBuffer(n)
+}
+
+// Peer is the address every packet is reported to come from.
+func (h *Hopper) Peer() net.Addr { return h.peer }
+
+// Port returns the port packets are sent to now.
+func (h *Hopper) Port() uint16 { return h.on.Load().port }

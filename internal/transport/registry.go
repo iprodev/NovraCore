@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/wire"
 )
 
@@ -58,6 +59,11 @@ type Env struct {
 	// that held HeldAfter: for the engine to tell ways that hold from
 	// those a network lets be made and then stops.
 	Ways func(WayNews)
+	// PortLimits, if set, is what was learned, on the network the device is
+	// on, of how many packets one of a server's ports lets through before
+	// the network stops it: a way that can go on over another leaves each
+	// before.
+	PortLimits func() *udpway.Limits
 	// Trial lets one connection made on trial through at a time, of all the
 	// stages' that carry the session, and the engine's own.
 	Trial *Gate

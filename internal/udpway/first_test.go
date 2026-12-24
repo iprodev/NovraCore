@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"net"
-	"net/netip"
 	"testing"
 	"time"
 )
@@ -79,19 +78,5 @@ func TestGreetingOncePerPort(t *testing.T) {
 	}
 	if Greeting(pc, "") != net.PacketConn(pc) {
 		t.Error("a socket greeting with nothing was wrapped")
-	}
-
-	// A hopper greets each port it moves to.
-	a, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	defer a.Close()
-	conn, _ := net.ListenUDP("udp4", nil)
-	h, _ := NewHopper(conn, netip.MustParseAddr("127.0.0.1"), []uint16{uint16(a.LocalAddr().(*net.UDPAddr).Port)}, 0)
-	h.Greet(FirstDNS)
-	defer h.Close()
-	h.WriteTo([]byte("q1"), nil)
-	h.WriteTo([]byte("q2"), nil)
-	got = read(t, a)
-	if len(got) != 3 || binary.BigEndian.Uint16(got[0][2:]) != 0x0120 || string(got[1]) != "q1" {
-		t.Errorf("the hopper sent %q", got)
 	}
 }

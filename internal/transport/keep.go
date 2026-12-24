@@ -122,6 +122,14 @@ type OwnWay struct {
 	Count wire.Count
 }
 
+// Mover is implemented by stages whose own way can go on over another of its
+// server's ports: Moving reports whether the way is silent, an answer being due
+// on it, and those ports are being tried one after another. Until they were, it
+// is not known whether the way is stopped.
+type Mover interface {
+	Moving() bool
+}
+
 // ProofSize is how many bytes a way must bring over its one connection to
 // be taken for one that carries: a network that stops a connection after
 // its first packets, ten or a few dozen, has stopped it by then.

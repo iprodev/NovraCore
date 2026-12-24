@@ -57,6 +57,9 @@ import (
 // beside it, and says in its hello that it comes in place of the one the
 // session was on; and it has a way it has just made filled by the server
 // (FILL), to see that more than the first packets come through (noise.Fill).
+// A way that can go on over another of its server's ports (QUIC's) does that
+// first, with all that is under way on it, before another connection is made
+// (portsInARow).
 const (
 	frameData    = 1 // 8 bytes: where in the session; then its bytes
 	frameAck     = 2 // 8 bytes read; 8 bytes received in order
@@ -174,6 +177,20 @@ var (
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 70 * time.Second, linger: 3 * time.Minute, pingJitter: 0.4,
 		firstPing: [2]time.Duration{time.Second, 4 * time.Second},
 	}
+)
+
+// A way that can go on over another of its server's ports (ports) leaves the
+// one it is on once a ping on it is not answered and no packet at all comes on
+// it for portSilent, or four round trips if longer, and asks again on the
+// next at once: portsInARow of them, one after another, and for no longer than
+// portsWithin in all. Only then is it taken for silent as any other way is,
+// and another connection made. It is pinged soonPingPorts, not soonPing, after
+// the session's bytes went on it.
+const (
+	portSilent    = 700 * time.Millisecond
+	portsInARow   = 3
+	portsWithin   = 5 * time.Second
+	soonPingPorts = 500 * time.Millisecond
 )
 
 // Why a durable connection or one of its ways ended.
@@ -376,6 +393,10 @@ type way struct {
 	onChoke        func(*way)
 	chokeSaid      bool
 	dataAt, owedAt time.Time
+	// ports is wayOptions'; movedAt, when it last went on over another for
+	// nothing having come on the one it was on.
+	ports   ports
+	movedAt time.Time
 	// last is a way over DNS: it answers soon, its queries being small,
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
@@ -402,6 +423,7 @@ type way struct {
 	minAt     time.Time
 	heard     time.Time
 	pingAt    time.Time // when the ping not yet answered went
+	askedAt   time.Time // when the first went of those not answered: pingAt, but for one asked again on another port
 	pingToken uint64
 	lastPing  time.Time
 	// spread is how much longer (or shorter) than the interval the next
@@ -710,6 +732,8 @@ type wayOptions struct {
 	instead bool
 	// meter counts the packets of the way's connections.
 	meter *wire.Meter
+	// ports, if set, is what goes on over another of the server's ports.
+	ports ports
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -741,7 +765,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, name: o.name, from: o.from, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, name: o.name, from: o.from, began: now, heard: now, progress: now}
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
@@ -792,6 +816,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		}
 		d.primary = w
 	}
+	d.relieve()
 	if d.lost != nil {
 		d.lost.Stop()
 		d.lost = nil
@@ -864,8 +889,21 @@ func (d *durable) passOver(w *way) {
 	d.kickCarriers()
 }
 
-// blockedLook is how often a way is looked at while a write to it waits.
-const blockedLook = 500 * time.Millisecond
+// relieve has the session's bytes go on the best way there is where the one
+// they go on is passed over while another answers: neither would carry them
+// otherwise, until the first answers again. Under mu.
+func (d *durable) relieve() {
+	if p := d.primary; p != nil && p.stalled && d.usableBesides(p) {
+		d.primary = d.best()
+	}
+}
+
+// blockedLook is how often a way is looked at while a write to it waits, and
+// blockedLookPorts one that can go on over another port.
+const (
+	blockedLook      = 500 * time.Millisecond
+	blockedLookPorts = 100 * time.Millisecond
+)
 
 // watchWrite watches w while a write to it waits, from now until the
 // function returned is called: its writer, which looks whether the way
@@ -873,7 +911,10 @@ const blockedLook = 500 * time.Millisecond
 // comes is passed over while another answers, and given up after
 // deadAfter, as one whose ping goes unanswered.
 func (d *durable) watchWrite(w *way) (stop func()) {
-	began := time.Now()
+	began, every := time.Now(), blockedLook
+	if w.ports != nil {
+		every = blockedLookPorts
+	}
 	var mu sync.Mutex
 	over := false
 	var t *time.Timer
@@ -888,10 +929,10 @@ func (d *durable) watchWrite(w *way) (stop func()) {
 			go d.loseCounted(w, errSilent, false)
 			return
 		}
-		t.Reset(blockedLook)
+		t.Reset(every)
 	}
 	mu.Lock()
-	t = time.AfterFunc(blockedLook, look)
+	t = time.AfterFunc(every, look)
 	mu.Unlock()
 	return func() {
 		mu.Lock()
@@ -923,11 +964,53 @@ func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
 			}
 		}
 	}
-	if w.onChoke != nil && !w.chokeSaid && now.Sub(since) >= d.chokeAfter(w) {
+	if d.portStopped(w, since, now) {
+		d.nextPort(w, now)
+	}
+	if w.onChoke != nil && !w.chokeSaid && now.Sub(since) >= d.chokeAfter(w) && !d.trying(w, since, now) {
 		w.chokeSaid = true
 		go w.onChoke(w)
 	}
 	return now.Sub(w.heard) >= d.cfg.deadAfter
+}
+
+// portQuiet is since when nothing has come on the port w is on, an answer
+// being due since asked: since then, since w went on to it, or since a packet
+// last came.
+func (w *way) portQuiet(asked time.Time) time.Time {
+	since := asked
+	if q := w.ports.Quiet(); q.After(since) {
+		since = q
+	}
+	return since
+}
+
+// portSilentAfter is how long nothing comes on a port before w leaves it.
+func (d *durable) portSilentAfter(w *way) time.Duration {
+	return max(portSilent, 4*w.ports.RTT())
+}
+
+// portStopped reports whether w is to go on over another of its server's
+// ports: an answer is due on it since asked, and nothing at all comes on the
+// one it is on. Under mu.
+func (d *durable) portStopped(w *way, asked, now time.Time) bool {
+	return w.ports != nil && !w.leaving && w.ports.InARow() < portsInARow && now.Sub(asked) < portsWithin &&
+		now.Sub(w.portQuiet(asked)) >= d.portSilentAfter(w)
+}
+
+// nextPort has w go on over another of its server's ports. Under mu.
+func (d *durable) nextPort(w *way, now time.Time) {
+	w.movedAt = now
+	w.ports.Stopped()
+	d.log.Debug("nothing comes on the server's port any more though an answer is due: the way goes on over another", w.said("in a row", w.ports.InARow())...)
+}
+
+// trying reports whether w, on which an answer is due since asked, may yet
+// answer: on the port it is on, where packets came lately, or on another of its
+// server's. It is not taken for silent meanwhile. Under mu.
+func (d *durable) trying(w *way, asked, now time.Time) bool {
+	return w.ports != nil && !w.leaving && !asked.IsZero() && now.Sub(asked) < portsWithin &&
+		(w.ports.InARow() < portsInARow || now.Sub(w.portQuiet(asked)) < d.portSilentAfter(w))
 }
 
 // dueSince is since when a word is due on w, the session's bytes having
@@ -946,11 +1029,14 @@ func (d *durable) dueSince(w *way) time.Time {
 // soonAfter is how long nothing comes on w, after bytes of the session's,
 // before it is pinged.
 func (d *durable) soonAfter(w *way) time.Duration {
-	soon := d.cfg.soonPing
+	soon, rtt := d.cfg.soonPing, w.rtt
+	if w.ports != nil {
+		soon, rtt = min(soon, soonPingPorts), w.ports.RTT()
+	}
 	if w.spread > 0 {
 		soon = time.Duration(float64(soon) * w.spread)
 	}
-	return max(soon, 2*w.rtt)
+	return max(soon, 2*rtt)
 }
 
 // chokeAfter is how long an answer is due on w before it is taken for
@@ -960,10 +1046,22 @@ func (d *durable) chokeAfter(w *way) time.Duration {
 }
 
 // choked reports whether w is to be said to be choked now: an answer is due
-// on it, for longer than one takes, and nothing has come since. Under mu.
+// on it, for longer than one takes, and nothing has come since; of one that
+// can go on over other ports, those tried in a row being silent too. Under mu.
 func (d *durable) choked(w *way, now time.Time) bool {
-	return w.onChoke != nil && d.cfg.chokeAfter > 0 && !w.chokeSaid && !w.leaving && !w.pingAt.IsZero() &&
-		now.Sub(w.owedSince()) >= d.chokeAfter(w)
+	if w.onChoke == nil || d.cfg.chokeAfter <= 0 || w.chokeSaid || w.leaving || w.pingAt.IsZero() || d.trying(w, w.silentSince(), now) {
+		return false
+	}
+	return w.movedAt.After(w.silentSince()) || now.Sub(w.owedSince()) >= d.chokeAfter(w)
+}
+
+// silentSince is since when w owes an answer to a ping and nothing has come:
+// since the first went that was not answered, or since a word last came.
+func (w *way) silentSince() time.Time {
+	if w.heard.After(w.askedAt) {
+		return w.heard
+	}
+	return w.askedAt
 }
 
 // owedSince is since when the answer under way is owed and nothing has come:
@@ -1178,7 +1276,7 @@ func (d *durable) slowBesides(w *way) bool {
 // arrived since the ping went and lately. Such a way, slow as it is,
 // carries more than DNS does. Under mu.
 func (d *durable) movesBesideDNS(w *way, now time.Time) bool {
-	if w.last || !w.arrived.After(w.pingAt) || now.Sub(w.arrived) >= d.stallAfter(w) {
+	if w.last || !w.arrived.After(w.askedAt) || now.Sub(w.arrived) >= d.stallAfter(w) {
 		return false
 	}
 	for _, o := range d.ways {
@@ -1449,7 +1547,7 @@ func (d *durable) readLoop(w *way) {
 				if w.minRTT == 0 || sample < w.minRTT || now.Sub(w.minAt) > minRTTWindow {
 					w.minRTT, w.minAt = sample, now
 				}
-				w.pingAt = time.Time{}
+				w.pingAt, w.askedAt = time.Time{}, time.Time{}
 				w.askedOthers = false
 				w.progress = now
 				if w.stalled {
@@ -1457,6 +1555,7 @@ func (d *durable) readLoop(w *way) {
 					w.stalled, w.upSince = false, now
 					w.minRTT, w.minAt = sample, now
 					d.log.Debug("a way answers again", w.said("rtt", w.rtt)...)
+					d.relieve()
 				}
 				d.reconsider()
 				d.kickCarriers()
@@ -1571,13 +1670,13 @@ func (w *way) silentFor(now time.Time) time.Duration {
 	if w.pingAt.IsZero() {
 		return 0
 	}
-	if w.heard.After(w.pingAt) {
+	if w.heard.After(w.askedAt) {
 		if s := now.Sub(w.heard); s >= silentAfterWord {
 			return s
 		}
 		return 0
 	}
-	return now.Sub(w.pingAt)
+	return now.Sub(w.askedAt)
 }
 
 // silentAfterWord is how long nothing comes on a way that owes an answer,
@@ -1600,7 +1699,7 @@ func (d *durable) answersBesides(w *way, now time.Time) bool {
 // answersWhile reports whether o, another way than w, answers as ways do
 // while w is silent (answersBesides). Under mu.
 func (d *durable) answersWhile(o, w *way, now time.Time) bool {
-	if o == w || o.gone || o.leaving || w.pingAt.IsZero() || !o.heard.After(w.pingAt) {
+	if o == w || o.gone || o.leaving || w.pingAt.IsZero() || !o.heard.After(w.askedAt) {
 		return false
 	}
 	return o.silentFor(now) < d.stallAfter(o)
@@ -1691,6 +1790,14 @@ func (d *durable) proof(w *way) (transport.Proof, bool) {
 	asked := max(w.askedFor, uint64(w.ask))
 	count, _ := w.meter.Count()
 	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.heard, RTT: w.rtt, Gone: w.gone, Count: count}, true
+}
+
+// moving reports whether w is silent, an answer being due on it, and may yet
+// answer on another of its server's ports.
+func (d *durable) moving(w *way) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !w.gone && !w.pingAt.IsZero() && d.trying(w, w.silentSince(), time.Now())
 }
 
 // isChoked reports whether w is silent though an answer is due on it, and
@@ -1870,6 +1977,11 @@ func (d *durable) writeLoop(w *way) {
 			}
 			if !w.pingAt.IsZero() {
 				w.pingNow = false
+				if d.portStopped(w, w.silentSince(), now) {
+					// And asks there at once.
+					d.nextPort(w, now)
+					w.pingAt, w.pingNow = time.Time{}, true
+				}
 			}
 			due := d.dueSince(w)
 			if every := d.pingAfter(w, now); w.pingAt.IsZero() && (w.lastPing.IsZero() && !now.Before(w.firstPing) ||
@@ -1878,6 +1990,9 @@ func (d *durable) writeLoop(w *way) {
 				(!due.IsZero() && now.Sub(due) >= d.soonAfter(w)) || w.pingNow) {
 				if w.owedAt = now; !due.IsZero() {
 					w.owedAt = due
+				}
+				if w.askedAt.IsZero() {
+					w.askedAt = now
 				}
 				w.pingAt, w.lastPing, w.pingToken, w.pingNow = now, now, uint64(now.UnixNano()), false
 				d.spreadPing(w)
@@ -1896,7 +2011,7 @@ func (d *durable) writeLoop(w *way) {
 			case w.othersSince.IsZero():
 				w.othersSince = now
 			}
-			if !w.pingAt.IsZero() && !w.stalled && now.Sub(w.pingAt) >= d.stallAfter(w) && d.answersBesides(w, now) && !d.movesBesideDNS(w, now) {
+			if !w.pingAt.IsZero() && !w.stalled && now.Sub(w.askedAt) >= d.stallAfter(w) && d.answersBesides(w, now) && !d.movesBesideDNS(w, now) {
 				d.passOver(w)
 				d.log.Debug("a way does not answer; the others carry the session", w.said("rtt", w.rtt)...)
 			}
@@ -1911,7 +2026,7 @@ func (d *durable) writeLoop(w *way) {
 				go w.onChoke(w)
 			}
 			dead, counted := now.Sub(w.heard) >= d.cfg.deadAfter, false
-			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.pingAt) >= q && now.Sub(w.heard) >= q && d.answeredEnough(w, now) {
+			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.askedAt) >= q && now.Sub(w.heard) >= q && !d.trying(w, w.silentSince(), now) && d.answeredEnough(w, now) {
 				dead, counted = true, true
 			}
 			d.mu.Unlock()
@@ -1964,14 +2079,14 @@ func (d *durable) nextWake(w *way) time.Duration {
 	// now and then: whether it is passed over, or given up, turns on
 	// whether another answers meanwhile.
 	if !w.pingAt.IsZero() && !w.stalled {
-		if left := d.stallAfter(w) - now.Sub(w.pingAt); left > 0 {
+		if left := d.stallAfter(w) - now.Sub(w.askedAt); left > 0 {
 			next = min(next, left)
 		} else {
 			next = min(next, silentLook)
 		}
 	}
 	if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() {
-		if left := max(q-now.Sub(w.pingAt), q-now.Sub(w.heard)); left > 0 {
+		if left := max(q-now.Sub(w.askedAt), q-now.Sub(w.heard)); left > 0 {
 			next = min(next, left)
 		} else {
 			next = min(next, silentLook)
@@ -1983,7 +2098,11 @@ func (d *durable) nextWake(w *way) time.Duration {
 	if due := d.dueSince(w); !due.IsZero() && w.pingAt.IsZero() {
 		next = min(next, d.soonAfter(w)-now.Sub(due))
 	}
-	if w.onChoke != nil && !w.chokeSaid && !w.pingAt.IsZero() {
+	switch asked := w.silentSince(); {
+	case w.pingAt.IsZero():
+	case d.trying(w, asked, now):
+		next = min(next, d.portSilentAfter(w)-now.Sub(w.portQuiet(asked)), portsWithin-now.Sub(asked))
+	case w.onChoke != nil && !w.chokeSaid:
 		next = min(next, max(d.chokeAfter(w)-now.Sub(w.owedSince()), 0))
 	}
 	if !d.since.IsZero() && d.ackWay() == w {

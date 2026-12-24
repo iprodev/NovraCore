@@ -273,6 +273,13 @@ type Try struct {
 	LivedMS int    `json:"lived_ms,omitempty"`
 	Packets []int  `json:"packets,omitempty"`
 	KB      []int  `json:"kb,omitempty"`
+	// Moves is how often a QUIC way that connected went on over another of
+	// the server's ports, Stops, how many of those it left the network had
+	// stopped, and StopsAt, after how many packets, up and down together, each
+	// of the last of them. Clients from 0.82 on.
+	Moves   int   `json:"moves,omitempty"`
+	Stops   int   `json:"stops,omitempty"`
+	StopsAt []int `json:"stops_at,omitempty"`
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
 	// "tls", "dns", "no_traffic", "account", "ech_rejected", "given_up"
 	// (the user called connecting off, having waited) or "other".

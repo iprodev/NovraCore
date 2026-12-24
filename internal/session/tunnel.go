@@ -153,7 +153,7 @@ func (t *tunnel) connect(ctx context.Context) (*leg, error) {
 // optionsOf are the options of the lane's own way in cs, over l. The stage's
 // first way is filled by the server where that is asked for (Env.Prove).
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l)), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, ports: l.ports}
 	if !t.last {
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
@@ -1425,6 +1425,15 @@ func (t *tunnel) Own() (transport.OwnWay, bool) {
 	}
 	count, _ := own.meter.Count()
 	return transport.OwnWay{Addr: addr, Made: made, Heard: heard, Silent: silent, Received: received, Count: count}, true
+}
+
+// Moving implements transport.Mover: of the stage's own way in its first lane.
+func (t *tunnel) Moving() bool {
+	t.mu.Lock()
+	ln := t.lane0()
+	cs, own := ln.cs, ln.own
+	t.mu.Unlock()
+	return cs != nil && cs.d != nil && own != nil && cs.d.moving(own)
 }
 
 // Inherit implements transport.Inheritor: the engine chose this stage's
