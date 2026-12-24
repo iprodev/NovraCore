@@ -31,8 +31,7 @@ import (
 // certbot or another program). A way reached through a CDN may have none:
 // the CDN then speaks plain HTTP to it (Cloudflare's "flexible"). A certificate
 // an authority signed for the way's name, or for its address where it has
-// no name, is not pinned: clients check it as a browser does, and the
-// app's browser engine (Cronet) can carry the way.
+// no name, is not pinned: clients check it as a browser does.
 
 // Ways of setting a way's certificate (CertRequest.Use).
 const (

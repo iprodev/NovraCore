@@ -1277,9 +1277,7 @@ bytes:
   for the name at each of a few hundred, in as many /24s, then the way
   itself carried through the soonest. An XHTTP way through a CDN takes
   `clean` addresses as well (core v0.76.0), over HTTP/2 and HTTP/3 (the
-  address that answered last kept for each on its own) and where the
-  device's web stack makes the requests; there an address counts as
-  answering once the way's first request over it does.
+  address that answered last kept for each on its own).
 - **The name encrypted, through a CDN** (ECH, core v0.76.0). The ways through
   a CDN, `cdn` and `xhttp` over HTTP/2 and HTTP/3, can ask for the server's
   name with Encrypted ClientHello: in the clear is the configuration's
@@ -1287,9 +1285,8 @@ bytes:
   name of another site in the clear and the server's in the request,
   fronting, Cloudflare refuses between zones, with 403.) The session takes
   `"ech": {"<name>": "<base64 ECHConfigList>"}`, not with `fragment` nor
-  with Safari's hello, which has no place for it; the engine then makes
-  the requests itself, not the device's web stack, which cannot be told of
-  it. A server that refuses the configuration gives its new one, under a
+  with Safari's hello, which has no place for it. A server that refuses the
+  configuration gives its new one, under a
   certificate that must be for the public name, as a browser checks it:
   it is asked once more with that, which is kept for the name as long as
   the program runs and goes before the link's. (uTLS checks that
@@ -1300,10 +1297,10 @@ bytes:
   name its ways ask a CDN for, over HTTPS at three resolvers, every hour,
   the last found kept while looks fail (`server/ech.go`); the ways' `ech`
   in the API says for each name `on`, `off` or `lookup_failed`. Where it
-  is on, links have the form `ech` first of the way's, and `h3-ech` before
-  `h3`: only the chains that are tried are reported on, and behind forms
-  that get through it would never be; where a network stops ECH, as
-  Russia's do, the client puts it behind the others itself. It is a kind
+  is on, links have the form `ech` behind `whole` and the two that show
+  another name, below, and `h3-ech` first of those over HTTP/3; where a
+  network stops ECH, as Russia's do, the client puts it behind the others
+  itself. It is a kind
   of way of its own (what is seen on the wire is another name), and its
   digest leaves the keys out, which Cloudflare changes. Tried with
   Cloudflare itself from GitHub's machines (`.github/workflows/ech.yml`,
@@ -1313,9 +1310,9 @@ bytes:
 - **Another name shown, through a CDN** (`internal/decoy`, `hellos`, core
   v0.83.0). A filter that reads the name in the first message (the
   ClientHello) lets a connection through by it, resets it, or carries its
-  first few dozen packets and then nothing. The `cdn` way has two forms for
-  it, chains of their own in the link (`"hello": {"as": "decoy"}`, `"oob"`).
-  They are for a WebSocket through a CDN alone so far.
+  first few dozen packets and then nothing. The ways through a CDN over TCP,
+  `cdn` and, since core v0.84.0, `xhttp`, have two forms for it, chains of
+  their own in the link (`"hello": {"as": "decoy"}`, `"oob"`).
   *Behind a decoy* the filter sees a whole ClientHello for another name, of a
   known site behind the same CDN, in the place of the beginning of the real
   one: its packet goes through fewer routers than there are to the CDN, and is
@@ -1360,11 +1357,11 @@ bytes:
   number or a country's code, the nearest first, or for all (`"cdn"` in the
   server's file, `/api/cdn`, which NovraPanel sets for all its servers), else
   from `hellos/initial.json`. The server's goes in the links with the first way
-  in one of the two forms, and to apps that are connected with the server's
-  ways; it is not part of a chain's digest, so what is remembered of a way, and
+  in one of the two forms, a `cdn` way's if there is one, and to apps that are
+  connected with the server's ways; it is not part of a chain's digest, so what is remembered of a way, and
   whether the user turned it off, stays when a list changes. `cdn.now` says
   what holds, and where each comes from. Reports have a row of their own for
-  each form (`cdn·decoy`, `cdn·oob`), and one that went as it is counts as
+  each form (`cdn·decoy`, `xhttp·oob`), and one that went as it is counts as
   `whole`; that behind a decoy says which names were shown and how each fared,
   so that it is seen which name works on which network. They stand in the
   client's log too.
@@ -2246,32 +2243,26 @@ sends no name at all (a browser sends none to an address); its
 certificate is checked against the address, and its chains have no
 `sni` form, there being no name to cut the hello around.
 
-**A browser's own stack** (implemented, core v0.52.0). uTLS imitates a
-browser's ClientHello; what follows (the HTTP/2 settings, the order of
-headers and frames, the window updates) is still Go's. Where the app has a
-browser's network stack of its own (Chrome's, as Cronet, in the Android
-app), an XHTTP way that needs nothing a browser would not do (no pin, no
-authority of the link's own, a hello sent whole, the server reached
-straight) makes its requests with it: `transport.Env.Web` turns the
-app's stack (`mobile.Web`: the app starts each request, and gives back the
-answer, its body as it is read, and its end) into an `http.RoundTripper`
-(`internal/hostweb`), and the way goes packet-up, as a page's requests do.
-The address in the link is where the app connects, the name still the one
-checked. A self-signed certificate cannot be trusted by such a stack, so
-pinned ways, and the forms that cut the hello, keep the engine's own.
-`settings.ways.browser: "off"` keeps every way on the engine's own.
+**What a browser says** (core v0.84.0). The requests are the engine's own: a
+browser's ClientHello (uTLS) over TLS, and its words in the headers, which can be
+read where there is no TLS. From core v0.52.0 until then an Android app could
+have its own copy of Chrome's network stack (Cronet) make some of them, which
+gives nobody its sockets; what goes ahead of a way's first message, or in it
+(§8.4), needs them.
 
 **XHTTP over HTTP/3** (implemented, core v0.53.0). An XHTTP way over TLS
 can offer HTTP/3 too (`"http3": true`): the server listens on the way's
 port over UDP as well, with `h3` as its ALPN and the way's certificate,
 and says so in every answer over TCP (`Alt-Svc: h3=":443"; ma=86400`), as
 a site that offers HTTP/3 does; through a CDN, it is the CDN that is
-reached over HTTP/3. Links give such a way one more chain, `xhttp:h3`
+reached over HTTP/3. Links give such a way more chains: `xhttp:h3`
 (`"http3": true`, no fragment, QUIC's ClientHello going whole in its own
-packets). The engine's own client takes it over QUIC (quic-go's HTTP/3,
-pins or an authority as for TLS), stream-up to the server itself; the
-device's browser stack, where it has one, is asked for HTTP/3 and goes as
-the browser goes, over UDP where it gets through and over TCP where not.
+packets), and before it, since core v0.84.0, `xhttp:h3-stun`, the same begun as
+a call is (`"first": "stun"`: "A port that begins as a call does", §9.3), for a
+filter that stops a flow over UDP that begins as QUIC. The client takes them
+over QUIC (quic-go's HTTP/3, pins or an authority as for TLS), stream-up to the
+server itself. What becomes of them is told with the steps and the packets, as
+of the other ways.
 
 **WebRTC** (implemented, core v0.54.0). A `webrtc` way answers on one UDP
 port as a media server does (LiveKit's 7882 unless told): ICE-lite,
@@ -2294,8 +2285,8 @@ nomination at once, a check every 2.6 s after), and its DTLS hello (its
 suites, its extensions in an order of each connection's own, a key share
 of X25519MLKEM768 and one of X25519, records marked DTLS 1.0, 1200-byte
 datagrams), though the handshake that follows is DTLS 1.2, as with any
-server that has no 1.3. `ways.browser: "off"` keeps WebRTC ways on the
-engine's own too.
+server that has no 1.3. `ways.browser: "off"` keeps the WebRTC ways on the
+engine's own.
 
 **TURN relays** (implemented, core v0.55.0). A WebRTC way can be reached
 through TURN relays (`relays`), each a way of its own in the links beside

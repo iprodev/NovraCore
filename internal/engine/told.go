@@ -136,7 +136,8 @@ func (u untoldTry) stale(now time.Time) bool {
 // not one of a Novra server's.
 func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 	way, form, port, ok := wayOf(c)
-	if !ok || c.Peer() == "" {
+	if !ok || c.Peer() == "" || errors.Is(a.err, transport.ErrBadOptions) {
+		// One this build cannot make, its server being newer, was not tried.
 		return relay.Try{}, false
 	}
 	if _, went := a.phases[phase.Decoy]; form == config.FormDecoy && !went && a.shown == "" && len(a.names) == 0 {

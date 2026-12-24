@@ -18,6 +18,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 func novraChain(t *testing.T, kind string, opts map[string]any) config.Chain {
@@ -84,6 +85,8 @@ func TestReportOfWhatWasTried(t *testing.T) {
 	e.keepTry(on, network, chains[2], attempt{took: 2 * time.Second, err: fmt.Errorf("x is up and %w: %w", errCarriesNothing, io.EOF)})
 	e.keepTry(on, "wifi 1a2b", chains[0], attempt{took: 9 * time.Second, err: errGivenUp})
 	e.keepTry(on, network, chains[1], attempt{took: 640 * time.Millisecond, phases: map[string]int{"connect": 110, "handshake": 300, "up": 420}})
+	// A form this build does not know: the way was not tried.
+	e.keepTry(on, network, chains[1], attempt{err: fmt.Errorf("chain: %w: json: unknown field", transport.ErrBadOptions)})
 
 	// Kept between runs, one with nothing to add too.
 	e.saveTries()

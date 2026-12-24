@@ -192,13 +192,10 @@ IPv4; the device still takes IPv6, so that it does not go around the
 tunnel. `tun.close_on_switch` closes the device when another profile is
 connected while one is (`engine.connect`); by default it stays.
 
-`ways.browser` is whether the XHTTP ways whose server needs no pin (its
-certificate signed by an authority browsers trust, a CDN's, or plain HTTP)
-and whose hello is sent whole make their requests with the device's own
-browser stack where the app has given one (Chrome's network stack,
-Cronet, in the Android app): `""` (the default) where there is one, `off`
-never. What goes on the wire is then the browser's: its TLS handshake, its
-HTTP/2 and its headers. It is taken by the ways built from then on.
+`ways.browser` is whether the WebRTC ways open their channels with the device's
+own browser where the app has given one (the WebView's, in the Android app):
+`""` (the default) where there is one, `off` never. What goes on the wire is
+then the browser's. It is taken by the ways built from then on.
 
 `subscriptions` is how subscriptions' pages are fetched: `user_agent`,
 what the engine calls itself to them (`Novra` when unset; one line, at
