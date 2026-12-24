@@ -17,9 +17,9 @@ import (
 
 	"golang.org/x/net/websocket"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/decoy"
-	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )

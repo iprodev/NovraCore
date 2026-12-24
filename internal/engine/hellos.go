@@ -9,10 +9,10 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/decoy"
-	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"

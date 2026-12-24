@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/engine"
-	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/warp"

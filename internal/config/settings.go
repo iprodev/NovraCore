@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/router"
 )
 

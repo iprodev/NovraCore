@@ -16,10 +16,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/geo"
-	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/store"
 )

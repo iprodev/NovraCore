@@ -16,8 +16,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/hellos"
 )
 
 // SchemaVersion is the profile schema this build reads and writes.

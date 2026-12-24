@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/iprodev/novracore/internal/hellos"
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/noise"
 )
 
