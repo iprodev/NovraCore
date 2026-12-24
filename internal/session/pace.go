@@ -32,20 +32,23 @@ const (
 	// nearSpan is the same for the least time it took: what it takes for the
 	// path, and not for what is queued on it. Once a span, for as long as it
 	// takes now, a quarter as much is given (nearDip), so that the queue is
-	// short and it shows.
-	nearSpan = 5 * time.Second
-	nearDip  = 4
+	// short and it shows; but, once it did, no less than three quarters of what
+	// the path alone holds (nearHolds), as the line would stand idle for long
+	// where that is long.
+	nearSpan  = 5 * time.Second
+	nearDip   = 4
+	nearHolds = 0.75
 )
 
 // flow is what is under way somewhere, and how quickly it comes through. It is
 // told what goes in (give) and what is known to have come out (comes).
 type flow struct {
 	// under is how many bytes are under way, came how many have come in all,
-	// and cameAt when that last grew, or something went in where nothing was
-	// under way.
-	under  int
-	came   uint64
-	cameAt time.Time
+	// cameAt when that last grew, or something went in where nothing was under
+	// way, and wentAt when what came last had gone in.
+	under          int
+	came           uint64
+	cameAt, wentAt time.Time
 	// quick is the quickest it was found to be in this span and the one
 	// before, in bytes a second; quickAt, when this one began.
 	quick   [2]float64
@@ -59,8 +62,8 @@ type flow struct {
 
 // given says how a flow stood when something went into it.
 type given struct {
-	at, cameAt time.Time
-	came       uint64
+	at, cameAt, wentAt time.Time
+	came               uint64
 	// more: there was more to go in than went, so that how quickly it comes
 	// through is how quick the flow is.
 	more bool
@@ -69,10 +72,10 @@ type given struct {
 // give notes that n bytes go in now, more of them waiting or not.
 func (f *flow) give(n int, more bool, now time.Time) given {
 	if f.under <= 0 {
-		f.under, f.cameAt = 0, now
+		f.under, f.cameAt, f.wentAt = 0, now, now
 	}
 	f.under += n
-	return given{at: now, cameAt: f.cameAt, came: f.came, more: more}
+	return given{at: now, cameAt: f.cameAt, wentAt: f.wentAt, came: f.came, more: more}
 }
 
 // comes notes that n bytes have come out, which went in as g says or before.
@@ -82,7 +85,7 @@ func (f *flow) comes(n int, g given, now time.Time) {
 	}
 	f.under = max(f.under-n, 0)
 	f.came += uint64(n)
-	f.cameAt = now
+	f.cameAt, f.wentAt = now, g.at
 	f.took = max(now.Sub(g.at), time.Millisecond)
 	if f.near[0] == 0 || f.took < f.near[0] {
 		f.near[0] = f.took
@@ -92,7 +95,10 @@ func (f *flow) comes(n int, g given, now time.Time) {
 	} else if now.Sub(f.nearAt) >= nearSpan {
 		f.near[1], f.near[0], f.nearAt = f.near[0], f.took, now
 	}
-	r := float64(f.came-g.came) / max(now.Sub(g.cameAt), time.Millisecond).Seconds()
+	// What came since it went in, in the time that took, or that it took to go
+	// in where that is longer: much of it may have come before, unknown, behind
+	// something that was lost.
+	r := float64(f.came-g.came) / max(now.Sub(g.cameAt), g.at.Sub(g.wentAt), time.Millisecond).Seconds()
 	switch {
 	case r >= f.quick[0]:
 		f.quick[0] = r
@@ -131,19 +137,21 @@ func (f *flow) dips(now time.Time) bool {
 }
 
 // room is how many bytes may be under way for the flow to have about as many as
-// come through in d, or in twice what its path alone takes, where that is
-// longer; most at the most.
+// come through in d, or in half that and what its path alone takes, where that
+// is longer; most at the most.
 func (f *flow) room(d time.Duration, most int, now time.Time) int {
 	r := f.rate()
 	if r == 0 {
 		return min(roomFirst, most)
 	}
-	n := r * max(d, 2*f.least()).Seconds()
+	n := r * max(d, d/2+f.least()).Seconds()
 	if n >= float64(most) {
 		return most
 	}
 	if f.dips(now) {
-		n /= nearDip
+		if n /= nearDip; f.near[1] > 0 {
+			n = max(n, nearHolds*r*f.least().Seconds())
+		}
 	}
 	return min(max(int(n), roomLeast), most)
 }

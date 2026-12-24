@@ -313,7 +313,7 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 		if least := f.least(); least < tc.path || least > tc.path+queue && tc.rate < most {
 			t.Errorf("%.0f bytes a second, %v: its path found to take %v", tc.rate, tc.path, least)
 		}
-		want := min(tc.rate*max(1, 2*tc.path.Seconds()), most)
+		want := min(tc.rate*max(1, 0.5+tc.path.Seconds()), most)
 		room := 0
 		for i := range 20 { // over a dip, which is a part of one span
 			room = max(room, f.room(time.Second, most, now.Add(time.Duration(i)*nearSpan/20)))
@@ -321,7 +321,7 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 		if float64(room) < 0.8*want || float64(room) > 1.7*want {
 			t.Errorf("%.0f bytes a second, %v: %d bytes under way, not about %.0f", tc.rate, tc.path, room, want)
 		}
-		if share := float64(short) * 0.005 / 25; share > 0.12 {
+		if share := float64(short) * 0.005 / 25; share > 0.1 {
 			t.Errorf("%.0f bytes a second, %v: the line had nothing to carry for %.0f %% of the time", tc.rate, tc.path, 100*share)
 		}
 	}
