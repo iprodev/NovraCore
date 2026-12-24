@@ -1225,10 +1225,19 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		this := s.held().Chains[i]
 		var (
-			ch   *chain.Chain
-			took time.Duration
-			did  proof
+			ch    *chain.Chain
+			took  time.Duration
+			did   proof
+			doubt func()
 		)
+		switch {
+		case !throughCDN(this):
+		case showsItself(this):
+			// The forms that show another name are next in turn already.
+			doubt = now.suspect
+		case this.Session.Form() == config.FormDecoy:
+			defer now.behindDecoy(i)()
+		}
 		for tries := 1; ; tries++ {
 			if err == nil {
 				bctx, cancel := context.WithTimeout(ctx, buildTimeout)
@@ -1244,7 +1253,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				break
 			}
 			now.answers(i)
-			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets)
+			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets, doubt)
 			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
 				break
 			}
@@ -1349,7 +1358,16 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		ready := func(i int) bool {
 			c := s.held().Chains[i]
-			return !e.helloWaits(network, c) || now.suspected() || remembered != "" && c.Digest() == remembered
+			switch {
+			case !throughCDN(c) || remembered != "" && c.Digest() == remembered:
+				return true
+			case e.helloWaits(network, c) && !now.suspected():
+				return false
+			}
+			// One behind a decoy has its head start alone: another through the
+			// CDN may come up beside it and be stopped, and the session, theirs
+			// both, waits on it.
+			return c.Session.Form() == config.FormDecoy || !now.decoyWithin(e.raceAfter)
 		}
 		r, ok := e.race(ctx, s, first, holds, ready, try)
 		if !ok {

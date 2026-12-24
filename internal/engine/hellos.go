@@ -14,6 +14,7 @@ import (
 	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"
 	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
@@ -320,15 +321,25 @@ func (e *Engine) helloStopped(network string, c config.Chain, shown string) bool
 		}
 		return false
 	}
-	k := e.knownOn(network)
-	k.Failed(shown)
-	now, _ := e.hellosOn(network, c.Peer())
-	return k.Left(now.Names)
+	e.knownOn(network).Failed(shown)
+	return e.nameLeft(network, c, shown)
 }
 
-// helloNews takes the news n of a way of c on network, and reports whether it
-// says nothing of the way itself (helloStopped).
+// nameLeft reports whether a way of c, behind a decoy that showed shown, may
+// have been stopped for that name, there being others that were not.
+func (e *Engine) nameLeft(network string, c config.Chain, shown string) bool {
+	if shown == "" {
+		return false
+	}
+	now, _ := e.hellosOn(network, c.Peer())
+	return e.knownOn(network).Left(now.Names)
+}
+
+// helloNews takes the news n of a way of c, and reports whether it says nothing
+// of the way itself (helloStopped). network is where the session's chain was
+// made: news of one that is being connected come before that is known.
 func (e *Engine) helloNews(network string, c config.Chain, n transport.WayNews) bool {
+	network = cmp.Or(e.networkNow(), network)
 	switch {
 	case n.Lost && n.Counted && (n.Choked || n.Shown != "" && n.Received < transport.ProofSize && n.Lived < transport.YoungFor):
 		return e.helloStopped(network, c, n.Shown)
@@ -367,7 +378,7 @@ func (e *Engine) anotherName(network string, c config.Chain, ch *chain.Chain) bo
 	if shown == "" || !e.helloStopped(network, c, shown) {
 		return false
 	}
-	e.log.Info("a way behind a decoy was stopped after its first packets: it is made again behind another name", "chain", c.Stages(), "name", shown)
+	e.log.Info("a way behind a decoy was stopped after its first packets: it is made again behind another name", "chain", c.Stages(), "name", redact.Shown(shown))
 	return true
 }
 

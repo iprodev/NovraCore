@@ -38,6 +38,7 @@ const (
 // to be moved to, now.
 var (
 	provesSilent = 2500 * time.Millisecond
+	provesDoubt  = 1200 * time.Millisecond // for it to be suspected
 	provesMost   = 10 * time.Second
 	provesRace   = 5 * time.Second
 	provesMove   = 3 * time.Second
@@ -110,8 +111,9 @@ func carriedFill(ch *chain.Chain) bool {
 // prove waits for how the filling of ch's way goes, most at the longest.
 // Its stages are to make the way no more meanwhile (quiet): the bytes must
 // come over the one connection, though not over one port of the server's
-// where the connection can go on over another.
-func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
+// where the connection can go on over another. doubt, if not nil, is called once
+// the way has been silent for provesDoubt.
+func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func()) proof {
 	end := time.NewTimer(most)
 	defer end.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
@@ -130,6 +132,9 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
 		case p.Gone, own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
 			out.health = choked
 			return out
+		case doubt != nil && own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT):
+			doubt()
+			doubt = nil
 		}
 		select {
 		case <-tick.C:
@@ -144,8 +149,8 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
 // probeAndProve sees that ch, just built, carries: that a stream through it
 // is answered (probe), and that its way brings more than its first bytes.
 // Both are asked at once. Where the way is choked the error is errChoked.
-// On an error ch's stages are left quiet.
-func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string) (proof, error) {
+// On an error ch's stages are left quiet. doubt is prove's.
+func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string, doubt func()) (proof, error) {
 	quiet(ch, true)
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -157,7 +162,7 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 			cancel()
 		}
 	}()
-	p := prove(pctx, ch, knob(&provesRace))
+	p := prove(pctx, ch, knob(&provesRace), doubt)
 	if p.health == choked {
 		cancel()
 		<-probed
@@ -220,8 +225,10 @@ type round struct {
 	silent   []silentWay
 	tries    map[int]attempt // of those that connected
 	// suspects: a way through a CDN may have been stopped for the name it
-	// showed (hellos.go).
+	// showed; decoys, when the tries of ways behind one began that are under
+	// way, by their chain (hellos.go).
 	suspects bool
+	decoys   map[int]time.Time
 }
 
 type wayAnswered struct {
@@ -266,6 +273,34 @@ func (r *round) suspected() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.suspects
+}
+
+// behindDecoy notes that a try of chain index, behind a decoy, begins; and what
+// it returns, that it ended.
+func (r *round) behindDecoy(index int) (ended func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.decoys == nil {
+		r.decoys = map[int]time.Time{}
+	}
+	r.decoys[index] = time.Now()
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.decoys, index)
+	}
+}
+
+// decoyWithin reports whether one began within d and is under way.
+func (r *round) decoyWithin(d time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, at := range r.decoys {
+		if time.Since(at) < d {
+			return true
+		}
+	}
+	return false
 }
 
 // went notes that chain index, ch, went silent; ch is closed at once where

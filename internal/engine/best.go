@@ -385,7 +385,7 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets); err != nil {
+	if _, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil); err != nil {
 		ch.Close()
 		return nil, err
 	}
@@ -420,9 +420,9 @@ func (e *Engine) measureWay(ctx context.Context, s *session, c config.Chain) att
 	quiet(ch, true)
 	steps.Mark(phase.Up)
 	did := attempt{took: time.Since(start), phases: steps.Milliseconds()}
-	did.proof = prove(ctx, ch, knob(&provesMost))
+	did.proof = prove(ctx, ch, knob(&provesMost), nil)
 	if did.proof.health == choked {
-		if e.surelyChoked(ctx, s, ch, did.proof) {
+		if e.surelyChoked(ctx, s, ch, did.proof) && !e.helloStopped(e.netNow(), c, shownOf(ch)) {
 			did.err = errChoked
 		} else {
 			did.proof.health = healthUnknown

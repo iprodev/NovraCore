@@ -379,7 +379,13 @@ func buildFirst(ctx context.Context, p config.Profile, log *slog.Logger) (*chain
 		tries[i], holds[i] = i, chain.Holds(reg, c)
 	}
 	tries = config.DNSLast(p.Chains, tries) // they carry little
-	r := chain.Race(ctx, tries, holds, nil, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
+	// Behind a decoy, or with an urgent byte in its name, a way through a CDN is
+	// for where the others fail.
+	ready := func(i int) bool {
+		s := p.Chains[i].Session
+		return s == nil || s.Form() != config.FormDecoy && s.Form() != config.FormOOB
+	}
+	r := chain.Race(ctx, tries, holds, ready, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
 		bctx, cancel := context.WithTimeout(ctx, buildTimeout)
 		defer cancel()
 		ch, err := chain.Build(bctx, reg, env, p.Chains[i])

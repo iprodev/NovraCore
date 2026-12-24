@@ -10,7 +10,8 @@
 // can still be followed, and different from one run to the next, so that
 // a tag says nothing of the address. Nothing turns this off. Addresses
 // of this machine itself (127.0.0.1, ::1) and 0.0.0.0 stay as they are:
-// they say nothing, and where the engine's own proxy listens is one.
+// they say nothing, and where the engine's own proxy listens is one. So does
+// a name that is no server's of anyone's and is there to be seen (Shown).
 package redact
 
 import (
@@ -198,6 +199,11 @@ func looksLikeHost(s string) bool {
 	return true
 }
 
+// Shown is a name that stands in a log as it is: one a way shows whoever looks
+// in the place of its server's (a decoy's), which says nothing of the server nor
+// of what anyone visits, and which one has to know to change it.
+type Shown string
+
 // Value is v with its strings redacted: errors and things that say
 // themselves (fmt.Stringer) are turned into their redacted text.
 func Value(v slog.Value) slog.Value {
@@ -215,6 +221,8 @@ func Value(v slog.Value) slog.Value {
 		return Value(v.Resolve())
 	case slog.KindAny:
 		switch x := v.Any().(type) {
+		case Shown:
+			return v // and as it is through the next handler that hides names
 		case error:
 			return slog.StringValue(String(x.Error()))
 		case fmt.Stringer:

@@ -384,7 +384,7 @@ func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinge
 		}
 		asked <- err
 	}()
-	p := prove(pctx, ch, pingMore)
+	p := prove(pctx, ch, pingMore, nil)
 	if p.health == choked {
 		cancel()
 		<-asked

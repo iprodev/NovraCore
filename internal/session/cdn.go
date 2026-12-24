@@ -18,6 +18,7 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
@@ -306,11 +307,36 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
+	for tries := 1; ; tries++ {
+		l, shown, err := s.dialOnce(ctx)
+		if err == nil || shown == "" || ctx.Err() != nil || !stopped(err) {
+			return l, err
+		}
+		// Behind a decoy it answered, and was stopped with the few packets
+		// after: another name is shown, while there is one.
+		ways := s.ways()
+		ways.Known.Failed(shown)
+		if !ways.Known.Left(ways.Names) || tries >= len(ways.Names) {
+			return nil, err
+		}
+	}
+}
+
+// dialOnce makes a connection, and opens the session's own on it. shown is the
+// name a decoy showed on it, where one did, whatever became of it.
+func (s *CDN) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
 	conn, err := s.reach(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if dl, ok := ctx.Deadline(); ok {
+	dl, ok := ctx.Deadline()
+	if c, behind := conn.(shownConn); behind {
+		shown = c.name
+		if soon := time.Now().Add(2 * decoy.AnswersWithin); !ok || soon.Before(dl) {
+			dl, ok = soon, true
+		}
+	}
+	if ok {
 		conn.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
@@ -319,25 +345,22 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 		stop()
 		conn.Close()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, shown, ctx.Err()
 		}
-		return nil, err
+		return nil, shown, err
 	}
 	secure, agreed, err := s.keys.secure(ws)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
-		return nil, handshakeError(ctx, err)
+		return nil, shown, handshakeError(ctx, err)
 	}
-	l := &leg{conn: secure, raw: conn, close: func() {
+	l = &leg{conn: secure, raw: conn, shown: shown, close: func() {
 		ws.Close()
 		conn.Close()
 	}}
-	if c, ok := conn.(shownConn); ok {
-		l.shown = c.name
-	}
-	return l.agreedOn(agreed), nil
+	return l.agreedOn(agreed), shown, nil
 }
 
 // open opens the WebSocket on conn.

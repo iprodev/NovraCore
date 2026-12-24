@@ -39,11 +39,14 @@ type Result struct {
 	Done <-chan struct{}
 }
 
+// readyEvery is how often a chain that was not ready is asked for again.
+const readyEvery = 100 * time.Millisecond
+
 // Race tries the chains whose indexes are in order, in that order and a
 // little apart, and returns the first that connects. The first is started
 // at once. The next is started when the one started last has been tried
-// for after on its own, or at once when an attempt fails; with after zero, only when an attempt fails, so that one
-// chain is tried at a time.
+// for after on its own, or at once when an attempt fails; with after zero, only
+// when an attempt fails, so that one chain is tried at a time.
 //
 // holds says what each chain holds (see Holds), by its index; nil holds
 // nothing. A chain that holds a name an attempt in progress holds is not
@@ -51,8 +54,8 @@ type Result struct {
 // nothing in use is started in its place.
 //
 // ready, if not nil, says whether a chain may be started now, by its index: one
-// that may not is passed over until it may, as a failure before it can tell, or
-// until nothing else is left to try.
+// that may not is passed over until it may, as how those before it fare can
+// tell, or until nothing else is left to try.
 //
 // When a chain connects, every other attempt is cancelled and what they
 // build is closed, which Race does not wait for: Result.Done says when it
@@ -136,7 +139,8 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 		return true
 	}
 
-	// due says that a chain is to be started as soon as one may be.
+	// due says that a chain is to be started as soon as one may be; asked
+	// again every so often where that is ready's to say.
 	due := true
 	var timer *time.Timer
 	defer func() {
@@ -160,7 +164,11 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 			break
 		}
 		var tick <-chan time.Time
-		if timer != nil && !due && len(waiting) > 0 {
+		switch {
+		case len(waiting) == 0:
+		case due && ready != nil:
+			tick = time.After(readyEvery)
+		case !due && timer != nil:
 			tick = timer.C
 		}
 		select {

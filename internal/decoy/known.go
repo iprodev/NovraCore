@@ -14,6 +14,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/iprodev/novracore/internal/redact"
 )
 
 const (
@@ -184,7 +186,7 @@ func (k *Known) fared(name string, worked bool) {
 	}
 	k.kept.Names[name] = f
 	if did != worked || !worked {
-		k.log.Info("a name in a decoy on this network", "name", name, "gets through", worked)
+		k.log.Info("a name in a decoy on this network", "name", redact.Shown(name), "gets through", worked)
 	}
 	k.keepLocked()
 }

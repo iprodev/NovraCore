@@ -15,6 +15,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -84,8 +85,12 @@ var errAsItIs = errors.New("without a decoy")
 // anotherName reports whether another name may get through where one failed
 // with err: it was cut, or nothing came.
 func anotherName(err error) bool {
-	return !errors.Is(err, errAsItIs) && (cut(err) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, errArrived))
+	return !errors.Is(err, errAsItIs) && (stopped(err) || errors.Is(err, errArrived))
 }
+
+// stopped reports whether err is of a connection that was cut, or on which
+// nothing came in time.
+func stopped(err error) bool { return cut(err) || errors.Is(err, os.ErrDeadlineExceeded) }
 
 // cut reports whether err is of a connection that was cut.
 func cut(err error) bool {
@@ -142,7 +147,7 @@ func (s *CDN) behind(ctx context.Context, at transport.Address, name string, way
 	case err == nil:
 		conn.SetReadDeadline(time.Time{})
 		ways.Known.Answered(to, true)
-		s.logger.Info("a decoy went ahead to the CDN, and it answered", "name", name, "routers", ttl)
+		s.logger.Info("a decoy went ahead to the CDN, and it answered", "name", redact.Shown(name), "routers", ttl)
 		return shownConn{made, name}, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, err // no connection was made, or it is not wanted any more
