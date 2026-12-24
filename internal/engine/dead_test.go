@@ -108,7 +108,7 @@ func TestConnectionsLeftInARow(t *testing.T) {
 		t.Error("a way left counts before another answered")
 	}
 	e, s := &Engine{}, &session{}
-	e.blame(s, 2, now)
+	e.blame(s, 2, false, now)
 	if !s.left.rests(2, now) || s.left.rests(3, now) || s.left.rests(2, now.Add(deadRest)) || !s.lost[2].Equal(now) {
 		t.Error("which ways were left lately")
 	}

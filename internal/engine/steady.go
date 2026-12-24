@@ -87,6 +87,8 @@ type netSteady struct {
 	pairs  map[string]*pairAt  // by pair: key + " " + kind
 	chains map[string]*chainAt // by chain digest
 	addrs  map[string]*addrAt  // by key
+	// lost: the last connection there was lost (well.go).
+	lost bool
 	// losses are when counted ways that lived less than unsteadyLived
 	// were lost (one for losses within youngIncident), within
 	// unsteadyWithin; and guarded, until when the network is unsteady.
@@ -122,6 +124,7 @@ type chainAt struct {
 	inRow int       // its ways lost young in a row
 	last  time.Time // the last of them
 	held  time.Time // when one of its ways last held
+	stood stood     // how it did when it last did well as the one in use
 }
 
 // addrAt is an address that rests as a whole.

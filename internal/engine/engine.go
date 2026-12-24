@@ -578,6 +578,9 @@ type session struct {
 	index int
 	since time.Time
 	lost  map[int]time.Time
+	// movedBefore is what the tunnel had moved when the chain in use came
+	// into use (stoodOf).
+	movedBefore uint64
 	// network is the network the chain in use was built on.
 	network string
 	// waysPoke wakes keepWays: a kind of way came to rest, or a way is
@@ -814,8 +817,11 @@ func (e *Engine) Run(ctx context.Context) {
 					c.reply <- ErrChanged
 					continue
 				}
+				if how := e.stoodOf(s, time.Now()); how.well() {
+					e.steady.didWell(s.network, s.held().Chains[s.index], how)
+				}
 				old := e.out.set(sw.chain)
-				s.chain, s.since, s.warp = sw.chain, time.Now(), sw.warp
+				s.chain, s.since, s.warp, s.movedBefore = sw.chain, time.Now(), sw.warp, e.out.moved()
 				if sw.why != "" {
 					s.index = sw.to
 				}
@@ -884,6 +890,8 @@ func (e *Engine) Run(ctx context.Context) {
 				e.mu.Unlock()
 				s.kindFrom = time.Time{}
 				e.shut(e.out.set(ev.chain))
+				s.movedBefore = e.out.moved()
+				e.steady.lostLast(ev.net, false)
 				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.held().Chains) && s.held().Chains[ev.index].OverDNS())
 				if e.out.overDNS() {
 					s.pokeBest()
@@ -914,7 +922,16 @@ func (e *Engine) Run(ctx context.Context) {
 					e.warpLost(u.network, u.w.Kind, u.way.Endpoint, time.Since(s.since))
 					others = e.warpTired(u.network, u.w.Kind)
 				}
-				if others && time.Since(s.since) < shortLived && len(s.held().Chains) > 1 && silenceOf(s.chain) < trialAfter {
+				e.steady.lostLast(s.network, true)
+				how, was := e.stoodOf(s, time.Now()), s.held().Chains[s.index]
+				if how.well() && !errors.Is(ev.err, errCarriesLittle) {
+					// It works here, and is stopped now and then.
+					e.log.Info("the chain did well on this network until it was lost: it is tried first again", "chain", s.index, "lasted", how.lived.Round(time.Second).String(), "carried", how.carried)
+					e.steady.didWell(s.network, was, how)
+					e.mu.Lock()
+					delete(s.lost, s.index)
+					e.mu.Unlock()
+				} else if e.steady.notWell(s.network, was); others && time.Since(s.since) < shortLived && len(s.held().Chains) > 1 && silenceOf(s.chain) < trialAfter {
 					// As where a censor lets a tunnel come up and
 					// stops it soon after: the others go first. Not where
 					// nothing answered at all: the line may have stalled.
@@ -1331,7 +1348,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			e.keepTry(s, network, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
 			failedNow.add(failureOf{i, err})
+			e.steady.notWell(network, this)
 		case givenUp:
+			e.steady.notWell(network, this)
 			e.keepTry(s, network, this, attempt{took: took, err: errGivenUp, phases: steps.Milliseconds()})
 			e.note(network, this, failedOnce, time.Now())
 			e.saveTries()
@@ -1356,6 +1375,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if throughCDN(this) && showsItself(this) && standsStill(steps) && now.besides(i, time.Now().Add(-stillFor)) {
 				// But it stood still while the other connected.
 				e.knownOn(network).Stopped()
+			}
+			if outer.Err() == nil && time.Since(start) >= e.raceAfter {
+				// Nor did it connect in the time it had before the other.
+				e.steady.notWell(network, this)
 			}
 			e.log.Debug("a chain was not needed", "chain", i)
 		default:
@@ -1388,14 +1411,22 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
+		// But one that did well here until it was lost goes first, whatever
+		// else is known of it (well.go).
+		var well []int
+		if round > 1 || s.options.First == "" {
+			well = e.steady.thoseThatDidWell(network, s.held().Chains, tries, time.Now())
+			tries = slices.DeleteFunc(tries, func(i int) bool { return slices.Contains(well, i) })
+		}
 		first, later := e.split(network, s.held().Chains, tries, time.Now())
+		first = slices.Concat(well, first)
 		if len(first) == 0 {
 			first, later = later, nil
 		}
 		ready := func(i int) bool {
 			c := s.held().Chains[i]
 			switch {
-			case !throughCDN(c) || remembered != "" && c.Digest() == remembered:
+			case !throughCDN(c) || remembered != "" && c.Digest() == remembered || slices.Contains(well, i):
 				return true
 			case e.helloWaits(network, c) && !now.suspected():
 				return false

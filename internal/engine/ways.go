@@ -318,7 +318,7 @@ func (e *Engine) keepWays(s *session) {
 					if e.askAll(s.ctx, x.ch, at.settings.Health.Targets, knob(&deadProbe)) == nil && had {
 						resting[at.index] = now.Add(knob(&deadRest))
 						e.wayStopped(s, network, chosenChain, before)
-						e.blame(s, at.index, now)
+						e.blame(s, at.index, e.steady.didWellUntil(network, chosenChain, time.Now()), now)
 					}
 				} else {
 					e.setSteadiness(SteadyMoved)
