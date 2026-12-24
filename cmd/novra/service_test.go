@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,6 +152,10 @@ func TestSettingsCommands(t *testing.T) {
 		{"reconnect.give_up_after_s", "600"},
 		// In a group left out while all of it is as by default.
 		{"experimental.masque_connections", "3"},
+		// Lists, of texts and of numbers.
+		{"warp.names", "a.example.test, b.example.test"},
+		{"warp.http2.ports", "443,8443"},
+		{"warp.http3.ports", "500"},
 	} {
 		if status, _, stderr := execute("", "settings", "set", "-dir", dir, set[0], set[1]); status != 0 {
 			t.Fatalf("set %s: %d %s", set[0], status, stderr)
@@ -159,7 +164,8 @@ func TestSettingsCommands(t *testing.T) {
 	_, out, _ = execute("", "settings", "-dir", dir)
 	json.Unmarshal([]byte(out), &settings)
 	if settings.SOCKS5.Listen != "127.0.0.1:1081" || settings.ConnectOnStart != "7" || settings.Health.IntervalS != 30 ||
-		len(settings.Health.Targets) != 1 || settings.Reconnect.GiveUpAfterS != 600 || settings.Experimental.MASQUEConnections != 3 {
+		len(settings.Health.Targets) != 1 || settings.Reconnect.GiveUpAfterS != 600 || settings.Experimental.MASQUEConnections != 3 ||
+		len(settings.WARP.Names) != 2 || !slices.Equal(settings.WARP.HTTP2.Ports, []int{443, 8443}) || !slices.Equal(settings.WARP.HTTP3.Ports, []int{500}) {
 		t.Errorf("after setting: %+v", settings)
 	}
 	for name, c := range map[string]struct {
@@ -167,13 +173,14 @@ func TestSettingsCommands(t *testing.T) {
 		status int
 		reason string
 	}{
-		"a setting nobody knows":   {[]string{"settings", "set", "-dir", dir, "socks5.port", "1080"}, 1, `there is no setting "socks5.port"`},
-		"a group nobody knows":     {[]string{"settings", "set", "-dir", dir, "proxy.listen", "x"}, 1, `there is no setting "proxy.listen"`},
-		"a value that will not do": {[]string{"settings", "set", "-dir", dir, "socks5.listen", "0.0.0.0:1080"}, 1, "needs a username and a password"},
-		"a value of another kind":  {[]string{"settings", "set", "-dir", dir, "health.interval_s", "often"}, 1, "settings"},
-		"no name":                  {[]string{"settings", "set"}, 2, "the setting's name is missing"},
-		"no value":                 {[]string{"settings", "set", "socks5.listen"}, 2, "the setting's value is missing"},
-		"something else":           {[]string{"settings", "get"}, 2, `unexpected argument "get"`},
+		"a setting nobody knows":    {[]string{"settings", "set", "-dir", dir, "socks5.port", "1080"}, 1, `there is no setting "socks5.port"`},
+		"a group nobody knows":      {[]string{"settings", "set", "-dir", dir, "proxy.listen", "x"}, 1, `there is no setting "proxy.listen"`},
+		"a value that will not do":  {[]string{"settings", "set", "-dir", dir, "socks5.listen", "0.0.0.0:1080"}, 1, "needs a username and a password"},
+		"a value of another kind":   {[]string{"settings", "set", "-dir", dir, "health.interval_s", "often"}, 1, "settings"},
+		"a number that will not do": {[]string{"settings", "set", "-dir", dir, "warp.http2.ports", "443,70000"}, 1, "warp.http2: ports"},
+		"no name":                   {[]string{"settings", "set"}, 2, "the setting's name is missing"},
+		"no value":                  {[]string{"settings", "set", "socks5.listen"}, 2, "the setting's value is missing"},
+		"something else":            {[]string{"settings", "get"}, 2, `unexpected argument "get"`},
 	} {
 		status, _, stderr := execute("", c.args...)
 		if status != c.status || !strings.Contains(stderr, c.reason) {
