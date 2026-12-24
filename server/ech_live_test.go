@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -244,7 +243,9 @@ func TestLiveLink(t *testing.T) {
 			if !given[way(c, o)+form] {
 				chains = append(chains, withOptions(t, c, func(so map[string]any) {
 					delete(so, "fragment")
-					maps.Copy(so, more)
+					for k, v := range more {
+						so[k] = v
+					}
 				}))
 			}
 		}
