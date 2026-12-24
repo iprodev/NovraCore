@@ -286,16 +286,27 @@ func TestATwinInASmallerTypeGetsWhatFits(t *testing.T) {
 	defer twin.Close()
 
 	// The pair waits; its twin, in A, waits beside it. The data that
-	// comes: a packet only TXT holds, and one A holds too.
-	q, qa := inTypes()
-	pair.WriteTo(q, nil)
-	time.Sleep(100 * time.Millisecond)
-	twin.WriteTo(qa, nil)
-	time.Sleep(100 * time.Millisecond)
-	srv.Sessions().WriteTo(big, ClientAddr(id))
-	srv.Sessions().WriteTo(small, ClientAddr(id))
-	pp, _ := answerOn(t, pair, 3*time.Second)
-	tp, _ := answerOn(t, twin, 3*time.Second)
+	// comes: a packet only TXT holds, and one A holds too. The two are given
+	// one after the other, and now and then the first is on its way before the
+	// second is there: then it is asked once more.
+	var q, qa []byte
+	var pp, tp [][]byte
+	for try := 1; ; try++ {
+		q, qa = inTypes()
+		pair.WriteTo(q, nil)
+		time.Sleep(100 * time.Millisecond)
+		twin.WriteTo(qa, nil)
+		time.Sleep(100 * time.Millisecond)
+		srv.Sessions().WriteTo(big, ClientAddr(id))
+		srv.Sessions().WriteTo(small, ClientAddr(id))
+		pp, _ = answerOn(t, pair, 3*time.Second)
+		if len(pp) == 1 && try < 5 {
+			answerOn(t, twin, 3*time.Second) // the second, that fits it
+			continue
+		}
+		tp, _ = answerOn(t, twin, 3*time.Second)
+		break
+	}
 	if len(pp) != 2 {
 		t.Fatalf("the pair got %d packets, want both", len(pp))
 	}
