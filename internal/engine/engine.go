@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -110,23 +109,10 @@ type Config struct {
 	// geosite.dat and geoip.dat that take the place of those that come
 	// with Novra, and the files rules name with ext:.
 	GeoDir string
-	// Web, if set, returns the device's own browser stack while the app
-	// has one (transport.Env.Web), nil while not; the ways.browser
-	// setting can leave it unused.
-	Web func() func(address string, http3 bool) http.RoundTripper
 	// RTC, if set, returns the device's own WebRTC while the app has one
 	// (transport.Env.RTC), nil while not; the ways.browser setting can
-	// leave it unused too.
+	// leave it unused.
 	RTC func() func(ctx context.Context, answer, servers string) (net.Conn, error)
-}
-
-// web is the browser stack the chains are given, while the settings
-// last given let it be used (ApplyBrowser).
-func (e *Engine) web() func(address string, http3 bool) http.RoundTripper {
-	if e.cfg.Web == nil || e.browserOff.Load() {
-		return nil
-	}
-	return e.cfg.Web()
 }
 
 // rtc is the device's WebRTC the chains are given, while the settings
@@ -138,7 +124,7 @@ func (e *Engine) rtc() func(ctx context.Context, answer, servers string) (net.Co
 	return e.cfg.RTC()
 }
 
-// ApplyBrowser takes whether the ways may use the device's browser stack
+// ApplyBrowser takes whether the ways may use the device's browser
 // (ways.browser): for the chains built from now on.
 func (e *Engine) ApplyBrowser(w config.WaysSettings) {
 	e.browserOff.Store(w.Browser == config.BrowserOff)
@@ -281,7 +267,7 @@ type Engine struct {
 	// saving: the device saves its battery or data (SetSaving).
 	saving atomic.Bool
 	// browserOff: the settings last given keep the ways off the device's
-	// browser stack (ApplyBrowser).
+	// browser (ApplyBrowser).
 	browserOff atomic.Bool
 	// hellos is how the ways through a CDN begin (hellos.go).
 	hellos helloNets

@@ -8,7 +8,6 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -29,7 +28,6 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
-	"github.com/iprodev/novracore/internal/hostweb/hostwebtest"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -475,8 +473,8 @@ func TestLookingUpECH(t *testing.T) {
 }
 
 // An XHTTP way's clean addresses of its CDN: where the CDN's name leads
-// nowhere, the way is up through one of them, over HTTP/2, over HTTP/3 and
-// by the host's web stack; the user's own are tried too.
+// nowhere, the way is up through one of them, over HTTP/2 and over HTTP/3; the
+// user's own are tried too.
 func TestTheCleanAddressesOfXHTTP(t *testing.T) {
 	ts, _, x := cdnServer(t, "clean.novra.test", nil)
 	clean := []string{"127.0.0.3", x.addr}
@@ -490,30 +488,23 @@ func TestTheCleanAddressesOfXHTTP(t *testing.T) {
 	_, by := waysOf(t, ts)
 	_, port, _ := net.SplitHostPort(x.addr)
 	dest, body := payloadServer(t, 1<<18)
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(x.ca)
 	for _, tc := range []struct {
 		way, proto string
-		web, own   bool
-	}{{"xhttp:whole", "HTTP/2.0", false, false}, {"xhttp:h3", "HTTP/3.0", false, false}, {"xhttp:whole", "HTTP/2.0", true, false}, {"xhttp:pieces", "HTTP/2.0", false, true}} {
-		name := fmt.Sprintf("%s web=%v own=%v", tc.way, tc.web, tc.own)
+		own        bool
+	}{{"xhttp:whole", "HTTP/2.0", false}, {"xhttp:h3", "HTTP/3.0", false}, {"xhttp:pieces", "HTTP/2.0", true}} {
+		name := fmt.Sprintf("%s own=%v", tc.way, tc.own)
 		c := withOptions(t, by[tc.way], func(o map[string]any) {
 			if s, _ := o["servers"].([]any); len(s) != 2 || s[1] != clean[1] {
 				t.Errorf("%s: the link's clean addresses: %v", name, o["servers"])
 			}
 			o["server"] = "127.0.0.4:" + port // where nothing is
-			if !tc.web {
-				o["ca"] = string(x.ca)
-			}
+			o["ca"] = string(x.ca)
 			if tc.own {
 				delete(o, "servers")
 			}
 		})
 		x.begin()
 		env := transport.Env{}
-		if tc.web {
-			env.Web = hostwebtest.New(roots).Bridge.For
-		}
 		if tc.own {
 			env.CDN = func() transport.CDNWays { return transport.CDNWays{Own: []string{x.addr}} }
 		}

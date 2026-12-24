@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/netip"
 	"sort"
 	"sync"
@@ -78,14 +77,6 @@ type Env struct {
 	// HeldAfter, if set, is how long a way is up and answering before
 	// Ways is told it held.
 	HeldAfter time.Duration
-	// Web, if set, is a web stack of the host's own, a browser's
-	// (Chrome's, in the Android app): the stages whose server needs no
-	// pin, reached straight, make their HTTP requests with it, connecting
-	// to address (host:port) instead of where the requests' name resolves
-	// to, so that what goes on the wire is the browser's in every byte;
-	// http3, over HTTP/3 where UDP gets through, as the browser does with
-	// a site that offers it.
-	Web func(address string, http3 bool) http.RoundTripper
 	// System, if set, returns the resolvers of the network the device is
 	// on (host:port, or an address alone): a DNS carrier counts them, with
 	// those at private addresses, as one service, the network's own.

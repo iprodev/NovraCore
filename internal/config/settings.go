@@ -208,11 +208,10 @@ type WaysSettings struct {
 	// move, a new stream going on the least busy (transport.Env.Lanes):
 	// 1 to MaxLanes; 0 is DefaultLanes.
 	Lanes int `json:"lanes,omitempty"`
-	// Browser: "" (the default), the XHTTP ways whose server needs no pin
-	// make their requests with the device's own browser stack where the
-	// app has one (transport.Env.Web: Chrome's, on Android), so that what
-	// they send is a browser's in every byte; "off", always the engine's
-	// own.
+	// Browser: "" (the default), the WebRTC ways open their channels with the
+	// device's own browser where the app has one (transport.Env.RTC: the
+	// WebView's, on Android), so that what they send is a browser's in every
+	// byte; "off", always the engine's own.
 	Browser string `json:"browser,omitempty"`
 	// Check: "" (the default), while connected and calm, another way or
 	// two is tried now and then, for a moment and a few kilobytes, so that
@@ -228,7 +227,7 @@ const CheckOff = "off"
 func (w WaysSettings) Checks() bool { return w.Check != CheckOff }
 
 // BrowserOff is WaysSettings.Browser for ways that never use the
-// device's browser stack.
+// device's browser.
 const BrowserOff = "off"
 
 // MaxLanes is the most ways.lanes may be; DefaultLanes, what 0 is.
@@ -563,7 +562,7 @@ func (s *Settings) Validate() error {
 	switch s.Ways.Browser {
 	case "", BrowserOff:
 	default:
-		return bad("ways.browser: %q: want \"\" (the browser's stack where there is one) or off", s.Ways.Browser)
+		return bad("ways.browser: %q: want \"\" (the browser's WebRTC where there is one) or off", s.Ways.Browser)
 	}
 	switch s.Ways.Check {
 	case "", CheckOff:

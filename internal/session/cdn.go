@@ -19,7 +19,6 @@ import (
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -83,16 +82,10 @@ type cdnOptions struct {
 // CDN is the client side of the session through a CDN.
 type CDN struct {
 	tunnel
-	below    transport.StreamDialer
+	helloTLS
 	places   cdnPlaces
-	host     string
 	location *url.URL
-	tls      carrier.Options
-	fragment *tlsfrag.Fragment
-	hello    string // hellos.Decoy, hellos.Urgent, or neither
-	ways     func() transport.CDNWays
 	keys     keys
-	logger   *slog.Logger
 }
 
 func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -146,15 +139,9 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
 	}
-	form := ""
-	if opts.Hello != nil {
-		if err := opts.Hello.Validate(); err != nil {
-			return nil, fmt.Errorf("%w: session cdn: hello: %v", transport.ErrBadOptions, err)
-		}
-		if fragment != nil || ech != nil {
-			return nil, fmt.Errorf("%w: session cdn: hello: the ClientHello goes whole, its name as it is (fragment, ech)", transport.ErrBadOptions)
-		}
-		form = opts.Hello.As
+	form, err := helloForm(opts.Hello, fragment, ech != nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
 	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
@@ -177,20 +164,13 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	}
 	places.ech = len(ech) > 0
 	s := &CDN{
-		below:    dialer,
+		helloTLS: helloTLS{
+			way: CDNName, below: dialer, host: opts.Host, tls: tlsOpts, fragment: fragment, hello: form, ways: cdnWaysOf(env),
+			logger: logger.With("component", CDNName),
+		},
 		places:   places,
-		host:     opts.Host,
 		location: location,
-		tls:      tlsOpts,
-		fragment: fragment,
-		hello:    form,
-		ways:     env.CDN,
 		keys:     ks,
-		logger:   logger.With("component", CDNName),
-	}
-	if s.ways == nil {
-		first := hellos.Initial()
-		s.ways = func() transport.CDNWays { return transport.CDNWays{Names: first.Names, TTL: first.TTL} }
 	}
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
@@ -199,7 +179,13 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 // reach makes TLS to the CDN for the server's name, at one of its addresses
 // (reachCDN).
 func (s *CDN) reach(ctx context.Context) (net.Conn, error) {
-	return reachCDN(ctx, s.places, s.logger, s.handshake, func(c net.Conn) { c.Close() })
+	return reachCDN(ctx, s.places, s.logger, s.shake, func(c net.Conn) { c.Close() })
+}
+
+// shake makes TLS to the CDN at at. A WebSocket is opened over HTTP/1.1.
+func (s *CDN) shake(ctx context.Context, at transport.Address) (net.Conn, error) {
+	conn, _, err := s.handshake(ctx, at, []string{"http/1.1"})
+	return conn, err
 }
 
 // CDNProbe makes TLS to the CDN of a CDN way at at, as the way does and
@@ -213,7 +199,7 @@ func CDNProbe(ctx context.Context, below transport.Stage, raw json.RawMessage, a
 	s := st.(*CDN)
 	defer s.Close()
 	start := time.Now()
-	conn, err := s.handshake(ctx, at)
+	conn, err := s.shake(ctx, at)
 	if err != nil {
 		return 0, err
 	}
@@ -257,47 +243,6 @@ func echOf(configs map[string]string, host string, f carrier.Fingerprint, fragme
 	return ech, nil
 }
 
-// handshake makes TLS to the CDN at at, for the server's name.
-func (s *CDN) handshake(ctx context.Context, at transport.Address) (net.Conn, error) {
-	var conn net.Conn
-	var err error
-	switch s.hello {
-	case hellos.Decoy:
-		conn, err = s.behindDecoy(ctx, at)
-	case hellos.Urgent:
-		conn, err = s.tlsOver(ctx, func(ctx context.Context) (net.Conn, error) { return urgently(ctx, s.below, at) })
-	default:
-		conn, err = s.tlsOver(ctx, func(ctx context.Context) (net.Conn, error) { return inPieces(ctx, s.below, at, s.fragment) })
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("session cdn: TLS at %s: %w", at.String(), err)
-	}
-	return conn, nil
-}
-
-// tlsOver makes TLS for the server's name over what dial makes. A WebSocket
-// is opened over HTTP/1.1.
-func (s *CDN) tlsOver(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
-	conn, _, err := s.tls.DialTLS(ctx, s.host, []string{"http/1.1"}, dial)
-	return conn, err
-}
-
-// inPieces is a connection to at, whose first message is cut as fragment
-// says, if it is given.
-func inPieces(ctx context.Context, below transport.StreamDialer, at transport.Address, fragment *tlsfrag.Fragment) (net.Conn, error) {
-	raw, err := below.DialStream(ctx, at)
-	if err != nil || fragment == nil {
-		return raw, err
-	}
-	if tcp, ok := raw.(*net.TCPConn); ok {
-		tcp.SetNoDelay(true)
-	}
-	return tlsfrag.Client(raw, *fragment), nil
-}
-
 func (s *CDN) Name() string                       { return CDNName }
 func (s *CDN) Capabilities() transport.Capability { return transport.CapTunnel }
 
@@ -307,19 +252,7 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	for tries := 1; ; tries++ {
-		l, shown, err := s.dialOnce(ctx)
-		if err == nil || shown == "" || ctx.Err() != nil || !stopped(err) {
-			return l, err
-		}
-		// Behind a decoy it answered, and was stopped with the few packets
-		// after: another name is shown, while there is one.
-		ways := s.ways()
-		ways.NameFailed(shown)
-		if !ways.Known.Left(ways.Names) || tries >= len(ways.Names) {
-			return nil, err
-		}
-	}
+	return s.eachName(ctx, s.dialOnce)
 }
 
 // dialOnce makes a connection, and opens the session's own on it. shown is the
@@ -329,16 +262,11 @@ func (s *CDN) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
-	dl, ok := ctx.Deadline()
-	if c, behind := conn.(shownConn); behind {
-		shown = c.name
-		if soon := time.Now().Add(2 * decoy.AnswersWithin); !ok || soon.Before(dl) {
-			dl, ok = soon, true
-		}
+	shown, until := shownOn(conn)
+	if dl, ok := ctx.Deadline(); ok && (until.IsZero() || dl.Before(until)) {
+		until = dl
 	}
-	if ok {
-		conn.SetDeadline(dl)
-	}
+	conn.SetDeadline(until)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
 	ws, err := s.open(conn)
 	if err != nil {

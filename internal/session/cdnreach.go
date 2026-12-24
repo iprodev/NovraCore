@@ -34,9 +34,8 @@ type cdnPlaces struct {
 	// udp: over HTTP/3. An address that answers over TCP says nothing of
 	// UDP, nor the other way about.
 	udp bool
-	// ech: the name is asked for encrypted; web: the host's web stack makes
-	// the connections, which says nothing of its steps. For the log alone.
-	ech, web bool
+	// ech: the name is asked for encrypted. For the log alone.
+	ech bool
 }
 
 // newCDNPlaces reads the addresses more in servers, each alone or with its
@@ -207,8 +206,6 @@ func (p cdnPlaces) far(steps map[string]int, err error) string {
 		return "the hello was answered, then the connection was cut"
 	case done(phase.Answer):
 		return "the hello was answered, but the handshake did not end"
-	case p.web:
-		return "no answer (the device's web stack asked)"
 	case p.udp:
 		return "the hello was sent, with no answer"
 	case done(phase.Connect) && cut:
