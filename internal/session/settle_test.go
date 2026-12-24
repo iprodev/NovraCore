@@ -19,7 +19,7 @@ func (w *way) answers(d *durable, now time.Time, took time.Duration) {
 		w.stalled, w.upSince = false, now
 		w.minRTT = took
 	}
-	d.reconsider()
+	d.reconsider(now)
 }
 
 // Two ways, as seen on a mobile network: one that took 153 ms and now takes
@@ -99,13 +99,79 @@ func TestAWayIsTakenByWhatItTakesNow(t *testing.T) {
 	was := &way{rtt: 900 * time.Millisecond, sample: 1100 * time.Millisecond, minRTT: 150 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
 	in := &way{rtt: time.Second, minRTT: time.Second, heard: now, wake: make(chan struct{}, 1)}
 	d.ways, d.primary = []*way{was, in}, in
-	d.reconsider()
+	d.reconsider(now)
 	if d.primary != in {
 		t.Error("moved to a way that took 150 ms once and takes a second now")
 	}
 	was.rtt, was.sample = 200*time.Millisecond, 180*time.Millisecond
-	d.reconsider()
+	d.reconsider(now)
 	if d.primary != was {
 		t.Error("did not move to a way that takes a fifth of the time")
+	}
+}
+
+// A way that is much quicker, but was not heard of for a while, may have stopped
+// since, as where a network stopped all there were: the session is not moved to
+// it from one that answers before it was asked, and answered.
+func TestAWayNotHeardOfIsAskedFirst(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	was := &way{rtt: 160 * time.Millisecond, minRTT: 150 * time.Millisecond, heard: now.Add(-3 * time.Second), wake: make(chan struct{}, 1)}
+	in := &way{rtt: 500 * time.Millisecond, minRTT: 500 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
+	for _, last := range []bool{false, true} { // off a way over DNS too
+		in.last = last
+		d.ways, d.primary = []*way{was, in}, in
+		was.heard, was.pingNow = now.Add(-3*time.Second), false
+		if in.answers(d, now, 500*time.Millisecond); d.primary != in {
+			t.Errorf("over DNS %v: moved to a way that said nothing for three seconds", last)
+		}
+		if !was.pingNow {
+			t.Errorf("over DNS %v: the way was not asked", last)
+		}
+		if was.answers(d, now.Add(160*time.Millisecond), 160*time.Millisecond); d.primary != was {
+			t.Errorf("over DNS %v: not moved to the way once it answered", last)
+		}
+	}
+}
+
+// Where the way in use fell silent, one that was not heard of since it was asked
+// may have stopped with it, however quick it was: the session goes on over one
+// that was heard of since; and where there is none, no way counts as answering.
+func TestAWayThatMayHaveStoppedToo(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	asked := now.Add(-3 * time.Second)
+	newWay := func(name string, rtt, heard time.Duration) *way {
+		return &way{name: name, rtt: rtt, minRTT: rtt, heard: now.Add(-heard), wake: make(chan struct{}, 1)}
+	}
+	silent := newWay("silent", 200*time.Millisecond, 3500*time.Millisecond)
+	silent.pingAt, silent.askedAt = asked, asked
+	beside := newWay("beside", 150*time.Millisecond, 4*time.Second)
+	fresh := newWay("fresh", 600*time.Millisecond, 100*time.Millisecond)
+
+	d.ways, d.primary = []*way{silent, beside}, silent
+	if d.answered() {
+		t.Error("a way is said to answer that was not heard of since the other was asked")
+	}
+	d.ways = append(d.ways, fresh)
+	if !d.answered() {
+		t.Error("the way that answers is not said to")
+	}
+	d.mu.Lock()
+	d.passOver(silent)
+	d.mu.Unlock()
+	if d.primary != fresh {
+		t.Errorf("the session goes on over the way %q", d.primary.name)
+	}
+	// Heard of again, the quicker is the better.
+	beside.heard = now
+	if b := d.best(); b != beside {
+		t.Errorf("the best is said to be the way %q", b.name)
+	}
+	// And with none silent, however long ago it was heard of.
+	silent.pingAt, silent.stalled = time.Time{}, false
+	beside.heard = now.Add(-9 * time.Second)
+	if b := d.best(); b != beside || !d.answered() {
+		t.Errorf("with none silent, the best is said to be the way %q", b.name)
 	}
 }

@@ -1213,7 +1213,11 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 		return errors.New("the server no longer keeps sessions that can move")
 	}
 	over := context.AfterFunc(ctx, func() { l.raw.SetDeadline(time.Now()) })
-	own, err := t.joinAs(ln, cs, l, true)
+	// In the place of the one that carries the session only where that is the
+	// one that is made anew: asked, for it answers nothing but its own small
+	// words, or where none answers (joinAs). Another way of the session may
+	// carry it already, which the server would leave for this one.
+	own, err := t.joinAs(ln, cs, l, asked)
 	if !over() && err == nil {
 		// Called off as it was joined: its deadline may be past.
 		cs.d.leave(own)

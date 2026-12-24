@@ -530,6 +530,23 @@ func (w *way) takes() time.Duration {
 	return max(w.rtt, w.sample)
 }
 
+// heardLately is how lately a way must have said a word for the session to be
+// moved to it.
+const heardLately = time.Second
+
+// answersNow reports whether w said a word just now. One that did not is asked,
+// unless it was, and looked at again once it answers. Under durable.mu.
+func (w *way) answersNow(now time.Time) bool {
+	if now.Sub(w.heard) < heardLately {
+		return true
+	}
+	if w.pingAt.IsZero() && !w.pingNow {
+		w.pingNow = true
+		w.kick()
+	}
+	return false
+}
+
 // minRTTWindow is how long the shortest round trip of a way stands: a way
 // whose path got longer is known by it after this.
 const minRTTWindow = 30 * time.Second
@@ -1251,10 +1268,24 @@ func (w *way) said(attrs ...any) []any {
 	return attrs
 }
 
+// lateSince is since when an answer is owed on a way of the session that is late
+// with it, on the last of them; zero while none is. A way not heard of since then
+// may have stopped with that one, which it was not asked to tell. Under mu.
+func (d *durable) lateSince(now time.Time) (since time.Time) {
+	for _, w := range d.ways {
+		if !w.gone && !w.leaving && w.silentFor(now) >= d.stallAfter(w) && w.askedAt.After(since) {
+			since = w.askedAt
+		}
+	}
+	return since
+}
+
 // best is the way to carry the session's bytes in standby: of those that
-// answer, one not over DNS, of those one that did not stop lately
-// (settled), and of those the quickest. Under mu.
+// answer, one heard of since another was asked that is late (lateSince), of
+// those one not over DNS, of those one that did not stop lately (settled), and
+// of those the quickest. Under mu.
 func (d *durable) best() *way {
+	late := d.lateSince(time.Now())
 	var b *way
 	for _, w := range d.ways {
 		switch {
@@ -1263,6 +1294,10 @@ func (d *durable) best() *way {
 			b = w
 		case b.stalled != w.stalled:
 			if b.stalled {
+				b = w
+			}
+		case b.heard.After(late) != w.heard.After(late):
+			if w.heard.After(late) {
 				b = w
 			}
 		case b.last != w.last:
@@ -1286,8 +1321,9 @@ func (d *durable) best() *way {
 // over, but never to a way over DNS. Not to one that stopped lately, until
 // it has answered for a while (settled), nor off DNS to one that stopped
 // again and again; and by how long that takes now, not how long it took
-// once. Ways alike stay as they are. Under mu.
-func (d *durable) reconsider() {
+// once; nor to one not heard of just now, which may have stopped since: it is
+// asked first (answersNow). Ways alike stay as they are. Under mu.
+func (d *durable) reconsider(now time.Time) {
 	p := d.primary
 	if p == nil {
 		return
@@ -1295,7 +1331,7 @@ func (d *durable) reconsider() {
 	if p.last {
 		var to *way
 		for _, w := range d.ways {
-			if w.last || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() {
+			if w.last || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() || !w.answersNow(now) {
 				continue
 			}
 			if to == nil || w.base() > 0 && (to.base() == 0 || w.base() < to.base()) {
@@ -1314,7 +1350,7 @@ func (d *durable) reconsider() {
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.last || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) {
+		if w == p || w.last || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) || !w.answersNow(now) {
 			continue
 		}
 		if to == nil || w.takes() < to.takes() {
@@ -1630,7 +1666,7 @@ func (d *durable) readLoop(w *way) {
 					d.log.Debug("a way answers again", w.said("rtt", w.rtt)...)
 					d.relieve()
 				}
-				d.reconsider()
+				d.reconsider(now)
 				d.kickCarriers()
 			}
 			ok = d.ackFrom(binary.BigEndian.Uint64(p[8:]), binary.BigEndian.Uint64(p[16:]), now)
@@ -1902,13 +1938,15 @@ func (d *durable) state(w *way) (lived time.Duration, carried, got uint64, count
 }
 
 // answered reports whether any of the session's ways answers: one neither
-// passed over nor late with an answer.
+// passed over nor late with an answer, and heard of since another was asked that
+// is late (lateSince).
 func (d *durable) answered() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
+	late := d.lateSince(now)
 	for _, w := range d.ways {
-		if !w.gone && !w.leaving && !w.stalled && w.silentFor(now) < d.stallAfter(w) {
+		if !w.gone && !w.leaving && !w.stalled && w.silentFor(now) < d.stallAfter(w) && w.heard.After(late) {
 			return true
 		}
 	}
