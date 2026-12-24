@@ -124,6 +124,12 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 		try.KB = []int{int((c.BytesUp + 512) >> 10), int((c.BytesDown + 512) >> 10)}
 		if p := c.Ports; p != nil {
 			try.Moves, try.Stops, try.StopsAt = p.Moves, p.Stops, p.After
+			switch {
+			case p.Calls > 0:
+				try.STUN = relay.STUNHelped
+			case p.Calls < 0:
+				try.STUN = relay.STUNNoHelp
+			}
 		}
 	}
 	return try, true

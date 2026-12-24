@@ -15,17 +15,19 @@ import (
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/stunmsg"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
 )
 
 // stoppingNet is a network before a server's UDP ports that lets so many
 // packets of each connection through, one of the client's sockets and one
-// port, both ways together, and then stops it without a word. What it lets
-// through takes a while.
+// port, both ways together, and then stops it without a word; but for those
+// that begin as a call does, with calls. What it lets through takes a while.
 type stoppingNet struct {
 	base, server int // its first port, and the server's
 	most         int
+	calls        bool
 	conns        []*net.UDPConn
 	up, down     chan underWay
 
@@ -33,6 +35,7 @@ type stoppingNet struct {
 	clients map[netip.AddrPort]*net.UDPConn // where a client's packets go on from
 	packets map[string]int
 	stopped map[string]bool
+	call    map[string]bool // those that began as a call does
 }
 
 type underWay struct {
@@ -40,10 +43,10 @@ type underWay struct {
 	send func()
 }
 
-func newStoppingNet(t *testing.T, server, ports, most int, takes time.Duration) *stoppingNet {
+func newStoppingNet(t *testing.T, server, ports, most int, calls bool, takes time.Duration) *stoppingNet {
 	t.Helper()
-	n := &stoppingNet{base: freeUDPRange(t, ports), server: server, most: most, up: make(chan underWay, 4096), down: make(chan underWay, 4096),
-		clients: map[netip.AddrPort]*net.UDPConn{}, packets: map[string]int{}, stopped: map[string]bool{}}
+	n := &stoppingNet{base: freeUDPRange(t, ports), server: server, most: most, calls: calls, up: make(chan underWay, 4096), down: make(chan underWay, 4096),
+		clients: map[netip.AddrPort]*net.UDPConn{}, packets: map[string]int{}, stopped: map[string]bool{}, call: map[string]bool{}}
 	over := make(chan struct{})
 	for _, ch := range []chan underWay{n.up, n.down} {
 		go func() {
@@ -73,7 +76,7 @@ func newStoppingNet(t *testing.T, server, ports, most int, takes time.Duration) 
 				if err != nil {
 					return
 				}
-				if out := n.on(from, takes); n.passes(from, i) {
+				if out := n.on(from, takes); n.passes(from, i, b[:size]) {
 					to := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(n.server+i))
 					n.up <- underWay{time.Now().Add(takes), func() { out.WriteToUDPAddrPort(b[:size], to) }}
 				}
@@ -113,7 +116,7 @@ func (n *stoppingNet) on(client netip.AddrPort, takes time.Duration) *net.UDPCon
 			if err != nil {
 				return
 			}
-			if i := int(from.Port()) - n.server; i >= 0 && i < len(n.conns) && n.passes(client, i) {
+			if i := int(from.Port()) - n.server; i >= 0 && i < len(n.conns) && n.passes(client, i, nil) {
 				n.down <- underWay{time.Now().Add(takes), func() { n.conns[i].WriteToUDPAddrPort(b[:size], client) }}
 			}
 		}
@@ -121,11 +124,15 @@ func (n *stoppingNet) on(client netip.AddrPort, takes time.Duration) *net.UDPCon
 	return c
 }
 
-func (n *stoppingNet) passes(client netip.AddrPort, port int) bool {
+func (n *stoppingNet) passes(client netip.AddrPort, port int, p []byte) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	k := fmt.Sprint(client, " ", port)
-	if n.packets[k] >= n.most {
+	if m, ok := stunmsg.Parse(p); ok && n.packets[k] == 0 {
+		_, ofACall := m.Get(stunmsg.AttrMessageIntegrity)
+		n.call[k] = ofACall
+	}
+	if n.packets[k] >= n.most && !(n.calls && n.call[k]) {
 		n.stopped[k] = true
 		return false
 	}
@@ -134,12 +141,18 @@ func (n *stoppingNet) passes(client netip.AddrPort, port int) bool {
 }
 
 // Through a network that stops each connection after 40 packets, a way over
-// QUIC goes on: over the next port once one was stopped, and from then on over
-// the next before; one made after it, knowing, is never silent. So it is to a
-// server with one port, over a socket after another.
+// QUIC goes on: over the next port once one was stopped, which begins as a call
+// does. Where the network lets those through, no other is ever stopped, or
+// left before its time; where it does not, each is left before from then on. A
+// way made after it, knowing, is never silent. So it is to a server with one
+// port, over a socket after another.
 func TestPortsAreLeftBeforeTheNetworkStopsThem(t *testing.T) {
-	for _, ports := range []int{12, 1} {
-		t.Run(fmt.Sprintf("%d ports", ports), func(t *testing.T) {
+	for _, tc := range []struct {
+		ports int
+		calls bool
+	}{{12, false}, {1, false}, {12, true}, {1, true}} {
+		ports := tc.ports
+		t.Run(fmt.Sprintf("%d ports, calls let through %v", ports, tc.calls), func(t *testing.T) {
 			t.Parallel()
 			base := freeUDPRange(t, ports)
 			ts := startServer(t, func(f *File) {
@@ -149,7 +162,7 @@ func TestPortsAreLeftBeforeTheNetworkStopsThem(t *testing.T) {
 				}
 				f.Inbounds = []Inbound{in}
 			})
-			n := newStoppingNet(t, base, ports, 40, 40*time.Millisecond)
+			n := newStoppingNet(t, base, ports, 40, tc.calls, 40*time.Millisecond)
 			dest, body := payloadServer(t, 96<<10)
 			link, _ := ts.UserLink("alice")
 			p, _ := config.DecodeLink(link)
@@ -181,14 +194,18 @@ func TestPortsAreLeftBeforeTheNetworkStopsThem(t *testing.T) {
 					}
 				}
 				ch.Close()
-				if l := limits.Learned(); len(l.Stops) == 0 || l.After < 5 || run == 1 && len(l.Stops) > knew+1 {
+				l := limits.Learned()
+				if tc.calls && (len(l.Stops) != 1 || !l.Proved || l.After != 0) {
+					t.Errorf("run %d: learned %+v", run, l)
+				}
+				if !tc.calls && (len(l.Stops) == 0 || l.After < 5 || run == 1 && len(l.Stops) > knew+1) {
 					t.Errorf("run %d: learned %+v, %d stops before it", run, l, knew)
 				}
 			}
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if len(n.packets) < 12 {
-				t.Errorf("only %d connections", len(n.packets))
+			if tc.calls && (len(n.packets) != 3 || len(n.stopped) != 1) || !tc.calls && len(n.packets) < 12 {
+				t.Errorf("%d connections, %d stopped", len(n.packets), len(n.stopped))
 			}
 			t.Logf("%d connections, %d of them stopped", len(n.packets), len(n.stopped))
 		})

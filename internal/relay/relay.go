@@ -280,6 +280,11 @@ type Try struct {
 	Moves   int   `json:"moves,omitempty"`
 	Stops   int   `json:"stops,omitempty"`
 	StopsAt []int `json:"stops_at,omitempty"`
+	// STUN is whether it helped a QUIC way that ports begin as a call does,
+	// with STUN, once the network had stopped one that did not, then or
+	// before: STUNHelped, STUNNoHelp, or "" where that is not known, as where
+	// none was stopped. Clients from 0.83 on.
+	STUN string `json:"stun,omitempty"`
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
 	// "tls", "dns", "no_traffic", "account", "ech_rejected", "given_up"
 	// (the user called connecting off, having waited) or "other".
@@ -299,6 +304,16 @@ const (
 	// FateChoked: nothing more came on it, though another connection
 	// answered: the network stopped it.
 	FateChoked = "choked"
+)
+
+// Whether a call's beginning helped (Try.STUN).
+const (
+	// STUNHelped: a port that began so let twice as many packets through as
+	// the one that was stopped, or more.
+	STUNHelped = "helped"
+	// STUNNoHelp: one that began so was stopped as soon, or none was
+	// answered. From then on ports are left before they are stopped.
+	STUNNoHelp = "no"
 )
 
 // maxReport bounds a report's JSON, and maxTries its tries.
