@@ -110,6 +110,9 @@ type rule struct {
 	any    bool
 	// plain has the simple request of before count as a call's beginning too.
 	plain bool
+	// inbound is what a packet of the server's on a connection not known, or
+	// forgotten, does: "pass", "drop", or "begin" one, which is no call.
+	inbound string
 
 	mu    sync.Mutex
 	flows map[flowKey]*flowSeen
@@ -155,6 +158,9 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) bool {
 	f := r.flows[k]
 	if f != nil && r.forget > 0 && now.Sub(f.last) >= r.forget {
 		f = nil
+	}
+	if f == nil && !up && r.inbound != "begin" {
+		return open || r.kind == "" || r.inbound == "pass"
 	}
 	if f == nil {
 		f = &flowSeen{flowKey: k, began: now, last: now, white: call, most: r.lo}

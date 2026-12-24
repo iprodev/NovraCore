@@ -73,6 +73,7 @@ func main() {
 	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
 	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
 	flag.BoolVar(&o.rule.any, "any", false, "a packet to the client keeps it from forgetting too")
+	flag.StringVar(&o.rule.inbound, "inbound", "pass", "what a packet to the client does on a connection the filter has forgotten: pass, drop, or begin one that is no call")
 	flag.BoolVar(&o.rule.plain, "plain", false, "a STUN request with nothing in it is a call to it as well")
 	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
 	flag.DurationVar(&o.openAt, "open-at", 0, "when the rule ends")
@@ -386,7 +387,8 @@ func (u *user) live(ctx context.Context, idle bool) {
 // where it ended.
 func (u *user) chat(ctx context.Context, idle bool) {
 	type one struct {
-		c net.Conn
+		c     net.Conn
+		first int // the first message on it
 	}
 	var conn atomic.Pointer[one]
 	open := func() {
@@ -395,7 +397,9 @@ func (u *user) chat(ctx context.Context, idle bool) {
 			return
 		}
 		c.SetDeadline(time.Time{})
-		o := &one{c}
+		u.mu.Lock()
+		o := &one{c, len(u.sent)}
+		u.mu.Unlock()
 		conn.Store(o)
 		go func() {
 			r := bufio.NewReader(c)
@@ -431,20 +435,20 @@ func (u *user) chat(ctx context.Context, idle bool) {
 		if idle && time.Until(end) > 10*time.Second {
 			continue
 		}
+		o := conn.Load()
 		u.mu.Lock()
 		i := len(u.sent)
 		u.sent = append(u.sent, time.Now())
 		// A message without an answer for ten seconds: the connection is
 		// opened again, as an application does.
 		stuck := false
-		for j := i - 1; j >= 0 && !stuck; j-- {
+		for j := i - 1; o != nil && j >= o.first && !stuck; j-- {
 			if _, ok := u.took[j]; ok {
 				break
 			}
 			stuck = time.Since(u.sent[j]) > 10*time.Second
 		}
 		u.mu.Unlock()
-		o := conn.Load()
 		if o == nil || stuck {
 			if !opening.Swap(true) {
 				go func() {
@@ -605,6 +609,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 			pages = append(pages, p)
 		}
 	}
+	inOrder := slices.Clone(pages)
 	slices.Sort(pages)
 	mid := func(d []time.Duration, q float64) float64 {
 		if len(d) == 0 {
@@ -620,7 +625,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
 	told, conns, stopped, calls := o.rule.told(since.Add(-time.Hour))
 	if o.results != "" {
-		b, _ := json.Marshal(result{Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(pages), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
+		b, _ := json.Marshal(result{Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(inOrder), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
 			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept})
 		if f, err := os.OpenFile(o.results, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 			f.Write(append(b, '\n'))
