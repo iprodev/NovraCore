@@ -96,7 +96,7 @@ const (
 	maxFrame   = 1<<16 - 1
 	// fillMost is how much a way is filled in all, however often it is
 	// asked: none of it is counted as the user's.
-	fillMost = transport.ProofSize
+	fillMost = transport.ProofMost
 )
 
 // durableConfig sets how a durable connection waits and keeps.

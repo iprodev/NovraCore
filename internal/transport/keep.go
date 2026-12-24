@@ -148,6 +148,11 @@ type Mover interface {
 // its first packets, ten or a few dozen, has stopped it by then.
 const ProofSize = 64 << 10
 
+// ProofMost is the most a way is filled with: where one that brought ProofSize
+// was stopped soon after, those made next on the network are to bring more
+// before they are taken (Env.ProveSize).
+const ProofMost = 4 * ProofSize
+
 // Prover is implemented by stages whose own way is filled when it is made
 // (Env.Prove), by its server, or, to WARP, by one that is asked through it: Proof
 // says how that goes; ok false where it was not asked for, the server not knowing

@@ -180,11 +180,45 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 	if err := probedOrTaken(ch, probed); err != nil {
 		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}
-	if ctx.Err() != nil {
+	itself := answersItself(ctx, ch)
+	switch {
+	case ctx.Err() != nil:
 		return p, ctx.Err()
+	case !itself:
+		if now, ok := provesOf(ch); ok {
+			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+		}
+		p.health = choked
+		return p, errChoked
 	}
 	quiet(ch, false)
 	return p, nil
+}
+
+// answersItself reports whether ch's own way answers, now that what was asked
+// through ch was answered: that goes over any way of the session, and so over
+// that of another chain which came up beside ch's while that one was silent.
+// Such a one is waited for as any that is silent.
+func answersItself(ctx context.Context, ch *chain.Chain) bool {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		own, ok := ownOf(ch)
+		if !ok {
+			return standing(ch) // lost meanwhile; or it cannot be told
+		}
+		if own.Silent == 0 {
+			return true
+		}
+		if own.Silent >= knob(&provesSilent) && !movingOf(ch) {
+			return false
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // probedOrTaken waits for what the probe of ch comes to, or for its server to

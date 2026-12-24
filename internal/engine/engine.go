@@ -1407,7 +1407,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		has := s.held()
 		e.userOrdered(has.Profile, network)
 		// Those the server no longer gives come after those it does.
-		tries := config.DNSLast(has.Chains, config.OldLast(has.Chains, e.lastTheLost(s, has.places(e.orderAll(has.now(), remembered, network, time.Now())))))
+		tries := e.shortLast(network, has.Chains, has.places(e.orderAll(has.now(), remembered, network, time.Now())), time.Now())
+		tries = config.DNSLast(has.Chains, config.OldLast(has.Chains, e.lastTheLost(s, tries)))
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.

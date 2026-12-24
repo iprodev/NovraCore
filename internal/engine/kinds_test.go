@@ -32,6 +32,7 @@ import (
 // all dropping everything, the new ones too, once it is off.
 type lineWay struct {
 	ln     net.Listener
+	target string
 	fade   time.Duration
 	made   atomic.Int64
 	off    atomic.Bool
@@ -48,7 +49,7 @@ func newLineWay(t *testing.T, target string, fade time.Duration) *lineWay {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &lineWay{ln: ln, fade: fade}
+	w := &lineWay{ln: ln, target: target, fade: fade}
 	t.Cleanup(func() {
 		ln.Close()
 		w.mu.Lock()
@@ -152,6 +153,7 @@ type kindsBench struct {
 	echo        string
 	socks       atomic.Pointer[string]
 	settings    config.Settings
+	options     ConnectOptions
 	// asking are the asks made beside the test (askBeside), waited for
 	// once it ends.
 	asking        sync.WaitGroup
@@ -205,27 +207,16 @@ func newKindsBench(t *testing.T, ctx context.Context, tlsFade time.Duration, wit
 	b.tls = newLineWay(t, fmt.Sprintf("127.0.0.1:%d", tlsPort), tlsFade)
 	b.x = newLineWay(t, fmt.Sprintf("127.0.0.1:%d", xPort), 0)
 	b.ssh = newLineWay(t, fmt.Sprintf("127.0.0.1:%d", sshPort), 0)
-	through := func(c config.Chain, addr string) config.Chain {
-		var opts map[string]any
-		if err := json.Unmarshal(c.Session.Options, &opts); err != nil {
-			t.Fatal(err)
-		}
-		opts["server"] = addr
-		stage := *c.Session
-		stage.Options, _ = json.Marshal(opts)
-		c.Session = &stage
-		return c
-	}
 	for i, c := range p.Chains {
 		switch {
 		case c.OverDNS():
 			b.dnsAt = i
 		case c.Session.Type == "tls":
-			b.tlsAt, p.Chains[i] = i, through(c, b.tls.addr())
+			b.tlsAt, p.Chains[i] = i, through(t, c, b.tls.addr())
 		case c.Session.Type == "xhttp":
-			b.xAt, p.Chains[i] = i, through(c, b.x.addr())
+			b.xAt, p.Chains[i] = i, through(t, c, b.x.addr())
 		case c.Session.Type == "ssh":
-			b.sshAt, p.Chains[i] = i, through(c, b.ssh.addr())
+			b.sshAt, p.Chains[i] = i, through(t, c, b.ssh.addr())
 		}
 	}
 	if b.tlsAt < 0 || b.xAt < 0 || b.sshAt < 0 || withDNS && b.dnsAt < 0 {
@@ -248,10 +239,24 @@ func newKindsBench(t *testing.T, ctx context.Context, tlsFade time.Duration, wit
 	return b
 }
 
+// through is way c with its server reached at addr.
+func through(t *testing.T, c config.Chain, addr string) config.Chain {
+	t.Helper()
+	var opts map[string]any
+	if err := json.Unmarshal(c.Session.Options, &opts); err != nil {
+		t.Fatal(err)
+	}
+	opts["server"] = addr
+	stage := *c.Session
+	stage.Options, _ = json.Marshal(opts)
+	c.Session = &stage
+	return c
+}
+
 // connect connects the engine, and waits until it is.
 func (b *kindsBench) connect(t *testing.T) {
 	t.Helper()
-	if err := b.e.Connect(b.ctx, b.p, b.settings, ConnectOptions{}); err != nil {
+	if err := b.e.Connect(b.ctx, b.p, b.settings, b.options); err != nil {
 		t.Fatal(err)
 	}
 	for st := b.e.Status(); st.State != StateConnected; st = b.e.Status() {

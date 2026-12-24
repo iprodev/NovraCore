@@ -88,6 +88,9 @@ const (
 	// may say of a way it adds that it comes in place of the one that
 	// carried the session (see the session package).
 	Fill Features = 1 << 4
+	// FillMore: with Fill, the server fills a way with more than 64 KiB where
+	// so much is asked for, up to four times that.
+	FillMore Features = 1 << 5
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in

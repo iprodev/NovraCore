@@ -74,6 +74,9 @@ type Env struct {
 	// be told whether it carries more than the first bytes a network lets
 	// through (Prover).
 	Prove bool
+	// ProveSize is with how many bytes, where more than ProofSize; a server that
+	// fills a way with no more than that is asked for as much.
+	ProveSize uint64
 	// HeldAfter, if set, is how long a way is up and answering before
 	// Ways is told it held.
 	HeldAfter time.Duration

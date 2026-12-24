@@ -58,7 +58,7 @@ func parseKeys(server, user string) (keys, error) {
 // without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad|noise.Fill, deviceName())
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad|noise.Fill|noise.FillMore, deviceName())
 		if agreed&noise.Ways == 0 {
 			agreed = 0
 		}
@@ -108,6 +108,7 @@ type leg struct {
 	leaves bool // and lets their ways go when asked (noise.Leave)
 	pads   bool // and takes pad frames (noise.Pad)
 	fills  bool // and fills a way when asked (noise.Fill)
+	more   bool // and with more than transport.ProofSize (noise.FillMore)
 	// meter counts the packets of the leg's connections.
 	meter *wire.Meter
 	// outgrown, if set, is closed once the link below has no room any
@@ -144,6 +145,7 @@ func (l *leg) agreedOn(agreed noise.Features) *leg {
 	l.leaves = l.resume && agreed&noise.Leave != 0
 	l.pads = l.resume && agreed&noise.Pad != 0
 	l.fills = l.resume && agreed&noise.Fill != 0
+	l.more = l.fills && agreed&noise.FillMore != 0
 	return l
 }
 
@@ -324,6 +326,11 @@ func (cfg *ServerConfig) logger() *slog.Logger {
 // false only in tests, for a server from before.
 var serverLeaves = true
 
+// serverFillsMore says that a server fills a way with more than 64 KiB where so
+// much is asked for (noise.FillMore); without, it is as one of before (a
+// variable for tests).
+var serverFillsMore = true
+
 // Secured is a connection whose handshake is done, ready to Run.
 type Secured struct {
 	conn   *noise.Conn
@@ -388,6 +395,9 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 			offer |= noise.Leave
 		}
 		offer |= noise.Pad | noise.Fill
+		if serverFillsMore {
+			offer |= noise.FillMore
+		}
 	}
 	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {

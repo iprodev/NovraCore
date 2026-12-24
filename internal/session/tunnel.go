@@ -81,6 +81,7 @@ type tunnel struct {
 	ways      func(transport.WayNews) // transport.Env.Ways
 	heldAfter time.Duration           // transport.Env.HeldAfter
 	prove     bool                    // transport.Env.Prove
+	proveSize uint64                  // transport.Env.ProveSize
 	trial     *transport.Gate         // transport.Env.Trial
 	// quiet: the engine is leaving the stage, which makes its ways again
 	// no more (Quiet).
@@ -133,7 +134,7 @@ const MaxLanes = 4
 // setup gives the tunnel what it dials with and what it is.
 func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
 	t.dial, t.keep, t.key, t.split, t.renew, t.log, t.ways = dial, env.Keep, ks.id(), env.Split, env.Renew, log, env.Ways
-	t.heldAfter, t.prove, t.trial = env.HeldAfter, env.Prove, env.Trial
+	t.heldAfter, t.prove, t.proveSize, t.trial = env.HeldAfter, env.Prove, env.ProveSize, env.Trial
 	t.wantLanes.Store(int32(min(max(env.Lanes, 1), MaxLanes)))
 	t.lanes = []*lane{{n: 0}}
 	t.trouble = make(chan struct{}, 1)
@@ -209,7 +210,8 @@ func soonClosed(polite func(), m *wire.Meter) func() {
 }
 
 // optionsOf are the options of the lane's own way in cs, over l. The stage's
-// first way is filled by the server where that is asked for (Env.Prove).
+// first way is filled by the server where that is asked for (Env.Prove), with
+// as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
 	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, shown: l.shown}
 	if !t.last {
@@ -217,6 +219,9 @@ func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
 	}
 	if ln.n == 0 && t.prove && t.proved.CompareAndSwap(false, true) {
 		o.ask = transport.ProofSize
+		if l.more {
+			o.ask = uint32(min(max(t.proveSize, transport.ProofSize), transport.ProofMost))
+		}
 	}
 	return o
 }
