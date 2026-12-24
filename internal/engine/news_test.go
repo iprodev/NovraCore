@@ -25,10 +25,11 @@ func TestANetworkChangeEndsTheWait(t *testing.T) {
 	if err := e.Connect(ctx, profileOf("a"), settingsFor(), ConnectOptions{KeepTrying: true}); err != nil {
 		t.Fatal(err)
 	}
+	// At once retryAtOnce times more, and then after a minute.
 	deadline := time.Now().Add(5 * time.Second)
-	for w.Builds() == "" {
+	for tries := 0; tries < 1+retryAtOnce; tries += len(strings.Fields(w.Builds())) {
 		if time.Now().After(deadline) {
-			t.Fatal("no attempt")
+			t.Fatalf("%d attempts", tries)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
