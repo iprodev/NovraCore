@@ -264,3 +264,89 @@ func TestAnUploadGoesOnAfterItsWaysWereCut(t *testing.T) {
 		t.Errorf("no message was answered for %v", d)
 	}
 }
+
+// A flow is found to be as quick as the line it goes over, its path as long as
+// it is, and has about a second of the line under way, whatever the line; but
+// where a second of it is more than a way may have under way at all, as much as
+// that.
+func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
+	const most = 4 << 20
+	for _, tc := range []struct {
+		rate float64 // bytes a second
+		path time.Duration
+	}{{10_000, 140 * time.Millisecond}, {20_000, 140 * time.Millisecond}, {90_000, 140 * time.Millisecond}, {90_000, 900 * time.Millisecond}, {1_000_000, 60 * time.Millisecond}, {7_500_000, 140 * time.Millisecond}} {
+		var f flow
+		type piece struct {
+			n  int
+			g  given
+			at time.Time
+		}
+		var under []piece
+		start := time.Now()
+		now, free := start, start
+		short := 0
+		for now.Before(start.Add(30 * time.Second)) {
+			for len(under) > 0 && !under[0].at.After(now) {
+				p := under[0]
+				under = under[1:]
+				f.comes(p.n, p.g, p.at)
+			}
+			for f.under < f.room(time.Second, most, now) {
+				n := step(f.room(time.Second, most, now))
+				if free.Before(now) {
+					free = now
+				}
+				free = free.Add(time.Duration(float64(n) / tc.rate * 1e9))
+				under = append(under, piece{n, f.give(n, true, now), free.Add(tc.path)})
+			}
+			if free.Before(now) && now.Sub(start) > 5*time.Second {
+				short++ // the line had nothing to carry
+			}
+			now = now.Add(5 * time.Millisecond)
+		}
+		if r := f.rate(); r < 0.85*tc.rate || r > 1.25*tc.rate {
+			t.Errorf("%.0f bytes a second, %v: found to be %.0f", tc.rate, tc.path, r)
+		}
+		// But for a line so slow that the least there is under way takes long,
+		// or so quick that it is never without a queue.
+		queue := max(2*time.Second/5, time.Duration(roomLeast/tc.rate*1e9))
+		if least := f.least(); least < tc.path || least > tc.path+queue && tc.rate < most {
+			t.Errorf("%.0f bytes a second, %v: its path found to take %v", tc.rate, tc.path, least)
+		}
+		want := min(tc.rate*max(1, 2*tc.path.Seconds()), most)
+		room := 0
+		for i := range 20 { // over a dip, which is a part of one span
+			room = max(room, f.room(time.Second, most, now.Add(time.Duration(i)*nearSpan/20)))
+		}
+		if float64(room) < 0.8*want || float64(room) > 1.7*want {
+			t.Errorf("%.0f bytes a second, %v: %d bytes under way, not about %.0f", tc.rate, tc.path, room, want)
+		}
+		if share := float64(short) * 0.005 / 25; share > 0.12 {
+			t.Errorf("%.0f bytes a second, %v: the line had nothing to carry for %.0f %% of the time", tc.rate, tc.path, 100*share)
+		}
+	}
+}
+
+// A POST carries about what goes up in a quarter of a second, as POSTs were
+// found to go, so that the server has what is in it soon.
+func TestAPostIsAsLargeAsTheLineIsQuick(t *testing.T) {
+	c := &xhttpClient{}
+	if n := c.postSize(); n != xhttpFirstPost {
+		t.Errorf("the first: %d bytes", n)
+	}
+	for _, tc := range []struct {
+		rate, want int
+	}{{10_000, xhttpLeastPost}, {90_000, 22_500}, {400_000, 100_000}, {8_000_000, xhttpMaxPost}} {
+		c := &xhttpClient{}
+		now := time.Now()
+		for range 40 {
+			n := c.postSize()
+			g := c.posts.give(n, true, now)
+			now = now.Add(time.Duration(float64(n) / float64(tc.rate) * 1e9))
+			c.posts.comes(n, g, now)
+		}
+		if n := c.postSize(); float64(n) < 0.9*float64(tc.want) || float64(n) > 1.1*float64(tc.want) {
+			t.Errorf("on a line of %d bytes a second: %d bytes, not about %d", tc.rate, n, tc.want)
+		}
+	}
+}

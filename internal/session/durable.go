@@ -2031,8 +2031,10 @@ func (d *durable) writeLoop(w *way) {
 			// is room.
 			if d.mayCarry(w) {
 				var s span
+				room := d.roomOn(w, now)
+				chunk := min(chunk, uint64(step(room)))
 				switch {
-				case w.flow.under >= d.roomOn(w, now):
+				case w.flow.under >= room:
 					if len(d.resend) > 0 && w.beyond(d.resend[0].from) {
 						w.pingNow = true
 					}

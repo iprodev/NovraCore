@@ -21,9 +21,11 @@ import (
 
 const (
 	// roomFirst is what a way has under way before it is known how quick it
-	// is; and roomLeast, the least it ever has.
+	// is; and roomLeast, the least it ever has: some seconds of the slowest
+	// line, and as much as leaves a way that is found too slow, once, room to
+	// show how quick it is.
 	roomFirst = 64 << 10
-	roomLeast = 32 << 10
+	roomLeast = 8 << 10
 	// paceSpan is how long the quickest a way was found to be stands: for the
 	// span it was found in, and the next.
 	paceSpan = 2 * time.Second
@@ -152,6 +154,12 @@ func (d *durable) roomOn(w *way, now time.Time) int {
 		return d.cfg.wayWindow
 	}
 	return w.flow.room(d.cfg.queued, d.cfg.wayWindow, now)
+}
+
+// step is how many bytes go on a way at a time that may have room under way: a
+// part of that, so that there is not much more.
+func step(room int) int {
+	return min(max(room/8, dnsTurn), dataChunk)
 }
 
 // sent is some of the session's bytes that went on a way: from the place put on
