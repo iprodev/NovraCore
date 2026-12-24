@@ -1365,7 +1365,9 @@ bytes:
   whether the user turned it off, stays when a list changes. `cdn.now` says
   what holds, and where each comes from. Reports have a row of their own for
   each form (`cdn·decoy`, `cdn·oob`), and one that went as it is counts as
-  `whole`; the name that was shown stands in the client's log.
+  `whole`; that behind a decoy says which names were shown and how each fared,
+  so that it is seen which name works on which network. They stand in the
+  client's log too.
   *IPv6.* Where the device has IPv6 of its own, the CDN's IPv6 address is tried
   ahead of its others, whatever form the way is in: a filter may look at IPv4
   alone.
@@ -1453,6 +1455,10 @@ for none), a date their access ends (none for never), and can be turned off.
   server's ports (`moves`), how many of those the network had stopped
   (`stops`) and after how many packets each (`stops_at`), and from 0.83
   whether it helped that ports begin with STUN then (`stun`: `helped`, `no`);
+  from 0.84, of a way behind a decoy, the `names` that were shown, in the order
+  they were tried, and how each fared: `through`, the connection having carried
+  64 KiB, `stopped`, cut as it began or after its first packets, `silent`, no
+  answer having come, or neither, where that is not known;
   from 0.66, the steps each got through and when, in milliseconds from its
   start (`phases`: `name` looked up, TCP `connect`ed, the first byte of an
   `answer` to the hello over TLS (from 0.78), the `handshake` of

@@ -64,6 +64,8 @@ type attempt struct {
 	phases map[string]int
 	proof  proof
 	shown  string // the name its decoy showed (transport.Shows), where known
+	// names are those shown before that, on connections that came to nothing.
+	names []relay.NameTry
 }
 
 // KeptMemory keeps what the engine gives it between runs, by a name of the
@@ -83,6 +85,32 @@ type untold struct {
 	// made, and whether as choked.
 	made map[string]madeWay
 	told map[string]wayTold
+	// names are those shown on a way's connections that came to nothing, by the
+	// network and the way, till the way's next try is told of.
+	names map[string][]relay.NameTry
+}
+
+// nameFared notes how a name fared that was shown on a connection of c on network
+// that came to nothing.
+func (u *untold) nameFared(network string, c config.Chain, n relay.NameTry) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.names == nil || len(u.names) >= 256 {
+		u.names = map[string][]relay.NameTry{}
+	}
+	key := network + "\x00" + c.Digest()
+	names := append(u.names[key], n)
+	u.names[key] = names[max(0, len(names)-relay.MostNames):]
+}
+
+// takeNames is before, and those noted of c on network since.
+func (u *untold) takeNames(network string, c config.Chain, before []relay.NameTry) []relay.NameTry {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	key := network + "\x00" + c.Digest()
+	since := u.names[key]
+	delete(u.names, key)
+	return append(slices.Clone(before), since...)
 }
 
 type wayTold struct {
@@ -111,10 +139,10 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 	if !ok || c.Peer() == "" {
 		return relay.Try{}, false
 	}
-	if _, went := a.phases[phase.Decoy]; form == config.FormDecoy && !went && a.shown == "" {
+	if _, went := a.phases[phase.Decoy]; form == config.FormDecoy && !went && a.shown == "" && len(a.names) == 0 {
 		form = config.FormWhole // none could go: the hello went as it is
 	}
-	try = relay.Try{Way: way, Form: form, Port: port, Phases: maps.Clone(a.phases)}
+	try = relay.Try{Way: way, Form: form, Port: port, Phases: maps.Clone(a.phases), Names: namesOf(a)}
 	delete(try.Phases, phase.Decoy)
 	switch {
 	case a.err == nil:
@@ -142,6 +170,22 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 	return try, true
 }
 
+// namesOf are the names a try showed, in the order it did, with how each fared.
+func namesOf(a attempt) []relay.NameTry {
+	names := slices.Clone(a.names)
+	if a.shown != "" {
+		last := relay.NameTry{Name: a.shown}
+		switch {
+		case errors.Is(a.err, errChoked):
+			last.Fate = relay.NameStopped
+		case a.err == nil && a.proof.health == healthy:
+			last.Fate = relay.NameThrough
+		}
+		names = append(names, last)
+	}
+	return names[max(0, len(names)-relay.MostNames):]
+}
+
 // madeWay is a way that connected, and of which its server is told once it
 // is known what became of it (fateOf), so that one connection is one try.
 type madeWay struct {
@@ -153,6 +197,7 @@ type madeWay struct {
 
 // madeWay notes that chain c connected on network as a says.
 func (e *Engine) madeWay(s *session, network string, c config.Chain, a attempt) {
+	a.names = e.untold.takeNames(network, c, a.names)
 	if s.settings.NoReport || c.OverDNS() {
 		// Of a way over DNS nothing more is told (transport.Env.Ways).
 		e.keepTry(s, network, c, a)
@@ -206,7 +251,7 @@ func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.
 	m, made := u.made[d]
 	if made = made && n.Lane == 0 && !n.Told; made {
 		delete(u.made, d)
-		a.took, a.phases = m.a.took, m.a.phases
+		a.took, a.phases, a.names = m.a.took, m.a.phases, m.a.names
 	}
 	u.mu.Unlock()
 	if !made && a.proof.health == healthUnknown {
@@ -255,6 +300,7 @@ func (u *untold) withMade() []untoldTry {
 
 // keepTry keeps a try of chain c on network until c's server is told of it.
 func (e *Engine) keepTry(s *session, network string, c config.Chain, a attempt) {
+	a.names = e.untold.takeNames(network, c, a.names)
 	if s.settings.NoReport {
 		return
 	}

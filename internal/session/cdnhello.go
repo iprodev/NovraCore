@@ -171,14 +171,15 @@ func (s *CDN) behind(ctx context.Context, at transport.Address, name string, way
 		}
 		return nil, errors.Join(errArrived, err)
 	case cut(err):
-		ways.Known.Failed(name)
+		ways.NameFailed(name)
 		return nil, err
 	}
 	if ways.TTL == 0 {
 		ways.Known.Answered(to, false)
 	}
 	if !stopped(err) {
-		err = errors.Join(errNotMeant, err)
+		return nil, errors.Join(errNotMeant, err)
 	}
+	ways.NameSilent(name)
 	return nil, err
 }

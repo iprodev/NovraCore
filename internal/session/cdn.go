@@ -315,7 +315,7 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 		// Behind a decoy it answered, and was stopped with the few packets
 		// after: another name is shown, while there is one.
 		ways := s.ways()
-		ways.Known.Failed(shown)
+		ways.NameFailed(shown)
 		if !ways.Known.Left(ways.Names) || tries >= len(ways.Names) {
 			return nil, err
 		}

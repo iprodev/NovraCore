@@ -1280,7 +1280,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		switch {
 		case err == nil || errors.Is(err, errChoked):
 			// It connected: what becomes of it is told once it is known.
-			a := attempt{took: took, phases: steps.Milliseconds(), proof: did}
+			a := attempt{took: took, phases: steps.Milliseconds(), proof: did, shown: shownOf(ch)}
 			if err == nil {
 				now.answers(i)
 				now.connected(i, a)

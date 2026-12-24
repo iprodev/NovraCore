@@ -114,6 +114,24 @@ type CDNWays struct {
 	TTL   int
 	// Known is what was learned there of names and distances; nil, nothing.
 	Known *decoy.Known
+	// Fared, if set, is told of each name that was shown on a connection that came
+	// to nothing: whether the network stopped it, or no answer came.
+	Fared func(name string, stopped bool)
+}
+
+// NameFailed notes in w that name was shown on a connection the network stopped.
+func (w CDNWays) NameFailed(name string) {
+	w.Known.Failed(name)
+	if w.Fared != nil {
+		w.Fared(name, true)
+	}
+}
+
+// NameSilent notes in w that name was shown on a connection no answer came on.
+func (w CDNWays) NameSilent(name string) {
+	if w.Fared != nil {
+		w.Fared(name, false)
+	}
 }
 
 // WARPWays is what an exit to WARP goes by, besides its own options, and whom it

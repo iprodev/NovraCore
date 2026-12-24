@@ -760,7 +760,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 		return nil, false, errNotShared
 	}
 	quiet(ch, true)
-	did.proof = prove(ctx, ch, most, nil)
+	did.proof, did.shown = prove(ctx, ch, most, nil), shownOf(ch)
 	switch {
 	case ctx.Err() != nil:
 		ch.Close()

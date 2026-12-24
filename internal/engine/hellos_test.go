@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -291,6 +292,71 @@ func TestADecoyThatDidNotGoIsNotToldOf(t *testing.T) {
 	}
 	if went[phase.Decoy] == 0 {
 		t.Error("the try's own steps were changed")
+	}
+}
+
+// The server is told which names were shown on the connections of a way, and how
+// each fared: those that were cut or not answered as it was made, that of the
+// connection it was made on once that is known, and what was shown since on others
+// that came to nothing with the next that did not.
+func TestTheNamesAreToldOf(t *testing.T) {
+	const network = "n"
+	chains := cdnChains(t, map[string]any{"names": []string{"a.example.test", "b.example.test"}})
+	e := New(Config{Memory: &keptMemory{}, Network: func() string { return network }})
+	c, s := chains[4], &session{settings: config.DefaultSettings()}
+	ways := e.cdnWays(c)
+	told := func() (out [][]relay.NameTry) {
+		for _, u := range e.takeTries(c.Peer(), network, time.Now()) {
+			if u.Try.Form != "decoy" {
+				t.Errorf("told of as %q", u.Try.Form)
+			}
+			out = append(out, u.Try.Names)
+		}
+		return out
+	}
+	stopped := func(name string) relay.NameTry { return relay.NameTry{Name: name, Fate: relay.NameStopped} }
+
+	// None got through.
+	ways().NameFailed("a.example.test")
+	ways().NameSilent("b.example.test")
+	e.keepTry(s, network, c, attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20, phase.Decoy: 40}})
+	if got, want := told(), [][]relay.NameTry{{stopped("a.example.test"), {Name: "b.example.test", Fate: relay.NameSilent}}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of a try that failed: %+v", got)
+	}
+
+	// The second did, and what became of it is known later.
+	ways().NameFailed("a.example.test")
+	made := time.Now()
+	e.madeWay(s, network, c, attempt{took: time.Second, phases: map[string]int{phase.Decoy: 40}, shown: "b.example.test"})
+	if got := told(); got != nil {
+		t.Errorf("told of before it is known: %+v", got)
+	}
+	e.fateOf(s, network, c, transport.WayNews{Held: true, Made: made, Received: transport.ProofSize, Lived: time.Minute, Shown: "b.example.test"})
+	through := relay.NameTry{Name: "b.example.test", Fate: relay.NameThrough}
+	if got, want := told(), [][]relay.NameTry{{stopped("a.example.test"), through}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of one that got through: %+v", got)
+	}
+
+	// Another connection of the session's, stopped after its first packets.
+	e.fateOf(s, network, c, transport.WayNews{Lost: true, Counted: true, Choked: true, Err: errChoked, Lane: 1, Made: made.Add(time.Second), Lived: 3 * time.Second, Received: 9000, Shown: "b.example.test"})
+	if got, want := told(), [][]relay.NameTry{{stopped("b.example.test")}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of one that was stopped: %+v", got)
+	}
+
+	// One of which nothing more is known.
+	e.madeWay(s, network, c, attempt{took: time.Second, phases: map[string]int{phase.Decoy: 40}, shown: "a.example.test"})
+	e.tellTheRest()
+	if got, want := told(), [][]relay.NameTry{{{Name: "a.example.test"}}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of one that was let go: %+v", got)
+	}
+	// Those of other ways, and of other networks, are not told with it.
+	ways().NameFailed("a.example.test")
+	e.keepTry(s, network, chains[1], attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20}})
+	e.keepTry(s, "other", c, attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20, phase.Decoy: 20}})
+	for _, u := range append(e.takeTries(c.Peer(), network, time.Now()), e.takeTries(c.Peer(), "other", time.Now())...) {
+		if len(u.Try.Names) > 0 {
+			t.Errorf("told with another: %+v", u)
+		}
 	}
 }
 

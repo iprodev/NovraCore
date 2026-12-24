@@ -53,6 +53,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -285,6 +286,11 @@ type Try struct {
 	// before: STUNHelped, STUNNoHelp, or "" where that is not known, as where
 	// none was stopped. Clients from 0.83 on.
 	STUN string `json:"stun,omitempty"`
+	// Names are those shown in the place of the server's own on the connections
+	// this one took, by a way behind a decoy, in the order they were tried, and
+	// how each fared: the last is that of the connection it is about, where one
+	// was made. Clients from 0.84 on.
+	Names []NameTry `json:"names,omitempty"`
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
 	// "tls", "dns", "no_traffic", "account", "ech_rejected", "given_up"
 	// (the user called connecting off, having waited) or "other".
@@ -295,6 +301,25 @@ type Try struct {
 	// that did not connect stopped. Clients from 0.66 on.
 	Phases map[string]int `json:"phases,omitempty"`
 }
+
+// NameTry is a name that was shown on a connection, and how it fared there.
+type NameTry struct {
+	Name string `json:"name"`
+	// Fate is NameThrough, NameStopped, NameSilent, or "" where it is not known,
+	// as of a connection that was let go before it carried much.
+	Fate string `json:"fate,omitempty"`
+}
+
+// How a name fared (NameTry.Fate).
+const (
+	// NameThrough: the connection carried 64 KiB or more.
+	NameThrough = "through"
+	// NameStopped: it was cut as it began, or stopped after its first packets.
+	NameStopped = "stopped"
+	// NameSilent: no answer came. That may be the network, or that the server's
+	// own first message did not get there.
+	NameSilent = "silent"
+)
 
 // What became of a way that connected (Try.Fate).
 const (
@@ -316,10 +341,12 @@ const (
 	STUNNoHelp = "no"
 )
 
-// maxReport bounds a report's JSON, and maxTries its tries.
+// maxReport bounds a report's JSON, maxTries its tries, and MostNames the names
+// of one.
 const (
 	maxReport = 16 << 10
 	maxTries  = 32
+	MostNames = 8
 )
 
 // SendReport runs the client side of the protocol on a fresh stream,
@@ -330,6 +357,10 @@ func SendReport(stream io.ReadWriter, r Report) error {
 		r.Tries = r.Tries[len(r.Tries)-maxTries:]
 	}
 	b, err := json.Marshal(r)
+	for err == nil && len(b) > maxReport && len(r.Tries) > 1 {
+		r.Tries = r.Tries[len(r.Tries)/2:] // the newest are told
+		b, err = json.Marshal(r)
+	}
 	if err != nil {
 		return err
 	}
@@ -371,6 +402,15 @@ func readReport(r io.Reader) (Report, error) {
 			t.Fate = ""
 		}
 		t.LivedMS, t.Packets, t.KB = max(t.LivedMS, 0), both(t.Packets), both(t.KB)
+		t.Names = slices.DeleteFunc(t.Names, func(n NameTry) bool { return hellos.CheckName(n.Name) != nil })
+		if len(t.Names) > MostNames {
+			t.Names = t.Names[len(t.Names)-MostNames:]
+		}
+		for k := range t.Names {
+			if f := t.Names[k].Fate; f != NameThrough && f != NameStopped && f != NameSilent {
+				t.Names[k].Fate = ""
+			}
+		}
 	}
 	return rep, nil
 }
