@@ -113,6 +113,9 @@ type leg struct {
 	// outgrown, if set, is closed once the link below has no room any
 	// more for the packets the server sends on it (transport.Outgrower).
 	outgrown <-chan struct{}
+	// news, if set, is when it last had an answer that says nothing of the
+	// session (wayOptions).
+	news func() time.Time
 	// ports, if set, is what goes on over another of the server's ports.
 	ports ports
 	// shown is the name a decoy showed on it (transport.Shows).

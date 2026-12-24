@@ -19,9 +19,9 @@ func connection(raw syscall.RawConn) (c Count, ok bool) {
 	return c, ok
 }
 
-// taken grows as something comes from the far end of a TCP connection: the
-// system does not tell what of it says that what was sent was taken.
+// taken goes by the packets that come from the far end of a TCP connection: the
+// system does not tell how much of what was sent they say was taken.
 func taken(raw syscall.RawConn) uint64 {
 	c, _ := connection(raw)
-	return uint64(c.PacketsDown)
+	return uint64(c.PacketsDown) * packetTakes
 }

@@ -1942,7 +1942,7 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 			return nil
 		case <-asks:
 			now := time.Now()
-			since, dead := out.asks.dead(now, out.received.Load())
+			since, dead := out.asks.dead(now, out.moved())
 			if !dead || out.overDNS() || now.Before(looked) || now.Before(notes.deadNot()) {
 				continue
 			}
@@ -1962,7 +1962,7 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 					answered()
 					e.log.Debug("what is asked through the connection gets no answer, but the check of it does", "for", time.Since(since).Round(100*time.Millisecond).String())
 					out.good()
-					out.asks.reset(time.Now(), out.received.Load())
+					out.asks.reset(time.Now(), out.moved())
 				}
 				looked, lookedAt = time.Now().Add(wait), time.Now()
 				wait = min(2*wait, deadAgainMax)

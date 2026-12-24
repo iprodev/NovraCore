@@ -48,6 +48,11 @@ type outbound struct {
 	dns atomic.Bool
 	// asks are what was asked through the tunnel and waits (asks.go).
 	asks asks
+	// takenNow is how many of the session's bytes the far end had, as the
+	// chain set last said, and takenBefore, how many of those before it, in all
+	// (moved).
+	takenMu               sync.Mutex
+	takenNow, takenBefore uint64
 
 	counters
 }
@@ -65,6 +70,7 @@ func newOutbound() *outbound {
 // set makes ch the chain that is dialled through; nil for none. It returns
 // the chain that was.
 func (o *outbound) set(ch *chain.Chain) *chain.Chain {
+	defer func() { o.asks.reset(time.Now(), o.moved()) }()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	old := o.chain
@@ -79,7 +85,6 @@ func (o *outbound) set(ch *chain.Chain) *chain.Chain {
 		o.lastGood.Store(time.Now().UnixNano())
 	}
 	o.doubts.Store(0)
-	o.asks.reset(time.Now(), o.received.Load())
 	return old
 }
 
@@ -88,6 +93,27 @@ func (o *outbound) inUse() *chain.Chain {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return o.chain
+}
+
+// moved is how many bytes came through the tunnel, and how many of what went
+// into it the far end is known to have: while either grows it carries, and what
+// is asked through it waits behind something, if it does. It never gets less.
+func (o *outbound) moved() uint64 {
+	n := uint64(0)
+	if ch := o.inUse(); ch != nil {
+		for _, st := range ch.Stages() {
+			if t, ok := st.(transport.Taker); ok {
+				n = t.Taken()
+			}
+		}
+	}
+	o.takenMu.Lock()
+	defer o.takenMu.Unlock()
+	if n < o.takenNow {
+		o.takenBefore += o.takenNow
+	}
+	o.takenNow = n
+	return o.received.Load() + o.takenBefore + n
 }
 
 // ridesOnDNS says whether the chain set rides on DNS.

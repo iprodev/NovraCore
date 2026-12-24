@@ -12,16 +12,17 @@ import (
 	"github.com/iprodev/novracore/internal/deadline"
 )
 
-// Room for a session's streams over DNS.
+// Room for a session's streams on a slow way.
 //
 // What a session carries goes in the order it was written, and each stream
 // may have a mebibyte on its way before its far end reads it. A way over
 // DNS carries some tens of kilobytes a second at best: a download put that
 // mebibyte ahead of everything else, and whatever came after it, the answer
 // to a new connection, a voice message's, waited half a minute to several
-// for its turn. So while a way over DNS carries the session, what the
-// streams have to say waits in them, not in the session: they are let write
-// a little at a time, in turn, as the way takes what was written.
+// for its turn. So does an upload over any way of a line that carries little
+// up. So while such a way carries the session, what the streams have to say
+// waits in them, not in the session: they are let write a little at a time,
+// in turn, as the way takes what was written.
 
 const (
 	// dnsAhead is how much may wait in the session for a way over DNS:
@@ -29,6 +30,12 @@ const (
 	dnsAhead = 16 << 10
 	// dnsTurn is the most a stream writes before the next has its turn.
 	dnsTurn = 4 << 10
+	// For any other way that has less under way than it might (roomOn), as
+	// for none, a session has a part of that ahead, no less than aheadLeast;
+	// and a turn is of slowTurn.
+	aheadPart  = 8
+	aheadLeast = 16 << 10
+	slowTurn   = 8 << 10
 	// turnFor is for how long room is kept for a stream that was let
 	// write: one whose far end reads no more does not write then either,
 	// and must not keep the others from it.
@@ -43,8 +50,26 @@ type turn struct {
 	timer *time.Timer
 }
 
-// overDNS reports whether a way over DNS carries the session. Under mu.
-func (d *durable) overDNS() bool { return d.primary != nil && d.primary.last && !d.closed }
+// ahead is how much may wait in the session for a way, and the most a stream
+// writes at a turn; ok false for any amount. Under mu.
+func (d *durable) ahead() (n, turn int, ok bool) {
+	p := d.primary
+	switch {
+	case d.closed:
+		return 0, 0, false
+	case p != nil && p.last:
+		return dnsAhead, dnsTurn, true
+	case d.cfg.queued <= 0:
+		return 0, 0, false
+	case p == nil:
+		return aheadLeast, slowTurn, true
+	}
+	room := d.roomOn(p, time.Now())
+	if room >= d.cfg.wayWindow {
+		return 0, 0, false
+	}
+	return max(room/aheadPart, aheadLeast), slowTurn, true
+}
 
 // waiting is how many bytes wait in the session for a way, and are to: what
 // was written and not yet sent, what is to be sent again, and what streams
@@ -58,9 +83,14 @@ func (d *durable) waiting() int {
 }
 
 // letOn lets the streams that wait write, in the order they came, while
-// there is room, or no way over DNS carries the session any more. Under mu.
+// there is room, or once the way that carries the session is no slow one.
+// Under mu.
 func (d *durable) letOn() {
-	for len(d.queue) > 0 && (!d.overDNS() || d.waiting() < dnsAhead) {
+	if len(d.queue) == 0 {
+		return
+	}
+	n, _, slow := d.ahead()
+	for len(d.queue) > 0 && (!slow || d.waiting() < n) {
 		t := d.queue[0]
 		d.queue[0] = nil
 		if d.queue = d.queue[1:]; len(d.queue) == 0 {
@@ -91,11 +121,12 @@ func (d *durable) wrote(t *turn) {
 // so, or gone is closed.
 func (d *durable) await(p int, over, gone <-chan struct{}) (n int, t *turn, err error) {
 	d.mu.Lock()
-	if !d.overDNS() {
+	_, most, slow := d.ahead()
+	if !slow {
 		d.mu.Unlock()
 		return p, nil, nil
 	}
-	t = &turn{n: min(p, dnsTurn), ok: make(chan struct{})}
+	t = &turn{n: min(p, most), ok: make(chan struct{})}
 	d.queue = append(d.queue, t)
 	d.letOn()
 	d.mu.Unlock()

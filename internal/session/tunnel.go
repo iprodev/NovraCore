@@ -211,7 +211,7 @@ func soonClosed(polite func(), m *wire.Meter) func() {
 // optionsOf are the options of the lane's own way in cs, over l. The stage's
 // first way is filled by the server where that is asked for (Env.Prove).
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, ports: l.ports, shown: l.shown}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, shown: l.shown}
 	if !t.last {
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
@@ -1518,12 +1518,28 @@ func (t *tunnel) Own() (transport.OwnWay, bool) {
 	if cs == nil || cs.d == nil || own == nil {
 		return transport.OwnWay{}, false
 	}
-	made, heard, silent, received, ok := cs.d.wayState(own)
-	if !ok {
-		return transport.OwnWay{}, false
+	o, ok := cs.d.wayState(own)
+	if ok {
+		o.Addr = addr
+		o.Count, _ = own.meter.Count()
 	}
-	count, _ := own.meter.Count()
-	return transport.OwnWay{Addr: addr, Made: made, Heard: heard, Silent: silent, Received: received, Count: count, Shown: own.shown}, true
+	return o, ok
+}
+
+// Taken implements transport.Taker: of the sessions in all lanes.
+func (t *tunnel) Taken() (n uint64) {
+	t.mu.Lock()
+	var ds []*durable
+	for _, ln := range t.lanes {
+		if ln.cs != nil && ln.cs.d != nil {
+			ds = append(ds, ln.cs.d)
+		}
+	}
+	t.mu.Unlock()
+	for _, d := range ds {
+		n += d.taken()
+	}
+	return n
 }
 
 // Moving implements transport.Mover: of the stage's own way in its first lane.

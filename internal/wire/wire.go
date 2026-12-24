@@ -208,13 +208,19 @@ func (c *counted) SetWriteBuffer(n int) error {
 	return nil
 }
 
-// Taken grows while the far end takes what it is sent on the connections noted,
-// or sends something; by how much says nothing.
+// packetTakes is how many bytes a packet from the far end stands for where the
+// system does not tell what it says: about what one that acknowledges does.
+const packetTakes = 500
+
+// Taken is about how many bytes the far end took of what it was sent on the
+// connections noted, and sent itself: only how much it grows by tells. It does
+// not grow where the far end takes nothing more, or the network brings nothing;
+// and stays 0 where the system tells nothing.
 func (m *Meter) Taken() uint64 {
 	if m == nil {
 		return 0
 	}
-	n := uint64(m.down.Load())
+	n := uint64(m.down.Load()) * packetTakes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, raw := range m.tcp {

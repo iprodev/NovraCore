@@ -118,13 +118,21 @@ type OwnWay struct {
 	// Silent is how long it has owed an answer and had none: 0 while it
 	// owes nothing.
 	Silent time.Duration
-	// Received is how many bytes have come on it from the far end.
-	Received uint64
+	// Received is how many bytes have come on it from the far end; Taken, how
+	// many of the session's that went on it the far end is known to have.
+	Received, Taken uint64
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count
 	// Shown is the name a decoy showed on it (Shows).
 	Shown string
+}
+
+// Taker is implemented by stages that carry a session: Taken is how many of its
+// bytes the far end has said it has. While that grows the session carries,
+// though nothing comes.
+type Taker interface {
+	Taken() uint64
 }
 
 // Mover is implemented by stages whose own way can go on over another of its
