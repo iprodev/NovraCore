@@ -52,15 +52,28 @@ type options struct {
 	idle                            bool
 	verbose                         bool
 	name, results                   string
+	hops, filterAt                  int
+	says                            bool
+	forms, given, settings          string
+	kept                            string
 }
 
 func main() {
 	var o options
-	var count, till string
+	var count, till, names, resets string
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
-	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled")
+	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or both")
+	flag.IntVar(&o.hops, "hops", 12, "how many routers there are on the way")
+	flag.IntVar(&o.filterAt, "filter-at", 4, "at which the filter is")
+	flag.BoolVar(&o.says, "says", true, "a router tells of a packet that ended there")
+	flag.StringVar(&names, "names", "chatgpt.com", "the names, with commas, that the filter lets through whole, with -rule name")
+	flag.StringVar(&resets, "resets", "", "those it cuts at once")
+	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its way through the CDN in, with commas")
+	flag.StringVar(&o.given, "given", "", "what the server gives for how it begins, as JSON")
+	flag.StringVar(&o.settings, "settings", "", "the client's settings, as JSON")
+	flag.StringVar(&o.kept, "keep", "", "a `file` to keep the client's log in")
 	flag.StringVar(&o.ports, "ports", "20000-20099", "the server's ports")
 	flag.StringVar(&o.first, "first", "", "what goes first: stun or dns")
 	flag.DurationVar(&o.rtt, "rtt", 140*time.Millisecond, "")
@@ -68,7 +81,7 @@ func main() {
 	flag.Float64Var(&o.up, "up", 3, "Mbit/s from it")
 	flag.Float64Var(&o.loss, "loss", 0.2, "per cent of the packets lost, each way")
 	flag.DurationVar(&o.lasts, "for", 100*time.Second, "how long the user is there")
-	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, time, or nothing")
+	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, time, name, or nothing")
 	flag.StringVar(&count, "count", "40-56", "how many packets it lets through, both ways together")
 	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
 	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
@@ -89,12 +102,20 @@ func main() {
 		}
 		o.rule.hi = o.rule.lo
 	}
+	o.rule.allowed, o.rule.resets, o.rule.own = split(names), split(resets), cdnName
 	if o.rule.kind == "time" {
 		o.rule.from, o.rule.to = span(till, "-")
 	}
 	if err := run(&o); err != nil {
 		fatal(err)
 	}
+}
+
+func split(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, ",")
 }
 
 func span(s, by string) (a, b time.Duration) {
@@ -130,13 +151,13 @@ func run(o *options) error {
 	if err != nil {
 		return fmt.Errorf("the client's network: %w", err)
 	}
-	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", probed[0]+"/32", probed[1]+"/32")
+	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", cdnAddr+"/24", probed[0]+"/32", probed[1]+"/32")
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
 	}
 	o.rule.flows = map[flowKey]*flowSeen{}
 	mbit := func(v float64) float64 { return v * 1e6 / 8 }
-	l := &line{rule: &o.rule, began: time.Now(),
+	l := &line{rule: &o.rule, began: time.Now(), hops: o.hops, filterAt: o.filterAt, says: o.says,
 		up:   pipe{out: sv.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.up), loss: o.loss / 100},
 		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
 	if o.stands != "" {
@@ -150,13 +171,25 @@ func run(o *options) error {
 	if err := sv.in(site); err != nil {
 		return fmt.Errorf("the site: %w", err)
 	}
+	var cdn front
+	var ca string
+	if err := sv.in(func() (err error) { ca, err = cdn.serve(work, sv); return err }); err != nil {
+		return fmt.Errorf("the CDN: %w", err)
+	}
 	link, err := startServer(o, sv)
 	if err != nil {
 		return err
 	}
+	if o.settings != "" {
+		dir := filepath.Join(o.home, "novra")
+		os.MkdirAll(dir, 0o700)
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(o.settings), 0o600); err != nil {
+			return err
+		}
+	}
 	log := filepath.Join(work, "client.log")
 	began := time.Now()
-	c, err := cl.start(log, []string{"HOME=" + o.home, "XDG_CONFIG_HOME=" + o.home, "XDG_STATE_HOME=" + o.home, "XDG_CACHE_HOME=" + o.home},
+	c, err := cl.start(log, []string{"SSL_CERT_FILE=" + ca, "HOME=" + o.home, "XDG_CONFIG_HOME=" + o.home, "XDG_STATE_HOME=" + o.home, "XDG_CACHE_HOME=" + o.home},
 		o.client, "connect", "-v", "-listen", "127.0.0.1:1080", link)
 	if err != nil {
 		return err
@@ -170,7 +203,12 @@ func run(o *options) error {
 	if err := waitSOCKS(cl, 90*time.Second); err != nil {
 		stopClient()
 		b, _ := os.ReadFile(log)
-		return fmt.Errorf("%w; the client says:\n%s", err, tail(b, 40))
+		if o.kept != "" {
+			os.WriteFile(o.kept, b, 0o644)
+		}
+		sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
+		told, _, _, _ := o.rule.told(time.Time{})
+		return fmt.Errorf("%w; the client says:\n%s\nthe server:\n%s\nthe filter: %s", err, tail(b, 40), tail(sb, 20), told)
 	}
 	connected := time.Since(began)
 	since := time.Now()
@@ -198,6 +236,9 @@ func run(o *options) error {
 	if o.verbose {
 		fmt.Println(string(b))
 	}
+	if o.kept != "" {
+		os.WriteFile(o.kept, b, 0o644)
+	}
 	report(o, u, l, b, connected, since, slept)
 	return nil
 }
@@ -215,15 +256,28 @@ func startServer(o *options, sv *space) (string, error) {
 	if o.ports != "" {
 		in["ports"] = o.ports
 	}
-	if o.way == "quic" {
+	if o.way == "quic" || o.way == "both" {
 		in["obfs"] = "the lab's own password"
 	}
 	switch o.first {
 	case "stun", "dns":
 		in["forms"] = []string{o.first}
 	}
+	ways := []any{in}
+	if o.way == "cdn" || o.way == "both" {
+		cdn := map[string]any{"type": "cdn", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs"}
+		if o.forms != "" {
+			cdn["forms"] = split(o.forms)
+		}
+		if ways = []any{cdn, in}; o.way == "cdn" {
+			ways = ways[:1]
+		}
+	}
 	file := map[string]any{"address": serverAddr, "key_file": filepath.Join(dir, "server.key"), "state": filepath.Join(dir, "state.json"),
-		"isp_list": "off", "exit": map[string]any{"allow_private": true}, "inbounds": []any{in}, "users": []any{}}
+		"isp_list": "off", "exit": map[string]any{"allow_private": true}, "inbounds": ways, "users": []any{}}
+	if o.given != "" {
+		file["cdn"] = json.RawMessage(o.given)
+	}
 	b, _ := json.MarshalIndent(file, "", " ")
 	config := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(config, b, 0o600); err != nil {
@@ -637,7 +691,8 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	}
 	learned := map[string]int{}
 	for _, line := range strings.Split(string(log), "\n") {
-		for _, w := range []string{"stops each of the server's ports", "ports no more", "when the server's ports are left has changed", "nothing came on the server's port", "begins as a call"} {
+		for _, w := range []string{"stops each of the server's ports", "ports no more", "when the server's ports are left has changed", "nothing came on the server's port", "begins as a call",
+			"a decoy went ahead", "stopped a connection that showed its name", "made again behind another name", "no decoy goes", "went as it is"} {
 			if strings.Contains(line, w) {
 				learned[w]++
 			}

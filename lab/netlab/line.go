@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,11 @@ type line struct {
 	standsEvery, standsFor time.Duration
 	began                  time.Time
 	open                   atomic.Bool // the rule holds no more
+	// hops is how many routers there are to the server's end, the filter at the
+	// filterAt'th; each takes one off what a packet of the client's may go
+	// through, and, says, tells of one that ended there.
+	hops, filterAt int
+	says           bool
 }
 
 type item struct {
@@ -88,8 +94,25 @@ func (l *line) read(from *os.File, up bool) {
 		if l.standsEvery > 0 && now.Sub(l.began)%l.standsEvery > l.standsEvery-l.standsFor {
 			continue
 		}
-		if !l.rule.passes(b[:n], up, now, l.open.Load()) {
+		far := n >= 20 && b[0]>>4 == 4 && up && l.hops > 0 && int(b[8]) <= l.hops
+		if !far || int(b[8]) > l.filterAt {
+			back, on, passes := l.rule.passes(b[:n], up, now, l.open.Load())
+			if back != nil {
+				l.down.send(back, now)
+				l.up.send(on, now)
+			}
+			if !passes {
+				continue
+			}
+		}
+		if far {
+			if at := int(b[8]) - 1; l.says && at >= 0 {
+				l.down.send(tooFar(router(at), b[:n]), now)
+			}
 			continue
+		}
+		if up {
+			l.rule.arrives(b[:n])
 		}
 		p.send(b[:n], now)
 	}
@@ -113,7 +136,15 @@ type rule struct {
 	// inbound is what a packet of the server's on a connection not known, or
 	// forgotten, does: "pass", "drop", or "begin" one, which is no call.
 	inbound string
+	// Of a connection over TCP to port 443: allowed are the names it may show,
+	// for kind "name", which has the others carry so many packets and no more;
+	// resets those that have it cut, whatever the kind; and own the one that is
+	// to come to the CDN, alone.
+	allowed, resets []string
+	own             string
 
+	seen  sawNames
+	came  map[flowKey]*stream // what comes to the CDN
 	mu    sync.Mutex
 	flows map[flowKey]*flowSeen
 	all   []*flowSeen
@@ -131,17 +162,51 @@ type flowSeen struct {
 	up, down               int
 	most                   int
 	till                   time.Duration
-	white                  bool
+	white, cut             bool
+	hello                  stream
 }
 
-func (r *rule) passes(b []byte, up bool, now time.Time, open bool) bool {
+// arrives reads what comes to the server's end, for a decoy among it.
+func (r *rule) arrives(b []byte) {
+	if len(b) < 40 || b[0]>>4 != 4 || b[9] != 6 {
+		return
+	}
+	h := int(b[0]&15) * 4
+	s, ok := segmentOf(b, h)
+	if !ok || r.own == "" || binary.BigEndian.Uint16(b[h+2:]) != 443 {
+		return
+	}
+	k := flowKey{6, netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[12:16])), binary.BigEndian.Uint16(b[h:])), netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[16:20])), 443)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.flags&2 != 0 {
+		if r.came == nil {
+			r.came = map[flowKey]*stream{}
+		}
+		r.came[k] = &stream{isn: s.seq}
+	}
+	if c := r.came[k]; c != nil && len(s.payload) > 0 && !c.done {
+		// An urgent byte is none of its bytes to the CDN's system.
+		if s.flags&0x20 != 0 {
+			delete(r.came, k)
+			return
+		}
+		if c.add(s.seq, s.payload); c.done && c.name != r.own {
+			r.seen.arrived++
+		}
+	}
+}
+
+// passes reports whether a packet goes on; back and on, if given, end its
+// connection instead, at the client's end and at the server's.
+func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back, on []byte, passes bool) {
 	if len(b) < 28 || b[0]>>4 != 4 {
-		return true
+		return nil, nil, true
 	}
 	h := int(b[0]&15) * 4
 	proto := b[9]
 	if proto != 6 && proto != 17 || len(b) < h+8 {
-		return true
+		return nil, nil, true
 	}
 	src := netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[12:16])), binary.BigEndian.Uint16(b[h:]))
 	dst := netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[16:20])), binary.BigEndian.Uint16(b[h+2:]))
@@ -160,7 +225,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) bool {
 		f = nil
 	}
 	if f == nil && !up && r.inbound != "begin" {
-		return open || r.kind == "" || r.inbound == "pass"
+		return nil, nil, open || r.kind == "" || r.inbound == "pass"
 	}
 	if f == nil {
 		f = &flowSeen{flowKey: k, began: now, last: now, white: call, most: r.lo}
@@ -176,9 +241,31 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) bool {
 	if up || r.any {
 		f.last = now
 	}
+	if f.cut && !open {
+		return nil, nil, false
+	}
+	if s, ok := segmentOf(b, h); ok && proto == 6 && up && dst.Port() == 443 {
+		if s.flags&2 != 0 {
+			f.hello = stream{isn: s.seq}
+		}
+		if read := f.hello.done; len(s.payload) > 0 && !read {
+			if f.hello.add(s.seq, s.payload); f.hello.done {
+				r.saw(f.hello.name)
+				f.white = f.white || slices.Contains(r.allowed, f.hello.name)
+				if slices.Contains(r.resets, f.hello.name) && !open {
+					f.cut, f.stoppedAt = true, now
+					r.seen.resets++
+					end := s.seq + uint32(len(s.payload))
+					return reset(dst, src, s.ack, end), reset(src, dst, s.seq, s.ack), false
+				}
+			}
+		}
+	}
 	stop := false
 	switch {
 	case open:
+	case r.kind == "name":
+		stop = proto == 6 && k.server.Port() == 443 && !f.white && f.up+f.down >= f.most
 	case r.kind == "count":
 		stop = f.up+f.down >= f.most
 	case r.kind == "stun":
@@ -190,14 +277,14 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) bool {
 		if f.stoppedAt.IsZero() {
 			f.stoppedAt = now
 		}
-		return false
+		return nil, nil, false
 	}
 	if up {
 		f.up++
 	} else {
 		f.down++
 	}
-	return true
+	return nil, nil, true
 }
 
 // isCall reports whether a datagram is how a call begins: a STUN binding
@@ -231,5 +318,9 @@ func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 			white++
 		}
 	}
-	return fmt.Sprintf("%d connections, %d stopped, %d begun as calls, %d requests", n, stopped, white, r.calls), n, stopped, white
+	s = fmt.Sprintf("%d connections, %d stopped, %d let through whole, %d requests", n, stopped, white, r.calls)
+	if len(r.seen.read) > 0 {
+		s += fmt.Sprintf("; names read %v, %d cut, %d decoys arrived", r.seen.read, r.seen.resets, r.seen.arrived)
+	}
+	return s, n, stopped, white
 }
