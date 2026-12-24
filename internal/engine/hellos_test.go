@@ -4,10 +4,13 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/netip"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,6 +143,79 @@ func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 	if !again.knownOn(network).Stops() || again.knownOn("wifi elsewhere").Stops() {
 		t.Error("the next run does not know where ways are stopped by their names")
 	}
+}
+
+// XHTTP through a CDN over TCP is one of these ways too: its forms go in turn with
+// those of the ways over a WebSocket, and wait as they do. Over HTTP/3, and
+// straight to the server, it is not.
+func TestTheFormsOfXHTTPThroughACDN(t *testing.T) {
+	const network = "mobile 432-11"
+	way := func(kind string, o map[string]any) config.Chain {
+		o["server"], o["host"], o["path"] = "cdn.example.test:443", "cdn.example.test", "/x"
+		return novraChain(t, kind, o)
+	}
+	as := func(form string) map[string]any { return map[string]any{"hello": map[string]any{"as": form}} }
+	direct := way("xhttp", map[string]any{"fragment": false})
+	direct = withoutOption(t, direct, "host")
+	chains := []config.Chain{
+		way("cdn", map[string]any{"fragment": false}),
+		way("cdn", as(config.FormOOB)),
+		way("cdn", as(config.FormDecoy)),
+		way("cdn", map[string]any{"fragment": true}),
+		way("xhttp", as(config.FormDecoy)), // 4
+		way("xhttp", map[string]any{"fragment": false}),
+		way("xhttp", as(config.FormOOB)),
+		way("xhttp", map[string]any{"fragment": true}),
+		way("xhttp", map[string]any{"http3": true, "first": "stun"}), // 8
+		way("xhttp", map[string]any{"http3": true}),
+		direct,
+	}
+	for i, c := range chains {
+		if got := throughCDN(c); got != (i < 8) {
+			t.Errorf("chain %d (%s) is one of these ways: %v", i, c.Stages(), got)
+		}
+	}
+	e := &Engine{log: quietLog(), cfg: Config{Network: func() string { return network }}}
+	e.noteHellos("p", chains)
+	forms := func() (out []string) {
+		for _, i := range e.orderFresh(chains, "", network, time.Now()) {
+			if throughCDN(chains[i]) {
+				out = append(out, chains[i].Session.Type+":"+chains[i].Session.Form())
+			}
+		}
+		return out
+	}
+	if got := forms(); !slices.Equal(got, []string{"cdn:whole", "xhttp:whole", "cdn:pieces", "xhttp:pieces"}) {
+		t.Errorf("where nothing was stopped: %v", got)
+	}
+	// Both learn from either.
+	if e.helloFailed(network, chains[5], io.EOF, map[string]int{phase.Connect: 20}, false); !e.knownOn(network).Stops() {
+		t.Fatal("XHTTP was cut at the name it showed, and the network is not known to")
+	}
+	want := []string{"cdn:whole", "xhttp:whole", "cdn:decoy", "xhttp:decoy", "cdn:oob", "xhttp:oob", "cdn:pieces", "xhttp:pieces"}
+	if !decoy.Supported() {
+		want = slices.DeleteFunc(want, func(f string) bool { return strings.HasSuffix(f, ":decoy") })
+	}
+	if got := forms(); !slices.Equal(got, want) {
+		t.Errorf("once one was stopped: %v", got)
+	}
+	if now := e.CDNNow(config.Profile{ID: "p", Chains: chains[4:8]}); len(now) != 1 || now[0].Host != "cdn.example.test" || !now[0].Stops {
+		t.Errorf("what holds for a server that has no other: %+v", now)
+	}
+}
+
+// withoutOption is c without one of its session's options.
+func withoutOption(t *testing.T, c config.Chain, name string) config.Chain {
+	t.Helper()
+	var o map[string]any
+	if err := json.Unmarshal(c.Session.Options, &o); err != nil {
+		t.Fatal(err)
+	}
+	delete(o, name)
+	st := config.Stage{Type: c.Session.Type}
+	st.Options, _ = json.Marshal(o)
+	c.Session = &st
+	return c
 }
 
 // What a server gives for a mobile network, a provider or a country holds there
@@ -291,6 +367,71 @@ func TestADecoyThatDidNotGoIsNotToldOf(t *testing.T) {
 	}
 	if went[phase.Decoy] == 0 {
 		t.Error("the try's own steps were changed")
+	}
+}
+
+// The server is told which names were shown on the connections of a way, and how
+// each fared: those that were cut or not answered as it was made, that of the
+// connection it was made on once that is known, and what was shown since on others
+// that came to nothing with the next that did not.
+func TestTheNamesAreToldOf(t *testing.T) {
+	const network = "n"
+	chains := cdnChains(t, map[string]any{"names": []string{"a.example.test", "b.example.test"}})
+	e := New(Config{Memory: &keptMemory{}, Network: func() string { return network }})
+	c, s := chains[4], &session{settings: config.DefaultSettings()}
+	ways := e.cdnWays(c)
+	told := func() (out [][]relay.NameTry) {
+		for _, u := range e.takeTries(c.Peer(), network, time.Now()) {
+			if u.Try.Form != "decoy" {
+				t.Errorf("told of as %q", u.Try.Form)
+			}
+			out = append(out, u.Try.Names)
+		}
+		return out
+	}
+	stopped := func(name string) relay.NameTry { return relay.NameTry{Name: name, Fate: relay.NameStopped} }
+
+	// None got through.
+	ways().NameFailed("a.example.test")
+	ways().NameSilent("b.example.test")
+	e.keepTry(s, network, c, attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20, phase.Decoy: 40}})
+	if got, want := told(), [][]relay.NameTry{{stopped("a.example.test"), {Name: "b.example.test", Fate: relay.NameSilent}}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of a try that failed: %+v", got)
+	}
+
+	// The second did, and what became of it is known later.
+	ways().NameFailed("a.example.test")
+	made := time.Now()
+	e.madeWay(s, network, c, attempt{took: time.Second, phases: map[string]int{phase.Decoy: 40}, shown: "b.example.test"})
+	if got := told(); got != nil {
+		t.Errorf("told of before it is known: %+v", got)
+	}
+	e.fateOf(s, network, c, transport.WayNews{Held: true, Made: made, Received: transport.ProofSize, Lived: time.Minute, Shown: "b.example.test"})
+	through := relay.NameTry{Name: "b.example.test", Fate: relay.NameThrough}
+	if got, want := told(), [][]relay.NameTry{{stopped("a.example.test"), through}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of one that got through: %+v", got)
+	}
+
+	// Another connection of the session's, stopped after its first packets.
+	e.fateOf(s, network, c, transport.WayNews{Lost: true, Counted: true, Choked: true, Err: errChoked, Lane: 1, Made: made.Add(time.Second), Lived: 3 * time.Second, Received: 9000, Shown: "b.example.test"})
+	if got, want := told(), [][]relay.NameTry{{stopped("b.example.test")}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of one that was stopped: %+v", got)
+	}
+
+	// One of which nothing more is known.
+	e.madeWay(s, network, c, attempt{took: time.Second, phases: map[string]int{phase.Decoy: 40}, shown: "a.example.test"})
+	e.tellTheRest()
+	if got, want := told(), [][]relay.NameTry{{{Name: "a.example.test"}}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("of one that was let go: %+v", got)
+	}
+	// Those of other ways, and of other networks, are not told with it.
+	ways().NameFailed("a.example.test")
+	e.keepTry(s, network, chains[1], attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20}})
+	e.keepTry(s, "other", c, attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20, phase.Decoy: 20}})
+	for _, u := range append(e.takeTries(c.Peer(), network, time.Now()), e.takeTries(c.Peer(), "other", time.Now())...) {
+		if len(u.Try.Names) > 0 {
+			t.Errorf("told with another: %+v", u)
+		}
 	}
 }
 

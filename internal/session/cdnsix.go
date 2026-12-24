@@ -4,7 +4,6 @@ package session
 
 import (
 	"context"
-	"net/netip"
 	"time"
 
 	"github.com/iprodev/novracore/internal/names"
@@ -37,7 +36,7 @@ func cdnSix(r *names.Resolver, host string, server transport.Address) func(conte
 			return nil
 		}
 		for _, a := range addrs {
-			if !global6(a) {
+			if !sockmark.Global6(a) {
 				continue
 			}
 			if at, err := cdnAddress(a.String(), server.Port()); err == nil {
@@ -48,27 +47,5 @@ func cdnSix(r *names.Resolver, host string, server transport.Address) func(conte
 	}
 }
 
-// hasIPv6 reports whether the device would reach the internet over IPv6 from an
-// address of its own there, beside the tunnel (a variable for tests). Nothing is
-// sent.
-var hasIPv6 = func(ctx context.Context) bool {
-	conn, err := sockmark.Dialer().DialContext(ctx, "udp6", "[2606:4700:4700::1111]:443")
-	if err != nil {
-		return false
-	}
-	defer conn.Close()
-	from, err := netip.ParseAddrPort(conn.LocalAddr().String())
-	return err == nil && global6(from.Addr())
-}
-
-var (
-	teredo = netip.MustParsePrefix("2001::/32")
-	sixTo4 = netip.MustParsePrefix("2002::/16")
-	nat64  = netip.MustParsePrefix("64:ff9b::/96")
-)
-
-// global6 reports whether a is an IPv6 address the internet knows, and not one
-// that stands for an IPv4 address, through a relay.
-func global6(a netip.Addr) bool {
-	return a.Is6() && !a.Is4In6() && a.IsGlobalUnicast() && !a.IsPrivate() && !teredo.Contains(a) && !sixTo4.Contains(a) && !nat64.Contains(a)
-}
+// hasIPv6 is sockmark.HasIPv6 (a variable for tests).
+var hasIPv6 = sockmark.HasIPv6

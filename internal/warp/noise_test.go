@@ -84,7 +84,7 @@ func TestNoise(t *testing.T) {
 			t.Errorf("%+v was taken", bad)
 		}
 	}
-	if err := DefaultNoise.Validate(); err != nil {
+	if err := RandomNoise.Validate(); err != nil {
 		t.Error(err)
 	}
 

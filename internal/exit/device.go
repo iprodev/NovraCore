@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
 )
@@ -30,7 +31,8 @@ type deviceOptions struct {
 	// speaks for it.
 	ID    string `json:"id"`
 	Token string `json:"token"`
-	// API is the registration API's address (default Cloudflare's).
+	// API is the registration API's address, where it is not one of WARP's
+	// lists (places.Lists.API).
 	API string `json:"api"`
 }
 
@@ -94,9 +96,9 @@ type warpDevice struct {
 }
 
 // newWarpDevice returns the device of the options, or nil without options.
-// The API is reached the way the endpoint is, through the stage below:
-// where the endpoint is behind a tunnel, so is the API.
-func newWarpDevice(name string, opts *deviceOptions, below transport.Stage) (*warpDevice, error) {
+// The API, where routes say it is, is reached the way the endpoint is, through the
+// stage below: where the endpoint is behind a tunnel, so is the API.
+func newWarpDevice(name string, opts *deviceOptions, below transport.Stage, routes []string) (*warpDevice, error) {
 	if opts == nil {
 		return nil, nil
 	}
@@ -112,14 +114,15 @@ func newWarpDevice(name string, opts *deviceOptions, below transport.Stage) (*wa
 		// it is.
 		return nil, nil
 	}
-	return &warpDevice{id: opts.ID, token: opts.Token, patience: deviceCallTimeout, api: &warp.Client{
-		BaseURL: opts.API,
-		Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
+	api := &warp.Client{BaseURL: opts.API, Routes: routes}
+	if below.Name() != carrier.DirectName {
+		api.Dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
 			dst, err := transport.ParseAddress(addr)
 			if err != nil {
 				return nil, err
 			}
 			return dialer.DialStream(ctx, dst)
-		},
-	}}, nil
+		}
+	}
+	return &warpDevice{id: opts.ID, token: opts.Token, patience: deviceCallTimeout, api: api}, nil
 }

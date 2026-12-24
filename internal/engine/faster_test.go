@@ -5,14 +5,7 @@ package engine
 import (
 	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -20,12 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/exit"
-	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/testpeer"
-	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // slowRelay passes TCP connections on to target, each piece of either
@@ -89,48 +79,12 @@ func slowRelay(t *testing.T, target string, delay time.Duration) string {
 // again, it stays.
 func TestAFasterWayIsMovedTo(t *testing.T) {
 	ctx := context.Background()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, _ := x509.MarshalPKCS8PrivateKey(key)
-	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+	peer, options := overMASQUE(t)
 	slow := slowRelay(t, peer.EndpointH2, 100*time.Millisecond)
-	options, _ := json.Marshal(map[string]any{
-		"private_key": base64.StdEncoding.EncodeToString(der), "endpoint": slow,
-		"addresses": []string{"10.9.0.2"}, "pins": []string{peer.Pin}, "dns": []string{"10.9.0.1"},
-		// The ClientHello whole: in pieces, it takes longer than the
-		// slow way adds.
-		"fragment": false,
-	})
-	p := config.Profile{Schema: config.SchemaVersion, ID: "warp", Name: "WARP", Chains: []config.Chain{{
-		Exit: config.Stage{Type: exit.WarpMASQUEH2Name, Options: options}, Carrier: config.Stage{Type: carrier.DirectName},
-	}}}
-	reg := transport.NewRegistry()
-	for _, spec := range []transport.Spec{carrier.DirectSpec, exit.WarpMASQUEH2Spec} {
-		if err := reg.Register(spec); err != nil {
-			t.Fatal(err)
-		}
-	}
-	st, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logged lockedBuffer
-	e := New(Config{
-		Registry: reg, Memory: st, Network: func() string { return "net-1" },
-		Logger: slog.New(slog.NewTextHandler(&logged, nil)),
-	})
 	fast := netip.MustParseAddrPort(peer.EndpointH2)
-	e.masqueCandidates = func(bool) []netip.AddrPort { return []netip.AddrPort{fast} }
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { e.Run(runCtx); close(done) }()
-	defer func() { cancel(); <-done }()
-
-	settings := config.DefaultSettings()
-	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Health.Targets = []string{"10.9.0.1:80"}
+	p := warpProfile(exit.WarpMASQUEH2Name, options, netip.MustParseAddrPort(slow))
+	b := newWARPBench(t, places.Lists{Names: []string{"a.example.test"}, HTTP2: at(netip.MustParseAddrPort(slow), fast)})
+	e, settings, logged := b.e, b.settings, b.logged
 	if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,9 +102,8 @@ func TestAFasterWayIsMovedTo(t *testing.T) {
 	if after := e.Status(); after.State != StateConnected || after.Chain != s.Chain {
 		t.Errorf("after the move: %+v", after)
 	}
-	found := st.RecallFound("warp", "net-1", "mq "+p.Chains[0].Digest())
-	if len(found) != 1 || !strings.Contains(found[0], peer.EndpointH2) {
-		t.Errorf("remembered %q", found)
+	if kept := b.kept(t, "net-1", places.HTTP2); len(kept) != 2 || !strings.Contains(kept[0], peer.EndpointH2) {
+		t.Errorf("kept %q", kept)
 	}
 	if !strings.Contains(logged.String(), "moved to the faster way") {
 		t.Errorf("the log does not say so:\n%s", logged.String())

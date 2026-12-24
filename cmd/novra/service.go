@@ -727,9 +727,10 @@ func settingsCmd(ctx context.Context, args []string, stdout io.Writer) error {
 // names, such as socks5.listen, set to value. The value is read as JSON
 // where that fits the setting, and as the text itself where it does not,
 // so that text needs no quotation marks, also when it is a number: a
-// profile may be called 7. Where the setting is a list of texts, the
-// value may name them with commas between, and nothing for none:
-// routing.direct iran,private. Names are the ones novra settings prints.
+// profile may be called 7. Where the setting is a list, of texts or of
+// numbers, the value may name them with commas between, and nothing for
+// none: routing.direct iran,private. Names are the ones novra settings
+// prints.
 func withSetting(settings config.Settings, path, value string) (config.Settings, error) {
 	var parsed any
 	if json.Unmarshal([]byte(value), &parsed) != nil {
@@ -746,18 +747,28 @@ func withSetting(settings config.Settings, path, value string) (config.Settings,
 	}
 	// As a list. What is wrong with the list is said when the setting
 	// takes lists; otherwise the first complaint stands.
-	list := []any{}
+	texts, numbers := []any{}, []any{}
 	for _, item := range strings.Split(value, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			list = append(list, item)
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		texts = append(texts, item)
+		if n, err := strconv.Atoi(item); err == nil {
+			numbers = append(numbers, n)
 		}
 	}
-	as, listErr := setIn(settings, path, list)
-	if listErr == nil {
-		return as, nil
+	lists := [][]any{texts}
+	if len(numbers) == len(texts) {
+		lists = append(lists, numbers)
 	}
-	if !strings.Contains(listErr.Error(), "cannot unmarshal") && !strings.Contains(listErr.Error(), "there is no setting") {
-		return changed, listErr
+	for _, list := range lists {
+		as, listErr := setIn(settings, path, list)
+		if listErr == nil {
+			return as, nil
+		}
+		if !strings.Contains(listErr.Error(), "cannot unmarshal") && !strings.Contains(listErr.Error(), "there is no setting") {
+			return changed, listErr
+		}
 	}
 	return changed, err
 }

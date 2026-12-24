@@ -58,11 +58,10 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 	if p.err != nil {
 		return 0, p.err
 	}
-	tlsConfig, untrusted, err := clientTLS(Config{Key: p.key, ServerName: p.ServerName, NoServerName: p.NoServerName, Pins: p.Pins}, "h3")
+	tlsConfig, untrusted, err := quicTLS(Config{Key: p.key, ServerName: p.ServerName, NoServerName: p.NoServerName, Pins: p.Pins})
 	if err != nil {
 		return 0, err
 	}
-	tlsConfig.MinVersion = tls.VersionTLS13
 	// The moment the endpoint's key was found among the pins.
 	var answered atomic.Int64
 	start := time.Now()
@@ -132,23 +131,16 @@ func ProbeH2(ctx context.Context, conn net.Conn, cfg Config) (time.Duration, err
 		return 0, err
 	}
 	cfg.Key = key
-	tlsConfig, untrusted, err := clientTLS(cfg, "h2")
+	start := time.Now()
+	var answered atomic.Int64
+	hello, untrusted, err := browserTLS(conn, cfg, func() { answered.CompareAndSwap(0, int64(time.Since(start))) })
 	if err != nil {
 		return 0, err
 	}
-	var answered atomic.Int64
-	start := time.Now()
-	verify := tlsConfig.VerifyConnection
-	tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		err := verify(state)
-		if err == nil {
-			answered.CompareAndSwap(0, int64(time.Since(start)))
-		}
-		return err
-	}
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
 	defer stop()
-	err = tls.Client(conn, tlsConfig).HandshakeContext(ctx)
+	start = time.Now()
+	err = hello.HandshakeContext(ctx)
 	if took := answered.Load(); took > 0 {
 		return time.Duration(took), nil
 	}

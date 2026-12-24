@@ -67,6 +67,7 @@ an engine for the methods that only need the store.
 | `cdn.scan` | `profile`, `chain` (optional), `ranges` (optional), `tries` (optional, 400; at most 4096), `want` (optional, 8; at most 32), `keep` (optional) | `{}` once the search has begun; how it goes is told to subscribers (`cdn_scan`, below). It looks for addresses of the CDN that the profile's way `chain` through a CDN (or its first) goes through, that answer where the CDN's name does not (clean IPs): `tries` addresses in `ranges` (prefixes; Cloudflare's by default), each in another /24 while there are enough, are asked for the way's name as the way asks for it, 32 at once; then the way itself is carried, 4 at once, through the `want` that answered soonest. With `keep`, those that carried it go first into the settings' `cdn.addresses`, which at most 64 stay in. Code 4 for a profile or chain not through a CDN, or for options out of bounds; code 3 while another search of a CDN runs |
 | `cdn.cancel` | none | `{}`; the search of a CDN under way, if there is one, ends as `cancelled` |
 | `cdn.now` | `id` (a profile's) | `servers`, for each of the profile's servers with ways through a CDN: `host`, the name the CDN serves it under; `names`, `ttl` and `forms`, what holds on the network the device is on, each with where it comes from (`names_from`, `ttl_from`, `forms_from`: `user`, `panel` for what the server gives, or `initial`); `clean`, the server's addresses of the CDN for the network; `shown`, the name a decoy shows next; `stops`, that the network was seen lately to stop connections by their names, until which no decoy goes. `initial`: the `names`, `ttl` and `forms` that come with Novra. `decoys`: that this system sends them |
+| `warp.now` | none | what WARP is looked for with: `names`; `http3`, `http2` and `wireguard`, each `{addresses, ports}`; `api`, `resolvers` and `fill`; `from`, where each comes from (`user` or `initial`), under `names`, `http3.addresses`, `http3.ports` and so on; and `initial`, the same lists as they come with Novra |
 | `engine.speed` | `url` (optional) | `{url, colo, chain, network, latency_ms, jitter_ms, down_bps, up_bps, down_bytes, up_bytes, down_error, up_error}` once the connection has been measured, through the tunnel itself (not the routing rules), against Cloudflare's speed test or `url`, a server that answers `GET /__down?bytes=N` and `POST /__up` as it does. `latency_ms` is the median of five small requests on one connection, less what the server says it spent on each (`Server-Timing`), and `jitter_ms` how much one differed from the next; then a download for up to 8 s and an upload for up to 6 s, each over four connections at once, at most 60 MB down and 30 MB up, in bits a second from the first byte to the last (for the upload, to the last answer). `colo` is the data centre that answered, where the server names it; `down_error` or `up_error` is why one of the two moved nothing. About twenty seconds. Code 3 while not connected, while another speed test or a search for a faster way runs, or when the connection changed during the test; code -32602 for a `url` that is not an `http` or `https` address with no query |
 | `engine.resolvers` | none | `{resolvers: [{chain, address, record, rtt_ms, loss, share, rate, alive, off, sent, answered, service, banned, banned_until}]}`: the resolvers of the chains over DNS that are connected, each chain's busiest first; empty when none is. `chain` is the chain's index in its profile; `record` the type of record the resolver is asked in (`txt`, `aaaa` or `a`; left out where the settings fix it); `rtt_ms` its round trip, smoothed (0 until it has answered); `loss` the share of queries it did not answer, smoothed; `share` its share of the chain's queries; `rate` the queries a second its service is let take now (it starts at 8 and grows by a fifth every 30 s in which it held queries back, to 30, or to half the rate the service banned the device at on this network); `alive` that it is asked (one that stops answering is set aside a while); `off` that the user left it out (`dns_tunnel.off`); `service` the service it belongs to (`google`, `cloudflare`, `quad9`, `local` for the network's own, or its address), whose resolvers share one budget; `banned` that the service stopped answering for 10 s, at least 5 queries in a row, while others answered, as a ban looks: it is left alone until `banned_until` (Unix seconds), 5 minutes, then 10, then 30, and asked once when that is over |
 | `engine.faster` | none | `{chain, way, way_ms, fastest, fastest_ms, tried, answered, moved, error}` once a faster way for the chain that is connected has been looked for. Only for WARP over MASQUE straight over the network: it measures how long the endpoint takes to present its key the way the chain reaches it (`way`, the best of three, `way_ms`; 0 for no answer), and the same for the ways a search tries (its endpoint in the other ways, and other endpoints in its way; `tried` and `answered` count them), the fastest few asked again (`fastest`, `fastest_ms`). One that takes at most four fifths of the time, and 20 ms less, is built; once it carries traffic it takes the place of the chain in use (`moved`), and it is remembered for the network. What was open through the tunnel is closed then. An endpoint keeps one session for a key, so the chain in use stops as the other is built: if that fails (`error`), the connection is looked at at once and made again if it carries nothing. Up to about half a minute. Code 4 for a chain of another kind, code 3 while not connected, while a speed test or another search runs, or when the connection changed meanwhile |
@@ -191,13 +192,10 @@ IPv4; the device still takes IPv6, so that it does not go around the
 tunnel. `tun.close_on_switch` closes the device when another profile is
 connected while one is (`engine.connect`); by default it stays.
 
-`ways.browser` is whether the XHTTP ways whose server needs no pin (its
-certificate signed by an authority browsers trust, a CDN's, or plain HTTP)
-and whose hello is sent whole make their requests with the device's own
-browser stack where the app has given one (Chrome's network stack,
-Cronet, in the Android app): `""` (the default) where there is one, `off`
-never. What goes on the wire is then the browser's: its TLS handshake, its
-HTTP/2 and its headers. It is taken by the ways built from then on.
+`ways.browser` is whether the WebRTC ways open their channels with the device's
+own browser where the app has given one (the WebView's, in the Android app):
+`""` (the default) where there is one, `off` never. What goes on the wire is
+then the browser's. It is taken by the ways built from then on.
 
 `subscriptions` is how subscriptions' pages are fetched: `user_agent`,
 what the engine calls itself to them (`Novra` when unset; one line, at
@@ -228,6 +226,20 @@ they are tried in; `ttl` is through how many routers it goes, 0 for as many as
 is measured, at most 64; `forms` are the forms used, in the order they are tried
 in, one that is left out not being used: `whole`, `decoy`, `oob`, `ech`,
 `pieces` and `sni`. `cdn.now` tells what holds, and where each comes from.
+
+`warp` are the user's own lists of where WARP is looked for, and how
+([protocols/warp.md](protocols/warp.md#the-lists)); each takes the place of
+the one that comes with Novra, and what is left out is that one. `names` (at most
+32) are the server names a connection over HTTP/2 shows, in the order they are
+tried in; `http3`, `http2` and `wireguard` are where each of WARP's tunnels is
+looked for: `addresses` (at most 256: an IP address, one with its port, or a
+range) and `ports` (at most 128); `api` (at most 16) is where the registration
+API is asked: a name, or `name@address` for one at an address of the user's; and
+`resolvers` (at most 16) are who is asked inside the tunnel, `fill` the server
+that fills it, an http or https address that answers `/__down?bytes=N` as
+Cloudflare's speed test does. They are taken by the ways to WARP built from then
+on; no panel or server gives any. `warp.now` tells what holds, and where each
+comes from.
 
 `experimental` holds what is being tried out, each off unless set, and is
 left out of what `settings.get` answers while all of it is:

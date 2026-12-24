@@ -294,6 +294,7 @@ func TestWhatTheAppReads(t *testing.T) {
 	changed.CDN.Forms = []string{"whole", "oob"}
 	must(s.Call("settings.put", string(must(json.Marshal(map[string]any{"settings": changed})))))
 	ask("cdn.now", "cdn.now", map[string]any{"id": "edge"})
+	ask("warp.now", "warp.now", nil)
 	changed.CDN = config.CDNSettings{}
 	must(s.Call("settings.put", string(must(json.Marshal(map[string]any{"settings": changed})))))
 	must(s.Call("profiles.delete", `{"id":"edge"}`))

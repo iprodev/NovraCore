@@ -5,12 +5,15 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
+	"github.com/iprodev/novracore/internal/redact"
+	"github.com/iprodev/novracore/internal/sockmark"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // ErrNoFaster is returned by Faster for a connection whose chain is not
@@ -58,6 +61,7 @@ type lookReply struct {
 	since    time.Time // when the chain in use took over
 	profile  config.Profile
 	settings config.Settings
+	warp     *warpUse // the way to WARP it is on, if any
 	err      error
 }
 
@@ -72,14 +76,17 @@ type swapCommand struct {
 	// (several ways at once), with why; for a faster way to WARP, zero.
 	to  int
 	why string
+	// warp is the way to WARP it is on, if any.
+	warp *warpUse
 }
 
 // Faster looks, while connected, for a faster way to WARP for the chain
 // that is connected, when that is WARP over MASQUE straight over the
 // network: it measures how long the way in use takes to have the endpoint
-// present its key, and how long the ways a search tries take (other
-// endpoints, and the same endpoint reached otherwise). When one is faster
-// by enough, the chain is built through it; once that carries traffic, it
+// present its key, and how long others take (other endpoints, and the same
+// endpoint with the flow beginning otherwise). When one is faster
+// by enough, the chain is built through it; once that carries as much as a way
+// has to (prove.go), it
 // takes the place of the chain in use, and the way is remembered for the
 // network. What was open through the tunnel is closed then, as when the
 // connection is made again. An endpoint keeps one session for a key, so
@@ -98,22 +105,33 @@ func (e *Engine) Faster(ctx context.Context) (FasterResult, error) {
 	if at.err != nil {
 		return FasterResult{}, at.err
 	}
-	network := ""
-	if e.cfg.Network != nil {
-		network = e.cfg.Network()
+	if at.warp == nil || at.warp.w.Kind == places.WireGuard {
+		return FasterResult{}, ErrNoFaster
 	}
 	c := discover.WithMASQUEPins(at.profile.Chains[at.index], e.recallPins(at.profile.ID))
-	m, err := discover.MASQUEOf(c)
+	w, err := discover.WARPOf(c)
 	if err != nil {
 		return FasterResult{}, ErrNoFaster
 	}
-	key := "mq " + at.profile.Chains[at.index].Digest()
-	c, m = e.recallMASQUE(at.profile.ID, network, key, c, m)
+	inUse, network := at.warp.way, at.warp.network
 
-	r := FasterResult{Chain: at.index, Way: describeWay(m.Way, m.H2)}
-	e.log.Info("measuring the way in use to WARP's MASQUE endpoint, and others", "chain", at.index, "way", r.Way)
+	r := FasterResult{Chain: at.index, Way: describe(inUse)}
+	e.log.Info("measuring the way in use to WARP's MASQUE endpoint, and others", "chain", at.index, "over", over(w.Kind), "endpoint", inUse.Endpoint.String(), "how", redact.Shown(inUse.Hello.String()))
+	now := e.WARPNow()
+	list := now.Of(w.Kind)
+	var others []discover.Way
+	for _, hello := range w.Hellos(now.Names) {
+		if !hello.Same(inUse.Hello) {
+			others = append(others, discover.Way{Endpoint: inUse.Endpoint, Hello: hello})
+		}
+	}
+	for _, endpoint := range list.Endpoints(max(warpAsks, len(list.Ports)), sockmark.HasIPv6(ctx)) {
+		if endpoint != inUse.Endpoint {
+			others = append(others, discover.Way{Endpoint: endpoint, Hello: inUse.Hello})
+		}
+	}
 	mctx, cancel := context.WithTimeout(ctx, fasterTimeout)
-	measured := m.Measure(mctx, e.masqueCandidates(m.H2), masqueProbeTimeout)
+	measured := w.Measure(mctx, inUse, others, warpPatience)
 	cancel()
 	if ctx.Err() != nil {
 		return FasterResult{}, ctx.Err()
@@ -121,23 +139,26 @@ func (e *Engine) Faster(ctx context.Context) (FasterResult, error) {
 	own := measured.Own.RTT
 	r.WayMS, r.Tried, r.Answered = own.Milliseconds(), measured.Tried, measured.Answered
 	if measured.Found {
-		r.Fastest, r.FastestMS = describeWay(measured.Fastest, m.H2), measured.Fastest.RTT.Milliseconds()
+		r.Fastest, r.FastestMS = describe(measured.Fastest), measured.Fastest.RTT.Milliseconds()
+	}
+	attrs := []any{"chain", at.index, "rtt", own.Round(time.Millisecond).String(), "tried", r.Tried, "answered", r.Answered}
+	if measured.Found {
+		attrs = append(attrs, "fastest", measured.Fastest.Endpoint.String(), "how", redact.Shown(measured.Fastest.Hello.String()), "fastest rtt", measured.Fastest.RTT.Round(time.Millisecond).String())
 	}
 	if !measured.Found || own > 0 && (float64(measured.Fastest.RTT) > fasterShare*float64(own) || own-measured.Fastest.RTT < fasterMargin) {
-		e.log.Info("no way is faster than the one in use", "chain", at.index, "way", r.Way, "rtt", own.Round(time.Millisecond).String(),
-			"fastest", r.Fastest, "fastest rtt", measured.Fastest.RTT.Round(time.Millisecond).String(), "tried", r.Tried, "answered", r.Answered)
+		e.log.Info("no way is faster than the one in use", attrs...)
 		return r, nil
 	}
-	e.log.Info("a faster way to WARP's MASQUE endpoint answered: building the chain through it", "chain", at.index,
-		"way", r.Way, "rtt", own.Round(time.Millisecond).String(), "fastest", r.Fastest, "fastest rtt", measured.Fastest.RTT.Round(time.Millisecond).String())
+	e.log.Info("a faster way to WARP's MASQUE endpoint answered: building the chain through it", attrs...)
 
-	found := measured.Fastest.Strings(m.H2)
-	next, err := discover.WithMASQUE(c, found)
+	next, err := w.With(c, measured.Fastest)
 	if err != nil {
 		return FasterResult{}, err
 	}
 	next = discover.WithMASQUEConnections(next, at.settings.Experimental.MASQUEConnections)
-	ch, err := e.buildAlone(ctx, next, at.settings.Health.Targets)
+	use := warpUse{network, w, measured.Fastest}
+	env, taken := e.envWARP(e.envAlone(next), use)
+	ch, err := e.buildAlone(ctx, next, env, at.settings.Health.Targets)
 	if err != nil {
 		if ctx.Err() != nil {
 			return FasterResult{}, ctx.Err()
@@ -149,26 +170,18 @@ func (e *Engine) Faster(ctx context.Context) (FasterResult, error) {
 		e.log.Warn("the chain could not be built the faster way: kept the way in use", "chain", at.index, "err", err)
 		return r, nil
 	}
-	if mem := e.foundMemory(); mem != nil {
-		if err := mem.RememberFound(at.profile.ID, network, key, found); err != nil {
-			e.log.Debug("the way found could not be noted", "err", err)
-		}
-	}
-	if err := e.swap(swapCommand{gen: at.gen, index: at.index, chain: ch}); err != nil {
+	e.warpWorked(network, w, measured.Fastest)
+	taken()
+	if err := e.swap(swapCommand{gen: at.gen, index: at.index, chain: ch, warp: &use}); err != nil {
 		return FasterResult{}, err
 	}
 	r.Moved = true
 	return r, nil
 }
 
-// describeWay writes a way for a person: where, and how.
-func describeWay(w discover.MASQUEWay, h2 bool) string {
-	return w.Endpoint.String() + ", " + w.Describe(h2)
-}
-
-// buildAlone builds a chain, once no race of chains is under way, and has
-// it carry traffic; a race started meanwhile waits for it.
-func (e *Engine) buildAlone(ctx context.Context, c config.Chain, targets []string) (*chain.Chain, error) {
+// buildAlone builds a chain with env, once no race of chains is under way, and has
+// it carry more than its first packets; a race started meanwhile waits for it.
+func (e *Engine) buildAlone(ctx context.Context, c config.Chain, env transport.Env, targets []string) (*chain.Chain, error) {
 	e.raceMu.Lock()
 	before, mine := e.raced, make(chan struct{})
 	e.raced = mine
@@ -182,14 +195,14 @@ func (e *Engine) buildAlone(ctx context.Context, c config.Chain, targets []strin
 		}
 	}
 	bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(c), c)
+	ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
 	cancel()
 	if err != nil {
 		return nil, err
 	}
-	if err := e.probe(ctx, ch, targets); err != nil {
+	if _, err := e.probeAndProve(ctx, ch, targets, nil); err != nil {
 		ch.Close()
-		return nil, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
+		return nil, err
 	}
 	return ch, nil
 }

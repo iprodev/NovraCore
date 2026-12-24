@@ -8,18 +8,38 @@ name: ech
 #   ECH_HOSTS  names behind Cloudflare, space separated. Each is asked with
 #              its name encrypted, over HTTP/2 and HTTP/3.
 #   ECH_LINK   a link of a user of the server's, made for this, or nothing.
-#              Its ways through Cloudflare carry 5 MB down and 1 MB up.
+#              Its ways through Cloudflare carry 5 MB down and 1 MB up, in every
+#              form there is.
 # Then a server on this runner is reached through a quick tunnel, over its
 # way through a CDN: as it is, encrypted, with an urgent byte in the name, and
 # behind another name.
+# And where WARP is looked for is held against WARP itself: its endpoints are asked
+# for their key, with no device.
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: "ech or warp alone; both without it"
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  warp:
+    if: inputs.only != 'ech'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: where WARP is looked for
+        env:
+          NOVRA_WARP_LIVE: 1
+        run: go test -count=1 -v -run TestLiveWARP ./internal/discover
   ech:
+    if: inputs.only != 'warp'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

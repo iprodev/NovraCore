@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,13 +14,18 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // XHTTP: to the server itself over HTTP/2 (both ways of sending up, every
@@ -300,4 +306,154 @@ func TestXHTTPPlain(t *testing.T) {
 			t.Errorf("plain with %s was taken", name)
 		}
 	}
+}
+
+// XHTTP over HTTP/3: the server listens on the way's port over UDP as
+// well, and says so in its answers over TCP, as a site that offers it
+// does; links give two chains over HTTP/3, which the client takes over QUIC:
+// one that begins as a call does, and one that does not.
+func TestXHTTPOverHTTP3(t *testing.T) {
+	var port int
+	for range 50 {
+		port = freePort(t, false)
+		if PortFree("udp", fmt.Sprintf("127.0.0.1:%d", port)) {
+			break
+		}
+	}
+	ts := startServer(t, func(f *File) {
+		f.Inbounds = append(f.Inbounds, Inbound{Type: InboundXHTTP, Listen: fmt.Sprintf("127.0.0.1:%d", port), Address: fmt.Sprintf("127.0.0.1:%d", port), Name: "h3.novra.test", Path: "/h3-secret", HTTP3: true})
+	})
+	views := ts.Ways()
+	if v := views[len(views)-1]; !v.HTTP3 || !slices.Contains(v.Sockets, fmt.Sprintf("udp 127.0.0.1:%d", port)) {
+		t.Errorf("the way: %+v", v)
+	}
+	// Over TCP, the answer says where HTTP/3 is.
+	c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true, ServerName: "h3.novra.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: h3.novra.test\r\nConnection: close\r\n\r\n")
+	answer, _ := io.ReadAll(c)
+	c.Close()
+	if !strings.Contains(string(answer), fmt.Sprintf("Alt-Svc: h3=\":%d\"; ma=86400", port)) {
+		t.Errorf("no Alt-Svc in the answer over TCP:\n%.400s", answer)
+	}
+
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := config.DecodeLink(link)
+	var over3 []config.Chain
+	for _, c := range p.Chains {
+		if strings.HasPrefix(c.Stages(), "relay > xhttp:h3") {
+			over3 = append(over3, c)
+		}
+	}
+	if len(over3) != 2 || over3[0].Session.Form() != config.FormH3STUN || over3[1].Session.Form() != config.FormH3 {
+		t.Fatalf("the chains over HTTP/3 in the link: %+v", over3)
+	}
+	dest, body := payloadServer(t, 1<<20)
+	for _, c := range over3 {
+		form := c.Session.Form()
+		first := make(chan []byte, 3)
+		by := udpTap(t, fmt.Sprintf("127.0.0.1:%d", port), first)
+		c = withOptions(t, c, func(o map[string]any) {
+			if o["http3"] != true || o["fragment"] != nil || o["pins"] == nil {
+				t.Errorf("the chain in the form %s: %v", form, o)
+			}
+			o["server"] = by
+		})
+		steps := phase.New()
+		ctx, cancel := context.WithTimeout(phase.With(context.Background(), steps), 20*time.Second)
+		ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{}, c)
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %v", form, err)
+		}
+		got, err := fetch(t, ch, dest.URL)
+		own, _ := ch.Stages()[1].(transport.Hearing).Own()
+		ch.Close()
+		if err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%s: %d bytes, %v", form, len(got), err)
+		}
+		if !steps.Done(phase.Handshake) || own.Count.PacketsUp == 0 || own.Count.BytesDown < 1<<20 {
+			t.Errorf("%s: what is told of it: %s; %+v", form, steps, own.Count)
+		}
+		var began []string
+		for range 3 {
+			b := <-first
+			switch {
+			case len(b) == 96 && bytes.Equal(b[:8], []byte{0, 1, 0, 76, 0x21, 0x12, 0xa4, 0x42}):
+				began = append(began, "STUN")
+			case b[0]&0xc0 == 0xc0 && len(b) >= 1200:
+				began = append(began, "QUIC")
+			default:
+				began = append(began, fmt.Sprintf("%x", b))
+			}
+		}
+		want := []string{"QUIC", "QUIC", "QUIC"}
+		if form == config.FormH3STUN {
+			want = []string{"STUN", "STUN", "QUIC"}
+		}
+		if !slices.Equal(began, want) {
+			t.Errorf("%s begins with %v", form, began)
+		}
+	}
+
+	// STUN goes ahead of HTTP/3 alone, and nothing else does.
+	for what, bad := range map[string]func(o map[string]any){
+		"over TCP":       func(o map[string]any) { delete(o, "http3") },
+		"a DNS query":    func(o map[string]any) { o["first"] = "dns" },
+		"behind a decoy": func(o map[string]any) { o["host"], o["hello"] = "a.test", map[string]any{"as": "decoy"} },
+	} {
+		if ch, err := build(t, withOptions(t, over3[0], bad), 5*time.Second); !errors.Is(err, transport.ErrBadOptions) {
+			t.Errorf("%s: %v", what, err)
+			if ch != nil {
+				ch.Close()
+			}
+		}
+	}
+}
+
+// udpTap is an address whose datagrams go to the one given and back, the first
+// of one client's in first.
+func udpTap(t *testing.T, to string, first chan []byte) string {
+	t.Helper()
+	near, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	far, err := net.Dial("udp", to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { near.Close(); far.Close() })
+	var client atomic.Pointer[net.Addr]
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, from, err := near.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			client.Store(&from)
+			select {
+			case first <- bytes.Clone(b[:n]):
+			default:
+			}
+			far.Write(b[:n])
+		}
+	}()
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, err := far.Read(b)
+			if err != nil {
+				return
+			}
+			near.WriteTo(b[:n], *client.Load())
+		}
+	}()
+	return near.LocalAddr().String()
 }

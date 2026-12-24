@@ -132,8 +132,9 @@ type addrAt struct {
 
 // kindOf is the kind of way c is: its session stage's type, and where its
 // form is another protocol on the wire, the form too: QUIC that begins as
-// STUN or as DNS, scrambled TCP that begins unevenly, XHTTP over HTTP/3 or
-// without TLS, WebRTC through relays; or where another name is seen on it, or
+// STUN or as DNS, scrambled TCP that begins unevenly, XHTTP over HTTP/3, begun as
+// STUN or not, or without TLS, WebRTC through relays; or where another name is
+// seen on it, or
 // none: through a CDN with the server's name encrypted, behind a decoy, or with
 // an urgent byte in it. The other forms of TLS (whole, in pieces, the name in
 // pieces) are one kind.
@@ -142,7 +143,7 @@ func kindOf(c config.Chain) string {
 		return c.Stages()
 	}
 	switch f := c.Session.Form(); f {
-	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH, config.FormDecoy, config.FormOOB:
+	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormH3STUN, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH, config.FormDecoy, config.FormOOB:
 		return c.Session.Type + "·" + f
 	}
 	return c.Session.Type
@@ -160,7 +161,8 @@ func familyOf(c config.Chain) string {
 	case "quic":
 		return "quic"
 	case "xhttp":
-		if f := c.Session.Form(); f == config.FormH3 || f == config.FormH3ECH {
+		switch c.Session.Form() {
+		case config.FormH3, config.FormH3STUN, config.FormH3ECH:
 			return "quic"
 		}
 		return "tls"

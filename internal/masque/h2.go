@@ -4,7 +4,6 @@ package masque
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -12,12 +11,17 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go/quicvarint"
+	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/phase"
 )
 
 // The tunnel over HTTP/2, for networks that do not let QUIC through: TLS
@@ -92,11 +96,10 @@ func openH2(ctx context.Context, stream net.Conn, cfg Config) (*H2, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	tlsConfig, untrusted, err := clientTLS(cfg, "h2")
+	conn, untrusted, err := browserTLS(stream, cfg, nil)
 	if err != nil {
 		return nil, err
 	}
-	conn := tls.Client(stream, tlsConfig)
 	start := time.Now()
 	if err := conn.HandshakeContext(ctx); err != nil {
 		if *untrusted != nil {
@@ -104,6 +107,7 @@ func openH2(ctx context.Context, stream net.Conn, cfg Config) (*H2, error) {
 		}
 		return nil, streamError(ctx, err)
 	}
+	phase.Mark(ctx, phase.Handshake)
 	if got := conn.ConnectionState().NegotiatedProtocol; got != "h2" {
 		return nil, fmt.Errorf("the endpoint does not speak HTTP/2 here (it chose %q)", got)
 	}
@@ -187,6 +191,62 @@ func openH2(ctx context.Context, stream net.Conn, cfg Config) (*H2, error) {
 	return t, nil
 }
 
+// browserTLS returns the TLS connection a tunnel over HTTP/2 is made on, not yet
+// handshaken, and where the reason is kept when it is this end that refuses the
+// endpoint. Its first message is a browser's (Chrome's) in every byte: who reads
+// it sees a browser ask for the name. known, if not nil, is called once the
+// endpoint presented a key that is among the pins.
+func browserTLS(stream net.Conn, cfg Config, known func()) (*utls.UConn, *error, error) {
+	cert, check, untrusted, err := cfg.device()
+	if err != nil {
+		return nil, nil, err
+	}
+	var least uint16
+	if cfg.ECH != nil {
+		least = utls.VersionTLS13
+	}
+	conn, err := carrier.BrowserConn(stream, &utls.Config{
+		MinVersion:                     least,
+		EncryptedClientHelloConfigList: cfg.ECH,
+		ServerName:                     cfg.serverName(),
+		// Presented whatever the endpoint says it accepts, as over QUIC.
+		GetClientCertificate: func(*utls.CertificateRequestInfo) (*utls.Certificate, error) {
+			return &utls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}, nil
+		},
+		InsecureSkipVerify: true, // the key is looked at instead
+		VerifyConnection: func(state utls.ConnectionState) error {
+			err := check(state.PeerCertificates)
+			if err == nil && known != nil {
+				known()
+			}
+			return err
+		},
+	}, carrier.FingerprintChrome, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.serverName() == "" {
+		if err := conn.RemoveSNIExtension(); err != nil {
+			return nil, nil, err
+		}
+	}
+	nameAhead(conn.Extensions)
+	return conn, untrusted, nil
+}
+
+// nameAhead puts the server name ahead of the key shares, where it is not. Chrome
+// has its extensions in an order of chance, and one of the shares is so long that a
+// ClientHello takes two packets: the name is in the first of them if it is ahead of
+// the shares, and may be in the second if it is behind. A network that lets by what
+// shows a name it knows, and looks at one packet, is to find it there.
+func nameAhead(exts []utls.TLSExtension) {
+	name := slices.IndexFunc(exts, func(e utls.TLSExtension) bool { _, ok := e.(*utls.SNIExtension); return ok })
+	shares := slices.IndexFunc(exts, func(e utls.TLSExtension) bool { _, ok := e.(*utls.KeyShareExtension); return ok })
+	if shares >= 0 && name > shares {
+		exts[name], exts[shares] = exts[shares], exts[name]
+	}
+}
+
 // timedOut reports whether a read ended because its deadline passed. The
 // stream may be of any kind (a connection of the system's, a stream of a
 // session, a connection inside another tunnel) and each kind has an error
@@ -202,7 +262,7 @@ func timedOut(err error) bool {
 // readNoter is a TLS connection that begins with what was already read of
 // it, and remembers what reading it ended with.
 type readNoter struct {
-	*tls.Conn
+	net.Conn
 	first []byte
 	mu    sync.Mutex
 	err   error

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/netip"
 	"sort"
 	"sync"
@@ -19,6 +18,7 @@ import (
 	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/udpway"
+	"github.com/iprodev/novracore/internal/warp/places"
 	"github.com/iprodev/novracore/internal/wire"
 )
 
@@ -40,6 +40,8 @@ type Env struct {
 	// CDN, if set, returns how a way through a CDN is to reach it on the
 	// network the device is on now.
 	CDN func() CDNWays
+	// WARP, if set, returns what an exit to WARP goes by.
+	WARP func() WARPWays
 	// Keep, if set, holds what the stages of the engine's chains have
 	// together (Keeper).
 	Keep *Keeper
@@ -75,14 +77,6 @@ type Env struct {
 	// HeldAfter, if set, is how long a way is up and answering before
 	// Ways is told it held.
 	HeldAfter time.Duration
-	// Web, if set, is a web stack of the host's own, a browser's
-	// (Chrome's, in the Android app): the stages whose server needs no
-	// pin, reached straight, make their HTTP requests with it, connecting
-	// to address (host:port) instead of where the requests' name resolves
-	// to, so that what goes on the wire is the browser's in every byte;
-	// http3, over HTTP/3 where UDP gets through, as the browser does with
-	// a site that offers it.
-	Web func(address string, http3 bool) http.RoundTripper
 	// System, if set, returns the resolvers of the network the device is
 	// on (host:port, or an address alone): a DNS carrier counts them, with
 	// those at private addresses, as one service, the network's own.
@@ -111,6 +105,45 @@ type CDNWays struct {
 	TTL   int
 	// Known is what was learned there of names and distances; nil, nothing.
 	Known *decoy.Known
+	// Fared, if set, is told of each name that was shown on a connection that came
+	// to nothing: whether the network stopped it, or no answer came.
+	Fared func(name string, stopped bool)
+}
+
+// NameFailed notes in w that name was shown on a connection the network stopped.
+func (w CDNWays) NameFailed(name string) {
+	w.Known.Failed(name)
+	if w.Fared != nil {
+		w.Fared(name, true)
+	}
+}
+
+// NameSilent notes in w that name was shown on a connection no answer came on.
+func (w CDNWays) NameSilent(name string) {
+	if w.Fared != nil {
+		w.Fared(name, false)
+	}
+}
+
+// WARPWays is what an exit to WARP goes by, besides its own options, and whom it
+// tells how its tunnel fares.
+type WARPWays struct {
+	// Lists are where the registration API is asked, the resolvers that are asked
+	// through a tunnel whether it carries, and the server that fills one; those of
+	// names and endpoints are for the search, which gives the exit its own.
+	places.Lists
+	// Lost, if set, is told of a tunnel that was lost, having lived so long, and
+	// says whether its endpoint is to be left: the exit then opens none there
+	// again, and says that it is in trouble (Troubler).
+	Lost func(lived time.Duration) (leave bool)
+}
+
+// WARPOf is what env's exits to WARP go by.
+func (env Env) WARPOf() WARPWays {
+	if env.WARP != nil {
+		return env.WARP()
+	}
+	return WARPWays{Lists: places.Initial()}
 }
 
 // Shows is a stage that may show another name than its way's own to who reads

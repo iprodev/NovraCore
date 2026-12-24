@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,6 +66,51 @@ func TestReport(t *testing.T) {
 }
 
 // A report with more tries than are kept loses the first.
+// The names a way showed go with its try: those that are names, a few of them, and
+// how they fared in the words there are. Where they make a report too long the
+// newest tries are told.
+func TestTheNamesOfATry(t *testing.T) {
+	tell := func(r Report) (got Report) {
+		t.Helper()
+		s := &Server{Report: func(_ context.Context, r Report) bool { got = r; return true }}
+		a, b := net.Pipe()
+		done := make(chan struct{})
+		go func() { defer close(done); s.Handle(context.Background(), b); b.Close() }()
+		a.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := SendReport(a, r); err != nil {
+			t.Fatal(err)
+		}
+		a.Close()
+		<-done
+		return got
+	}
+	names := []NameTry{{"a.example.test", NameStopped}, {"b.example.test", NameSilent}, {"c.example.test", NameThrough}, {"d.example.test", ""}}
+	got := tell(Report{Tries: []Try{{Way: "cdn", Form: "decoy", OK: true, Fate: FateHealthy, Names: names}}})
+	if len(got.Tries) != 1 || !reflect.DeepEqual(got.Tries[0].Names, names) {
+		t.Errorf("%+v", got)
+	}
+	var many []NameTry
+	for range MostNames {
+		many = append(many, NameTry{"x.example.test", "odd"})
+	}
+	got = tell(Report{Tries: []Try{{Way: "cdn", Names: append([]NameTry{{"no name", NameThrough}, {"<b>.example.test", ""}, {"a.example.test", NameThrough}}, many...)}}})
+	if n := got.Tries[0].Names; len(n) != MostNames || n[0] != (NameTry{"x.example.test", ""}) {
+		t.Errorf("of what makes no sense: %+v", n)
+	}
+	long := strings.Repeat("long-name-", 6)
+	r := Report{}
+	for i := range maxTries {
+		try := Try{Way: "cdn", Port: i + 1}
+		for range MostNames {
+			try.Names = append(try.Names, NameTry{long + "." + long + ".example.test", NameStopped})
+		}
+		r.Tries = append(r.Tries, try)
+	}
+	if got = tell(r); len(got.Tries) == 0 || len(got.Tries) == maxTries || got.Tries[len(got.Tries)-1].Port != maxTries {
+		t.Errorf("of a report too long: %d tries", len(got.Tries))
+	}
+}
+
 func TestReportKeepsTheLastTries(t *testing.T) {
 	var r Report
 	for i := range maxTries + 5 {

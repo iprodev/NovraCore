@@ -173,9 +173,23 @@ func givenOf(c config.Chain) hellos.Given {
 	return o.Hello.Given
 }
 
-// throughCDN reports whether c is a way of the kind whose forms these are.
+// throughCDN reports whether c is a way of the kind whose forms these are:
+// through a CDN over TCP, in a WebSocket or in the requests of XHTTP.
 func throughCDN(c config.Chain) bool {
-	return c.Session != nil && c.Session.Type == nsession.CDNName
+	if c.Session == nil {
+		return false
+	}
+	switch c.Session.Type {
+	case nsession.CDNName:
+		return true
+	case nsession.XHTTPName:
+		var o struct {
+			Host  string `json:"host"`
+			HTTP3 bool   `json:"http3"`
+		}
+		return json.Unmarshal(c.Session.Options, &o) == nil && o.Host != "" && !o.HTTP3
+	}
+	return false
 }
 
 // showsItself reports whether c, through a CDN, begins with its own name to be
@@ -253,7 +267,13 @@ func (e *Engine) cdnWays(c config.Chain) func() transport.CDNWays {
 		e.hellos.mu.Lock()
 		own := e.hellos.user.Clean
 		e.hellos.mu.Unlock()
-		return transport.CDNWays{Network: network, Own: own, Clean: now.Clean, Names: now.Names, TTL: now.TTL, Known: e.knownOn(network)}
+		return transport.CDNWays{Network: network, Own: own, Clean: now.Clean, Names: now.Names, TTL: now.TTL, Known: e.knownOn(network), Fared: func(name string, stopped bool) {
+			fate := relay.NameSilent
+			if stopped {
+				fate = relay.NameStopped
+			}
+			e.untold.nameFared(network, c, relay.NameTry{Name: name, Fate: fate})
+		}}
 	}
 }
 
@@ -447,6 +467,7 @@ func (e *Engine) anotherName(network string, c config.Chain, ch *chain.Chain) bo
 	if shown == "" || !e.helloStopped(network, c, shown) {
 		return false
 	}
+	e.untold.nameFared(network, c, relay.NameTry{Name: shown, Fate: relay.NameStopped})
 	e.log.Info("a way behind a decoy was stopped after its first packets: it is made again behind another name", "chain", c.Stages(), "name", redact.Shown(shown))
 	return true
 }

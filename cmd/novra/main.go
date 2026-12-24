@@ -96,8 +96,12 @@ const usage = `usage:
                                     server's session over several of its
                                     ways at once; standby, the default,
                                     keeps one more up to take over; one,
-                                    a way at a time), ways.most 3. They
-                                    take effect with the next connection.
+                                    a way at a time), ways.most 3,
+                                    warp.http2.ports 443,8443 (where WARP is
+                                    looked for, a list of your own in the
+                                    place of Novra's; empty for Novra's
+                                    again). They take effect with the next
+                                    connection.
   novra route [-udp] [-protocol tls|http|quic|bittorrent] <host[:port]>...
                                     what the routing rules of the settings
                                     make of destinations: tunnel, direct or

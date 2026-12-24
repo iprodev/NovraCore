@@ -41,7 +41,7 @@ func TestADecoyThatArrives(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
-	if _, err := s.behindDecoy(ctx, at); !errors.Is(err, errArrived) {
+	if _, _, err := s.behindDecoy(ctx, at, nil); !errors.Is(err, errArrived) {
 		t.Errorf("with a distance that was set: %v", err)
 	}
 	if less := known.Kept().Roads["127.0.0.0/24"].Less; less != 2 || known.Rests() {
@@ -50,7 +50,7 @@ func TestADecoyThatArrives(t *testing.T) {
 
 	// Measured, all of it is found in one try, and that is made as it is then.
 	ways.TTL = 0
-	conn, err := s.behindDecoy(ctx, at)
+	conn, _, err := s.behindDecoy(ctx, at, nil)
 	if err != nil {
 		t.Fatalf("with a distance that is measured: %v", err)
 	}

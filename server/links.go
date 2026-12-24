@@ -405,9 +405,12 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 		so["fragment"] = true
 	case config.FormSNI:
 		so["fragment"] = tinyPieces
-	case config.FormH3:
+	case config.FormH3, config.FormH3STUN:
 		// QUIC's ClientHello goes whole, in QUIC's own packets.
 		so["http3"] = true
+		if form == config.FormH3STUN {
+			so["first"] = config.FormSTUN
+		}
 		delete(so, "fragment")
 	case config.FormDecoy, config.FormOOB:
 		so["hello"] = hellos.Option{As: form}
@@ -431,31 +434,42 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 }
 
 // withGiven puts what the server gives for how its ways through a CDN begin in
-// the first of chains whose form has a place for it: it holds for them all.
+// the first of chains whose form has a place for it: it holds for them all. One
+// over a WebSocket goes before XHTTP's, in which core v0.83 does not look.
 func withGiven(chains []config.Chain, given hellos.Given) error {
 	if given.Empty() {
 		return nil
 	}
+	at := -1
 	for i, c := range chains {
 		if c.Session == nil {
 			continue
 		}
-		form := c.Session.Form()
-		if form != config.FormDecoy && form != config.FormOOB {
+		if form := c.Session.Form(); form != config.FormDecoy && form != config.FormOOB {
 			continue
 		}
-		var so map[string]any
-		if err := json.Unmarshal(c.Session.Options, &so); err != nil {
-			return err
+		if c.Session.Type == session.CDNName {
+			at = i
+			break
 		}
-		so["hello"] = hellos.Option{As: form, Given: given}
-		st, err := stage(so)
-		if err != nil {
-			return err
+		if at < 0 {
+			at = i
 		}
-		chains[i].Session = &st
+	}
+	if at < 0 {
 		return nil
 	}
+	s := chains[at].Session
+	var so map[string]any
+	if err := json.Unmarshal(s.Options, &so); err != nil {
+		return err
+	}
+	so["hello"] = hellos.Option{As: s.Form(), Given: given}
+	st, err := stage(so)
+	if err != nil {
+		return err
+	}
+	chains[at].Session = &st
 	return nil
 }
 
@@ -576,11 +590,8 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]b
 }
 
 // wayChains are the chains of way in i, as in reaches it: one for each of
-// its forms, and through each of its relays. The name a way through a CDN
-// asks for goes encrypted in the first, where the CDN takes it so: only the
-// chains that are tried are reported on, and last, it would be tried
-// nowhere that another gets through; where it does not, the client puts it
-// behind the others by itself.
+// its forms, and through each of its relays. One over HTTP/3 that begins as a
+// call does goes before one that does not.
 func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []byte, ech map[string][]byte, u *User) ([]config.Chain, error) {
 	var c config.Chain
 	var err error
@@ -640,12 +651,12 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 		chains = append(chains, fc)
 	}
 	if in.Type == InboundXHTTP && in.HTTP3 {
-		over3 := []string{config.FormH3}
+		over3 := []string{config.FormH3STUN, config.FormH3}
 		if slices.Contains(forms, config.FormECH) {
-			over3 = []string{config.FormH3ECH, config.FormH3}
-		}
-		if len(in.Forms) == 1 {
-			over3 = over3[:1] // encrypted alone
+			over3 = slices.Insert(over3, 0, config.FormH3ECH)
+			if len(in.Forms) == 1 {
+				over3 = over3[:1] // encrypted, or not at all
+			}
 		}
 		for _, form := range over3 {
 			fc, err := withForm(c, form, echFor)

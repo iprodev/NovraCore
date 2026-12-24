@@ -9,8 +9,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,9 +312,9 @@ func censorByName(t *testing.T, addr, name string) (string, func() int) {
 	return ln.Addr().String(), func() int { mu.Lock(); defer mu.Unlock(); return stopped }
 }
 
-// Over the network itself, the tunnel's ClientHello goes in pieces, which
-// takes it past a censor that reads the server name from the first bytes
-// of a connection; without them, nothing comes back.
+// The tunnel's ClientHello shows the name it asks for: a censor that stops
+// connections by it lets one through that shows another, which the endpoint takes
+// as well; or one in pieces, of which it reads the first.
 func TestMASQUEH2PastACensorOfNames(t *testing.T) {
 	key, encoded := masqueKey(t)
 	peer := testpeer.StartMASQUE(t, &key.PublicKey)
@@ -331,19 +334,24 @@ func TestMASQUEH2PastACensorOfNames(t *testing.T) {
 		defer st.Close()
 		return st.(transport.Warmer).Warm(ctx)
 	}
-	if err := open(nil); err != nil {
-		t.Fatalf("with the ClientHello in pieces: %v", err)
+	if err := open(map[string]any{"sni": "shown.example.test"}); err != nil {
+		t.Fatalf("showing another name: %v", err)
+	}
+	if names := peer.ServerNames(); len(names) != 1 || names[0] != "shown.example.test" {
+		t.Errorf("the endpoint was asked for %q", names)
+	}
+	if err := open(map[string]any{"fragment": map[string]any{"size": []int{4, 16}, "delay_ms": []int{0, 1}}}); err != nil {
+		t.Fatalf("in pieces: %v", err)
 	}
 	if n := stopped(); n != 0 {
 		t.Errorf("the censor stopped %d connections", n)
 	}
-	if err := open(map[string]any{"fragment": map[string]any{"size": []int{4, 16}, "delay_ms": []int{0, 1}}}); err != nil {
-		t.Fatalf("with pieces of its own size: %v", err)
+	for _, whole := range []map[string]any{nil, {"fragment": false}} {
+		if err := open(whole); err == nil || !strings.Contains(err.Error(), "did not answer in time") {
+			t.Errorf("in one piece, past the censor: %v", err)
+		}
 	}
-	if err := open(map[string]any{"fragment": false}); err == nil || !strings.Contains(err.Error(), "did not answer in time") {
-		t.Errorf("in one piece, past the censor: %v", err)
-	}
-	if n := stopped(); n < 1 {
+	if n := stopped(); n < 2 {
 		t.Errorf("the censor stopped %d connections", n)
 	}
 	for _, bad := range []any{"yes", map[string]any{"size": []int{1}}, map[string]any{"size": []int{0, 10}}, map[string]any{"pieces": 3}} {
@@ -353,5 +361,99 @@ func TestMASQUEH2PastACensorOfNames(t *testing.T) {
 	}
 	if _, err := WarpMASQUESpec.New(context.Background(), transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, map[string]any{"fragment": true})); err == nil {
 		t.Error("the tunnel over HTTP/3 took a fragment")
+	}
+}
+
+// At an endpoint's address over HTTP/2 there are machines that are none: a
+// connection that comes to one is made again, at once, a few times, and nothing
+// else is thought of it: the device is not moved, nor the API asked.
+func TestMASQUEH2ComesElsewhere(t *testing.T) {
+	key, encoded := masqueKey(t)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+	other := testpeer.StartMASQUE(t, &key.PublicKey)
+	var asked atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer api.Close()
+	// What is at the address: another machine for the first few connections,
+	// or the next few, which has a key of its own.
+	var next atomic.Int32
+	front := func(first int32) (string, *atomic.Int32) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		n := new(atomic.Int32)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				to := peer.EndpointH2
+				if n.Add(1) <= first || next.Add(-1) >= 0 {
+					to = other.EndpointH2
+				}
+				go func() {
+					defer c.Close()
+					up, err := net.Dial("tcp", to)
+					if err != nil {
+						return
+					}
+					defer up.Close()
+					go io.Copy(up, c)
+					io.Copy(c, up)
+				}()
+			}
+		}()
+		return ln.Addr().String(), n
+	}
+	open := func(endpoint string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, map[string]any{
+			"endpoint": endpoint, "device": map[string]any{"id": "d", "token": "t", "api": api.URL}}))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		return st.(transport.Warmer).Warm(ctx)
+	}
+	at, made := front(masqueOthers - 1)
+	if err := open(at); err != nil || made.Load() != masqueOthers {
+		t.Errorf("a machine with another key at first: %v, after %d connections", err, made.Load())
+	}
+	peer.BadRequests(masqueOthers - 1)
+	at, made = front(0)
+	if err := open(at); err != nil || made.Load() != masqueOthers {
+		t.Errorf("a machine that says the request is bad at first: %v, after %d connections", err, made.Load())
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("the API was asked %d times", n)
+	}
+	// So is one that is made in the place of a tunnel that was lost.
+	next.Store(0)
+	at, made = front(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, map[string]any{"endpoint": at}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	next.Store(masqueOthers - 1)
+	peer.DropConnections()
+	for began := time.Now(); made.Load() < 1+masqueOthers || peer.OpenH2() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > masqueRetry+2*time.Second {
+			t.Fatalf("not open again %v after it was lost, %d connections made", time.Since(began), made.Load())
+		}
+	}
+	// Not for ever: then the API may know the key.
+	at, _ = front(100)
+	if err := open(at); !errors.Is(err, masque.ErrUntrusted) || asked.Load() == 0 {
+		t.Errorf("only other machines: %v, the API asked %d times", err, asked.Load())
 	}
 }

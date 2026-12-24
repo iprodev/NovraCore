@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,11 +58,25 @@ func TestKindsOfWay(t *testing.T) {
 		{"cdn", map[string]any{"fragment": false}, "cdn"},
 		{"cdn", map[string]any{"fragment": false, "ech": map[string]any{"a.test": "AAAA"}}, "cdn·ech"},
 		{"xhttp", map[string]any{"http3": true, "ech": map[string]any{"a.test": "AAAA"}}, "xhttp·h3-ech"},
+		{"xhttp", map[string]any{"http3": true, "first": "stun"}, "xhttp·h3-stun"},
+		{"xhttp", map[string]any{"host": "a.test", "fragment": false}, "xhttp"},
+		{"xhttp", map[string]any{"host": "a.test", "hello": map[string]any{"as": "decoy"}}, "xhttp·decoy"},
+		{"cdn", map[string]any{"hello": map[string]any{"as": "oob"}}, "cdn·oob"},
 		{"webrtc", nil, "webrtc"},
 		{"webrtc", map[string]any{"relays": []any{map[string]any{"own": true}}}, "webrtc·relay"},
 	} {
 		if got := kindOf(steadyChain(t, tc.kind, "203.0.113.7:443", tc.more)); got != tc.want {
 			t.Errorf("%s %v is of kind %q, not %q", tc.kind, tc.more, got, tc.want)
+		}
+		family := map[string]string{"cdn": "tls", "reality": "tls", "xhttp": "tls"}[tc.kind]
+		if family == "" {
+			family = tc.kind
+		}
+		if strings.HasPrefix(tc.want, "xhttp·h3") {
+			family = "quic"
+		}
+		if got := familyOf(steadyChain(t, tc.kind, "203.0.113.7:443", tc.more)); got != family {
+			t.Errorf("%s %v is of family %q, not %q", tc.kind, tc.more, got, family)
 		}
 	}
 }

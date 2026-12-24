@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"slices"
@@ -34,9 +33,8 @@ type cdnPlaces struct {
 	// udp: over HTTP/3. An address that answers over TCP says nothing of
 	// UDP, nor the other way about.
 	udp bool
-	// ech: the name is asked for encrypted; web: the host's web stack makes
-	// the connections, which says nothing of its steps. For the log alone.
-	ech, web bool
+	// ech: the name is asked for encrypted. For the log alone.
+	ech bool
 }
 
 // newCDNPlaces reads the addresses more in servers, each alone or with its
@@ -195,7 +193,7 @@ func (p cdnPlaces) say(ctx context.Context, log *slog.Logger, at transport.Addre
 // far says how far a try got.
 func (p cdnPlaces) far(steps map[string]int, err error) string {
 	done := func(step string) bool { _, ok := steps[step]; return ok }
-	cut := errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	cut := cut(err)
 	switch {
 	case err == nil:
 		return "it answered"
@@ -207,8 +205,6 @@ func (p cdnPlaces) far(steps map[string]int, err error) string {
 		return "the hello was answered, then the connection was cut"
 	case done(phase.Answer):
 		return "the hello was answered, but the handshake did not end"
-	case p.web:
-		return "no answer (the device's web stack asked)"
 	case p.udp:
 		return "the hello was sent, with no answer"
 	case done(phase.Connect) && cut:

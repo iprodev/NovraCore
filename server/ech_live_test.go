@@ -31,6 +31,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/udpway"
 )
 
 // hidden is what the live tests may print of a real server, as the logs of
@@ -65,8 +66,8 @@ func TestHidden(t *testing.T) {
 // Encrypted names with Cloudflare itself, for each name in NOVRA_ECH_HOSTS
 // (space between): its record gives a configuration, and what Cloudflare
 // says of the connection (/cdn-cgi/trace) is that the name came encrypted,
-// over TCP as each browser and over HTTP/3; and so with an old
-// configuration, after the new one it is given.
+// over TCP as each browser and over HTTP/3, with STUN ahead of it too; and so
+// with an old configuration, after the new one it is given.
 func TestLiveECH(t *testing.T) {
 	hosts := strings.Fields(os.Getenv("NOVRA_ECH_HOSTS"))
 	if len(hosts) == 0 {
@@ -125,10 +126,27 @@ func TestLiveECH(t *testing.T) {
 				cc.Close()
 			}
 		}
-		h3 := &http3.Transport{TLSClientConfig: &tls.Config{ServerName: host, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: list}, QUICConfig: &quic.Config{}}
-		resp, err := h3.RoundTrip(req())
-		check("HTTP/3", "http=http/3", resp, err)
-		h3.Close()
+		for what, first := range map[string]string{"HTTP/3": "", "HTTP/3, begun as a call": udpway.FirstSTUN} {
+			pc, err := net.ListenPacket("udp", ":0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h3 := &http3.Transport{
+				TLSClientConfig: &tls.Config{ServerName: host, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: list},
+				QUICConfig:      &quic.Config{},
+				Dial: func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+					to, err := net.ResolveUDPAddr("udp", addr)
+					if err != nil {
+						return nil, err
+					}
+					return (&quic.Transport{Conn: udpway.Greeting(pc, first)}).DialEarly(ctx, to, tc, qc)
+				},
+			}
+			resp, err := h3.RoundTrip(req())
+			check(what, "http=http/3", resp, err)
+			h3.Close()
+			pc.Close()
+		}
 	}
 }
 
@@ -143,8 +161,10 @@ func line(trace, key string) string {
 
 // The ways of a real server through Cloudflare, of the link in NOVRA_LINK:
 // each comes up and carries 5 MB down and 1 MB up, with its name encrypted
-// and without. A way whose form is not in the link, as the server's owner
-// chose others, is tried with the configuration of the name's DNS record.
+// and without, behind another and with an urgent byte in it, and over HTTP/3
+// with STUN ahead and without. A form that is not in the link, as the server is
+// older or its owner chose others, is tried all the same: with the name
+// encrypted by the configuration of its DNS record.
 func TestLiveLink(t *testing.T) {
 	link := strings.TrimSpace(os.Getenv("NOVRA_LINK"))
 	if link == "" {
@@ -200,6 +220,36 @@ func TestLiveLink(t *testing.T) {
 	if len(encrypted) == 0 {
 		t.Error("the link has no way through a CDN")
 	}
+	given := map[string]bool{}
+	for _, c := range p.Chains {
+		if o, ok := read(c); ok {
+			given[way(c, o)+c.Session.Form()] = true
+		}
+	}
+	for _, c := range p.Chains {
+		o, ok := read(c)
+		if !ok {
+			continue
+		}
+		with := map[string]map[string]any{}
+		switch c.Session.Form() {
+		case config.FormWhole:
+			with[config.FormDecoy] = map[string]any{"hello": map[string]any{"as": config.FormDecoy}}
+			with[config.FormOOB] = map[string]any{"hello": map[string]any{"as": config.FormOOB}}
+		case config.FormH3:
+			with[config.FormH3STUN] = map[string]any{"first": config.FormSTUN}
+		}
+		for form, more := range with {
+			if !given[way(c, o)+form] {
+				chains = append(chains, withOptions(t, c, func(so map[string]any) {
+					delete(so, "fragment")
+					for k, v := range more {
+						so[k] = v
+					}
+				}))
+			}
+		}
+	}
 	for _, c := range chains {
 		o, ok := read(c)
 		if !ok {
@@ -216,7 +266,15 @@ func TestLiveLink(t *testing.T) {
 		say := hidden(names)
 		t.Run(c.Session.Type+" "+form, func(t *testing.T) {
 			start := time.Now()
-			ch, err := build(t, c, 40*time.Second)
+			log, saidOf := decoysSaid()
+			defer func() {
+				for _, line := range saidOf() {
+					t.Log(say("%s", line))
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{Logger: log}, c)
 			if err != nil {
 				t.Fatal(say("not up: %v", err))
 			}
@@ -242,6 +300,27 @@ func TestLiveLink(t *testing.T) {
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
 		})
+	}
+}
+
+// decoysSaid is a log, and what is said in it of decoys, with no name or address
+// beside it: that one went, through how many routers, or why none did, as where
+// Cloudflare is too near.
+func decoysSaid() (*slog.Logger, func() []string) {
+	var said lockedBuffer
+	log := slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		if !slices.Contains([]string{slog.MessageKey, "routers", "fewer", "why"}, a.Key) {
+			return slog.Attr{}
+		}
+		return a
+	}}))
+	return log, func() (lines []string) {
+		for line := range strings.Lines(said.String()) {
+			if strings.Contains(line, "decoy") {
+				lines = append(lines, strings.TrimSpace(line))
+			}
+		}
+		return lines
 	}
 }
 
@@ -322,16 +401,7 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 				t.Fatal("not in the link")
 			}
 			start := time.Now()
-			// What is said of a decoy, and no name or address beside it: that
-			// one went, through how many routers, or why none did, as where
-			// Cloudflare is too near.
-			var said lockedBuffer
-			log := slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-				if !slices.Contains([]string{slog.MessageKey, "routers", "fewer", "why"}, a.Key) {
-					return slog.Attr{}
-				}
-				return a
-			}}))
+			log, saidOf := decoysSaid()
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
 			ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{Logger: log}, c)
@@ -345,10 +415,8 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 				t.Fatalf("fetched %d bytes, %v", len(got), err)
 			}
 			t.Logf("up in %v, 1 MiB in %v more", made.Round(time.Millisecond), (time.Since(start) - made).Round(time.Millisecond))
-			for _, line := range strings.Split(said.String(), "\n") {
-				if strings.Contains(line, "decoy") {
-					t.Log(hidden([]string{host})("%s", line))
-				}
+			for _, line := range saidOf() {
+				t.Log(hidden([]string{host})("%s", line))
 			}
 		})
 	}

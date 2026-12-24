@@ -22,13 +22,17 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
+
+	"github.com/iprodev/novracore/internal/phase"
 )
 
 const (
@@ -160,10 +164,15 @@ type Tunnel struct {
 type quicLink struct {
 	net.PacketConn
 	peer net.Addr
+	// answered is called with each packet that comes.
+	answered func()
 }
 
 func (l quicLink) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, _, err := l.PacketConn.ReadFrom(p)
+	if err == nil {
+		l.answered()
+	}
 	return n, l.peer, err
 }
 
@@ -203,57 +212,61 @@ func certificate(key *ecdsa.PrivateKey) (*tls.Certificate, error) {
 	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-// clientTLS returns what the handshake with an endpoint is made with, for
-// the protocol to speak after it, and where the reason is kept when it is
-// this end that refuses the endpoint: the handshake reports an alert, not
-// the reason.
-func clientTLS(cfg Config, alpn string) (*tls.Config, *error, error) {
+// serverName is the name asked for in the handshake; "" for none.
+func (cfg Config) serverName() string {
+	switch {
+	case cfg.NoServerName:
+		return ""
+	case cfg.ServerName == "":
+		return ServerName
+	}
+	return cfg.ServerName
+}
+
+// device is the certificate that says which device this is, and check what the
+// endpoint's are looked at with: no authority signs them, and the name asked for
+// need not be in them; its key is one of the pins, or is not. untrusted is where
+// the reason is kept when it is this end that refuses the endpoint: the handshake
+// reports an alert, not the reason.
+func (cfg Config) device() (cert *tls.Certificate, check func([]*x509.Certificate) error, untrusted *error, err error) {
 	if cfg.Key == nil || cfg.Key.Curve != elliptic.P256() {
-		return nil, nil, errors.New("masque: the device's key must be an ECDSA P-256 key")
+		return nil, nil, nil, errors.New("masque: the device's key must be an ECDSA P-256 key")
 	}
-	name := cfg.ServerName
-	if name == "" {
-		name = ServerName
+	if cert, err = certificate(cfg.Key); err != nil {
+		return nil, nil, nil, err
 	}
-	if cfg.NoServerName {
-		name = ""
-	}
-	cert, err := certificate(cfg.Key)
+	untrusted = new(error)
+	return cert, func(peer []*x509.Certificate) error {
+		if len(peer) == 0 {
+			*untrusted = fmt.Errorf("%w: it presented no certificate", ErrUntrusted)
+			return *untrusted
+		}
+		pin := Pin(sha256.Sum256(peer[0].RawSubjectPublicKeyInfo))
+		if slices.Contains(cfg.Pins, pin) {
+			return nil
+		}
+		*untrusted = fmt.Errorf("%w (it presented %x)", ErrUntrusted, pin[:])
+		return *untrusted
+	}, untrusted, nil
+}
+
+// quicTLS returns what the handshake with an endpoint is made with over QUIC, and
+// where the reason is kept when it is this end that refuses the endpoint.
+func quicTLS(cfg Config) (*tls.Config, *error, error) {
+	cert, check, untrusted, err := cfg.device()
 	if err != nil {
 		return nil, nil, err
 	}
-	untrusted := new(error)
-	var minVersion uint16
-	if cfg.ECH != nil {
-		minVersion = tls.VersionTLS13
-	}
 	return &tls.Config{
-		MinVersion:                     minVersion,
+		MinVersion:                     tls.VersionTLS13,
 		EncryptedClientHelloConfigList: cfg.ECH,
-		ServerName:                     name,
-		NextProtos:                     []string{alpn},
+		ServerName:                     cfg.serverName(),
+		NextProtos:                     []string{"h3"},
 		// The certificate is presented whatever the endpoint says it
 		// accepts: it has no issuer for the endpoint to name.
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return cert, nil
-		},
-		// No authority signs the endpoint's certificate, and the name
-		// asked for need not be in it. Its key is checked instead.
-		InsecureSkipVerify: true,
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 {
-				*untrusted = fmt.Errorf("%w: it presented no certificate", ErrUntrusted)
-				return *untrusted
-			}
-			pin := Pin(sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo))
-			for _, p := range cfg.Pins {
-				if p == pin {
-					return nil
-				}
-			}
-			*untrusted = fmt.Errorf("%w (it presented %x)", ErrUntrusted, pin[:])
-			return *untrusted
-		},
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert, nil },
+		InsecureSkipVerify:   true, // the key is looked at instead
+		VerifyConnection:     func(state tls.ConnectionState) error { return check(state.PeerCertificates) },
 	}, untrusted, nil
 }
 
@@ -273,15 +286,15 @@ func open(ctx context.Context, link net.PacketConn, cfg Config) (*Tunnel, error)
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	tlsConfig, untrusted, err := clientTLS(cfg, "h3")
+	tlsConfig, untrusted, err := quicTLS(cfg)
 	if err != nil {
 		return nil, err
 	}
-	tlsConfig.MinVersion = tls.VersionTLS13
 
 	// QUIC needs an address for its peer; the socket has only the one.
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
-	tr := &quic.Transport{Conn: quicLink{link, peer}, ConnectionIDLength: connectionIDLength}
+	answered := sync.OnceFunc(func() { phase.Mark(ctx, phase.Answer) })
+	tr := &quic.Transport{Conn: quicLink{link, peer, answered}, ConnectionIDLength: connectionIDLength}
 	conn, err := tr.Dial(ctx, peer, tlsConfig, &quic.Config{
 		EnableDatagrams:         true,
 		KeepAlivePeriod:         keepAlive,
@@ -297,6 +310,7 @@ func open(ctx context.Context, link net.PacketConn, cfg Config) (*Tunnel, error)
 		}
 		return nil, handshakeError(err)
 	}
+	phase.Mark(ctx, phase.Handshake)
 	t := &Tunnel{conn: conn, tr: tr, link: link, log: log, done: make(chan struct{})}
 	if err := t.request(ctx, cfg); err != nil {
 		// Whatever ended it first is the reason: ctx, if it was that.
@@ -352,6 +366,13 @@ func Transient(err error) bool {
 // something on the way cannot be told.
 func TransientH2(err error) bool {
 	return h2FromEndpoint(err) || h2Cut(err)
+}
+
+// Elsewhere reports whether an attempt to open a tunnel over HTTP/2 came to a
+// machine that is no endpoint of WARP's, there being such at the same addresses:
+// one that presents another key, or answers that the request is bad.
+func Elsewhere(err error) bool {
+	return errors.Is(err, ErrUntrusted) || errors.Is(err, StatusError(http.StatusBadRequest))
 }
 
 // FromEndpoint reports whether an attempt to open a tunnel, over either

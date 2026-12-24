@@ -8,14 +8,12 @@
 package warp
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -23,20 +21,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"time"
-
-	"github.com/iprodev/novracore/internal/sockmark"
-	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
 const (
-	// DefaultAPI is where Cloudflare serves the registration API.
-	DefaultAPI = "https://api.cloudflareclient.com"
 	// apiVersion is the API version in the path, and clientVersion and
 	// userAgent the client the requests say they come from.
 	apiVersion    = "v0a4471"
@@ -47,14 +38,8 @@ const (
 	// its MASQUE endpoints listen on.
 	DefaultPort = 2408
 	MASQUEPort  = 443
-	// maxResponse bounds what is read of a response.
-	maxResponse = 1 << 20
 	keySize     = 32
 )
-
-// DefaultMASQUEEndpoint is the MASQUE endpoint WARP's clients go to when
-// the API has named none.
-var DefaultMASQUEEndpoint = netip.AddrPortFrom(netip.AddrFrom4([4]byte{162, 159, 198, 1}), MASQUEPort)
 
 // Device is a registered device: what a WireGuard tunnel to WARP needs.
 type Device struct {
@@ -83,19 +68,6 @@ func (d *Device) PublicKey() ([]byte, error) {
 	return key.PublicKey().Bytes(), nil
 }
 
-// Client talks to the registration API.
-type Client struct {
-	// BaseURL is the API's address; empty means DefaultAPI.
-	BaseURL string
-	// Dial, if set, makes the connections to the API, for example
-	// through a tunnel when the API cannot be reached directly.
-	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
-
-	// roots, in tests, are the authorities the API's certificate is
-	// checked against in place of the system's.
-	roots *x509.CertPool
-}
-
 var (
 	// ErrAPI is wrapped by every error the API itself reported.
 	ErrAPI = errors.New("warp: the API refused")
@@ -119,32 +91,6 @@ func (e *apiError) Error() string {
 
 func (e *apiError) Is(target error) bool {
 	return target == ErrAPI || (target == ErrBadKey && e.code == codeInvalidPublicKey)
-}
-
-// http returns the client calls are made with: over c.Dial, or straight
-// over the network, where with fragment the ClientHello goes in pieces
-// (tlsfrag).
-func (c *Client) http(fragment bool) *http.Client {
-	dial := c.Dial
-	if dial == nil {
-		dial = sockmark.Dialer().DialContext
-		if fragment {
-			direct := dial
-			dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-				return tlsfrag.Dialer(func(ctx context.Context) (net.Conn, error) { return direct(ctx, network, address) }, tlsfrag.Default)(ctx)
-			}
-		}
-	}
-	return &http.Client{
-		Timeout: 2 * time.Minute, // generous: the path may be a slow tunnel
-		Transport: &http.Transport{
-			DialContext: dial,
-			// The API is known to turn away TLS handshakes unlike its
-			// own client's; TLS 1.2 is what has kept working for
-			// third-party clients.
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12, RootCAs: c.roots},
-		},
-	}
 }
 
 // registration is the body of a registration request.
@@ -408,89 +354,6 @@ func (c *Client) EndpointPin(ctx context.Context, id, token string) ([]byte, err
 		return nil, unusable("peer")
 	}
 	return acc.endpointPin(), nil
-}
-
-// call makes one API request with a JSON body and decodes the JSON answer
-// into out, if out is not nil.
-// firstTry is how long the first of the two ways of reaching the API is
-// given: half the time left, or 30 seconds where there is no end to it.
-func firstTry(ctx context.Context) time.Duration {
-	if deadline, ok := ctx.Deadline(); ok {
-		return time.Until(deadline) / 2
-	}
-	return 30 * time.Second
-}
-
-func (c *Client) call(ctx context.Context, method, path, token string, body, out any) error {
-	base := c.BaseURL
-	if base == "" {
-		base = DefaultAPI
-	}
-	var encoded []byte
-	if body != nil {
-		var err error
-		if encoded, err = json.Marshal(body); err != nil {
-			return err
-		}
-	}
-	send := func(ctx context.Context, fragment bool) (*http.Response, error) {
-		var payload io.Reader
-		if encoded != nil {
-			payload = bytes.NewReader(encoded)
-		}
-		req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(base, "/")+"/"+apiVersion+path, payload)
-		if err != nil {
-			return nil, err
-		}
-		// One connection for one call: the calls are few and far
-		// between, and the connection may be a stream of a tunnel.
-		req.Close = true
-		req.Header.Set("User-Agent", userAgent)
-		req.Header.Set("CF-Client-Version", clientVersion)
-		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
-		req.Header.Set("Accept", "application/json")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		return c.http(fragment).Do(req)
-	}
-	var resp *http.Response
-	var err error
-	if c.Dial != nil {
-		resp, err = send(ctx, false)
-	} else {
-		// Straight over the network the ClientHello goes in pieces
-		// first: where the API is filtered by the name it is asked by,
-		// as it is in Iran, that is what gets through. Should that
-		// fail, it goes once more whole, in the rest of the time.
-		first, cancel := context.WithTimeout(ctx, firstTry(ctx))
-		resp, err = send(first, true)
-		if err != nil && ctx.Err() == nil {
-			cancel()
-			resp, err = send(ctx, false)
-		} else {
-			defer cancel()
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("warp: reaching the API: %w", err)
-	}
-	defer resp.Body.Close()
-	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
-	if err != nil {
-		return fmt.Errorf("warp: reading the API's answer: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		message, code := apiMessage(answer)
-		return &apiError{status: resp.StatusCode, code: code, message: message}
-	}
-	if out == nil {
-		return nil
-	}
-	if err := json.Unmarshal(answer, out); err != nil {
-		return fmt.Errorf("warp: the API's answer is not what was expected: %w", err)
-	}
-	return nil
 }
 
 // apiMessage returns the first error message in an API answer and its code,

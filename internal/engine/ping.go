@@ -356,6 +356,7 @@ func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinge
 	start := time.Now()
 	bctx, cancel := context.WithDeadline(ctx, start.Add(o.Timeout))
 	defer cancel()
+	c = e.warpReady(e.networkNow(), c)
 	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(c), c)
 	if err != nil {
 		return pinged{}, err
