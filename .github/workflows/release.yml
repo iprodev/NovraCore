@@ -1,16 +1,18 @@
 name: release
 
 # A release is cut from the Actions tab or the REST API (workflow_dispatch).
-# The core is checked and its programs are built by their own workflows,
-# called from here with the release's version. Only when both have succeeded
-# is the tag made and the release published, so a run that fails leaves
-# nothing behind. Pushing a tag by hand also works.
+# What it releases was checked by the pull request it came with (check.yml),
+# and is not checked again: the check is found by its content, the commit's
+# tree. Where there is none, main having gone on after the pull request's run,
+# it is checked here first. Only then is the tag made and the release
+# published, so a run that fails leaves nothing behind. Pushing a tag by hand
+# also works.
 #
 # The tag is also the version of the Go module the server and the apps are
 # built on, and a module's version cannot be changed once it has been
 # fetched: a version is released once.
 #
-# With dry_run everything is built and nothing is tagged or published.
+# With dry_run nothing is tagged or published.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
@@ -25,7 +27,7 @@ on:
         description: Exact version, e.g. v0.2.0 (empty = bump the latest)
         default: ""
       dry_run:
-        description: Build everything, tag and publish nothing
+        description: Tag and publish nothing
         type: boolean
         default: false
 
@@ -39,8 +41,13 @@ concurrency:
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.v.outputs.tag }}
+      # The run that checked it; empty for none.
+      tested: ${{ steps.tested.outputs.run }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,9 +85,27 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "the version: $tag"
+      - id: tested
+        name: whether this content was checked
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # By this repository's own branches alone: a pull request from a
+          # fork may leave what it likes under any name.
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-$(git rev-parse 'HEAD^{tree}')&per_page=100" --jq '
+            [.artifacts[] | select(.expired | not) | .workflow_run
+              | select(.head_repository_id == .repository_id) | .id] | max // empty')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "checked: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+          else
+            echo "::notice::not checked yet with this content: checked now"
+          fi
 
   check:
     needs: version
+    if: ${{ !needs.version.outputs.tested }}
     uses: ./.github/workflows/check.yml
 
   # Since 2026-12-10 a release is the version of the module the app is
@@ -91,6 +116,8 @@ jobs:
 
   publish:
     needs: [version, check]
+    # The check that had nothing to do is skipped, not failed.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

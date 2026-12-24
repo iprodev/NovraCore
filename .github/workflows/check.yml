@@ -4,9 +4,11 @@ name: check
 # bound for Android to see that it still can be. (The engine as Linux's
 # system service is tested by linux.yml, run by hand while only Android is
 # released.)
+#
+# Once for a pull request, not again for main after it: a release sees that
+# its content was checked (release.yml), and has this run only where it was
+# not.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -46,3 +48,25 @@ jobs:
           go-version-file: go.mod
       - name: the engine as an Android app has it
         run: make bind && unzip -l dist/novra.aar
+
+  # All of it passed: noted by the content that was checked, the commit's
+  # tree, which a release of the same content looks for.
+  tested:
+    needs: [check, bind]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: at
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          mkdir -p "$RUNNER_TEMP/tested"
+          echo "$tree" | tee "$RUNNER_TEMP/tested/tested.txt"
+          echo "name=tested-$tree" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.at.outputs.name }}
+          path: ${{ runner.temp }}/tested/tested.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
