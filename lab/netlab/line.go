@@ -210,10 +210,9 @@ func isCall(p []byte, plain bool) bool {
 }
 
 // told is what became of the connections, in short.
-func (r *rule) told(since time.Time) string {
+func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n, stopped, white := 0, 0, 0
 	for _, f := range r.all {
 		if f.began.Before(since) {
 			continue
@@ -226,5 +225,5 @@ func (r *rule) told(since time.Time) string {
 			white++
 		}
 	}
-	return fmt.Sprintf("%d connections, %d stopped, %d begun as calls, %d requests", n, stopped, white, r.calls)
+	return fmt.Sprintf("%d connections, %d stopped, %d begun as calls, %d requests", n, stopped, white, r.calls), n, stopped, white
 }

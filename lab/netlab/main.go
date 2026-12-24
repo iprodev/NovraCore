@@ -51,7 +51,7 @@ type options struct {
 	sleep                           string
 	idle                            bool
 	verbose                         bool
-	name                            string
+	name, results                   string
 }
 
 func main() {
@@ -80,6 +80,7 @@ func main() {
 	flag.BoolVar(&o.idle, "idle", false, "the user does nothing, but for a message a second in the last ten")
 	flag.BoolVar(&o.verbose, "v", false, "")
 	flag.StringVar(&o.name, "name", "", "what the run is called")
+	flag.StringVar(&o.results, "results", "", "a `file` to add the run's numbers to, a line of JSON")
 	flag.Parse()
 	if _, err := fmt.Sscanf(count, "%d-%d", &o.rule.lo, &o.rule.hi); err != nil {
 		if _, err := fmt.Sscanf(count, "%d", &o.rule.lo); err != nil {
@@ -558,6 +559,31 @@ func (u *user) afterSleep(before int, woke time.Time) string {
 	return "no answer within a minute after it woke"
 }
 
+// result is a run's numbers, times in seconds.
+type result struct {
+	Name      string    `json:"name"`
+	Messages  int       `json:"messages"`
+	InTime    int       `json:"in_time"`
+	Took      []float64 `json:"took"`
+	Pages     []float64 `json:"pages"`
+	NotWhole  int       `json:"not_whole"`
+	KB        float64   `json:"kb"`
+	Seconds   float64   `json:"seconds"`
+	Connected float64   `json:"connected"`
+	Conns     int       `json:"conns"`
+	Stopped   int       `json:"stopped"`
+	Calls     int       `json:"calls"`
+	Slept     string    `json:"slept,omitempty"`
+}
+
+func secondsOf(d []time.Duration) []float64 {
+	out := make([]float64, len(d))
+	for i, v := range d {
+		out[i] = v.Seconds()
+	}
+	return out
+}
+
 func report(o *options, u *user, l *line, log []byte, connected time.Duration, since time.Time, slept string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -592,7 +618,15 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	}
 	fmt.Printf("%-34s messages %5.1f %% (mid %.2f s, 95 %% %.2f s)  pages %d, %d not whole, mid %.2f s, 90 %% %.2f s  %4.0f KB/s  connected in %.1f s  up %d KB, down %d KB\n",
 		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
-	told := o.rule.told(since.Add(-time.Hour))
+	told, conns, stopped, calls := o.rule.told(since.Add(-time.Hour))
+	if o.results != "" {
+		b, _ := json.Marshal(result{Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(pages), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
+			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept})
+		if f, err := os.OpenFile(o.results, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			f.Write(append(b, '\n'))
+			f.Close()
+		}
+	}
 	if slept != "" {
 		told += "; " + slept
 	}
