@@ -1124,7 +1124,9 @@ carries it (command 3, §8.1).
   **Noise** (implemented, `warp.Noise`): over the network itself, a few
   datagrams of random bytes go before every handshake initiation (five of
   16 to 64 bytes, 5 to 20 ms apart, by default), and the first may instead
-  look like a DNS question or a STUN request (`"noise": {"first": "dns"}`).
+  look like a DNS question (`"noise": {"first": "dns"}`). With `"first":
+  "stun"` the flow begins as a call does and nothing else is sent ("A port that
+  begins as a call does", §9.3).
   WireGuard's first message has a fixed size and first byte; datagrams in
   front of it change what a censor that judges a flow by its first
   datagrams sees, and the endpoint drops them, since none begins with a
@@ -1190,7 +1192,7 @@ bytes:
 | `tls` | a TCP connection to port 443 and TLS, as an HTTPS site is reached; no KCP, since TCP is reliable | 1 |
 | `reality` | TLS whose handshake is a browser's for a real site's name; whoever is not a client gets the real site | 2, done |
 | `cdn` | a WebSocket through a CDN such as Cloudflare, the server behind it | 2, done |
-| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked; in the forms the way names, a STUN binding request or a DNS query sent first to each port (`first`, `udpway.FirstPackets`), for a filter that tells a flow by its first packets; the server lets them go as packets it cannot read | 2, done |
+| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked; in the forms the way names, what a call begins with (two STUN binding requests) or a DNS query sent first to each port (`first`, `udpway.FirstPackets`), for a filter that tells a flow by its first packets, and once a port was stopped the first of these in every form; the server lets them go as packets it cannot read | 2, done |
 
 - **`tls`.** The server listens on TCP port 443 with a certificate: one it
   makes for itself and keeps (the default; the link pins its key, so the
@@ -1313,8 +1315,9 @@ bytes:
   order drawn for the connection, each port once and then, from another
   socket, again in another order, so a port blocked or slowed is soon left,
   and the server answers from the port each packet came to. Where the network
-  stops each port after so many packets, each is left before ("A port left
-  before it is stopped", §9.3). Where the
+  stops a port, those after it begin as a call does, and where it stops these
+  too each is left before ("A port left before it is stopped" and "A port that
+  begins as a call does", §9.3). Where the
   QUIC way is to look like nothing, `obfs` gives a password: every packet is
   a random nonce and the packet XORed with ChaCha20 under a key from it, so
   that no QUIC header or name is seen. A steady sending rate, as some tools
@@ -1362,8 +1365,9 @@ for none), a date their access ends (none for never), and can be turned off.
   them (Linux, Android, macOS and iOS, for TCP; the engine itself, for
   QUIC); from 0.82, of a QUIC way, how often it went on over another of the
   server's ports (`moves`), how many of those the network had stopped
-  (`stops`) and after how many packets each (`stops_at`); from
-  0.66, the steps each got through and when, in milliseconds from its
+  (`stops`) and after how many packets each (`stops_at`), and from 0.83
+  whether it helped that ports begin with STUN then (`stun`: `helped`, `no`);
+  from 0.66, the steps each got through and when, in milliseconds from its
   start (`phases`: `name` looked up, TCP `connect`ed, the first byte of an
   `answer` to the hello over TLS (from 0.78), the `handshake` of
   TLS, QUIC, SSH, DTLS or Noise done, the way `up`; `internal/phase`, the
@@ -1906,8 +1910,8 @@ one that limits handshakes from an address, sends instead of its response,
 and which the tunnel answers with the handshake again). If it is not
 answered, the device is brought back to WireGuard if the API says it is on
 MASQUE, and, with `discovery.enabled`, a search begins: the chain's own
-endpoint with the other kinds of noise (a DNS question first, a STUN
-request first, random bytes alone, none), then 48 of WARP's documented
+endpoint with the other kinds of noise (a DNS question first, a call's
+beginning, random bytes alone, none), then 48 of WARP's documented
 addresses and ports with the chain's noise and then each of the others,
 all paced 30 ms apart and given 2 s each, for at most 30 s; the first
 answer ends it. The chain is built with what answered, and that is
@@ -1933,7 +1937,7 @@ to present its key (4 s); a key made for the purpose is presented, so no
 device is needed or touched. If it does not, a search tries the endpoint
 with and without a server name, over HTTP/2 with the ClientHello in
 pieces, in pieces of 1 to 4 bytes, or whole, over HTTP/3 with no noise or
-a DNS, STUN or random datagram before QUIC, and then other endpoints in
+a DNS question, a call's beginning or random bytes before QUIC, and then other endpoints in
 each way (over HTTP/3 the two hosts on every documented port and a sample
 of the ranges; over HTTP/2 the two hosts and a sample of 162.159.198.0/24
 and 162.159.199.0/24 on 443), for at most 30 s. Pieces of 1 to 4 bytes
@@ -2474,8 +2478,9 @@ connection: one of the client's sockets and one of the server's ports. A QUIC
 connection is not tied to either. So a way over QUIC goes on over another of
 the server's ports first, with all that is under way on it, before another
 connection is made; and where a port was stopped, the next are left before
-they are. Only the client does so; the server, and what the packets look like,
-are as they were.
+they are: from core v0.83.0 on only where one that began as a call does was
+stopped too (the next paragraph). Only the client does so; the server, and what
+the packets look like, are as they were.
 
 - *A silent port.* An answer is due, the ping sent for it is not answered, and
   no packet at all has come on the port since the ping went, for 0.7 s or four
@@ -2487,7 +2492,12 @@ are as they were.
   port, though the answer does not, as behind one that was lost, are not
   silence: the way keeps the port, and is not taken for choked before the 5 s
   are over either. (Two round trips in place of four did no better on a line
-  that loses much.)
+  that loses much.) Where a packet came after the ping and then none, the port
+  is pinged once more halfway through the silence (core v0.83.0): after a port
+  was stopped the server's QUIC waits, longer each time, before it sends what
+  was lost there again, and its answer waits behind that; the second ping it
+  acknowledges at once. Without it, one time in three, the port after a stopped
+  one was taken for stopped as well.
 - *What is learned* (`udpway.Limits`). Where the next port answers, the one
   before was stopped; where it does not either, the line may be stalling, and
   where something comes late on the one before, it was slow: nothing is learned
@@ -2536,6 +2546,76 @@ share of messages answered within 3 s, and how long a page takes.
 (The lossy line does 88 to 95 % with nothing stopped.) A line that stands still
 for 4 s of every 30, and one of 60 Mbit/s, do as before, and nothing is learned
 on them.
+
+**A port that begins as a call does** (implemented, core v0.83.0). Tests of
+others from inside Iran say that its filter tells a flow over UDP by its first
+packets: one that begins as a browser's call goes through whole, and one it
+knows nothing of is stopped after 13 to 19 packets; and that it forgets a flow
+that is silent. So once a port was stopped each begins as a call does, and only
+where one of those is stopped too are packets counted.
+
+- *How a call begins* (`stunmsg.CallStart`). Two STUN binding requests of 96
+  bytes, one right after the other, as Chrome checks a pair of addresses with:
+  of the same user name (four letters or digits, a colon, four more) and
+  tie-breaker, each a transaction of its own; with GOOG-NETWORK-INFO,
+  ICE-CONTROLLING, PRIORITY, a MESSAGE-INTEGRITY that is random, there being no
+  password it could be of, and a FINGERPRINT. They go ahead of the first packet
+  on each socket and port, and again ahead of the next where none went for
+  15 s, by the clock on the wall, which goes on while a phone sleeps. No answer
+  comes: a Novra server, as a WARP endpoint, takes them for what it cannot read.
+  The ways over QUIC (`udpway.Hopper`; `udpway.Greeting` through another
+  stage) and WARP over WireGuard and over HTTP/3 (`warp.Noise.Over`) send the
+  same. Until core v0.82.0 a QUIC way of the form `stun` sent one simple request
+  of 28 bytes once to each port, and WARP one of 20 and then random bytes.
+- *After a port was stopped* each begins so, in whatever form its way is and for
+  all the QUIC ways on the network, those under way too: they go on to another
+  port at once. Nothing is counted, and such a port is not left every 30 s
+  either: the next would have to be taken for a call again. After 15 s of
+  silence it is left, for what the server sent meanwhile may have been taken for
+  the beginning of something else.
+- *Whether it helps* is known from the first of them. One that let twice as many
+  packets through as the port that was stopped, or more, tells that it does. One
+  stopped before that tells that it does not: no port begins so any more, not
+  even in the form `stun`, since it costs two of the few packets a port lets
+  through, and all are counted as above. Where it was known to help, or that one
+  was stopped after fewer than half as many as the first, it takes two, for the
+  line may have stood still; the ports begin so meanwhile, and are counted.
+- *Not answered at all.* A network may stop just what begins as a call. Where
+  nothing comes on such a port, for as long as a silent one is given or for 2 s
+  while the connection is made, the next does not begin so; and where that is
+  answered, twice one after another, none does any more.
+- *Known to all*, for a day and between runs, with what is said above. What core
+  v0.82.0 had learned on a network, by counting at once, is asked anew: ports
+  begin as calls there first.
+- *Told.* A report says of a QUIC way whether it helped (`stun`).
+
+Measured as above, each version four times on each network, at the same time:
+the share of messages answered within 3 s, how long a page takes in the middle
+of all of them, and how soon the first connection was made.
+
+| | v0.82.0 | v0.83.0 |
+|---|---|---|
+| over UDP, only what begins as a call goes on after 16 packets | 96 %, 2.8 s, 2.3 s | 100 %, 1.6 s, 2.2 s |
+| the same after 40 to 56 | 99 %, 1.9 s, 3.1 s | 100 %, 1.4 s, 2.6 s |
+| each connection stopped, however it begins, after 16 to 24 | 99 %, 3.0 s, 3.4 s | 100 %, 3.1 s, 5.1 s |
+| 26 to 36 | 99 %, 2.4 s, 3.3 s | 100 %, 2.6 s, 5.0 s |
+| 40 to 56 | 100 %, 1.9 s, 3.0 s | 100 %, 1.9 s, 4.4 s |
+| 110 to 130 | 100 %, 1.4 s, 2.2 s | 100 %, 1.4 s, 2.2 s |
+| 40 to 56, 250 ms and 3 % lost | 97 %, 5.6 s, 4.4 s | 99 %, 5.6 s, 8.4 s |
+| after 1.6 to 2.6 s | 99 %, 1.5 s, 1.0 s | 100 %, 1.4 s, 1.0 s |
+| nothing stopped | 100 %, 1.4 s, 1.0 s | 100 %, 1.4 s, 1.0 s |
+| nothing stopped, 250 ms and 3 % lost | 98 %, 5.7 s, 2.1 s | 98 %, 4.9 s, 2.1 s |
+| a line that stands still for 4 s of every 30 | 95 %, 1.4 s, 1.0 s | 95 %, 1.4 s, 1.0 s |
+
+Against the first of these filters v0.82.0 used some 950 connections in 100 s, of
+which 117 were stopped; now one is, and each QUIC connection keeps the port it is
+on after it. What is new costs a second and a half to two (four on the lossy
+line) where a call's beginning does not help, once a day on a network: one more
+port has to be stopped before anything is counted. Known from before, the first
+connection is made in 1 s there and in the first case. The filter forgets a flow
+after 15 s in which the client sent nothing: with the client stopped for 20 s,
+as a phone that sleeps, the first answer came 0.3 to 1.8 s after it went on,
+whatever the filter does with what the server sent meanwhile.
 
 **A session that stood still with its ways answering** (mended, core v0.82.0).
 Of two ways passed over one after the other, one could be left the one to carry
