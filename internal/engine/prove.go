@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -225,9 +226,10 @@ type round struct {
 	silent   []silentWay
 	tries    map[int]attempt // of those that connected
 	// suspects: a way through a CDN may have been stopped for the name it
-	// showed; decoys, when the tries of ways behind one began that are under
-	// way, by their chain (hellos.go).
+	// showed; plain, the steps of the tries of such ways that are under way,
+	// and decoys, when those behind a decoy began, by their chain (hellos.go).
 	suspects bool
+	plain    map[int]*phase.Phases
 	decoys   map[int]time.Time
 }
 
@@ -268,11 +270,32 @@ func (r *round) suspect() {
 	r.suspects = true
 }
 
-// suspected reports whether one may have been.
+// suspected reports whether one may have been, or stands still as if it were.
 func (r *round) suspected() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, steps := range r.plain {
+		if standsStill(steps) {
+			return true
+		}
+	}
 	return r.suspects
+}
+
+// showing notes that a try of chain index, through a CDN with its own name to
+// be seen, begins, and gets through steps; and what it returns, that it ended.
+func (r *round) showing(index int, steps *phase.Phases) (ended func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.plain == nil {
+		r.plain = map[int]*phase.Phases{}
+	}
+	r.plain[index] = steps
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.plain, index)
+	}
 }
 
 // behindDecoy notes that a try of chain index, behind a decoy, begins; and what

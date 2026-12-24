@@ -104,6 +104,14 @@ func (p *Phases) Milliseconds() map[string]int {
 	return out
 }
 
+// Took is how long ago the clock was started.
+func (p *Phases) Took() time.Duration {
+	if p == nil {
+		return 0
+	}
+	return time.Since(p.start)
+}
+
 // String is the steps done and when, in order, for a log: "connect 85ms,
 // answer 210ms"; "none" if none.
 func (p *Phases) String() string {

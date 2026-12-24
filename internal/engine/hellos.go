@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/chain"
@@ -411,6 +412,28 @@ func (e *Engine) helloFailed(network string, c config.Chain, err error, steps ma
 		e.knownOn(network).Stopped()
 	}
 	return true
+}
+
+// stillFor is how long a way through a CDN gets no further, TCP being made, for
+// it to be one the network may have stopped: longer on a line that is slow to
+// make TCP.
+const stillFor = 2 * time.Second
+
+// standsStill reports whether a try that got through steps does so.
+func standsStill(steps *phase.Phases) bool { return stillAt(steps.Milliseconds(), steps.Took()) }
+
+// stillAt is standsStill took after the try began, with the steps at.
+func stillAt(at map[string]int, took time.Duration) bool {
+	made, ok := at[phase.Connect]
+	if _, up := at[phase.Up]; !ok || up {
+		return false
+	}
+	last := 0
+	for _, ms := range at {
+		last = max(last, ms)
+	}
+	tcp := time.Duration(made-at[phase.Name]) * time.Millisecond
+	return took-time.Duration(last)*time.Millisecond >= max(stillFor, 4*tcp)
 }
 
 // anotherName reports whether ch, a way of c that came up on network and was

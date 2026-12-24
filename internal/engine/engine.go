@@ -1235,6 +1235,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		case showsItself(this):
 			// The forms that show another name are next in turn already.
 			doubt = now.suspect
+			defer now.showing(i, steps)()
 		case this.Session.Form() == config.FormDecoy:
 			defer now.behindDecoy(i)()
 		}
@@ -1321,6 +1322,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		case ctx.Err() != nil:
 			// Another chain connected first, or connecting was called
 			// off soon: this one did not fail.
+			if throughCDN(this) && showsItself(this) && standsStill(steps) && now.besides(i, time.Now().Add(-stillFor)) {
+				// But it stood still while the other connected.
+				e.knownOn(network).Stopped()
+			}
 			e.log.Debug("a chain was not needed", "chain", i)
 		default:
 			e.log.Warn("chain failed", "chain", i, "err", err, "steps", steps.String(), "took", took.Round(100*time.Millisecond).String())

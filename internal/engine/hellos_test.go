@@ -271,3 +271,42 @@ func TestADecoyThatDidNotGoIsNotToldOf(t *testing.T) {
 		t.Error("the try's own steps were changed")
 	}
 }
+
+// A way that got no further once TCP was made is one the network may have
+// stopped, but not on a line that is as slow in all it does; nor one that is up,
+// whose proof tells, or that has no TCP.
+func TestAWayThatStandsStill(t *testing.T) {
+	for _, tc := range []struct {
+		at    map[string]int
+		took  time.Duration
+		still bool
+	}{
+		{map[string]int{phase.Connect: 140}, 2100 * time.Millisecond, false},
+		{map[string]int{phase.Connect: 140}, 2200 * time.Millisecond, true},
+		{map[string]int{phase.Name: 700, phase.Connect: 840, phase.Answer: 990}, 2900 * time.Millisecond, false},
+		{map[string]int{phase.Name: 700, phase.Connect: 840, phase.Answer: 990}, 3 * time.Second, true},
+		{map[string]int{phase.Connect: 900}, 4 * time.Second, false},
+		{map[string]int{phase.Connect: 900}, 5 * time.Second, true},
+		{map[string]int{phase.Connect: 140, phase.Up: 600}, 9 * time.Second, false},
+		{map[string]int{phase.Name: 700}, 9 * time.Second, false},
+	} {
+		if got := stillAt(tc.at, tc.took); got != tc.still {
+			t.Errorf("%v after %v: %v", tc.at, tc.took, got)
+		}
+	}
+	r := newRound()
+	ended := r.showing(1, phase.New())
+	if r.suspected() || r.decoyWithin(time.Hour) {
+		t.Error("suspected as it begins")
+	}
+	ended()
+	over := r.behindDecoy(2)
+	if !r.decoyWithin(time.Hour) || r.decoyWithin(0) {
+		t.Error("a decoy under way is not seen")
+	}
+	over()
+	r.suspect()
+	if !r.suspected() || r.decoyWithin(time.Hour) {
+		t.Error("what was suspected is forgotten, or a decoy that ended is under way")
+	}
+}
