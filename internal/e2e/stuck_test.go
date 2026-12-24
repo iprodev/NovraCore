@@ -215,6 +215,7 @@ type stuckBench struct {
 	got   *atomic.Int64
 	ways  []string
 	tries *longestTries
+	said  *saidLog
 }
 
 // longestTries notes how long the engine tried each chain, the longest at a
@@ -252,7 +253,9 @@ func (l *longestTries) longest() (chain string, took time.Duration) {
 	return chain, took
 }
 
-func newStuckBench(t *testing.T, ctx context.Context) *stuckBench {
+// newStuckBench is a bench with the ways alone whose sessions are of a kind in
+// only, or all of them.
+func newStuckBench(t *testing.T, ctx context.Context, only ...string) *stuckBench {
 	t.Helper()
 	dir := t.TempDir()
 	priv, _, _ := server.GenerateKey()
@@ -306,7 +309,13 @@ func newStuckBench(t *testing.T, ctx context.Context) *stuckBench {
 		t.Cleanup(func() { e.CloseClientConnections(); e.Close() })
 		return strings.TrimPrefix(e.URL, "https://"), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: e.Certificate().Raw}))
 	}
-	b := &stuckBench{line: newStuckLine(t), got: &atomic.Int64{}, tries: &longestTries{now: map[string]time.Time{}, most: map[string]time.Duration{}}}
+	if len(p.Chains) != 7 {
+		t.Fatalf("%d ways", len(p.Chains))
+	}
+	if len(only) > 0 {
+		p.Chains = slices.DeleteFunc(p.Chains, func(c config.Chain) bool { return !slices.Contains(only, c.Session.Type) })
+	}
+	b := &stuckBench{line: newStuckLine(t), got: &atomic.Int64{}, tries: &longestTries{now: map[string]time.Time{}, most: map[string]time.Duration{}}, said: &saidLog{}}
 	for i, c := range p.Chains {
 		var o map[string]any
 		if err := json.Unmarshal(c.Session.Options, &o); err != nil {
@@ -324,9 +333,6 @@ func newStuckBench(t *testing.T, ctx context.Context) *stuckBench {
 		stage.Options, _ = json.Marshal(o)
 		p.Chains[i].Session = &stage
 		b.ways = append(b.ways, c.Stages())
-	}
-	if len(p.Chains) != 7 {
-		t.Fatalf("the ways: %q", b.ways)
 	}
 
 	// Where what is uploaded goes.
@@ -356,7 +362,7 @@ func newStuckBench(t *testing.T, ctx context.Context) *stuckBench {
 	}()
 	b.sink, b.echo = ln.Addr().String(), echoServer(t)
 
-	b.eng = engine.New(engine.Config{Registry: builtin.Registry(), Logger: e2eLogger(), Network: func() string { return "test" }})
+	b.eng = engine.New(engine.Config{Registry: builtin.Registry(), Logger: b.said.logger(), Network: func() string { return "test" }})
 	ectx, stopEngine := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() { b.eng.Run(ectx); close(stopped) }()

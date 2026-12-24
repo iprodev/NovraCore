@@ -951,8 +951,15 @@ func (d *durable) passOver(w *way) {
 
 // relieve has the session's bytes go on the best way there is where the one
 // they go on is passed over while another answers: neither would carry them
-// otherwise, until the first answers again. Under mu.
+// otherwise, until the first answers again. What went on a way after it was
+// passed over, there being no other then, goes again too, and does not wait for
+// that one to be given up. Under mu.
 func (d *durable) relieve() {
+	for _, w := range d.ways {
+		if w.stalled && len(w.inflight) > 0 && d.usableBesides(w) {
+			d.addResend(w.spans())
+		}
+	}
 	if p := d.primary; p != nil && p.stalled && d.usableBesides(p) {
 		d.primary = d.best()
 	}
@@ -1892,6 +1899,20 @@ func (d *durable) state(w *way) (lived time.Duration, carried, got uint64, count
 	d.mu.Unlock()
 	count, _ = w.meter.Count()
 	return lived, w.carried.Load(), w.got.Load(), count
+}
+
+// answered reports whether any of the session's ways answers: one neither
+// passed over nor late with an answer.
+func (d *durable) answered() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	for _, w := range d.ways {
+		if !w.gone && !w.leaving && !w.stalled && w.silentFor(now) < d.stallAfter(w) {
+			return true
+		}
+	}
+	return false
 }
 
 // holding reports whether w carries the session and answers: it is not

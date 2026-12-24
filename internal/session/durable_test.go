@@ -687,3 +687,96 @@ func TestDurableGoesOnOverTheFirstToAnswerAgain(t *testing.T) {
 		t.Errorf("the session went on only after %v", took)
 	}
 }
+
+// instead adds a new way in the place of the one that carried the session, as
+// the end that found that one silent says.
+func instead(t *testing.T, a, b *durable) (g *gate, atA, atB *way) {
+	t.Helper()
+	g = newGate()
+	ra, rb := a.hasReceived(), b.hasReceived()
+	atA, err := a.attachWay(g.a, rb, wayOptions{instead: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if atB, err = b.attachWay(g.b, ra, wayOptions{instead: true}); err != nil {
+		t.Fatal(err)
+	}
+	return g, atA, atB
+}
+
+// What an end puts on a way that was passed over, there being no other then,
+// goes again on the next, at once: not when the first is given up, which at the
+// server is over a minute later. The way that took the first's place is let go
+// before the next comes, as when the connections of two chains are made again
+// side by side after a network stopped them all.
+func TestDurableSendsAgainWhatWentOnAStoppedWay(t *testing.T) {
+	cfg := quick()
+	cfg.deadAfter = time.Minute
+	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
+	defer a.Close()
+	defer b.Close()
+	first := join(t, a, b)
+	both(t, a, b, 64<<10, nil)
+	first.silent.Store(true)
+	_, second, _ := instead(t, a, b)
+	both(t, a, b, 64<<10, nil)
+	a.leave(second)
+	time.Sleep(100 * time.Millisecond)
+	// Each end has the first alone now, and writes.
+	said := []byte("said while no way answered")
+	for _, d := range []*durable{a, b} {
+		if _, err := d.Write(said); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	join(t, a, b)
+	began := time.Now()
+	for name, d := range map[string]*durable{"the first end": a, "the second": b} {
+		got := make(chan error, 1)
+		go func() {
+			p := make([]byte, len(said))
+			_, err := io.ReadFull(d, p)
+			if err == nil && !bytes.Equal(p, said) {
+				err = errors.New("other bytes came")
+			}
+			got <- err
+		}()
+		select {
+		case err := <-got:
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s did not get, in 5 s, what the other sent on the stopped way", name)
+		}
+	}
+	t.Logf("it came %v after the next way did", time.Since(began).Round(time.Millisecond))
+}
+
+// Whether any way of a session answers is what tells a way that joins it that
+// it comes in the place of the others, which the far end may not know yet.
+func TestDurableKnowsWhetherAWayAnswers(t *testing.T) {
+	cfg := quick()
+	cfg.deadAfter = time.Minute
+	a, b := newDurable(cfg, nil), newDurable(cfg, nil)
+	defer a.Close()
+	defer b.Close()
+	if a.answered() {
+		t.Error("a session with no way yet is said to have one that answers")
+	}
+	g := join(t, a, b)
+	both(t, a, b, 64<<10, nil)
+	if !a.answered() {
+		t.Error("the way answers, and is said not to")
+	}
+	g.silent.Store(true)
+	time.Sleep(silentAfterWord + 500*time.Millisecond) // pinged every 50 ms
+	if a.answered() {
+		t.Error("the way has not answered for two seconds, and is said to")
+	}
+	join(t, a, b)
+	if !a.answered() {
+		t.Error("another way joined, and none is said to answer")
+	}
+}

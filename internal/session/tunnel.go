@@ -807,8 +807,11 @@ func (t *tunnel) join(ln *lane, cs *clientSession, l *leg) (*way, error) {
 }
 
 // joinAs is join; instead, l comes in place of the way that carried cs,
-// which stopped.
+// which stopped. So it does, too, where none of the ways of cs answers now: the
+// server may not know yet that they stopped, and keeps what it sent on one of
+// them since for over a minute, unless it is told.
 func (t *tunnel) joinAs(ln *lane, cs *clientSession, l *leg, instead bool) (*way, error) {
+	instead = instead || !cs.d.answered()
 	l.raw.SetDeadline(time.Now().Add(handshakeTimeout))
 	err := writeHello(l.conn, hello{join: true, split: t.split, instead: instead && l.fills, id: cs.id, received: cs.d.hasReceived()})
 	var status byte
