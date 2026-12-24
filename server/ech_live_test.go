@@ -31,6 +31,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/udpway"
 )
 
 // hidden is what the live tests may print of a real server, as the logs of
@@ -65,8 +66,8 @@ func TestHidden(t *testing.T) {
 // Encrypted names with Cloudflare itself, for each name in NOVRA_ECH_HOSTS
 // (space between): its record gives a configuration, and what Cloudflare
 // says of the connection (/cdn-cgi/trace) is that the name came encrypted,
-// over TCP as each browser and over HTTP/3; and so with an old
-// configuration, after the new one it is given.
+// over TCP as each browser and over HTTP/3, with STUN ahead of it too; and so
+// with an old configuration, after the new one it is given.
 func TestLiveECH(t *testing.T) {
 	hosts := strings.Fields(os.Getenv("NOVRA_ECH_HOSTS"))
 	if len(hosts) == 0 {
@@ -125,10 +126,27 @@ func TestLiveECH(t *testing.T) {
 				cc.Close()
 			}
 		}
-		h3 := &http3.Transport{TLSClientConfig: &tls.Config{ServerName: host, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: list}, QUICConfig: &quic.Config{}}
-		resp, err := h3.RoundTrip(req())
-		check("HTTP/3", "http=http/3", resp, err)
-		h3.Close()
+		for what, first := range map[string]string{"HTTP/3": "", "HTTP/3, begun as a call": udpway.FirstSTUN} {
+			pc, err := net.ListenPacket("udp", ":0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h3 := &http3.Transport{
+				TLSClientConfig: &tls.Config{ServerName: host, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: list},
+				QUICConfig:      &quic.Config{},
+				Dial: func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+					to, err := net.ResolveUDPAddr("udp", addr)
+					if err != nil {
+						return nil, err
+					}
+					return (&quic.Transport{Conn: udpway.Greeting(pc, first)}).DialEarly(ctx, to, tc, qc)
+				},
+			}
+			resp, err := h3.RoundTrip(req())
+			check(what, "http=http/3", resp, err)
+			h3.Close()
+			pc.Close()
+		}
 	}
 }
 
