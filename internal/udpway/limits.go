@@ -12,10 +12,13 @@ import (
 
 // Some networks let so many packets of a connection through, or carry it for
 // so long, and then stop it without a word; and to them each of the server's
-// ports, from each of the client's sockets, is a connection of its own. A way
-// that can go on over another port (Hopper) then does better to leave each
-// before it is stopped. How much one lets through is not known until one was
-// stopped; from then on ports are left after a third of that.
+// ports, from each of the client's sockets, is a connection of its own. Some
+// of them do so only with one they do not take for something they know by its
+// first packets, a call above all: so once a port was stopped each begins as
+// a call does (FirstSTUN), and that may be all it takes. Where such a one is
+// stopped too, a way that can go on over another port (Hopper) does better to
+// leave each before it is. How much one lets through is not known until one
+// was stopped; from then on ports are left after a third of that.
 const (
 	// A port is left after a third of what the fewest let through of those
 	// stopped within stopsFor: no fewer packets than afterLeast, no more than
@@ -48,6 +51,27 @@ const (
 	movesASecond = 20
 	// learnedFor is how long what was learned stands.
 	learnedFor = 24 * time.Hour
+	// A port that began as a call does and was stopped after fewer than
+	// callsHelp times as many packets as one that did not was stopped as
+	// soon. The first may have been chance: ports begin so still, and are
+	// counted. After callsFail of them none begins so any more, nor where
+	// so many, one after another, were not answered at all, and each time one
+	// that did not begin so was.
+	callsHelp = 2
+	callsFail = 2
+)
+
+// calls is what is known, on a network, of ports that begin as a call does.
+type calls int32
+
+const (
+	// callsUnknown: nothing. What goes first on a port is the way's own.
+	callsUnknown calls = iota
+	// callsGo: a port that did not begin so was stopped, and each does now.
+	callsGo
+	// callsUseless: those that did were stopped as soon, or not answered. None
+	// does, for they cost two packets of the few a port lets through.
+	callsUseless
 )
 
 // Limits is what was learned, on one network, of how much a port lets
@@ -58,23 +82,30 @@ const (
 type Limits struct {
 	after  atomic.Int32 // packets, both ways together; 0: none are counted
 	within atomic.Int64 // and how long a port is used at the most; 0: not bounded by this
+	calls  atomic.Int32 // what is known of ports that begin as a call does
+	// plain is after how many packets one that did not begin so was stopped,
+	// for which each does now.
+	plain atomic.Int32
 
 	log  *slog.Logger
 	keep func()
 
-	mu    sync.Mutex
-	stops []Stop
-	known int // ports stopped, and learned from, since nothing was counted
-	calm  int // ports left since the last of them, or since after last grew
-	flows []*flow
+	mu     sync.Mutex
+	stops  []Stop
+	known  int       // ports stopped, and counted by, since nothing was counted
+	calm   int       // ports left since the last of them, or since after last grew
+	judged time.Time // when calls was last learned
+	flows  []*flow
 }
 
 // Stop is a port the network stopped: when, after how many packets, both
-// ways together, and how long after its first.
+// ways together, how long after its first, and whether it began as a call
+// does.
 type Stop struct {
 	At      time.Time     `json:"at"`
 	Packets int           `json:"packets"`
 	Lived   time.Duration `json:"lived"`
+	Call    bool          `json:"call,omitempty"`
 }
 
 // Learned is what Limits learned, to be kept between runs.
@@ -83,12 +114,29 @@ type Learned struct {
 	Within time.Duration `json:"within,omitempty"`
 	Stops  []Stop        `json:"stops,omitempty"`
 	Known  int           `json:"known,omitempty"`
+	// Calls is what is known of ports that begin as a call does, since
+	// Judged; and Plain, after how many packets one that did not was stopped.
+	Calls  int       `json:"calls,omitempty"`
+	Plain  int       `json:"plain,omitempty"`
+	Judged time.Time `json:"judged,omitzero"`
 }
 
 // Stale reports whether so long has passed since a port was last stopped
 // that what was learned says nothing of now.
 func (l Learned) Stale(now time.Time) bool {
-	return len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor
+	return (len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor) &&
+		(l.Calls == 0 || now.Sub(l.Judged) >= learnedFor)
+}
+
+// asked is l with what a release before calls were known of left, which
+// counted from the first port stopped on: ports begin as calls do, to see
+// whether that is not enough.
+func (l Learned) asked() Learned {
+	if l.Calls != 0 || l.After == 0 && l.Within == 0 || slices.ContainsFunc(l.Stops, func(s Stop) bool { return s.Call }) {
+		return l
+	}
+	last := l.Stops[len(l.Stops)-1]
+	return Learned{Stops: []Stop{last}, Calls: int(callsGo), Plain: last.Packets, Judged: last.At}
 }
 
 // NewLimits returns a Limits that has learned what was kept, if that is not
@@ -99,9 +147,15 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 	}
 	l := &Limits{log: log, keep: keep}
 	if !kept.Stale(time.Now()) {
+		kept = kept.asked()
 		l.after.Store(int32(min(max(kept.After, 0), offAfter)))
 		l.within.Store(int64(min(max(kept.Within, 0), withinMost)))
 		l.stops, l.known = kept.Stops, kept.Known
+		if c := calls(kept.Calls); c == callsGo && kept.Plain > 0 || c == callsUseless {
+			l.calls.Store(int32(c))
+			l.plain.Store(int32(kept.Plain))
+			l.judged = kept.Judged
+		}
 	}
 	return l
 }
@@ -110,7 +164,88 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Learned{After: int(l.after.Load()), Within: time.Duration(l.within.Load()), Stops: slices.Clone(l.stops), Known: l.known}
+	return Learned{After: int(l.after.Load()), Within: time.Duration(l.within.Load()), Stops: slices.Clone(l.stops), Known: l.known,
+		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged}
+}
+
+// calling is what is known of ports that begin as a call does.
+func (l *Limits) calling() calls {
+	if l == nil {
+		return callsUnknown
+	}
+	return calls(l.calls.Load())
+}
+
+// first is what goes first on a port of a way that sends own first of itself.
+func (l *Limits) first(own string) string {
+	switch c := l.calling(); {
+	case c == callsGo:
+		return FirstSTUN
+	case c == callsUseless && own == FirstSTUN:
+		return ""
+	}
+	return own
+}
+
+// helps is how many packets a port that begins as a call does lets through,
+// where one that did not was stopped, to tell that this helped; 0 where none
+// was.
+func (l *Limits) helps() int {
+	if l.calling() != callsGo {
+		return 0
+	}
+	return callsHelp * int(l.plain.Load())
+}
+
+// helped notes that a port that began as a call does let as much as helps
+// through: those stopped before that were so by chance.
+func (l *Limits) helped() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pardonLocked()
+}
+
+// failed reports whether s began as a call does and was stopped as soon as
+// one that did not. Under l.mu.
+func (l *Limits) failed(s Stop) bool { return s.Call && s.Packets < callsHelp*int(l.plain.Load()) }
+
+func (l *Limits) pardonLocked() {
+	if l.calling() == callsGo {
+		l.stops = slices.DeleteFunc(l.stops, l.failed)
+	}
+}
+
+// unanswered notes that ports that begin as a call does are not answered, and
+// others are.
+func (l *Limits) unanswered(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.calling() != callsUseless {
+		l.judgeLocked(callsUseless, now)
+		if n := int(l.plain.Load()); n > 0 {
+			l.countLocked(Stop{Packets: n}, now)
+		}
+	}
+}
+
+// judgeLocked has c be what is known of ports that begin as a call does. Under
+// l.mu.
+func (l *Limits) judgeLocked(c calls, now time.Time) {
+	l.calls.Store(int32(c))
+	l.judged = now
+	switch c {
+	case callsGo:
+		l.log.Info("the network stopped one of the server's ports: from now on each begins as a call does, with STUN", "after packets", l.plain.Load())
+	case callsUseless:
+		l.log.Info("beginning as a call does is no help on this network: the server's ports begin so no more")
+	}
+	l.keepLocked()
+}
+
+func (l *Limits) keepLocked() {
+	if l.keep != nil {
+		go l.keep()
+	}
 }
 
 // now is after how many packets, and after how long, a port is to be left; 0,
@@ -186,23 +321,22 @@ func (l *Limits) setLocked(after int, within time.Duration) {
 	switch {
 	case after == 0 && within == 0:
 		l.known = 0
+		l.pardonLocked()
 		l.log.Info("the network stops the server's ports no more: they are left by time alone again")
 	case was == 0 && wasWithin == 0:
 		l.log.Info("the network stops each of the server's ports after a while: from now on each is left before", "after packets", after, "after", within.String())
 	default:
 		l.log.Debug("when the server's ports are left has changed", "after packets", after, "after", within.String())
 	}
-	if l.keep != nil {
-		go l.keep()
-	}
+	l.keepLocked()
 }
 
 // leastLocked is what the fewest packets were that a port stopped within
-// stopsFor let through, and the shortest one lived; 0 where none tells.
-// Under l.mu.
+// stopsFor let through, and the shortest one lived; 0 where none tells: where
+// ports begin as calls do, one that did not says nothing of them. Under l.mu.
 func (l *Limits) leastLocked(now time.Time) (packets int, lived time.Duration) {
 	for _, s := range l.stops {
-		if now.Sub(s.At) >= stopsFor {
+		if now.Sub(s.At) >= stopsFor || !s.Call && l.calling() == callsGo {
 			continue
 		}
 		if s.Packets < stopMost && (packets == 0 || s.Packets < packets) {
@@ -228,20 +362,56 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, o := range l.flows {
-		if o != f && now.Sub(o.last()) < passedFor && o.passed() >= 3*packets {
+		if o != f && o.call == f.call && now.Sub(o.last()) < passedFor && o.passed() >= 3*packets {
 			return false
 		}
 	}
+	if !f.call && l.calling() == callsUseless && now.Sub(l.judged) >= learnedFor {
+		// They are tried once more, and nothing counted meanwhile.
+		l.calls.Store(int32(callsUnknown))
+		l.after.Store(0)
+		l.within.Store(0)
+		l.stops, l.known = nil, 0
+	}
+	stop := Stop{At: now, Packets: packets, Lived: lived, Call: f.call}
 	l.stops = slices.DeleteFunc(l.stops, func(s Stop) bool { return now.Sub(s.At) >= stopsFor })
-	l.stops = append(l.stops, Stop{At: now, Packets: packets, Lived: lived})
+	l.stops = append(l.stops, stop)
+	if !f.call && l.calling() == callsUnknown {
+		l.plain.Store(int32(packets))
+		l.judgeLocked(callsGo, now)
+	}
+	if l.calling() == callsGo {
+		fails := 0
+		for _, s := range l.stops {
+			if l.failed(s) {
+				fails++
+			}
+		}
+		switch {
+		case fails >= callsFail:
+			l.judgeLocked(callsUseless, now)
+		case !f.call:
+			return true // what it says is of those that do not begin so
+		}
+	}
+	l.countLocked(stop, now)
+	return true
+}
+
+// countLocked has ports left before they let through what s did, or the least
+// of those before it. Under l.mu.
+func (l *Limits) countLocked(s Stop, now time.Time) {
 	l.known++
 	l.calm = 0
 	fewest, shortest := l.leastLocked(now)
 	after, within := l.now()
-	if packets < stopMost {
+	if s.Packets < stopMost {
+		if fewest == 0 {
+			fewest = s.Packets
+		}
 		after = min(max(fewest/3, afterLeast), afterMost)
 	}
-	if lived >= livedLeast {
+	if s.Lived >= livedLeast {
 		if within = max(shortest/2, withinLeast); within >= withinMost {
 			within = 0
 		}
@@ -251,5 +421,4 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 		l.known = 0
 	}
 	l.setLocked(after, within)
-	return true
 }

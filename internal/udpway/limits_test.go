@@ -8,9 +8,12 @@ import (
 	"time"
 )
 
-// passing is a port that let so many packets through until at.
-func passing(l *Limits, packets int, at time.Time) *flow {
-	f := &flow{}
+// passing is a port that began as a call does and let so many packets
+// through until at.
+func passing(l *Limits, packets int, at time.Time) *flow { return portOf(l, true, packets, at) }
+
+func portOf(l *Limits, call bool, packets int, at time.Time) *flow {
+	f := &flow{call: call}
 	f.began.Store(at.Add(-time.Second).UnixNano())
 	f.heard.Store(at.UnixNano())
 	f.down.Store(int64(packets))
@@ -72,6 +75,82 @@ func TestLimitsLearn(t *testing.T) {
 	var none *Limits
 	if none.left(now, true); !none.stopped(f, 45, 0, now) || none.stopped(f, 5, 0, now) {
 		t.Error("where nothing is learned a stopped port is told of all the same")
+	}
+}
+
+// Once a port was stopped each begins as a call does, and nothing is counted;
+// it is once one of those is stopped too, and after two as soon none begins so
+// any more.
+func TestLimitsTryCallsFirst(t *testing.T) {
+	now := time.Now()
+	type step func(l *Limits)
+	stop := func(call bool, packets int) step {
+		return func(l *Limits) { l.stopped(portOf(l, call, packets, now), packets, 0, now) }
+	}
+	plain, call := func(n int) step { return stop(false, n) }, func(n int) step { return stop(true, n) }
+	helped := func(l *Limits) { l.helped() }
+	unanswered := func(l *Limits) { l.unanswered(now) }
+	leave := func(n int) step {
+		return func(l *Limits) {
+			for range n {
+				l.left(now, false)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		calls calls
+		after int
+	}{
+		{"one that did not begin so", []step{plain(45)}, callsGo, 0},
+		{"another, begun before that was known", []step{plain(45), plain(40)}, callsGo, 0},
+		{"one that did, as soon", []step{plain(45), call(50)}, callsGo, 16},
+		{"two that did, as soon", []step{plain(45), call(50), call(40)}, callsUseless, 13},
+		{"two that did, one having let twice as much through between them", []step{plain(45), call(50), helped, call(40)}, callsGo, 13},
+		{"two that did, nothing having been counted any more between them", []step{plain(45), call(50), leave(5 * calmMovesOnce), call(40)}, callsGo, 13},
+		{"those that did let much more through", []step{plain(20), call(100), call(95), call(150)}, callsGo, 31},
+		{"one that began so of itself", []step{call(50)}, callsUnknown, 16},
+		{"the same, and then one that did not", []step{call(50), plain(45)}, callsGo, 16},
+		{"the same, and one more that did", []step{call(50), plain(45), call(52)}, callsUseless, 15},
+		{"the same, which had let more through", []step{call(120), plain(45), call(52)}, callsGo, 17},
+		{"those that did are not answered", []step{plain(45), unanswered}, callsUseless, 15},
+		{"not answered, before one was stopped", []step{unanswered, plain(45)}, callsUseless, 15},
+	} {
+		l := NewLimits(Learned{}, nil, nil)
+		for _, s := range tc.steps {
+			s(l)
+		}
+		if after, _ := l.now(); l.calling() != tc.calls || after != tc.after {
+			t.Errorf("%s: %d, left after %d packets; want %d, %d", tc.name, l.calling(), after, tc.calls, tc.after)
+		}
+		want := map[calls][3]string{callsUnknown: {"", FirstSTUN, FirstDNS}, callsGo: {FirstSTUN, FirstSTUN, FirstSTUN}, callsUseless: {"", "", FirstDNS}}[tc.calls]
+		if got := [3]string{l.first(""), l.first(FirstSTUN), l.first(FirstDNS)}; got != want {
+			t.Errorf("%s: %q goes first, want %q", tc.name, got, want)
+		}
+	}
+
+	// A port that began as a call says nothing of one that did not.
+	l := NewLimits(Learned{}, nil, nil)
+	passing(l, 5000, now)
+	if plain(45)(l); l.calling() != callsGo || l.helps() != 90 {
+		t.Errorf("beside a port that let much through, having begun as a call: %+v", l.Learned())
+	}
+	// A day after they were no help they are tried once more.
+	l = NewLimits(Learned{}, nil, nil)
+	for _, s := range []step{plain(45), call(50), call(40)} {
+		s(l)
+	}
+	for _, at := range []time.Time{now.Add(learnedFor - time.Minute), now.Add(learnedFor)} {
+		l.stopped(portOf(l, false, 60, at), 60, 0, at)
+		after, _ := l.now()
+		if late := !at.Before(now.Add(learnedFor)); late && (l.calling() != callsGo || after != 0 || l.helps() != 120) || !late && (l.calling() != callsUseless || after != 20) {
+			t.Errorf("%v later: %+v", at.Sub(now), l.Learned())
+		}
+	}
+	var none *Limits
+	if none.first("") != "" || none.first(FirstSTUN) != FirstSTUN || none.helps() != 0 {
+		t.Error("where nothing is learned a way's own does not go first")
 	}
 }
 
@@ -162,5 +241,31 @@ func TestLimitsAreKept(t *testing.T) {
 	}
 	if !(Learned{}).Stale(now) {
 		t.Error("nothing learned, and kept")
+	}
+
+	// What is known of ports that begin as calls do is kept as well, a day long
+	// from when it was learned.
+	l = NewLimits(Learned{}, nil, nil)
+	l.stopped(portOf(l, false, 45, now), 45, 0, now)
+	raw, _ = json.Marshal(l.Learned())
+	back = Learned{}
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if again := NewLimits(back, nil, nil); again.calling() != callsGo || again.helps() != 90 || back.Stale(now.Add(learnedFor-time.Minute)) || !back.Stale(now.Add(learnedFor)) {
+		t.Errorf("kept as %s, and read as %+v", raw, again.Learned())
+	}
+	// What v0.82.0 left, which counted at once: they are tried.
+	var old Learned
+	if err := json.Unmarshal([]byte(`{"after":13,"within":2000000000,"known":3,"stops":[{"at":"`+now.Add(-2*time.Hour).Format(time.RFC3339)+`","packets":40,"lived":500000000},{"at":"`+
+		now.Add(-time.Minute).Format(time.RFC3339)+`","packets":50,"lived":4000000000}]}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	again = NewLimits(old, nil, nil)
+	if after, within := again.now(); again.calling() != callsGo || again.helps() != 100 || after != 0 || within != 0 || again.known != 0 {
+		t.Errorf("of v0.82.0's: %+v", again.Learned())
+	}
+	if old.Calls, old.Plain = 7, 0; NewLimits(old, nil, nil).calling() != callsUnknown {
+		t.Error("what no release says is taken for something")
 	}
 }

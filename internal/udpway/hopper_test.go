@@ -14,24 +14,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/stunmsg"
 	"github.com/iprodev/novracore/internal/wire"
 )
 
 // serverOf is a server's ports, each of which answers what comes but for
-// those that quiet says are silent, by their place, and how many packets came
-// to each.
+// those that quiet says are silent: by how many packets came to each from one
+// of the client's sockets, and whether the first of them was a call's.
 type serverOf struct {
 	ports []uint16
 	mu    sync.Mutex
-	quiet func(port int, from netip.AddrPort, n int) bool
+	quiet func(n int, call bool) bool
 	got   map[int]int
 	from  map[netip.AddrPort]map[int]int // by the client's socket, then the port
+	call  map[netip.AddrPort]map[int]bool
 	all   [][]byte
 }
 
-func newServerOf(t *testing.T, ports int, quiet func(port int, from netip.AddrPort, n int) bool) *serverOf {
+func newServerOf(t *testing.T, ports int, quiet func(n int, call bool) bool) *serverOf {
 	t.Helper()
-	s := &serverOf{quiet: quiet, got: map[int]int{}, from: map[netip.AddrPort]map[int]int{}}
+	s := &serverOf{quiet: quiet, got: map[int]int{}, from: map[netip.AddrPort]map[int]int{}, call: map[netip.AddrPort]map[int]bool{}}
 	for i := range ports {
 		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -49,11 +51,13 @@ func newServerOf(t *testing.T, ports int, quiet func(port int, from netip.AddrPo
 				s.mu.Lock()
 				s.got[i]++
 				if s.from[from] == nil {
-					s.from[from] = map[int]int{}
+					s.from[from], s.call[from] = map[int]int{}, map[int]bool{}
 				}
-				s.from[from][i]++
+				if s.from[from][i]++; s.from[from][i] == 1 {
+					s.call[from][i] = stunmsg.Is(buf[:n])
+				}
 				s.all = append(s.all, bytes.Clone(buf[:n]))
-				silent := s.quiet != nil && s.quiet(i, from, s.from[from][i])
+				silent := s.quiet != nil && s.quiet(s.from[from][i], s.call[from][i])
 				s.mu.Unlock()
 				if !silent {
 					c.WriteToUDPAddrPort(append([]byte("re:"), buf[:n]...), from)
@@ -68,6 +72,23 @@ func (s *serverOf) sockets() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.from)
+}
+
+// begun counts the ports that began as a call does, and those that did not,
+// each from each socket.
+func (s *serverOf) begun() (calls, others int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ports := range s.call {
+		for _, call := range ports {
+			if call {
+				calls++
+			} else {
+				others++
+			}
+		}
+	}
+	return calls, others
 }
 
 func (s *serverOf) hopper(t *testing.T, c HopperConfig) *Hopper {
@@ -150,10 +171,11 @@ func TestPortsAreLeftByTime(t *testing.T) {
 // time; and what comes late on the socket before is still read.
 func TestPortsAreLeftByPackets(t *testing.T) {
 	s := newServerOf(t, 8, nil)
-	l := NewLimits(Learned{After: 6, Known: 2, Stops: []Stop{{At: time.Now(), Packets: 20}}}, nil, nil)
+	known := Learned{After: 6, Known: 2, Stops: []Stop{{At: time.Now(), Packets: 20, Call: true}}}
+	l := NewLimits(known, nil, nil)
 	m := &wire.Meter{}
 	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, First: FirstSTUN, Meter: m})
-	for i := range 30 {
+	for i := range 18 {
 		if err := ask(h, string(rune('a'+i%26))); err != nil {
 			t.Fatalf("packet %d: %v", i, err)
 		}
@@ -161,7 +183,7 @@ func TestPortsAreLeftByPackets(t *testing.T) {
 	s.mu.Lock()
 	for from, ports := range s.from {
 		for i, n := range ports {
-			// One that goes first and two asked, and the answers to them.
+			// Two that go first and one asked, and the answers to them.
 			if n > 3 {
 				t.Errorf("port %d had %d packets from %v", i, n, from)
 			}
@@ -176,7 +198,7 @@ func TestPortsAreLeftByPackets(t *testing.T) {
 	}
 
 	one := newServerOf(t, 1, nil)
-	h = one.hopper(t, HopperConfig{Limits: NewLimits(Learned{After: 6, Known: 2, Stops: []Stop{{At: time.Now(), Packets: 20}}}, nil, nil)})
+	h = one.hopper(t, HopperConfig{Limits: NewLimits(known, nil, nil)})
 	for i := range 30 {
 		if err := ask(h, string(rune('a'+i%26))); err != nil {
 			t.Fatalf("one port, packet %d: %v", i, err)
@@ -201,42 +223,161 @@ func TestPortsAreLeftByPackets(t *testing.T) {
 	}
 }
 
-// A port on which nothing comes any more is left for the next, and where that
-// answers it was stopped: after how many packets is learned, and ports are
-// left after a third as many from then on.
-func TestAStoppedPortIsLearnedFrom(t *testing.T) {
-	const most = 24 // packets from the client a port lets through
-	s := newServerOf(t, 40, func(_ int, _ netip.AddrPort, n int) bool { return n > most })
-	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
-	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m})
-	silent, asked := 0, 0
-	for ; asked < 330; asked++ {
+// lasts asks so many questions, going on to the next port each time nothing
+// comes, and returns at which it was so.
+func lasts(t *testing.T, h *Hopper, questions int) (silent []int) {
+	t.Helper()
+	for i := range questions {
 		time.Sleep(7 * time.Millisecond) // no more than twenty ports a second
-		if err := ask(h, string(rune('a'+asked%26))); err == nil {
+		if err := ask(h, string(rune('a'+i%26))); err == nil {
 			continue
 		}
-		silent++
+		silent = append(silent, i)
 		if q := time.Since(h.Quiet()); q < 200*time.Millisecond || q > time.Second {
 			t.Errorf("nothing has come for %v", q)
 		}
-		h.Stopped()
-		if h.InARow() != 1 {
-			t.Errorf("%d in a row", h.InARow())
-		}
-		if err := ask(h, "again"); err != nil {
-			t.Fatalf("the next port: %v", err)
+		for in := 1; ; in++ {
+			h.Stopped()
+			if h.InARow() != in {
+				t.Errorf("%d in a row, want %d", h.InARow(), in)
+			}
+			if ask(h, "again") == nil {
+				break
+			}
+			if in == 3 {
+				t.Fatalf("question %d: none of three ports answers", i)
+			}
 		}
 		if h.InARow() != 0 {
 			t.Error("the next port answers, and counts as silent")
 		}
 	}
-	// Once by surprise; again, ports having been left after twice as much, and
-	// twice again, that one having been alone; then no more.
-	if after, _ := l.now(); silent != 2 || after != 16 {
-		t.Errorf("silent %d times, ports left after %d", silent, after)
+	return silent
+}
+
+// A port on which nothing comes any more is left for the next, which begins as
+// a call does; and where that answers, the first was stopped, and each begins
+// so from then on, for all the ways on the network. A network that lets those
+// through never stops another, and nothing is counted.
+func TestAfterAStoppedPortEachBeginsAsACall(t *testing.T) {
+	const most = 24 // packets from the client
+	s := newServerOf(t, 10, func(n int, call bool) bool { return !call && n > most })
+	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
+	h := s.hopper(t, HopperConfig{Every: 200 * time.Millisecond, Limits: l, Meter: m})
+	other := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l})
+	for range 5 {
+		if err := ask(other, "x"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if c, _ := m.Count(); c.Ports.Stops != silent || len(c.Ports.After) != silent || c.Ports.After[0] < 2*most || c.Ports.After[0] > 2*most+2 {
+	h.every = time.Hour
+	if silent := lasts(t, h, 100); len(silent) != 1 {
+		t.Errorf("silent at %d", silent)
+	}
+	h.every = 200 * time.Millisecond
+	if silent := lasts(t, h, 100); len(silent) != 0 {
+		t.Errorf("silent again at %d", silent)
+	}
+	if after, within := l.now(); l.calling() != callsGo || after != 0 || within != 0 {
+		t.Errorf("learned %+v", l.Learned())
+	}
+	if c, _ := m.Count(); c.Ports.Stops != 1 || c.Ports.Calls != 1 || c.Ports.After[0] < 2*most || c.Ports.After[0] > 2*most+2 {
 		t.Errorf("told %+v", c.Ports)
+	}
+	// The other way, on a port that began before that was known, leaves it.
+	for range 100 {
+		if err := ask(other, "y"); err != nil {
+			t.Fatalf("the other way: %v", err)
+		}
+	}
+	// And so does one made later.
+	later := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, First: FirstDNS})
+	for range 100 {
+		if err := ask(later, "z"); err != nil {
+			t.Fatalf("a way made later: %v", err)
+		}
+	}
+	if calls, others := s.begun(); calls < 5 || others != 2 {
+		t.Errorf("%d ports began as calls do, %d did not", calls, others)
+	}
+}
+
+// Where the network stops those that begin as calls do as soon as others, a
+// port is left after a third of what one lets through; and none begins so any
+// more after the second, which comes once ports have been left after twice as
+// much, and twice again, that one having been alone.
+func TestAStoppedPortIsLearnedFrom(t *testing.T) {
+	const most = 24
+	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
+	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
+	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m})
+	silent := lasts(t, h, 400)
+	after, _ := l.now()
+	if len(silent) != 3 || l.calling() != callsUseless || after != 16 {
+		t.Errorf("silent at %d, ports left after %d; learned %+v", silent, after, l.Learned())
+	}
+	if c, _ := m.Count(); c.Ports.Stops != 3 || c.Ports.Calls != -1 || len(c.Ports.After) != 3 || c.Ports.After[0] < 2*most || c.Ports.After[0] > 2*most+2 {
+		t.Errorf("told %+v", c.Ports)
+	}
+	on := h.on.Load()
+	for h.on.Load() == on {
+		ask(h, "x")
+	}
+	calls, _ := s.begun()
+	if lasts(t, h, 60); !h.on.Load().call {
+		if now, _ := s.begun(); now != calls {
+			t.Errorf("%d more ports began as calls do", now-calls)
+		}
+	}
+	// A way made later, whose own that is, is told of it at once.
+	m = &wire.Meter{}
+	later := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, First: FirstSTUN, Meter: m})
+	if err := ask(later, "x"); err != nil || later.on.Load().call {
+		t.Errorf("%v; it began as a call does: %v", err, later.on.Load().call)
+	}
+	if c, _ := m.Count(); c.Ports == nil || c.Ports.Calls != -1 {
+		t.Errorf("told %+v", c.Ports)
+	}
+}
+
+// Where the network answers nothing that begins as a call does, the port after
+// such a one does not: after the second time none does, and ports are counted.
+func TestCallsThatAreNotAnswered(t *testing.T) {
+	const most = 24
+	s := newServerOf(t, 40, func(n int, call bool) bool { return call || n > most })
+	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
+	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m})
+	if silent := lasts(t, h, 200); len(silent) > 4 || l.calling() != callsUseless {
+		t.Errorf("silent at %d; learned %+v", silent, l.Learned())
+	}
+	if after, _ := l.now(); after == 0 {
+		t.Error("nothing is counted")
+	}
+
+	// Known from before that they help, a way made there waits for the first
+	// answer callWaits and no longer.
+	l = NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil)
+	h = s.hopper(t, HopperConfig{Every: time.Hour, Limits: l})
+	if err := ask(h, "one"); err == nil || !h.on.Load().lent {
+		t.Fatalf("%v; %+v", err, h.on.Load())
+	}
+	if h.WriteTo([]byte("two"), nil); !h.on.Load().lent {
+		t.Error("the port was left at once")
+	}
+	h.on.Load().began.Add(-int64(callWaits))
+	if err := ask(h, "three"); err != nil || h.on.Load().lent {
+		t.Errorf("the next port: %v, %+v", err, h.on.Load())
+	}
+	if err := ask(h, "four"); err != nil || h.mutes != 1 {
+		t.Errorf("and again on it: %v, %d", err, h.mutes)
+	}
+	// One that is answered pardons it.
+	h.mutes = 1
+	open := newServerOf(t, 2, nil)
+	h = open.hopper(t, HopperConfig{Every: time.Hour, Limits: l})
+	h.mutes = 1
+	if err := ask(h, "x"); err != nil || h.mutes != 0 {
+		t.Errorf("answered: %v, %d", err, h.mutes)
 	}
 }
 
@@ -245,7 +386,7 @@ func TestAStoppedPortIsLearnedFrom(t *testing.T) {
 func TestAStallTeachesNothing(t *testing.T) {
 	var mu sync.Mutex
 	stalls := false
-	s := newServerOf(t, 6, func(int, netip.AddrPort, int) bool { mu.Lock(); defer mu.Unlock(); return stalls })
+	s := newServerOf(t, 6, func(int, bool) bool { mu.Lock(); defer mu.Unlock(); return stalls })
 	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
 	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m})
 	for range 30 {
@@ -282,7 +423,7 @@ func TestAStallTeachesNothing(t *testing.T) {
 	if err := ask(h, "next"); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ := m.Count(); len(l.Learned().Stops) != 0 || c.Ports.Stops != 0 || c.Ports.Moves != 4 {
+	if c, _ := m.Count(); len(l.Learned().Stops) != 0 || l.calling() != callsUnknown || c.Ports.Stops != 0 || c.Ports.Moves != 4 || c.Ports.Calls != 0 {
 		t.Errorf("learned %+v, told %+v, of a port that answered late", l.Learned(), c.Ports)
 	}
 }
@@ -366,18 +507,46 @@ func TestHopperCloses(t *testing.T) {
 	}
 }
 
-// A port is greeted once, before its first packet, over the next as well.
-func TestEachPortIsGreeted(t *testing.T) {
-	s := newServerOf(t, 1, nil)
-	h := s.hopper(t, HopperConfig{First: FirstDNS})
-	ask(h, "q1")
-	ask(h, "q2")
-	h.Stopped()
-	ask(h, "q3")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.all) != 5 || binary.BigEndian.Uint16(s.all[0][2:]) != 0x0120 || string(s.all[1]) != "q1" || string(s.all[2]) != "q2" ||
-		binary.BigEndian.Uint16(s.all[3][2:]) != 0x0120 || string(s.all[4]) != "q3" {
-		t.Errorf("sent %q", s.all)
+// What goes first goes on each port before its first packet, and once more
+// after a silence: what was learned to, where something was.
+func TestWhatGoesFirstOnEachPort(t *testing.T) {
+	for _, tc := range []struct {
+		own  string
+		l    *Limits
+		want []string
+	}{
+		{FirstDNS, nil, []string{"dns", "q1", "q2", "dns", "q3", "dns", "q4"}},
+		{"", nil, []string{"q1", "q2", "q3", "q4"}},
+		{"", NewLimits(Learned{}, nil, nil), []string{"q1", "q2", "q3", "stun", "stun", "q4"}},
+		{FirstSTUN, NewLimits(Learned{}, nil, nil), []string{"stun", "stun", "q1", "q2", "stun", "stun", "q3", "stun", "stun", "q4"}},
+		{FirstDNS, NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil), []string{"stun", "stun", "q1", "q2", "stun", "stun", "q3", "stun", "stun", "q4"}},
+		{FirstSTUN, NewLimits(Learned{Calls: int(callsUseless), Judged: time.Now()}, nil, nil), []string{"q1", "q2", "q3", "q4"}},
+	} {
+		s := newServerOf(t, 1, nil)
+		h := s.hopper(t, HopperConfig{First: tc.own, Limits: tc.l})
+		silence := func(d time.Duration) { h.on.Load().sent -= int64(d) }
+		ask(h, "q1")
+		silence(firstAgain - time.Second)
+		ask(h, "q2")
+		silence(firstAgain)
+		ask(h, "q3")
+		h.Stopped()
+		ask(h, "q4")
+		s.mu.Lock()
+		var got []string
+		for _, b := range s.all {
+			switch {
+			case stunmsg.Is(b):
+				got = append(got, "stun")
+			case len(b) > 4 && binary.BigEndian.Uint16(b[2:]) == 0x0120:
+				got = append(got, "dns")
+			default:
+				got = append(got, string(b))
+			}
+		}
+		s.mu.Unlock()
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("own %q, %+v: sent %q, want %q", tc.own, tc.l, got, tc.want)
+		}
 	}
 }
