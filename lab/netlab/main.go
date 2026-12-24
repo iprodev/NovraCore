@@ -8,8 +8,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
+	"compress/flate"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -58,6 +61,7 @@ type options struct {
 	forms, given, settings          string
 	serverDir                       string
 	kept                            string
+	over3                           bool
 }
 
 func main() {
@@ -66,7 +70,8 @@ func main() {
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
-	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or both")
+	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three")
+	flag.BoolVar(&o.over3, "over3", false, "with -way xhttp: over HTTP/3 alone")
 	flag.IntVar(&o.hops, "hops", 12, "how many routers there are on the way")
 	flag.IntVar(&o.filterAt, "filter-at", 4, "at which the filter is")
 	flag.BoolVar(&o.says, "says", true, "a router tells of a packet that ended there")
@@ -176,7 +181,7 @@ func run(o *options) error {
 	}
 	var cdn front
 	var ca string
-	if err := sv.in(func() (err error) { ca, err = cdn.serve(work, sv); return err }); err != nil {
+	if err := sv.in(func() (err error) { ca, err = cdn.serve(work, sv, o.way == "xhttp"); return err }); err != nil {
 		return fmt.Errorf("the CDN: %w", err)
 	}
 	link, err := startServer(o, sv)
@@ -275,6 +280,13 @@ func startServer(o *options, sv *space) (string, error) {
 		in["forms"] = []string{o.first}
 	}
 	ways := []any{in}
+	if o.way == "xhttp" {
+		x := map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": o.over3}
+		if o.forms != "" {
+			x["forms"] = split(o.forms)
+		}
+		ways = []any{x}
+	}
 	if o.way == "cdn" || o.way == "both" {
 		cdn := map[string]any{"type": "cdn", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs"}
 		if o.forms != "" {
@@ -316,6 +328,11 @@ func startServer(o *options, sv *space) (string, error) {
 	if link == "" {
 		return "", fmt.Errorf("no link: %s", said)
 	}
+	if o.over3 {
+		if link, err = only(link, func(o map[string]any) bool { return o["http3"] == true }); err != nil {
+			return "", err
+		}
+	}
 	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
 		return "", err
 	}
@@ -324,6 +341,35 @@ func startServer(o *options, sv *space) (string, error) {
 	}
 	time.Sleep(700 * time.Millisecond)
 	return link, nil
+}
+
+// only is link with the ways alone whose session's options keep is for.
+func only(link string, keep func(map[string]any) bool) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(link, "novra://"))
+	if err != nil {
+		return "", err
+	}
+	b, err := io.ReadAll(flate.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		return "", err
+	}
+	var p map[string]any
+	if err := json.Unmarshal(b, &p); err != nil {
+		return "", err
+	}
+	chains, _ := p["chains"].([]any)
+	p["chains"] = slices.DeleteFunc(chains, func(c any) bool {
+		s, _ := c.(map[string]any)["session"].(map[string]any)
+		return !keep(s)
+	})
+	if b, err = json.Marshal(p); err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	w, _ := flate.NewWriter(&out, flate.BestCompression)
+	w.Write(b)
+	w.Close()
+	return "novra://" + base64.RawURLEncoding.EncodeToString(out.Bytes()), nil
 }
 
 // site is what the user talks to, beyond the server: an echo and a page.
