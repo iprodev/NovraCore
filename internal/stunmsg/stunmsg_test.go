@@ -3,7 +3,10 @@
 package stunmsg
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -37,4 +40,54 @@ func TestSTUNSampleRequest(t *testing.T) {
 	if m, _ := Parse(bad); m.IntegrityOK("VOkJxbRl1RmTxUk/WvJxBt") || m.FingerprintOK() {
 		t.Error("a changed byte checks")
 	}
+}
+
+// A call's start is two binding requests of 96 bytes of one call, byte for
+// byte where Chrome's are the same each time, and new where they are not.
+func TestCallStart(t *testing.T) {
+	a := CallStart()
+	var user, tie []byte
+	for i, raw := range a {
+		m, ok := Parse(raw)
+		if !ok || len(raw) != 96 || m.Kind != BindingRequest || len(m.Raw) != len(raw) {
+			t.Fatalf("request %d: %d bytes, %x", i, len(raw), raw)
+		}
+		var kinds []uint16
+		for _, attr := range m.Attrs {
+			kinds = append(kinds, attr.Kind)
+		}
+		if want := []uint16{0x0006, 0xc057, 0x802a, 0x0024, 0x0008, 0x8028}; !bytes.Equal(binaryOf(kinds), binaryOf(want)) {
+			t.Errorf("request %d: attributes %x, want %x", i, kinds, want)
+		}
+		name, _ := m.Get(AttrUsername)
+		breaker, _ := m.Get(AttrICEControlling)
+		network, _ := m.Get(AttrGoogNetworkInfo)
+		priority, _ := m.Get(AttrPriority)
+		integrity, _ := m.Get(AttrMessageIntegrity)
+		if !regexp.MustCompile(`^[A-Za-z0-9+/]{4}:[A-Za-z0-9+/]{4}$`).Match(name.Value) {
+			t.Errorf("request %d: user name %q", i, name.Value)
+		}
+		if hex.EncodeToString(network.Value) != "0001000a" || hex.EncodeToString(priority.Value) != "6e7f1eff" || len(breaker.Value) != 8 || len(integrity.Value) != 20 || !m.FingerprintOK() {
+			t.Errorf("request %d: %x", i, raw)
+		}
+		if i == 0 {
+			user, tie = name.Value, breaker.Value
+		} else if !bytes.Equal(user, name.Value) || !bytes.Equal(tie, breaker.Value) {
+			t.Error("the two are not of one call")
+		}
+	}
+	if bytes.Equal(a[0][8:20], a[1][8:20]) || bytes.Equal(a[0][68:88], a[1][68:88]) {
+		t.Error("the two are one transaction")
+	}
+	b := CallStart()
+	if bytes.Equal(a[0][8:20], b[0][8:20]) || bytes.Equal(a[0][24:33], b[0][24:33]) {
+		t.Error("another call is the same")
+	}
+}
+
+func binaryOf(kinds []uint16) (b []byte) {
+	for _, k := range kinds {
+		b = binary.BigEndian.AppendUint16(b, k)
+	}
+	return b
 }

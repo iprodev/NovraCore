@@ -3,26 +3,24 @@
 package udpway
 
 import (
-	"bytes"
 	"encoding/binary"
-	"hash/crc32"
 	"net"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/iprodev/novracore/internal/stunmsg"
 )
 
 func TestFirstPacketsLookTheirKind(t *testing.T) {
 	stun := FirstPackets(FirstSTUN)
-	if len(stun) != 1 || len(stun[0]) != 28 {
+	if len(stun) != 2 {
 		t.Fatalf("STUN: %x", stun)
 	}
-	s := stun[0]
-	if binary.BigEndian.Uint16(s) != 1 || binary.BigEndian.Uint16(s[2:]) != 8 || binary.BigEndian.Uint32(s[4:]) != 0x2112A442 ||
-		binary.BigEndian.Uint16(s[20:]) != 0x8028 || binary.BigEndian.Uint32(s[24:]) != crc32.ChecksumIEEE(s[:20])^0x5354554e {
-		t.Errorf("not a Binding Request with its FINGERPRINT: %x", s)
-	}
-	if again := FirstPackets(FirstSTUN)[0]; bytes.Equal(again[8:20], s[8:20]) {
-		t.Error("the same transaction twice")
+	for _, b := range stun {
+		if m, ok := stunmsg.Parse(b); !ok || len(b) != 96 || m.Kind != stunmsg.BindingRequest || !m.FingerprintOK() {
+			t.Errorf("not a binding request of a call's: %x", b)
+		}
 	}
 	dns := FirstPackets(FirstDNS)
 	if len(dns) != 1 {
@@ -63,20 +61,35 @@ func read(t *testing.T, c *net.UDPConn) [][]byte {
 	}
 }
 
-func TestGreetingOncePerPort(t *testing.T) {
+// What goes first goes once, ahead of the first packet, and again ahead of the
+// next after a silence, by the clock on the wall.
+func TestGreeting(t *testing.T) {
 	srv, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	defer srv.Close()
 	pc, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	g := Greeting(pc, FirstSTUN)
 	defer g.Close()
-	for _, m := range []string{"one", "two"} {
-		g.WriteTo([]byte(m), srv.LocalAddr())
+	send := func(m string) { g.WriteTo([]byte(m), srv.LocalAddr()) }
+	quiet := func(d time.Duration) { g.(*greeting).sent -= int64(d) }
+	send("one")
+	send("two")
+	quiet(firstAgain - time.Second)
+	send("three")
+	quiet(firstAgain)
+	send("four")
+	send("five")
+	var got []string
+	for _, b := range read(t, srv) {
+		if stunmsg.Is(b) {
+			got = append(got, "stun")
+		} else {
+			got = append(got, string(b))
+		}
 	}
-	got := read(t, srv)
-	if len(got) != 3 || binary.BigEndian.Uint32(got[0][4:]) != 0x2112A442 || string(got[1]) != "one" || string(got[2]) != "two" {
-		t.Errorf("got %q", got)
+	if want := []string{"stun", "stun", "one", "two", "three", "stun", "stun", "four", "five"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 	if Greeting(pc, "") != net.PacketConn(pc) {
-		t.Error("a socket greeting with nothing was wrapped")
+		t.Error("a socket with nothing to go first was wrapped")
 	}
 }

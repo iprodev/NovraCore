@@ -5,18 +5,21 @@ package udpway
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"hash/crc32"
 	"math/big"
 	"net"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/stunmsg"
 )
 
 // What a client may send to a server's port before the packets of its way,
 // for a filter that tells a flow by its first packets to take it for
 // another kind (First).
 const (
-	// FirstSTUN: a STUN binding request, as a WebRTC call begins with.
+	// FirstSTUN: two STUN binding requests, as a call from a browser begins
+	// with (stunmsg.CallStart).
 	FirstSTUN = "stun"
 	// FirstDNS: a DNS query, as a resolver sends.
 	FirstDNS = "dns"
@@ -28,6 +31,11 @@ func ValidFirst(first string) bool {
 	return first == "" || first == FirstSTUN || first == FirstDNS
 }
 
+// firstAgain is how long nothing goes on a flow before what goes first goes
+// once more, ahead of the next packet: a filter forgets a flow that is silent,
+// and tells what comes then by its first packets again.
+const firstAgain = 15 * time.Second
+
 // FirstPackets are the packets sent first for kind: new each time, as the
 // real ones are; none for "" or a kind not known. The server takes them
 // for packets it cannot read, and lets them go unanswered, as it does
@@ -35,26 +43,12 @@ func ValidFirst(first string) bool {
 func FirstPackets(kind string) [][]byte {
 	switch kind {
 	case FirstSTUN:
-		return [][]byte{stunBinding()}
+		call := stunmsg.CallStart()
+		return call[:]
 	case FirstDNS:
 		return [][]byte{dnsQuery()}
 	}
 	return nil
-}
-
-// stunBinding is a STUN Binding Request (RFC 8489) with a FINGERPRINT, as
-// a browser asks a STUN server what its address is.
-func stunBinding() []byte {
-	const magic = 0x2112A442
-	b := make([]byte, 20, 28)
-	binary.BigEndian.PutUint16(b[0:], 0x0001) // Binding Request
-	binary.BigEndian.PutUint16(b[2:], 8)      // the FINGERPRINT after the header
-	binary.BigEndian.PutUint32(b[4:], magic)
-	rand.Read(b[8:20]) // transaction ID
-	fp := crc32.ChecksumIEEE(b) ^ 0x5354554e
-	b = binary.BigEndian.AppendUint16(b, 0x8028)
-	b = binary.BigEndian.AppendUint16(b, 4)
-	return binary.BigEndian.AppendUint32(b, fp)
 }
 
 // dnsNames are what the DNS queries ask for: names asked for everywhere.
@@ -84,36 +78,44 @@ func dnsQuery() []byte {
 	return binary.BigEndian.AppendUint16(b, 0)
 }
 
-// Greeting is pc sending the packets kind sends first before its first
-// packet to each address: a socket to one port greets once. Hopper greets
-// each port it moves to itself.
+// Greeting is pc, a socket to one peer, sending what goes first for kind ahead
+// of its first packet, and again ahead of the next after firstAgain of
+// silence: what every way over UDP to one address and port begins with that is
+// to be taken for another kind. (A Hopper does the same on each port it moves
+// to.)
 func Greeting(pc net.PacketConn, kind string) net.PacketConn {
 	if kind == "" {
 		return pc
 	}
-	return &greeting{PacketConn: pc, kind: kind, greeted: map[string]bool{}}
+	return &greeting{PacketConn: pc, kind: kind}
 }
 
 type greeting struct {
 	net.PacketConn
-	kind    string
-	mu      sync.Mutex
-	greeted map[string]bool
+	kind string
+	mu   sync.Mutex
+	// sent is when a packet last went; 0, none has. It is read by
+	// the clock on the wall, which goes on while a phone sleeps.
+	sent int64
 }
 
+// firstDue reports whether what goes first is to go ahead of a packet that goes
+// now, one having last gone at sent (0: none).
+func firstDue(sent, now int64) bool { return sent == 0 || now-sent >= int64(firstAgain) }
+
 func (g *greeting) WriteTo(p []byte, addr net.Addr) (int, error) {
-	key := ""
-	if addr != nil {
-		key = addr.String()
-	}
 	g.mu.Lock()
-	first := !g.greeted[key]
-	g.greeted[key] = true
-	g.mu.Unlock()
-	if first {
+	now := time.Now().UnixNano()
+	if firstDue(g.sent, now) {
 		for _, b := range FirstPackets(g.kind) {
 			g.PacketConn.WriteTo(b, addr)
 		}
 	}
+	g.sent = now
+	g.mu.Unlock()
 	return g.PacketConn.WriteTo(p, addr)
 }
+
+// SetReadBuffer and SetWriteBuffer are what QUIC asks of a socket.
+func (g *greeting) SetReadBuffer(n int) error  { return setReadBuffer(g.PacketConn, n) }
+func (g *greeting) SetWriteBuffer(n int) error { return setWriteBuffer(g.PacketConn, n) }
