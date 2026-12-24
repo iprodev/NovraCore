@@ -302,10 +302,9 @@ func TestAfterAStoppedPortEachBeginsAsACall(t *testing.T) {
 	}
 }
 
-// Where the network stops those that begin as calls do as soon as others, a
-// port is left after a third of what one lets through; and none begins so any
-// more after the second, which comes once ports have been left after twice as
-// much, and twice again, that one having been alone.
+// Where the network stops one that begins as a call does as soon as others,
+// none begins so any more, and each is left after a third of what one lets
+// through.
 func TestAStoppedPortIsLearnedFrom(t *testing.T) {
 	const most = 24
 	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
@@ -313,21 +312,15 @@ func TestAStoppedPortIsLearnedFrom(t *testing.T) {
 	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m})
 	silent := lasts(t, h, 400)
 	after, _ := l.now()
-	if len(silent) != 3 || l.calling() != callsUseless || after != 16 {
+	if len(silent) != 2 || l.calling() != callsUseless || after != 16 {
 		t.Errorf("silent at %d, ports left after %d; learned %+v", silent, after, l.Learned())
 	}
-	if c, _ := m.Count(); c.Ports.Stops != 3 || c.Ports.Calls != -1 || len(c.Ports.After) != 3 || c.Ports.After[0] < 2*most || c.Ports.After[0] > 2*most+2 {
+	if c, _ := m.Count(); c.Ports.Stops != 2 || c.Ports.Calls != -1 || len(c.Ports.After) != 2 || c.Ports.After[0] < 2*most || c.Ports.After[0] > 2*most+2 {
 		t.Errorf("told %+v", c.Ports)
 	}
-	on := h.on.Load()
-	for h.on.Load() == on {
-		ask(h, "x")
-	}
-	calls, _ := s.begun()
-	if lasts(t, h, 60); !h.on.Load().call {
-		if now, _ := s.begun(); now != calls {
-			t.Errorf("%d more ports began as calls do", now-calls)
-		}
+	// The one that was stopped, and the next, gone on to before that was known.
+	if calls, others := s.begun(); calls != 2 || others < 20 {
+		t.Errorf("%d ports began as calls do, %d did not", calls, others)
 	}
 	// A way made later, whose own that is, is told of it at once.
 	m = &wire.Meter{}

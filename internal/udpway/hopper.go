@@ -112,8 +112,8 @@ type flow struct {
 	// this one hangs on it.
 	after left
 	// call: it began as a call does; lent, though its way does not of itself.
-	// Both are set before its first packet goes. tells, while it is not known
-	// whether that helped.
+	// Both are set before its first packet goes. tells, while it did not tell
+	// yet whether that helps.
 	call, lent bool
 	tells      atomic.Bool
 	// sent is when a packet last went, by the clock on the wall. Under
@@ -293,7 +293,7 @@ func (h *Hopper) firstLocked(f *flow, now time.Time) [][]byte {
 	if f.began.Load() == 0 {
 		f.call = first == FirstSTUN
 		f.lent = f.call && h.first != FirstSTUN
-		f.tells.Store(f.lent)
+		f.tells.Store(f.call)
 		f.began.Store(wall)
 		h.limits.began(f, now)
 	}
@@ -394,7 +394,9 @@ func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
 	if f.tells.Load() {
 		if n := h.limits.helps(); n > 0 && f.passed() >= n && f.tells.Swap(false) {
 			h.limits.helped()
-			h.meter.Called(true)
+			if f.lent {
+				h.meter.Called(true)
+			}
 		}
 	}
 	return true

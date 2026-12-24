@@ -79,8 +79,8 @@ func TestLimitsLearn(t *testing.T) {
 }
 
 // Once a port was stopped each begins as a call does, and nothing is counted;
-// it is once one of those is stopped too, and after two as soon none begins so
-// any more.
+// it is once one of those is stopped too, and where that was as soon none
+// begins so any more, unless it may have been chance.
 func TestLimitsTryCallsFirst(t *testing.T) {
 	now := time.Now()
 	type step func(l *Limits)
@@ -105,15 +105,18 @@ func TestLimitsTryCallsFirst(t *testing.T) {
 	}{
 		{"one that did not begin so", []step{plain(45)}, callsGo, 0},
 		{"another, begun before that was known", []step{plain(45), plain(40)}, callsGo, 0},
-		{"one that did, as soon", []step{plain(45), call(50)}, callsGo, 16},
-		{"two that did, as soon", []step{plain(45), call(50), call(40)}, callsUseless, 13},
-		{"two that did, one having let twice as much through between them", []step{plain(45), call(50), helped, call(40)}, callsGo, 13},
-		{"two that did, nothing having been counted any more between them", []step{plain(45), call(50), leave(5 * calmMovesOnce), call(40)}, callsGo, 13},
+		{"one that did, as soon", []step{plain(45), call(50)}, callsUseless, 15},
+		{"one that did, much sooner", []step{plain(45), call(21)}, callsGo, 7},
+		{"two that did, much sooner", []step{plain(45), call(21), call(20)}, callsUseless, 6},
+		{"one that did, as soon, where it had helped", []step{plain(45), helped, call(50)}, callsGo, 16},
+		{"two that did", []step{plain(45), helped, call(50), call(40)}, callsUseless, 13},
+		{"two that did, one having let twice as much through between them", []step{plain(45), helped, call(50), helped, call(40)}, callsGo, 13},
+		{"two that did, nothing having been counted any more between them", []step{plain(45), helped, call(50), leave(5 * calmMovesOnce), call(40)}, callsGo, 13},
 		{"those that did let much more through", []step{plain(20), call(100), call(95), call(150)}, callsGo, 31},
 		{"one that began so of itself", []step{call(50)}, callsUnknown, 16},
-		{"the same, and then one that did not", []step{call(50), plain(45)}, callsGo, 16},
-		{"the same, and one more that did", []step{call(50), plain(45), call(52)}, callsUseless, 15},
-		{"the same, which had let more through", []step{call(120), plain(45), call(52)}, callsGo, 17},
+		{"the same, and then one that did not", []step{call(50), plain(45)}, callsUseless, 15},
+		{"the same, which had let more through", []step{call(120), plain(45)}, callsGo, 40},
+		{"the same, and one more as soon", []step{call(120), plain(45), call(52)}, callsUseless, 15},
 		{"those that did are not answered", []step{plain(45), unanswered}, callsUseless, 15},
 		{"not answered, before one was stopped", []step{unanswered, plain(45)}, callsUseless, 15},
 	} {
@@ -138,8 +141,11 @@ func TestLimitsTryCallsFirst(t *testing.T) {
 	}
 	// A day after they were no help they are tried once more.
 	l = NewLimits(Learned{}, nil, nil)
-	for _, s := range []step{plain(45), call(50), call(40)} {
+	for _, s := range []step{plain(45), call(50)} {
 		s(l)
+	}
+	if l.known != 2 {
+		t.Errorf("two ports stopped as soon, and %d told of it", l.known)
 	}
 	for _, at := range []time.Time{now.Add(learnedFor - time.Minute), now.Add(learnedFor)} {
 		l.stopped(portOf(l, false, 60, at), 60, 0, at)
@@ -252,8 +258,12 @@ func TestLimitsAreKept(t *testing.T) {
 	if err := json.Unmarshal(raw, &back); err != nil {
 		t.Fatal(err)
 	}
-	if again := NewLimits(back, nil, nil); again.calling() != callsGo || again.helps() != 90 || back.Stale(now.Add(learnedFor-time.Minute)) || !back.Stale(now.Add(learnedFor)) {
+	if again := NewLimits(back, nil, nil); again.calling() != callsGo || again.helps() != 90 || again.proved || back.Stale(now.Add(learnedFor-time.Minute)) || !back.Stale(now.Add(learnedFor)) {
 		t.Errorf("kept as %s, and read as %+v", raw, again.Learned())
+	}
+	l.helped()
+	if raw, _ = json.Marshal(l.Learned()); json.Unmarshal(raw, &back) != nil || !NewLimits(back, nil, nil).proved {
+		t.Errorf("that they help is kept as %s", raw)
 	}
 	// What v0.82.0 left, which counted at once: they are tried.
 	var old Learned

@@ -51,12 +51,14 @@ const (
 	movesASecond = 20
 	// learnedFor is how long what was learned stands.
 	learnedFor = 24 * time.Hour
-	// A port that began as a call does and was stopped after fewer than
-	// callsHelp times as many packets as one that did not was stopped as
-	// soon. The first may have been chance: ports begin so still, and are
-	// counted. After callsFail of them none begins so any more, nor where
-	// so many, one after another, were not answered at all, and each time one
-	// that did not begin so was.
+	// Of a port that began as a call does, callsHelp times as many packets as
+	// one that did not let through tell that this helped, and that it was
+	// stopped after fewer, that it did not: none begins so any more. Where
+	// another tells that it helped it takes callsFail of those, and so it does
+	// where one was stopped after fewer than half as many, for that may have
+	// been chance: ports begin so still, and are counted. So many, one after
+	// another, not answered at all, where each time one that did not begin so
+	// was, tell the same.
 	callsHelp = 2
 	callsFail = 2
 )
@@ -70,7 +72,7 @@ const (
 	// callsGo: a port that did not begin so was stopped, and each does now.
 	callsGo
 	// callsUseless: those that did were stopped as soon, or not answered. None
-	// does, for they cost two packets of the few a port lets through.
+	// does, for that costs two packets of the few a port lets through.
 	callsUseless
 )
 
@@ -95,6 +97,7 @@ type Limits struct {
 	known  int       // ports stopped, and counted by, since nothing was counted
 	calm   int       // ports left since the last of them, or since after last grew
 	judged time.Time // when calls was last learned
+	proved bool      // a port that began as a call does told that it helps
 	flows  []*flow
 }
 
@@ -115,10 +118,12 @@ type Learned struct {
 	Stops  []Stop        `json:"stops,omitempty"`
 	Known  int           `json:"known,omitempty"`
 	// Calls is what is known of ports that begin as a call does, since
-	// Judged; and Plain, after how many packets one that did not was stopped.
+	// Judged; Plain, after how many packets one that did not was stopped; and
+	// Proved, that one that did let more through.
 	Calls  int       `json:"calls,omitempty"`
 	Plain  int       `json:"plain,omitempty"`
 	Judged time.Time `json:"judged,omitzero"`
+	Proved bool      `json:"proved,omitempty"`
 }
 
 // Stale reports whether so long has passed since a port was last stopped
@@ -154,7 +159,7 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 		if c := calls(kept.Calls); c == callsGo && kept.Plain > 0 || c == callsUseless {
 			l.calls.Store(int32(c))
 			l.plain.Store(int32(kept.Plain))
-			l.judged = kept.Judged
+			l.judged, l.proved = kept.Judged, kept.Proved
 		}
 	}
 	return l
@@ -165,7 +170,7 @@ func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return Learned{After: int(l.after.Load()), Within: time.Duration(l.within.Load()), Stops: slices.Clone(l.stops), Known: l.known,
-		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged}
+		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged, Proved: l.proved}
 }
 
 // calling is what is known of ports that begin as a call does.
@@ -202,6 +207,11 @@ func (l *Limits) helps() int {
 func (l *Limits) helped() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.calling() == callsGo && !l.proved {
+		l.proved = true
+		l.log.Info("beginning as a call does helps on this network: one of the server's ports let more through", "than", l.plain.Load())
+		l.keepLocked()
+	}
 	l.pardonLocked()
 }
 
@@ -232,7 +242,7 @@ func (l *Limits) unanswered(now time.Time) {
 // l.mu.
 func (l *Limits) judgeLocked(c calls, now time.Time) {
 	l.calls.Store(int32(c))
-	l.judged = now
+	l.judged, l.proved = now, false
 	switch c {
 	case callsGo:
 		l.log.Info("the network stopped one of the server's ports: from now on each begins as a call does, with STUN", "after packets", l.plain.Load())
@@ -381,15 +391,17 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 		l.judgeLocked(callsGo, now)
 	}
 	if l.calling() == callsGo {
-		fails := 0
+		fails, surely := 0, false
 		for _, s := range l.stops {
 			if l.failed(s) {
 				fails++
+				surely = surely || !l.proved && s.Packets >= int(l.plain.Load())/2
 			}
 		}
 		switch {
-		case fails >= callsFail:
+		case surely || fails >= callsFail:
 			l.judgeLocked(callsUseless, now)
+			l.known++ // the one that did not begin so told the same
 		case !f.call:
 			return true // what it says is of those that do not begin so
 		}
