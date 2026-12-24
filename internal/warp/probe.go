@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/flynn/noise"
@@ -79,6 +80,33 @@ type Prober struct {
 	// responder takes one handshake of a time only once, so one that
 	// arrived twice is answered once.
 	Resend time.Duration
+	// Pace, if set, is what probes of one device that go on at once share.
+	Pace *Pace
+}
+
+// Pace has the handshakes of probes of one device go one after another,
+// ProbeInterval apart, whatever goes ahead of each: a responder takes none that is
+// older than the last it took, nor one that follows it at once, and many endpoints
+// may be one.
+type Pace struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// send sends the next handshake, once its time has come.
+func (p *Pace) send(ctx context.Context, send func() error) error {
+	if p == nil {
+		return send()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-time.After(time.Until(p.last.Add(ProbeInterval))):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	p.last = time.Now()
+	return send()
 }
 
 // Probe starts a handshake with the endpoint and returns how long the
@@ -102,34 +130,6 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 		return 0, err
 	}
 
-	// The initiation: type, reserved, our index, the Noise message with
-	// the time as payload, MAC1, and an empty MAC2.
-	msg := make([]byte, 8, wgInitiationSize)
-	msg[0] = wgInitiation
-	if _, err := rand.Read(msg[4:8]); err != nil {
-		return 0, err
-	}
-	index := binary.LittleEndian.Uint32(msg[4:8])
-	now := time.Now()
-	var stamp [12]byte
-	binary.BigEndian.PutUint64(stamp[:], tai64Base+uint64(now.Unix()))
-	binary.BigEndian.PutUint32(stamp[8:], uint32(now.Nanosecond())&^(stampGrain-1))
-	msg, _, _, err = hs.WriteMessage(msg, stamp[:])
-	if err != nil || len(msg) != 8+wgInitiationNoise {
-		return 0, fmt.Errorf("warp: building the handshake: %v", err)
-	}
-	macKey := blake2s.Sum256(append([]byte(wgLabelMAC), p.PeerPublicKey...))
-	mac, err := blake2s.New128(macKey[:])
-	if err != nil {
-		return 0, err
-	}
-	mac.Write(msg)
-	msg = mac.Sum(msg)
-	msg = append(msg, make([]byte, wgMACSize)...)
-	// The reserved bytes go on last: the MAC is over the message as
-	// WireGuard itself knows it.
-	copy(msg[1:4], p.Reserved[:])
-
 	conn, err := sockmark.DialUDP(ctx, endpoint)
 	if err != nil {
 		return 0, err
@@ -143,8 +143,21 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 		}
 		return 0, err
 	}
-	start := time.Now()
-	if _, err := conn.Write(msg); err != nil {
+	var msg []byte
+	var index uint32
+	var start time.Time
+	if err := p.Pace.send(ctx, func() error {
+		// The time in it is that at which it goes.
+		if msg, index, err = p.initiation(hs); err != nil {
+			return err
+		}
+		start = time.Now()
+		_, err := conn.Write(msg)
+		return err
+	}); err != nil {
+		if ctx.Err() != nil {
+			return 0, ErrNoHandshake
+		}
 		return 0, err
 	}
 	resent := p.Resend <= 0
@@ -189,6 +202,38 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 		}
 		return rtt, nil
 	}
+}
+
+// initiation is the first message of the handshake hs: type, reserved, our index,
+// which it returns too, the Noise message with the time as payload, MAC1, and an
+// empty MAC2.
+func (p *Prober) initiation(hs *noise.HandshakeState) ([]byte, uint32, error) {
+	msg := make([]byte, 8, wgInitiationSize)
+	msg[0] = wgInitiation
+	if _, err := rand.Read(msg[4:8]); err != nil {
+		return nil, 0, err
+	}
+	index := binary.LittleEndian.Uint32(msg[4:8])
+	now := time.Now()
+	var stamp [12]byte
+	binary.BigEndian.PutUint64(stamp[:], tai64Base+uint64(now.Unix()))
+	binary.BigEndian.PutUint32(stamp[8:], uint32(now.Nanosecond())&^(stampGrain-1))
+	msg, _, _, err := hs.WriteMessage(msg, stamp[:])
+	if err != nil || len(msg) != 8+wgInitiationNoise {
+		return nil, 0, fmt.Errorf("warp: building the handshake: %v", err)
+	}
+	macKey := blake2s.Sum256(append([]byte(wgLabelMAC), p.PeerPublicKey...))
+	mac, err := blake2s.New128(macKey[:])
+	if err != nil {
+		return nil, 0, err
+	}
+	mac.Write(msg)
+	msg = mac.Sum(msg)
+	msg = append(msg, make([]byte, wgMACSize)...)
+	// The reserved bytes go on last: the MAC is over the message as
+	// WireGuard itself knows it.
+	copy(msg[1:4], p.Reserved[:])
+	return msg, index, nil
 }
 
 // cookieFor reports whether a cookie reply opens with the key the

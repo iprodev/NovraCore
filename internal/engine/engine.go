@@ -918,10 +918,13 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				e.log.Warn("the connection was lost; connecting again", "err", ev.err)
+				others := true
 				if u := s.warp; u != nil {
+					// There are other endpoints for the same chain to go on over.
 					e.warpLost(u.network, u.w.Kind, u.way.Endpoint, time.Since(s.since))
+					others = e.warpTired(u.network, u.w.Kind)
 				}
-				if time.Since(s.since) < shortLived && len(s.held().Chains) > 1 && silenceOf(s.chain) < trialAfter {
+				if others && time.Since(s.since) < shortLived && len(s.held().Chains) > 1 && silenceOf(s.chain) < trialAfter {
 					// As where a censor lets a tunnel come up and
 					// stops it soon after: the others go first. Not where
 					// nothing answered at all: the line may have stalled.
@@ -1237,7 +1240,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		toWARP, notWARP := discover.WARPOf(c)
 		if notWARP == nil {
 			// Through one way to WARP after another (warp.go).
-			ch, steps, did, err = e.connectWARP(ctx, ahead, s, i, c, toWARP, network, anyWay, func() { now.answers(i) })
+			ch, steps, did, err = e.connectWARP(ctx, ahead, s, i, c, toWARP, network, func() { now.answers(i) })
 			took = time.Since(start)
 		}
 		for tries := 1; notWARP != nil; tries++ {
@@ -1261,7 +1264,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			ch, err = nil, nil
 		}
 		if ch != nil {
-			if errors.Is(err, errChoked) && anyWay && notWARP != nil {
+			if errors.Is(err, errChoked) && anyWay {
 				quiet(ch, false)
 				if e.probe(ctx, ch, s.settings.Health.Targets) == nil {
 					did.health, err = healthUnknown, nil

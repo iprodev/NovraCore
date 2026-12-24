@@ -3,7 +3,6 @@
 package engine
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -11,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +18,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
+	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/sockmark"
@@ -195,7 +196,7 @@ func (e *Engine) warpWorked(network string, w discover.WARP, way discover.Way) {
 		delete(k.Stopped, way.Hello.String())
 		k.Ways = slices.DeleteFunc(slices.Clone(k.Ways), func(old json.RawMessage) bool {
 			before, err := w.Read(old)
-			return err != nil || before.Endpoint == way.Endpoint || bytes.Equal(old, raw)
+			return err != nil || before.Endpoint == way.Endpoint
 		})
 		k.Ways = append([]json.RawMessage{raw}, k.Ways...)
 		k.Ways = k.Ways[:min(len(k.Ways), warpKeeps)]
@@ -208,8 +209,8 @@ func (e *Engine) warpStopped(network string, kind places.Kind, hello discover.He
 	e.warpNote(network, kind, func(k *warpKept) { k.Stopped[hello.String()] = time.Now() })
 }
 
-func warpPlace(network string, kind places.Kind, at netip.AddrPort) string {
-	return network + "\x00" + string(kind) + "\x00" + at.String()
+func warpPlace(network string, kind places.Kind, at string) string {
+	return network + "\x00" + string(kind) + "\x00" + at
 }
 
 // warpLost notes that a tunnel of kind to the endpoint at was lost on network,
@@ -218,7 +219,7 @@ func (e *Engine) warpLost(network string, kind places.Kind, at netip.AddrPort, l
 	n := &e.warp
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	key := warpPlace(network, kind, at)
+	key := warpPlace(network, kind, at.String())
 	s := n.soon[key]
 	switch {
 	case time.Now().Before(s.rests):
@@ -243,7 +244,22 @@ func (e *Engine) warpLost(network string, kind places.Kind, at netip.AddrPort, l
 func (e *Engine) warpResting(network string, kind places.Kind, at netip.AddrPort) bool {
 	e.warp.mu.Lock()
 	defer e.warp.mu.Unlock()
-	return time.Now().Before(e.warp.soon[warpPlace(network, kind, at)].rests)
+	return time.Now().Before(e.warp.soon[warpPlace(network, kind, at.String())].rests)
+}
+
+// warpTired reports whether so many endpoints of tunnel kind rest that it may be the
+// tunnel the network does not let last, not they.
+func (e *Engine) warpTired(network string, kind places.Kind) bool {
+	n := &e.warp
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	resting := 0
+	for at, s := range n.soon {
+		if strings.HasPrefix(at, warpPlace(network, kind, "")) && time.Now().Before(s.rests) {
+			resting++
+		}
+	}
+	return resting >= warpSoons
 }
 
 // over is a tunnel of WARP's, for a log.
@@ -316,6 +332,10 @@ func (e *Engine) hunt(ahead context.Context, s *session, i int, c config.Chain, 
 		tried: map[string]bool{}, stopped: map[string]int{}, bad: map[netip.AddrPort]int{}, silent: map[netip.AddrPort]bool{},
 	}
 	h.ways, h.hellos = e.warpKnown(network, w, h.now)
+	if own := w.Way.Endpoint; !s.settings.Discovery.Enabled && !slices.ContainsFunc(h.ways, func(way discover.Way) bool { return way.Endpoint == own }) {
+		// Nothing else is asked: what the chain names is all there is.
+		h.ways = append(h.ways, discover.Way{Endpoint: own, Hello: h.hellos[0]})
+	}
 	return h
 }
 
@@ -335,7 +355,7 @@ func (e *Engine) warpKnown(network string, w discover.WARP, now places.Now) ([]d
 	for _, raw := range kept.Ways {
 		way, err := w.Read(raw)
 		// What the user set holds for what carried before they did, too.
-		if err != nil || mine && !list.Has(way.Endpoint) && way.Endpoint != w.Way.Endpoint || e.warpResting(network, w.Kind, way.Endpoint) ||
+		if err != nil || mine && !list.Has(way.Endpoint) || e.warpResting(network, w.Kind, way.Endpoint) ||
 			!slices.ContainsFunc(hellos, way.Hello.Same) {
 			continue
 		}
@@ -371,15 +391,15 @@ func (h *warpHunt) log(level func(string, ...any), text string, way discover.Way
 
 // asks returns the ways a search asks, in order: those known; one endpoint in each
 // way a flow may begin, as it may be by that alone that a network stops it; and then
-// each there is in each of them.
-func (h *warpHunt) asks() []discover.Way {
+// each there is in each of them. Not the endpoint but, which answers and carries
+// nothing: others are asked for, and it would be the first to answer.
+func (h *warpHunt) asks(but netip.AddrPort) []discover.Way {
 	list, own := h.now.Of(h.w.Kind), h.w.Way.Endpoint
+	leave := func(at netip.AddrPort) bool { return at == but || h.e.warpResting(h.network, h.w.Kind, at) }
 	endpoints := list.Endpoints(max(warpAsks, len(list.Ports)), sockmark.HasIPv6(h.ahead))
-	endpoints = slices.DeleteFunc(endpoints, func(at netip.AddrPort) bool {
-		return at == own || h.e.warpResting(h.network, h.w.Kind, at)
-	})
+	endpoints = slices.DeleteFunc(endpoints, func(at netip.AddrPort) bool { return at == own || leave(at) })
 	switch {
-	case h.e.warpResting(h.network, h.w.Kind, own):
+	case leave(own):
 	case list.Has(own) || h.w.Own:
 		endpoints = append([]netip.AddrPort{own}, endpoints...)
 	default:
@@ -395,7 +415,7 @@ func (h *warpHunt) asks() []discover.Way {
 	}
 	hellos := h.order()
 	for _, way := range h.ways {
-		if h.stopped[way.Hello.String()] == 0 {
+		if h.stopped[way.Hello.String()] == 0 && !leave(way.Endpoint) {
 			add(way)
 		}
 	}
@@ -419,9 +439,9 @@ func (h *warpHunt) order() []discover.Hello {
 	return out
 }
 
-// search begins to ask others: once, and not where that came to nothing here a short
-// while ago.
-func (h *warpHunt) search() {
+// search begins to ask others than the endpoint but (asks): once, and not where that
+// came to nothing here a short while ago.
+func (h *warpHunt) search(but netip.AddrPort) {
 	if h.searched || !h.s.settings.Discovery.Enabled {
 		return
 	}
@@ -439,7 +459,7 @@ func (h *warpHunt) search() {
 	h.e.log.Info("WARP does not answer, or not for long, as it was reached: looking for another way", "chain", h.i, "over", over(h.w.Kind))
 	ctx, cancel := context.WithCancel(h.ahead)
 	h.cancel = cancel
-	h.run(ctx, rec)
+	h.run(ctx, rec, but)
 	if h.w.Kind == places.WireGuard {
 		return
 	}
@@ -454,15 +474,15 @@ func (h *warpHunt) search() {
 		if rec, fresh := h.e.searches.begin(o.key, h.e.searchEvery); fresh {
 			h.e.log.Info("looking at the same time for a way for the chain that comes later", "chain", j, "over", over(w.Kind))
 			o.w, _ = discover.WARPOf(o.chain)
-			o.run(h.ahead, rec)
+			o.run(h.ahead, rec, netip.AddrPort{})
 			h.beside = append(h.beside, rec)
 		}
 	}
 }
 
 // run makes the search rec of h until ctx is done.
-func (h *warpHunt) run(ctx context.Context, rec *searched) {
-	asks := h.asks()
+func (h *warpHunt) run(ctx context.Context, rec *searched, but netip.AddrPort) {
+	asks := h.asks(but)
 	h.s.work.Go(func() {
 		sctx, cancel := context.WithTimeout(ctx, h.e.warpSearchTimeout)
 		defer cancel()
@@ -499,13 +519,18 @@ func (h *warpHunt) run(ctx context.Context, rec *searched) {
 	})
 }
 
-// rank sorts ways that answered, the best first: those that carried here before,
-// then by how they begin, then the soonest.
+// rank sorts ways that answered, the best first: those that carried here before, then
+// by how they begin, then the soonest; the one to an endpoint that is among none of
+// the places WARP is looked for in last.
 func (h *warpHunt) rank(ways []discover.Way) {
+	list := h.now.Of(h.w.Kind)
 	place := func(way discover.Way) (int, int) {
 		known := slices.IndexFunc(h.ways, func(k discover.Way) bool { return k.Endpoint == way.Endpoint && k.Same(way.Hello) })
 		if known < 0 {
 			known = len(h.ways)
+			if !list.Has(way.Endpoint) {
+				known++
+			}
 		}
 		return known, slices.IndexFunc(h.hellos, way.Hello.Same)
 	}
@@ -535,9 +560,17 @@ func (h *warpHunt) backToMASQUE(ctx context.Context) {
 	}
 }
 
-// look waits up to most for the search under way to end, and takes what it found.
-// Without an end to it, most being 0, it waits no longer than warpAlone once one
-// made for another chain found something.
+// enough reports whether the search under way is not to be waited for any longer: it
+// has found nothing for a while, and one that is made for another chain has.
+func (h *warpHunt) enough() bool {
+	return h.rec != nil && time.Since(h.rec.at) >= warpAlone && slices.ContainsFunc(h.beside, func(o *searched) bool {
+		_, ways := h.e.searches.over(o)
+		return ways > 0
+	})
+}
+
+// look waits up to most, or with no end where that is 0, for the search under way to
+// end, and takes what it found; and calls it off once it is enough.
 func (h *warpHunt) look(ctx context.Context, most time.Duration) {
 	if h.rec == nil {
 		return
@@ -553,11 +586,14 @@ func (h *warpHunt) look(ctx context.Context, most time.Duration) {
 			found := h.e.searches.take(h.rec)
 			h.rec = nil
 			h.ways = append(slices.Clone(found), h.ways...)
+			if len(found) > 0 {
+				h.tell()
+			}
 			return
 		}
 		select {
 		case <-tick.C:
-			if most == 0 && time.Since(h.rec.at) >= warpAlone && slices.ContainsFunc(h.beside, func(o *searched) bool { _, ways := h.e.searches.over(o); return ways > 0 }) {
+			if h.enough() {
 				h.e.log.Info("nothing answers so far, and WARP does in the way that comes next: that is taken", "chain", h.i, "over", over(h.w.Kind))
 				h.stop()
 				return
@@ -622,7 +658,7 @@ func (h *warpHunt) next(ctx context.Context) (discover.Way, bool) {
 	}
 	way, ok := pick()
 	if !ok {
-		h.search()
+		h.search(netip.AddrPort{})
 		h.look(ctx, 0)
 		way, ok = pick()
 	}
@@ -641,6 +677,10 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 	c, err := h.w.With(h.chain, way)
 	if err != nil {
 		return nil, phase.New(), err
+	}
+	if h.w.Kind == places.WireGuard && h.s.settings.Discovery.Enabled {
+		// Where no handshake comes, the search brings the device to WireGuard.
+		c = discover.WithoutDevice(c)
 	}
 	ctx, cancel := context.WithTimeout(ctx, buildTimeout)
 	defer cancel()
@@ -688,13 +728,13 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 			continue
 		}
 		if took >= warpHead {
-			h.search()
+			h.search(netip.AddrPort{})
 		}
 		if h.rec == nil {
 			if took >= warpPatience {
 				return giveUp(errSilent)
 			}
-		} else if over, ways := h.e.searches.over(h.rec); over && (ways > 0 || took >= warpPatience) {
+		} else if over, ways := h.e.searches.over(h.rec); over && (ways > 0 || took >= warpPatience) || h.enough() {
 			return giveUp(errSilent)
 		}
 	}
@@ -707,14 +747,12 @@ func (h *warpHunt) fared(way discover.Way, steps *phase.Phases, err error, attrs
 	case err == nil:
 		h.e.searches.forget(h.key)
 		h.e.warpWorked(h.network, h.w, way)
+		h.tell()
 		h.log(h.e.log.Info, "WARP is reached", way, append([]any{"steps", steps.String()}, attrs...)...)
 		return
 	case errors.Is(err, errChoked), h.w.Kind == places.HTTP2 && why(err) == "reset" && !steps.Done(phase.Answer):
 		// Stopped after its first packets; or as it began, by the name.
 		h.stopped[hello]++
-		if h.stopped[hello] == h.stops() {
-			h.e.warpStopped(h.network, h.w.Kind, way.Hello)
-		}
 		h.log(h.e.log.Info, "the network stopped a way to WARP", way, append([]any{"steps", steps.String()}, attrs...)...)
 	case errors.Is(err, errSilent):
 		h.log(h.e.log.Debug, "a way to WARP did not answer", way)
@@ -726,12 +764,20 @@ func (h *warpHunt) fared(way discover.Way, steps *phase.Phases, err error, attrs
 	h.bad[way.Endpoint]++
 }
 
+// tell keeps for the network in which ways flows were stopped there: once something
+// answered on it, as a line that stalls stops them all.
+func (h *warpHunt) tell() {
+	for _, hello := range h.hellos {
+		if h.stopped[hello.String()] >= h.stops() {
+			h.e.warpStopped(h.network, h.w.Kind, hello)
+		}
+	}
+}
+
 // connectWARP builds chain i of s, c as it is to be built, which reaches WARP
 // straight over the network, through one way after another, until one carries more
-// than its first packets; anyWay, any that connects. up is called each time one
-// connected. Where every one that did was stopped after its first packets, the last
-// is returned with errChoked, to be seen whether it answers again.
-func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c config.Chain, w discover.WARP, network string, anyWay bool, up func()) (*chain.Chain, *phase.Phases, proof, error) {
+// than its first packets. up is called each time one connected.
+func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c config.Chain, w discover.WARP, network string, up func()) (*chain.Chain, *phase.Phases, proof, error) {
 	h := e.hunt(ahead, s, i, c, w, network)
 	defer h.stop()
 	// A search made ahead of the chain's turn has asked those that are known, too.
@@ -742,7 +788,7 @@ func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c co
 		}
 	}
 	steps, tries := phase.New(), 0
-	var last error = noWARP{w.Kind}
+	last := error(noWARP{w.Kind})
 	for range warpBuilds {
 		way, ok := h.next(ctx)
 		if !ok {
@@ -757,9 +803,14 @@ func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c co
 			}
 			h.fared(way, steps, err)
 			if steps.Done(phase.Device) {
-				// It is the device that was turned down, and the API that would
-				// not help: the same everywhere.
-				return nil, steps, proof{}, err
+				if !errors.Is(err, masque.ErrUntrusted) {
+					// It is the device that was turned down, and the API that
+					// did not help: the same everywhere.
+					return nil, steps, proof{}, err
+				}
+				// The API could not be asked whether a key is one of WARP's: it
+				// is not asked again of the next.
+				h.chain = discover.WithoutDevice(h.chain)
 			}
 			if !errors.Is(err, errSilent) {
 				last = err
@@ -767,18 +818,12 @@ func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c co
 			continue
 		}
 		up()
-		did, err := e.probeAndProve(ctx, ch, s.settings.Health.Targets, h.search)
+		did, err := e.probeAndProve(ctx, ch, s.settings.Health.Targets, func() { h.search(way.Endpoint) })
 		if ctx.Err() != nil {
 			ch.Close()
 			return nil, steps, did, ctx.Err()
 		}
 		h.fared(way, steps, err, did.attrs()...)
-		if errors.Is(err, errChoked) && anyWay {
-			quiet(ch, false)
-			if e.probe(ctx, ch, s.settings.Health.Targets) == nil {
-				did.health, err = healthUnknown, nil
-			}
-		}
 		if err == nil {
 			taken()
 			e.mu.Lock()
@@ -789,12 +834,16 @@ func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c co
 			e.mu.Unlock()
 			return ch, steps, did, nil
 		}
-		if last = err; errors.Is(err, errChoked) {
+		ch.Close()
+		last = err
+		if errors.Is(err, errChoked) {
+			// The tunnel is no good any more: unlike a way of a server's, it is
+			// not taken all the same, to be made again each time.
+			last = fmt.Errorf("the network stopped every way to WARP over %s after its first packets", over(w.Kind))
 			if tries++; tries == warpTries {
-				return ch, steps, did, err
+				break
 			}
 		}
-		ch.Close()
 	}
 	return nil, steps, proof{}, last
 }

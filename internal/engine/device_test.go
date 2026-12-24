@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -14,14 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iprodev/novracore/internal/carrier"
-	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/provision"
-	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/testpeer"
-	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // A WARP profile with MASQUE first where nothing answers, over MASQUE or
@@ -64,6 +60,10 @@ func TestTheDeviceIsPutBackOnMASQUE(t *testing.T) {
 			go io.Copy(io.Discard, c)
 		}
 	}()
+	lists := places.Lists{
+		HTTP3: at(silent.LocalAddr().(*net.UDPAddr).AddrPort()), HTTP2: at(netip.MustParseAddrPort(mute.Addr().String())),
+		WireGuard: at(netip.MustParseAddrPort(api.WireGuard.Endpoint)),
+	}
 	var kinds []string
 	for i, c := range p.Chains {
 		kinds = append(kinds, c.Exit.Type)
@@ -71,9 +71,9 @@ func TestTheDeviceIsPutBackOnMASQUE(t *testing.T) {
 		json.Unmarshal(c.Exit.Options, &o)
 		switch c.Exit.Type {
 		case exit.WarpMASQUEName:
-			o["endpoint"] = silent.LocalAddr().String()
+			o["endpoint"] = lists.HTTP3.Addresses[0]
 		case exit.WarpMASQUEH2Name:
-			o["endpoint"] = mute.Addr().String()
+			o["endpoint"] = lists.HTTP2.Addresses[0]
 		default:
 			continue
 		}
@@ -83,33 +83,8 @@ func TestTheDeviceIsPutBackOnMASQUE(t *testing.T) {
 		t.Fatalf("the chains are %v", kinds)
 	}
 
-	reg := transport.NewRegistry()
-	for _, spec := range []transport.Spec{carrier.DirectSpec, exit.WarpWGSpec, exit.WarpMASQUESpec, exit.WarpMASQUEH2Spec} {
-		if err := reg.Register(spec); err != nil {
-			t.Fatal(err)
-		}
-	}
-	st, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logged lockedBuffer
-	e := New(Config{
-		Registry: reg, Memory: st, Network: func() string { return "net-1" },
-		Logger: slog.New(slog.NewTextHandler(&logged, nil)),
-	})
-	e.masqueCandidates = func(bool) []netip.AddrPort { return nil }
-	e.wireGuardCandidates = func() []netip.AddrPort { return nil }
-	e.masqueSearchTimeout = 3 * time.Second
-	e.wireGuardSearchTimeout = 3 * time.Second
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { e.Run(runCtx); close(done) }()
-	defer func() { cancel(); <-done }()
-
-	settings := config.DefaultSettings()
-	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Health.Targets = []string{"10.9.0.1:80"}
+	bench := newWARPBench(t, lists)
+	e, settings, logged := bench.e, bench.settings, bench.logged
 	began := time.Now()
 	if err := e.Connect(ctx, p, settings, ConnectOptions{KeepTrying: true}); err != nil {
 		t.Fatal(err)
@@ -128,18 +103,19 @@ func TestTheDeviceIsPutBackOnMASQUE(t *testing.T) {
 	text := logged.String()
 	t.Logf("two rounds in %v", time.Since(began).Round(time.Millisecond))
 	for _, said := range []string{
-		`msg="looking at the same time for a way for the chain over MASQUE that comes later" chain=1 over=HTTP/2`,
+		`msg="looking at the same time for a way for the chain that comes later" chain=1 over="MASQUE over HTTP/2"`,
 		`msg="the device was on MASQUE and was brought back to WireGuard"`,
 		`msg="the device was put back on MASQUE"`,
-		`msg="no way to WARP over MASQUE was found here a short while ago: not looking again yet" chain=0`,
-		`msg="no WARP endpoint answered the handshake here a short while ago: not looking again yet" chain=2`,
+		`msg="no way to WARP that carries was found here a short while ago: not looking again yet" chain=0`,
+		`msg="no way to WARP that carries was found here a short while ago: not looking again yet" chain=1`,
+		`msg="no way to WARP that carries was found here a short while ago: not looking again yet" chain=2`,
 	} {
 		if !strings.Contains(text, said) {
 			t.Errorf("the log does not say %s:\n%s", said, text)
 		}
 	}
-	if n := strings.Count(text, "looking for a way that does"); n != 1 {
-		t.Errorf("searched for MASQUE over HTTP/3 %d times:\n%s", n, text)
+	if n := strings.Count(text, "looking for another way"); n != 2 {
+		t.Errorf("searched, but for the chain ahead of its turn, %d times:\n%s", n, text)
 	}
 	if n := strings.Count(text, "looking at the same time"); n != 1 {
 		t.Errorf("searched ahead %d times:\n%s", n, text)
@@ -178,30 +154,11 @@ func TestAKeyTheAPINamesIsKept(t *testing.T) {
 		delete(o, "pins")
 		p.Chains[i].Exit.Options, _ = json.Marshal(o)
 	}
-	reg := transport.NewRegistry()
-	for _, spec := range []transport.Spec{carrier.DirectSpec, exit.WarpWGSpec, exit.WarpMASQUESpec, exit.WarpMASQUEH2Spec} {
-		if err := reg.Register(spec); err != nil {
-			t.Fatal(err)
-		}
-	}
-	st, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logged lockedBuffer
-	e := New(Config{
-		Registry: reg, Memory: st, Network: func() string { return "net-1" },
-		Logger: slog.New(slog.NewTextHandler(&logged, nil)),
+	bench := newWARPBench(t, places.Lists{
+		HTTP3: at(netip.MustParseAddrPort(api.MASQUE.Endpoint)), HTTP2: at(netip.MustParseAddrPort(api.MASQUE.EndpointH2)),
+		WireGuard: at(netip.MustParseAddrPort(api.WireGuard.Endpoint)),
 	})
-	e.masqueCandidates = func(bool) []netip.AddrPort { return nil }
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { e.Run(runCtx); close(done) }()
-	defer func() { cancel(); <-done }()
-
-	settings := config.DefaultSettings()
-	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Health.Targets = []string{"10.9.0.1:80"}
+	e, st, settings, logged := bench.e, bench.st, bench.settings, bench.logged
 	before := len(api.Requests())
 	for attempt := 1; attempt <= 2; attempt++ {
 		if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {

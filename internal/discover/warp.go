@@ -157,6 +157,7 @@ func WARPOf(c config.Chain) (WARP, error) {
 	for i := 0; i < len(o.Reserved) && i < 3; i++ {
 		w.prober.Reserved[i] = byte(o.Reserved[i])
 	}
+	w.prober.Pace = new(warp.Pace)
 	return w, nil
 }
 
@@ -245,6 +246,20 @@ func (w WARP) With(c config.Chain, way Way) (config.Chain, error) {
 	}
 	c.Exit = config.Stage{Type: c.Exit.Type, Options: raw}
 	return c, nil
+}
+
+// WithoutDevice returns c without the name of its device: its exit then does not ask
+// the API itself to bring the device to its tunnel (ToWireGuard).
+func WithoutDevice(c config.Chain) config.Chain {
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(orEmpty(c.Exit.Options), &fields); err != nil {
+		return c
+	}
+	delete(fields, "device")
+	if raw, err := json.Marshal(fields); err == nil {
+		c.Exit = config.Stage{Type: c.Exit.Type, Options: raw}
+	}
+	return c
 }
 
 // tinyPieces cuts a ClientHello into pieces of 1 to 4 bytes, 5 to 15 ms
