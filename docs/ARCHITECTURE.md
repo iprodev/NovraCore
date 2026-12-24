@@ -1391,6 +1391,25 @@ bytes:
   shows that name alone. Where nothing is stopped the server's own name is all
   that is seen (66 first connections of each version on the line that loses, 26
   on the other).
+
+  The same over XHTTP through a CDN alone, over HTTP/2 and, in the last two rows,
+  over HTTP/3 (v0.83.0 twice each, v0.84.0 four times, eight each where nothing
+  is stopped):
+
+  | the filter | v0.83.0 | v0.84.0 |
+  |---|---|---|
+  | carries 40 packets of what shows the server's name | 0 %, no page, 47 s | 100 %, 1.6 s, 5.0 s |
+  | the same, 6 or 12 packets | not connected in 90 s | 100 %, 1.7 s, 4.9 s |
+  | the same, 40, and lets the second name of the list through alone | 0 %, no page, 81 s | 100 %, 1.7 s, 9.5 s |
+  | resets what shows the server's name | not connected in 90 s | 100 %, 1.7 s, 2.1 s |
+  | the same, the CDN two routers away | not connected in 90 s | 100 %, 1.7 s, 2.2 s |
+  | none | 100 %, 1.7 s, 1.5 s | 100 %, 1.7 s, 1.5 s |
+  | carries 16 packets of a flow over UDP that does not begin as a call | not connected in 90 s | 100 %, 1.8 s, 1.2 s |
+  | none, over HTTP/3 | 100 %, 1.8 s, 1.2 s | 100 %, 1.8 s, 1.2 s |
+
+  With Cloudflare itself, from GitHub's machines, a server's XHTTP way carried
+  5 MB down and 1 MB up behind a decoy, with an urgent byte, and over HTTP/3 with
+  STUN ahead of it.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for
