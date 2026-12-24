@@ -33,6 +33,7 @@ type Exits struct {
 	broken  map[string]bool
 	silent  map[string]bool
 	slow    map[string]time.Duration
+	stuck   map[string]chan struct{}
 	built   []string
 	open    int
 	dials   int
@@ -46,7 +47,7 @@ type Exits struct {
 
 // NewExits returns a set of exits that all work.
 func NewExits() *Exits {
-	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, slow: map[string]time.Duration{}, holding: map[string]int{}}
+	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, slow: map[string]time.Duration{}, stuck: map[string]chan struct{}{}, holding: map[string]int{}}
 }
 
 // Clashes returns the names two open exits held at the same time, once
@@ -89,6 +90,20 @@ func (x *Exits) Slow(name string, d time.Duration) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.slow[name] = d
+}
+
+// Stick has the exit of a name be closed only once that ends, or ends it: what
+// closes one waits.
+func (x *Exits) Stick(name string, on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if over := x.stuck[name]; over != nil {
+		close(over)
+	}
+	delete(x.stuck, name)
+	if on {
+		x.stuck[name] = make(chan struct{})
+	}
 }
 
 // Builds returns the names of the exits built since it was last asked, in
@@ -222,6 +237,11 @@ func (f *fakeExit) Capabilities() transport.Capability {
 func (f *fakeExit) Close() error {
 	f.once.Do(func() {
 		f.exits.mu.Lock()
+		if over := f.exits.stuck[f.name]; over != nil {
+			f.exits.mu.Unlock()
+			<-over
+			f.exits.mu.Lock()
+		}
 		f.exits.open--
 		for _, name := range f.holds {
 			f.exits.holding[name]--

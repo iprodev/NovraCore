@@ -311,6 +311,8 @@ type Engine struct {
 	// and what one holds must not be held by two (chain.Race).
 	raceMu sync.Mutex
 	raced  chan struct{}
+	// closing are the chains being closed beside what goes on (shut).
+	closing sync.WaitGroup
 
 	// searches keeps when chains were last searched resolvers for, and
 	// scan the search asked for through Scan.
@@ -662,17 +664,19 @@ func (e *Engine) Run(ctx context.Context) {
 		s.cancel()
 		old := e.out.set(nil)
 		go func() {
-			s.work.Wait()
-			e.tellTheRest()
-			// Nothing is left for a chain to come: the session ends
-			// here, told to the server over the way still up.
-			s.keep.Load().Close()
-			if old != nil {
-				old.Close()
-			}
-			if s.chain != nil && s.chain != old {
-				s.chain.Close()
-			}
+			e.allWithin(func() {
+				s.work.Wait()
+				e.tellTheRest()
+				// Nothing is left for a chain to come: the session ends
+				// here, told to the server over the way still up.
+				s.keep.Load().Close()
+				if old != nil {
+					old.Close()
+				}
+				if s.chain != nil && s.chain != old {
+					s.chain.Close()
+				}
+			})
 			select {
 			case e.events <- event{gen: s.gen, kind: then}:
 			case <-ctx.Done():
@@ -690,11 +694,17 @@ func (e *Engine) Run(ctx context.Context) {
 			if s != nil {
 				e.fateOfChosen(s)
 				s.cancel()
-				s.work.Wait()
-				if old := e.out.set(nil); old != nil {
+			}
+			old := e.out.set(nil)
+			e.allWithin(func() {
+				if s != nil {
+					s.work.Wait()
+				}
+				if old != nil {
 					old.Close()
 				}
-			}
+				e.closing.Wait()
+			})
 			e.mu.Lock()
 			e.status = Status{State: StateIdle, StateName: StateIdle.String(), Since: time.Now()}
 			e.mu.Unlock()
@@ -800,7 +810,7 @@ func (e *Engine) Run(ctx context.Context) {
 			case c.swap != nil:
 				sw := c.swap
 				if state != StateConnected || s == nil || s.chain == nil || s.gen != sw.gen || s.index != sw.index {
-					sw.chain.Close()
+					e.shut(sw.chain)
 					c.reply <- ErrChanged
 					continue
 				}
@@ -813,9 +823,7 @@ func (e *Engine) Run(ctx context.Context) {
 				if e.out.overDNS() {
 					s.pokeBest()
 				}
-				if old != nil {
-					old.Close()
-				}
+				e.shut(old)
 				e.keepPins(s.held().ID, sw.chain)
 				// The new chain is watched from now; what the watch of
 				// the old one may have said is of the old one.
@@ -857,15 +865,13 @@ func (e *Engine) Run(ctx context.Context) {
 
 		case ev := <-e.events:
 			if ev.gen != gen {
-				if ev.chain != nil {
-					ev.chain.Close()
-				}
+				e.shut(ev.chain)
 				continue
 			}
 			switch ev.kind {
 			case EventValidated:
 				if state != StateConnecting && state != StateReconnecting {
-					ev.chain.Close()
+					e.shut(ev.chain)
 					continue
 				}
 				s.chain, s.index, s.since, s.network = ev.chain, ev.index, time.Now(), ev.net
@@ -877,9 +883,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s.warps = nil
 				e.mu.Unlock()
 				s.kindFrom = time.Time{}
-				if old := e.out.set(ev.chain); old != nil {
-					old.Close()
-				}
+				e.shut(e.out.set(ev.chain))
 				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.held().Chains) && s.held().Chains[ev.index].OverDNS())
 				if e.out.overDNS() {
 					s.pokeBest()
@@ -1119,6 +1123,58 @@ func (e *Engine) serveSOCKS5(s *session) error {
 	return nil
 }
 
+// What is waited for as it ends: closeMost, a chain that holds what only one
+// may (chain.Alone), before another with it is built; raceMost, the attempts of
+// the race before; and downMost, everything a connection had, once it is to be
+// taken down. What takes longer ends by itself: nobody is to wait for it who
+// connects, or disconnects.
+const (
+	closeMost = time.Second
+	raceMost  = time.Second
+	downMost  = 2500 * time.Millisecond
+)
+
+// shut closes ch, beside what is done next, which it is waited for only where
+// ch holds what the next may need, and for no longer than closeMost.
+func (e *Engine) shut(ch *chain.Chain) {
+	if ch == nil {
+		return
+	}
+	done := make(chan struct{})
+	e.closing.Go(func() {
+		ch.Close()
+		close(done)
+	})
+	if ch.Alone() {
+		within(done, closeMost)
+	}
+}
+
+// within waits for done, d at the most, and reports whether it was.
+func within(done <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// allWithin runs down, which waits for all there is to end, and returns once it
+// is over, or after downMost.
+func (e *Engine) allWithin(down func()) {
+	done := make(chan struct{})
+	go func() {
+		down()
+		close(done)
+	}()
+	if !within(done, downMost) {
+		e.log.Warn("not all that the connection had has ended yet; it is waited for no longer", "after", downMost.String())
+	}
+}
+
 // connectorFor starts the goroutine that connects the session's profile.
 // What is in stale is closed first: the chain that was lost.
 func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Duration, stale ...*chain.Chain) {
@@ -1131,9 +1187,7 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 	go func() {
 		defer s.work.Done()
 		for _, c := range stale {
-			if c != nil {
-				c.Close()
-			}
+			e.shut(c)
 		}
 		ev := e.connect(ctx, s, keepTrying, giveUpAfter)
 		if ev.kind == EventStopped {
@@ -1143,9 +1197,7 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 		select {
 		case e.events <- ev:
 		case <-ctx.Done():
-			if ev.chain != nil {
-				ev.chain.Close()
-			}
+			e.shut(ev.chain)
 		}
 	}()
 }
@@ -1186,7 +1238,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	stopped := func() event {
 		_, silent := now.end(-1)
 		for _, w := range silent {
-			w.ch.Close()
+			e.shut(w.ch)
 		}
 		e.noteRace(network, s.held().Chains, -1, failedNow.take(), time.Now())
 		e.saveTries()
@@ -1246,7 +1298,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
 				break
 			}
-			ch.Close()
+			e.shut(ch)
 			ch, err = nil, nil
 		}
 		if ch != nil {
@@ -1258,7 +1310,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			if err != nil && !errors.Is(err, errChoked) {
 				took = time.Since(start)
-				ch.Close()
+				e.shut(ch)
 				ch = nil
 			}
 		}
@@ -1508,8 +1560,22 @@ func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]st
 	}
 
 	if before != nil {
+		late := time.NewTimer(raceMost)
+		defer late.Stop()
 		select {
 		case <-before:
+		case <-late.C:
+			// What it holds may be what one chain has at a time: such a
+			// chain waits on, or until there is no other left to try.
+			e.log.Info("an attempt of the last round has not ended yet; it is waited for no longer")
+			ready = but(ready, func(i int) bool {
+				select {
+				case <-before:
+					return true
+				default:
+					return i >= len(holds) || len(holds[i]) == 0
+				}
+			})
 		case <-ctx.Done():
 			after(closed)
 			return chain.Result{Index: -1}, false
@@ -1518,12 +1584,15 @@ func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]st
 	r := chain.Race(ctx, tries, holds, ready, e.raceAfter, try)
 	after(r.Done)
 	if ctx.Err() != nil {
-		if r.Chain != nil {
-			r.Chain.Close()
-		}
+		e.shut(r.Chain)
 		return chain.Result{Index: -1}, false
 	}
 	return r, true
+}
+
+// but is ready, nil for any, where and says so too.
+func but(ready, and func(int) bool) func(int) bool {
+	return func(i int) bool { return and(i) && (ready == nil || ready(i)) }
 }
 
 // closed is a channel that is closed.

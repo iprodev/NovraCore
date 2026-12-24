@@ -52,9 +52,12 @@ func (k *Keeper) Close() error {
 	all := k.held
 	k.held = map[string]io.Closer{}
 	k.mu.Unlock()
+	// Side by side: a session says goodbye as it ends.
+	var closing sync.WaitGroup
 	for _, v := range all {
-		v.Close()
+		closing.Go(func() { v.Close() })
 	}
+	closing.Wait()
 	return nil
 }
 

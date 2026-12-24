@@ -21,6 +21,7 @@ import (
 	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/turnc"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // WebRTCName is the name of the session over WebRTC in profiles.
@@ -217,7 +218,7 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 		}
 		// The socket has the one peer; DTLS needs an address for it.
 		peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
-		st, err := rtc.Dial(ctx, peerFixed{pc, peer}, peer, s.peer)
+		st, err := rtc.Dial(ctx, peerFixed{wire.Datagrams(ctx, pc), peer}, peer, s.peer)
 		if err != nil {
 			if errors.Is(err, rtc.ErrNotTheServer) {
 				return nil, fmt.Errorf("session webrtc: %w", err)
@@ -315,7 +316,7 @@ func (s *WebRTC) allocate(ctx context.Context, ru relayURL, creds turnc.Credenti
 			return nil, err
 		}
 		at := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(ru.addr.Port())}
-		car = turnc.OverUDP(peerFixed{pc, at}, at)
+		car = turnc.OverUDP(peerFixed{wire.Datagrams(ctx, pc), at}, at)
 	} else {
 		sd, ok := s.below.(transport.StreamDialer)
 		if !ok {

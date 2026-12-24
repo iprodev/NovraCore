@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -632,6 +633,78 @@ func TestH2SendDoesNotWait(t *testing.T) {
 	}
 	if tunnel.Err() != nil {
 		t.Errorf("the tunnel was lost: %v", tunnel.Err())
+	}
+}
+
+// takesNoMore is a connection that, once told to, takes nothing more: a write
+// waits until it is closed.
+type takesNoMore struct {
+	net.Conn
+	stuck  atomic.Bool
+	waits  atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *takesNoMore) Write(p []byte) (int, error) {
+	if c.stuck.Load() {
+		c.waits.Store(true)
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *takesNoMore) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// A tunnel whose connection takes nothing more is closed all the same, though a
+// write is stuck on it and what came was not all read.
+func TestH2ClosedWhileAWriteIsStuck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	e := startEndpointH2(t, nil)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &takesNoMore{Conn: stream, closed: make(chan struct{})}
+	tunnel, err := OpenH2(ctx, conn, Config{Key: key, Pins: []Pin{e.pin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the endpoint sends back is not received: more than the tunnel's
+	// queue of it stays unread.
+	packet := packetOf(MTU, 1)
+	for range 3 * h2Queue {
+		tunnel.Send(packet)
+		time.Sleep(50 * time.Microsecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	conn.stuck.Store(true)
+	for end := time.Now().Add(10 * time.Second); !conn.waits.Load(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no write was stuck")
+		}
+		tunnel.Send(packet)
+	}
+	began := time.Now()
+	closed := make(chan struct{})
+	go func() { tunnel.Close(); close(closed) }()
+	select {
+	case <-closed:
+		if took := time.Since(began); took > time.Second {
+			t.Errorf("closed in %v", took)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("not closed within 5 s")
+		conn.Close()
 	}
 }
 

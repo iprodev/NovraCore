@@ -140,14 +140,72 @@ func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transpo
 	t.done = make(chan struct{})
 }
 
-// connect makes a way's connection to the server, its packets counted.
+// How long is waited for what cannot be told to end at once: for a dial once
+// its time is over; and for a connection to be closed as its kind is, a word to
+// the far end among it. A write that a connection takes no more of holds both
+// up, and would for ever: the sockets are closed under them then.
+const (
+	dialEnds   = 300 * time.Millisecond
+	politeMost = 200 * time.Millisecond
+)
+
+// connect makes a way's connection to the server, its packets counted. It
+// returns soon after ctx is done, whatever the dial waits for, and what it
+// returns is closed without waiting for what is under way on it.
 func (t *tunnel) connect(ctx context.Context) (*leg, error) {
-	m := &wire.Meter{}
-	l, err := t.dial(wire.With(ctx, m))
-	if l != nil {
-		l.meter = m
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+		defer cancel()
 	}
-	return l, err
+	m := &wire.Meter{}
+	type dialled struct {
+		l   *leg
+		err error
+	}
+	done := make(chan dialled, 1)
+	go func() {
+		l, err := t.dial(wire.With(ctx, m))
+		if l != nil {
+			l.meter, l.close = m, soonClosed(l.close, m)
+		}
+		done <- dialled{l, err}
+	}()
+	select {
+	case d := <-done:
+		return d.l, d.err
+	case <-ctx.Done():
+	}
+	select {
+	case d := <-done:
+		return d.l, d.err
+	case <-time.After(dialEnds):
+	}
+	m.Cut()
+	go func() {
+		if d := <-done; d.l != nil {
+			d.l.close()
+		}
+	}()
+	return nil, ctx.Err()
+}
+
+// soonClosed closes a connection with polite, as its kind is closed, and then
+// what it runs over, m's sockets: those too where polite takes longer than
+// politeMost, which it is not waited for beyond. It is done once.
+func soonClosed(polite func(), m *wire.Meter) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			closed := make(chan struct{})
+			go func() { polite(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(politeMost):
+			}
+			m.Cut()
+		})
+	}
 }
 
 // optionsOf are the options of the lane's own way in cs, over l. The stage's
@@ -281,10 +339,13 @@ func (t *tunnel) Close() error {
 		ln.cs, ln.own, ln.sh = nil, nil, nil
 	}
 	t.mu.Unlock()
+	// Side by side: each says goodbye on its own way.
+	var going sync.WaitGroup
 	for _, h := range all {
 		t.tellLeft(h.cs, h.own, h.addr, h.lane)
-		t.letGo(h.cs, h.own, h.sh)
+		going.Go(func() { t.letGo(h.cs, h.own, h.sh) })
 	}
+	going.Wait()
 	return nil
 }
 
@@ -356,17 +417,45 @@ func (t *tunnel) OpenStream(ctx context.Context) (net.Conn, error) {
 			}
 			return nil, errNoWay
 		}
-		stream, err := cs.mux.OpenStream()
+		stream, err := cs.openStream(ctx)
 		if err == nil {
 			if cs.d != nil {
 				return cs.d.watch(stream), nil
 			}
 			return stream, nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		t.discard(ln, cs)
 		if attempt == 1 {
 			return nil, fmt.Errorf("session: open stream: %w", err)
 		}
+	}
+}
+
+// openStream opens a stream of cs, for as long as ctx lasts: its first frame
+// may wait behind what the far end has not read yet.
+func (cs *clientSession) openStream(ctx context.Context) (*smux.Stream, error) {
+	type result struct {
+		stream *smux.Stream
+		err    error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		stream, err := cs.mux.OpenStream()
+		opened <- result{stream, err}
+	}()
+	select {
+	case r := <-opened:
+		return r.stream, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-opened; r.stream != nil {
+				r.stream.Close()
+			}
+		}()
+		return nil, ctx.Err()
 	}
 }
 
@@ -459,7 +548,7 @@ func (t *tunnel) session(ctx context.Context, ln *lane) (*clientSession, error) 
 		if deadSh != nil {
 			release(deadSh)
 		}
-		dead.close()
+		go dead.close() // the new one does not wait for it
 	}
 	l, err := t.connect(ctx)
 	if err != nil {
@@ -1479,5 +1568,5 @@ func (t *tunnel) discard(ln *lane, cs *clientSession) {
 	if sh != nil {
 		release(sh)
 	}
-	cs.close()
+	go cs.close() // the next does not wait for it
 }

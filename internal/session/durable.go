@@ -384,6 +384,7 @@ type way struct {
 	wake   chan struct{}
 	done   chan struct{}
 	read   chan struct{} // closed when its reader stops
+	closed chan struct{} // once rw is (end)
 	once   sync.Once
 	onLost func(error)
 	// told: its stage said that it held (transport.WayNews.Told).
@@ -529,16 +530,57 @@ func (w *way) kick() {
 	}
 }
 
+// end ends w, and has what it runs over closed beside: that may take a while
+// where a write is stuck on it, which nobody is to wait for.
 func (w *way) end() {
 	w.once.Do(func() {
 		close(w.done)
-		w.rw.Close()
+		go func() {
+			w.rw.Close()
+			close(w.closed)
+		}()
 	})
 }
 
 // byeWait is how long an ending durable connection waits for its CLOSE to
-// be sent and its ways closed by the far end.
-const byeWait = 2 * time.Second
+// be sent and its ways closed by the far end; and byeSoon, how long for one of
+// them that does not take the CLOSE by then, or anything at all: it takes no
+// more. endWait is how long its ways may take to be closed then.
+const (
+	byeWait = 2 * time.Second
+	byeSoon = 400 * time.Millisecond
+	endWait = 400 * time.Millisecond
+)
+
+// bye says CLOSE on w, and returns once the far end, told, closed it: so the
+// CLOSE is read, not lost with a reset.
+func (w *way) bye() {
+	var said atomic.Bool
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		if writeFrame(w.rw, frameClose, nil) == nil {
+			said.Store(true)
+			<-w.read
+		}
+	}()
+	taken := func() uint64 { return w.meter.Taken() + w.got.Load() }
+	before, soon, most := taken(), time.NewTimer(byeSoon), time.NewTimer(byeWait)
+	defer soon.Stop()
+	defer most.Stop()
+	for {
+		select {
+		case <-over:
+			return
+		case <-most.C:
+			return
+		case <-soon.C:
+			if !said.Load() || taken() == before {
+				return
+			}
+		}
+	}
+}
 
 func newDurable(cfg durableConfig, log *slog.Logger) *durable {
 	if log == nil {
@@ -688,29 +730,20 @@ func (d *durable) closeWith(err error, bye bool) {
 		d.cond.Wait()
 	}
 	d.mu.Unlock()
-	if bye && len(ways) > 0 {
-		// CLOSE on every way, and then each kept until the far end, told,
-		// closes it: so the CLOSE is read, not lost with a reset.
-		var said sync.WaitGroup
-		for _, w := range ways {
-			said.Add(1)
-			go func() {
-				defer said.Done()
-				if writeFrame(w.rw, frameClose, nil) == nil {
-					<-w.read
-				}
-			}()
-		}
-		sent := make(chan struct{})
-		go func() { said.Wait(); close(sent) }()
-		select {
-		case <-sent:
-		case <-time.After(byeWait):
-		}
-	}
+	var ending sync.WaitGroup
 	for _, w := range ways {
-		w.end()
+		ending.Go(func() {
+			if bye {
+				w.bye()
+			}
+			w.end()
+			select {
+			case <-w.closed:
+			case <-time.After(endWait):
+			}
+		})
 	}
+	ending.Wait()
 	if onClosed != nil {
 		onClosed()
 	}
@@ -771,7 +804,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, shown: o.shown, name: o.name, from: o.from, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, shown: o.shown, name: o.name, from: o.from, began: now, heard: now, progress: now}
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}

@@ -19,6 +19,8 @@ type Chain struct {
 	// forms are the forms of the stages' handshakes ("whole", "pieces",
 	// "sni"), where their options say, for the chain's name.
 	forms []string
+	// alone: a stage of it holds what one chain may have at a time (Holds).
+	alone bool
 }
 
 type ref struct {
@@ -49,6 +51,7 @@ func Build(ctx context.Context, reg *transport.Registry, env transport.Env, c co
 		if r.kind == transport.KindSession {
 			ch.forms[i] = r.stage.Form()
 		}
+		ch.alone = ch.alone || specs[i].Holds != nil && len(specs[i].Holds(r.stage.Options)) > 0
 	}
 	var below transport.Stage
 	for i := len(specs) - 1; i >= 0; i-- {
@@ -100,6 +103,10 @@ func Holds(reg *transport.Registry, c config.Chain) []string {
 	}
 	return names
 }
+
+// Alone reports whether c holds what one chain may have at a time: another
+// with it is to be built once c is closed, not before.
+func (c *Chain) Alone() bool { return c.alone }
 
 // Dialer returns the top stage as a stream dialer.
 func (c *Chain) Dialer() (transport.StreamDialer, error) {

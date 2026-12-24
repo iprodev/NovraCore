@@ -61,11 +61,14 @@ const (
 	// handshake took to say something first, within these bounds.
 	h2FirstWordMin = 250 * time.Millisecond
 	h2FirstWordMax = 2 * time.Second
+	// h2Polite is how long a tunnel is given to be closed as HTTP/2 is.
+	h2Polite = 200 * time.Millisecond
 )
 
 // H2 is an open tunnel over HTTP/2. Its methods may be called from any
 // goroutine.
 type H2 struct {
+	stream net.Conn // what conn runs over
 	conn   net.Conn // the TLS connection
 	cc     *http2.ClientConn
 	body   *io.PipeWriter     // the request's body
@@ -182,7 +185,7 @@ func openH2(ctx context.Context, stream net.Conn, cfg Config) (*H2, error) {
 	}
 
 	t := &H2{
-		conn: conn, cc: cc, body: writer, answer: resp.Body, cancel: cancel,
+		stream: stream, conn: conn, cc: cc, body: writer, answer: resp.Body, cancel: cancel,
 		out: make(chan *[]byte, h2Queue), in: make(chan []byte, h2Queue),
 		log: log, done: make(chan struct{}),
 	}
@@ -371,9 +374,13 @@ func (t *H2) lose(cause error) {
 		close(t.done)
 		t.cancel()
 		t.body.CloseWithError(cause)
+		// A write the connection takes no more of would hold these up for
+		// good: then it is closed under them.
+		cut := time.AfterFunc(h2Polite, func() { t.stream.Close() })
 		t.answer.Close()
 		t.cc.Close()
 		t.conn.Close()
+		cut.Stop()
 	})
 }
 

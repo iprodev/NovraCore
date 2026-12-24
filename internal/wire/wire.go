@@ -6,10 +6,14 @@
 // dials a way puts a Meter in the context; the sockets opened with it are
 // noted as they are made. TCP's packets are the system's own count, where it
 // tells it (Linux and Android, macOS); datagrams are counted as they pass.
+//
+// The Meter closes them too (Cut), where what runs over them cannot be closed
+// without waiting for a write that takes no more.
 package wire
 
 import (
 	"context"
+	"io"
 	"net"
 	"slices"
 	"sync"
@@ -56,6 +60,38 @@ type Meter struct {
 	mu    sync.Mutex
 	tcp   []syscall.RawConn
 	ports Ports
+	// open are the sockets noted; cut, that they were closed, and that each
+	// noted from then on is.
+	open []io.Closer
+	cut  bool
+}
+
+// socket notes one of the way's sockets, to be closed by Cut.
+func (m *Meter) socket(c io.Closer) {
+	m.mu.Lock()
+	cut := m.cut
+	if !cut {
+		m.open = append(m.open, c)
+	}
+	m.mu.Unlock()
+	if cut {
+		c.Close()
+	}
+}
+
+// Cut closes every socket noted in m, and each noted from then on: what waits
+// for one, a write it takes no more of among them, ends at once.
+func (m *Meter) Cut() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	open := m.open
+	m.open, m.cut = nil, true
+	m.mu.Unlock()
+	for _, c := range open {
+		c.Close()
+	}
 }
 
 // Moved notes that the way goes on over another of its server's ports.
@@ -119,6 +155,7 @@ func TCP(ctx context.Context, conn net.Conn) {
 			m.mu.Unlock()
 		}
 	}
+	m.socket(conn)
 }
 
 // Datagrams is pc, whose packets count in the Meter ctx carries; pc itself
@@ -129,6 +166,7 @@ func Datagrams(ctx context.Context, pc net.PacketConn) net.PacketConn {
 		return pc
 	}
 	m.datagram.Store(true)
+	m.socket(pc)
 	return &counted{PacketConn: pc, m: m}
 }
 
@@ -168,6 +206,21 @@ func (c *counted) SetWriteBuffer(n int) error {
 		return b.SetWriteBuffer(n)
 	}
 	return nil
+}
+
+// Taken grows while the far end takes what it is sent on the connections noted,
+// or sends something; by how much says nothing.
+func (m *Meter) Taken() uint64 {
+	if m == nil {
+		return 0
+	}
+	n := uint64(m.down.Load())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, raw := range m.tcp {
+		n += taken(raw)
+	}
+	return n
 }
 
 // Count is what the connections noted, and still open, have sent and had: ok

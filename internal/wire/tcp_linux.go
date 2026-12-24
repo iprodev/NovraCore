@@ -18,3 +18,14 @@ func connection(raw syscall.RawConn) (c Count, ok bool) {
 	})
 	return c, ok
 }
+
+// taken grows as the far end of a TCP connection takes what it is sent, or
+// sends something: not with its answers to being asked whether it takes more.
+func taken(raw syscall.RawConn) (n uint64) {
+	raw.Control(func(fd uintptr) {
+		if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+			n = info.Bytes_acked + info.Bytes_received
+		}
+	})
+	return n
+}
