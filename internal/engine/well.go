@@ -14,8 +14,10 @@ import (
 // again there: one that carried wellCarried as the one in use, or lasted
 // wellLived. Where another did better within lastFor, lasting longer, that goes
 // before it. One lost sooner, having carried less, goes after the others
-// (session.lost); and how one did before says nothing once it does not connect
-// any more, or has not in the time another took to that had to wait for it.
+// (session.lost). As the network may be back only a little later, it has another
+// turn after the others, where one lost was tried till now; and how it did
+// before says nothing once another connects where it does not, or has not in the
+// time that other had to wait for it.
 const wellCarried = 1_000_000
 
 var wellLived = 30 * time.Second

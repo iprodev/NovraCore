@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,6 +95,49 @@ func TestAWayThatLastedIsTriedFirstAgain(t *testing.T) {
 		time.Sleep(700 * time.Millisecond)
 		if took, built := lose(t, e, w, "b"); built != "b" {
 			t.Errorf("connected again after %v, having tried %q", took.Round(time.Millisecond), built)
+		}
+	}
+}
+
+// One that did well is not given up where it does not connect at once, as where
+// the network comes back a little after the connection was lost: it has another
+// turn after the others, in the same round. And where no other connected
+// either, that says nothing of it: it is the first of the next round too.
+func TestAWayThatDidWellHasAnotherTurn(t *testing.T) {
+	w := testpeer.NewExits()
+	e := running(t, w, nil)
+	e.probeTimeout, e.raceAfter = 3*time.Second, 200*time.Millisecond
+	for _, name := range []string{"a", "c", "d"} {
+		w.Silence(name, true)
+	}
+	if err := e.Connect(context.Background(), profileOf("a", "b", "c", "d"), settingsFor(), ConnectOptions{KeepTrying: true}); err != nil {
+		t.Fatal(err)
+	}
+	s := await(t, e, StateConnected)
+	for _, c := range []struct {
+		gone, within time.Duration
+		turns        int
+	}{
+		{300 * time.Millisecond, 1500 * time.Millisecond, 2},
+		{2 * time.Second, 5 * time.Second, 3},
+	} {
+		carry(t, s.SOCKS5, 1_200_000)
+		w.Break("b", true)
+		back := time.AfterFunc(time.Hour, func() { w.Break("b", false) })
+		sub := e.Subscribe()
+		go func() {
+			defer sub.Cancel()
+			for u := range sub.C {
+				if u.Status != nil && u.Status.State == StateReconnecting {
+					back.Reset(c.gone)
+					return
+				}
+			}
+		}()
+		took, built := lose(t, e, w, "b")
+		t.Logf("the network away for %v more: connected again after %v, having tried %q", c.gone, took.Round(time.Millisecond), built)
+		if took > c.within || strings.Count(built, "b") != c.turns || !strings.HasPrefix(built, "b") || !strings.HasSuffix(built, "b") {
+			t.Errorf("the network away for %v more: connected again after %v, having tried %q", c.gone, took.Round(time.Millisecond), built)
 		}
 	}
 }

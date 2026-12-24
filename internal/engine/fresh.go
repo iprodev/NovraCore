@@ -406,6 +406,9 @@ type failures struct {
 func (f *failures) add(one failureOf) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if slices.ContainsFunc(f.list, func(o failureOf) bool { return o.index == one.index }) {
+		return // it had another turn
+	}
 	f.list = append(f.list, one)
 }
 

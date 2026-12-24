@@ -322,6 +322,14 @@ func (r *round) connected(index int, a attempt) {
 	r.tries[index] = a
 }
 
+// didConnect reports whether chain index connected, in a turn of it.
+func (r *round) didConnect(index int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.tries[index]
+	return ok
+}
+
 // suspect notes that a way may have been stopped for the name it showed.
 func (r *round) suspect() {
 	r.mu.Lock()

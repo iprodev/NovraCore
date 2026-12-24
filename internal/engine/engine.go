@@ -1348,7 +1348,6 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			e.keepTry(s, network, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
 			failedNow.add(failureOf{i, err})
-			e.steady.notWell(network, this)
 		case givenUp:
 			e.steady.notWell(network, this)
 			e.keepTry(s, network, this, attempt{took: took, err: errGivenUp, phases: steps.Milliseconds()})
@@ -1376,7 +1375,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				// But it stood still while the other connected.
 				e.knownOn(network).Stopped()
 			}
-			if outer.Err() == nil && time.Since(start) >= e.raceAfter {
+			if outer.Err() == nil && time.Since(start) >= e.raceAfter && !now.didConnect(i) {
 				// Nor did it connect in the time it had before the other.
 				e.steady.notWell(network, this)
 			}
@@ -1413,16 +1412,18 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
 		// But one that did well here until it was lost goes first, whatever
-		// else is known of it (well.go).
+		// else is known of it, and has another turn after the others (well.go).
 		var well []int
 		if round > 1 || s.options.First == "" {
 			well = e.steady.thoseThatDidWell(network, s.held().Chains, tries, time.Now())
 			tries = slices.DeleteFunc(tries, func(i int) bool { return slices.Contains(well, i) })
 		}
 		first, later := e.split(network, s.held().Chains, tries, time.Now())
-		first = slices.Concat(well, first)
 		if len(first) == 0 {
 			first, later = later, nil
+		}
+		if first = slices.Concat(well, first); len(first) > len(well) {
+			first = append(first, well...)
 		}
 		ready := func(i int) bool {
 			c := s.held().Chains[i]
@@ -1454,7 +1455,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		failed := make([]failureOf, 0, len(r.Failures))
 		for _, f := range r.Failures {
+			if f.Index == r.Index || slices.ContainsFunc(failed, func(o failureOf) bool { return o.index == f.Index }) {
+				continue // it had another turn
+			}
 			failed = append(failed, failureOf{f.Index, f.Err})
+			if r.Chain != nil {
+				// Another connected where it did not.
+				e.steady.notWell(network, s.held().Chains[f.Index])
+			}
 		}
 		failedNow.take()
 		e.noteRace(network, s.held().Chains, -1, failed, time.Now())
