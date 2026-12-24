@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -110,6 +111,27 @@ func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 	only := []config.Chain{chains[1]}
 	if got := e.orderFresh(only, "", network, time.Now()); !slices.Equal(got, []int{0}) {
 		t.Errorf("no way is left where none is in a form that is used: %v", got)
+	}
+
+	// Where decoys arrive however few routers they are to go through none goes,
+	// unless how far they go was set.
+	far := netip.MustParseAddr("203.0.113.9")
+	arrive := decoy.NewKnown(decoy.Kept{Stopped: time.Now(), Roads: map[string]decoy.Road{"203.0.113.0/24": {Far: 12, At: time.Now(), Less: 8}}}, nil, nil)
+	arrive.Arrived(far)
+	if !arrive.Rests() {
+		t.Fatal("decoys that arrive go on")
+	}
+	e.hellos.nets["wifi with a proxy"] = arrive
+	behind := func() bool { return slices.Contains(e.orderFresh(chains, "", "wifi with a proxy", time.Now()), 4) }
+	m.ordered = false
+	e.noteHellos("p", chains)
+	e.ApplyCDN(config.CDNSettings{})
+	if behind() {
+		t.Error("a decoy where none gets through")
+	}
+	e.ApplyCDN(config.CDNSettings{TTL: 6})
+	if !behind() && decoy.Supported() {
+		t.Error("no decoy where the user said how far it goes")
 	}
 
 	// What was learned is there in the next run.

@@ -266,6 +266,9 @@ func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[
 	type holds struct {
 		forms []string
 		sorts bool
+		// rests: no decoy goes, those of the distance measured not getting
+		// through; one that was set is another matter.
+		rests bool
 	}
 	peers := map[string]holds{}
 	for i, c := range chains {
@@ -278,7 +281,7 @@ func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[
 		h, ok := peers[c.Peer()]
 		if !ok {
 			now, ordered := e.hellosOn(network, c.Peer())
-			h = holds{now.Forms, !ordered || now.FormsFrom == hellos.User}
+			h = holds{now.Forms, !ordered || now.FormsFrom == hellos.User, now.TTL == 0 && e.knownOn(network).Rests()}
 			peers[c.Peer()] = h
 		}
 		form := c.Session.Form()
@@ -286,7 +289,7 @@ func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[
 			form = config.FormPieces // what a way that does not say does
 		}
 		places[i], sorts[i] = slices.Index(h.forms, form), h.sorts
-		if form == config.FormDecoy && (!decoy.Supported() || e.knownOn(network).Rests()) {
+		if form == config.FormDecoy && (!decoy.Supported() || h.rests) {
 			places[i] = -1
 		}
 	}

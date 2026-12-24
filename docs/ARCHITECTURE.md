@@ -1306,6 +1306,63 @@ bytes:
   which has names and links from the repository's secrets and prints none):
   taken over HTTP/2 as Chrome, Firefox and Go and over HTTP/3, with an old
   configuration too, and the CDN way carried through it.
+- **Another name shown, through a CDN** (`internal/decoy`, `hellos`, core
+  v0.83.0). A filter that reads the name in the first message (the
+  ClientHello) lets a connection through by it, resets it, or carries its
+  first few dozen packets and then nothing. The `cdn` way has two forms for
+  it, chains of their own in the link (`"hello": {"as": "decoy"}`, `"oob"`).
+  They are for a WebSocket through a CDN alone so far.
+  *Behind a decoy* the filter sees a whole ClientHello for another name, of a
+  known site behind the same CDN, in the place of the beginning of the real
+  one: its packet goes through fewer routers than there are to the CDN, and is
+  lost on the way; the CDN says that something is missing, and the system
+  sends that again, which is then the real message. It is done without root,
+  on Linux and Android: the decoy's bytes stand in a page of the process's
+  that is given to the socket's queue and not copied (`vmsplice`, `splice`);
+  once they have left the machine with a small TTL, the page is written over
+  with the beginning of the real message, as two TLS records that end where
+  the decoy did, and the TTL is put back. It takes a round trip more. How far
+  the CDN is is counted by connections begun at once through 1 to 32 routers,
+  of which none is used (kept six hours for each /24 or /48); the decoy goes
+  through two fewer, and through one fewer each time it was found to have
+  arrived: nothing had to be sent again, and the server answers, or has
+  acknowledged all of it. Through eight fewer is the least; where it arrives
+  then too, as behind a box that makes TCP anew, no decoy goes on that network
+  for six hours. Nor does one after four in a row that nothing answered, the
+  distance counted anew after two. To a server nearer than four routers none
+  goes. A distance that was set is taken as it is, and none of this learned of
+  it. *With an urgent byte* in the middle of the name (`MSG_OOB`) the filter
+  reads a name that is none, and the server's system takes the byte out again;
+  this every system can. Where either cannot be done, the message goes as it
+  is.
+  *When.* A way's own name is shown for as long as nothing is wrong. That the
+  network stops connections by their names is taken from one that showed its
+  own: reset with its first message unanswered; choked after its first
+  packets; or no further, TCP once made, for 2 s or four times as long as TCP
+  took. Then the forms are tried in their order: whole, behind a decoy, with an
+  urgent byte, ECH, in pieces, in tiny pieces. It is kept for seven days,
+  unless seen again. A name whose connection was reset, or carried only its
+  first packets, gives way to the next, within the same try where it can (four
+  names at the most), and says nothing against the way while others are left;
+  what got through is shown first the next time, by all the ways on that
+  network. While connecting, a decoy has a head start on the other ways through
+  the CDN, so that none that shows its own name stands beside it. An order the
+  user gave a profile's ways stands, unless they set the forms' too.
+  *With what.* Names, addresses, TTL and forms are not in the code: each comes
+  from the user (the settings' `cdn`), else from what the way's server gives
+  for the network the device is on, by a mobile network's code, a provider's
+  number or a country's code, the nearest first, or for all (`"cdn"` in the
+  server's file, `/api/cdn`, which NovraPanel sets for all its servers), else
+  from `hellos/initial.json`. The server's goes in the links with the first way
+  in one of the two forms, and to apps that are connected with the server's
+  ways; it is not part of a chain's digest, so what is remembered of a way, and
+  whether the user turned it off, stays when a list changes. `cdn.now` says
+  what holds, and where each comes from. Reports have a row of their own for
+  each form (`cdn·decoy`, `cdn·oob`), and one that went as it is counts as
+  `whole`; the name that was shown stands in the client's log.
+  *IPv6.* Where the device has IPv6 of its own, the CDN's IPv6 address is tried
+  ahead of its others, whatever form the way is in: a filter may look at IPv4
+  alone.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for

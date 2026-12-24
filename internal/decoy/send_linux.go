@@ -141,7 +141,7 @@ func underWay(fd int) (n uint32, ok bool) {
 }
 
 // again is how many segments of c's were sent more than once, and whether all
-// that was sent has arrived.
+// that was sent has arrived: not known of a connection that was reset.
 func again(c *net.TCPConn) (n int, all, ok bool) {
 	raw, err := c.SyscallConn()
 	if err != nil {
@@ -149,7 +149,7 @@ func again(c *net.TCPConn) (n int, all, ok bool) {
 	}
 	raw.Control(func(fd uintptr) {
 		if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
-			n, all, ok = int(info.Total_retrans), info.Unacked == 0, true
+			n, all, ok = int(info.Total_retrans), info.Unacked == 0 && info.State != unix.BPF_TCP_CLOSE, true
 		}
 	})
 	return n, all, ok

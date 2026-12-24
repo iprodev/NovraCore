@@ -44,16 +44,21 @@ type Conn struct {
 	// Sent, if set, is called once the ClientHello went in that form.
 	Sent  func()
 	hello func(b []byte) error
+	// behind: a decoy goes ahead of it, and may arrive.
+	behind bool
 
-	mu   sync.Mutex
-	said bool
-	err  error
+	mu     sync.Mutex
+	said   bool
+	err    error
+	judged bool // arrived is known
+	// arrived: the server has the decoy, and took it for the ClientHello.
+	arrived bool
 }
 
 // Client is c with a decoy ahead of its ClientHello, which goes through ttl
 // routers.
 func Client(c *net.TCPConn, fake Fake, ttl int) *Conn {
-	return &Conn{TCPConn: c, hello: func(b []byte) error {
+	return &Conn{TCPConn: c, behind: true, hello: func(b []byte) error {
 		seen, err := fake(len(b) - leastBehind)
 		if err != nil {
 			return errors.Join(errNothingSent, err)
@@ -105,11 +110,45 @@ func (c *Conn) AsItIs() error {
 	return c.err
 }
 
-// Arrived reports whether the decoy was taken by the server: all that was sent
-// was acknowledged, and nothing had to be sent again.
+// Read sees, as the first bytes come, whether it is the decoy they answer.
+func (c *Conn) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	if n > 0 {
+		c.judge(true)
+	}
+	return n, err
+}
+
+// Close sees whether the decoy arrived where nothing answered.
+func (c *Conn) Close() error {
+	c.judge(false)
+	return c.TCPConn.Close()
+}
+
+// Arrived reports whether the decoy was taken by the server, also once c is
+// closed.
 func (c *Conn) Arrived() bool {
+	c.judge(false)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.arrived
+}
+
+// judge notes whether the decoy arrived, once: nothing had to be sent again,
+// and the server answers, for which it needs the beginning, or acknowledged all
+// that was sent.
+func (c *Conn) judge(answered bool) {
+	if !c.behind {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.judged || !c.said || c.err != nil {
+		return
+	}
+	c.judged = true
 	n, all, ok := again(c.TCPConn)
-	return ok && all && n == 0 && c.AsItIs() == nil
+	c.arrived = ok && n == 0 && (answered || all)
 }
 
 // errNothingSent is why nothing of a message went: it may go as it is.

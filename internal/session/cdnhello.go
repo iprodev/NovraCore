@@ -68,12 +68,16 @@ func (s *CDN) behindDecoy(ctx context.Context, at transport.Address) (net.Conn, 
 			if !errors.Is(err, errArrived) {
 				break
 			}
+			if ways.TTL > 0 {
+				// It goes as far as was set, whatever the name.
+				return nil, fmt.Errorf("behind %s: %w: %d routers are too many", name, err, ways.TTL)
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		errs = append(errs, fmt.Errorf("behind %s: %w", name, err))
-		if !anotherName(err) || ways.Known.Rests() {
+		if !anotherName(err) || ways.TTL == 0 && ways.Known.Rests() {
 			break
 		}
 	}
@@ -99,7 +103,8 @@ func cut(err error) bool {
 }
 
 // behind makes TLS to the CDN at at behind a decoy that shows name, and notes
-// what is learned of it.
+// what is learned of it: of how far one is to go only where that is measured,
+// and not set.
 func (s *CDN) behind(ctx context.Context, at transport.Address, name string, ways transport.CDNWays) (net.Conn, error) {
 	var (
 		conn *decoy.Conn // that it went on
@@ -148,17 +153,21 @@ func (s *CDN) behind(ctx context.Context, at transport.Address, name string, way
 		return made, nil
 	case err == nil:
 		conn.SetReadDeadline(time.Time{})
-		ways.Known.Answered(to, true)
+		if ways.TTL == 0 {
+			ways.Known.Answered(to, true)
+		}
 		s.logger.Info("a decoy went ahead to the CDN, and it answered", "name", redact.Shown(name), "routers", ttl)
 		return shownConn{made, name}, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, err // no connection was made, or it is not wanted any more
 	case conn.Arrived():
-		ways.Known.Arrived(to)
+		if ways.TTL == 0 {
+			ways.Known.Arrived(to)
+		}
 		return nil, errors.Join(errArrived, err)
 	case cut(err):
 		ways.Known.Failed(name)
-	case errors.Is(err, os.ErrDeadlineExceeded):
+	case errors.Is(err, os.ErrDeadlineExceeded) && ways.TTL == 0:
 		ways.Known.Answered(to, false)
 	}
 	return nil, err

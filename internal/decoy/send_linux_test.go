@@ -465,7 +465,47 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 	c := decoy.Client(raw.(*net.TCPConn), fake, 13)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil {
-		t.Error("a handshake with a decoy that arrived")
+	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || !c.Arrived() {
+		t.Errorf("a handshake with a decoy that arrived: %v, known to have: %v", err, c.Arrived())
+	}
+	if name := <-asked; name != seenName {
+		t.Errorf("the server was asked for %q", name)
+	}
+
+	// One whose connection a filter resets, for its name, did not.
+	reset := make(chan net.Conn, 1)
+	r.watch(func(p packet) bool {
+		if p.up && len(p.payload) > 0 {
+			select {
+			case c := <-reset:
+				c.(*net.TCPConn).SetLinger(0)
+				c.Close()
+			default:
+			}
+			return false
+		}
+		return true
+	}, nil)
+	var stops net.Listener
+	r.far.in(t, func() { stops, err = net.Listen("tcp4", farIP+":8443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stops.Close()
+	go func() {
+		if c, err := stops.Accept(); err == nil {
+			reset <- c
+		}
+	}()
+	r.near.in(t, func() { raw, err = net.Dial("tcp4", farIP+":8443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(reset) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	c = decoy.Client(raw.(*net.TCPConn), fake, 11)
+	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); !errors.Is(err, unix.ECONNRESET) || c.Arrived() {
+		t.Errorf("a connection that is reset: %v, the decoy taken to have arrived: %v", err, c.Arrived())
 	}
 }
