@@ -14,5 +14,16 @@ declare -A S=(
  [stun40]="-rule stun -count 40-56 -forget 15s"
  [openbad]="-rule= -rtt 250ms -loss 3"
  [stands]="-rule= -stands 30s/4s"
+ [w-open]="-way cdn -rule="
+ [w-openbad]="-way cdn -rule= -rtt 250ms -loss 3"
+ [w-name40]="-way cdn -rule name -count 40"
+ [w-name6]="-way cdn -rule name -count 6"
+ [w-name12]="-way cdn -rule name -count 12"
+ [w-chess]="-way cdn -rule name -count 40 -names www.chess.com"
+ [w-reset]="-way cdn -resets cdn.lab.test"
+ [w-near]="-way cdn -resets cdn.lab.test -hops 2 -filter-at 1"
+ [w-name40bad]="-way cdn -rule name -count 40 -rtt 250ms -loss 3"
+ [b-open]="-way both -rule="
+ [b-name40]="-way both -rule name -count 40"
 )
 timeout 400 $L/bin/netlab -client $L/bin/novra-$v -server $L/bin/novra-server -name "$s $v #$r" ${S[$s]} $EXTRA >/dev/null 2>&1

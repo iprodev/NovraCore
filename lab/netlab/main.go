@@ -8,6 +8,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -55,6 +56,7 @@ type options struct {
 	hops, filterAt                  int
 	says                            bool
 	forms, given, settings          string
+	serverDir                       string
 	kept                            string
 }
 
@@ -70,6 +72,7 @@ func main() {
 	flag.BoolVar(&o.says, "says", true, "a router tells of a packet that ended there")
 	flag.StringVar(&names, "names", "chatgpt.com", "the names, with commas, that the filter lets through whole, with -rule name")
 	flag.StringVar(&resets, "resets", "", "those it cuts at once")
+	flag.StringVar(&o.serverDir, "server-dir", "", "the server's own directory, kept between runs; one of the run's own if not given")
 	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its way through the CDN in, with commas")
 	flag.StringVar(&o.given, "given", "", "what the server gives for how it begins, as JSON")
 	flag.StringVar(&o.settings, "settings", "", "the client's settings, as JSON")
@@ -250,8 +253,16 @@ func tail(b []byte, n int) string {
 
 // startServer starts the server with one way, and returns its user's link.
 func startServer(o *options, sv *space) (string, error) {
-	dir := filepath.Join(o.work, "server")
+	dir := cmp.Or(o.serverDir, filepath.Join(o.work, "server"))
 	os.MkdirAll(dir, 0o700)
+	kept := filepath.Join(dir, "link")
+	if b, err := os.ReadFile(kept); err == nil {
+		if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, "run", "-config", filepath.Join(dir, "config.json")); err != nil {
+			return "", err
+		}
+		time.Sleep(700 * time.Millisecond)
+		return string(b), nil
+	}
 	in := map[string]any{"type": "quic", "listen": ":443", "address": serverAddr, "name": "lab.test"}
 	if o.ports != "" {
 		in["ports"] = o.ports
@@ -304,6 +315,9 @@ func startServer(o *options, sv *space) (string, error) {
 	link := regexp.MustCompile(`novra://\S+`).FindString(string(said))
 	if link == "" {
 		return "", fmt.Errorf("no link: %s", said)
+	}
+	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
+		return "", err
 	}
 	if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, "run", "-config", config); err != nil {
 		return "", err
