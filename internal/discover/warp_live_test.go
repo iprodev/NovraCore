@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package discover
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/exit"
+	"github.com/iprodev/novracore/internal/masque"
+	"github.com/iprodev/novracore/internal/sockmark"
+	"github.com/iprodev/novracore/internal/warp"
+	"github.com/iprodev/novracore/internal/warp/places"
+)
+
+// What comes with Novra of where WARP is looked for, against WARP itself, from where
+// nothing is stopped (.github/workflows/ech.yml, by hand): which endpoints present a
+// key that is known, showing which names, on which ports, after a call's first
+// packets and without; where the registration API answers; and what fills a tunnel.
+// No device is registered, and none is named.
+func TestLiveWARP(t *testing.T) {
+	if os.Getenv("NOVRA_WARP_LIVE") == "" {
+		t.Skip("asks WARP itself: NOVRA_WARP_LIVE=1")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	lists := places.Initial()
+	six := sockmark.HasIPv6(ctx)
+	t.Logf("IPv6 of its own: %v", six)
+	of := func(stage, endpoint string) WARP {
+		w, err := WARPOf(config.Chain{Exit: config.Stage{Type: stage, Options: []byte(fmt.Sprintf(`{"endpoint":%q}`, endpoint))}, Carrier: config.Stage{Type: "direct"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	// ask asks all of ways, and says how they answered, by what of gives for each.
+	ask := func(w WARP, ways []Way, of func(Way) string) map[string]int {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		n, keys, good := map[string]int{}, map[string]int{}, map[string]int{}
+		var order []string
+		for _, way := range ways {
+			time.Sleep(warp.ProbeInterval)
+			wg.Go(func() {
+				_, err := w.Probe(ctx, way, 5*time.Second)
+				mu.Lock()
+				defer mu.Unlock()
+				k := of(way)
+				if n[k]++; !slices.Contains(order, k) {
+					order = append(order, k)
+				}
+				switch {
+				case err == nil:
+					good[k]++
+				case errors.Is(err, masque.ErrUntrusted):
+					keys[k]++
+				}
+			})
+		}
+		wg.Wait()
+		slices.Sort(order)
+		for _, k := range order {
+			t.Logf("  %-60s %3d of %3d with a key that is known, %d with another", k, good[k], n[k], keys[k])
+		}
+		return good
+	}
+
+	t.Log("HTTP/2, by range, showing the first name:")
+	h2 := of(exit.WarpMASQUEH2Name, "162.159.198.2:443")
+	var ways []Way
+	for _, e := range lists.HTTP2.Endpoints(90, six) {
+		ways = append(ways, Way{Endpoint: e, Hello: Hello{Name: lists.Names[0]}})
+	}
+	inRange := func(way Way) string {
+		bits := 24
+		if way.Endpoint.Addr().Is6() {
+			bits = 48
+		}
+		p, _ := way.Endpoint.Addr().Prefix(bits)
+		return p.String()
+	}
+	ask(h2, ways, inRange)
+	t.Log("HTTP/2, one endpoint asked in each way a flow may begin, six times:")
+	ways = nil
+	for _, h := range h2.Hellos(lists.Names) {
+		for range 6 {
+			ways = append(ways, Way{Endpoint: h2.Way.Endpoint, Hello: h})
+		}
+	}
+	if good := ask(h2, ways, func(way Way) string { return way.Hello.String() }); len(good) < len(lists.Names) {
+		t.Errorf("not every name got an answer: %v", good)
+	}
+	t.Log("HTTP/2, one connection each to one endpoint, without making others in its place:")
+	untrusted := 0
+	for range 24 {
+		c, err := sockmark.Dialer().DialContext(ctx, "tcp", h2.Way.Endpoint.String())
+		if err != nil {
+			t.Log("  ", err)
+			continue
+		}
+		if _, err = masque.ProbeH2(ctx, c, masque.Config{ServerName: lists.Names[0], Pins: h2.pins}); errors.Is(err, masque.ErrUntrusted) {
+			untrusted++
+		} else if err != nil {
+			t.Log("  ", err)
+		}
+	}
+	t.Logf("  %d of 24 came to a machine with another key", untrusted)
+
+	t.Log("HTTP/3, each endpoint and port, after a call's first packets:")
+	h3 := of(exit.WarpMASQUEName, "162.159.198.1:443")
+	ways = nil
+	for _, e := range lists.HTTP3.Endpoints(64, six) {
+		ways = append(ways, Way{Endpoint: e, Hello: Hello{Noise: warp.CallNoise}})
+	}
+	ask(h3, ways, func(way Way) string { return way.Endpoint.Addr().String() })
+	ask(h3, ways, func(way Way) string { return fmt.Sprint("port ", way.Endpoint.Port()) })
+	t.Log("HTTP/3, one endpoint in each way a flow may begin, four times:")
+	ways = nil
+	for _, h := range h3.Hellos(nil) {
+		for range 4 {
+			ways = append(ways, Way{Endpoint: h3.Way.Endpoint, Hello: h})
+		}
+	}
+	ask(h3, ways, func(way Way) string { return way.Hello.String() })
+
+	t.Log("the registration API, asked for a device there is none of:")
+	for _, r := range lists.API {
+		began := time.Now()
+		c := &warp.Client{Routes: []string{r}}
+		_, err := c.OnMASQUE(ctx, "00000000-0000-0000-0000-000000000000", "none")
+		if !errors.Is(err, warp.ErrAPI) {
+			t.Errorf("  %s: %v", r, err)
+			continue
+		}
+		t.Logf("  %-45s answered after %v: %v", r, time.Since(began).Round(time.Millisecond), strings.TrimPrefix(err.Error(), "asking for the device: "))
+	}
+
+	t.Log("what fills a tunnel:")
+	for _, base := range []string{lists.Fill, strings.Replace(lists.Fill, "https:", "http:", 1)} {
+		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Timeout: 20 * time.Second}
+		resp, err := client.Get(base + "/__down?bytes=10923")
+		if err != nil {
+			t.Logf("  %s: %v", base, err)
+			continue
+		}
+		n, _ := io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		t.Logf("  %s: %s, %d bytes, location %q", base, resp.Status, n, resp.Header.Get("Location"))
+	}
+}
