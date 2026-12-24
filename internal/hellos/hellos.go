@@ -222,10 +222,44 @@ func On(user Settings, g Given, keys []string) Now {
 }
 
 // Option is the "hello" option of a way's session: the form it sends its first
-// message in, Decoy or Urgent, and what its server gives.
+// message in, Decoy or Urgent, and what its server gives. Of a server newer than
+// this client, what the client does not know is left out as it is read (known).
 type Option struct {
 	As string `json:"as"`
 	Given
+}
+
+// UnmarshalJSON reads o.
+func (o *Option) UnmarshalJSON(raw []byte) error {
+	type plain Option
+	var p plain
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	*o = Option(p)
+	o.Settings = o.Settings.known()
+	for k, s := range o.By {
+		if !place.MatchString(k) {
+			delete(o.By, k)
+			continue
+		}
+		o.By[k] = s.known()
+	}
+	return nil
+}
+
+// known is s without what is none of its kind to this client.
+func (s Settings) known() Settings {
+	keep := func(list []string, one func(string) bool) []string {
+		return slices.DeleteFunc(list, func(v string) bool { return !one(v) })
+	}
+	s.Names = keep(s.Names, func(n string) bool { return len(n) <= 253 && name.MatchString(n) })
+	s.Clean = keep(s.Clean, func(a string) bool { return CheckAddress(a) == nil })
+	s.Forms = keep(s.Forms, func(f string) bool { return slices.Contains(Forms, f) })
+	if s.TTL < 0 || s.TTL > MostTTL {
+		s.TTL = 0
+	}
+	return s
 }
 
 // Validate says what is wrong with o, if anything.
@@ -233,5 +267,5 @@ func (o Option) Validate() error {
 	if o.As != Decoy && o.As != Urgent {
 		return errors.New("as: want " + Decoy + " or " + Urgent)
 	}
-	return o.Given.Validate()
+	return nil
 }

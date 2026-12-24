@@ -21,10 +21,12 @@ import (
 // The steps, in the order a way goes through them; a way need not go
 // through all (a name given as an address is not looked up, UDP makes no
 // connection). Answer is the first byte of an answer to the hello, over
-// TLS: a hello that a censor drops, or cuts, has none.
+// TLS: a hello that a censor drops, or cuts, has none. Decoy is that another
+// went ahead of the hello, which shows another name (package decoy).
 const (
 	Name      = "name"
 	Connect   = "connect"
+	Decoy     = "decoy"
 	Answer    = "answer"
 	Handshake = "handshake"
 	Up        = "up"
@@ -107,7 +109,7 @@ func (p *Phases) Milliseconds() map[string]int {
 func (p *Phases) String() string {
 	at := p.Milliseconds()
 	var out []string
-	for _, step := range []string{Name, Connect, Answer, Handshake, Up} {
+	for _, step := range []string{Name, Connect, Decoy, Answer, Handshake, Up} {
 		if ms, ok := at[step]; ok {
 			out = append(out, step+" "+(time.Duration(ms)*time.Millisecond).String())
 		}

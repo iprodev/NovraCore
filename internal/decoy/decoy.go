@@ -41,6 +41,8 @@ type Fake func(most int) ([]byte, error)
 // ClientHello, the first thing written, sent in a form of its own.
 type Conn struct {
 	*net.TCPConn
+	// Sent, if set, is called once the ClientHello went in that form.
+	Sent  func()
 	hello func(b []byte) error
 
 	mu   sync.Mutex
@@ -81,6 +83,9 @@ func (c *Conn) Write(b []byte) (int, error) {
 		c.said = true
 		switch err := c.hello(b); {
 		case err == nil:
+			if c.Sent != nil {
+				c.Sent()
+			}
 			return len(b), nil
 		case !errors.Is(err, errNothingSent):
 			return 0, err

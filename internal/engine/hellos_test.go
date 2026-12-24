@@ -244,3 +244,30 @@ func TestNamesTakeTurns(t *testing.T) {
 		t.Error("a way that showed its name was stopped, and the network is not known to")
 	}
 }
+
+// A report names the forms, but that behind a decoy only where one went: what
+// went as it is is told as a hello that is whole.
+func TestADecoyThatDidNotGoIsNotToldOf(t *testing.T) {
+	chains := cdnChains(t, nil)
+	went := map[string]int{phase.Connect: 20, phase.Decoy: 40, phase.Answer: 90}
+	for _, tc := range []struct {
+		chain int
+		a     attempt
+		form  string
+	}{
+		{4, attempt{phases: went}, "decoy"},
+		{4, attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20, phase.Decoy: 40}}, "decoy"},
+		{4, attempt{phases: map[string]int{phase.Connect: 20, phase.Answer: 60}}, "whole"},
+		{4, attempt{shown: "a.example.test"}, "decoy"},
+		{3, attempt{phases: map[string]int{phase.Connect: 20}}, "oob"},
+		{1, attempt{}, "whole"},
+	} {
+		try, ok := tryOf(chains[tc.chain], tc.a)
+		if !ok || try.Way != "cdn" || try.Form != tc.form || try.Phases[phase.Decoy] != 0 {
+			t.Errorf("chain %d, %+v: %+v", tc.chain, tc.a, try)
+		}
+	}
+	if went[phase.Decoy] == 0 {
+		t.Error("the try's own steps were changed")
+	}
+}

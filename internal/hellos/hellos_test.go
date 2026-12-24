@@ -55,30 +55,56 @@ func TestOn(t *testing.T) {
 func TestValidate(t *testing.T) {
 	many := func(n int, s string) []string { return slices.Repeat([]string{s}, n) }
 	for raw, want := range map[string]string{
-		`{"as":"decoy"}`: "", `{"as":"oob","forms":["oob"],"names":["a-b.example.test"],"clean":["203.0.113.7","203.0.113.7:8443","[2001:db8::1]:443","2001:db8::1"],"ttl":64}`: "",
-		`{"as":"whole"}`:                              "as",
-		`{"as":"decoy","names":["example"]}`:          "names",
-		`{"as":"decoy","names":["exa mple.test"]}`:    "names",
-		`{"as":"decoy","names":["a.test","a.test"]}`:  "twice",
-		`{"as":"decoy","ttl":65}`:                     "ttl",
-		`{"as":"decoy","ttl":-1}`:                     "ttl",
-		`{"as":"decoy","clean":["cdn.example.test"]}`: "clean",
-		`{"as":"decoy","clean":["203.0.113.7:0"]}`:    "port",
-		`{"as":"decoy","forms":["fake"]}`:             "forms",
-		`{"as":"decoy","forms":["oob","oob"]}`:        "twice",
-		`{"as":"decoy","by":{"Iran":{}}}`:             "by",
-		`{"as":"decoy","by":{"432-1":{}}}`:            "by",
-		`{"as":"decoy","by":{"IR":{"ttl":99}}}`:       "IR: ttl",
+		`{}`: "", `{"forms":["oob"],"names":["a-b.example.test"],"clean":["203.0.113.7","203.0.113.7:8443","[2001:db8::1]:443","2001:db8::1"],"ttl":64}`: "",
+		`{"names":["example"]}`:          "names",
+		`{"names":["exa mple.test"]}`:    "names",
+		`{"names":["a.test","a.test"]}`:  "twice",
+		`{"ttl":65}`:                     "ttl",
+		`{"ttl":-1}`:                     "ttl",
+		`{"clean":["cdn.example.test"]}`: "clean",
+		`{"clean":["203.0.113.7:0"]}`:    "port",
+		`{"forms":["fake"]}`:             "forms",
+		`{"forms":["oob","oob"]}`:        "twice",
+		`{"by":{"Iran":{}}}`:             "by",
+		`{"by":{"432-1":{}}}`:            "by",
+		`{"by":{"IR":{"ttl":99}}}`:       "IR: ttl",
 	} {
-		var o Option
-		if err := json.Unmarshal([]byte(raw), &o); err != nil {
+		var g Given
+		if err := json.Unmarshal([]byte(raw), &g); err != nil {
 			t.Fatal(err)
 		}
-		if err := o.Validate(); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+		if err := g.Validate(); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", raw, err)
 		}
 	}
 	if (Settings{Names: many(MostNames+1, "a.test")}).Validate() == nil || (Settings{Clean: many(MostClean+1, "203.0.113.7")}).Validate() == nil {
 		t.Error("more than there may be")
+	}
+}
+
+// A way given by a server newer than the client is one it can take: what it
+// does not know of it is left out.
+func TestWhatANewerServerGives(t *testing.T) {
+	var o struct {
+		Hello *Option `json:"hello"`
+	}
+	dec := json.NewDecoder(strings.NewReader(`{"hello":{"as":"decoy","names":["a.example.test","*"],"clean":["203.0.113.7","somewhere"],"ttl":900,"forms":["fake","oob"],"more":true,
+		"by":{"IR":{"names":["b.example.test"],"forms":["fake"],"more":[1]},"planet":{"ttl":3}}}}`))
+	dec.DisallowUnknownFields() // as a way's options are read
+	if err := dec.Decode(&o); err != nil {
+		t.Fatal(err)
+	}
+	want := Option{As: Decoy, Given: Given{Settings: Settings{Names: []string{"a.example.test"}, Clean: []string{"203.0.113.7"}, Forms: []string{"oob"}},
+		By: map[string]Settings{"IR": {Names: []string{"b.example.test"}, Forms: []string{}}}}}
+	if !reflect.DeepEqual(*o.Hello, want) || o.Hello.Validate() != nil {
+		t.Errorf("read as %+v, want %+v", *o.Hello, want)
+	}
+	if now := On(Settings{}, o.Hello.Given, []string{"IR"}); !slices.Equal(now.Forms, []string{"oob"}) || !slices.Equal(now.Names, []string{"b.example.test"}) {
+		t.Errorf("what holds: %+v", now)
+	}
+	for _, as := range []string{"", "whole", "fake"} {
+		if (Option{As: as}).Validate() == nil {
+			t.Errorf("a way as %q", as)
+		}
 	}
 }

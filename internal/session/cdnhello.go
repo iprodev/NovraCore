@@ -15,6 +15,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
@@ -128,6 +129,7 @@ func (s *CDN) behind(ctx context.Context, at transport.Address, name string, way
 		}
 		to = there.Addr()
 		conn = decoy.Client(tcp, func(most int) ([]byte, error) { return carrier.HelloFor(name, most) }, ttl)
+		conn.Sent = func() { phase.Mark(ctx, phase.Decoy) }
 		conn.SetReadDeadline(time.Now().Add(decoy.AnswersWithin))
 		return conn, nil
 	})

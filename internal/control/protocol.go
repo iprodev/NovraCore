@@ -19,6 +19,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/geo"
+	"github.com/iprodev/novracore/internal/hellos"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/store"
 )
@@ -58,6 +59,7 @@ const (
 	MethodBackupImport        = "backup.import"
 	MethodCDNScan             = "cdn.scan"
 	MethodCDNCancel           = "cdn.cancel"
+	MethodCDNNow              = "cdn.now"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -166,6 +168,17 @@ type ProfileSummary struct {
 	// Servers are the servers its ways reach (hosts, CDN names, zones),
 	// each once, in order.
 	Servers []string `json:"servers,omitempty"`
+}
+
+// CDNView is what cdn.now returns.
+type CDNView struct {
+	// Servers are the profile's servers with ways through a CDN, and what holds
+	// for them on the network the device is on.
+	Servers []engine.CDNNow `json:"servers"`
+	// Initial is what comes with Novra: what holds where neither the user nor
+	// a server sets anything. Decoys, that this system sends them.
+	Initial hellos.Settings `json:"initial"`
+	Decoys  bool            `json:"decoys"`
 }
 
 // IDParams name a profile.

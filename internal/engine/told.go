@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/version"
@@ -61,6 +63,7 @@ type attempt struct {
 	err    error
 	phases map[string]int
 	proof  proof
+	shown  string // the name its decoy showed (transport.Shows), where known
 }
 
 // KeptMemory keeps what the engine gives it between runs, by a name of the
@@ -108,7 +111,11 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 	if !ok || c.Peer() == "" {
 		return relay.Try{}, false
 	}
-	try = relay.Try{Way: way, Form: form, Port: port, Phases: a.phases}
+	if _, went := a.phases[phase.Decoy]; form == config.FormDecoy && !went && a.shown == "" {
+		form = config.FormWhole // none could go: the hello went as it is
+	}
+	try = relay.Try{Way: way, Form: form, Port: port, Phases: maps.Clone(a.phases)}
+	delete(try.Phases, phase.Decoy)
 	switch {
 	case a.err == nil:
 		try.OK, try.MS, try.Fate = true, int(a.took.Milliseconds()), string(a.proof.health)
@@ -172,7 +179,7 @@ func (e *Engine) madeWay(s *session, network string, c config.Chain, a attempt) 
 // lived and what went over it. Of one of which nothing is known, only that
 // it connected, if it was not told so.
 func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.WayNews) {
-	a := attempt{proof: proof{lived: n.Lived, count: n.Count}}
+	a := attempt{proof: proof{lived: n.Lived, count: n.Count}, shown: n.Shown}
 	switch {
 	case n.Choked, n.Lost && n.Counted && (n.Lived < transport.YoungFor || n.Received < transport.ProofSize):
 		// Silent while another answered; or cut soon.
@@ -217,7 +224,7 @@ func (e *Engine) fateOfChosen(s *session) {
 	}
 	if own, ok := ownOf(s.chain); ok && own.Silent == 0 {
 		e.fateOf(s, s.network, s.held().Chains[s.index], transport.WayNews{
-			Left: true, Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count,
+			Left: true, Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count, Shown: own.Shown,
 		})
 	}
 }

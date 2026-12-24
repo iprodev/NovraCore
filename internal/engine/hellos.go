@@ -146,8 +146,8 @@ func (e *Engine) noteHellos(profile string, chains []config.Chain) {
 		}
 		sv := now[c.Peer()]
 		sv.ordered = ordered
-		if g, ok := givenOf(c); ok {
-			sv.given = g
+		if g := givenOf(c); !g.Empty() {
+			sv.given = g // in one of the server's ways
 		}
 		now[c.Peer()] = sv
 	}
@@ -160,16 +160,16 @@ func (e *Engine) noteHellos(profile string, chains []config.Chain) {
 	maps.Copy(h.servers, now)
 }
 
-// givenOf is what the server of c gives with it; ok false for a way that says
-// nothing of it.
-func givenOf(c config.Chain) (g hellos.Given, ok bool) {
+// givenOf is what the server of c gives with it for all its ways through a CDN,
+// if anything.
+func givenOf(c config.Chain) hellos.Given {
 	var o struct {
 		Hello *hellos.Option `json:"hello"`
 	}
 	if json.Unmarshal(c.Session.Options, &o) != nil || o.Hello == nil || o.Hello.Validate() != nil {
-		return hellos.Given{}, false
+		return hellos.Given{}
 	}
-	return o.Hello.Given, true
+	return o.Hello.Given
 }
 
 // throughCDN reports whether c is a way of the kind whose forms these are.
@@ -197,6 +197,49 @@ func (e *Engine) hellosOn(network, peer string) (now hellos.Now, ordered bool) {
 	defer h.mu.Unlock()
 	sv := h.servers[peer]
 	return hellos.On(h.user, sv.given, keys), sv.ordered
+}
+
+// CDNNow is what holds of how the ways of a profile through a CDN begin, to one
+// of its servers, on the network the device is on, and where each comes from.
+type CDNNow struct {
+	// Host is the name the CDN serves the server under.
+	Host string `json:"host"`
+	hellos.Now
+	// Stops: the network was seen lately to stop connections by the names they
+	// show; until then none goes behind a decoy, or with an urgent byte.
+	Stops bool `json:"stops"`
+	// Shown is the name a decoy shows next.
+	Shown string `json:"shown,omitempty"`
+}
+
+// Decoys reports whether this system sends decoys.
+func Decoys() bool { return decoy.Supported() }
+
+// CDNNow is what holds for p, by server; none where no way of it goes through a
+// CDN.
+func (e *Engine) CDNNow(p config.Profile) []CDNNow {
+	e.noteHellos(p.ID, p.Chains)
+	network := e.networkNow()
+	known := e.knownOn(network)
+	seen := map[string]bool{}
+	var out []CDNNow
+	for _, c := range p.Chains {
+		if !throughCDN(c) || seen[c.Peer()] {
+			continue
+		}
+		seen[c.Peer()] = true
+		var o struct {
+			Host string `json:"host"`
+		}
+		json.Unmarshal(c.Session.Options, &o)
+		now, _ := e.hellosOn(network, c.Peer())
+		one := CDNNow{Host: o.Host, Now: now, Stops: known.Stops()}
+		if names := known.Order(now.Names); len(names) > 0 {
+			one.Shown = names[0]
+		}
+		out = append(out, one)
+	}
+	return out
 }
 
 // cdnWays is how the way c, if through a CDN, reaches it on the network the
