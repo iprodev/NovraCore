@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type endpointH2 struct {
 	status   int
 	protos   []string                                 // what it speaks after the handshake
 	verify   func(state tls.ConnectionState) error    // may turn the client down
+	hello    func(*tls.ClientHelloInfo)               // told each ClientHello
 	greeting []byte                                   // what its answer's body opens with
 	echo     func(packet []byte) []byte               // what it makes of a packet
 	handler  func(http.ResponseWriter, *http.Request) // in place of all of it
@@ -83,6 +85,12 @@ func startEndpointH2(t *testing.T, configure func(*endpointH2)) *endpointH2 {
 			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
 			NextProtos:   e.protos,
 			ClientAuth:   tls.RequireAnyClientCert,
+			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+				if e.hello != nil {
+					e.hello(h)
+				}
+				return nil, nil
+			},
 			VerifyConnection: func(state tls.ConnectionState) error {
 				e.mu.Lock()
 				e.name = state.ServerName
@@ -315,6 +323,39 @@ func TestH2Receive(t *testing.T) {
 	defer stop()
 	if got, err := tunnel.Receive(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("one more packet: %x, %v", got, err)
+	}
+}
+
+// What the network sees of a connection over HTTP/2 is a browser's: Chrome's
+// ClientHello, whatever the name it asks for, or without one; and nothing in it
+// says WARP.
+func TestTheHelloOverH2IsABrowsers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	grease := func(id uint16) bool { return id&0x0f0f == 0x0a0a && id>>8 == id&0xff }
+	hello := func(change func(*Config)) *tls.ClientHelloInfo {
+		t.Helper()
+		var seen *tls.ClientHelloInfo
+		e := startEndpointH2(t, func(e *endpointH2) { e.hello = func(h *tls.ClientHelloInfo) { seen = h } })
+		tun, err := e.open(t, ctx, change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tun.Close()
+		return seen
+	}
+	for name, change := range map[string]func(*Config){
+		"a.example.test":                       func(c *Config) { c.ServerName = "a.example.test" },
+		"consumer-masque.cloudflareclient.com": nil,
+		"":                                     func(c *Config) { c.ServerName, c.NoServerName = "a.example.test", true },
+	} {
+		h := hello(change)
+		if h.ServerName != name {
+			t.Errorf("asked for %q, it shows %q", name, h.ServerName)
+		}
+		if !grease(h.CipherSuites[0]) || !slices.ContainsFunc(h.SupportedCurves, func(id tls.CurveID) bool { return grease(uint16(id)) }) || !slices.Equal(h.SupportedProtos, []string{"h2", "http/1.1"}) {
+			t.Errorf("%q: not as Chrome does: ciphers %x, groups %v, protocols %v", name, h.CipherSuites, h.SupportedCurves, h.SupportedProtos)
+		}
 	}
 }
 

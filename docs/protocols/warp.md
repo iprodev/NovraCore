@@ -7,25 +7,30 @@ seen to do and from clients others have written.
 Novra is built where Cloudflare cannot be reached for this, so everything
 here is tested against stand-ins: a stand-in API, a real WireGuard peer that
 behaves like a WARP endpoint as described here, and a real HTTP/3 server set
-up the same way. What has been run against Cloudflare was run by a user, in
-December 2026 from one network in Sweden: registration, the WireGuard tunnel
+up the same way. What has been run against Cloudflare was run by users, in
+December 2026: from one network in Sweden registration, the WireGuard tunnel
 (handshake, and pages fetched through it with Cloudflare reporting
-`warp=on`), and the MASQUE tunnel over HTTP/3, each with a device of its
-own. Not run there yet: moving one device between its two keys, the MASQUE
-tunnel over HTTP/2, and the scan for MASQUE endpoints. Each of those says
-so again where it is described.
+`warp=on`) and the MASQUE tunnel over HTTP/3; from Iran the MASQUE tunnel
+over HTTP/2, and moving a device to its MASQUE key (below). And where
+endpoints are looked for, and how, is held against Cloudflare from a machine
+of GitHub's, by hand and without a device
+([what it answered](#what-warp-answered-2026-12-24)).
 
 ## Registration
 
 | | |
 |---|---|
-| API | `https://api.cloudflareclient.com` |
+| API | `https://api.devices.cloudflare.com`, as WARP's newer clients call it; then `https://api.cloudflareclient.com`, as it was called first; then the latter at two of Cloudflare's addresses that every name is served at, 104.24.4.6 and 104.18.0.6, for where a network's resolver lies about it or an address is blocked |
 | Version in the path | `v0a4471` |
 | Headers | `User-Agent: WARP for Android`, `CF-Client-Version: a-6.35-4471`, `Content-Type: application/json; charset=UTF-8` |
 | TLS | 1.2 only. The API is known to turn away handshakes unlike its own client's, and TLS 1.2 is what has kept working for third-party clients. Unverified from here. |
 
-Cloudflare's newer clients call the same API as `api.devices.cloudflare.com`;
-`novra warp register -api URL` can name it.
+The API is reached in each of these ways in turn: the next is tried beside
+one that has not answered for 2.5 s, or in the place of one that failed, and
+the first to answer is kept to. Each is tried with the ClientHello in pieces
+first and, where none answers so, whole. They are a list of the settings
+(`warp.api`, a name or a name and an address: `api.example.test@192.0.2.1`);
+`novra warp register -api URL` names one place in the place of all of them.
 
 **Create a device:** `POST /v0a4471/reg`
 
@@ -112,10 +117,11 @@ tries first. The exits in the link carry the device's ID and token (the
   it probes, for the same reason: endpoints answer the handshake of a key
   they know.
 
-The API is reached the way the endpoint is: straight, or through the tunnel
-a link puts WARP on. The `device` option can name another address for it
-(`api`), which must be an `https` one: it is the one place a link has HTTP
-requests made, and they carry the device's token.
+The API is reached the way the endpoint is: straight, in the ways
+[above](#registration), or through the tunnel a link puts WARP on. The
+`device` option can name another address for it (`api`), which must be an
+`https` one: it is the one place a link has HTTP requests made, and they
+carry the device's token.
 
 What follows from one key at a time:
 
@@ -149,22 +155,22 @@ Ordinary WireGuard to the peer above, with these particulars:
 - **Allowed IPs** are everything. Names are looked up inside the tunnel, at
   1.1.1.1.
 - A keepalive every 25 seconds.
-- **Noise before the handshake** (over the network itself, not through a
-  tunnel). Before each handshake initiation, five datagrams of 16 to 64
-  random bytes, 5 to 20 ms apart; with `"first": "dns"` the first datagram is
-  a DNS question for a common name instead. With `"first": "stun"` the flow
-  begins as a browser's call does, with two STUN binding requests of 96 bytes,
-  and nothing else is sent, whatever `count` says: once ahead of the first
+- **What goes before the handshake** (over the network itself, not through a
+  tunnel). Unless `noise` says otherwise the flow begins as a browser's call
+  does, with two STUN binding requests of 96 bytes: once ahead of the first
   message on each path to the endpoint, not before each handshake, and again
-  ahead of the next message after 15 s in which none went (from core v0.83.0
-  on; before, one request of 20 bytes and then the random ones). None begins
-  with a byte from 1 to 4, WireGuard's
-  message types, so the endpoint drops them. It is meant for censors that
-  judge a UDP flow by its first datagrams, and is what AmneziaWG's junk
-  packets and imitated first packet do for WARP. A third-party scanner's
-  notes say junk alone rarely unblocks anything and the imitated first
-  packet does most of the work. Not tried from inside Iran;
-  `"noise": {"count": 0}` turns it off.
+  ahead of the next message after 15 s in which none went. That is how UDP
+  flows were let through in Iran in December 2026 that were stopped after 13 to
+  19 packets without; it was seen with MASQUE over HTTP/3, not with WireGuard.
+  `noise` may name something else: datagrams of random bytes before each
+  handshake initiation (`count`, `size`, `delay_ms`), and a first one that looks
+  like something (`first`): a DNS question for a common name (`"dns"`), a QUIC
+  Initial (`"quic"`), or the call's beginning (`"stun"`), with which nothing else
+  is sent, whatever `count` says. None begins with a byte from 1 to 4,
+  WireGuard's message types, so the endpoint drops them.
+  `"noise": {"count": 0}` sends nothing. Up to core v0.83.0 five datagrams of
+  16 to 64 random bytes went before each handshake, as AmneziaWG's junk packets
+  do.
 
 In a profile:
 
@@ -178,8 +184,8 @@ In a profile:
   "carrier": { "type": "direct" } }
 ```
 
-`noise` may be left out (then the default above, without `first`) or
-given in part.
+`noise` may be left out (then the flow begins as a call does) or given in
+part.
 
 ## WARP where only DNS gets out
 
@@ -203,66 +209,154 @@ degrades badly under loss; it is the path of last resort.
 ## Finding endpoints that answer
 
 Many of WARP's endpoints are blocked in censored networks, and which ones
-differs between networks and over time. `novra warp scan <link>` finds
-endpoints that answer the device of a WARP link:
+differs between networks and over time. Others answer and carry nothing: a
+network that judges a connection by its first packets lets a handshake
+through, a dozen packets or a few, and stops it then without a word. So
+nothing of where WARP is looked for is built into the code, and no endpoint
+counts for having answered.
 
-- **Where it looks.** By default a random sample of what Cloudflare's
-  firewall documentation gives for WARP over WireGuard: `162.159.192.0/24`
-  (the consumer service) and `162.159.193.0/24` (Zero Trust), on UDP 2408
-  and the fallback ports 500, 1701 and 4500. Other candidates can be given
-  in a file. Whether a consumer device is accepted throughout both ranges is
-  not known; the scan tells.
-- **How it asks.** One WireGuard handshake initiation per endpoint, built by
-  hand (Noise IKpsk2, WireGuard's prologue, message layout and MAC1) with
-  the link's reserved bytes, after the link's noise. An endpoint counts only
-  if its response verifies, which takes the peer's private key and an
-  endpoint that knows the device. No tunnel is set up.
-- **Pacing.** Probes start 30 ms apart: a WireGuard responder ignores
-  handshakes from one peer within 20 ms of the last, and endpoints may share
-  what they remember of a device.
-- **Timestamps** are rounded down the way WireGuard rounds them, so a probe
-  never looks newer than a tunnel started right after.
+### The lists
 
-This is verified against a real WireGuard implementation, not against
-Cloudflare. And a handshake that verifies is not proof that data passes: a
-censor may let handshakes through and drop what follows. So `-set` writes
-an endpoint into the link only after a tunnel through it answered a DNS
-question (the three fastest are tried), and `-check` does that for every
-endpoint that answered.
+`internal/warp/places/initial.json` holds what comes with Novra; the user can
+set each of them in the settings (`warp`), in the place of what comes with
+Novra, and no panel or server can. `warp.now` of the control API tells what
+holds.
 
-**The engine searches on its own** when a chain's endpoint does not answer
-the device's handshake from where it is: the same endpoint with other noise
-(DNS first, a call's beginning, random bytes, none), then 48 of the addresses and
-ports above with each kind of noise, paced as the scan is, for at most 30
-s. What answers is used, and remembered for the network once the chain has
-carried traffic. Where nothing answers the chain is given up at once
-instead of waiting for a handshake, so that the MASQUE chains, which need
-the same device, are tried sooner.
+| List | What it is | What comes with Novra |
+|---|---|---|
+| `names` | server names a connection over HTTP/2 shows, in the order they are tried in | four that connections to Cloudflare were let through with in Iran in December 2026 |
+| `http3.addresses`, `.ports` | where MASQUE over HTTP/3 is looked for | 162.159.198.1 and .2, 162.159.199.1 and .2, then 2606:4700:103::1, 2606:4700:103::2 and the rest of their /48; UDP 443, 500, 1701, 4500, 4443, 8443, 8095 |
+| `http2.addresses`, `.ports` | the same over HTTP/2 | the same two IPv6 addresses, 162.159.199.0/24 (two of every three asked), 162.159.198.0/24, and the /48; TCP 443 |
+| `wireguard.addresses`, `.ports` | the same for WireGuard | 162.159.192.0/24, .193 and .195, 188.114.96.0/22, and four IPv6 addresses; UDP 2408 and 53 other ports |
+| `api` | where the registration API is asked | [above](#registration) |
+| `resolvers` | who is asked inside the tunnel, each time the next | 9.9.9.9, 208.67.222.222, 94.140.14.14, 8.8.8.8 |
+| `fill` | who fills a tunnel, by which it is told that it carries | `http://speed.cloudflare.com` |
 
-**For MASQUE** (`novra warp scan -masque <link>`, or no option with a link
-that tries MASQUE first) the scan finds endpoints of the tunnel over HTTP/3:
+An address in a list is one address, one with its own port, or a range, out
+of which some are drawn at random. They are taken in turn, one of each and
+then the next of each, each on the next port, so that the first few asked
+are of every range and port. IPv6 addresses are asked only where the network
+gives the device an IPv6 address of its own.
 
-- **Where it looks.** First the two addresses clients are known to be sent
-  to, `162.159.198.1` and `162.159.198.2`, on every port MASQUE is
-  documented on (UDP 443, 500, 1701, 4500, 4443, 8443, 8095): where only
-  port 443 is blocked, one of those is the answer. Then a random sample of
-  the rest of `162.159.198.0/24` and of `162.159.197.0/24`, the range
-  Cloudflare documents for Zero Trust. Whether the whole of either range
-  takes a consumer device is not known.
-- **How it asks.** The QUIC handshake a tunnel starts with, to the point
-  where the endpoint presents its key. An endpoint counts if the key is one
-  of the link's pins. The key the scan presents is one it makes for the
-  purpose, so the device is neither needed nor touched, and the endpoint,
-  which then has no reason to go on, has answered all the same. Another
-  client probes this way.
-- **What `-set` adds.** A handshake says nothing of the device. Before an
-  endpoint goes into the link, the scan opens a tunnel through it the way
-  `novra connect` would, which moves the device to MASQUE if it is not
-  there, and asks a question through the tunnel. It tries the three fastest
-  endpoints in turn and leaves the link as it was if none carries anything.
+### That a way carries
 
-The endpoints of the tunnel over HTTP/2 (TCP) are not looked for. The probe
-is tested against a QUIC server, not against Cloudflare.
+A tunnel that comes up says little, and an answer inside it not much more. So
+the exits to WARP, straight over the network, have their tunnel **filled** as
+it comes up when the engine asks for it (`transport.Env.Prove`, as the ways to
+a server are, architecture §9.3): six requests at once to the server of
+`fill`, of 11 kB each, `GET /__down?bytes=N` as Cloudflare's speed test answers
+it, and what comes out of the tunnel is counted, whatever it is, until it is
+64 kB. Meanwhile resolvers are asked on, one after another, every 700 ms: on
+a tunnel that carries, however slowly, something always comes, so that one out
+of which nothing does for a while was stopped. Where the server is is asked of
+the resolvers inside, and remembered: the next tunnel is filled at once. Where
+the server answers but does not fill it, nothing is said against the way.
+
+It is plain HTTP inside the tunnel, which is one round trip less than HTTPS:
+nothing is asked that anyone could not know.
+
+### How a flow begins
+
+To a censor a flow is what its first packets show. Over MASQUE the endpoint is
+known by its key, which is pinned, so it takes any server name, and what the
+connection shows can be chosen:
+
+- **HTTP/2:** each of `names` in turn, then the name WARP's own client asks for,
+  then none; the ClientHello whole, and Chrome's; and last the client's own name
+  in pieces, and in tiny ones.
+- **HTTP/3:** a call's first packets ahead of QUIC, then nothing ahead, a DNS
+  question and random bytes, random bytes; and then without a server name.
+- **WireGuard:** a call's first packets, a QUIC Initial, a DNS question, random
+  bytes, and nothing.
+
+A link that says itself how its flow begins (`sni`, `no_sni`, `fragment`,
+`noise`) has that tried first.
+
+### What the engine does
+
+A chain that reaches WARP straight over the network is built through one way
+after another, a way being an endpoint and how the flow to it begins, until one
+carries (`internal/engine/warp.go`):
+
+1. **What is known goes first**, and nothing is asked before it: the up to eight
+   ways that carried on this network before, the last first, and then the
+   chain's own endpoint, if it is among the lists' places. The API names
+   endpoints now and then that are in none of the known ranges and do not
+   answer: such a one is asked last.
+2. **Others are asked beside it** where it has not answered after 1.5 s, or once
+   it answered and went silent: first one endpoint in each way a flow may begin,
+   as it may be by that alone that the network stops it, then 48 or more
+   endpoints in each. Endpoints are asked 30 ms apart, for their key over MASQUE,
+   for which no device is needed, and with the device's handshake over WireGuard,
+   for at most 30 s; a search goes on for 1.5 s after the first answer. What
+   answered is tried in order: those known to have carried here, then by how the
+   flow begins, then by who answered soonest.
+3. **A way that is stopped** sends the engine on to the next name, or the next
+   beginning, or the next endpoint: over HTTP/2 a name that was stopped once is
+   not shown again this round; over UDP a beginning is given up after two, since
+   the endpoint may have been why the first time. What was stopped is remembered
+   for the network for six hours, and tried after the rest. A round builds at
+   most 12 ways, 5 of which may be stopped.
+4. **A connection that came to another machine:** about one connection over
+   HTTP/2 in five comes to a machine of Cloudflare's that is no endpoint of
+   WARP's, at an address that is one: it presents another key, or answers 400. Up
+   to four are made in a row before the endpoint is given up.
+5. **An endpoint that does not last:** one whose tunnel was lost within five
+   minutes, twice in a row, rests for five minutes, and the connection is made
+   again elsewhere.
+
+Where nothing answers the chain is given up at once instead of waiting for a
+handshake, so that the chains over WARP's other tunnels, which need the same
+device, are tried sooner; those over MASQUE are searched for at the same time.
+A search that came to nothing is not made again for ten minutes. For WireGuard
+the device is brought back to its WireGuard key before the search, if the API
+says it is on MASQUE, and put back where the search finds nothing.
+
+### `novra warp scan`
+
+Finds endpoints that answer the device of a WARP link, and can write the best
+of them into it. It asks a sample of the lists' places, or those of a file.
+
+- **For WireGuard:** one handshake initiation per endpoint, built by hand (Noise
+  IKpsk2, WireGuard's prologue, message layout and MAC1) with the link's reserved
+  bytes, after what the link sends ahead. An endpoint counts only if its response
+  verifies, which takes the peer's private key and an endpoint that knows the
+  device. No tunnel is set up. Probes start 30 ms apart: a WireGuard responder
+  ignores handshakes from one peer within 20 ms of the last, and endpoints may
+  share what they remember of a device. Timestamps are taken as a handshake is
+  sent, and rounded down the way WireGuard rounds them, so a probe never looks
+  newer than a tunnel started right after.
+- **For MASQUE over HTTP/3** (`-masque`, or no option with a link that tries it
+  first): the QUIC handshake a tunnel starts with, to the point where the
+  endpoint presents its key. An endpoint counts if the key is one of the link's
+  pins. The key the scan presents is one it makes for the purpose, so the device
+  is neither needed nor touched, and the endpoint, which then has no reason to go
+  on, has answered all the same. Endpoints of the tunnel over HTTP/2 are not
+  looked for by the command; the engine looks for them.
+- **What `-set` adds.** A handshake that is answered is not proof that data
+  passes. Before an endpoint goes into the link, the scan opens a tunnel through
+  it the way `novra connect` would, which moves the device to the tunnel's key if
+  it is not on it, and asks a question through the tunnel. It tries the three
+  fastest in turn and leaves the link as it was if none carries anything;
+  `-check` does that for every endpoint that answered.
+
+### What WARP answered (2026-12-24)
+
+From a machine of GitHub's, without IPv6, with no device
+(`TestLiveWARP`, run by hand by `.github/workflows/ech.yml`):
+
+- **HTTP/2:** all of 90 endpoints drawn from the lists' two IPv4 ranges
+  presented a key that is known, shown the first of the names and Chrome's
+  ClientHello. One endpoint asked in every way a flow may begin took all of
+  them: each of the four names, WARP's own, none, and in pieces.
+- **Another machine:** 4 of 24 single connections to one endpoint came to a
+  machine with another key.
+- **HTTP/3:** each of the four IPv4 addresses answered on each of the seven
+  ports, after a call's first packets, after other noise and with none, with a
+  server name and without.
+- **The API** answered at each of the four places, with 404 for a device there
+  is none of.
+- **`speed.cloudflare.com`** gave what was asked for over HTTP as over HTTPS.
 
 ## MASQUE
 
@@ -283,9 +377,11 @@ in PEM rather than a WireGuard key. Where the enrolment at registration
 fails, the link names the endpoint WARP's clients go to when they are told
 nothing, `162.159.198.1`.
 
-**The endpoint.** UDP port 443 at the address the API gives. Cloudflare
-documents `162.159.197.0/24` and `2606:4700:102::/48` for MASQUE, with
-fallback ports 500, 1701, 4500, 4443, 8443 and 8095.
+**The endpoint.** UDP port 443 at the address the API gives, or another out
+of [the lists](#the-lists). Cloudflare documents `162.159.197.0/24` and
+`2606:4700:102::/48` for MASQUE, for Zero Trust, with fallback ports 500, 1701,
+4500, 4443, 8443 and 8095; consumer devices are answered at four addresses,
+162.159.198.1 and .2 and 162.159.199.1 and .2, on all of those ports.
 
 **QUIC.** Version 1 with datagrams (RFC 9221).
 
@@ -311,11 +407,12 @@ fallback ports 500, 1701, 4500, 4443, 8443 and 8095.
   with status 401 or 403.
 - The endpoint presents a self-signed certificate
   (`masque.cloudflareclient.com`) that no authority vouches for. Clients pin
-  its key instead. Two keys are known to be served, by the SHA-256 of their
+  its key instead. Three keys are known to be served, by the SHA-256 of their
   SubjectPublicKeyInfo:
-  `eb591b36ab26ba617e98371918c10bcdeae3742db6e76543f94be524dce1d555` and
-  `2a38b69b256696c09a11fbf1474fe3902363633ab00dd9c297b2de649b72d72e`.
-  Novra accepts those two and the key the API named at enrolment, which
+  `eb591b36ab26ba617e98371918c10bcdeae3742db6e76543f94be524dce1d555`,
+  `2a38b69b256696c09a11fbf1474fe3902363633ab00dd9c297b2de649b72d72e` and
+  `3fbb1d7452d32b3881eb4b5d48421445b6b9d8f5225959f033532d502637b040`.
+  Novra accepts those three and the key the API named at enrolment, which
   `novra warp register` writes into the link as `pins`. When the key
   presented is none of them, the error gives its hash.
 
@@ -361,9 +458,11 @@ endpoint sends `ADDRESS_ASSIGN` with addresses the device does not use,
 Novra logs a warning and goes on with the API's.
 
 **Does it carry anything?** An endpoint can accept the tunnel and then drop
-every packet. After opening the first tunnel Novra asks a resolver inside it
-(the first of `dns`, by default `1.1.1.1`) a question every 700 ms and wants
-one answer within 10 s; without one, connecting fails and says so.
+every packet, and a network can stop it after its first ones. Straight over
+the network, the engine has it [filled](#that-a-way-carries). Elsewhere, and
+in `novra warp scan`, Novra asks resolvers inside it (those of `dns`, if the
+link names any, else the list's), each time the next, a question every 700 ms
+and wants one answer within 10 s; without one, connecting fails and says so.
 
 ### MASQUE over HTTP/2
 
@@ -375,15 +474,22 @@ below, so it also runs on links that carry no datagrams.
 What follows is what the Go client mentioned above sends, whose author
 reports that it works and that he could not get Cloudflare's own client to
 use HTTP/2 to compare; the Rust client agrees with it except where noted.
-**It has not been run against Cloudflare from Novra**: the exit is tested
-against a stand-in made with an ordinary HTTP/2 server.
+The exit is tested against a stand-in made with an ordinary HTTP/2 server; it
+first connected to Cloudflare from Iran, on 10 December 2026 (below).
 
 **The endpoint.** TCP port 443. The link names the address the API gave for
 MASQUE. The API does not say where HTTP/2 is served; the Go client goes to
-`162.159.198.2` unless told otherwise, the Rust one to the API's address.
+`162.159.198.2` unless told otherwise, the Rust one to the API's address. Most
+of `162.159.199.0/24` answers, and about a third of `162.159.198.0/24` did from
+where another client's author looked; all of what was asked of both did from a
+machine of GitHub's.
 
-**TLS.** ALPN `h2`, the same server name, the same certificate made from the
-device's key, the same pinned endpoint key. A device the endpoint does not
+**TLS.** ALPN `h2`, the same certificate made from the device's key, the same
+pinned endpoint keys. The ClientHello is Chrome's (utls), whatever the server
+name, which is the one WARP's client sends unless the link or
+[the engine](#how-a-flow-begins) says another; without one the extension is
+left out. What only this end's key and the endpoint see, the certificate, is
+as before. A device the endpoint does not
 know is said to get the alert `access_denied`. With TLS 1.3 that alert
 comes after this end's handshake is over, and Novra takes any alert that
 turns a certificate down, there, to mean the device is not known. It also
@@ -514,15 +620,24 @@ not known: one datagram lost, or a cookie reply, which the check did not
 count. Core v0.28.0 sends the check's handshake again after 1 s, and counts
 a cookie reply sealed for it (searches still count only a response).
 
+What others found in Iran in December 2026, with clients of their own, on a
+data centre's line and on mobile networks: over HTTP/2 a tunnel that showed a
+name that is let by connected in 3 to 8 s and carried 0.9 to 1.5 MB/s; one that
+showed the name of Cloudflare's own site came up, and nothing came through it for
+75 s; with the ClientHello in pieces no endpoint answered. A UDP flow of no known
+kind was stopped after 13 to 19 packets, HTTP/3 among them, and went on where it
+began with STUN; WireGuard answered the handshake each time and was silent some
+ten seconds later. Core v0.84.0 is made for that: the names and the call's first
+packets, no way taken for its handshake, and the lists, which can be changed when
+that changes. It has not been tried from Iran yet.
+
 ## Not yet
 
-- **MASQUE to an endpoint's IPv6 address** (enrolment takes the IPv4 one),
-  and a scan for the endpoints of MASQUE over HTTP/2.
-- **Making the handshakes harder to tell.** The TLS handshake of the MASQUE
-  exits is Go's, with the server name WARP's client sends unless `sni` says
-  otherwise. Over HTTP/2, and to the API, the ClientHello goes in pieces
-  (below); with no server name, noise before QUIC, and ECH (given a
-  configuration) are there. A browser's handshake is not, nor a search for
-  another server name the network lets by (no list of such names is known
-  to work).
+- **The endpoints' IPv6 addresses** are asked, over MASQUE and WireGuard, where
+  the network has IPv6; they have not been seen to answer from here.
+- **`novra warp scan` for the endpoints of MASQUE over HTTP/2**: the engine looks
+  for them, the command does not.
+- **Making the handshakes harder to tell.** Over HTTP/2 the ClientHello is
+  Chrome's; over HTTP/3, and to the API, it is Go's. ECH is there for a link that
+  gives a configuration; WARP's endpoints are not known to take it.
 - **WARP+ licences and Zero Trust** teams.

@@ -85,10 +85,10 @@ const (
 	// as long each time that fails, up to masqueRetryMax.
 	masqueRetry    = time.Second
 	masqueRetryMax = 30 * time.Second
-	// masqueOthers is how many connections are made in a row, at first, to an
-	// endpoint over HTTP/2 that answers as something else than an endpoint of
-	// WARP's: at one address there are many machines, and about one connection
-	// in four comes to one that is none.
+	// masqueOthers is how many connections are made in a row to an endpoint over
+	// HTTP/2 that answers as something else than an endpoint of WARP's: at one
+	// address there are many machines, and about one connection in five comes to
+	// one that is none.
 	masqueOthers = 4
 	// Warm asks a resolver inside the tunnel, each time the next, a question
 	// every masqueProbeInterval, and gives up after masqueProbeTimeout.
@@ -415,11 +415,18 @@ func (m *warpMASQUE) spreading(first masqueTunnel) masqueTunnel {
 }
 
 // open makes one attempt to open a tunnel: a path to the endpoint from the
-// stage below, and the tunnel on it.
+// stage below, and the tunnel on it. Where a connection over HTTP/2 came to a
+// machine that is no endpoint, another is made at once, up to masqueOthers.
 func (m *warpMASQUE) open(ctx context.Context) (masqueTunnel, error) {
-	ctx, cancel := context.WithTimeout(ctx, masqueOpenTimeout)
-	defer cancel()
-	return m.dial(ctx)
+	for tried := 1; ; tried++ {
+		octx, cancel := context.WithTimeout(ctx, masqueOpenTimeout)
+		t, err := m.dial(octx)
+		cancel()
+		if err == nil || m.name != WarpMASQUEH2Name || tried == masqueOthers || !masque.Elsewhere(err) || ctx.Err() != nil {
+			return t, err
+		}
+		m.log.Debug("the connection came to a machine that is no endpoint of WARP's; making another", "endpoint", m.endpoint, "err", err)
+	}
 }
 
 // turnedDown reports whether the endpoint answered an attempt to open a
@@ -487,21 +494,15 @@ func (m *warpMASQUE) askPin(ctx context.Context) bool {
 }
 
 // openFirst opens the first tunnel. It tries again when the endpoint cut
-// the attempt short without a verdict on it, and at once when the connection
-// came to a machine that is no endpoint. When the endpoint turned the
+// the attempt short without a verdict on it. When the endpoint turned the
 // device down and the link names the device, the API is asked once to
 // enrol this exit's key, and the tunnel is tried again.
 func (m *warpMASQUE) openFirst(ctx context.Context) (masqueTunnel, error) {
 	enrolled, asked := false, false
-	for attempt, others := 1, 1; ; attempt++ {
+	for attempt := 1; ; attempt++ {
 		t, err := m.open(ctx)
 		if err == nil {
 			return t, nil
-		}
-		if m.name == WarpMASQUEH2Name && others < masqueOthers && masque.Elsewhere(err) && ctx.Err() == nil {
-			m.log.Debug("the connection came to a machine that is no endpoint of WARP's; making another", "endpoint", m.endpoint, "err", err)
-			others++
-			continue
 		}
 		if attempt < masqueAttempts && m.transient(err) {
 			m.log.Debug("the endpoint cut the attempt short; trying again", "endpoint", m.endpoint, "err", err)

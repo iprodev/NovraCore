@@ -1071,35 +1071,37 @@ carries it (command 3, §8.1).
     HTTP/3 client cannot be used, because WARP's endpoints do not announce
     extended CONNECT and such a client then refuses to ask. The endpoint is
     known by its key, which is pinned; a lost tunnel is opened again; and
-    setting the exit up ends with a question to a resolver inside the
-    tunnel, because an endpoint can accept a tunnel and carry nothing.
-  - over HTTP/2, as the exit `warp-masque-h2` (implemented, and not yet run
-    against Cloudflare), which needs only `CapStream` from the chain below:
-    TLS on a stream, one plain CONNECT request, and the packets as DATAGRAM
-    capsules (RFC 9297) in the bodies of the request and its answer. The
-    HTTP/2 is a library's. It is the same stage as the one over HTTP/3 with
-    another way to open a tunnel: the same key, pins, device handling,
-    reopening and check that the tunnel carries data. Packets never wait
-    for the stream: they queue, and are dropped when the queue is full.
+    a tunnel that came up is filled, or a question put to a resolver inside
+    it, because an endpoint can accept a tunnel and carry nothing. The flow
+    begins as a call does unless the `noise` option says otherwise.
+  - over HTTP/2, as the exit `warp-masque-h2` (implemented), which needs only
+    `CapStream` from the chain below: TLS on a stream, one plain CONNECT
+    request, and the packets as DATAGRAM capsules (RFC 9297) in the bodies of
+    the request and its answer. The HTTP/2 is a library's; the ClientHello is
+    Chrome's (utls), whole, with whatever server name the `sni` option says. It
+    is the same stage as the one over HTTP/3 with another way to open a tunnel:
+    the same key, pins, device handling, reopening and check that the tunnel
+    carries data. Packets never wait for the stream: they queue, and are
+    dropped when the queue is full. At one address there are many machines, and
+    about one connection in five comes to one that is no endpoint of WARP's:
+    up to four are made in a row.
   - TLS options: the `sni` option (implemented). **ClientHello in pieces**
     (implemented, `internal/tlsfrag`, the `fragment` option of
-    `warp-masque-h2`): over the network itself the ClientHello is cut into
-    TLS records of 8 to 64 bytes, the first ending inside the server name,
-    each written on its own 5 to 20 ms apart, so that it leaves in several
-    TCP segments; a server puts it together again (RFC 8446, 5.1). A
-    censor that reads the server name from the first segment of a
-    connection, or from one record, does not find it. From Iran, a log of
-    the tunnel over HTTP/2 showed TCP to the endpoint opening and the
-    handshake never answered, which is what such a censor does. The WARP
-    API is reached the same way (in pieces first, and whole in the rest of
-    the time if that fails). `"fragment": false` turns it off; through a
-    tunnel nothing is cut. ECH is not there.
+    `warp-masque-h2`): the ClientHello is cut into TLS records of 8 to 64
+    bytes, the first ending inside the server name, each written on its own 5
+    to 20 ms apart, so that it leaves in several TCP segments; a server puts it
+    together again (RFC 8446, 5.1). A censor that reads the server name from
+    the first segment of a connection, or from one record, does not find it;
+    one that lets by only names it knows stops it for that. So it is not done
+    unless the option asks for it, and the engine tries it last (§9.2). The
+    WARP API is reached with the ClientHello in pieces first, and whole where
+    none of its places answers so.
 - **Ways to the endpoint** (implemented): `"no_sni": true` sends no server
-  name (the endpoint is known by its key); over HTTP/3, `"noise"` sends
-  datagrams before QUIC's first packet as WireGuard's noise does (none unless
-  given); `"ech"` (an ECHConfigList in base64) makes the handshake with
-  Encrypted ClientHello, which WARP's endpoints are not known to take. The
-  engine searches these on its own (§9.2).
+  name (the endpoint is known by its key); over HTTP/3, `"noise"` says what
+  goes ahead of QUIC's first packet, as for WireGuard; `"ech"` (an
+  ECHConfigList in base64) makes the handshake with Encrypted ClientHello,
+  which WARP's endpoints are not known to take. The engine goes through these
+  on its own (§9.2).
 - **Several connections** (experimental, implemented): `"connections": N`
   (up to 8) has the tunnel over HTTP/2 spread its packets over N TCP
   connections, each a tunnel of its own with the same key, the packets of a
@@ -1121,19 +1123,21 @@ carries it (command 3, §8.1).
   reachable where only DNS gets out. WireGuard's messages go through a bind
   of Novra's own, which opens the path when the tunnel is set up, reopens it
   when it is lost, and keeps WARP's three reserved bytes.
-  **Noise** (implemented, `warp.Noise`): over the network itself, a few
-  datagrams of random bytes go before every handshake initiation (five of
-  16 to 64 bytes, 5 to 20 ms apart, by default), and the first may instead
-  look like a DNS question (`"noise": {"first": "dns"}`). With `"first":
-  "stun"` the flow begins as a call does and nothing else is sent ("A port that
-  begins as a call does", §9.3).
-  WireGuard's first message has a fixed size and first byte; datagrams in
-  front of it change what a censor that judges a flow by its first
-  datagrams sees, and the endpoint drops them, since none begins with a
-  WireGuard message type. `{"count": 0}` sends none; through a tunnel none
-  is sent. This is what AmneziaWG's junk packets and imitated first packet
-  do for WARP; whether it gets through where WireGuard is filtered has not
-  been tried from inside Iran.
+  **What goes ahead** (implemented, `warp.Noise`): over the network itself the
+  flow begins as a call does ("A port that begins as a call does", §9.3),
+  unless the `noise` option names something else: datagrams of random bytes
+  before every handshake initiation, the first of them perhaps one that looks
+  like a DNS question or a QUIC Initial, which is what AmneziaWG's junk packets
+  and imitated first packet do for WARP. WireGuard's first message has a fixed
+  size and first byte; datagrams in front of it change what a censor that
+  judges a flow by its first datagrams sees, and the endpoint drops them, since
+  none begins with a WireGuard message type. `{"count": 0}` sends none; through
+  a tunnel none is sent. Whether a call's beginning helps WireGuard, as it does
+  UDP flows of other kinds in Iran, has not been tried there.
+- **Leaving an endpoint** (implemented). An exit whose tunnel is lost asks the
+  engine whether the endpoint is to be left (`transport.WARPWays.Lost`): after
+  two in a row that lived less than five minutes it is, and the exit says that
+  it is in trouble, by which the connection is made again elsewhere.
 - A user-space netstack (gVisor, set up in `internal/netstack`) inside
   either exit turns the tunnel's packets back into the streams and datagrams
   asked for; names are looked up inside the tunnel. Its TCP finds loss by
@@ -1951,102 +1955,77 @@ domestic resolvers are what still reaches the outside, and lists for China,
 Russia and others are to come once there are addresses to trust; until then
 the network's own (`system`) are where a search starts everywhere.
 
-### 9.2 WARP edge scanner
+### 9.2 The ways to WARP
 
-`novra warp scan` (package `internal/warp`) finds WARP endpoints that answer,
-for the tunnel a link tries first or the one named. Probes are paced 30 ms
-apart; candidates are a sample of the addresses and ranges known for the
-tunnel, on its ports, or come from a file. With `-set` it prints the link
-again with the fastest endpoint. Details and what is not known are in
-[`docs/protocols/warp.md`](protocols/warp.md).
+WARP's endpoints are many, at the same addresses for everyone. A network that
+stops some of them, or that judges a connection by its first packets, may let a
+handshake with one through and nothing after a dozen packets. So where WARP is
+looked for is data (`internal/warp/places`: names, addresses, ports, the API's
+places, resolvers, and who fills a tunnel, `initial.json`), each list of which
+the user can set in the settings (`warp`), and no panel or server can; and an
+endpoint counts by what comes through a tunnel to it, not by its handshake. The
+lists, what is known of the endpoints and what was run against them is in
+[`docs/protocols/warp.md`](protocols/warp.md#finding-endpoints-that-answer).
 
-- **WireGuard.** It brings the device to WireGuard if it is on MASQUE, then
-  starts one WireGuard handshake with each candidate, after the link's
-  noise, and counts an endpoint only if its response verifies.
-- **MASQUE** (over HTTP/3). It starts the QUIC handshake with a key made for
-  the purpose and counts an endpoint that presents a pinned key; the device
-  is not involved. WARP's endpoints have been seen to present a key that was
-  not known before, behind an address where others present a known one. A
-  chain whose endpoint does so is still built: its exit asks the API,
-  changing nothing, which key the endpoints present to the device, takes it
-  if the API names it (only otherwise moving the device to MASQUE, whose
-  answer names it too), and the engine keeps the key for the profile once
-  the chain connected, so that the next connection needs no API. Before `-set` writes an endpoint into the link, it opens
-  a tunnel through it and asks a question through the tunnel, as connecting
-  would.
+**In the engine** (implemented, `internal/engine/warp.go` and
+`internal/discover/warp.go`). A chain that reaches WARP straight over the
+network is built through one way after another, a way being an endpoint and how
+the flow to it begins (`discover.Way`: over HTTP/2 the server name shown, over
+HTTP/3 and WireGuard what goes ahead of the first packet), until one carries:
 
-A handshake that is answered is not proof that data passes: a censor may let
-handshakes through and drop what follows. So before `-set` writes an
-endpoint into a link, a trial opens the tunnel through it, as connecting
-would, and asks a question inside the tunnel (`exit.Carries`; the MASQUE
-exit asks one as it connects anyway); the three fastest are tried. With
-`-check`, every endpoint that answered gets a trial, one at a time, and is
-reported as `data` or `dead`, and `-set` takes the fastest that carried.
+- *What is known goes first*, with nothing asked before it: the ways that
+  carried on this network, up to eight for each of WARP's tunnels, the last
+  first, and then the chain's own endpoint. Where that has not answered after
+  1.5 s, or has and went silent, the others are asked beside it: endpoints 30 ms
+  apart, over MASQUE for the key they present, for which no device is needed,
+  over WireGuard with the device's handshake, for at most 30 s, and for 1.5 s
+  after the first answer. On a network that lets the first way through nothing
+  else is asked.
+- *A way carries* once 64 kB came out of the tunnel, by the rules a server's
+  ways are held to (§9.3): the exit has the tunnel filled by a speed test's
+  server as it comes up (`exit/fill.go`), and goes on asking resolvers inside
+  meanwhile, so that silence tells that it was stopped. One that was stopped is not taken all the same, as
+  a server's way may be: the tunnel would be made again each time.
+- *Where it was stopped* the next name is shown, or the flow begun another way,
+  or another endpoint taken. A name is not shown again in the round after one
+  stop, a beginning of a UDP flow after two. Both are remembered for the
+  network for six hours, and tried after the others; a way that carried is
+  remembered as the first. A round builds at most 12 ways, 5 of which may be
+  stopped.
+- *An endpoint that does not last*, whose tunnels were lost twice in a row
+  within five minutes, rests for five.
+- *Keys.* An endpoint that presents a key not known is taken only where no other
+  answered: its exit asks the API, changing nothing, which key the endpoints
+  present to the device, takes it if the API names it (only otherwise moving the
+  device to MASQUE, whose answer names it too), and the engine keeps the key for
+  the profile once the chain connected, so that the next connection needs no API.
+- *The device.* A search over WireGuard brings the device back to its WireGuard
+  key first, if the API says it is on MASQUE; where it finds nothing the device
+  is put back on the key of the profile's chain over MASQUE, while the API is
+  known to answer, so that MASQUE does not need it later.
+- *The profile's other chains* over MASQUE are searched for at the same time as
+  the first one's search, ahead of their turn; and a chain for which nothing was
+  found for 3 s gives way to one for which something was. Where nothing answers
+  the chain is given up at once, holding the device from no other. A search that
+  came to nothing is not made again for ten minutes, unless the user asks to
+  connect again. A profile the app makes tries MASQUE first: where WireGuard is
+  filtered, the device is then already on the key that works.
 
-**In the engine** (implemented, `discover.WireGuardOf`). Before a chain of
-WARP over WireGuard straight over the network is built, the device's
-handshake is tried at its endpoint with its noise (2 s, the handshake sent
-again after 1 s if nothing came, since one datagram can be lost; a cookie
-reply sealed for that handshake counts, which an endpoint under load, or
-one that limits handshakes from an address, sends instead of its response,
-and which the tunnel answers with the handshake again). If it is not
-answered, the device is brought back to WireGuard if the API says it is on
-MASQUE, and, with `discovery.enabled`, a search begins: the chain's own
-endpoint with the other kinds of noise (a DNS question first, a call's
-beginning, random bytes alone, none), then 48 of WARP's documented
-addresses and ports with the chain's noise and then each of the others,
-all paced 30 ms apart and given 2 s each, for at most 30 s; the first
-answer ends it. The chain is built with what answered, and that is
-remembered for the network once the chain has carried traffic. A search
-that finds nothing says so, and the chain is not built (it would wait for
-a handshake no endpoint gives, holding the device from the MASQUE chains).
-One chain is searched for at most once in ten minutes on a network, and
-what the search came to is kept for those ten minutes: in the rounds that
-follow, a chain nothing was found for is given up as soon as its own
-endpoint does not answer, without moving the device or asking the API
-anything, and a way found is tried once. When the user asks to connect
-again, the engine looks again. A device moved from MASQUE to WireGuard for
-a search that found nothing is put back on the MASQUE key of the profile's
-chain over MASQUE, while the API is known to answer, so that MASQUE does
-not need it later. WireGuard's noise may begin with a real QUIC version 1
-Initial packet for a common name (`"first": "quic"`, RFC 9001 protection,
-with the transport parameters every client sends; a QUIC server goes on
-with the handshake), which the search tries first.
+`discovery.enabled` off, nothing is asked beside what is known. `profiles.ping`
+times a chain to WARP over the way that is tried first on the network.
 
-The same for MASQUE (implemented, `discover.MASQUEOf`). Before a chain of
-WARP over MASQUE straight over the network is built, its endpoint is asked
-to present its key (4 s); a key made for the purpose is presented, so no
-device is needed or touched. If it does not, a search tries the endpoint
-with and without a server name, over HTTP/2 with the ClientHello in
-pieces, in pieces of 1 to 4 bytes, or whole, over HTTP/3 with no noise or
-a DNS question, a call's beginning or random bytes before QUIC, and then other endpoints in
-each way (over HTTP/3 the two hosts on every documented port and a sample
-of the ranges; over HTTP/2 the two hosts and a sample of 162.159.198.0/24
-and 162.159.199.0/24 on 443), for at most 30 s. Pieces of 1 to 4 bytes
-cut only the server name's extension, from its first byte to the end of
-the name: what is before it goes in one record and what is after it in
-another. A whole ClientHello (about 1.5 kB from Go, 1.7 kB from Chrome) in
-such pieces would take seconds, more than a probe waits; and a browser's
-extensions come in another order each time, so the name may be near the
-end (cutting everything up to it, as before core v0.63.0, sent 500 to 700
-records of a few bytes about half the time, over 5 to 7 s). A search goes on for 1.5 s after the
-first answer (the first asked of those that answer, not the nearest), and
-the way that answered fastest is used and
-remembered for the network once the chain carried traffic; where nothing
-answers, the chain is given up at once, and as for WireGuard, given up in
-the rounds of the next ten minutes as soon as its endpoint does not answer.
-The profile's other chains over MASQUE are searched for at the same time as
-the first one's search, ahead of their turn, since no device is needed:
-where nothing answers, a round takes one search over MASQUE, not two. A
-profile the app makes tries MASQUE first: where WireGuard is filtered, the
-device is then already on the key that works, and needs no API to move.
+`novra warp scan` (packages `internal/warp` and `internal/masque`) asks a sample
+of the lists' places, or those of a file, over WireGuard or MASQUE over HTTP/3,
+and prints those that answer; with `-set` it writes the fastest into the link
+once a tunnel through it answered a question, and with `-check` every endpoint
+that answered gets such a trial.
 
 **A faster way, while connected** (implemented, `Engine.Faster`,
 `engine.faster`). For a chain of WARP over MASQUE straight over the
 network that is connected, the way in use is measured, the best of three
-handshakes to the endpoint's key, and so are the ways a search tries: the
-endpoint in the other ways, and the other endpoints in the way in use,
-which is the one known to get through. Each is asked once, 30 ms apart, and
+handshakes to the endpoint's key, and so are others: the endpoint with its
+flow begun otherwise, and the lists' other endpoints begun as the way in use,
+which is known to get through. Each is asked once, 30 ms apart, and
 every answer is waited for, since the way in use answers first; the three
 fastest are asked again. A way that takes at most four fifths of the time,
 and 20 ms less, is built (once no round of chains is under way, which then
@@ -2648,7 +2627,8 @@ where one of those is stopped too are packets counted.
   The ways over QUIC (`udpway.Hopper`; `udpway.Greeting` through another
   stage) and WARP over WireGuard and over HTTP/3 (`warp.Noise.Over`) send the
   same. Until core v0.82.0 a QUIC way of the form `stun` sent one simple request
-  of 28 bytes once to each port, and WARP one of 20 and then random bytes.
+  of 28 bytes once to each port, and WARP one of 20 and then random bytes; WARP
+  begins so unless its profile says otherwise from core v0.84.0 on.
 - *After a port was stopped* each begins so, in whatever form its way is and for
   all the QUIC ways on the network, those under way too: they go on to another
   port at once. Nothing is counted, and such a port is not left every 30 s

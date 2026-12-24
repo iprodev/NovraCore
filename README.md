@@ -77,9 +77,10 @@ Cloudflare's and the tunnel server sees only an encrypted tunnel. One link
 and one device reach WARP three ways, tried in turn: over WireGuard, over
 MASQUE (HTTP/3 on UDP 443), the protocol of WARP's newer clients, and over
 MASQUE on HTTP/2 (TCP 443), which is slow and gets through where UDP does
-not. All are tested against stand-ins built from what is known of WARP;
-WireGuard and MASQUE over HTTP/3 have connected to Cloudflare itself, the
-rest has not been run there yet. See
+not. No way to WARP is taken for answering: one after another is tried until
+one carries, and where they are looked for, and what a connection shows
+meanwhile, are lists you can change. All are tested against stand-ins built
+from what is known of WARP, and each has connected to Cloudflare itself. See
 [what is known about WARP](docs/protocols/warp.md) for what has been run
 where.
 
@@ -180,13 +181,13 @@ the tunnel the link tries first; `-wireguard` or `-masque` names the other:
 novra warp scan -set 'novra://…your WARP link…'
 ```
 
-Over WireGuard, a few datagrams of random bytes go before each handshake,
-so that a censor that judges a flow by its first datagrams sees no
-WireGuard first. When the endpoint does not answer from where you are, the
-engine tries it with other noise and then other WARP endpoints, and keeps
-what answers for that network. Over HTTP/2, and to Cloudflare's API, the
-TLS ClientHello goes in small pieces, so that a censor that filters TLS by
-the name it asks for does not find the name.
+Over WireGuard and HTTP/3 the flow begins as a call does, and over HTTP/2 the
+connection shows a name that is let by in place of WARP's own: a censor that
+judges a flow by its first packets sees nothing else. When the endpoint does
+not answer from where you are, or carries nothing after its first packets, the
+engine goes on to other names and other WARP endpoints, and keeps what carried
+for that network. The names, addresses and ports it goes through are lists of the
+settings (`warp`), each of which you can put your own in the place of.
 
 **Finding resolvers that work.** Put candidate resolvers in a file, one or
 more per line (any of the forms below, or CIDR ranges such as `192.0.2.0/24`

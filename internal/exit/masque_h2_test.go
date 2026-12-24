@@ -378,7 +378,8 @@ func TestMASQUEH2ComesElsewhere(t *testing.T) {
 	}))
 	defer api.Close()
 	// What is at the address: another machine for the first few connections,
-	// which has a key of its own.
+	// or the next few, which has a key of its own.
+	var next atomic.Int32
 	front := func(first int32) (string, *atomic.Int32) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -393,7 +394,7 @@ func TestMASQUEH2ComesElsewhere(t *testing.T) {
 					return
 				}
 				to := peer.EndpointH2
-				if n.Add(1) <= first {
+				if n.Add(1) <= first || next.Add(-1) >= 0 {
 					to = other.EndpointH2
 				}
 				go func() {
@@ -432,6 +433,23 @@ func TestMASQUEH2ComesElsewhere(t *testing.T) {
 	}
 	if n := asked.Load(); n != 0 {
 		t.Errorf("the API was asked %d times", n)
+	}
+	// So is one that is made in the place of a tunnel that was lost.
+	next.Store(0)
+	at, made = front(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	st, err := WarpMASQUEH2Spec.New(ctx, transport.Env{}, carrier.Direct{}, masqueOptionsFor(peer, encoded, map[string]any{"endpoint": at}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	next.Store(masqueOthers - 1)
+	peer.DropConnections()
+	for began := time.Now(); made.Load() < 1+masqueOthers || peer.OpenH2() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > masqueRetry+2*time.Second {
+			t.Fatalf("not open again %v after it was lost, %d connections made", time.Since(began), made.Load())
+		}
 	}
 	// Not for ever: then the API may know the key.
 	at, _ = front(100)
