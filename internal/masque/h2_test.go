@@ -359,6 +359,47 @@ func TestTheHelloOverH2IsABrowsers(t *testing.T) {
 	}
 }
 
+// written is a connection that keeps what is written to it, and answers nothing.
+type written struct {
+	net.Conn
+	sent bytes.Buffer
+}
+
+func (w *written) Write(b []byte) (int, error)     { return w.sent.Write(b) }
+func (w *written) Read([]byte) (int, error)        { return 0, io.EOF }
+func (w *written) Close() error                    { return nil }
+func (w *written) SetDeadline(time.Time) error     { return nil }
+func (w *written) SetReadDeadline(time.Time) error { return nil }
+
+// The name a ClientHello shows is in its first packet, though the message takes two.
+func TestTheNameIsInTheFirstPacket(t *testing.T) {
+	const packet = 1200
+	name := []byte("a.example.test")
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := 0
+	for range 64 {
+		w := &written{}
+		conn, _, err := browserTLS(w, Config{Key: key, ServerName: string(name), Pins: []Pin{{}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Handshake()
+		sent := w.sent.Bytes()
+		if at := bytes.Index(sent, name); at < 0 || at+len(name) > packet {
+			t.Fatalf("the name is at %d of %d bytes", at, len(sent))
+		}
+		if len(sent) > packet {
+			long++
+		}
+	}
+	if long == 0 {
+		t.Error("no ClientHello was longer than a packet: this tells nothing")
+	}
+}
+
 func TestH2Refusals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

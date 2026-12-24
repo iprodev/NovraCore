@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -229,7 +230,21 @@ func browserTLS(stream net.Conn, cfg Config, known func()) (*utls.UConn, *error,
 			return nil, nil, err
 		}
 	}
+	nameAhead(conn.Extensions)
 	return conn, untrusted, nil
+}
+
+// nameAhead puts the server name ahead of the key shares, where it is not. Chrome
+// has its extensions in an order of chance, and one of the shares is so long that a
+// ClientHello takes two packets: the name is in the first of them if it is ahead of
+// the shares, and may be in the second if it is behind. A network that lets by what
+// shows a name it knows, and looks at one packet, is to find it there.
+func nameAhead(exts []utls.TLSExtension) {
+	name := slices.IndexFunc(exts, func(e utls.TLSExtension) bool { _, ok := e.(*utls.SNIExtension); return ok })
+	shares := slices.IndexFunc(exts, func(e utls.TLSExtension) bool { _, ok := e.(*utls.KeyShareExtension); return ok })
+	if shares >= 0 && name > shares {
+		exts[name], exts[shares] = exts[shares], exts[name]
+	}
 }
 
 // timedOut reports whether a read ended because its deadline passed. The
