@@ -19,7 +19,10 @@ type portsLine struct {
 	shut    func(port int) bool
 	trickle bool // packets come, though nothing of the session does
 	older   bool // what comes does so on a port left before
-	looks   int  // how often it was asked since when it is quiet
+	holds   bool // what goes is acknowledged, and comes through only later
+	held    []byte
+	server  net.Conn
+	looks   int // how often it was asked since when it is quiet
 	last    time.Time
 	inARow  int
 	left    []time.Time // when it was told that a port is silent
@@ -76,6 +79,11 @@ func (l *portsLine) pass(from, to net.Conn, down bool) {
 			return
 		}
 		l.mu.Lock()
+		if !down && l.holds {
+			l.last, l.held = time.Now(), append(l.held, buf[:n]...)
+			l.mu.Unlock()
+			continue
+		}
 		for l.shut(l.on) {
 			l.cond.Wait()
 		}
@@ -102,6 +110,7 @@ func portsRig(t *testing.T, l *portsLine) (a, b *durable, choked chan time.Time)
 	})
 	a1, a2 := net.Pipe()
 	b1, b2 := net.Pipe()
+	l.server = b2
 	go l.pass(a2, b2, false)
 	go l.pass(b2, a2, true)
 	choked = make(chan time.Time, 4)
@@ -276,6 +285,32 @@ func TestAPortThatBringsPacketsIsKept(t *testing.T) {
 	defer l.mu.Unlock()
 	if len(l.left) != 0 || l.looks > 200 {
 		t.Errorf("%d ports left; looked at %d times", len(l.left), l.looks)
+	}
+}
+
+// The far end acknowledges what comes, and its answer waits for much that it
+// sends again first, as after a port was stopped: the port is asked once more
+// before it is left, and kept.
+func TestAPortIsAskedAgainBeforeItIsLeft(t *testing.T) {
+	const later = 2 * time.Second
+	l := newPortsLine()
+	a, _, choked := portsRig(t, l)
+	l.mu.Lock()
+	l.holds = true
+	l.mu.Unlock()
+	time.AfterFunc(later, func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.holds = false
+		l.server.Write(l.held)
+	})
+	if took := say(t, a, 5*time.Second); took < later || took > later+300*time.Millisecond {
+		t.Errorf("answered after %v", took)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.left) != 0 || len(choked) != 0 {
+		t.Errorf("%d ports left, choked %d times", len(l.left), len(choked))
 	}
 }
 
