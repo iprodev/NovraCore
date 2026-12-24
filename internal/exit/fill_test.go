@@ -5,10 +5,13 @@ package exit
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp/places"
@@ -80,6 +83,50 @@ func TestATunnelToWARPIsFilled(t *testing.T) {
 				t.Errorf("of a tunnel that carries nothing: %+v, %v", p, ok)
 			}
 		})
+	}
+}
+
+// The server that fills a tunnel is asked where the resolvers inside say it is; the
+// next tunnel asks it there at once, and elsewhere where it is no longer there.
+func TestWhereTheServerIsIsRemembered(t *testing.T) {
+	key, encoded := masqueKey(t)
+	peer := testpeer.StartMASQUE(t, &key.PublicKey)
+	const name = "fill.example.test"
+	known := &names.Resolver{}
+	env := filling(testpeer.FillNamed)
+	env.Names = known
+	fill := func() transport.Proof {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		st, err := WarpMASQUEH2Spec.New(ctx, env, carrier.Direct{}, masqueOptionsFor(peer, encoded, overH2(peer, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.(transport.Warmer).Warm(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for ; ; time.Sleep(10 * time.Millisecond) {
+			p, ok := st.(transport.Prover).Proof()
+			if ok && p.Came >= p.Asked {
+				return p
+			}
+			if !ok || ctx.Err() != nil {
+				t.Fatalf("not filled: %+v, %v", p, ok)
+			}
+		}
+	}
+	fill()
+	if at := known.Last(name); !slices.Equal(at, []netip.Addr{testpeer.FillAt}) {
+		t.Fatalf("it is remembered at %v", at)
+	}
+	fill()
+	// Nothing is there: where it is now is asked.
+	known.Learned(name, []netip.Addr{netip.MustParseAddr("162.159.36.1")})
+	fill()
+	if at := known.Last(name); !slices.Equal(at, []netip.Addr{testpeer.FillAt}) {
+		t.Errorf("it is remembered at %v afterwards", at)
 	}
 }
 

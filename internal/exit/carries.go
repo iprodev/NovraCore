@@ -169,17 +169,17 @@ func (a *asker) close() {
 	}
 }
 
-// addressIn returns the first address an answer to a question for one gives, if
-// it gives any.
-func addressIn(answer []byte) netip.Addr {
+// addressesIn returns the addresses an answer to a question for them gives.
+func addressesIn(answer []byte) []netip.Addr {
 	var m dnsmessage.Message
 	if m.Unpack(answer) != nil {
-		return netip.Addr{}
+		return nil
 	}
+	var out []netip.Addr
 	for _, r := range m.Answers {
 		if a, ok := r.Body.(*dnsmessage.AResource); ok {
-			return netip.AddrFrom4(a.A)
+			out = append(out, netip.AddrFrom4(a.A))
 		}
 	}
-	return netip.Addr{}
+	return out
 }

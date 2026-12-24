@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/iprodev/novracore/internal/netstack"
 	"github.com/iprodev/novracore/internal/warp/places"
 )
@@ -21,8 +23,15 @@ import (
 var Body = strings.Repeat("through the tunnel ", 2000)
 
 // FillInside is the server behind a far end that answers as a speed test's does:
-// for places.Lists.Fill.
-const FillInside = "http://10.9.0.1"
+// for places.Lists.Fill. It is FillNamed too, by a name that the resolvers behind it
+// know: it is at FillAt.
+const (
+	FillInside = "http://10.9.0.1"
+	FillNamed  = "http://fill.example.test"
+)
+
+// FillAt is where FillNamed is.
+var FillAt = netip.MustParseAddr("1.1.1.1")
 
 // insideAddresses are the addresses a far end has on its network stack:
 // its own, and those of the resolvers a WARP exit asks when it is given no
@@ -39,14 +48,10 @@ var insideAddresses = func() []netip.Addr {
 // 10.9.0.1: over HTTP on port 80, Body for a GET, or as many bytes as it asks for
 // (FillInside), and the SHA-256 of what was sent for a POST; on UDP port 7 an echo
 // in upper case; and on UDP port 53, at every address, something that answers
-// every question, with the question.
+// every question, with the question, and one for where FillNamed is.
 func serveInside(t testing.TB, stack *netstack.Stack) {
 	t.Helper()
-	ln, err := stack.ListenTCP(netip.MustParseAddrPort("10.9.0.1:80"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	web := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			sum := sha256.New()
 			io.Copy(sum, r.Body)
@@ -59,10 +64,25 @@ func serveInside(t testing.TB, stack *netstack.Stack) {
 			return
 		}
 		io.WriteString(w, Body)
-	}))
+	})
+	for _, at := range []netip.Addr{netip.MustParseAddr("10.9.0.1"), FillAt} {
+		ln, err := stack.ListenTCP(netip.AddrPortFrom(at, 80))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go http.Serve(ln, web)
+	}
 	serveUDP(t, stack, "10.9.0.1:7", bytes.ToUpper)
 	for _, resolver := range insideAddresses {
 		serveUDP(t, stack, netip.AddrPortFrom(resolver, 53).String(), func(question []byte) []byte {
+			var m dnsmessage.Message
+			if m.Unpack(question) == nil && len(m.Questions) == 1 && m.Questions[0].Type == dnsmessage.TypeA && "http://"+m.Questions[0].Name.String() == FillNamed+"." {
+				m.Response = true
+				m.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60}, Body: &dnsmessage.AResource{A: FillAt.As4()}}}
+				if answer, err := m.Pack(); err == nil {
+					return answer
+				}
+			}
 			if len(question) > 2 {
 				question[2] |= 0x80 // an answer
 			}

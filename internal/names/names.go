@@ -149,6 +149,22 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]netip.Addr, error
 	}
 }
 
+// Last returns the last good addresses host is known to have had, asking nobody.
+func (r *Resolver) Last(host string) []netip.Addr {
+	if r == nil {
+		return nil
+	}
+	return r.recall(strings.ToLower(host))
+}
+
+// Learned keeps addrs as host's last good addresses: what an answer gave that came
+// another way than by looking it up here.
+func (r *Resolver) Learned(host string, addrs []netip.Addr) {
+	if r != nil {
+		r.remember(strings.ToLower(host), addrs)
+	}
+}
+
 // fly looks host up for everyone who asks meanwhile.
 func (r *Resolver) fly(key, host string, f *flight) {
 	ctx, cancel := context.WithTimeout(context.Background(), ask)

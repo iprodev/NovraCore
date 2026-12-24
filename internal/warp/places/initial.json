@@ -16,5 +16,5 @@
   },
   "api": ["api.devices.cloudflare.com", "api.cloudflareclient.com", "api.cloudflareclient.com@104.24.4.6", "api.cloudflareclient.com@104.18.0.6"],
   "resolvers": ["9.9.9.9", "208.67.222.222", "94.140.14.14", "8.8.8.8"],
-  "fill": "https://speed.cloudflare.com"
+  "fill": "http://speed.cloudflare.com"
 }

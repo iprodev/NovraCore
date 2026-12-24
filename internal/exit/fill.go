@@ -3,6 +3,7 @@
 package exit
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/netstack"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp/places"
@@ -42,6 +45,7 @@ type filler struct {
 	net       *netstack.Stack
 	resolvers []netip.Addr
 	server    *url.URL
+	names     *names.Resolver // remembers where server is
 	log       *slog.Logger
 	// on is whether it was asked for (transport.Env.Prove), straight over the
 	// network; lost, if set, whether the tunnel was lost.
@@ -59,7 +63,7 @@ type filler struct {
 // the resolvers its options name, if any, which are asked in the place of the
 // lists'.
 func newFiller(env transport.Env, below transport.Stage, stack *netstack.Stack, own []netip.Addr, lists places.Lists, log *slog.Logger) *filler {
-	f := &filler{net: stack, log: log, on: env.Prove && below.Name() == carrier.DirectName}
+	f := &filler{net: stack, names: env.Names, log: log, on: env.Prove && below.Name() == carrier.DirectName}
 	if len(own) == 0 {
 		own, _ = parseIPs(lists.Resolvers)
 	}
@@ -118,23 +122,95 @@ func (f *filler) Proof() (transport.Proof, bool) {
 	return p, true
 }
 
-// fill asks for transport.ProofSize through the tunnel, made at began.
+// fill asks for transport.ProofSize through the tunnel, made at began: of the server
+// at once, where it is known where that is, as it was the last time; else once a
+// resolver has said.
 func (f *filler) fill(ctx context.Context, began time.Time) {
 	ctx, cancel := context.WithTimeout(ctx, fillMost)
 	defer cancel()
 	ask := f.asker()
 	defer ask.close()
-	answer := ask.untilAnswered(ctx)
-	if answer == nil {
+	answered := make(chan []byte, 1)
+	go func() {
+		answer := ask.untilAnswered(ctx)
+		f.mu.Lock()
+		f.rtt = time.Since(began)
+		f.mu.Unlock()
+		answered <- answer
+		if answer != nil {
+			ask.goOn(ctx)
+		}
+	}()
+
+	type try struct {
+		stop context.CancelFunc
+		done chan error
+	}
+	begin := func(at netip.Addr) try {
+		ctx, stop := context.WithCancel(ctx)
+		t := try{stop, make(chan error, 1)}
+		go func() {
+			defer stop()
+			t.done <- f.fetch(ctx, at)
+		}()
+		return t
+	}
+	host := f.server.Hostname()
+	var at []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		at, answered = []netip.Addr{ip}, nil
+	} else {
+		at = f.reached(f.names.Last(host))
+	}
+	var now try
+	if len(at) > 0 {
+		now = begin(at[0])
+	}
+	var err error
+	for over := false; !over; {
+		select {
+		case err = <-now.done:
+			// What was known may no longer hold: then the resolver's answer is waited for.
+			over = err == nil || answered == nil
+			now.done = nil
+		case answer := <-answered:
+			answered = nil
+			if answer == nil {
+				return // ctx is done: nothing came
+			}
+			said := f.reached(addressesIn(answer))
+			switch {
+			case len(said) == 0 && len(at) == 0:
+				now = begin(netip.Addr{}) // it says nowhere: looked up as any name
+			case len(said) == 0 || len(at) > 0 && slices.Contains(said, at[0]):
+				over = now.done == nil
+			default:
+				f.names.Learned(host, said)
+				if now.stop != nil {
+					now.stop()
+				}
+				at, now = said, begin(said[0])
+			}
+		}
+	}
+	if came, _ := f.net.Came(); came >= transport.ProofSize || ctx.Err() != nil {
 		return
 	}
+	// The server's doing, not the tunnel's: nothing is known of that.
 	f.mu.Lock()
-	f.rtt = time.Since(began)
+	f.failed = true
 	f.mu.Unlock()
-	go ask.goOn(ctx)
+	f.log.Info("whether the tunnel carries more than its first packets could not be seen: the server that fills it did not", "err", err)
+}
 
-	// The answer says where the server is: it need not be looked up again.
-	at := addressIn(answer)
+// reached are those of addrs the tunnel leads to.
+func (f *filler) reached(addrs []netip.Addr) []netip.Addr {
+	return slices.DeleteFunc(slices.Clone(addrs), func(a netip.Addr) bool { return !f.net.Reaches(a) })
+}
+
+// fetch makes the requests of the server, at at if that is an address, and returns
+// what went wrong with one, once all are over.
+func (f *filler) fetch(ctx context.Context, at netip.Addr) error {
 	client := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if _, port, err := net.SplitHostPort(address); err == nil && at.IsValid() {
@@ -170,17 +246,5 @@ func (f *filler) fill(ctx context.Context, began time.Time) {
 		})
 	}
 	wg.Wait()
-	if came, _ := f.net.Came(); came >= transport.ProofSize || ctx.Err() != nil {
-		return
-	}
-	// The server's doing, not the tunnel's: nothing is known of that.
-	f.mu.Lock()
-	f.failed = true
-	f.mu.Unlock()
-	for _, err := range errs {
-		if err != nil {
-			f.log.Info("whether the tunnel carries more than its first packets could not be seen: the server that fills it did not", "err", err)
-			return
-		}
-	}
+	return cmp.Or(errs...)
 }
