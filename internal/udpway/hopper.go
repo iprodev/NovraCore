@@ -19,10 +19,10 @@ import (
 
 // Hopper is the client's end of the server's ports: it sends to one of them
 // at a time, going on to the next every so often, before the network stops
-// the one it is on where it was learned after how much that is (Limits), and
-// when it is told that nothing comes on it any more (Stopped), from when on
-// each begins as a call does; and takes what comes from any of them as from
-// the server. The ports come in an order drawn
+// the one it is on where it was learned after how much that is, and when it is
+// told that nothing comes on it any more (Stopped): from then on each begins as
+// a call does, and is kept where that helps (Limits). It takes what comes from
+// any of them as from the server. The ports come in an order drawn
 // for the connection, each once; after them all another socket is opened, to
 // a filter connections that were not seen before, and they come again in
 // another order. With one port each move is to another socket.
@@ -255,18 +255,25 @@ func (h *Hopper) due(f *flow, now time.Time) bool {
 	if began == 0 {
 		return false
 	}
-	if !f.call && f.after != leftMute && h.limits.calling() == callsGo {
+	calls, every := h.limits.calling() == callsGo, h.every
+	switch {
+	case calls && !f.call && f.after != leftMute:
 		return true // it began before that was known
-	}
-	if f.lent && f.heard.Load() == 0 && now.UnixNano()-began >= int64(callWaits) {
+	case f.call && firstDue(f.sent, now.UnixNano()):
+		// A filter has forgotten it, and may have taken what the server sent
+		// since for the beginning of something else.
 		return true
+	case f.lent && f.heard.Load() == 0 && now.UnixNano()-began >= int64(callWaits):
+		return true
+	case calls && f.call:
+		every = 0 // let through as it is, where the next has to be taken for a call again
 	}
 	after, within := h.limits.now()
 	if after > 0 && int(f.up.Load()+f.down.Load()) >= after {
 		return true
 	}
-	if within == 0 || h.every > 0 && h.every < within {
-		within = h.every
+	if within == 0 || every > 0 && every < within {
+		within = every
 	}
 	return within > 0 && now.UnixNano()-began >= int64(within)
 }

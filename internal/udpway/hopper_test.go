@@ -257,8 +257,9 @@ func lasts(t *testing.T, h *Hopper, questions int) (silent []int) {
 
 // A port on which nothing comes any more is left for the next, which begins as
 // a call does; and where that answers, the first was stopped, and each begins
-// so from then on, for all the ways on the network. A network that lets those
-// through never stops another, and nothing is counted.
+// so from then on, for all the ways on the network. Where the network lets
+// those through none is stopped again, nothing is counted, and each way keeps
+// the one it is on.
 func TestAfterAStoppedPortEachBeginsAsACall(t *testing.T) {
 	const most = 24 // packets from the client
 	s := newServerOf(t, 10, func(n int, call bool) bool { return !call && n > most })
@@ -297,8 +298,8 @@ func TestAfterAStoppedPortEachBeginsAsACall(t *testing.T) {
 			t.Fatalf("a way made later: %v", err)
 		}
 	}
-	if calls, others := s.begun(); calls < 5 || others != 2 {
-		t.Errorf("%d ports began as calls do, %d did not", calls, others)
+	if calls, others := s.begun(); calls != 3 || others != 2 {
+		t.Errorf("%d ports began as calls do, one for each of three ways; %d did not", calls, others)
 	}
 }
 
@@ -501,19 +502,21 @@ func TestHopperCloses(t *testing.T) {
 }
 
 // What goes first goes on each port before its first packet, and once more
-// after a silence: what was learned to, where something was.
+// after a silence, as a call's does on another port: what was learned to, where
+// something was.
 func TestWhatGoesFirstOnEachPort(t *testing.T) {
 	for _, tc := range []struct {
-		own  string
-		l    *Limits
-		want []string
+		own     string
+		l       *Limits
+		want    []string
+		sockets int
 	}{
-		{FirstDNS, nil, []string{"dns", "q1", "q2", "dns", "q3", "dns", "q4"}},
-		{"", nil, []string{"q1", "q2", "q3", "q4"}},
-		{"", NewLimits(Learned{}, nil, nil), []string{"q1", "q2", "q3", "stun", "stun", "q4"}},
-		{FirstSTUN, NewLimits(Learned{}, nil, nil), []string{"stun", "stun", "q1", "q2", "stun", "stun", "q3", "stun", "stun", "q4"}},
-		{FirstDNS, NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil), []string{"stun", "stun", "q1", "q2", "stun", "stun", "q3", "stun", "stun", "q4"}},
-		{FirstSTUN, NewLimits(Learned{Calls: int(callsUseless), Judged: time.Now()}, nil, nil), []string{"q1", "q2", "q3", "q4"}},
+		{FirstDNS, nil, []string{"dns", "q1", "q2", "dns", "q3", "dns", "q4"}, 2},
+		{"", nil, []string{"q1", "q2", "q3", "q4"}, 2},
+		{"", NewLimits(Learned{}, nil, nil), []string{"q1", "q2", "q3", "stun", "stun", "q4"}, 2},
+		{FirstSTUN, NewLimits(Learned{}, nil, nil), []string{"stun", "stun", "q1", "q2", "stun", "stun", "q3", "stun", "stun", "q4"}, 3},
+		{FirstDNS, NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil), []string{"stun", "stun", "q1", "q2", "stun", "stun", "q3", "stun", "stun", "q4"}, 3},
+		{FirstSTUN, NewLimits(Learned{Calls: int(callsUseless), Judged: time.Now()}, nil, nil), []string{"q1", "q2", "q3", "q4"}, 2},
 	} {
 		s := newServerOf(t, 1, nil)
 		h := s.hopper(t, HopperConfig{First: tc.own, Limits: tc.l})
@@ -538,8 +541,8 @@ func TestWhatGoesFirstOnEachPort(t *testing.T) {
 			}
 		}
 		s.mu.Unlock()
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("own %q, %+v: sent %q, want %q", tc.own, tc.l, got, tc.want)
+		if !slices.Equal(got, tc.want) || s.sockets() != tc.sockets {
+			t.Errorf("own %q, %+v: sent %q over %d sockets, want %q over %d", tc.own, tc.l, got, s.sockets(), tc.want, tc.sockets)
 		}
 	}
 }
