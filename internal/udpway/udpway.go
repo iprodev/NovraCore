@@ -3,7 +3,8 @@
 // Package udpway is what the quic way does with packets below QUIC: it
 // scrambles them with a password, so that they are not seen to be QUIC at
 // all, and it spreads them over a range of the server's UDP ports, moving
-// from one to the next, so that one port blocked or slowed is soon left.
+// from one to the next, so that one port blocked or slowed is soon left, and
+// one the network stops after so many packets is left before (Limits).
 package udpway
 
 import (
@@ -11,12 +12,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
-	"math/big"
 	"net"
 	"net/netip"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20"
@@ -106,92 +105,6 @@ func setWriteBuffer(pc net.PacketConn, n int) error {
 	}
 	return nil
 }
-
-// Hopper is the client's end of a range of ports: one socket that sends to
-// one of the server's ports at a time, moving to another chosen at random
-// every so often, and takes what comes from any of them as from the server.
-type Hopper struct {
-	conn  *net.UDPConn
-	ip    netip.Addr
-	ports []uint16
-	every time.Duration
-	peer  *net.UDPAddr
-
-	port   atomic.Uint32
-	moveAt atomic.Int64
-
-	// first is what is sent to each port before the first packet to it
-	// (Greet); greeted, the port it was last sent to.
-	first   string
-	greetMu sync.Mutex
-	greeted uint16
-}
-
-// Greet has h send the packets kind sends first (FirstPackets) to each
-// port before its first packet there: a port is a flow of its own to a
-// filter. Called before h is used.
-func (h *Hopper) Greet(kind string) { h.first = kind }
-
-// NewHopper hops over ports of ip with conn, an unconnected socket, moving
-// every so often. The peer it reports for every packet is ip at the first
-// port.
-func NewHopper(conn *net.UDPConn, ip netip.Addr, ports []uint16, every time.Duration) (*Hopper, error) {
-	if len(ports) == 0 {
-		return nil, errors.New("udpway: no ports to hop over")
-	}
-	h := &Hopper{conn: conn, ip: ip.Unmap(), ports: ports, every: every, peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip.Unmap(), ports[0]))}
-	h.move()
-	return h, nil
-}
-
-// move goes to another port, at random.
-func (h *Hopper) move() {
-	n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(h.ports))))
-	h.port.Store(uint32(h.ports[n.Int64()]))
-	h.moveAt.Store(time.Now().Add(h.every).UnixNano())
-}
-
-// Port returns the port packets are sent to now.
-func (h *Hopper) Port() uint16 { return uint16(h.port.Load()) }
-
-func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
-	if h.every > 0 && time.Now().UnixNano() >= h.moveAt.Load() {
-		h.move()
-	}
-	to := netip.AddrPortFrom(h.ip, h.Port())
-	if h.first != "" {
-		h.greetMu.Lock()
-		first := h.greeted != to.Port()
-		h.greeted = to.Port()
-		h.greetMu.Unlock()
-		if first {
-			for _, b := range FirstPackets(h.first) {
-				h.conn.WriteToUDPAddrPort(b, to)
-			}
-		}
-	}
-	return h.conn.WriteToUDPAddrPort(p, to)
-}
-
-func (h *Hopper) ReadFrom(p []byte) (int, net.Addr, error) {
-	for {
-		n, from, err := h.conn.ReadFromUDPAddrPort(p)
-		if err != nil {
-			return 0, h.peer, err
-		}
-		if from.Addr().Unmap() == h.ip {
-			return n, h.peer, nil
-		}
-	}
-}
-
-func (h *Hopper) Close() error                       { return h.conn.Close() }
-func (h *Hopper) LocalAddr() net.Addr                { return h.conn.LocalAddr() }
-func (h *Hopper) SetDeadline(t time.Time) error      { return h.conn.SetDeadline(t) }
-func (h *Hopper) SetReadDeadline(t time.Time) error  { return h.conn.SetReadDeadline(t) }
-func (h *Hopper) SetWriteDeadline(t time.Time) error { return h.conn.SetWriteDeadline(t) }
-func (h *Hopper) SetReadBuffer(n int) error          { return h.conn.SetReadBuffer(n) }
-func (h *Hopper) SetWriteBuffer(n int) error         { return h.conn.SetWriteBuffer(n) }
 
 // Sockets is the server's end of a range of ports: many sockets, read as
 // one. What is sent to a client goes out of the socket it last sent to, so

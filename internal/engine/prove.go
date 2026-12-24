@@ -109,7 +109,8 @@ func carriedFill(ch *chain.Chain) bool {
 
 // prove waits for how the filling of ch's way goes, most at the longest.
 // Its stages are to make the way no more meanwhile (quiet): the bytes must
-// come over the one connection.
+// come over the one connection, though not over one port of the server's
+// where the connection can go on over another.
 func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
 	end := time.NewTimer(most)
 	defer end.Stop()
@@ -126,7 +127,7 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
 		case p.Came >= p.Asked:
 			out.health = healthy
 			return out
-		case p.Gone, own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT):
+		case p.Gone, own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
 			out.health = choked
 			return out
 		}

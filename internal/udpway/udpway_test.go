@@ -39,12 +39,8 @@ func TestHopping(t *testing.T) {
 		}
 	}()
 
-	cc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// What the client's socket sees, to know which port answered.
-	h, err := NewHopper(cc, netip.MustParseAddr("127.0.0.1"), ports, time.Millisecond)
+	h, err := NewHopper(HopperConfig{Addr: netip.MustParseAddr("127.0.0.1"), Ports: ports, Every: time.Millisecond,
+		Open: func() (*net.UDPConn, error) { return net.ListenUDP("udp4", nil) }})
 	if err != nil {
 		t.Fatal(err)
 	}

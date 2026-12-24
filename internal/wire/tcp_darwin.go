@@ -13,7 +13,7 @@ import (
 func connection(raw syscall.RawConn) (c Count, ok bool) {
 	raw.Control(func(fd uintptr) {
 		if info, err := unix.GetsockoptTCPConnectionInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_CONNECTION_INFO); err == nil {
-			c, ok = Count{int(info.Txpackets), int(info.Rxpackets), info.Txbytes, info.Rxbytes}, true
+			c, ok = Count{PacketsUp: int(info.Txpackets), PacketsDown: int(info.Rxpackets), BytesUp: info.Txbytes, BytesDown: info.Rxbytes}, true
 		}
 	})
 	return c, ok

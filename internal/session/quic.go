@@ -81,6 +81,7 @@ type quicOptions struct {
 type QUIC struct {
 	tunnel
 	names     *names.Resolver
+	limits    func() *udpway.Limits // transport.Env.PortLimits
 	below     transport.Stage
 	server    transport.Address
 	ports     []uint16
@@ -168,7 +169,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &QUIC{names: env.Names,
+	s := &QUIC{names: env.Names, limits: env.PortLimits,
 		below: below, server: server, ports: ports, every: every, first: opts.First, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
@@ -194,29 +195,15 @@ func (s *QUIC) Name() string                       { return QUICName }
 func (s *QUIC) Capabilities() transport.Capability { return transport.CapTunnel }
 
 // socket opens what QUIC's packets go through: straight over the network,
-// one socket that hops over the server's ports; through another stage, a
-// socket to the one port.
+// the server's ports, one after another; through another stage, a socket to
+// the one port.
 func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
-	if s.below.Name() == carrier.DirectName && len(s.ports) > 1 {
-		ip, err := s.resolve(ctx)
+	if s.below.Name() == carrier.DirectName {
+		h, err := s.hopper(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		network := "udp4"
-		if ip.Is6() {
-			network = "udp6"
-		}
-		conn, err := sockmark.ListenUDP(ctx, network)
-		if err != nil {
-			return nil, nil, err
-		}
-		h, err := udpway.NewHopper(conn, ip, s.ports, s.every)
-		if err != nil {
-			conn.Close()
-			return nil, nil, err
-		}
-		h.Greet(s.first)
-		return h, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, s.ports[0])), nil
+		return h, h.Peer(), nil
 	}
 	pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
 	if err != nil {
@@ -225,6 +212,50 @@ func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
 	// QUIC needs an address for its peer; the socket has only the one.
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
 	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
+}
+
+// hopper is the client's end of the server's ports. Where there is one, its
+// sockets are connected to it, so that the system says at once where nothing
+// listens there, and it is left for another socket's only where the network
+// stops it.
+func (s *QUIC) hopper(ctx context.Context) (*udpway.Hopper, error) {
+	c := udpway.HopperConfig{Ports: s.ports, First: s.first, Meter: wire.Of(ctx)}
+	if s.limits != nil {
+		c.Limits = s.limits()
+	}
+	later := context.WithoutCancel(ctx) // sockets opened once the way is up
+	if len(s.ports) == 1 {
+		conn, err := s.names.Dial(ctx, sockmark.Dialer(), "udp", s.server.String())
+		if err != nil {
+			return nil, err
+		}
+		first, ok := conn.(*net.UDPConn)
+		if !ok {
+			conn.Close()
+			return nil, fmt.Errorf("session quic: %T is no UDP socket", conn)
+		}
+		at := first.RemoteAddr().(*net.UDPAddr).AddrPort()
+		c.Addr = at.Addr()
+		c.Open = func() (*net.UDPConn, error) {
+			if conn := first; conn != nil {
+				first = nil
+				return conn, nil
+			}
+			return sockmark.DialUDP(later, at)
+		}
+		return udpway.NewHopper(c)
+	}
+	ip, err := s.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	network := "udp4"
+	if ip.Is6() {
+		network = "udp6"
+	}
+	c.Addr, c.Every = ip, s.every
+	c.Open = func() (*net.UDPConn, error) { return sockmark.ListenUDP(later, network) }
+	return udpway.NewHopper(c)
 }
 
 func (s *QUIC) resolve(ctx context.Context) (netip.Addr, error) {
@@ -277,6 +308,7 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	if err != nil {
 		return nil, err
 	}
+	hopper, _ := pc.(*udpway.Hopper)
 	pc = wire.Datagrams(ctx, pc)
 	if s.obfs != "" {
 		pc = udpway.Scramble(pc, s.obfs)
@@ -317,11 +349,24 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		closeAll()
 		return nil, handshakeError(ctx, err)
 	}
-	return (&leg{conn: secure, raw: sc, close: func() {
+	l := &leg{conn: secure, raw: sc, close: func() {
 		sc.Close()
 		closeAll()
-	}}).agreedOn(agreed), nil
+	}}
+	if hopper != nil {
+		l.ports = quicPorts{hopper, conn}
+	}
+	return l.agreedOn(agreed), nil
 }
+
+// quicPorts are the server's ports a QUIC connection can go on over (ports).
+type quicPorts struct {
+	*udpway.Hopper
+	conn *quic.Conn
+}
+
+// RTT is how soon the far end answers QUIC's packets.
+func (p quicPorts) RTT() time.Duration { return p.conn.ConnectionStats().SmoothedRTT }
 
 // peerFixed reports every packet as from the one peer.
 type peerFixed struct {

@@ -283,6 +283,9 @@ type Engine struct {
 	// falses is what was found of the addresses applications were given
 	// on the local network, by network (falseaddr.go).
 	falses falsehoods
+	// ports is what the networks were seen to let through each of a
+	// server's ports.
+	ports portLimits
 	// onNetwork is the network last seen, for a while (networkNow).
 	onNetwork networkSeen
 	// forcedAt is when the session last had to leave a way (its way

@@ -649,3 +649,41 @@ func TestPingsAreSpread(t *testing.T) {
 	srv.Close()
 	split.Close()
 }
+
+// Two ways, each passed over in its turn, one of them for another taken in
+// its place: the first that answers again carries the session, whichever
+// carried it last. (It stood still for half a minute, both its ways
+// answering.)
+func TestDurableGoesOnOverTheFirstToAnswerAgain(t *testing.T) {
+	server := serverDurable
+	server.firstPing = [2]time.Duration{} // pinged as they are made, not in the middle of this
+	a, b := newDurable(clientDurable, nil), newDurable(server, nil)
+	defer a.Close()
+	defer b.Close()
+	joinWay(t, a, b, 0, false)
+	both(t, a, b, 64<<10, nil)
+	first := b.ways[0]
+	_, silent := joinWay(t, a, b, 0, false)
+	b.mu.Lock()
+	second := b.ways[1]
+	b.passOver(first) // the client took the second in its place
+	b.primary = second
+	b.mu.Unlock()
+	both(t, a, b, 64<<10, nil)
+
+	// The second is late with an answer, and the first is the best there is.
+	silent.Store(true)
+	b.mu.Lock()
+	b.passOver(second)
+	b.primary = first
+	second.pingNow = true
+	b.mu.Unlock()
+	second.kick()
+	time.Sleep(100 * time.Millisecond)
+	silent.Store(false)
+	began := time.Now()
+	both(t, a, b, 64<<10, nil)
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("the session went on only after %v", took)
+	}
+}

@@ -72,7 +72,7 @@ func TestDatagramsAreCounted(t *testing.T) {
 	b.WriteTo([]byte("y"), a.LocalAddr())
 	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
 	pc.ReadFrom(make([]byte, 10))
-	if p, ok := m.Count(); !ok || p != (Count{3, 1, 3, 1}) {
+	if p, ok := m.Count(); !ok || p != (Count{PacketsUp: 3, PacketsDown: 1, BytesUp: 3, BytesDown: 1}) {
 		t.Errorf("%+v %v", p, ok)
 	}
 }

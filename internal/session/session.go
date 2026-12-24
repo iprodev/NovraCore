@@ -113,6 +113,24 @@ type leg struct {
 	// outgrown, if set, is closed once the link below has no room any
 	// more for the packets the server sends on it (transport.Outgrower).
 	outgrown <-chan struct{}
+	// ports, if set, is what goes on over another of the server's ports.
+	ports ports
+}
+
+// ports is a connection that can go on over another of its server's ports,
+// with all that is under way on it (QUIC's).
+type ports interface {
+	// Quiet is since when nothing has come on the port it is on: since a
+	// packet last came, or since the first went; now where none has.
+	Quiet() time.Time
+	// Stopped has it go on over another: nothing comes on the one it is on,
+	// though an answer is due.
+	Stopped()
+	// InARow is how often it was so with nothing having come since on any
+	// port it went on to.
+	InARow() int
+	// RTT is how soon the far end answers its packets.
+	RTT() time.Duration
 }
 
 // agreedOn sets what l's handshake agreed on, and returns l.

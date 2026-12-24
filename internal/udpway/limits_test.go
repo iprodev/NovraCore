@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package udpway
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+// passing is a port that let so many packets through until at.
+func passing(l *Limits, packets int, at time.Time) *flow {
+	f := &flow{}
+	f.began.Store(at.Add(-time.Second).UnixNano())
+	f.heard.Store(at.UnixNano())
+	f.down.Store(int64(packets))
+	l.began(f, at)
+	return f
+}
+
+func TestLimitsLearn(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		packets int
+		lived   time.Duration
+		learned bool
+		after   int
+		within  time.Duration
+	}{
+		{"a third of what went through", 45, 300 * time.Millisecond, true, 15, 0},
+		{"no fewer than five", 9, 0, true, 5, 0},
+		{"no more than 64", 390, 0, true, 64, 0},
+		{"fewer than eight: packets were lost", 7, time.Second, false, 0, 0},
+		{"400 or more: nothing is counted", 400, 500 * time.Millisecond, true, 0, 0},
+		{"stopped after some seconds: half as long", 5000, 8 * time.Second, true, 0, 4 * time.Second},
+		{"no less than a second", 5000, 1600 * time.Millisecond, true, 0, time.Second},
+		{"no longer than ports are used anyway", 5000, 70 * time.Second, true, 0, 0},
+		{"both", 60, 4 * time.Second, true, 20, 2 * time.Second},
+	} {
+		l := NewLimits(Learned{}, nil, nil)
+		f := passing(l, tc.packets, now)
+		if got := l.stopped(f, tc.packets, tc.lived, now); got != tc.learned {
+			t.Errorf("%s: learned %v", tc.name, got)
+		}
+		if after, within := l.now(); after != tc.after || within != tc.within {
+			t.Errorf("%s: left after %d packets and %v, want %d and %v", tc.name, after, within, tc.after, tc.within)
+		}
+	}
+
+	// Another port let three times as much through within the last minute:
+	// packets were lost. Not one of longer ago, nor the port itself.
+	l := NewLimits(Learned{}, nil, nil)
+	f := passing(l, 45, now)
+	passing(l, 135, now.Add(-30*time.Second))
+	if l.stopped(f, 45, 0, now) || l.after.Load() != 0 {
+		t.Error("learned of a port where another let three times as much through")
+	}
+	if !l.stopped(f, 45, 0, now.Add(31*time.Second)) || l.after.Load() != 15 {
+		t.Error("a port of a minute ago counts still")
+	}
+
+	// The fewest of the last hour stands.
+	l.stopped(passing(l, 90, now), 90, 0, now.Add(10*time.Minute))
+	if n := l.after.Load(); n != 15 {
+		t.Errorf("after one of 45 and one of 90, ports are left after %d", n)
+	}
+	l.stopped(passing(l, 90, now.Add(2*time.Hour)), 90, 0, now.Add(2*time.Hour))
+	if n := l.after.Load(); n != 30 {
+		t.Errorf("two hours after the one of 45, one of 90: ports are left after %d", n)
+	}
+	var none *Limits
+	if none.left(now, true); !none.stopped(f, 45, 0, now) || none.stopped(f, 5, 0, now) {
+		t.Error("where nothing is learned a stopped port is told of all the same")
+	}
+}
+
+func TestLimitsLoosen(t *testing.T) {
+	now := time.Now()
+	left := func(l *Limits, n int, at time.Time) (after int) {
+		for range n {
+			l.left(at, false)
+		}
+		after, _ = l.now()
+		return after
+	}
+	stops := func(n int) *Limits {
+		l := NewLimits(Learned{}, nil, nil)
+		for range n {
+			l.stopped(passing(l, 45, now), 45, 0, now)
+		}
+		return l
+	}
+	// One alone may have been chance: twice as much after every eight.
+	l := stops(1)
+	for i, want := range []int{15, 30, 60, 120, 240, 0} {
+		if got := left(l, min(i, 1)*calmMovesOnce, now); got != want {
+			t.Errorf("a single port stopped, %d ports later: %d, want %d", i*calmMovesOnce, got, want)
+		}
+	}
+	if l.stopped(passing(l, 45, now), 45, 0, now); left(l, calmMovesOnce, now) != 30 {
+		t.Error("the next after nothing was counted any more is not the first again")
+	}
+	// Twice: after 64, and for an hour not more than half of what went through.
+	l = stops(2)
+	if a, b, c := left(l, calmMoves-1, now), left(l, 1, now), left(l, calmMoves, now.Add(50*time.Minute)); a != 15 || b != 22 || c != 22 {
+		t.Errorf("after 63, 64 and 128 ports: %d, %d, %d", a, b, c)
+	}
+	if n := left(l, calmMoves, now.Add(61*time.Minute)); n != 44 {
+		t.Errorf("an hour after the last: %d", n)
+	}
+	// Leaving them that fast is on a network that counts nothing.
+	l = stops(2)
+	for _, want := range []int{30, 60, 120, 240, 0, 0} {
+		l.left(now, true)
+		if n, _ := l.now(); n != want {
+			t.Errorf("left that fast: %d, want %d", n, want)
+		}
+	}
+	// By time as by packets.
+	l = NewLimits(Learned{}, nil, nil)
+	for range 2 {
+		l.stopped(passing(l, 1000, now), 1000, 8*time.Second, now)
+	}
+	left(l, calmMoves, now)
+	if _, w := l.now(); w != 4*time.Second {
+		t.Errorf("within the hour ports are used for %v, stopped after 8 s", w)
+	}
+	for _, want := range []time.Duration{8 * time.Second, 16 * time.Second, 0} {
+		left(l, calmMoves, now.Add(2*time.Hour))
+		if _, w := l.now(); w != want {
+			t.Errorf("for %v, want %v", w, want)
+		}
+	}
+}
+
+func TestLimitsAreKept(t *testing.T) {
+	kept := make(chan struct{}, 8)
+	l := NewLimits(Learned{}, nil, func() { kept <- struct{}{} })
+	now := time.Now()
+	l.stopped(passing(l, 60, now), 60, 3*time.Second, now)
+	select {
+	case <-kept:
+	case <-time.After(2 * time.Second):
+		t.Fatal("not kept")
+	}
+	raw, err := json.Marshal(l.Learned())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Learned
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	again := NewLimits(back, nil, nil)
+	if after, within := again.now(); after != 20 || within != 1500*time.Millisecond || again.known != 1 {
+		t.Errorf("learned %s, and after a restart %d, %v, %d", raw, after, within, again.known)
+	}
+	back.Stops[0].At = now.Add(-learnedFor)
+	if after, within := NewLimits(back, nil, nil).now(); after != 0 || within != 0 || !back.Stale(now) {
+		t.Errorf("a day later: %d, %v", after, within)
+	}
+	if !(Learned{}).Stale(now) {
+		t.Error("nothing learned, and kept")
+	}
+}
