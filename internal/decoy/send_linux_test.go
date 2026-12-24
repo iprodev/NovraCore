@@ -472,6 +472,32 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		t.Errorf("the server was asked for %q", name)
 	}
 
+	// One that is lost did not, though the server refuses what comes in its
+	// place, as it would a decoy that is sent again.
+	r.watch(nil, nil)
+	var refuses net.Listener
+	r.far.in(t, func() { refuses, err = net.Listen("tcp4", farIP+":9443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refuses.Close()
+	go func() {
+		if c, err := refuses.Accept(); err == nil {
+			c.Read(make([]byte, 4096))
+			c.Write([]byte{0x15, 3, 3, 0, 2, 2, 40}) // an alert: no handshake
+			io.Copy(io.Discard, c)
+			c.Close()
+		}
+	}()
+	r.near.in(t, func() { raw, err = net.Dial("tcp4", farIP+":9443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = decoy.Client(raw.(*net.TCPConn), fake, 11)
+	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || errors.Is(err, unix.ECONNRESET) || c.Arrived() {
+		t.Errorf("a server that refuses: %v, the decoy taken to have arrived: %v", err, c.Arrived())
+	}
+
 	// One whose connection a filter resets, for its name, did not.
 	reset := make(chan net.Conn, 1)
 	r.watch(func(p packet) bool {

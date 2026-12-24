@@ -1328,9 +1328,11 @@ bytes:
   arrived: nothing had to be sent again, and the server answers, or has
   acknowledged all of it. Through eight fewer is the least; where it arrives
   then too, as behind a box that makes TCP anew, no decoy goes on that network
-  for six hours. Nor does one after four in a row that nothing answered, the
-  distance counted anew after two. To a server nearer than four routers none
-  goes. A distance that was set is taken as it is, and none of this learned of
+  for six hours. Nor does one after four in a row that nothing answered, or
+  that were answered with something else, the distance counted anew after two: a
+  system that copies what a socket is given (Linux before 4.17, over a device
+  that takes a packet from one place in memory alone) sends the decoy itself
+  again. To a server nearer than four routers none goes. A distance that was set is taken as it is, and none of this learned of
   it. *With an urgent byte* in the middle of the name (`MSG_OOB`) the filter
   reads a name that is none, and the server's system takes the byte out again;
   this every system can. Where either cannot be done, the message goes as it

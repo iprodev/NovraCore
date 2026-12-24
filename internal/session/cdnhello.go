@@ -49,6 +49,11 @@ const decoysFurther = 3
 // ClientHello.
 var errArrived = errors.New("the decoy arrived at the server")
 
+// errNotMeant: the server answered, and not what the decoy stood for. A system
+// that copies what a socket is given sends the decoy itself again, as Linux does
+// before 4.17 over a device that takes a packet from one place in memory alone.
+var errNotMeant = errors.New("what the server answered is not what was meant: the system may have sent the decoy again")
+
 // behindDecoy makes TLS to the CDN at at behind a decoy, with each name in turn
 // until one gets through: what worked last on the network first.
 func (s *CDN) behindDecoy(ctx context.Context, at transport.Address) (net.Conn, error) {
@@ -167,8 +172,13 @@ func (s *CDN) behind(ctx context.Context, at transport.Address, name string, way
 		return nil, errors.Join(errArrived, err)
 	case cut(err):
 		ways.Known.Failed(name)
-	case errors.Is(err, os.ErrDeadlineExceeded) && ways.TTL == 0:
+		return nil, err
+	}
+	if ways.TTL == 0 {
 		ways.Known.Answered(to, false)
+	}
+	if !stopped(err) {
+		err = errors.Join(errNotMeant, err)
 	}
 	return nil, err
 }
