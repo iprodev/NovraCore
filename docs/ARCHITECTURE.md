@@ -1363,6 +1363,29 @@ bytes:
   *IPv6.* Where the device has IPv6 of its own, the CDN's IPv6 address is tried
   ahead of its others, whatever form the way is in: a filter may look at IPv4
   alone.
+  Tried with Cloudflare itself from GitHub's machines (`ech.yml`): both forms
+  are taken, the decoy lost after 11 of 13 routers, 1 MiB carried behind each.
+  Measured with the real programs over a line of 12 routers with a filter at the
+  fourth that reads names out of TCP's bytes (branch `lab`), over the way through
+  a CDN alone, four runs each: messages answered within 3 s, how long a page
+  takes, and how soon the first connection was made. No decoy arrived in any.
+
+  | the filter | v0.82.0 | v0.83.0 |
+  |---|---|---|
+  | carries 40 packets of what shows the server's name | 0 %, no page, 17 s | 100 %, 1.2 s, 4.8 s |
+  | the same, 6 or 12 packets | not connected in 90 s | 100 %, 1.3 s, 4.7 s |
+  | the same, 40, and lets the second name of the list through alone | 0 %, no page, 62 s | 100 %, 1.2 s, 9.4 s |
+  | the same, 40, on a line of 250 ms that loses 3 % | 0 %, no page, 83 s | 100 %, 3.5 s, 6.6 s |
+  | resets what shows the server's name | not connected in 90 s | 100 %, 1.2 s, 2.0 s |
+  | the same, the CDN two routers away, too near for a decoy | not connected in 90 s | 100 %, 1.2 s, 2.0 s |
+  | 40 packets, with a QUIC way beside | 100 %, 1.4 s, 7.5 s | 100 %, 1.4 s, 4.4 s |
+  | none | 100 %, 1.3 s, 1.4 s | 100 %, 1.3 s, 1.4 s |
+  | none, on a line of 250 ms that loses 3 % | 100 %, 3.4 s, 3.0 s | 100 %, 3.5 s, 3.0 s |
+
+  Where a name was let through before, the next connection is made in 1.6 s and
+  shows that name alone. Where nothing is stopped the server's own name is all
+  that is seen (66 first connections of each version on the line that loses, 26
+  on the other).
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for
