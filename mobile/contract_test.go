@@ -284,6 +284,19 @@ func TestWhatTheAppReads(t *testing.T) {
 	answers["error, cdn scan of a profile with no CDN way"] = steady(t, err.Error())
 	ask("cdn.cancel", "cdn.cancel", nil)
 	ask("profiles.delete", "profiles.delete", map[string]any{"id": "home"})
+	// What holds of the ways through one: what their server gives, what the
+	// user set, and what comes with Novra.
+	edge, err := config.EncodeLink(cdnProfile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(s.Call("profiles.import", `{"link":"`+edge+`"}`))
+	changed.CDN.Forms = []string{"whole", "oob"}
+	must(s.Call("settings.put", string(must(json.Marshal(map[string]any{"settings": changed})))))
+	ask("cdn.now", "cdn.now", map[string]any{"id": "edge"})
+	changed.CDN = config.CDNSettings{}
+	must(s.Call("settings.put", string(must(json.Marshal(map[string]any{"settings": changed})))))
+	must(s.Call("profiles.delete", `{"id":"edge"}`))
 
 	// One that does: of its two resolvers one is the tunnel's server and
 	// the other does not answer, and the network's own is not there.
@@ -381,6 +394,19 @@ func TestWhatTheAppReads(t *testing.T) {
 	}
 }
 
+// cdnProfile is of a server with two ways through a CDN, whose operator set the
+// names the second shows and how far they go.
+func cdnProfile(t *testing.T) config.Profile {
+	t.Helper()
+	var p config.Profile
+	if err := json.Unmarshal([]byte(`{"schema":1,"id":"edge","name":"Edge","chains":[
+		{"exit":{"type":"relay"},"session":{"type":"cdn","host":"cdn.example.test","path":"/x","server_key":"aa","fragment":false},"carrier":{"type":"direct"}},
+		{"exit":{"type":"relay"},"session":{"type":"cdn","host":"cdn.example.test","path":"/x","server_key":"aa","hello":{"as":"decoy","names":["a.example.test","b.example.test"],"ttl":7,"clean":["192.0.2.80"]}},"carrier":{"type":"direct"}}]}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // steady reads an answer and gives what differs from run to run a fixed
 // value: times, the network's name, the program's version, the counts, and a link,
 // which is as long as its profile and packed as the library packs it.
@@ -411,6 +437,7 @@ func steady(t *testing.T, text string) any {
 		"ms":             120,
 		"made":           "2026-01-02T03:04:05Z",
 		"fetched":        "2026-01-02T03:04:05Z",
+		"decoys":         true,
 	}
 	var walk func(any)
 	walk = func(v any) {

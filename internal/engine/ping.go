@@ -171,6 +171,7 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 	var wg sync.WaitGroup
 	for i, p := range profiles {
 		out[i].ID = p.ID
+		e.noteHellos(p.ID, p.Chains)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -355,7 +356,7 @@ func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinge
 	start := time.Now()
 	bctx, cancel := context.WithDeadline(ctx, start.Add(o.Timeout))
 	defer cancel()
-	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(), c)
+	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(c), c)
 	if err != nil {
 		return pinged{}, err
 	}
@@ -383,7 +384,7 @@ func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinge
 		}
 		asked <- err
 	}()
-	p := prove(pctx, ch, pingMore)
+	p := prove(pctx, ch, pingMore, nil)
 	if p.health == choked {
 		cancel()
 		<-asked
@@ -446,11 +447,13 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 		r.Reason = "no_way"
 		return
 	}
-	order = config.DNSLast(p.Chains, order)
+	network := e.networkNow()
+	order = config.DNSLast(p.Chains, e.byForms(network, p.Chains, order))
+	ready := func(i int) bool { return !e.helloWaits(network, p.Chains[i]) }
 	start := time.Now()
 	var mu sync.Mutex
 	did := map[int]pinged{}
-	result := chain.Race(ctx, order, make([][]string, len(p.Chains)), chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
+	result := chain.Race(ctx, order, make([][]string, len(p.Chains)), ready, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
 		// The time each has is what is left of the profile's.
 		o := o
 		o.Timeout = max(time.Until(start.Add(o.Timeout)), time.Millisecond)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -38,6 +39,7 @@ const (
 // to be moved to, now.
 var (
 	provesSilent = 2500 * time.Millisecond
+	provesDoubt  = 1200 * time.Millisecond // for it to be suspected
 	provesMost   = 10 * time.Second
 	provesRace   = 5 * time.Second
 	provesMove   = 3 * time.Second
@@ -110,8 +112,9 @@ func carriedFill(ch *chain.Chain) bool {
 // prove waits for how the filling of ch's way goes, most at the longest.
 // Its stages are to make the way no more meanwhile (quiet): the bytes must
 // come over the one connection, though not over one port of the server's
-// where the connection can go on over another.
-func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
+// where the connection can go on over another. doubt, if not nil, is called once
+// the way has been silent for provesDoubt.
+func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func()) proof {
 	end := time.NewTimer(most)
 	defer end.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
@@ -130,6 +133,9 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
 		case p.Gone, own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
 			out.health = choked
 			return out
+		case doubt != nil && own.Silent > 0 && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT):
+			doubt()
+			doubt = nil
 		}
 		select {
 		case <-tick.C:
@@ -144,8 +150,8 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration) proof {
 // probeAndProve sees that ch, just built, carries: that a stream through it
 // is answered (probe), and that its way brings more than its first bytes.
 // Both are asked at once. Where the way is choked the error is errChoked.
-// On an error ch's stages are left quiet.
-func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string) (proof, error) {
+// On an error ch's stages are left quiet. doubt is prove's.
+func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string, doubt func()) (proof, error) {
 	quiet(ch, true)
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -157,7 +163,7 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 			cancel()
 		}
 	}()
-	p := prove(pctx, ch, knob(&provesRace))
+	p := prove(pctx, ch, knob(&provesRace), doubt)
 	if p.health == choked {
 		cancel()
 		<-probed
@@ -219,6 +225,12 @@ type round struct {
 	answered []wayAnswered
 	silent   []silentWay
 	tries    map[int]attempt // of those that connected
+	// suspects: a way through a CDN may have been stopped for the name it
+	// showed; plain, the steps of the tries of such ways that are under way,
+	// and decoys, when those behind a decoy began, by their chain (hellos.go).
+	suspects bool
+	plain    map[int]*phase.Phases
+	decoys   map[int]time.Time
 }
 
 type wayAnswered struct {
@@ -249,6 +261,69 @@ func (r *round) connected(index int, a attempt) {
 		r.tries = map[int]attempt{}
 	}
 	r.tries[index] = a
+}
+
+// suspect notes that a way may have been stopped for the name it showed.
+func (r *round) suspect() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.suspects = true
+}
+
+// suspected reports whether one may have been, or stands still as if it were.
+func (r *round) suspected() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, steps := range r.plain {
+		if standsStill(steps) {
+			return true
+		}
+	}
+	return r.suspects
+}
+
+// showing notes that a try of chain index, through a CDN with its own name to
+// be seen, begins, and gets through steps; and what it returns, that it ended.
+func (r *round) showing(index int, steps *phase.Phases) (ended func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.plain == nil {
+		r.plain = map[int]*phase.Phases{}
+	}
+	r.plain[index] = steps
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.plain, index)
+	}
+}
+
+// behindDecoy notes that a try of chain index, behind a decoy, begins; and what
+// it returns, that it ended.
+func (r *round) behindDecoy(index int) (ended func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.decoys == nil {
+		r.decoys = map[int]time.Time{}
+	}
+	r.decoys[index] = time.Now()
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.decoys, index)
+	}
+}
+
+// decoyWithin reports whether one began within d and is under way.
+func (r *round) decoyWithin(d time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, at := range r.decoys {
+		if time.Since(at) < d {
+			return true
+		}
+	}
+	return false
 }
 
 // went notes that chain index, ch, went silent; ch is closed at once where
@@ -302,7 +377,7 @@ func (e *Engine) settle(ctx context.Context, s *session, network string, r *roun
 				return
 			}
 			if !ok {
-				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count}
+				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count, Shown: shownOf(w.ch)}
 			}
 			c := s.held().Chains[w.index]
 			e.log.Info("the network stopped a way after its first packets while another answered", append([]any{"chain", c.Stages()}, w.p.attrs()...)...)

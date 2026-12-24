@@ -5,11 +5,25 @@ package warp
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/iprodev/novracore/internal/stunmsg"
 )
+
+// sentOn is a path that keeps what was sent on it.
+type sentOn struct {
+	net.PacketConn
+	sent [][]byte
+}
+
+func (s *sentOn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	s.sent = append(s.sent, bytes.Clone(b))
+	return len(b), nil
+}
 
 func TestNoise(t *testing.T) {
 	var sent [][]byte
@@ -43,13 +57,14 @@ func TestNoise(t *testing.T) {
 		}
 	}
 
-	// A STUN binding request: type, length, the magic cookie.
+	// As a call begins: two STUN requests, and nothing after them, whatever
+	// the count.
 	sent = nil
-	if err := (Noise{First: NoiseSTUN}).Send(context.Background(), write); err != nil {
+	if err := (Noise{First: NoiseSTUN, Count: 5, MinSize: 16, MaxSize: 64}).Send(context.Background(), write); err != nil {
 		t.Fatal(err)
 	}
-	if len(sent) != 1 || len(sent[0]) != 20 || !bytes.Equal(sent[0][:8], []byte{0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42}) || !IsNoise(sent[0]) {
-		t.Errorf("the imitated STUN request: %x", sent)
+	if len(sent) != 2 || !stunmsg.Is(sent[0]) || !stunmsg.Is(sent[1]) || len(sent[0]) != 96 || !IsNoise(sent[0]) || !IsNoise(sent[1]) {
+		t.Errorf("a call's beginning: %x", sent)
 	}
 
 	// None, and none that a link may not ask for.
@@ -71,6 +86,22 @@ func TestNoise(t *testing.T) {
 	}
 	if err := DefaultNoise.Validate(); err != nil {
 		t.Error(err)
+	}
+
+	// A path begins so once, ahead of whatever is first on it, and nothing is
+	// left for the handshakes; with any other noise it is for them.
+	link := &sentOn{}
+	if on, left := (Noise{First: NoiseSTUN, Count: 5}).Over(link); !left.None() {
+		t.Errorf("%+v is left", left)
+	} else {
+		on.WriteTo([]byte{1}, nil)
+		on.WriteTo([]byte{2}, nil)
+	}
+	if len(link.sent) != 4 || !stunmsg.Is(link.sent[0]) || !stunmsg.Is(link.sent[1]) || link.sent[2][0] != 1 || link.sent[3][0] != 2 {
+		t.Errorf("sent %x", link.sent)
+	}
+	if on, left := n.Over(link); on != net.PacketConn(link) || left != n || left.None() {
+		t.Errorf("a DNS question before each handshake: %+v left", left)
 	}
 
 	// Called off, it stops.

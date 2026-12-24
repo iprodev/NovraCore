@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 )
 
@@ -196,6 +197,14 @@ const (
 	FormH3ECH = "h3-ech"
 )
 
+// FormDecoy and FormOOB are the forms of a session through a CDN whose
+// ClientHello goes whole behind another that shows another name, or with an
+// urgent byte in its name ("hello", hellos.Option).
+const (
+	FormDecoy = hellos.Decoy
+	FormOOB   = hellos.Urgent
+)
+
 // FormRelay is the form of a WebRTC session through TURN relays alone
 // ("relays").
 const FormRelay = "relay"
@@ -204,8 +213,8 @@ const FormRelay = "relay"
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
 // TLS at all, FormH3 where it goes over HTTP/3, FormECH and FormH3ECH where
-// its name goes encrypted, FormRelay where it goes through relays; "" where
-// they say nothing.
+// its name goes encrypted, FormDecoy and FormOOB where another name is seen, or
+// none, FormRelay where it goes through relays; "" where they say nothing.
 func (s Stage) Form() string {
 	var o struct {
 		Fragment json.RawMessage   `json:"fragment"`
@@ -214,12 +223,18 @@ func (s Stage) Form() string {
 		ECH      map[string]string `json:"ech"`
 		Relays   []json.RawMessage `json:"relays"`
 		First    string            `json:"first"`
+		Hello    struct {
+			As string `json:"as"`
+		} `json:"hello"`
 	}
 	if json.Unmarshal(s.Options, &o) != nil {
 		return ""
 	}
 	if o.First != "" {
 		return o.First
+	}
+	if o.Hello.As != "" {
+		return o.Hello.As
 	}
 	if len(o.Relays) > 0 {
 		return FormRelay
@@ -254,8 +269,9 @@ func (s Stage) Form() string {
 }
 
 // withoutKeys is the stage without what is given anew while the way stays
-// the same: its ECH configurations, the names they are for kept, and the
-// credentials for its relays.
+// the same: its ECH configurations, the names they are for kept, the
+// credentials for its relays, the further addresses of a CDN, and what its
+// server gives for how it begins, the form kept.
 func (s Stage) withoutKeys() *Stage {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(s.Options, &fields) != nil {
@@ -276,6 +292,13 @@ func (s Stage) withoutKeys() *Stage {
 		}
 		fields["relays"], _ = json.Marshal(relays)
 	}
+	var hello struct {
+		As string `json:"as"`
+	}
+	if raw := fields["hello"]; raw != nil && json.Unmarshal(raw, &hello) == nil {
+		fields["hello"], _ = json.Marshal(hello)
+	}
+	delete(fields, "servers")
 	s.Options, _ = json.Marshal(fields)
 	return &s
 }
@@ -406,13 +429,16 @@ func (c Chain) Stages() string {
 // configuration: the same chain has the same digest wherever it stands in
 // a profile, and a chain that was changed has another. It is what the
 // engine files its memory of a chain under. Whether it is turned off, or
-// no longer given, is not part of it, nor what ECH configuration a session's name goes
-// encrypted with, nor its credentials for relays: a CDN changes its keys
-// every few hours, a link made another day has other credentials, and the
-// way is the same.
+// no longer given, is not part of it, nor what ECH configuration a session's
+// name goes encrypted with, nor its credentials for relays, nor the addresses of
+// a CDN it is tried at first, nor what its server gives for how it begins: a CDN
+// changes its keys every few hours, a link made another day has other
+// credentials, a panel gives other addresses and names, and the way is the same.
 func (c Chain) Digest() string {
 	c.Off, c.Old = false, false // the same way, on or off, given still or not
-	if c.Session != nil && (bytes.Contains(c.Session.Options, []byte(`"ech"`)) || bytes.Contains(c.Session.Options, []byte(`"relays"`))) {
+	if c.Session != nil && slices.ContainsFunc([]string{`"ech"`, `"relays"`, `"hello"`, `"servers"`}, func(key string) bool {
+		return bytes.Contains(c.Session.Options, []byte(key))
+	}) {
 		c.Session = c.Session.withoutKeys()
 	}
 	raw, err := json.Marshal(c)

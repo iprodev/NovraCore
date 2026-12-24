@@ -323,7 +323,8 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			if err != nil {
 				return nil, err
 			}
-			if err := noise.Send(ctx, func(b []byte) error { _, err := link.WriteTo(b, nil); return err }); err != nil {
+			link, before := noise.Over(link)
+			if err := before.Send(ctx, func(b []byte) error { _, err := link.WriteTo(b, nil); return err }); err != nil {
 				link.Close()
 				return nil, err
 			}

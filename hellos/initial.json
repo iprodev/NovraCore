@@ -1,0 +1,5 @@
+{
+  "names": ["chatgpt.com", "www.chess.com", "auth.vercel.com", "hcaptcha.com"],
+  "ttl": 0,
+  "forms": ["whole", "decoy", "oob", "ech", "pieces", "sni"]
+}

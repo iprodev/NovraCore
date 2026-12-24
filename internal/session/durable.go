@@ -185,7 +185,10 @@ var (
 // next at once: portsInARow of them, one after another, and for no longer than
 // portsWithin in all. Only then is it taken for silent as any other way is,
 // and another connection made. It is pinged soonPingPorts, not soonPing, after
-// the session's bytes went on it.
+// the session's bytes went on it; and once more halfway through its silence
+// where a packet came after the ping: the far end may have much to send again
+// before its answer, and be waiting to, as after a port was stopped, and
+// acknowledges the second at once where the port is open.
 const (
 	portSilent    = 700 * time.Millisecond
 	portsInARow   = 3
@@ -397,6 +400,7 @@ type way struct {
 	// nothing having come on the one it was on.
 	ports   ports
 	movedAt time.Time
+	shown   string // wayOptions'
 	// last is a way over DNS: it answers soon, its queries being small,
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
@@ -734,6 +738,8 @@ type wayOptions struct {
 	meter *wire.Meter
 	// ports, if set, is what goes on over another of the server's ports.
 	ports ports
+	// shown is the name a decoy showed on it (transport.Shows).
+	shown string
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -765,7 +771,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, name: o.name, from: o.from, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, ports: o.ports, shown: o.shown, name: o.name, from: o.from, began: now, heard: now, progress: now}
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
@@ -996,6 +1002,17 @@ func (d *durable) portSilentAfter(w *way) time.Duration {
 func (d *durable) portStopped(w *way, asked, now time.Time) bool {
 	return w.ports != nil && !w.leaving && w.ports.InARow() < portsInARow && now.Sub(asked) < portsWithin &&
 		now.Sub(w.portQuiet(asked)) >= d.portSilentAfter(w)
+}
+
+// asksPortAgain reports whether w is to be pinged once more on the port it is
+// on, and in how long it is where not yet: a packet came on it since w was last
+// pinged, and nothing since. Under mu.
+func (d *durable) asksPortAgain(w *way, now time.Time) (in time.Duration, again bool) {
+	quiet := w.ports.Quiet()
+	if !quiet.After(w.lastPing) {
+		return 0, false
+	}
+	return max(d.portSilentAfter(w)/2-now.Sub(quiet), 0), true
 }
 
 // nextPort has w go on over another of its server's ports. Under mu.
@@ -1977,10 +1994,15 @@ func (d *durable) writeLoop(w *way) {
 			}
 			if !w.pingAt.IsZero() {
 				w.pingNow = false
-				if d.portStopped(w, w.silentSince(), now) {
+				switch asked := w.silentSince(); {
+				case d.portStopped(w, asked, now):
 					// And asks there at once.
 					d.nextPort(w, now)
 					w.pingAt, w.pingNow = time.Time{}, true
+				case d.trying(w, asked, now):
+					if in, again := d.asksPortAgain(w, now); again && in == 0 {
+						w.pingAt, w.pingNow = time.Time{}, true
+					}
 				}
 			}
 			due := d.dueSince(w)
@@ -2102,6 +2124,9 @@ func (d *durable) nextWake(w *way) time.Duration {
 	case w.pingAt.IsZero():
 	case d.trying(w, asked, now):
 		next = min(next, d.portSilentAfter(w)-now.Sub(w.portQuiet(asked)), portsWithin-now.Sub(asked))
+		if in, again := d.asksPortAgain(w, now); again {
+			next = min(next, in)
+		}
 	case w.onChoke != nil && !w.chokeSaid:
 		next = min(next, max(d.chokeAfter(w)-now.Sub(w.owedSince()), 0))
 	}

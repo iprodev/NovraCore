@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/engine"
@@ -283,7 +284,7 @@ func decode(raw json.RawMessage, v any) error {
 func (s *Server) call(ctx context.Context, access Access, method string, params json.RawMessage) (any, error) {
 	if s.Engine == nil {
 		switch method {
-		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers, MethodCDNScan, MethodCDNCancel:
+		case MethodStatus, MethodConnect, MethodDisconnect, MethodSubscribe, MethodCheck, MethodScanStart, MethodScanCancel, MethodSpeed, MethodFaster, MethodResolvers, MethodCDNScan, MethodCDNCancel, MethodCDNNow:
 			return nil, errNoEngine
 		}
 	}
@@ -580,6 +581,21 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 	case MethodCDNCancel:
 		s.Engine.CancelCDNScan()
 		return nil, nil
+
+	case MethodCDNNow:
+		var p IDParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		profile, err := s.Store.Profile(p.ID)
+		if err != nil {
+			return nil, err
+		}
+		view := CDNView{Servers: s.Engine.CDNNow(profile), Initial: hellos.Initial(), Decoys: engine.Decoys()}
+		if view.Servers == nil {
+			view.Servers = []engine.CDNNow{}
+		}
+		return view, nil
 
 	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate, MethodGeoReset:
 		return s.routingCall(ctx, method, params)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -24,9 +25,12 @@ import (
 type cdnPlaces struct {
 	host    string
 	server  transport.Address
-	servers []transport.Address // the link's other addresses
-	own     func() []string     // the user's (transport.Env's CDN)
-	only    bool                // server alone
+	servers []transport.Address      // the link's other addresses
+	own     func() transport.CDNWays // whose addresses go before them (transport.Env's CDN)
+	only    bool                     // server alone
+	// six, if set, returns the server's IPv6 addresses, where the device has
+	// IPv6 (cdnSix): they are tried ahead of its others.
+	six func(context.Context) []transport.Address
 	// udp: over HTTP/3. An address that answers over TCP says nothing of
 	// UDP, nor the other way about.
 	udp bool
@@ -37,7 +41,7 @@ type cdnPlaces struct {
 
 // newCDNPlaces reads the addresses more in servers, each alone or with its
 // port.
-func newCDNPlaces(host string, server transport.Address, servers []string, own func() []string) (cdnPlaces, error) {
+func newCDNPlaces(host string, server transport.Address, servers []string, own func() transport.CDNWays) (cdnPlaces, error) {
 	p := cdnPlaces{host: host, server: server, own: own}
 	for _, a := range servers {
 		at, err := cdnAddress(a, server.Port())
@@ -66,8 +70,16 @@ func cdnAddress(a string, port uint16) (transport.Address, error) {
 }
 
 // cdnGood is, by the name a CDN serves a server under (and /udp for
-// HTTP/3), the address of it that last answered: tried first next time.
+// HTTP/3) and the network, the address of it that last answered: tried first
+// next time.
 var cdnGood sync.Map
+
+// goodAt is an address in cdnGood. afterSix: one over IPv6 was tried before it,
+// and did not answer as soon.
+type goodAt struct {
+	at       transport.Address
+	afterSix bool
+}
 
 // cdnStagger is how long an address is given alone before the next is
 // tried beside it; cdnSpread, within how long all are under way, however
@@ -77,43 +89,74 @@ var (
 	cdnSpread  = 6 * time.Second
 )
 
-// key is what the address that answers is kept under in cdnGood.
-func (p cdnPlaces) key() string {
+// key is what the address that answers on network is kept under in cdnGood.
+func (p cdnPlaces) key(network string) string {
+	k := p.host
 	if p.udp {
-		return p.host + "/udp"
+		k += "/udp"
 	}
-	return p.host
+	if network != "" {
+		k += " " + network
+	}
+	return k
 }
 
-// addresses are where the CDN is tried, in turn: the one that answered
-// last, the user's own, the link's, and the server's name.
-func (p cdnPlaces) addresses() []transport.Address {
+// isSix reports whether a is an IPv6 address.
+func isSix(a transport.Address) bool {
+	ip, ok := a.IP()
+	return ok && ip.Unmap().Is6()
+}
+
+// addresses are where the CDN is tried, in turn: the one that answered last on
+// the network, the user's own, the server's over IPv6, those the server gives
+// for the network, the link's, and the server's name. One over IPv4 that
+// answered last does not go ahead of IPv6 that was not tried since. key is what
+// the one that answers is kept under.
+func (p cdnPlaces) addresses(ctx context.Context) (list []transport.Address, key string) {
 	if p.only {
-		return []transport.Address{p.server}
+		return []transport.Address{p.server}, p.key("")
 	}
-	var list []transport.Address
 	seen := map[string]bool{}
-	add := func(a transport.Address) {
-		if k := a.String(); !seen[k] {
-			seen[k] = true
-			list = append(list, a)
-		}
-	}
-	if v, ok := cdnGood.Load(p.key()); ok {
-		add(v.(transport.Address))
-	}
-	if p.own != nil {
-		for _, a := range p.own() {
-			if at, err := cdnAddress(a, p.server.Port()); err == nil {
-				add(at)
+	add := func(more ...transport.Address) {
+		for _, a := range more {
+			if k := a.String(); !seen[k] {
+				seen[k] = true
+				list = append(list, a)
 			}
 		}
 	}
-	for _, a := range p.servers {
-		add(a)
+	read := func(from []string) (out []transport.Address) {
+		for _, a := range from {
+			if at, err := cdnAddress(a, p.server.Port()); err == nil {
+				out = append(out, at)
+			}
+		}
+		return out
 	}
+	var ways transport.CDNWays
+	if p.own != nil {
+		ways = p.own()
+	}
+	key = p.key(ways.Network)
+	var six []transport.Address
+	if p.six != nil {
+		six = p.six(ctx)
+	}
+	own := read(ways.Own)
+	if v, ok := cdnGood.Load(key); ok {
+		if good := v.(goodAt); len(six) == 0 || good.afterSix || isSix(good.at) || slices.Contains(own, good.at) {
+			add(good.at)
+		}
+	}
+	add(own...)
+	add(six...)
+	if v, ok := cdnGood.Load(key); ok {
+		add(v.(goodAt).at)
+	}
+	add(read(ways.Clean)...)
+	add(p.servers...)
 	add(p.server)
-	return list
+	return list, key
 }
 
 // errAnotherAnswered is why the tries of the CDN's other addresses are
@@ -187,7 +230,7 @@ func (p cdnPlaces) far(steps map[string]int, err error) string {
 // it.
 func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try func(context.Context, transport.Address) (T, error), letGo func(T)) (T, error) {
 	var none T
-	list := p.addresses()
+	list, key := p.addresses(ctx)
 	// Each try is said in the log with how far it got.
 	said := func(ctx context.Context, at transport.Address) (T, error) {
 		if p.host == "" {
@@ -241,7 +284,7 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 			if r.err == nil {
 				cancel(errAnotherAnswered)
 				drain(started - failed - 1)
-				cdnGood.Store(p.key(), r.at)
+				cdnGood.Store(key, goodAt{at: r.at, afterSix: !isSix(r.at) && slices.ContainsFunc(list[:started], isSix)})
 				return r.made, nil
 			}
 			failed++

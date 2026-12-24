@@ -146,21 +146,6 @@ func (e *Engine) ApplyBrowser(w config.WaysSettings) {
 	e.browserOff.Store(w.Browser == config.BrowserOff)
 }
 
-// ApplyCDN takes the user's own addresses of the CDN, which ways through
-// a CDN try first from now on.
-func (e *Engine) ApplyCDN(c config.CDNSettings) {
-	list := slices.Clone(c.Addresses)
-	e.cdnAddrs.Store(&list)
-}
-
-// cdnAddresses are the user's own addresses of the CDN (ApplyCDN).
-func (e *Engine) cdnAddresses() []string {
-	if p := e.cdnAddrs.Load(); p != nil {
-		return *p
-	}
-	return nil
-}
-
 // ConnectOptions say how a connection is made.
 type ConnectOptions struct {
 	// KeepTrying has the chains tried again, round after round, until
@@ -300,9 +285,9 @@ type Engine struct {
 	// browserOff: the settings last given keep the ways off the device's
 	// browser stack (ApplyBrowser).
 	browserOff atomic.Bool
-	// cdnAddrs are the user's own addresses of the CDN (ApplyCDN).
-	cdnAddrs atomic.Pointer[[]string]
-	hub      *hub
+	// hellos is how the ways through a CDN begin (hellos.go).
+	hellos helloNets
+	hub    *hub
 	// publishing orders the status updates (publishStatus).
 	publishing sync.Mutex
 	// steady is what is known of the ways that hold, by network.
@@ -835,6 +820,7 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				s.take(c.take.profile)
+				e.noteHellos(s.held().ID, s.held().now())
 				c.reply <- nil
 
 			case c.swap != nil:
@@ -1189,6 +1175,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	case <-e.netChanged:
 	default:
 	}
+	e.noteHellos(s.held().ID, s.held().now())
 	split := s.settings.Ways.Kind() == config.WaysSplit
 	holds := make([][]string, len(s.held().Chains))
 	for i, c := range s.held().Chains {
@@ -1236,21 +1223,45 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if err == nil && found.key == "" {
 			c, found, err = e.masqueFor(ctx, ahead, s, i, c, network)
 		}
-		var ch *chain.Chain
-		if err == nil {
-			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, s.held().Chains[i], split), c)
-			cancel()
-			if err == nil {
-				steps.Mark(phase.Up)
-				e.noteDNS(s, i, c, ch, network)
-			}
+		this := s.held().Chains[i]
+		var (
+			ch    *chain.Chain
+			took  time.Duration
+			did   proof
+			doubt func()
+		)
+		switch {
+		case !throughCDN(this):
+		case showsItself(this):
+			// The forms that show another name are next in turn already.
+			doubt = now.suspect
+			defer now.showing(i, steps)()
+		case this.Session.Form() == config.FormDecoy:
+			defer now.behindDecoy(i)()
 		}
-		took := time.Since(start)
-		var did proof
-		if err == nil {
+		for tries := 1; ; tries++ {
+			if err == nil {
+				bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+				ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, this, split), c)
+				cancel()
+				if err == nil {
+					steps.Mark(phase.Up)
+					e.noteDNS(s, i, c, ch, network)
+				}
+			}
+			took = time.Since(start)
+			if err != nil {
+				break
+			}
 			now.answers(i)
-			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets)
+			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets, doubt)
+			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
+				break
+			}
+			ch.Close()
+			ch, err = nil, nil
+		}
+		if ch != nil {
 			if errors.Is(err, errChoked) && anyWay {
 				quiet(ch, false)
 				if e.probe(ctx, ch, s.settings.Health.Targets) == nil {
@@ -1263,7 +1274,6 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				ch = nil
 			}
 		}
-		this := s.held().Chains[i]
 		givenUp := err != nil && outer.Err() != nil && !decided.Load() && took >= givenUpAfter && this.Peer() != ""
 		switch {
 		case err == nil || errors.Is(err, errChoked):
@@ -1276,6 +1286,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			a.proof.health = healthUnknown
 			e.madeWay(s, network, this, a)
 		case ctx.Err() == nil:
+			if e.helloFailed(network, this, err, steps.Milliseconds(), now.besides(i, start)) {
+				now.suspect()
+			}
 			e.keepTry(s, network, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
 			failedNow.add(failureOf{i, err})
 		case givenUp:
@@ -1301,11 +1314,18 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// Kept open until the round is over, to see whether it answers
 			// again.
 			e.log.Warn("a chain connected, and then nothing more came through it", append([]any{"chain", i, "steps", steps.String()}, did.attrs()...)...)
+			if throughCDN(this) && showsItself(this) {
+				now.suspect()
+			}
 			now.went(i, ch, did)
 			ch = nil
 		case ctx.Err() != nil:
 			// Another chain connected first, or connecting was called
 			// off soon: this one did not fail.
+			if throughCDN(this) && showsItself(this) && standsStill(steps) && now.besides(i, time.Now().Add(-stillFor)) {
+				// But it stood still while the other connected.
+				e.knownOn(network).Stopped()
+			}
 			e.log.Debug("a chain was not needed", "chain", i)
 		default:
 			e.log.Warn("chain failed", "chain", i, "err", err, "steps", steps.String(), "took", took.Round(100*time.Millisecond).String())
@@ -1333,7 +1353,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		has := s.held()
 		e.userOrdered(has.Profile, network)
 		// Those the server no longer gives come after those it does.
-		tries := config.DNSLast(has.Chains, config.OldLast(has.Chains, e.lastTheLost(s, has.places(e.orderFresh(has.now(), remembered, network, time.Now())))))
+		tries := config.DNSLast(has.Chains, config.OldLast(has.Chains, e.lastTheLost(s, has.places(e.orderAll(has.now(), remembered, network, time.Now())))))
 		// The ways that did not hold on this network lately only once
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
@@ -1341,14 +1361,27 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if len(first) == 0 {
 			first, later = later, nil
 		}
-		r, ok := e.race(ctx, s, first, holds, try)
+		ready := func(i int) bool {
+			c := s.held().Chains[i]
+			switch {
+			case !throughCDN(c) || remembered != "" && c.Digest() == remembered:
+				return true
+			case e.helloWaits(network, c) && !now.suspected():
+				return false
+			}
+			// One behind a decoy has its head start alone: another through the
+			// CDN may come up beside it and be stopped, and the session, theirs
+			// both, waits on it.
+			return c.Session.Form() == config.FormDecoy || !now.decoyWithin(e.raceAfter)
+		}
+		r, ok := e.race(ctx, s, first, holds, ready, try)
 		if !ok {
 			return stopped()
 		}
 		decided.Store(r.Chain != nil)
 		if r.Chain == nil && len(later) > 0 {
 			e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
-			again, ok := e.race(ctx, s, later, holds, try)
+			again, ok := e.race(ctx, s, later, holds, ready, try)
 			if !ok {
 				return stopped()
 			}
@@ -1379,7 +1412,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
 			now, anyWay = newRound(), true
-			again, ok := e.race(ctx, s, tries, holds, try)
+			again, ok := e.race(ctx, s, tries, holds, nil, try)
 			anyWay = false
 			if !ok {
 				return stopped()
@@ -1487,7 +1520,7 @@ func refusalOf(failures []chain.Failure) string {
 // it, of this session or another, have all ended. It reports false, with
 // no chain, when ctx ended first. What the attempts that lost build is
 // closed in the session's time: the session is not over until it is.
-func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]string, try chain.Try) (chain.Result, bool) {
+func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]string, ready func(int) bool, try chain.Try) (chain.Result, bool) {
 	e.raceMu.Lock()
 	before, mine := e.raced, make(chan struct{})
 	e.raced = mine
@@ -1512,7 +1545,7 @@ func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]st
 			return chain.Result{Index: -1}, false
 		}
 	}
-	r := chain.Race(ctx, tries, holds, e.raceAfter, try)
+	r := chain.Race(ctx, tries, holds, ready, e.raceAfter, try)
 	after(r.Done)
 	if ctx.Err() != nil {
 		if r.Chain != nil {

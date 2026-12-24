@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ func (s *stand) isClosed() bool {
 type field struct {
 	t     *testing.T
 	holds [][]string
+	ready func(i int) bool
 
 	mu        sync.Mutex
 	began     time.Time
@@ -158,7 +160,7 @@ func (f *field) chainOf(i int) *stand {
 // race runs Race in the background, and gives its result when it ends.
 func (f *field) race(ctx context.Context, order []int, after time.Duration) <-chan Result {
 	out := make(chan Result, 1)
-	go func() { out <- Race(ctx, order, f.holds, after, f.try) }()
+	go func() { out <- Race(ctx, order, f.holds, f.ready, after, f.try) }()
 	return out
 }
 
@@ -356,7 +358,7 @@ func TestRaceInWhichEveryChainFails(t *testing.T) {
 	}
 
 	// Nothing to try is a race nothing wins.
-	if r := Race(context.Background(), nil, nil, time.Second, f.try); r.Index != -1 || len(r.Failures) != 0 {
+	if r := Race(context.Background(), nil, nil, nil, time.Second, f.try); r.Index != -1 || len(r.Failures) != 0 {
 		t.Errorf("a race of nothing came to %d, %v", r.Index, r.Failures)
 	} else {
 		over(t, r)
@@ -388,7 +390,7 @@ func TestRaceCalledOff(t *testing.T) {
 // and the chain is closed; nothing and no error is a failure.
 func TestRaceTakesNoNonsense(t *testing.T) {
 	built := &stand{closed: make(chan struct{})}
-	r := Race(context.Background(), []int{0, 1}, nil, time.Hour, func(_ context.Context, i int) (*Chain, error) {
+	r := Race(context.Background(), []int{0, 1}, nil, nil, time.Hour, func(_ context.Context, i int) (*Chain, error) {
 		if i == 0 {
 			return &Chain{stages: []transport.Stage{built}}, errors.New("half built")
 		}
@@ -427,5 +429,43 @@ func TestHolds(t *testing.T) {
 	}
 	if got := Holds(r, fullChain()); len(got) != 0 {
 		t.Errorf("held %q", got)
+	}
+}
+
+// A chain that is not ready is passed over, and started as soon as it is, or
+// once nothing else is left to try.
+func TestAChainThatIsNotReadyWaits(t *testing.T) {
+	var ready atomic.Bool
+	var mu sync.Mutex
+	var order []int
+	began := time.Now()
+	r := Race(context.Background(), []int{0, 1, 2}, nil, func(i int) bool { return i != 1 || ready.Load() }, 20*time.Millisecond, func(ctx context.Context, i int) (*Chain, error) {
+		mu.Lock()
+		order = append(order, i)
+		mu.Unlock()
+		if i == 1 {
+			return &Chain{}, nil
+		}
+		if i == 2 {
+			time.AfterFunc(100*time.Millisecond, func() { ready.Store(true) })
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if took := time.Since(began); r.Index != 1 || !reflect.DeepEqual(order, []int{0, 2, 1}) || took < 100*time.Millisecond || took > time.Second {
+		t.Errorf("chain %d after %v, started %v", r.Index, took, order)
+	}
+	<-r.Done
+
+	order = nil
+	r = Race(context.Background(), []int{0, 1}, nil, func(i int) bool { return i != 0 }, time.Hour, func(_ context.Context, i int) (*Chain, error) {
+		order = append(order, i)
+		if i == 1 {
+			return nil, errors.New("no")
+		}
+		return &Chain{}, nil
+	})
+	if r.Index != 0 || !reflect.DeepEqual(order, []int{1, 0}) {
+		t.Errorf("chain %d, started %v: one that is never ready is not the last", r.Index, order)
 	}
 }

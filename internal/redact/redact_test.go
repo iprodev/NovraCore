@@ -60,4 +60,13 @@ func TestHandler(t *testing.T) {
 	if !strings.Contains(out, "n=3") || !strings.Contains(out, ":443") {
 		t.Errorf("too much went: %s", out)
 	}
+
+	// A name that is there to be seen stays, through a handler in another too;
+	// one that is not does not beside it.
+	buf.Reset()
+	log = slog.New(NewHandler(struct{ slog.Handler }{NewHandler(slog.NewTextHandler(&buf, nil))}))
+	log.Info("a decoy went to s1.example.org", "name", Shown("a.example.test"), "of", "s2.example.org")
+	if out := buf.String(); !strings.Contains(out, "name=a.example.test") || strings.Contains(out, "example.org") {
+		t.Errorf("a name to be seen: %s", out)
+	}
 }

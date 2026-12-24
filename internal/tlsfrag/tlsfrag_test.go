@@ -220,7 +220,7 @@ func TestTinyPiecesOnlyThroughTheName(t *testing.T) {
 	if i < 0 {
 		t.Fatal("no name in the ClientHello")
 	}
-	ext, _, end := nameAt(whole)
+	ext, _, end := NameAt(whole)
 	at := 0
 	for k, n := range sizes {
 		if at <= i && i+len(name) <= at+n {
@@ -260,7 +260,7 @@ func TestTinyPiecesWhereverTheNameIs(t *testing.T) {
 			t.Fatal(err)
 		}
 		hello := u.HandshakeState.Hello.Raw
-		ext, _, end := nameAt(hello)
+		ext, _, end := NameAt(hello)
 		if ext == 0 {
 			t.Fatal("no name found in a browser's ClientHello")
 		}

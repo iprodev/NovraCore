@@ -434,14 +434,7 @@ func (e *Engine) wireGuardFor(ctx context.Context, s *session, i int, c config.C
 	}
 	e.searches.end(rec, found.Strings(), false)
 	e.searches.take(ctx, rkey, rec) // handed to this attempt
-	noise := "none"
-	switch {
-	case found.Noise.First != "":
-		noise = "a " + found.Noise.First + " packet and random bytes"
-	case found.Noise.Count > 0:
-		noise = "random bytes"
-	}
-	e.log.Info("found a WARP endpoint that answers the handshake", "chain", i, "endpoint", found.Endpoint.String(), "noise", noise, "rtt", found.RTT.Round(time.Millisecond).String())
+	e.log.Info("found a WARP endpoint that answers the handshake", "chain", i, "endpoint", found.Endpoint.String(), "noise", found.Noise.String(), "rtt", found.RTT.Round(time.Millisecond).String())
 	out, err := discover.WithWireGuard(c, found.Strings())
 	if err != nil {
 		return c, foundWay{}, nil

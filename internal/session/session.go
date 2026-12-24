@@ -115,6 +115,8 @@ type leg struct {
 	outgrown <-chan struct{}
 	// ports, if set, is what goes on over another of the server's ports.
 	ports ports
+	// shown is the name a decoy showed on it (transport.Shows).
+	shown string
 }
 
 // ports is a connection that can go on over another of its server's ports,

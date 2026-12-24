@@ -39,22 +39,29 @@ type Result struct {
 	Done <-chan struct{}
 }
 
+// readyEvery is how often a chain that was not ready is asked for again.
+const readyEvery = 100 * time.Millisecond
+
 // Race tries the chains whose indexes are in order, in that order and a
 // little apart, and returns the first that connects. The first is started
 // at once. The next is started when the one started last has been tried
-// for after on its own, or at once when an attempt fails; with after zero, only when an attempt fails, so that one
-// chain is tried at a time.
+// for after on its own, or at once when an attempt fails; with after zero, only
+// when an attempt fails, so that one chain is tried at a time.
 //
 // holds says what each chain holds (see Holds), by its index; nil holds
 // nothing. A chain that holds a name an attempt in progress holds is not
 // started until that attempt has ended, and the next one that holds
 // nothing in use is started in its place.
 //
+// ready, if not nil, says whether a chain may be started now, by its index: one
+// that may not is passed over until it may, as how those before it fare can
+// tell, or until nothing else is left to try.
+//
 // When a chain connects, every other attempt is cancelled and what they
 // build is closed, which Race does not wait for: Result.Done says when it
 // is over. When ctx ends first, every attempt is cancelled and Race
 // returns no chain.
-func Race(ctx context.Context, order []int, holds [][]string, after time.Duration, try Try) Result {
+func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) bool, after time.Duration, try Try) Result {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -102,10 +109,13 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 		}
 		return true
 	}
-	// start starts the first chain waiting that holds nothing in use, and
-	// says whether there was one.
+	// start starts the first chain waiting that holds nothing in use and is
+	// ready, or, with none under way, any, and says whether there was one.
 	start := func() bool {
-		k := slices.IndexFunc(waiting, free)
+		k := slices.IndexFunc(waiting, func(at int) bool { return free(at) && (ready == nil || ready(order[at])) })
+		if k < 0 && running == 0 {
+			k = slices.IndexFunc(waiting, free)
+		}
 		if k < 0 {
 			return false
 		}
@@ -129,7 +139,8 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 		return true
 	}
 
-	// due says that a chain is to be started as soon as one may be.
+	// due says that a chain is to be started as soon as one may be; asked
+	// again every so often where that is ready's to say.
 	due := true
 	var timer *time.Timer
 	defer func() {
@@ -153,7 +164,11 @@ func Race(ctx context.Context, order []int, holds [][]string, after time.Duratio
 			break
 		}
 		var tick <-chan time.Time
-		if timer != nil && !due && len(waiting) > 0 {
+		switch {
+		case len(waiting) == 0:
+		case due && ready != nil:
+			tick = time.After(readyEvery)
+		case !due && timer != nil:
 			tick = timer.C
 		}
 		select {

@@ -23,7 +23,7 @@ type Count struct {
 	PacketsUp, PacketsDown int
 	BytesUp, BytesDown     uint64
 	// Ports is how a way that can go on over another of its server's ports
-	// did so; nil for one that never did.
+	// did so; nil for one that never did, and of which nothing else is known.
 	Ports *Ports
 }
 
@@ -35,10 +35,13 @@ func (c Count) and(d Count) Count {
 
 // Ports is how often a way went on over another of its server's ports, how
 // many of those it left the network had stopped, and after how many packets,
-// both ways together, each of the last stopsKept of these.
+// both ways together, each of the last stopsKept of these; and whether it
+// helped that ports begin as a call does once one was stopped: 1, it did; -1,
+// it did not; 0, not known, or not tried.
 type Ports struct {
 	Moves, Stops int
 	After        []int
+	Calls        int
 }
 
 // stopsKept is how many of the ports stopped a Meter keeps the packets of.
@@ -76,6 +79,19 @@ func (m *Meter) Stopped(packets int) {
 	m.ports.After = append(m.ports.After, packets)
 	if over := len(m.ports.After) - stopsKept; over > 0 {
 		m.ports.After = m.ports.After[over:]
+	}
+}
+
+// Called notes whether it helps that ports begin as a call does, one that did
+// not having been stopped.
+func (m *Meter) Called(helps bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ports.Calls = -1; helps {
+		m.ports.Calls = 1
 	}
 }
 
@@ -165,8 +181,8 @@ func (m *Meter) Count() (c Count, ok bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.ports.Moves > 0 {
-		c.Ports = &Ports{m.ports.Moves, m.ports.Stops, slices.Clone(m.ports.After)}
+	if m.ports.Moves > 0 || m.ports.Calls != 0 {
+		c.Ports = &Ports{m.ports.Moves, m.ports.Stops, slices.Clone(m.ports.After), m.ports.Calls}
 	}
 	for _, raw := range m.tcp {
 		if one, has := connection(raw); has {

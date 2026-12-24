@@ -550,16 +550,17 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 	for _, w := range silent {
 		c := chains[w.index]
 		e.wayStopped(s, network, c, w.own)
+		named := e.nameLeft(network, c, w.own.Shown)
 		// One that carried little since it was taken, stopped while
 		// another answered, carries little here (small.go). Where only
 		// DNS answered, one lost before it carried as much as one on
 		// trial must does not hold here, however it began: taken again,
 		// it would leave the session waiting again.
 		short := w.own.Received < trialCarried && w.own.Heard.Sub(w.own.Made) < trialTime
-		if w.x == nil && !c.OverDNS() && (!s.carriedBig.Load() || chains[i].OverDNS() && short) {
+		if w.x == nil && !c.OverDNS() && !named && (!s.carriedBig.Load() || chains[i].OverDNS() && short) {
 			e.noteCarried(network, chains, c, false, now)
 		}
-		if w.x == nil && chains[i].OverDNS() && short {
+		if w.x == nil && chains[i].OverDNS() && short && !named {
 			if r, ok := e.steady.stoppedByDNS(network, c, now); ok {
 				e.saidRested(r)
 			}
@@ -691,10 +692,10 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 	return renewal
 }
 
-// envAlone is what a chain is built with on its own, beside the session: a
+// envAlone is what chain c is built with on its own, beside the session: a
 // session of its own, of one connection.
-func (e *Engine) envAlone() transport.Env {
-	return transport.Env{Logger: e.log, Prove: true, PortLimits: e.limitsHere, Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}
+func (e *Engine) envAlone(c config.Chain) transport.Env {
+	return transport.Env{Logger: e.log, Prove: true, PortLimits: e.limitsHere, Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}
 }
 
 // envFor is what chain c of session s is built with: one connection to its
@@ -703,7 +704,7 @@ func (e *Engine) envAlone() transport.Env {
 func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split bool) transport.Env {
 	return transport.Env{Logger: e.log, Keep: s.keep.Load(), Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
 		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Prove: true, Trial: s.trial, PortLimits: e.limitsHere,
-		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnAddresses, System: e.systemResolvers}
+		Web: e.web(), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}
 }
 
 // addWay builds chain i to carry the session too: its session stage finds
@@ -720,8 +721,19 @@ func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d, mo
 
 // addWayCounted is addWayWithin, until ctx, one of the session's, is done;
 // counted, a chain that fails counts against it (fresh.go), and its server
-// is told (told.go).
+// is told (told.go). One that was stopped for the name its decoy showed is made
+// again behind the next (hellos.go).
 func (e *Engine) addWayCounted(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted bool) (*extra, error) {
+	for tries := 1; ; tries++ {
+		x, again, err := e.addWayOnce(ctx, s, at, i, split, d, most, counted)
+		if !again || tries == helloTries {
+			return x, err
+		}
+	}
+}
+
+// addWayOnce is one try of addWayCounted; again: another name is to be tried.
+func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted bool) (x *extra, again bool, err error) {
 	profiled := at.profile.Chains[i]
 	network := e.Status().Network
 	if e.steady.kindRests(network, profiled, time.Now()) {
@@ -735,37 +747,40 @@ func (e *Engine) addWayCounted(ctx context.Context, s *session, at lookReply, i 
 	did := attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	if err != nil {
 		if ctx.Err() == nil && counted {
+			e.helloFailed(network, profiled, err, did.phases, silenceOf(e.out.active()) == 0)
 			e.checked(s, network, at.profile.Chains, i, did)
 		}
-		return nil, err
+		return nil, false, err
 	}
 	steps.Mark(phase.Up)
 	did.phases = steps.Milliseconds()
 	e.noteDNS(s, i, c, ch, network)
 	if !shares(ch) || !standing(ch) {
 		ch.Close()
-		return nil, errNotShared
+		return nil, false, errNotShared
 	}
 	quiet(ch, true)
-	did.proof = prove(ctx, ch, most)
+	did.proof = prove(ctx, ch, most, nil)
 	switch {
 	case ctx.Err() != nil:
 		ch.Close()
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	case did.proof.health == choked:
 		if counted && e.surelyChoked(ctx, s, ch, did.proof) {
-			did.err = errChoked
-			e.checked(s, network, at.profile.Chains, i, did)
+			if again = e.anotherName(network, profiled, ch); !again {
+				did.err = errChoked
+				e.checked(s, network, at.profile.Chains, i, did)
+			}
 		}
 		ch.Close()
-		return nil, errChoked
+		return nil, again, errChoked
 	}
 	quiet(ch, false)
 	e.noteTry(network, at.profile.Chains, i, did, time.Now())
 	did.proof.health = healthUnknown // what becomes of it is told later
 	e.madeWay(s, network, profiled, did)
 	inherit(ctx, ch)
-	return &extra{ch: ch, index: i, made: time.Now()}, nil
+	return &extra{ch: ch, index: i, made: time.Now()}, false, nil
 }
 
 // standing reports whether a chain's own way is up, as far as its stages

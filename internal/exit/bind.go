@@ -165,7 +165,7 @@ func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 		return nil
 	}
 	for _, buf := range bufs {
-		if len(buf) > 0 && buf[0] == wgInitiation && b.noise.Count > 0 && ctx != nil {
+		if len(buf) > 0 && buf[0] == wgInitiation && !b.noise.None() && ctx != nil {
 			if err := b.noise.Send(ctx, func(p []byte) error { _, err := link.WriteTo(p, nil); return err }); err != nil && ctx.Err() == nil {
 				b.drop(link)
 				return err

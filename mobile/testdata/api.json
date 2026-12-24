@@ -168,6 +168,9 @@
       "socks5": {
         "listen": "off"
       },
+      "subscriptions": {
+        "on_open": true
+      },
       "tun": {
         "dns": [
           "tcp://198.51.100.99"
@@ -181,6 +184,47 @@
     "settings": false
   },
   "cdn.cancel": null,
+  "cdn.now": {
+    "decoys": true,
+    "initial": {
+      "forms": [
+        "whole",
+        "decoy",
+        "oob",
+        "ech",
+        "pieces",
+        "sni"
+      ],
+      "names": [
+        "chatgpt.com",
+        "www.chess.com",
+        "auth.vercel.com",
+        "hcaptcha.com"
+      ]
+    },
+    "servers": [
+      {
+        "clean": [
+          "192.0.2.80"
+        ],
+        "forms": [
+          "whole",
+          "oob"
+        ],
+        "forms_from": "user",
+        "host": "cdn.example.test",
+        "names": [
+          "a.example.test",
+          "b.example.test"
+        ],
+        "names_from": "panel",
+        "shown": "a.example.test",
+        "stops": false,
+        "ttl": 7,
+        "ttl_from": "panel"
+      }
+    ]
+  },
   "engine.connect": null,
   "engine.disconnect": null,
   "engine.disconnect, over DNS": null,
@@ -1033,6 +1077,9 @@
     "socks5": {
       "listen": "off"
     },
+    "subscriptions": {
+      "on_open": true
+    },
     "tun": {
       "dns": [
         "tcp://198.51.100.99"
@@ -1063,6 +1110,9 @@
     "schema": 1,
     "socks5": {
       "listen": "off"
+    },
+    "subscriptions": {
+      "on_open": true
     },
     "tun": {
       "dns": [

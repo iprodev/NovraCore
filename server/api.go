@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/noise"
 )
 
@@ -36,6 +37,8 @@ import (
 //	PUT    /api/panel               note the panel that manages the users ({"panel": …}; "" for none)
 //	GET    /api/update              whether the server can be brought up to date from here, and how the last went (UpdateView)
 //	POST   /api/update              ask for it ({"version": "vX.Y.Z"}, the latest if none); the server starts again when done
+//	GET    /api/cdn                 what links give of how the ways through a CDN begin (File.CDN)
+//	PUT    /api/cdn                 set it
 //	GET    /api/routing             the routing
 //	PUT    /api/routing             set the routing
 //	POST   /api/routing/test        where a destination goes ({"destination", "network", "routing"?})
@@ -500,6 +503,21 @@ func (s *Server) api(token string) http.Handler {
 		}
 		reply(w, s.Cover(), nil)
 	})
+	mux.HandleFunc("GET /api/cdn", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.CDN(), nil)
+	})
+	mux.HandleFunc("PUT /api/cdn", func(w http.ResponseWriter, r *http.Request) {
+		var req hellos.Given
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetCDN(req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.CDN(), nil)
+	})
 	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Routing(), nil)
 	})
@@ -666,6 +684,22 @@ func (s *Server) SetRouting(r Routing) error {
 			return badRequest("routing: in pipe mode every stream goes to the upstream")
 		}
 		f.Routing = next
+		return nil
+	})
+	return err
+}
+
+// CDN is what links give their clients of how the ways through a CDN begin.
+func (s *Server) CDN() hellos.Given { return s.File().CDN }
+
+// SetCDN has links give g from now on, and writes it to the file: clients that
+// are connected are given it with the server's ways, as they ask for those.
+func (s *Server) SetCDN(g hellos.Given) error {
+	if err := g.Validate(); err != nil {
+		return badRequest("%v", err)
+	}
+	_, err := s.change(func(f *File) error {
+		f.CDN = g
 		return nil
 	})
 	return err

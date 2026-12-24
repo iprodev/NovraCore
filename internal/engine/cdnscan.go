@@ -101,8 +101,8 @@ const (
 )
 
 // cdnChain is the index and the session options of p's way through a CDN
-// at index, or, if index is -1, of its first whose name does not go
-// encrypted, else of its first.
+// at index, or, if index is -1, of its first whose own name is seen, else of
+// its first.
 func cdnChain(p config.Profile, index int) (int, config.Chain, error) {
 	is := func(c config.Chain) bool { return c.Session != nil && c.Session.Type == nsession.CDNName }
 	if index >= 0 {
@@ -116,7 +116,7 @@ func cdnChain(p config.Profile, index int) (int, config.Chain, error) {
 		if !is(c) {
 			continue
 		}
-		if c.Session.Form() != config.FormECH {
+		if c.Session.Form() != config.FormECH && showsItself(c) {
 			return i, c, nil
 		}
 		if first < 0 {

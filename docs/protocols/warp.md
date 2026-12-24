@@ -151,9 +151,14 @@ Ordinary WireGuard to the peer above, with these particulars:
 - A keepalive every 25 seconds.
 - **Noise before the handshake** (over the network itself, not through a
   tunnel). Before each handshake initiation, five datagrams of 16 to 64
-  random bytes, 5 to 20 ms apart; with `"first": "dns"` or `"stun"` the
-  first datagram is a DNS question for a common name or a STUN binding
-  request instead. None begins with a byte from 1 to 4, WireGuard's
+  random bytes, 5 to 20 ms apart; with `"first": "dns"` the first datagram is
+  a DNS question for a common name instead. With `"first": "stun"` the flow
+  begins as a browser's call does, with two STUN binding requests of 96 bytes,
+  and nothing else is sent, whatever `count` says: once ahead of the first
+  message on each path to the endpoint, not before each handshake, and again
+  ahead of the next message after 15 s in which none went (from core v0.83.0
+  on; before, one request of 20 bytes and then the random ones). None begins
+  with a byte from 1 to 4, WireGuard's
   message types, so the endpoint drops them. It is meant for censors that
   judge a UDP flow by its first datagrams, and is what AmneziaWG's junk
   packets and imitated first packet do for WARP. A third-party scanner's
@@ -227,7 +232,7 @@ endpoint that answered.
 
 **The engine searches on its own** when a chain's endpoint does not answer
 the device's handshake from where it is: the same endpoint with other noise
-(DNS first, STUN first, random bytes, none), then 48 of the addresses and
+(DNS first, a call's beginning, random bytes, none), then 48 of the addresses and
 ports above with each kind of noise, paced as the scan is, for at most 30
 s. What answers is used, and remembered for the network once the chain has
 carried traffic. Where nothing answers the chain is given up at once

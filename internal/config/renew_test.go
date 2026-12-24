@@ -26,6 +26,8 @@ func wayTo(t *testing.T, key, spec string) Chain {
 		o["fragment"] = true
 	case FormECH:
 		o["ech"] = map[string]string{addr: "one"}
+	case FormDecoy, FormOOB:
+		o["hello"] = map[string]any{"as": form, "names": []string{"one.example.test"}}
 	}
 	raw, _ := json.Marshal(o)
 	var st Stage
@@ -151,6 +153,30 @@ func TestRenewedKeys(t *testing.T) {
 	now[0].Off = true
 	if !bytes.Equal(WaysTag(got.Chains), WaysTag(now)) {
 		t.Error("the tag tells the order, or what is off")
+	}
+
+	// So is what a way begins with as its server gives it, but for the form.
+	named := func(form, name string) Chain {
+		c := wayTo(t, "1", "cdn:"+form+"@c")
+		c.Session.Options = bytes.Replace(c.Session.Options, []byte("one.example.test"), []byte(name), 1)
+		return c
+	}
+	if a, b := named(FormDecoy, "a.example.test"), named(FormDecoy, "b.example.test"); a.Digest() != b.Digest() || a.Digest() == named(FormOOB, "a.example.test").Digest() ||
+		a.Digest() == wayTo(t, "1", "cdn@c").Digest() || a.Session.Form() != FormDecoy || bytes.Equal(WaysTag([]Chain{a}), WaysTag([]Chain{b})) {
+		t.Errorf("other names made another way of it, or are not told of: %s and %s", a.Digest(), b.Digest())
+	}
+
+	// And the addresses of a CDN it is tried at first.
+	at := func(servers ...string) Chain {
+		c := wayTo(t, "1", "cdn:whole@c")
+		var o map[string]any
+		json.Unmarshal(c.Session.Options, &o)
+		o["servers"] = servers
+		c.Session.Options, _ = json.Marshal(o)
+		return c
+	}
+	if at("192.0.2.1").Digest() != at("192.0.2.2", "192.0.2.3").Digest() || at("192.0.2.1").Digest() != wayTo(t, "1", "cdn:whole@c").Digest() {
+		t.Error("other addresses of a CDN make another way of it")
 	}
 
 	relay := func(user string) Chain {

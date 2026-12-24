@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// helloMemory keeps what an engine learned between runs, where networks are,
+// and which profiles the user ordered.
+type helloMemory struct {
+	keptMemory
+	hintMemory
+	ordered bool
+}
+
+func (m *helloMemory) OwnOrder(string) bool { return m.ordered }
+
+// cdnChains are the ways of a server through a CDN, one in each form, as it
+// gives them in another order than the forms', with a way of another kind among
+// them: 0 pieces, 1 whole, 2 quic, 3 an urgent byte, 4 a decoy, 5 encrypted,
+// 6 tiny pieces.
+func cdnChains(t *testing.T, given map[string]any) []config.Chain {
+	t.Helper()
+	cdn := func(o map[string]any) config.Chain {
+		o["server"], o["host"], o["path"] = "203.0.113.1:443", "cdn.example.test", "/ws"
+		return novraChain(t, "cdn", o)
+	}
+	hello := func(as string) map[string]any {
+		o := map[string]any{"as": as}
+		for k, v := range given {
+			o[k] = v
+		}
+		return o
+	}
+	return []config.Chain{
+		cdn(map[string]any{"fragment": true}),
+		cdn(map[string]any{"fragment": false}),
+		novraChain(t, "quic", map[string]any{"server": "203.0.113.2:443"}),
+		cdn(map[string]any{"hello": hello(config.FormOOB)}),
+		cdn(map[string]any{"hello": hello(config.FormDecoy)}),
+		cdn(map[string]any{"ech": map[string]string{"cdn.example.test": "AA=="}}),
+		cdn(map[string]any{"fragment": map[string]any{"name_only": true}}),
+	}
+}
+
+func withDecoys(t *testing.T, chains []int) []int {
+	t.Helper()
+	if decoy.Supported() {
+		return chains
+	}
+	return slices.DeleteFunc(chains, func(i int) bool { return i == 4 })
+}
+
+// The ways through a CDN are tried in the order of their forms, whatever order
+// their server gives them in, each in the place such a way has; those behind a
+// decoy or with an urgent byte only once a way that showed its name was stopped
+// on the network, and none in a form that is not used.
+func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
+	const network = "mobile 432-11"
+	chains := cdnChains(t, nil)
+	m := &helloMemory{}
+	e := &Engine{log: quietLog(), cfg: Config{Memory: m}}
+	e.noteHellos("p", chains)
+	is := func(what, network string, want ...int) {
+		t.Helper()
+		if got := e.orderFresh(chains, "", network, time.Now()); !slices.Equal(got, withDecoys(t, want)) {
+			t.Errorf("%s: %v, want %v", what, got, want)
+		}
+	}
+	is("on a network where nothing was stopped", network, 1, 2, 5, 0, 6)
+	if not := e.notUsed(network, chains); !not[3] || !not[4] || not[0] || not[1] || not[2] || not[5] {
+		t.Errorf("not used there: %v", not)
+	}
+	if !e.helloStopped(network, chains[1], "") && !e.knownOn(network).Stops() {
+		t.Fatal("the network stopped none")
+	}
+	is("once one was stopped", network, 1, 4, 2, 3, 5, 0, 6)
+	is("on another network", "wifi elsewhere", 1, 2, 5, 0, 6)
+
+	// The one that connected last goes first, whatever its form.
+	if got := e.orderFresh(chains, chains[3].Digest(), network, time.Now()); got[0] != 3 {
+		t.Errorf("the one that connected last does not go first: %v", got)
+	}
+	if got := e.orderAll(chains, chains[3].Digest(), "wifi elsewhere", time.Now()); got[0] != 3 {
+		t.Errorf("the one that connected last there does not go first: %v", got)
+	}
+
+	// The user's order of the ways stands, and their own of the forms before it.
+	m.ordered = true
+	e.noteHellos("p", chains)
+	is("in the user's order of the ways", network, 0, 1, 2, 3, 4, 5, 6)
+	e.ApplyCDN(config.CDNSettings{Forms: []string{hellos.Urgent, hellos.Whole}})
+	is("in the user's order of the forms", network, 3, 2, 1)
+	e.ApplyCDN(config.CDNSettings{Forms: []string{hellos.Tiny}})
+	is("one form alone", network, 2, 6)
+	only := []config.Chain{chains[1]}
+	if got := e.orderFresh(only, "", network, time.Now()); !slices.Equal(got, []int{0}) {
+		t.Errorf("no way is left where none is in a form that is used: %v", got)
+	}
+
+	// Where decoys arrive however few routers they are to go through none goes,
+	// unless how far they go was set.
+	far := netip.MustParseAddr("203.0.113.9")
+	arrive := decoy.NewKnown(decoy.Kept{Stopped: time.Now(), Roads: map[string]decoy.Road{"203.0.113.0/24": {Far: 12, At: time.Now(), Less: 8}}}, nil, nil)
+	arrive.Arrived(far)
+	if !arrive.Rests() {
+		t.Fatal("decoys that arrive go on")
+	}
+	e.hellos.nets["wifi with a proxy"] = arrive
+	behind := func() bool { return slices.Contains(e.orderFresh(chains, "", "wifi with a proxy", time.Now()), 4) }
+	m.ordered = false
+	e.noteHellos("p", chains)
+	e.ApplyCDN(config.CDNSettings{})
+	if behind() {
+		t.Error("a decoy where none gets through")
+	}
+	e.ApplyCDN(config.CDNSettings{TTL: 6})
+	if !behind() && decoy.Supported() {
+		t.Error("no decoy where the user said how far it goes")
+	}
+
+	// What was learned is there in the next run.
+	e.keepHellos()
+	again := &Engine{log: quietLog(), cfg: Config{Memory: m}}
+	if !again.knownOn(network).Stops() || again.knownOn("wifi elsewhere").Stops() {
+		t.Error("the next run does not know where ways are stopped by their names")
+	}
+}
+
+// What a server gives for a mobile network, a provider or a country holds there
+// alone, and what the user set before it.
+func TestWhatAServerGivesForANetwork(t *testing.T) {
+	chains := cdnChains(t, map[string]any{
+		"names": []string{"all.example.test"}, "clean": []string{"203.0.113.9"}, "ttl": 7,
+		"by": map[string]any{
+			"432-11":  map[string]any{"names": []string{"mci.example.test"}, "clean": []string{"203.0.113.11"}, "forms": []string{"decoy", "whole"}},
+			"AS64500": map[string]any{"names": []string{"isp.example.test"}},
+			"IR":      map[string]any{"names": []string{"ir.example.test"}, "ttl": 9},
+		},
+	})
+	m := &helloMemory{hintMemory: hintMemory{places: map[string]relay.Place{"wifi home": {Country: "IR", ASN: 64500}}}}
+	network := "wifi elsewhere"
+	e := &Engine{log: quietLog(), cfg: Config{Memory: m, Network: func() string { return network }}}
+	e.noteHellos("p", chains)
+	on := func(n string) transport.CDNWays {
+		network, e.onNetwork.at = n, time.Time{}
+		return e.cdnWays(chains[4])()
+	}
+	for n, want := range map[string]transport.CDNWays{
+		"wifi elsewhere": {Names: []string{"all.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 7},
+		"wifi home":      {Names: []string{"isp.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 9},
+		// Never seen there by a server: its codes tell the country.
+		"mobile 432-11": {Names: []string{"mci.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.9"}, TTL: 9},
+		"mobile 432-35": {Names: []string{"ir.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 9},
+		"mobile 240-01": {Names: []string{"all.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 7},
+	} {
+		got := on(n)
+		if got.Network != n || got.Known != e.knownOn(n) || !slices.Equal(got.Names, want.Names) || !slices.Equal(got.Clean, want.Clean) || got.TTL != want.TTL || len(got.Own) != 0 {
+			t.Errorf("on %s: %+v, want %+v", n, got, want)
+		}
+	}
+	// Two forms there, the decoy first, but only once one was stopped.
+	if got := e.orderFresh(chains, "", "mobile 432-11", time.Now()); !slices.Equal(got, []int{2, 1}) {
+		t.Errorf("the forms given for a network: %v", got)
+	}
+	e.knownOn("mobile 432-11").Stopped()
+	if got := e.orderFresh(chains, "", "mobile 432-11", time.Now()); !slices.Equal(got, withDecoys(t, []int{4, 2, 1})) && decoy.Supported() {
+		t.Errorf("the forms given for a network that stops ways: %v", got)
+	}
+
+	e.ApplyCDN(config.CDNSettings{Addresses: []string{"203.0.113.77"}, Names: []string{"mine.example.test"}, TTL: 5})
+	if got := on("mobile 432-11"); !slices.Equal(got.Names, []string{"mine.example.test"}) || got.TTL != 5 || !slices.Equal(got.Own, []string{"203.0.113.77"}) || !slices.Equal(got.Clean, []string{"203.0.113.11", "203.0.113.9"}) {
+		t.Errorf("what the user set does not go first: %+v", got)
+	}
+	e.ApplyCDN(config.CDNSettings{})
+	if got := on("mobile 432-11"); !slices.Equal(got.Names, []string{"mci.example.test"}) {
+		t.Errorf("not as given again: %+v", got)
+	}
+
+	// Given anew, it is as given now; and nothing given, what comes with Novra.
+	e.noteHellos("p", cdnChains(t, nil))
+	if got := on("mobile 432-11"); !slices.Equal(got.Names, hellos.Initial().Names) || len(got.Clean) != 0 {
+		t.Errorf("nothing given any more: %+v", got)
+	}
+}
+
+// Which failures say that a network stops ways by the names they show.
+func TestWhatSaysThatNamesAreStopped(t *testing.T) {
+	chains := cdnChains(t, nil)
+	reset, silent := error(io.ErrUnexpectedEOF), error(context.DeadlineExceeded)
+	connected := map[string]int{phase.Connect: 20}
+	answered := map[string]int{phase.Connect: 20, phase.Answer: 40}
+	for _, tc := range []struct {
+		what       string
+		chain      int
+		err        error
+		steps      map[string]int
+		besides    bool
+		may, stops bool
+	}{
+		{"cut at its first message", 1, reset, connected, false, true, true},
+		{"cut in pieces", 0, reset, connected, false, true, true},
+		{"cut once answered", 1, reset, answered, true, true, false},
+		{"no answer, as the whole line", 1, silent, connected, false, true, false},
+		{"no answer, while another had one", 1, silent, connected, true, true, true},
+		{"no connection", 1, silent, nil, true, false, false},
+		{"refused", 1, errors.New("connection refused"), connected, true, false, false},
+		{"the account", 1, &noise.RefusedError{Reason: noise.Expired}, answered, true, false, false},
+		{"a decoy cut", 4, reset, connected, true, false, false},
+		{"an urgent byte cut", 3, reset, connected, true, false, false},
+		{"another kind", 2, reset, connected, true, false, false},
+	} {
+		e := &Engine{log: quietLog()}
+		if may := e.helloFailed("n", chains[tc.chain], tc.err, tc.steps, tc.besides); may != tc.may || e.knownOn("n").Stops() != tc.stops {
+			t.Errorf("%s: may be stopped %v, is %v", tc.what, may, e.knownOn("n").Stops())
+		}
+	}
+}
+
+// A name that was stopped gives way to the next, which says nothing of the way;
+// once each was, it does.
+func TestNamesTakeTurns(t *testing.T) {
+	const network = "n"
+	chains := cdnChains(t, map[string]any{"names": []string{"a.example.test", "b.example.test"}})
+	e := &Engine{log: quietLog()}
+	e.noteHellos("p", chains)
+	c, s := chains[4], &session{}
+	s.hold(config.Profile{ID: "p", Chains: chains})
+	stopped := func(shown string) {
+		e.newsOf(s, network, c, transport.WayNews{Lost: true, Counted: true, Choked: true, Err: errChoked, Lived: 3 * time.Second, Received: 9000, Shown: shown})
+	}
+	names := func() []string { return e.knownOn(network).Order([]string{"a.example.test", "b.example.test"}) }
+	stopped("a.example.test")
+	if got := names(); got[0] != "b.example.test" {
+		t.Errorf("the name that was stopped is tried first again: %q", got)
+	}
+	if tl := e.tally(network, c, time.Now()); tl.Young != 0 || e.steady.tried(network, c) || e.knownOn(network).Stops() {
+		t.Errorf("a name that was stopped counts against the way: %+v", tl)
+	}
+	e.newsOf(s, network, c, transport.WayNews{Held: true, Received: transport.ProofSize, Shown: "b.example.test"})
+	if got := names(); got[0] != "b.example.test" {
+		t.Errorf("the name that got through is not first: %q", got)
+	}
+	stopped("b.example.test")
+	if tl := e.tally(network, c, time.Now()); tl.Young == 0 {
+		t.Errorf("each name was stopped, and it does not count against the way: %+v", tl)
+	}
+	// One that showed its own name.
+	e.newsOf(s, network, chains[1], transport.WayNews{Lost: true, Counted: true, Choked: true, Err: errChoked, Lived: 3 * time.Second, Received: 9000})
+	if !e.knownOn(network).Stops() {
+		t.Error("a way that showed its name was stopped, and the network is not known to")
+	}
+}
+
+// A report names the forms, but that behind a decoy only where one went: what
+// went as it is is told as a hello that is whole.
+func TestADecoyThatDidNotGoIsNotToldOf(t *testing.T) {
+	chains := cdnChains(t, nil)
+	went := map[string]int{phase.Connect: 20, phase.Decoy: 40, phase.Answer: 90}
+	for _, tc := range []struct {
+		chain int
+		a     attempt
+		form  string
+	}{
+		{4, attempt{phases: went}, "decoy"},
+		{4, attempt{err: io.EOF, phases: map[string]int{phase.Connect: 20, phase.Decoy: 40}}, "decoy"},
+		{4, attempt{phases: map[string]int{phase.Connect: 20, phase.Answer: 60}}, "whole"},
+		{4, attempt{shown: "a.example.test"}, "decoy"},
+		{3, attempt{phases: map[string]int{phase.Connect: 20}}, "oob"},
+		{1, attempt{}, "whole"},
+	} {
+		try, ok := tryOf(chains[tc.chain], tc.a)
+		if !ok || try.Way != "cdn" || try.Form != tc.form || try.Phases[phase.Decoy] != 0 {
+			t.Errorf("chain %d, %+v: %+v", tc.chain, tc.a, try)
+		}
+	}
+	if went[phase.Decoy] == 0 {
+		t.Error("the try's own steps were changed")
+	}
+}
+
+// A way that got no further once TCP was made is one the network may have
+// stopped, but not on a line that is as slow in all it does; nor one that is up,
+// whose proof tells, or that has no TCP.
+func TestAWayThatStandsStill(t *testing.T) {
+	for _, tc := range []struct {
+		at    map[string]int
+		took  time.Duration
+		still bool
+	}{
+		{map[string]int{phase.Connect: 140}, 2100 * time.Millisecond, false},
+		{map[string]int{phase.Connect: 140}, 2200 * time.Millisecond, true},
+		{map[string]int{phase.Name: 700, phase.Connect: 840, phase.Answer: 990}, 2900 * time.Millisecond, false},
+		{map[string]int{phase.Name: 700, phase.Connect: 840, phase.Answer: 990}, 3 * time.Second, true},
+		{map[string]int{phase.Connect: 900}, 4 * time.Second, false},
+		{map[string]int{phase.Connect: 900}, 5 * time.Second, true},
+		{map[string]int{phase.Connect: 140, phase.Up: 600}, 9 * time.Second, false},
+		{map[string]int{phase.Name: 700}, 9 * time.Second, false},
+	} {
+		if got := stillAt(tc.at, tc.took); got != tc.still {
+			t.Errorf("%v after %v: %v", tc.at, tc.took, got)
+		}
+	}
+	r := newRound()
+	ended := r.showing(1, phase.New())
+	if r.suspected() || r.decoyWithin(time.Hour) {
+		t.Error("suspected as it begins")
+	}
+	ended()
+	over := r.behindDecoy(2)
+	if !r.decoyWithin(time.Hour) || r.decoyWithin(0) {
+		t.Error("a decoy under way is not seen")
+	}
+	over()
+	r.suspect()
+	if !r.suspected() || r.decoyWithin(time.Hour) {
+		t.Error("what was suspected is forgotten, or a decoy that ended is under way")
+	}
+}

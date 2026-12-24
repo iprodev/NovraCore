@@ -16,6 +16,8 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -122,10 +125,10 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 		t.Fatalf("the CDN was not reached at its clean address: %v", err)
 	}
 	conn.Close()
-	if v, ok := cdnGood.Load(host); !ok || v.(transport.Address).String() != "127.0.0.2:"+strconv.Itoa(port) {
+	if v, ok := cdnGood.Load(host); !ok || v.(goodAt).at.String() != "127.0.0.2:"+strconv.Itoa(port) {
 		t.Fatalf("the address that answered is not remembered: %v", v)
 	}
-	if list := s.places.addresses(); list[0].String() != "127.0.0.2:"+strconv.Itoa(port) {
+	if list, _ := s.places.addresses(ctx); list[0].String() != "127.0.0.2:"+strconv.Itoa(port) {
 		t.Fatalf("the address that answered last is not tried first: %v", list)
 	}
 
@@ -134,14 +137,14 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 	cdnGood.Delete(host)
 	raw = cdnOpts(t, map[string]any{"host": host, "ca": ca, "fragment": false,
 		"server": "127.0.0.1:" + strconv.Itoa(port), "servers": []string{"127.0.0.3"}})
-	st, err = newCDN(ctx, transport.Env{CDN: func() []string { return []string{"127.0.0.2", "bad"} }}, carrier.Direct{}, raw)
+	st, err = newCDN(ctx, transport.Env{CDN: func() transport.CDNWays { return transport.CDNWays{Own: []string{"127.0.0.2", "bad"}} }}, carrier.Direct{}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s = st.(*CDN)
 	defer s.Close()
 	want := []string{"127.0.0.2:" + strconv.Itoa(port), "127.0.0.3:" + strconv.Itoa(port), "127.0.0.1:" + strconv.Itoa(port)}
-	list := s.places.addresses()
+	list, _ := s.places.addresses(ctx)
 	if len(list) != len(want) {
 		t.Fatalf("addresses %v, want %v", list, want)
 	}
@@ -152,7 +155,7 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 	}
 
 	// Only, the server's own alone, which answers nothing here.
-	cdnGood.Store(host, mustAddr(t, "127.0.0.2:"+strconv.Itoa(port)))
+	cdnGood.Store(host, goodAt{at: mustAddr(t, "127.0.0.2:"+strconv.Itoa(port))})
 	raw = cdnOpts(t, map[string]any{"host": host, "ca": ca, "fragment": false, "only": true,
 		"server": "127.0.0.1:" + strconv.Itoa(dead), "servers": []string{"127.0.0.2:" + strconv.Itoa(port)}})
 	st, err = newCDN(ctx, transport.Env{}, carrier.Direct{}, raw)
@@ -299,4 +302,47 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.String()
+}
+
+// Where the device has IPv6 the server's address over it goes ahead of those
+// over IPv4, but the user's own; one that was tried and did not answer as soon
+// goes after what did, on the network it was tried on.
+func TestCDNTriesIPv6First(t *testing.T) {
+	const host = "six.test"
+	t.Cleanup(func() { cdnGood.Clear() })
+	was := hasIPv6
+	t.Cleanup(func() { hasIPv6 = was })
+	hasIPv6 = func(context.Context) bool { return true }
+	looked := &names.Resolver{Ask: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("64:ff9b::203.0.113.7"), netip.MustParseAddr("2001:db8::7"), netip.MustParseAddr("2001:db8::8")}, nil
+	}}
+	ways := transport.CDNWays{Network: "a", Own: []string{"203.0.113.1"}, Clean: []string{"203.0.113.2"}}
+	st, err := newCDN(t.Context(), transport.Env{Names: looked, CDN: func() transport.CDNWays { return ways }}, carrier.Direct{},
+		cdnOpts(t, map[string]any{"host": host, "server": "203.0.113.4:443", "servers": []string{"203.0.113.3"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	places := st.(*CDN).places
+	is := func(what string, want ...string) string {
+		t.Helper()
+		list, key := places.addresses(t.Context())
+		var got []string
+		for _, a := range list {
+			got = append(got, strings.TrimSuffix(a.String(), ":443"))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", what, got, want)
+		}
+		return key
+	}
+	key := is("IPv6", "203.0.113.1", "[2001:db8::7]", "203.0.113.2", "203.0.113.3", "203.0.113.4")
+	cdnGood.Store(key, goodAt{at: mustAddr(t, "203.0.113.3:443")})
+	is("one over IPv4 that answered before", "203.0.113.1", "[2001:db8::7]", "203.0.113.3", "203.0.113.2", "203.0.113.4")
+	cdnGood.Store(key, goodAt{at: mustAddr(t, "203.0.113.3:443"), afterSix: true})
+	is("one that answered sooner", "203.0.113.3", "203.0.113.1", "[2001:db8::7]", "203.0.113.2", "203.0.113.4")
+	ways.Network = "b"
+	is("another network", "203.0.113.1", "[2001:db8::7]", "203.0.113.2", "203.0.113.3", "203.0.113.4")
+	hasIPv6 = func(context.Context) bool { return false }
+	is("no IPv6", "203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4")
 }

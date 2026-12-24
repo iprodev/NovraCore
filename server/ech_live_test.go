@@ -11,11 +11,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +26,11 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // hidden is what the live tests may print of a real server, as the logs of
@@ -310,14 +315,26 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 	ts.ech.note(host, list, nil)
 	_, by := waysOf(t, ts)
 	dest, body := payloadServer(t, 1<<20)
-	for _, way := range []string{"cdn:whole", "cdn:ech"} {
+	for _, way := range []string{"cdn:whole", "cdn:ech", "cdn:oob", "cdn:decoy"} {
 		t.Run(way, func(t *testing.T) {
 			c, ok := by[way]
 			if !ok {
 				t.Fatal("not in the link")
 			}
 			start := time.Now()
-			ch, err := build(t, c, 40*time.Second)
+			// What is said of a decoy, and no name or address beside it: that
+			// one went, through how many routers, or why none did, as where
+			// Cloudflare is too near.
+			var said lockedBuffer
+			log := slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+				if !slices.Contains([]string{slog.MessageKey, "routers", "fewer", "why"}, a.Key) {
+					return slog.Attr{}
+				}
+				return a
+			}}))
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{Logger: log}, c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -328,6 +345,11 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 				t.Fatalf("fetched %d bytes, %v", len(got), err)
 			}
 			t.Logf("up in %v, 1 MiB in %v more", made.Round(time.Millisecond), (time.Since(start) - made).Round(time.Millisecond))
+			for _, line := range strings.Split(said.String(), "\n") {
+				if strings.Contains(line, "decoy") {
+					t.Log(hidden([]string{host})("%s", line))
+				}
+			}
 		})
 	}
 }

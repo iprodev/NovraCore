@@ -57,7 +57,7 @@ FUZZTIME ?= 30s
 # own; and the system's users at the socket of an engine that serves them.
 # Run as root; without it the tests skip themselves.
 test-root:
-	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service
+	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers|TestSend|TestAFilterReadsAnotherName' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service ./internal/decoy
 
 # Package mobile is what an Android app is built on: gomobile binds it for
 # Kotlin, which needs the Android NDK (ANDROID_NDK_HOME). The app has a

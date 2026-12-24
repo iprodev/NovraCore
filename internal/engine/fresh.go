@@ -312,13 +312,24 @@ func (e *Engine) tally(network string, c config.Chain, now time.Time) Tally {
 	return Tally{}
 }
 
-// orderFresh returns the order a profile's chains are tried in on
+// orderFresh is orderAll without the chains in a form that is not to be tried
+// on network yet (helloWaits).
+func (e *Engine) orderFresh(chains []config.Chain, remembered, network string, now time.Time) []int {
+	return slices.DeleteFunc(e.orderAll(chains, remembered, network, now), func(i int) bool { return e.helloWaits(network, chains[i]) })
+}
+
+// orderAll returns the order a profile's chains are tried in on
 // network: the one remembered first, unless it did badly lately; then by
 // what the device saw of them lately, believing the hints before that;
-// those nothing is known of in the link's order.
-func (e *Engine) orderFresh(chains []config.Chain, remembered, network string, now time.Time) []int {
+// those nothing is known of in the link's order, the ways through a CDN in
+// that of their forms (byForms).
+func (e *Engine) orderAll(chains []config.Chain, remembered, network string, now time.Time) []int {
 	hints := e.hintsFor(chains, network)
-	first := order(chains, remembered)
+	first := e.byForms(network, chains, order(chains, ""))
+	if k := slices.IndexFunc(first, func(i int) bool { return remembered != "" && chains[i].Digest() == remembered }); k > 0 {
+		i := first[k]
+		first = slices.Insert(slices.Delete(first, k, k+1), 0, i)
+	}
 	if len(first) < 2 {
 		return first
 	}

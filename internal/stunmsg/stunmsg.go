@@ -8,6 +8,7 @@ package stunmsg
 import (
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
 	"hash/crc32"
@@ -25,7 +26,10 @@ const (
 	AttrUsername         = 0x0006
 	AttrMessageIntegrity = 0x0008
 	AttrXORMappedAddress = 0x0020
+	AttrPriority         = 0x0024
 	AttrFingerprint      = 0x8028
+	AttrICEControlling   = 0x802a
+	AttrGoogNetworkInfo  = 0xc057
 )
 
 // Is says whether a packet is STUN, not DTLS (RFC 7983), and whole.
@@ -196,4 +200,37 @@ func ParseXORAddress(v []byte, id [12]byte) (net.IP, int, bool) {
 		ip[i] = v[4+i] ^ key[i]
 	}
 	return ip, int(binary.BigEndian.Uint16(v[2:]) ^ uint16(MagicCookie>>16)), true
+}
+
+// iceChars are what an ICE user name fragment is made of (RFC 8839).
+const iceChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// CallStart is how a call from a browser begins on the wire, for a flow that
+// is to be taken for one: two binding requests, one right after the other, as
+// Chrome checks a pair of addresses with (ICE, RFC 8445), of one call, with
+// the same user name and tie-breaker, each a transaction of its own. New each
+// time. No one can answer them: their integrity is of no password.
+func CallStart() [2][]byte {
+	var r [8 + 8 + 2*(12+sha1.Size)]byte
+	rand.Read(r[:])
+	user := make([]byte, 0, 9)
+	for i, c := range r[:8] {
+		if i == 4 {
+			user = append(user, ':')
+		}
+		user = append(user, iceChars[c%64])
+	}
+	tieBreaker, rest := r[8:16], r[16:]
+	var out [2][]byte
+	for i := range out {
+		b := New(BindingRequest, [12]byte(rest))
+		b.Add(AttrUsername, user)
+		b.Add(AttrGoogNetworkInfo, []byte{0, 1, 0, 10}) // the first network, of cost 10
+		b.Add(AttrICEControlling, tieBreaker)
+		b.Add(AttrPriority, []byte{0x6e, 0x7f, 0x1e, 0xff}) // of a peer reflexive address
+		b.Add(AttrMessageIntegrity, rest[12:12+sha1.Size])
+		b.Fingerprint()
+		out[i], rest = b.B, rest[12+sha1.Size:]
+	}
+	return out
 }
