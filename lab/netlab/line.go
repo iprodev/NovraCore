@@ -48,7 +48,7 @@ type pipe struct {
 }
 
 // backlog is how much a line holds back before it drops.
-const backlog = 300 * time.Millisecond
+var backlog = 300 * time.Millisecond
 
 func (p *pipe) send(b []byte, now time.Time) {
 	if p.loss > 0 && rand.Float64() < p.loss {
@@ -127,6 +127,17 @@ type rule struct {
 	lo, hi int
 	// from and to bound how long, for "time".
 	from, to time.Duration
+	// cutAt is when, for "cut", every connection there is is stopped, and, if
+	// cutEvery is set, how often again; cuts, when that was last.
+	cutAt, cutEvery time.Duration
+	cut             time.Time
+	// cutDark is for how long after a cut nothing gets through.
+	cutDark time.Duration
+	// brings is how many bytes, for "bytes", a connection over TCP to the CDN
+	// brings before it is stopped.
+	brings int
+	// dark is what is never answered: "cdn-tcp", "cdn-udp", "server".
+	dark []string
 	// forget is after how long without a packet of the client's (or, any, of
 	// either) a connection is one not seen before.
 	forget time.Duration
@@ -160,6 +171,7 @@ type flowSeen struct {
 	flowKey
 	began, last, stoppedAt time.Time
 	up, down               int
+	downBytes              int
 	most                   int
 	till                   time.Duration
 	white, cut             bool
@@ -215,10 +227,26 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back, on []b
 		k = flowKey{proto, dst, src}
 	}
 	call := proto == 17 && up && isCall(b[h+8:], r.plain)
+	toCDN := k.server.Addr().String() == cdnAddr
+	if len(r.dark) > 0 && !open {
+		what := "server"
+		switch {
+		case toCDN && proto == 6:
+			what = "cdn-tcp"
+		case toCDN:
+			what = "cdn-udp"
+		}
+		if (toCDN || k.server.Addr().String() == serverAddr) && slices.Contains(r.dark, what) {
+			return nil, nil, false
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if call {
 		r.calls++
+	}
+	if r.cutDark > 0 && !r.cut.IsZero() && now.Sub(r.cut) < r.cutDark && !open {
+		return nil, nil, false
 	}
 	f := r.flows[k]
 	if f != nil && r.forget > 0 && now.Sub(f.last) >= r.forget {
@@ -272,6 +300,10 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back, on []b
 		stop = proto == 17 && !f.white && f.up+f.down >= f.most
 	case r.kind == "time":
 		stop = now.Sub(f.began) >= f.till
+	case r.kind == "cut":
+		stop = !r.cut.IsZero() && f.began.Before(r.cut)
+	case r.kind == "bytes":
+		stop = proto == 6 && toCDN && f.downBytes >= r.brings
 	}
 	if stop {
 		if f.stoppedAt.IsZero() {
@@ -283,8 +315,16 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back, on []b
 		f.up++
 	} else {
 		f.down++
+		f.downBytes += len(b)
 	}
 	return nil, nil, true
+}
+
+// cutNow stops every connection there is, for good.
+func (r *rule) cutNow(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cut = now
 }
 
 // isCall reports whether a datagram is how a call begins: a STUN binding

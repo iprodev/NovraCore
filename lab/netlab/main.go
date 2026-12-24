@@ -60,18 +60,27 @@ type options struct {
 	says                            bool
 	forms, given, settings          string
 	serverDir                       string
-	kept                            string
+	kept, keptServer                string
 	over3                           bool
+	upload, download                float64
+	uploadAt                        time.Duration
+	kinds                           string
+	events                          bool
 }
 
 func main() {
 	var o options
-	var count, till, names, resets string
+	var count, till, names, resets, dark string
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
 	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three")
 	flag.BoolVar(&o.over3, "over3", false, "with -way xhttp: over HTTP/3 alone")
+	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
+	flag.Float64Var(&o.upload, "upload", 0, "so many MB are uploaded over one connection, beside the messages and in place of the page; the run ends some seconds after")
+	flag.Float64Var(&o.download, "download", 0, "the same, down")
+	flag.DurationVar(&o.uploadAt, "upload-at", 3*time.Second, "when they begin")
+	flag.DurationVar(&backlog, "backlog", backlog, "how much the line holds back before it drops")
 	flag.IntVar(&o.hops, "hops", 12, "how many routers there are on the way")
 	flag.IntVar(&o.filterAt, "filter-at", 4, "at which the filter is")
 	flag.BoolVar(&o.says, "says", true, "a router tells of a packet that ended there")
@@ -82,6 +91,7 @@ func main() {
 	flag.StringVar(&o.given, "given", "", "what the server gives for how it begins, as JSON")
 	flag.StringVar(&o.settings, "settings", "", "the client's settings, as JSON")
 	flag.StringVar(&o.kept, "keep", "", "a `file` to keep the client's log in")
+	flag.StringVar(&o.keptServer, "keep-server", "", "a `file` to keep the server's log in, which then says more")
 	flag.StringVar(&o.ports, "ports", "20000-20099", "the server's ports")
 	flag.StringVar(&o.first, "first", "", "what goes first: stun or dns")
 	flag.DurationVar(&o.rtt, "rtt", 140*time.Millisecond, "")
@@ -89,7 +99,13 @@ func main() {
 	flag.Float64Var(&o.up, "up", 3, "Mbit/s from it")
 	flag.Float64Var(&o.loss, "loss", 0.2, "per cent of the packets lost, each way")
 	flag.DurationVar(&o.lasts, "for", 100*time.Second, "how long the user is there")
-	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, time, name, or nothing")
+	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, time, name, cut, bytes, or nothing")
+	flag.DurationVar(&o.rule.cutAt, "cut-at", 0, "with -rule cut: when, after the user is there, every connection there is is stopped for good")
+	flag.DurationVar(&o.rule.cutEvery, "cut-every", 0, "with -rule cut: and again after so long, each time")
+	flag.DurationVar(&o.rule.cutDark, "cut-dark", 0, "with -rule cut: for how long nothing gets through at all then")
+	flag.IntVar(&o.rule.brings, "bytes", 75_000, "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped")
+	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server")
+	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
 	flag.StringVar(&count, "count", "40-56", "how many packets it lets through, both ways together")
 	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
 	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
@@ -110,7 +126,7 @@ func main() {
 		}
 		o.rule.hi = o.rule.lo
 	}
-	o.rule.allowed, o.rule.resets, o.rule.own = split(names), split(resets), cdnName
+	o.rule.allowed, o.rule.resets, o.rule.own, o.rule.dark = split(names), split(resets), cdnName, split(dark)
 	if o.rule.kind == "time" {
 		o.rule.from, o.rule.to = span(till, "-")
 	}
@@ -181,7 +197,15 @@ func run(o *options) error {
 	}
 	var cdn front
 	var ca string
-	if err := sv.in(func() (err error) { ca, err = cdn.serve(work, sv, o.way == "xhttp"); return err }); err != nil {
+	ways := splitKinds(o.kinds)
+	requests := o.way == "xhttp"
+	if len(ways) > 0 {
+		requests = slices.Contains(ways, "xhttp") || slices.Contains(ways, "h3-stun")
+		if requests && slices.Contains(ways, "cdn") {
+			return errors.New("the lab's CDN passes on a WebSocket or requests, not both")
+		}
+	}
+	if err := sv.in(func() (err error) { ca, err = cdn.serve(work, sv, requests); return err }); err != nil {
 		return fmt.Errorf("the CDN: %w", err)
 	}
 	link, err := startServer(o, sv)
@@ -223,9 +247,22 @@ func run(o *options) error {
 	if o.openAt > 0 {
 		time.AfterFunc(o.openAt, func() { l.open.Store(true) })
 	}
-	u := &user{cl: cl, began: since}
+	u := &user{cl: cl, began: since, took: map[int]time.Duration{}}
 	ctx, cancel := context.WithTimeout(context.Background(), o.lasts)
 	defer cancel()
+	if o.rule.kind == "cut" {
+		var again func()
+		again = func() {
+			o.rule.cutNow(time.Now())
+			if o.rule.cutEvery > 0 {
+				time.AfterFunc(o.rule.cutEvery, again)
+			}
+		}
+		time.AfterFunc(o.rule.cutAt, again)
+	}
+	if o.upload > 0 || o.download > 0 {
+		u.moves(ctx, cancel, o)
+	}
 	var slept string
 	if o.sleep != "" {
 		at, long := span(o.sleep, "/")
@@ -238,7 +275,7 @@ func run(o *options) error {
 			slept = u.afterSleep(before, woke)
 		})
 	}
-	u.live(ctx, o.idle)
+	u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
 	b, _ := os.ReadFile(log)
 	stopClient()
 	if o.verbose {
@@ -247,7 +284,14 @@ func run(o *options) error {
 	if o.kept != "" {
 		os.WriteFile(o.kept, b, 0o644)
 	}
+	if o.keptServer != "" {
+		sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
+		os.WriteFile(o.keptServer, sb, 0o644)
+	}
 	report(o, u, l, b, connected, since, slept)
+	if o.events {
+		events(o, u, b, began)
+	}
 	return nil
 }
 
@@ -256,13 +300,22 @@ func tail(b []byte, n int) string {
 	return strings.Join(lines[max(0, len(lines)-n):], "\n")
 }
 
+// runs is how the server is run with its file.
+func (o *options) runs(config string) []string {
+	args := []string{"run", "-config", config}
+	if o.keptServer != "" {
+		args = append(args, "-v")
+	}
+	return args
+}
+
 // startServer starts the server with one way, and returns its user's link.
 func startServer(o *options, sv *space) (string, error) {
 	dir := cmp.Or(o.serverDir, filepath.Join(o.work, "server"))
 	os.MkdirAll(dir, 0o700)
 	kept := filepath.Join(dir, "link")
 	if b, err := os.ReadFile(kept); err == nil {
-		if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, "run", "-config", filepath.Join(dir, "config.json")); err != nil {
+		if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(filepath.Join(dir, "config.json"))...); err != nil {
 			return "", err
 		}
 		time.Sleep(700 * time.Millisecond)
@@ -280,14 +333,23 @@ func startServer(o *options, sv *space) (string, error) {
 		in["forms"] = []string{o.first}
 	}
 	ways := []any{in}
-	if o.way == "xhttp" {
+	if o.kinds == "" && o.way == "xhttp" {
 		x := map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": o.over3}
 		if o.forms != "" {
 			x["forms"] = split(o.forms)
 		}
 		ways = []any{x}
 	}
-	if o.way == "cdn" || o.way == "both" {
+	if kinds := splitKinds(o.kinds); len(kinds) > 0 {
+		ways = nil
+		for _, k := range kinds {
+			if k == "xhttp" && slices.Contains(kinds, "h3-stun") {
+				continue // the same way in serves both
+			}
+			ways = append(ways, inboundOf(k))
+		}
+	}
+	if o.kinds == "" && (o.way == "cdn" || o.way == "both") {
 		cdn := map[string]any{"type": "cdn", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs"}
 		if o.forms != "" {
 			cdn["forms"] = split(o.forms)
@@ -328,6 +390,14 @@ func startServer(o *options, sv *space) (string, error) {
 	if link == "" {
 		return "", fmt.Errorf("no link: %s", said)
 	}
+	if o.kinds != "" {
+		kinds := splitKinds(o.kinds)
+		if link, err = only(link, func(s map[string]any) bool {
+			return slices.ContainsFunc(kinds, func(k string) bool { return isOf(k, s) })
+		}); err != nil {
+			return "", err
+		}
+	}
 	if o.over3 {
 		if link, err = only(link, func(o map[string]any) bool { return o["http3"] == true }); err != nil {
 			return "", err
@@ -336,7 +406,7 @@ func startServer(o *options, sv *space) (string, error) {
 	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
 		return "", err
 	}
-	if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, "run", "-config", config); err != nil {
+	if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(config)...); err != nil {
 		return "", err
 	}
 	time.Sleep(700 * time.Millisecond)
@@ -398,6 +468,9 @@ func site() error {
 			return err
 		}
 		go answer(l)
+	}
+	if err := sinks(); err != nil {
+		return err
 	}
 	go http.Serve(web, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var n int
@@ -474,6 +547,7 @@ type user struct {
 	took  map[int]time.Duration // the messages answered
 	pages []time.Duration       // how long each took; 0, not whole in time
 	bytes atomic.Int64
+	big   move
 }
 
 const (
@@ -485,12 +559,11 @@ const (
 // sizes are the page's pieces, 211 KB together.
 var sizes = []int{42000, 31000, 24000, 20000, 17000, 14000, 12000, 11000, 9000, 8000, 7000, 6000, 5000, 3000, 2000}
 
-func (u *user) live(ctx context.Context, idle bool) {
-	u.took = map[int]time.Duration{}
+func (u *user) live(ctx context.Context, idle, moves bool) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() { defer wg.Done(); u.chat(ctx, idle) }()
-	if !idle {
+	if !idle && !moves {
 		wg.Add(1)
 		go func() { defer wg.Done(); u.browse(ctx) }()
 	}
@@ -748,6 +821,9 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	}
 	if slept != "" {
 		told += "; " + slept
+	}
+	if o.upload > 0 || o.download > 0 {
+		u.big.report(o, u, l, log)
 	}
 	learned := map[string]int{}
 	for _, line := range strings.Split(string(log), "\n") {
