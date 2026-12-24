@@ -4,9 +4,18 @@ package decoy
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/netip"
 	"os"
@@ -18,6 +27,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"github.com/iprodev/novracore/internal/carrier"
 )
 
 // road is a network of its own between two namespaces, through routers that
@@ -296,5 +307,164 @@ func TestSend(t *testing.T) {
 		t.Logf("%s: %d packets seen, %d came; sent again %d, all acknowledged %v, %v", tc.network, len(seen), len(came), n, all, ok)
 		mu.Unlock()
 		c.Close()
+	}
+}
+
+// certificate is one for name, and what trusts it.
+func certificate(t testing.TB, name string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, c, c, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(nil)
+	leaf, _ := x509.ParseCertificate(der)
+	pool.AddCert(leaf)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// readName is the name a filter reads in a packet: that of the ClientHello it
+// holds; "" where it holds none that is whole.
+func readName(b []byte) string {
+	near, far := net.Pipe()
+	defer far.Close()
+	go func() { near.Write(b); near.Close() }()
+	name, seen := "", errors.New("seen")
+	tls.Server(readOnly{far}, &tls.Config{GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+		name = h.ServerName
+		return nil, seen
+	}}).Handshake()
+	return name
+}
+
+type readOnly struct{ net.Conn }
+
+func (readOnly) Write(b []byte) (int, error) { return len(b), nil }
+
+// Over a TLS connection to a server that is asked for by a name of its own the
+// filter reads the decoy's; with an urgent byte, none; and as it is, the
+// server's. The server reads its own each time.
+func TestAFilterReadsAnotherName(t *testing.T) {
+	const real, seenName = "hidden.example.test", "seen.example.test"
+	r := newRoad(t, 12, 5)
+	cert, roots := certificate(t, real)
+	var ln net.Listener
+	var err error
+	r.far.in(t, func() { ln, err = net.Listen("tcp4", farIP+":443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	asked := make(chan string, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				s := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}, GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+					asked <- h.ServerName
+					return nil, nil
+				}})
+				io.Copy(s, s)
+			}()
+		}
+	}()
+	n, err := distance(context.Background(), func(ctx context.Context, ttl int) (c net.Conn, err error) {
+		r.near.in(t, func() {
+			c, err = (&net.Dialer{Control: ttlControl(ttl, nil)}).DialContext(ctx, "tcp4", farIP+":443")
+		})
+		return c, err
+	})
+	if n != 13 || err != nil {
+		// Twelve take one each, and the far end is reached with one left.
+		t.Fatalf("the server is %d routers away, %v", n, err)
+	}
+	fake := func(most int) ([]byte, error) { return carrier.HelloFor(seenName, most) }
+	for _, tc := range []struct {
+		name string
+		form func(c *net.TCPConn) net.Conn
+		sees string
+		fp   carrier.Fingerprint
+	}{
+		{"as it is", func(c *net.TCPConn) net.Conn { return c }, real, carrier.FingerprintSafari},
+		{"a decoy", func(c *net.TCPConn) net.Conn { return Client(c, fake, 11) }, seenName, carrier.FingerprintChrome},
+		{"a decoy, before a short hello", func(c *net.TCPConn) net.Conn { return Client(c, fake, 11) }, seenName, carrier.FingerprintSafari},
+		{"an urgent byte", func(c *net.TCPConn) net.Conn { return Urgent(c) }, "", carrier.FingerprintSafari},
+		{"a decoy that cannot be made", func(c *net.TCPConn) net.Conn {
+			return Client(c, func(int) ([]byte, error) { return nil, errors.New("none") }, 11)
+		}, real, carrier.FingerprintSafari},
+	} {
+		var mu sync.Mutex
+		read := map[uint16]string{} // in the first packet with something in it, by its port
+		r.watch(func(p packet) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if _, had := read[p.src.Port()]; p.up && len(p.payload) > 0 && !had {
+				read[p.src.Port()] = readName(p.payload)
+			}
+			return true
+		}, func(p packet) {
+			if readName(p.payload) == seenName {
+				t.Errorf("%s: the decoy arrived", tc.name)
+			}
+		})
+		var raw net.Conn
+		r.near.in(t, func() { raw, err = net.Dial("tcp4", farIP+":443") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := tc.form(raw.(*net.TCPConn))
+		began := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, _, err := carrier.Options{Roots: roots, Fingerprint: tc.fp}.HandshakeTLS(ctx, c, real, []string{"http/1.1"})
+		cancel()
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		took := time.Since(began)
+		if name := <-asked; name != real {
+			t.Errorf("%s: the server was asked for %q", tc.name, name)
+		}
+		conn.Write([]byte("hello"))
+		b := make([]byte, 5)
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(conn, b); err != nil || string(b) != "hello" {
+			t.Errorf("%s: %q, %v", tc.name, b, err)
+		}
+		mu.Lock()
+		if name, did := read[raw.LocalAddr().(*net.TCPAddr).AddrPort().Port()]; !did || name != tc.sees {
+			t.Errorf("%s: the filter reads %q, want %q", tc.name, name, tc.sees)
+		}
+		mu.Unlock()
+		if d, ok := c.(*Conn); ok && d.Arrived() && tc.sees == seenName {
+			t.Errorf("%s: taken to have arrived", tc.name)
+		}
+		t.Logf("%s: the handshake took %v", tc.name, took.Round(time.Millisecond))
+		conn.Close()
+	}
+
+	// One that goes too far arrives, and that is known.
+	r.watch(nil, nil)
+	var raw net.Conn
+	r.near.in(t, func() { raw, err = net.Dial("tcp4", farIP+":443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := Client(raw.(*net.TCPConn), fake, 13)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil {
+		t.Error("a handshake with a decoy that arrived")
 	}
 }

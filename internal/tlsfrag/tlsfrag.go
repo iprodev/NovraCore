@@ -131,7 +131,7 @@ func (f Fragment) split(b []byte) ([][]byte, error) {
 			pieces = append(pieces, append(header(typ, version, len(payload)), payload...))
 			continue
 		}
-		ext, cut, end := nameAt(payload)
+		ext, cut, end := NameAt(payload)
 		if f.MaxSize <= 8 {
 			cut = 0 // no record holds a name whole anyway
 		}
@@ -169,11 +169,11 @@ func header(typ byte, version []byte, n int) []byte {
 	return h
 }
 
-// nameAt returns where in a ClientHello message the server name's
+// NameAt returns where in a ClientHello message the server name's
 // extension begins, where the first piece ends so that the name is cut in
 // two, and where the name ends; 0, 0 and 0 if it has none that can be
 // found.
-func nameAt(m []byte) (ext, cut, end int) {
+func NameAt(m []byte) (ext, cut, end int) {
 	// handshake type(1) length(3) version(2) random(32)
 	p := 4 + 2 + 32
 	if len(m) < p+1 {

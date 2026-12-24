@@ -20,9 +20,6 @@ const supported = true
 // leavesWithin bounds the wait for the decoy to leave the machine.
 const leavesWithin = 200 * time.Millisecond
 
-// errNothingSent is why nothing went: what was to be sent may go as it is.
-var errNothingSent = errors.New("decoy: nothing was sent")
-
 // send sends fake on c, to go no farther than ttl routers, and then has the
 // system hold the beginning of real, as many bytes, in its place: what it
 // takes for lost, and sends again once the far end says that it has what comes
