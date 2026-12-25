@@ -2799,10 +2799,11 @@ XHTTP over HTTP/2 and HTTP/3, QUIC, WebRTC, REALITY, scrambled TCP, SSH.
 |---|---|---|
 | the upload | stood still after 9 to 66 s, not over after 237 s, over every kind | whole in 60 to 65 s: 86 to 93 % of the line, 87 over WebRTC, whose own bytes are a tenth |
 | messages answered within 3 s while it went on | almost none | all |
-| the way said to be stopped, lost or left | up to 12 times | never |
-| every connection stopped amid it: found | after 2.5 to 11 s, on average, by kind | after 2.2 to 2.7 s |
+| the way said to be stopped, lost or left | 1 to 4 times in an upload | never |
+| every connection stopped amid it: found | after 3 to 11 s, on average, by kind | after 2.2 to 2.7 s |
 | and the upload goes on | after 3 to 16 s, or never | after 2.8 to 4.3 s, 5.0 at the most |
-| 60 Mbit/s, 40 MB over one connection: up, down | 2.8 to 3.4 MB/s, by kind | as much, within 3 % (XHTTP up to 11 % more) |
+| 60 Mbit/s, 40 MB over one connection, up or down | 2.8 to 3.5 MB/s, by kind | as much, within 3 %; down over XHTTP a tenth more |
+| the same, 1 MB up at first | 0.8 to 1.4 s | as soon; 0.1 to 0.2 s later over XHTTP, whose POSTs count once they are whole |
 | one way of seven works, and is stopped; connected again after the loss | 17 to 19 s | 1 s |
 | TCP to the CDN stopped after 75 KB, WebRTC free: "connected" on WebRTC | after 11 s, each time | 7.2 s the first time, 1.8 s from then on |
 | nothing stopped: connected after | 0.6 to 1.6 s, by kind | the same |
