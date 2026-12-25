@@ -2188,6 +2188,20 @@ Each server's connections are paced besides: twelve at once, then one more
 every three seconds. (Since core v0.69.0 the rests are by kind of way, and
 the pace is the engine's cap: see below.)
 
+**What an idle way costs** (core v0.86.0). A way's writer sleeps until what it
+has to do next: an ack, a ping, a look at a way that owes an answer. From core
+v0.32.0 to v0.85.0 it woke some 900 times a second for most of a way's life: a
+ping goes once nothing was heard for its time, nor asked, and the writer woke
+for the sooner of the two; and it did while a ping was not answered. A phone
+with nothing to say took 4 to 5 % of one of the server's processors, and as much
+of its own. Over a line of 140 ms any kind of way but DNS takes 0.16 to 0.27 %
+of one at the server now. When pings go, and when a silent way is given up,
+after 25 s at the client and 70 s at the server, is as it was. What the loop
+found in passing is planned (`nextWake`) or told by what brings it about
+(`kick`): that a word is due on a way on which some of the session's bytes came,
+that a late way is looked at as another answers, that there is more room on a
+way, and whether its connection carries.
+
 **False addresses** (implemented, core v0.49.0). A connection of the
 tunnel device's to an address of the local network, whose application sent
 a name the internet knows (one with a public suffix, which the rules send
