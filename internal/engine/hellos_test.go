@@ -20,6 +20,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/noise"
@@ -498,13 +499,25 @@ func TestWhatARoundKnowsOfTheForms(t *testing.T) {
 
 	r := newRound()
 	ended := r.begins(1, way("cdn", "", whole()), phase.New())
-	if r.suspected() || r.decoyWithin(time.Hour) || !r.didBegin(1) || r.didBegin(2) {
+	if r.suspected() || r.decoyWithin(time.Hour) || !r.didBegin(1, 0) || r.didBegin(1, time.Hour) || r.didBegin(2, 0) {
 		t.Error("suspected as it begins, or not seen to")
 	}
 	ended()
-	over := r.begins(2, way("cdn", "", as(config.FormDecoy)), phase.New())
+	decoy := way("cdn", "", as(config.FormDecoy))
+	over := r.begins(2, decoy, phase.New())
 	if !r.decoyWithin(time.Hour) || r.decoyWithin(0) {
 		t.Error("a decoy under way is not seen")
+	}
+	// Once it is up the others wait until it is told whether it carries, and not for
+	// its next names.
+	r.came(2)
+	r.silentAfter(2, decoy, false)
+	if !r.decoyWithin(0) {
+		t.Error("one behind a decoy that is up is not waited for")
+	}
+	r.silentAfter(2, decoy, true)
+	if r.decoyWithin(0) {
+		t.Error("one that went silent is waited for")
 	}
 	over()
 	r.begins(3, quic, phase.New())()
@@ -553,4 +566,120 @@ func TestWhatARoundKnowsOfTheForms(t *testing.T) {
 	if r.stoppedBeside(way("xhttp", "", as(config.FormSplit))) {
 		t.Error("one that ended is known to stand still")
 	}
+}
+
+// Once a way whose own name was not to be seen came up and went silent after its
+// first packets, those in two pieces are for the end of the round, over a WebSocket
+// and XHTTP alike, and no others; one cut as it began, or one that showed its name,
+// says nothing of that.
+func TestWhatIsStoppedForMoreThanItsName(t *testing.T) {
+	way := func(kind, form string) config.Chain {
+		o := map[string]any{"server": "cdn.example.test:443", "host": "cdn.example.test", "path": "/x", "fragment": false}
+		if hellos.Hides(form) {
+			o["hello"] = map[string]any{"as": form}
+		}
+		return novraChain(t, kind, o)
+	}
+	inTwo := []string{config.FormSplit, config.FormDisorder, config.FormRecords}
+	for _, tc := range []struct {
+		what string
+		told func(r *round)
+		late bool
+	}{
+		{"nothing", func(r *round) {}, false},
+		{"a way that showed its name went silent", func(r *round) { r.silentAfter(1, way("cdn", config.FormWhole), true) }, false},
+		{"one behind a decoy was cut as it began", func(r *round) { r.stopped(way("cdn", config.FormDecoy)) }, false},
+		{"one straight to the server went silent", func(r *round) {
+			r.silentAfter(1, novraChain(t, "quic", map[string]any{"server": "203.0.113.2:443"}), true)
+		}, false},
+		{"one behind a decoy went silent", func(r *round) { r.silentAfter(1, way("cdn", config.FormDecoy), true) }, true},
+		{"one with an urgent byte is suspected of it, over XHTTP", func(r *round) { r.silentAfter(1, way("xhttp", config.FormOOB), false) }, true},
+	} {
+		r := newRound()
+		tc.told(r)
+		for _, kind := range []string{"cdn", "xhttp"} {
+			for _, form := range []string{config.FormWhole, config.FormDecoy, config.FormOOB} {
+				if r.late(way(kind, form)) {
+					t.Errorf("%s: %s %s is for the end", tc.what, kind, form)
+				}
+			}
+			for _, form := range inTwo {
+				if got := r.late(way(kind, form)); got != tc.late {
+					t.Errorf("%s: %s %s is for the end: %v", tc.what, kind, form, got)
+				}
+			}
+		}
+	}
+}
+
+// Whose turn it is in a round whose ways through a CDN come up and go silent: the
+// forms that hide their name wait for the one that shows it; the others then until it
+// is told whether one behind a decoy carries, which leaves the turn to the ways that
+// are not through the CDN; and those in two pieces until all the others were begun,
+// one over DNS some seconds before. Where a name is cut as it is seen they keep their
+// place.
+func TestWhoseTurnItIs(t *testing.T) {
+	const network = "mobile 432-11"
+	way := func(kind, form string) config.Chain {
+		o := map[string]any{"server": "cdn.example.test:443", "host": "cdn.example.test", "path": "/x", "fragment": false}
+		if hellos.Hides(form) {
+			o["hello"] = map[string]any{"as": form}
+		}
+		return novraChain(t, kind, o)
+	}
+	dns := novraChain(t, "noise-kcp", nil)
+	const whole, decoyed, oob, split, over2, quic, overDNS = 0, 1, 2, 3, 4, 5, 6
+	chains := []config.Chain{way("cdn", config.FormWhole), way("cdn", config.FormDecoy), way("cdn", config.FormOOB), way("cdn", config.FormSplit),
+		way("xhttp", config.FormSplit), novraChain(t, "quic", map[string]any{"server": "203.0.113.2:443"}), dns}
+	begin := func(e *Engine) (r *round, is func(when string, want ...chain.Turn), since func(i int, ago time.Duration)) {
+		r = newRound()
+		turn := e.turns(network, r, func(i int) config.Chain { return chains[i] }, []int{whole, decoyed, oob, split, over2, quic, overDNS}, func(int) bool { return false })
+		is = func(when string, want ...chain.Turn) {
+			t.Helper()
+			for i, w := range want {
+				if got := turn(i); got != w && !r.didBegin(i, 0) {
+					t.Errorf("%s: %s has turn %d, want %d", when, chains[i].Stages(), got, w)
+				}
+			}
+		}
+		since = func(i int, ago time.Duration) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.begun[i] = time.Now().Add(-ago)
+		}
+		return r, is, since
+	}
+	const now, behind, wait = chain.InTurn, chain.Behind, chain.NotYet
+	e := &Engine{log: quietLog(), cfg: Config{Memory: &helloMemory{}}, raceAfter: time.Millisecond}
+
+	r, is, since := begin(e)
+	is("at first", now, wait, wait, wait, wait, now, now)
+	r.begins(whole, chains[whole], phase.New())
+	r.stopped(chains[whole])
+	is("the one that shows its name went silent", now, now, now, now, now, now, now)
+	r.begins(decoyed, chains[decoyed], phase.New())
+	time.Sleep(3 * e.raceAfter)
+	r.came(decoyed)
+	is("one behind a decoy is up", now, now, wait, wait, wait, now, now)
+	r.silentAfter(decoyed, chains[decoyed], false)
+	is("and silent, as it seems", now, now, wait, wait, wait, now, now)
+	r.silentAfter(decoyed, chains[decoyed], true)
+	is("and is", now, now, now, wait, wait, now, now)
+	for _, i := range []int{oob, quic} {
+		r.begins(i, chains[i], phase.New())
+	}
+	is("all others but one over DNS were begun", now, now, now, wait, wait, now, now)
+	r.begins(overDNS, chains[overDNS], phase.New())
+	is("that one was, just now", now, now, now, wait, wait, now, now)
+	since(overDNS, dnsAlone)
+	is("some seconds ago", now, now, now, behind, behind, now, now)
+
+	r, is, _ = begin(e)
+	r.begins(whole, chains[whole], phase.New())
+	for _, i := range []int{whole, decoyed, split} {
+		r.stopped(chains[i])
+	}
+	is("each was cut as it began", now, now, now, now, behind, now, behind)
+	r.begins(over2, chains[over2], phase.New())
+	is("and the last was begun", now, now, now, now, behind, now, now)
 }

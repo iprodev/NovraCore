@@ -1286,7 +1286,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		defer now.begins(i, this, steps)()
 		if throughCDN(this) {
 			// The next forms are in turn already.
-			doubt = func() { now.stopped(this) }
+			doubt = func() { now.stopped(this); now.silentAfter(i, this, false) }
 		}
 		toWARP, notWARP := discover.WARPOf(c)
 		if notWARP == nil {
@@ -1307,7 +1307,13 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				break
 			}
 			now.answers(i)
+			if tries == 1 {
+				now.came(i)
+			}
 			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets, doubt)
+			if errors.Is(err, errChoked) {
+				now.silentAfter(i, this, true)
+			}
 			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
 				break
 			}
@@ -1419,39 +1425,16 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if first = slices.Concat(well, first); len(first) > len(well) {
 			first = append(first, well...)
 		}
-		turns := func(tries []int) func(int) chain.Turn {
-			behind := func(i int) bool {
-				c := s.held().Chains[i]
-				return throughCDN(c) && now.stoppedBeside(c)
-			}
-			return func(i int) chain.Turn {
-				c := s.held().Chains[i]
-				switch {
-				case c.OverDNS() && slices.ContainsFunc(tries, func(o int) bool { return behind(o) && !now.didBegin(o) }):
-					return chain.Behind // as ever: after those too
-				case !throughCDN(c) || remembered != "" && c.Digest() == remembered || slices.Contains(well, i):
-					return chain.InTurn
-				case e.helloWaits(network, c) && !now.suspected():
-					return chain.NotYet
-				case formOf(c) != config.FormDecoy && now.decoyWithin(e.raceAfter):
-					// One behind a decoy has its head start alone: another
-					// through the CDN may come up beside it and be stopped, and
-					// the session, theirs both, waits on it.
-					return chain.NotYet
-				case behind(i):
-					return chain.Behind
-				}
-				return chain.InTurn
-			}
-		}
-		r, ok := e.race(ctx, s, first, holds, turns(first), try)
+		of := func(i int) config.Chain { return s.held().Chains[i] }
+		inTurn := func(i int) bool { return remembered != "" && of(i).Digest() == remembered || slices.Contains(well, i) }
+		r, ok := e.race(ctx, s, first, holds, e.turns(network, now, of, first, inTurn), try)
 		if !ok {
 			return stopped()
 		}
 		decided.Store(r.Chain != nil)
 		if r.Chain == nil && len(later) > 0 {
 			e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
-			again, ok := e.race(ctx, s, later, holds, turns(later), try)
+			again, ok := e.race(ctx, s, later, holds, e.turns(network, now, of, later, inTurn), try)
 			if !ok {
 				return stopped()
 			}

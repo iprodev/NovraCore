@@ -32,7 +32,9 @@ import (
 // behind a decoy that shows another, then with an urgent byte in the name, then in
 // two pieces; then the others. A form that came to nothing over a WebSocket goes
 // behind all the others over XHTTP, and the other way about, for the round
-// (round.stoppedBeside). The one that connected is tried first the next time, as
+// (round.stoppedBeside); and so do those in two pieces once a way whose name was
+// hidden otherwise came up and was stopped after its first packets, which is not for
+// its name (round.late). The one that connected is tried first the next time, as
 // any way is; and which names get through is learned by network, by all the ways
 // there together, and kept between runs.
 const (
@@ -371,6 +373,43 @@ func (e *Engine) byForms(network string, chains []config.Chain, order []int) []i
 // yet: one that hides its name, where no way was stopped for the name it showed.
 func (e *Engine) helloWaits(network string, c config.Chain) bool {
 	return throughCDN(c) && !showsItself(c) && !e.knownOn(network).Stops()
+}
+
+// turns says of each of tries, the ways of a round in their order, whether it may be
+// started now, by how those before it fared: of is a way by its index, and inTurn
+// those that keep their place whatever their form.
+func (e *Engine) turns(network string, now *round, of func(i int) config.Chain, tries []int, inTurn func(i int) bool) func(i int) chain.Turn {
+	late := func(i int) bool { return now.late(of(i)) }
+	behind := func(i int) bool { return throughCDN(of(i)) && !late(i) && now.stoppedBeside(of(i)) }
+	// waits reports whether i has yet to have its turn. A way over DNS takes some
+	// seconds, and longer beside one that comes up and is stopped: the session is
+	// theirs both, and waits on it.
+	waits := func(i int) bool {
+		if of(i).OverDNS() {
+			return !now.didBegin(i, dnsAlone)
+		}
+		return !now.didBegin(i, 0)
+	}
+	return func(i int) chain.Turn {
+		c := of(i)
+		switch {
+		case c.OverDNS() && slices.ContainsFunc(tries, func(o int) bool { return behind(o) && waits(o) }):
+			return chain.Behind // as ever: after those too
+		case !throughCDN(c) || inTurn(i):
+			return chain.InTurn
+		case e.helloWaits(network, c) && !now.suspected():
+			return chain.NotYet
+		case formOf(c) != config.FormDecoy && now.decoyWithin(e.raceAfter):
+			// One behind a decoy has its head start alone: another through the CDN
+			// may come up beside it and be stopped, and it would wait on that.
+			return chain.NotYet
+		case late(i) && slices.ContainsFunc(tries, func(o int) bool { return !late(o) && waits(o) }):
+			return chain.NotYet
+		case behind(i) || late(i):
+			return chain.Behind
+		}
+		return chain.InTurn
+	}
 }
 
 // notUsed are chains' ways through a CDN that are not to be tried on network
