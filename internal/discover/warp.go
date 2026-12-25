@@ -262,13 +262,6 @@ func WithoutDevice(c config.Chain) config.Chain {
 	return c
 }
 
-// tinyPieces cuts a ClientHello into pieces of 1 to 4 bytes, 5 to 15 ms
-// apart, as far as the end of the server name, and sends the rest whole:
-// for a censor that puts larger pieces together again. All of a
-// ClientHello in such pieces would take over ten seconds, longer than a
-// probe waits.
-var tinyPieces = tlsfrag.Fragment{MinSize: 1, MaxSize: 4, MinDelay: 5 * time.Millisecond, MaxDelay: 15 * time.Millisecond, NameOnly: true}
-
 // Hellos returns how the flow may begin, in the order it is tried in: as the chain
 // says itself, if it does; over HTTP/2 showing each of names, then the name WARP's
 // own client asks for, then none, whole, and then that one in pieces; over HTTP/3
@@ -290,8 +283,8 @@ func (w WARP) Hellos(names []string) []Hello {
 		for _, n := range names {
 			add(Hello{Name: n})
 		}
-		pieces := tlsfrag.Default
-		for _, h := range []Hello{{}, {Name: NoName}, {Fragment: &pieces}, {Fragment: &tinyPieces}} {
+		pieces, tiny := tlsfrag.Default, tlsfrag.Tiny
+		for _, h := range []Hello{{}, {Name: NoName}, {Fragment: &pieces}, {Fragment: &tiny}} {
 			add(h)
 		}
 	case places.HTTP3:

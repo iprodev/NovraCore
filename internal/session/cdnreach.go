@@ -35,6 +35,10 @@ type cdnPlaces struct {
 	udp bool
 	// ech: the name is asked for encrypted. For the log alone.
 	ech bool
+	// list, if given, are all there are, in their order, but for the one that
+	// answered last; together, that they are tried all at once.
+	list     []transport.Address
+	together bool
 }
 
 // newCDNPlaces reads the addresses more in servers, each alone or with its
@@ -136,6 +140,15 @@ func (p cdnPlaces) addresses(ctx context.Context) (list []transport.Address, key
 		ways = p.own()
 	}
 	key = p.key(ways.Network)
+	if len(p.list) > 0 {
+		// What the ways found may be at another port.
+		key += " :" + strconv.Itoa(int(p.list[0].Port()))
+		if v, ok := cdnGood.Load(key); ok {
+			add(v.(goodAt).at)
+		}
+		add(p.list...)
+		return list, key
+	}
 	var six []transport.Address
 	if p.six != nil {
 		six = p.six(ctx)
@@ -242,6 +255,9 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 		return said(ctx, list[0])
 	}
 	stagger := min(cdnStagger, cdnSpread/time.Duration(len(list)))
+	if p.together {
+		stagger = 0
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	type result struct {

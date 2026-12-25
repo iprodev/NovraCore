@@ -191,6 +191,9 @@
         "whole",
         "decoy",
         "oob",
+        "split",
+        "disorder",
+        "records",
         "ech",
         "pieces",
         "sni"
@@ -200,7 +203,9 @@
         "www.chess.com",
         "auth.vercel.com",
         "hcaptcha.com"
-      ]
+      ],
+      "record": 5,
+      "split": 2
     },
     "servers": [
       {
@@ -218,7 +223,11 @@
           "b.example.test"
         ],
         "names_from": "panel",
+        "record": 5,
+        "record_from": "initial",
         "shown": "a.example.test",
+        "split": 3,
+        "split_from": "panel",
         "stops": false,
         "ttl": 7,
         "ttl_from": "panel"

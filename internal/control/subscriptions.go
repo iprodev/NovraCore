@@ -94,7 +94,7 @@ func viewOf(sub store.Subscription) *SubscriptionView {
 // fetchProfiles fetches a subscription's page: the profiles its links
 // hold, each with an ID of its own, and what the page says of the account.
 func (s *Server) fetchProfiles(ctx context.Context, url string) ([]config.Profile, store.Subscription, error) {
-	f, err := s.fetch(ctx, url, "text/plain")
+	f, err := s.fetchPage(ctx, url)
 	if err != nil {
 		return nil, store.Subscription{}, &Error{Code: CodeInvalid, Message: "the subscription could not be fetched: " + err.Error()}
 	}
@@ -611,17 +611,43 @@ func (s *Server) KeepSubscriptions(ctx context.Context) {
 	}
 }
 
-// fetch gets a page through the engine, or directly where there is none,
-// calling itself what the settings say.
+// fetchPage gets a subscription's page through the engine, or, where there is
+// none, as one would directly that knows what the store does.
+func (s *Server) fetchPage(ctx context.Context, url string) (engine.Fetched, error) {
+	eng := s.Engine
+	if eng == nil {
+		eng = engine.New(engine.Config{Memory: s.Store, Logger: s.logger()})
+		if settings, err := s.Store.Settings(); err == nil {
+			eng.ApplyCDN(settings.CDN)
+		}
+	}
+	// The ways it gave before say how those through a CDN begin.
+	var of []config.Chain
+	for id, sub := range s.Store.Subscriptions() {
+		if sub.URL != url {
+			continue
+		}
+		if p, err := s.Store.Profile(id); err == nil {
+			of = append(of, p.Chains...)
+		}
+	}
+	return eng.FetchPage(ctx, url, "text/plain", s.agent(), of)
+}
+
+// fetch gets a page through the engine, or directly where there is none.
 func (s *Server) fetch(ctx context.Context, url, accept string) (engine.Fetched, error) {
-	agent := s.Agent
-	if settings, err := s.Store.Settings(); err == nil && settings.Subscriptions.UserAgent != "" {
-		agent = settings.Subscriptions.UserAgent
-	}
 	if s.Engine != nil {
-		return s.Engine.FetchAsAgent(ctx, url, accept, agent)
+		return s.Engine.FetchAsAgent(ctx, url, accept, s.agent())
 	}
-	return engine.FetchDirectAgent(ctx, url, accept, agent)
+	return engine.FetchDirectAgent(ctx, url, accept, s.agent())
+}
+
+// agent is what it calls itself to pages: what the settings say, if anything.
+func (s *Server) agent() string {
+	if settings, err := s.Store.Settings(); err == nil && settings.Subscriptions.UserAgent != "" {
+		return settings.Subscriptions.UserAgent
+	}
+	return s.Agent
 }
 
 // ping pings the profiles asked for, or every one.

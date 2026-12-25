@@ -396,13 +396,13 @@ func TestWhatTheAppReads(t *testing.T) {
 }
 
 // cdnProfile is of a server with two ways through a CDN, whose operator set the
-// names the second shows and how far they go.
+// names the second shows, how far they go, and where the form split cuts.
 func cdnProfile(t *testing.T) config.Profile {
 	t.Helper()
 	var p config.Profile
 	if err := json.Unmarshal([]byte(`{"schema":1,"id":"edge","name":"Edge","chains":[
 		{"exit":{"type":"relay"},"session":{"type":"cdn","host":"cdn.example.test","path":"/x","server_key":"aa","fragment":false},"carrier":{"type":"direct"}},
-		{"exit":{"type":"relay"},"session":{"type":"cdn","host":"cdn.example.test","path":"/x","server_key":"aa","hello":{"as":"decoy","names":["a.example.test","b.example.test"],"ttl":7,"clean":["192.0.2.80"]}},"carrier":{"type":"direct"}}]}`), &p); err != nil {
+		{"exit":{"type":"relay"},"session":{"type":"cdn","host":"cdn.example.test","path":"/x","server_key":"aa","hello":{"as":"decoy","names":["a.example.test","b.example.test"],"ttl":7,"split":3,"clean":["192.0.2.80"]}},"carrier":{"type":"direct"}}]}`), &p); err != nil {
 		t.Fatal(err)
 	}
 	return p

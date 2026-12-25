@@ -221,16 +221,22 @@ func sendsForm(form string) bool {
 // hellosOn is what holds on network for the ways through a CDN to the server
 // peer names, and whether the user put those in an order of their own.
 func (e *Engine) hellosOn(network, peer string) (now hellos.Now, ordered bool) {
+	e.hellos.mu.Lock()
+	sv := e.hellos.servers[peer]
+	e.hellos.mu.Unlock()
+	return e.hellosGiven(network, peer, sv.given), sv.ordered
+}
+
+// hellosGiven is what holds there where the server gives given.
+func (e *Engine) hellosGiven(network, peer string, given hellos.Given) hellos.Now {
 	var hints relay.Hints
 	if m, ok := e.cfg.Memory.(HintMemory); ok && peer != "" {
 		hints, _ = m.RecallHints(peer)
 	}
 	keys := e.placeKeys(network, hints.You)
-	h := &e.hellos
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sv := h.servers[peer]
-	return hellos.On(h.user, sv.given, keys), sv.ordered
+	e.hellos.mu.Lock()
+	defer e.hellos.mu.Unlock()
+	return hellos.On(e.hellos.user, given, keys)
 }
 
 // CDNNow is what holds of how the ways of a profile through a CDN begin, to one
@@ -426,7 +432,9 @@ func (e *Engine) helloNews(network string, c config.Chain, n transport.WayNews) 
 	case n.Lost && n.Counted && (n.Choked || n.Shown != "" && n.Received < transport.ProofSize && n.Lived < transport.YoungFor):
 		return e.helloStopped(network, c, n.Shown)
 	case n.Held && n.Received >= transport.ProofSize && throughCDN(c):
-		e.knownOn(network).Worked(n.Shown)
+		known := e.knownOn(network)
+		known.Worked(n.Shown)
+		known.Went(formOf(c))
 	}
 	return false
 }

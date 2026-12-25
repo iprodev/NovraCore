@@ -72,6 +72,9 @@ type Kept struct {
 	Stopped time.Time `json:"stopped,omitzero"`
 	// Rests is until when no decoy goes.
 	Rests time.Time `json:"rests,omitzero"`
+	// Form is how the first message went (package hellos) on the connection that
+	// got through last while the network was one that stops them.
+	Form string `json:"form,omitempty"`
 }
 
 // Fared is when a name last got a connection through, and when one with it
@@ -215,6 +218,30 @@ func (k *Known) Stops() bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return !k.kept.Stopped.IsZero() && time.Since(k.kept.Stopped) < stopsFor
+}
+
+// Went notes that a connection got through whose first message went in form, where
+// the network is one that stops them by their names.
+func (k *Known) Went(form string) {
+	if !k.Stops() {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.kept.Form != form {
+		k.kept.Form = form
+		k.keepLocked()
+	}
+}
+
+// Goes is the form that got through last there; "" where none is known to.
+func (k *Known) Goes() string {
+	if !k.Stops() {
+		return ""
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.kept.Form
 }
 
 // Left reports whether one of names has not failed lately.
