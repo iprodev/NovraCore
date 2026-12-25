@@ -1473,6 +1473,39 @@ bytes:
   With Cloudflare itself, from GitHub's machines, a server's XHTTP way carried
   5 MB down and 1 MB up behind a decoy, with an urgent byte, and over HTTP/3 with
   STUN ahead of it.
+
+  Straight to a server that is 12 routers away, a round trip of 140 ms (branch `lab`,
+  `straight.sh`, `allforms.sh`, `choked.sh`): seconds to the first connection, the
+  server's name being stopped by a reset or by a page of the filter's own, which
+  came to the same. First each form of a `tls` way alone, two to four runs each:
+
+  | the filter | whole | `decoy` | `oob` | `split` | `disorder` | `records` | `pieces` | `sni` |
+  |---|---|---|---|---|---|---|---|---|
+  | none | 1.2 | 1.7 | 1.2 | 1.2 | 1.4 | 1.2 | 1.5 | 1.4 |
+  | knows TLS by the first packet, and then reads all | – | 1.6 | 1.2 | 1.2 | 1.4 | – | – | – |
+  | looks for the name in each packet by itself | – | – | 1.2 | – | 1.4 | – | 1.5 | 1.3 |
+  | reads the first record alone, and stops one that is cut | – | 1.6 | 1.2 | – | – | 1.2 | – | – |
+  | reads all of the stream | – | 1.6 | 1.2 | – | – | – | – | – |
+
+  An `xhttp` way straight to the server is 0.1 to 0.2 s later in each. Then a `tls`
+  way with the forms it has by itself, and all the ways of a server, that one the
+  first in the link; a line is where it was not connected in 40 s:
+
+  | the network | `tls` alone, v0.86.0 | v0.87.0 | all ways, v0.86.0 | v0.87.0 |
+  |---|---|---|---|---|
+  | nothing is stopped | 1.2 | 1.2 | 1.2 | 1.2 |
+  | knows TLS by the first packet | – | 1.9 | 3.1 | 1.9 |
+  | looks for the name in each packet | 1.6 | 2.9 | 1.7 | 2.8 |
+  | reads the first record alone | – | 1.9 | 2.6 | 1.9 |
+  | reads all of the stream | – | 1.9 | 2.9 | 1.9 |
+  | the server goes silent once TCP is made | | | 10.1 | 4.1 |
+  | the same, after 42 to 90 packets | | | 7.5 | 4.2 |
+  | every connection over TCP does, after 40 to 56 | | | 8.9 | 9.8 |
+  | the server is not reached at all | | | 10.1 | 10.1 |
+
+  (In the third row each of a decoy's four names is cut before `oob` has its turn, as
+  through a CDN.) Apps on cores v0.82 to v0.86 with such a server's link connect as
+  they do with the server of their time.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for
