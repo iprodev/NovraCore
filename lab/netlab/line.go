@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,39 @@ type line struct {
 	// through, and, says, tells of one that ended there.
 	hops, filterAt int
 	says           bool
+	taken          *capture // what comes to the filter, if it is kept
+}
+
+// capture is a file of packets, as tcpdump writes and reads them.
+type capture struct {
+	mu sync.Mutex
+	f  *os.File
+}
+
+func newCapture(path string) (*capture, error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	h := binary.LittleEndian.AppendUint32(nil, 0xa1b2c3d4)
+	h = append(h, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	h = binary.LittleEndian.AppendUint32(h, 65535)
+	h = binary.LittleEndian.AppendUint32(h, 101) // IP packets, nothing ahead of them
+	_, err = f.Write(h)
+	return &capture{f: f}, err
+}
+
+func (c *capture) take(b []byte, now time.Time) {
+	if c == nil {
+		return
+	}
+	h := binary.LittleEndian.AppendUint32(nil, uint32(now.Unix()))
+	h = binary.LittleEndian.AppendUint32(h, uint32(now.Nanosecond()/1000))
+	h = binary.LittleEndian.AppendUint32(h, uint32(len(b)))
+	h = binary.LittleEndian.AppendUint32(h, uint32(len(b)))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.f.Write(append(h, b...))
 }
 
 type item struct {
@@ -96,9 +130,12 @@ func (l *line) read(from *os.File, up bool) {
 		}
 		far := n >= 20 && b[0]>>4 == 4 && up && l.hops > 0 && int(b[8]) <= l.hops
 		if !far || int(b[8]) > l.filterAt {
+			l.taken.take(b[:n], now)
 			back, on, passes := l.rule.passes(b[:n], up, now, l.open.Load())
-			if back != nil {
-				l.down.send(back, now)
+			for _, p := range back {
+				l.down.send(p, now)
+			}
+			if on != nil {
 				l.up.send(on, now)
 			}
 			if !passes {
@@ -153,6 +190,10 @@ type rule struct {
 	// to come to the CDN, alone.
 	allowed, resets []string
 	own             string
+	// reads is how much the filter puts together to read a name (names.go), and
+	// answers what the client gets where one is cut: "reset", or "page", a page of
+	// the filter's own ahead of that.
+	reads, answers string
 
 	seen  sawNames
 	came  map[flowKey]*stream // what comes to the CDN
@@ -176,6 +217,8 @@ type flowSeen struct {
 	till                   time.Duration
 	white, cut             bool
 	hello                  stream
+	began0                 bool // the first packet with something in it was read
+	noTLS                  bool // and is none of TLS to a filter that goes by it
 }
 
 // arrives reads what comes to the server's end, for a decoy among it.
@@ -203,7 +246,7 @@ func (r *rule) arrives(b []byte) {
 			delete(r.came, k)
 			return
 		}
-		if c.add(s.seq, s.payload); c.done && c.name != r.own {
+		if c.add(s.seq, s.payload, false); c.done && c.name != r.own {
 			r.seen.arrived++
 		}
 	}
@@ -211,7 +254,7 @@ func (r *rule) arrives(b []byte) {
 
 // passes reports whether a packet goes on; back and on, if given, end its
 // connection instead, at the client's end and at the server's.
-func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back, on []byte, passes bool) {
+func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byte, on []byte, passes bool) {
 	if len(b) < 28 || b[0]>>4 != 4 {
 		return nil, nil, true
 	}
@@ -274,17 +317,36 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back, on []b
 	}
 	if s, ok := segmentOf(b, h); ok && proto == 6 && up && dst.Port() == 443 {
 		if s.flags&2 != 0 {
-			f.hello = stream{isn: s.seq}
+			f.hello, f.began0, f.noTLS = stream{isn: s.seq, reads: r.reads, names: r.resets}, false, false
 		}
-		if read := f.hello.done; len(s.payload) > 0 && !read {
-			if f.hello.add(s.seq, s.payload); f.hello.done {
+		if len(s.payload) > 0 && !f.hello.done && !f.noTLS {
+			if !f.began0 {
+				// Of what it is, one that goes by the first packet knows by that.
+				f.began0 = true
+				f.noTLS = r.reads == "first" && !(len(s.payload) >= 5 && s.payload[0] == 22 && s.payload[1] == 3)
+				if form, ok := strings.CutPrefix(r.reads, "only:"); ok {
+					if f.noTLS = formOf(s, f.hello.isn) == form; !f.noTLS {
+						f.hello.name, f.hello.done = r.resets[0], true
+					}
+				}
+			}
+			if !f.noTLS && !f.hello.done {
+				f.hello.add(s.seq, s.payload, s.flags&0x20 != 0)
+			}
+			if f.hello.done || f.noTLS {
 				r.saw(f.hello.name)
 				f.white = f.white || slices.Contains(r.allowed, f.hello.name)
-				if slices.Contains(r.resets, f.hello.name) && !open {
+				if (slices.Contains(r.resets, f.hello.name) || f.hello.pieces) && !open {
 					f.cut, f.stoppedAt = true, now
 					r.seen.resets++
 					end := s.seq + uint32(len(s.payload))
-					return reset(dst, src, s.ack, end), reset(src, dst, s.seq, s.ack), false
+					if r.answers == "page" {
+						page := []byte("HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						back = append(back, forged(dst, src, s.ack, end, 0x18, page), forged(dst, src, s.ack+uint32(len(page)), end, 0x14, nil))
+					} else {
+						back = append(back, forged(dst, src, s.ack, end, 0x14, nil))
+					}
+					return back, forged(src, dst, s.seq, s.ack, 0x14, nil), false
 				}
 			}
 		}

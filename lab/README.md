@@ -31,3 +31,17 @@ the server said, too.
 
 `slow.sh` runs the scenarios a plan of December 2026 is measured by: a slow
 line, a quick one, a cut, what stops soon, and one way that works alone.
+
+`-resets` names what a filter cuts, `-reads` how much of a connection it puts together
+to find a name (all of it; `first`, the same, but of a connection whose first packet
+shows that it is TLS; `packet`, nothing; `record`, the stream, but the first record of
+TLS alone; `only:split` and its like let one form through), and `-answers` what the
+client gets: a reset, or a page of the filter's. `-way every` has one way of each kind,
+in all its forms. `-subs` has a subscription's page behind the CDN fetched so often by
+a client that knows nothing yet, `-dns` saying what is answered for its name, and
+`-cdn-ranges` where the CDN is. `-control` is how TCP keeps to the line, `cubic` as on
+most systems, and phones; `-capture` keeps what comes to the filter, for `tcpdump -r`.
+
+`forms.sh`, `onlyform.sh` and `subs.sh` run what the forms in two pieces were measured
+by; `sent.py` reads a capture of connections to port 443 on Linux, Windows or macOS,
+and prints how far each packet was to go and which bytes it had, and no address.

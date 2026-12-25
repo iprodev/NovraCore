@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,8 @@ const (
 
 type front struct {
 	made, other atomic.Int64 // connections for its name, and for others
+	// leaf is a certificate of its authority's for another name.
+	leaf func(name string) (tls.Certificate, error)
 }
 
 // serve begins it, in the namespace this runs in, sv, and leaves its authority's
@@ -51,20 +54,23 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 	if err != nil {
 		return "", err
 	}
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return "", err
-	}
-	leaf, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: cdnName}, DNSNames: []string{cdnName},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, parent, &leafKey.PublicKey, key)
-	if err != nil {
-		return "", err
+	f.leaf = func(name string) (tls.Certificate, error) {
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		leaf, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, parent, &leafKey.PublicKey, key)
+		return tls.Certificate{Certificate: [][]byte{leaf, root}, PrivateKey: leafKey}, err
 	}
 	ca = filepath.Join(work, "ca.pem")
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root}), 0o600); err != nil {
 		return "", err
 	}
-	cert := tls.Certificate{Certificate: [][]byte{leaf, root}, PrivateKey: leafKey}
+	cert, err := f.leaf(cdnName)
+	if err != nil {
+		return "", err
+	}
 	ln, err := net.Listen("tcp4", cdnAddr+":443")
 	if err != nil {
 		return "", err
@@ -86,7 +92,17 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 		proxy := httputil.NewSingleHostReverseProxy(to)
 		proxy.FlushInterval = -1
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
-		proxy.Transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return dialServer() }, MaxIdleConnsPerHost: 64}
+		at := proxy.Director
+		proxy.Director = func(r *http.Request) {
+			at(r)
+			if strings.HasPrefix(r.URL.Path, requestsPath) {
+				r.URL.Host = serverAddr + requestsPort
+			}
+		}
+		proxy.Transport = &http.Transport{DialContext: func(_ context.Context, _, addr string) (to net.Conn, err error) {
+			err = sv.in(func() (err error) { to, err = net.Dial("tcp4", addr); return err })
+			return to, err
+		}, MaxIdleConnsPerHost: 64}
 		conf.NextProtos = []string{"h2", "http/1.1"}
 		web := &http.Server{Handler: proxy, TLSConfig: conf, ErrorLog: log.New(io.Discard, "", 0)}
 		go web.ServeTLS(ln, "", "")

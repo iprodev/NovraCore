@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net/netip"
 )
@@ -10,20 +11,47 @@ import (
 // What a filter that goes by names reads: the client's bytes of a connection
 // over TCP, in their order, the first it saw of each place standing (as a
 // packet that is sent again with other bytes shows it nothing new); and of an
-// urgent byte nothing, but that it is one more byte.
+// urgent byte nothing, but that it is one more byte. How much of that it puts
+// together is reads:
+//
+//	""        all of the stream, and all its records of TLS
+//	"first"   the same, but of a connection whose first packet with something in it
+//	          is seen to be TLS alone
+//	"packet"  nothing: it looks for the name in each packet
+//	"record"  the stream, but it reads the first record alone, and takes one that
+//	          begins a ClientHello and does not end it for one that hides a name;
+//	          five bytes and less say nothing of what they begin
+
+//	"only:FORM" it lets one form alone through, by a connection's first packet
 
 type stream struct {
-	isn  uint32
-	got  []byte
-	have []bool
-	done bool   // read
-	name string // the name the ClientHello asks for; "" for none that can be read
+	isn   uint32
+	reads string
+	names []string // with "packet"
+	got   []byte
+	have  []bool
+	done  bool   // read
+	name  string // the name the ClientHello asks for; "" for none that can be read
+	// pieces: it goes in pieces, and is taken for one that hides its name.
+	pieces bool
 }
 
 const helloMost = 1 << 14
 
 // add takes a segment.
-func (s *stream) add(seq uint32, p []byte) {
+func (s *stream) add(seq uint32, p []byte, urgent bool) {
+	if s.reads == "packet" {
+		// For those it goes by; an urgent byte is one in the middle of it.
+		for _, name := range s.names {
+			if bytes.Contains(p, []byte(name)) {
+				s.name, s.done = name, true
+			}
+		}
+		if s.isn != 0 && int32(seq-s.isn) > helloMost {
+			s.done = true
+		}
+		return
+	}
 	at := int(int32(seq - s.isn - 1))
 	if s.done || at < 0 || at+len(p) > helloMost {
 		return
@@ -40,7 +68,49 @@ func (s *stream) add(seq uint32, p []byte) {
 	for n < len(s.have) && s.have[n] {
 		n++
 	}
+	if s.reads == "record" {
+		s.name, s.pieces, s.done = firstRecord(s.got[:n])
+		return
+	}
 	s.name, s.done = nameIn(s.got[:n])
+}
+
+// formOf is the form in two pieces that a connection's first packet with something in
+// it, s, shows; isn is where the connection began.
+func formOf(s segment, isn uint32) string {
+	p := s.payload
+	switch {
+	case s.seq != isn+1:
+		return "disorder"
+	case len(p) <= 4:
+		return "split"
+	case p[0] == 22 && len(p) <= 69 && len(p) == 5+int(binary.BigEndian.Uint16(p[3:])):
+		return "records"
+	}
+	return ""
+}
+
+// firstRecord is the name in the ClientHello that the first record of TLS in b has
+// whole; pieces, that it begins one and does not end it.
+func firstRecord(b []byte) (name string, pieces, done bool) {
+	if len(b) < 5 {
+		return "", false, false
+	}
+	n := int(binary.BigEndian.Uint16(b[3:]))
+	switch {
+	case b[0] != 22 || n <= 5:
+		return "", false, true
+	case len(b) < 5+n:
+		return "", false, false
+	}
+	h := b[5 : 5+n]
+	if h[0] != 1 {
+		return "", false, true
+	}
+	if whole := 4 + int(h[1])<<16 + int(h[2])<<8 + int(h[3]); len(h) < whole {
+		return "", true, true
+	}
+	return readName(h[4:]), false, true
 }
 
 // nameIn is the name the ClientHello in b asks for, once it is whole, or what
@@ -135,16 +205,19 @@ func header(proto byte, src, dst netip.Addr, n int) []byte {
 	return b
 }
 
-// reset is a packet that ends the connection from src to dst.
-func reset(src, dst netip.AddrPort, seq, ack uint32) []byte {
-	b := header(6, src.Addr(), dst.Addr(), 20)
+// forged is a packet from src to dst that the filter makes: 0x14 in flags ends the
+// connection, 0x18 brings payload.
+func forged(src, dst netip.AddrPort, seq, ack uint32, flags byte, payload []byte) []byte {
+	b := header(6, src.Addr(), dst.Addr(), 20+len(payload))
 	t := b[20:]
+	copy(t[20:], payload)
 	binary.BigEndian.PutUint16(t, src.Port())
 	binary.BigEndian.PutUint16(t[2:], dst.Port())
 	binary.BigEndian.PutUint32(t[4:], seq)
 	binary.BigEndian.PutUint32(t[8:], ack)
-	t[12], t[13] = 5<<4, 0x14 // RST, ACK
-	pseudo := uint32(6 + 20)
+	t[12], t[13] = 5<<4, flags
+	binary.BigEndian.PutUint16(t[14:], 0xffff)
+	pseudo := uint32(6 + len(t))
 	for i := 12; i < 20; i += 2 {
 		pseudo += uint32(binary.BigEndian.Uint16(b[i:]))
 	}

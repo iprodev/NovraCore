@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -55,6 +56,7 @@ type options struct {
 	openAt                          time.Duration
 	sleep                           string
 	idle                            bool
+	ran                             *exec.Cmd // the server
 	verbose                         bool
 	name, results                   string
 	hops, filterAt                  int
@@ -68,6 +70,10 @@ type options struct {
 	uploadAt                        time.Duration
 	kinds                           string
 	events, cpu                     bool
+	subs                            int
+	wait                            time.Duration
+	capture                         string
+	dns, cdnRanges                  string
 }
 
 func main() {
@@ -76,7 +82,7 @@ func main() {
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
-	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three")
+	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three; or every, one of each kind in all its forms, or every-cdn-first")
 	flag.BoolVar(&o.over3, "over3", false, "with -way xhttp: over HTTP/3 alone")
 	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
 	flag.Float64Var(&o.upload, "upload", 0, "so many MB are uploaded over one connection, beside the messages and in place of the page; the run ends some seconds after")
@@ -89,12 +95,17 @@ func main() {
 	flag.BoolVar(&o.says, "says", true, "a router tells of a packet that ended there")
 	flag.StringVar(&names, "names", "chatgpt.com", "the names, with commas, that the filter lets through whole, with -rule name")
 	flag.StringVar(&resets, "resets", "", "those it cuts at once")
+	flag.StringVar(&o.rule.reads, "reads", "", "how much it puts together to read a name: all if not given; first, record or packet (names.go)")
+	flag.StringVar(&o.rule.answers, "answers", "reset", "what a client that is cut gets: reset, or page, ahead of that")
 	flag.StringVar(&o.serverDir, "server-dir", "", "the server's own directory, kept between runs; one of the run's own if not given")
 	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its way through the CDN in, with commas")
 	flag.StringVar(&o.given, "given", "", "what the server gives for how it begins, as JSON")
 	flag.StringVar(&o.settings, "settings", "", "the client's settings, as JSON")
 	flag.StringVar(&o.kept, "keep", "", "a `file` to keep the client's log in")
 	flag.StringVar(&o.keptServer, "keep-server", "", "a `file` to keep the server's log in, which then says more")
+	flag.DurationVar(&o.wait, "wait", 90*time.Second, "how long it is waited for a connection")
+	flag.StringVar(&o.capture, "capture", "", "a `file` to keep what comes to the filter in, for tcpdump -r")
+	flag.StringVar(&control, "control", "cubic", "how TCP keeps to the line at both ends; nothing for how this machine has it")
 	flag.StringVar(&o.ports, "ports", "20000-20099", "the server's ports")
 	flag.StringVar(&o.first, "first", "", "what goes first: stun or dns")
 	flag.DurationVar(&o.rtt, "rtt", 140*time.Millisecond, "")
@@ -109,7 +120,10 @@ func main() {
 	flag.IntVar(&o.rule.brings, "bytes", 75_000, "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped")
 	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
-	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected")
+	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected; with -idle, what each end takes, and how often it wakes")
+	flag.IntVar(&o.subs, "subs", 0, "in place of connecting, a subscription's page behind the CDN is fetched so often, each time by a client that knows nothing yet")
+	flag.StringVar(&o.dns, "dns", "true", "with -subs, what the network answers for the page's name: true, false or none")
+	flag.StringVar(&o.cdnRanges, "cdn-ranges", "", "with -subs, the CDN's addresses, prefixes with commas")
 	flag.StringVar(&count, "count", "40-56", "how many packets it lets through, both ways together")
 	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
 	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
@@ -179,7 +193,7 @@ func run(o *options) error {
 	if err != nil {
 		return fmt.Errorf("the client's network: %w", err)
 	}
-	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", cdnAddr+"/24", probed[0]+"/32", probed[1]+"/32")
+	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32")
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
 	}
@@ -190,6 +204,11 @@ func run(o *options) error {
 		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
 	if o.stands != "" {
 		l.standsEvery, l.standsFor = span(o.stands, "/")
+	}
+	if o.capture != "" {
+		if l.taken, err = newCapture(o.capture); err != nil {
+			return err
+		}
 	}
 	go l.up.run()
 	go l.down.run()
@@ -203,7 +222,9 @@ func run(o *options) error {
 	var ca string
 	ways := splitKinds(o.kinds)
 	requests := o.way == "xhttp"
-	if len(ways) > 0 {
+	if o.way == "every" || o.way == "every-cdn-first" {
+		requests = true
+	} else if len(ways) > 0 {
 		requests = slices.Contains(ways, "xhttp") || slices.Contains(ways, "h3-stun")
 		if requests && slices.Contains(ways, "cdn") {
 			return errors.New("the lab's CDN passes on a WebSocket or requests, not both")
@@ -215,6 +236,9 @@ func run(o *options) error {
 	link, err := startServer(o, sv)
 	if err != nil {
 		return err
+	}
+	if o.subs > 0 {
+		return fetchPages(o, cl, sv, l, &cdn, ca, link)
 	}
 	if o.settings != "" {
 		dir := filepath.Join(o.home, "novra")
@@ -236,7 +260,7 @@ func run(o *options) error {
 		c.Wait()
 		t.Stop()
 	}
-	if err := waitSOCKS(cl, 90*time.Second); err != nil {
+	if err := waitSOCKS(cl, o.wait); err != nil {
 		stopClient()
 		b, _ := os.ReadFile(log)
 		if o.kept != "" {
@@ -244,9 +268,17 @@ func run(o *options) error {
 		}
 		sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
 		told, _, _, _ := o.rule.told(time.Time{})
+		if !o.verbose {
+			why := regexp.MustCompile(`(?m)level=ERROR.*$`).Find(b)
+			fmt.Printf("%-34s not connected in %v: %s\n", o.name, o.wait, why)
+			return nil
+		}
 		return fmt.Errorf("%w; the client says:\n%s\nthe server:\n%s\nthe filter: %s", err, tail(b, 40), tail(sb, 20), told)
 	}
 	connected := time.Since(began)
+	if o.capture != "" {
+		fmt.Printf("%s: the client began at %.3f, and carried at %.3f\n", o.name, float64(began.UnixMicro())/1e6, float64(began.Add(connected).UnixMicro())/1e6)
+	}
 	since := time.Now()
 	if o.openAt > 0 {
 		time.AfterFunc(o.openAt, func() { l.open.Store(true) })
@@ -280,6 +312,26 @@ func run(o *options) error {
 		})
 	}
 	before := cpuOf(c.Process.Pid)
+	if o.cpu && o.idle {
+		// Once what comes with connecting is over, and before the last ten
+		// seconds' messages.
+		time.AfterFunc(settles, func() {
+			ends := []struct {
+				name string
+				pid  int
+			}{{"server", o.ran.Process.Pid}, {"client", c.Process.Pid}}
+			was, at := make([]burden, len(ends)), time.Now()
+			for i, e := range ends {
+				was[i] = burdenOf(e.pid)
+			}
+			time.Sleep(o.lasts - settles - 11*time.Second)
+			took := time.Since(at).Seconds()
+			for i, e := range ends {
+				now := burdenOf(e.pid)
+				fmt.Printf("%-34s idle, the %s: %.2f %% of a processor, woke %.0f times a second, over %.0f s\n", o.name, e.name, (now.ran-was[i].ran).Seconds()/took*100, float64(now.woke-was[i].woke)/took, took)
+			}
+		})
+	}
 	u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
 	if o.cpu {
 		fmt.Printf("%-34s processor: the client %.2f s in %.1f s\n", o.name, cpuOf(c.Process.Pid)-before, time.Since(since).Seconds())
@@ -301,6 +353,36 @@ func run(o *options) error {
 		events(o, u, b, began)
 	}
 	return nil
+}
+
+// settles is how long after connecting an idle client's cost is measured from.
+const settles = 16 * time.Second
+
+// burden is how long the threads of a process have run, and how often they have
+// waited for something: each time, one woke.
+type burden struct {
+	ran  time.Duration
+	woke int64
+}
+
+func burdenOf(pid int) (b burden) {
+	tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*", pid))
+	for _, t := range tasks {
+		if raw, err := os.ReadFile(t + "/schedstat"); err == nil {
+			if f := strings.Fields(string(raw)); len(f) > 0 {
+				ns, _ := strconv.ParseInt(f[0], 10, 64)
+				b.ran += time.Duration(ns)
+			}
+		}
+		raw, _ := os.ReadFile(t + "/status")
+		for l := range strings.SplitSeq(string(raw), "\n") {
+			if v, ok := strings.CutPrefix(l, "voluntary_ctxt_switches:"); ok {
+				n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+				b.woke += n
+			}
+		}
+	}
+	return b
 }
 
 // cpuOf is how many seconds of the processor's time process pid has had.
@@ -336,7 +418,7 @@ func startServer(o *options, sv *space) (string, error) {
 	os.MkdirAll(dir, 0o700)
 	kept := filepath.Join(dir, "link")
 	if b, err := os.ReadFile(kept); err == nil {
-		if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(filepath.Join(dir, "config.json"))...); err != nil {
+		if o.ran, err = sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(filepath.Join(dir, "config.json"))...); err != nil {
 			return "", err
 		}
 		time.Sleep(700 * time.Millisecond)
@@ -354,6 +436,9 @@ func startServer(o *options, sv *space) (string, error) {
 		in["forms"] = []string{o.first}
 	}
 	ways := []any{in}
+	if o.way == "every" || o.way == "every-cdn-first" {
+		ways = everyWay(o.way != "every")
+	}
 	if o.kinds == "" && o.way == "xhttp" {
 		x := map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": o.over3}
 		if o.forms != "" {
@@ -427,7 +512,7 @@ func startServer(o *options, sv *space) (string, error) {
 	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
 		return "", err
 	}
-	if _, err := sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(config)...); err != nil {
+	if o.ran, err = sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(config)...); err != nil {
 		return "", err
 	}
 	time.Sleep(700 * time.Millisecond)
@@ -543,7 +628,7 @@ func dial(cl *space, port uint16, within time.Duration) (net.Conn, error) {
 }
 
 func waitSOCKS(cl *space, within time.Duration) error {
-	for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
 		c, err := dial(cl, 7, 10*time.Second)
 		if err != nil {
 			continue
@@ -829,7 +914,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	if len(u.sent) > 0 {
 		share = 100 * float64(ok) / float64(len(u.sent))
 	}
-	fmt.Printf("%-34s messages %5.1f %% (mid %.2f s, 95 %% %.2f s)  pages %d, %d not whole, mid %.2f s, 90 %% %.2f s  %4.0f KB/s  connected in %.1f s  up %d KB, down %d KB\n",
+	fmt.Printf("%-34s messages %5.1f %% (mid %.2f s, 95 %% %.2f s)  pages %d, %d not whole, mid %.2f s, 90 %% %.2f s  %4.0f KB/s  connected in %.2f s  up %d KB, down %d KB\n",
 		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
 	told, conns, stopped, calls := o.rule.told(since.Add(-time.Hour))
 	if o.results != "" {

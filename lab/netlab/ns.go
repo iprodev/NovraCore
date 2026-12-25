@@ -34,6 +34,10 @@ func (s *space) in(fn func() error) error {
 	return <-done
 }
 
+// control is how TCP keeps to the line in the namespaces, where it is said: what
+// most systems do, and phones, is "cubic".
+var control string
+
 func newSpace(gateway string, addrs ...string) (*space, error) {
 	s := &space{}
 	done := make(chan error, 1)
@@ -46,6 +50,11 @@ func newSpace(gateway string, addrs ...string) (*space, error) {
 			var err error
 			if s.ns, err = os.Open(fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid())); err != nil {
 				return err
+			}
+			if control != "" {
+				if err := os.WriteFile("/proc/sys/net/ipv4/tcp_congestion_control", []byte(control), 0o644); err != nil {
+					return err
+				}
 			}
 			lo, err := netlink.LinkByName("lo")
 			if err != nil {

@@ -27,6 +27,30 @@ import (
 // kindsKnown are the kinds of way -kinds takes.
 var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "quic", "webrtc", "reality", "scrambled", "ssh", "tls"}
 
+// everyWay are the server's ways with -way every, or, the CDN's ahead of the
+// others, cdn-first: one of each kind, in the forms that it gives by itself. What
+// goes through the CDN comes to a port of its own for a WebSocket and for requests.
+func everyWay(cdnFirst bool) (out []any) {
+	kinds := []string{"quic", "reality", "tls", "scrambled", "webrtc", "ssh", "xhttp", "cdn"}
+	if cdnFirst {
+		kinds = append(kinds[6:], kinds[:6]...)
+	}
+	for _, k := range kinds {
+		in := inboundOf(k)
+		delete(in, "forms")
+		if k == "xhttp" {
+			in["listen"], in["path"], in["http3"] = serverAddr+requestsPort, requestsPath, true
+		}
+		out = append(out, in)
+	}
+	return out
+}
+
+const (
+	requestsPort = ":8080"
+	requestsPath = "/another-path-of-the-labs"
+)
+
 const realName = "www.lab.test"
 
 func splitKinds(s string) []string { return split(s) }
