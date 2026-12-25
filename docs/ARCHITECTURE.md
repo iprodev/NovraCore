@@ -2769,6 +2769,11 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   the one before, which has servers of before do the same. And the session goes on
   over a way that was heard of since another fell silent (`lateSince`), not over
   one that was the quicker until both were stopped.
+- *A session does not end with the connection it began over*, over WebRTC either.
+  What a WebRTC server hands on ran under its peer's context (`rtc.Server.run`):
+  30 s after that connection fell silent the server ended the session, though it
+  went on over another by then, and an upload that had gone on after the cut stood
+  still for good. It runs under the server's now.
 - *One that did well goes first again* (`internal/engine/well.go`). A chain lost
   within five minutes went after all the others for half an hour, for a network
   that lets each connect and stops it seconds later; so did the only one that
