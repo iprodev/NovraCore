@@ -748,8 +748,10 @@ Implemented:
     the zone, and an operator that takes port 53 to a resolver of its own is found
     out, since that answers without the tunnel. A query is the same query under any
     of them: its labels before the zone, which carry a nonce, are what the server
-    knows it by. So the server gives a query that came both ways one answer, and
-    keeps it for the copy that comes late, as for twins.
+    knows it by. Once the server itself answered, the queries are marked as ones that
+    may come twice, for which it keeps its answers (twins, above). Before that they
+    are not: where port 53 is closed the server would have two copies of each segment
+    wait for nothing, and the first 8 s of a download brought 30 KB/s instead of 43.
   - *While it is not known* (from the first query on) each query goes to the
     resolvers as ever, and to the server too, over UDP under two names; over TCP as
     well once a second has gone by without an answer, or at once where UDP is
@@ -897,21 +899,31 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   the queue, half as large as the data's, so that they never put data out,
   and while both wait at the client every other query begins with data; an
   answer is filled with whatever waits and fits what is left of it, past
-  what does not. For a client that asks the server itself (core v0.88.0), and for
-  half a minute after it last did, the
-  segments wait by their numbers: one sent again goes before those after it, so
-  that what a way that ends takes with it does not wait for all the rest; one that
-  still waits stays as it is, since its header says when it was sent, by which KCP
-  knows how long the way takes; and none gets past one that does not fit what is
-  left of an answer, since KCP takes a windowful for lost where a later segment is
-  acknowledged first and it has nothing new to send (on a line of 1 Mbit/s half of
-  what went was that: 44 KB/s came, and 72 without). While the client marks its
+  what does not. While the client marks its
   queries as ones that may come twice (it finds 5 % of them lost), two
   copies of a segment may wait at the server, and the newer one's place is
   taken: with one, over a line of 300 ms that lost 30 % each way, 32 KiB
   took 3.4 s in the median instead of 2.4; with two, over a line that lost
   nothing and carried 20 queries a second, 200 KB sent beside a download
   took 97 s instead of 82.
+- For a client that asks the server itself (§6.2), and for half a minute after it
+  last did, the server's queue is another (core v0.88.0, `dnswire/order.go`), as its
+  session has up to 256 packets under way (§8.1):
+  - The segments wait by their numbers, each once. One that waits stays as it is
+    when KCP sends it again: its header says when it was written, by which KCP knows
+    how long the way takes. And none gets past one that does not fit what is left of
+    an answer: KCP takes a windowful for lost where a later segment is acknowledged
+    first and it has nothing new to send. On a line of 1 Mbit/s half of what went
+    was that: 44 KB/s came, and 72 without.
+  - Where the way to the server ends in the middle of a download, that windowful is
+    to go through resolvers at some fifty answers a second. What is acknowledged by
+    then no longer goes, which is most of it: it was the acknowledgements that were
+    lost with the way. And what went through a resolver and is not acknowledged once
+    four packets said of later segments that they arrived goes again at once; KCP
+    would wait for its time, which had doubled with each time that it sent the
+    segment again and that only waited in the queue. The download stood still for 0.8
+    to 0.9 s in 48 runs (140 ms, 0.2 % lost each way), and for 1.1 to 1.6 s in 24 on
+    a line of 250 ms that lost 2 % each way; before that for up to 6.4 s.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
   packet size is 138. A response carries up to 932 bytes of downstream
