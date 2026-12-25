@@ -608,7 +608,9 @@ Implemented:
   the home. A resolver at a private address that the system does not give,
   such as a server on the same network, is in the `local` service but not
   inside the country.
-- **Bans.** A service that has answered nothing for 10 s, with at least 5
+- **Bans.** A service that answered before (core v0.88.0: one that never did on
+  the network is closed there, not banned; its resolvers are set aside, and the
+  others' budgets grow), has answered nothing for 10 s, with at least 5
   queries in a row unanswered (one asked little is not judged), while another
   service answers now (answered within 3 s, or one of its round trips, and
   not on a leave) and the line is not stalled, is taken to have banned the
@@ -730,6 +732,47 @@ Implemented:
   (and those opened later) as they run, and left out of them, from the
   settings (`dns_tunnel`) and from searches the engine makes while resolvers
   of fewer than three services answer for a chain (§9.1).
+- **The tunnel's server itself** (core v0.88.0, `carrier/itself.go`). The server
+  answers on port 53 like any other; where a network lets a query go to it, no
+  resolver is needed between, with its limits and its bans, or closed. The link's
+  DNS way says where that is, and the carrier (`"itself"`: the address, the names,
+  what is known of it on this network) asks it beside the resolvers, in the same
+  session.
+  - *In the link* it stands among the record types of resolvers, as one that is
+    none of the way's: `"records": {"203.0.113.5": "txt"}`, or with names of the
+    owner's `{"https://203.0.113.5/a.example,b.example": "txt"}`. Every core from
+    v0.35 on reads that and leaves it, where an option of its own would lose them
+    the way. It is no part of the way's identity (`Chain.Digest`).
+  - *Names.* The queries go under names of other sites', by default those of
+    `hellos/initial.json` (`dns`), not under the tunnel's zone: nobody between sees
+    the zone, and an operator that takes port 53 to a resolver of its own is found
+    out, since that answers without the tunnel. A query is the same query under any
+    of them: its labels before the zone, which carry a nonce, are what the server
+    knows it by. So the server gives a query that came both ways one answer, and
+    keeps it for the copy that comes late, as for twins.
+  - *While it is not known* (from the first query on) each query goes to the
+    resolvers as ever, and to the server too, over UDP under two names; over TCP as
+    well once a second has gone by without an answer, or at once where UDP is
+    refused or another answers. Nothing waits for it, and no more than 16 are out.
+    An answer without the tunnel is waited past, as a forged one may come before
+    the genuine. After 4 s it is given up.
+  - *Once it answers* the queries go there, and to a resolver one every 2 s, then
+    every 10 s, so that these stay known. How many are out at once is found from
+    what the line brings (`carrier/window.go`), not from a budget: it doubles from
+    16 each round trip while the answers grow with it; then it is a quarter over
+    what the line brought within its least round trip, and just that for a while
+    where more was lost than is usual on the line, or the answers came to wait.
+    Loss that is the line's own is told from too many queries by asking for less:
+    where as much comes, the line was full; where less does, it was not. A query
+    passed by the answer to a later one for longer than a quarter of a round trip
+    is asked again: the server has the answer, if it was that which was lost.
+    UDP sockets are used for 64 queries each, three at a time: one for each query
+    would fill a home router's table within a minute.
+  - *When it falls silent* (nothing for two round trips and 0.3 s, though newer
+    queries went out) what it left unanswered goes to the resolvers at once, to
+    which the server gives the answers it had; the queries go both ways, and to it
+    over new sockets and TCP. After 3 s it is left, and asked again after 3 s, 5,
+    10, 30, and so on up to half an hour.
 - **Cover traffic** (optional). `"cover": {"every_ms": 5000, "names": [...]}`
   sends ordinary lookups (`A`, `AAAA` or `HTTPS`) of common names at random
   intervals to the resolvers in use, so that tunnel queries are not all they,
@@ -889,6 +932,7 @@ The server only ever answers like an authoritative server would:
 | Query                                         | Answer                      |
 |-----------------------------------------------|-----------------------------|
 | outside the zone                              | `REFUSED`                   |
+| a tunnel query under a name the server is asked itself under (§6.2) | as one in the zone |
 | inside the zone, type other than TXT, AAAA and A, or apex | `NOERROR`, no data |
 | TXT that does not decode as tunnel traffic    | `NXDOMAIN`                  |
 | AAAA or A that does not decode as tunnel traffic | `NOERROR`, no data       |
@@ -2029,7 +2073,12 @@ engine looks for others before it gives the chain up:
   `dns_tunnel.record` says (`auto` by default, each resolver starting in the
   type learned for it on this network). A quick look first (the reach probe
   alone, 3 s, all at once, done at the first answer) says whether any of
-  them reaches the server.
+  them reaches the server. Where the chain says where its server is, that is
+  asked itself at the same time (§6.2, core v0.88.0): its answer ends the look as
+  well, and no other resolver is searched for. Over what it answered is
+  remembered for the network (`"it "` before the chain's digest), or that it did
+  not while a resolver did: then it is left alone there for 30 minutes, 2 hours,
+  and then 12 each time, unless no resolver reaches the server either.
 - If none does and `discovery.enabled` (the default), candidates are taken
   from the lists `discovery.lists` names, in that order, and graded with
   the scan's four probes, 32 at a time, 4 s each, a service at a time (the
@@ -2045,7 +2094,7 @@ engine looks for others before it gives the chain up:
   with the program and are never fetched.
 - What is found goes first in the chain, and is remembered for the
   profile, the network and the chain (by its digest; at most 24, for
-  sixteen chains), so that the next attempt there starts from it and does
+  six chains, with what else is known of each), so that the next attempt there starts from it and does
   not search. Nothing found is said once in the log; one chain is not
   searched for again on one network within ten minutes.
 - While a chain over DNS is connected, the engine looks at its resolvers
@@ -2056,7 +2105,8 @@ engine looks for others before it gives the chain up:
   looks for more, at most every two minutes, until six services answer:
   among the user's own, the chain's and the lists', none of a service that
   answers for the chain or banned it, and none it asked for the chain in
-  the last hour; what it finds is added to the chain as it runs.
+  the last hour; what it finds is added to the chain as it runs. It looks for
+  none while the chain's server answers itself.
   `engine.resolvers` (§11) lists them, how each fares, their services, the
   services banned, and which the user left out.
 - `scan.start` makes the same search on demand, with the user's own
