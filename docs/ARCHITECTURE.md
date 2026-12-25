@@ -1321,7 +1321,7 @@ bytes:
   ClientHello) lets a connection through by it, resets it, shows a page of its
   own in its place, or carries its first few dozen packets and then nothing. The
   ways through a CDN over TCP, `cdn` and, since core v0.84.0, `xhttp`, have two
-  forms for it, and since core v0.87.0 five, chains of their own in the link
+  forms for it, and since core v0.86.0 five, chains of their own in the link
   (`"hello": {"as": "decoy"}`, `"oob"`, `"split"`, `"disorder"`, `"records"`).
   *Behind a decoy* the filter sees a whole ClientHello for another name, of a
   known site behind the same CDN, in the place of the beginning of the real
@@ -1372,20 +1372,26 @@ bytes:
   *When.* A way's own name is shown for as long as nothing is wrong. That the
   network stops connections by their names is taken from one that showed its
   own: reset with its first message unanswered; answered with something that is no
-  TLS, as a filter's own page (since core v0.87.0; behind a decoy that says the same
+  TLS, as a filter's own page (since core v0.86.0; behind a decoy that says the same
   of the name shown, and not that the decoy arrived); choked after its first
   packets; or no further, TCP once made, for 2 s or four times as long as TCP
   took. Then the forms are tried in their order: whole, behind a decoy, with an
   urgent byte, split, in disorder, in two records, ECH, in pieces, in tiny pieces.
   One that came to nothing over a WebSocket goes behind every other over XHTTP for
   that round of connecting, and the other way about: what stops the one mostly
-  stops the other, and each would be a try more to wait for. It is kept for seven
+  stops the other, and each would be a try more to wait for. Where one behind a
+  decoy or with an urgent byte came up all the same and went silent after its first
+  packets, it is not for their names that ways are stopped: the three in two pieces
+  are then for the end of the round, once all the others were begun, and one over DNS
+  had 10 s. It is kept for seven
   days, unless seen again. A name whose connection was reset, or carried only its
   first packets, gives way to the next, within the same try where it can (four
   names at the most), and says nothing against the way while others are left;
   what got through is shown first the next time, by all the ways on that
   network. While connecting, a decoy has a head start on the other ways through
-  the CDN, so that none that shows its own name stands beside it. An order the
+  the CDN, 3 s, and once it is up until it is told whether it carries, so that none
+  that may be stopped stands beside it; the turn is meanwhile that of the ways that
+  are not through the CDN. An order the
   user gave a profile's ways stands, unless they set the forms' too.
   *With what.* Names, addresses, TTL, where `split` cuts, the size of the first of
   the `records` and the forms are not in the code: each comes from the user (the
@@ -3100,7 +3106,7 @@ link the user's secret.
 
 A subscription's page is fetched through the tunnel while there is one. With
 none, as the first time there never is, it is asked for as the ways through a CDN
-begin (`internal/engine/page.go`, core v0.87.0): whole, and where that is stopped
+begin (`internal/engine/page.go`, core v0.86.0): whole, and where that is stopped
 in the next of their forms, with the user's or its servers' names, order and
 numbers, and by what is known of the network, which its tries teach as the ways'
 do. Its address comes from `internal/names`, which puts the last good one in the
