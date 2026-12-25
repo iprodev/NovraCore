@@ -188,15 +188,23 @@ func TestAWayBesideABusyOneIsWaitedFor(t *testing.T) {
 	d.ways, d.primary = []*way{in, made}, in
 	for _, c := range []struct {
 		what                  string
-		takes, silent         time.Duration // of the one in use
+		takes, upload, silent time.Duration // of the one in use, and what goes on it
 		choked, given, behind time.Duration
 	}{
-		{"the line is free", 140 * time.Millisecond, 0, 2500 * time.Millisecond, 3 * time.Second, 140 * time.Millisecond},
-		{"an upload fills it", 1200 * time.Millisecond, 0, 9600 * time.Millisecond, 10800 * time.Millisecond, 1200 * time.Millisecond},
-		{"the one in use is late", 1200 * time.Millisecond, 2 * time.Second, 16 * time.Second, 18 * time.Second, 2 * time.Second},
-		{"the one in use is silent", 1200 * time.Millisecond, 9 * time.Second, 2500 * time.Millisecond, 3 * time.Second, 0},
+		{"the line is free", 140 * time.Millisecond, 0, 0, 2500 * time.Millisecond, 3 * time.Second, 140 * time.Millisecond},
+		{"an upload fills it", 140 * time.Millisecond, 1200 * time.Millisecond, 0, 9600 * time.Millisecond, 10800 * time.Millisecond, 1200 * time.Millisecond},
+		{"it answers late too", 1200 * time.Millisecond, 0, 0, 9600 * time.Millisecond, 10800 * time.Millisecond, 1200 * time.Millisecond},
+		{"the one in use is late", 1200 * time.Millisecond, 0, 2 * time.Second, 16 * time.Second, 18 * time.Second, 2 * time.Second},
+		{"the one in use is silent", 1200 * time.Millisecond, 1200 * time.Millisecond, 9 * time.Second, 2500 * time.Millisecond, 3 * time.Second, 0},
 	} {
 		in.rtt, in.sample, in.heard = c.takes/2, c.takes, now.Add(-c.silent)
+		in.flow = flow{}
+		if c.upload > 0 {
+			for range 3 {
+				in.flow.give(1000, true, now.Add(-c.upload))
+			}
+			in.flow.comes(1000, given{at: now.Add(-c.upload)}, now)
+		}
 		if in.pingAt, in.askedAt = (time.Time{}), (time.Time{}); c.silent > 0 {
 			in.pingAt, in.askedAt = in.heard, in.heard
 		}

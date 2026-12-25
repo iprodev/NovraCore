@@ -1150,16 +1150,16 @@ func (d *durable) chokeAfter(w *way, now time.Time) time.Duration {
 
 // behind is how long what goes on w, kept beside the way that carries the
 // session, may wait behind what that one has on the line: as long as that one
-// takes to answer now. An upload that fills the line has some of what goes on w
-// lost, too, and sent again one, two and four seconds later: w is not stopped
-// for that. 0 where w carries the session itself, or that one is silent for so
-// long that it may be stopped. Under mu.
+// takes to answer now, or what goes on it to come. An upload that fills the line
+// has some of what goes on w lost, too, and sent again one, two and four seconds
+// later: w is not stopped for that. 0 where w carries the session itself, or that
+// one is silent for so long that it may be stopped. Under mu.
 func (d *durable) behind(w *way, now time.Time) time.Duration {
 	p := d.primary
 	if p == nil || p == w || d.split || p.stalled || p.silentFor(now) >= max(d.cfg.chokeAfter, 4*p.ownRTT()) {
 		return 0
 	}
-	return max(p.takes(), p.silentFor(now))
+	return max(p.takes(), p.silentFor(now), p.flow.takes(now))
 }
 
 // choked reports whether w is to be said to be choked now: an answer is due

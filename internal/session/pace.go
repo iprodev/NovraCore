@@ -123,6 +123,15 @@ func (f *flow) drop() { f.under = 0 }
 // how quick at the least, perhaps 0.
 func (f *flow) rate() (r float64, known bool) { return max(f.quick[0], f.quick[1]), f.full }
 
+// takes is how long what goes in takes to come out now; 0 where nothing went in
+// lately.
+func (f *flow) takes(now time.Time) time.Duration {
+	if f.under <= 0 && now.Sub(f.cameAt) > f.took {
+		return 0
+	}
+	return f.took
+}
+
 // least is the least time anything took of late.
 func (f *flow) least() time.Duration {
 	if f.near[1] > 0 && f.near[1] < f.near[0] {
