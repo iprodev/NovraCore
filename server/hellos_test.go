@@ -4,10 +4,17 @@ package server
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,15 +23,16 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// The ways through a CDN whose first message shows another name, or none: links
-// have both forms of each, and one of them all what the server gives for them,
-// which the API sets, and which makes no other way of any.
+// The ways through a CDN in which a filter is not to read the name: links have each
+// of these forms, and one of them all what the server gives for them, which the API
+// sets, and which makes no other way of any.
 func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 	ts, ws, x := cdnServer(t, "hello.novra.test", nil)
 	given := func() (all []hellos.Given, digests []string) {
 		t.Helper()
 		names, by := waysOf(t, ts)
-		if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:pieces, cdn:sni, xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3" {
+		if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:split, cdn:disorder, cdn:records, cdn:pieces, cdn:sni, "+
+			"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3" {
 			t.Fatalf("the ways: %s", got)
 		}
 		for _, n := range names {
@@ -46,12 +54,12 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 		return all, digests
 	}
 	before, digests := given()
-	if len(before) != 4 || slices.ContainsFunc(before, func(g hellos.Given) bool { return !g.Empty() }) {
+	if len(before) != 10 || slices.ContainsFunc(before, func(g hellos.Given) bool { return !g.Empty() }) {
 		t.Fatalf("given before anything is set: %+v", before)
 	}
 
 	set := hellos.Given{
-		Settings: hellos.Settings{Names: []string{"a.example.test", "b.example.test"}, Clean: []string{"203.0.113.5"}, TTL: 6},
+		Settings: hellos.Settings{Names: []string{"a.example.test", "b.example.test"}, Clean: []string{"203.0.113.5"}, TTL: 6, Split: 3, Record: 8},
 		By: map[string]hellos.Settings{
 			"432-11": {Names: []string{"c.example.test"}, Forms: []string{"decoy", "whole"}},
 			"IR":     {TTL: 9},
@@ -61,11 +69,11 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 	if _, err := ts.call("PUT", "/api/cdn", set, &now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ts.call("GET", "/api/cdn", nil, &now); err != nil || !slices.Equal(now.Names, set.Names) || now.By["IR"].TTL != 9 {
+	if _, err := ts.call("GET", "/api/cdn", nil, &now); err != nil || !slices.Equal(now.Names, set.Names) || now.By["IR"].TTL != 9 || now.Split != 3 || now.Record != 8 {
 		t.Errorf("as it is kept: %+v, %v", now, err)
 	}
 	after, same := given()
-	if raw, _ := json.Marshal(after[0]); len(after) != 4 || slices.ContainsFunc(after[1:], func(g hellos.Given) bool { return !g.Empty() }) || !strings.Contains(string(raw), "c.example.test") || !slices.Equal(after[0].By["432-11"].Forms, []string{"decoy", "whole"}) {
+	if raw, _ := json.Marshal(after[0]); len(after) != 10 || slices.ContainsFunc(after[1:], func(g hellos.Given) bool { return !g.Empty() }) || !strings.Contains(string(raw), "c.example.test") || !slices.Equal(after[0].By["432-11"].Forms, []string{"decoy", "whole"}) {
 		t.Errorf("given once: %+v", after)
 	}
 	if !slices.Equal(digests, same) {
@@ -77,7 +85,8 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 		t.Errorf("the file: %+v", f.CDN)
 	}
 	// It is in a way over a WebSocket wherever that stands, which is where core
-	// v0.83 looks for it, and in XHTTP's where there is no other.
+	// v0.83 looks for it, and in XHTTP's where there is no other; in a form that
+	// core v0.85 knows, but where there is no such.
 	in := func(ways ...Inbound) (which []string) {
 		t.Helper()
 		only := *f
@@ -102,12 +111,23 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 	if got := in(f.Inbounds[3]); !slices.Equal(got, []string{"xhttp:decoy"}) {
 		t.Errorf("given in %v, XHTTP being all there is", got)
 	}
+	ofForms := func(in Inbound, forms ...string) Inbound { in.Forms = forms; return in }
+	for want, ways := range map[string][]Inbound{
+		"xhttp:oob":    {ofForms(f.Inbounds[2], "split"), ofForms(f.Inbounds[3], "split", "oob")},
+		"cdn:disorder": {ofForms(f.Inbounds[3], "records"), ofForms(f.Inbounds[2], "whole", "disorder", "split")},
+		"tls:split":    {ofForms(f.Inbounds[0], "whole", "split")},
+	} {
+		if got := in(ways...); !slices.Equal(got, []string{want}) {
+			t.Errorf("given in %v, and not in %s", got, want)
+		}
+	}
 
 	for what, bad := range map[string]string{
 		"a name":     `{"names":["not a name"]}`,
 		"an address": `{"clean":["a.example.test"]}`,
 		"a form":     `{"forms":["whole","half"]}`,
 		"a network":  `{"by":{"MCI":{"ttl":3}}}`,
+		"a place":    `{"split":5}`,
 		"a word":     `{"warp":["203.0.113.1"]}`,
 	} {
 		if code, _ := ts.call("PUT", "/api/cdn", json.RawMessage(bad), nil); code != http.StatusBadRequest {
@@ -119,28 +139,42 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 		t.Errorf("taken away: %+v, %v", none, err)
 	}
 
-	// The forms are for the ways through a CDN alone.
-	for form, ok := range map[string]bool{"decoy": true, "oob": true, "decoy oob whole": true, "decoy decoy": false} {
-		for _, in := range []Inbound{{Type: InboundCDN, Host: "a.test", Path: "/x"}, {Type: InboundXHTTP, Host: "a.test", Path: "/x"}} {
-			in.Forms = strings.Fields(form)
-			if err := in.validate(); (err == nil) != ok {
-				t.Errorf("forms %q of %s: %v", form, in.Type, err)
-			}
-		}
-		for _, in := range []Inbound{{Type: InboundTLS, Name: "a.test"}, {Type: InboundXHTTP, Name: "a.test", Path: "/x"}} {
-			in.Forms = strings.Fields(form)
-			if err := in.validate(); err == nil {
-				t.Errorf("forms %q of %s, straight to the server, were taken", form, in.Type)
+	// Which ways can have which.
+	through := []Inbound{{Type: InboundCDN, Host: "a.test", Path: "/x"}, {Type: InboundXHTTP, Host: "a.test", Path: "/x"}}
+	straight := []Inbound{{Type: InboundTLS, Name: "a.test"}, {Type: InboundXHTTP, Name: "a.test", Path: "/x"}, {Type: InboundReality, Address: "a.test", Target: "b.test:443"}}
+	neither := []Inbound{{Type: InboundXHTTP, Address: "a.test", Path: "/x", Plain: true}, {Type: InboundQUIC, Name: "a.test"}}
+	for forms, where := range map[string][][]Inbound{
+		"decoy": {through}, "oob": {through}, "decoy oob whole": {through}, "decoy decoy": nil, "split split": nil, "fake": nil,
+		"split": {through, straight}, "disorder": {through, straight}, "records": {through, straight}, "whole records split disorder": {through, straight},
+	} {
+		for _, in := range slices.Concat(through, straight, neither) {
+			in.Forms = strings.Fields(forms)
+			may := slices.ContainsFunc(where, func(ins []Inbound) bool {
+				return slices.ContainsFunc(ins, func(o Inbound) bool { return o.Type == in.Type && o.Host == in.Host && o.Plain == in.Plain })
+			})
+			if err := in.validate(); (err == nil) != may {
+				t.Errorf("forms %q of %s, through a CDN %v: %v", forms, in.Type, in.viaCDN(), err)
 			}
 		}
 	}
+	// None has them but where they are named; and with no name to cut, none is
+	// cut in it.
+	for _, in := range straight {
+		if got := in.forms(false); !slices.Equal(got, []string{"whole", "pieces", "sni"}) {
+			t.Errorf("the forms of %s where none are named: %v", in.Type, got)
+		}
+	}
+	if got := (Inbound{Type: InboundTLS, Address: "203.0.113.1", Forms: hellos.Forms}).forms(true); slices.Contains(got, "disorder") || slices.Contains(got, "sni") || !slices.Contains(got, "split") {
+		t.Errorf("the forms of a way that sends no name: %v", got)
+	}
 
 	// Each carries: a decoy cannot go here, the CDN being on this machine, and so
-	// the hello goes as it is; the CDN leaves an urgent byte out.
+	// the hello goes as it is; the CDN leaves an urgent byte out, and puts what
+	// comes in two pieces together.
 	_, by := waysOf(t, ts)
 	dest, body := payloadServer(t, 1<<16)
 	for way, at := range map[string]*edge{"cdn:": ws, "xhttp:": x} {
-		for _, form := range []string{config.FormDecoy, config.FormOOB} {
+		for _, form := range []string{config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords} {
 			at.begin()
 			ch, err := build(t, at.at(t, by[way+form]), 20*time.Second)
 			if err != nil {
@@ -162,4 +196,133 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The ways straight to a server begin in two pieces where that was chosen for them,
+// and carry; behind a decoy, or with an urgent byte, which are for a CDN, they are
+// not made.
+func TestTheWaysStraightToAServerInTwoPieces(t *testing.T) {
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("the real site")) }))
+	_, cert := testCA(t, "www.target.test")
+	site.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	site.StartTLS()
+	defer site.Close()
+	two := []string{config.FormSplit, config.FormDisorder, config.FormRecords}
+	at := func() string { return fmt.Sprintf("127.0.0.1:%d", freePort(t, false)) }
+	realityAt, xhttpAt := at(), at()
+	ts := startServer(t, func(f *File) {
+		f.Inbounds[0].Forms = two
+		f.Inbounds = append(f.Inbounds,
+			Inbound{Type: InboundReality, Listen: realityAt, Address: realityAt, Target: strings.TrimPrefix(site.URL, "https://"), ServerNames: []string{"www.target.test"}, Forms: two},
+			Inbound{Type: InboundXHTTP, Listen: xhttpAt, Address: xhttpAt, Name: "x.novra.test", Path: "/a-secret-path", Forms: two})
+	})
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, body := payloadServer(t, 1<<18)
+	seen := map[string]bool{}
+	for _, c := range p.Chains {
+		if c.OverDNS() {
+			continue
+		}
+		way := c.Session.Type + ":" + c.Session.Form()
+		seen[way] = true
+		// What the server is sent first goes through here.
+		var first firstBytes
+		ch, err := build(t, withOptions(t, c, func(o map[string]any) { o["server"] = first.before(t, o["server"].(string)) }), 20*time.Second)
+		if err != nil {
+			t.Errorf("%s: %v", way, err)
+			continue
+		}
+		if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%s: fetched %d bytes, %v", way, len(got), err)
+		}
+		ch.Close()
+		b := first.of(1024)
+		if inRecords := b[0] == 0x16 && int(b[3])<<8|int(b[4]) == hellos.Initial().Record && b[10] == 0x16; inRecords != (c.Session.Form() == config.FormRecords) {
+			t.Errorf("%s: begins with %x", way, b[:11])
+		}
+		for _, form := range []string{config.FormDecoy, config.FormOOB, config.FormWhole} {
+			if ch, err := build(t, withOptions(t, c, func(o map[string]any) { o["hello"] = map[string]any{"as": form} }), 5*time.Second); !errors.Is(err, transport.ErrBadOptions) {
+				t.Errorf("%s straight to the server as %s: %v", c.Session.Type, form, err)
+				if ch != nil {
+					ch.Close()
+				}
+			}
+		}
+	}
+	for _, way := range []string{"tls", "reality", "xhttp"} {
+		for _, form := range two {
+			if !seen[way+":"+form] {
+				t.Errorf("no way over %s in the form %s", way, form)
+			}
+		}
+	}
+}
+
+// firstBytes keeps what connections through it begin with.
+type firstBytes struct {
+	mu   sync.Mutex
+	seen []byte // of the first one
+	kept bool
+}
+
+// before is an address in front of to.
+func (f *firstBytes) before(t *testing.T, to string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				far, err := net.Dial("tcp", to)
+				if err != nil {
+					return
+				}
+				defer far.Close()
+				f.mu.Lock()
+				mine := !f.kept
+				f.kept = true
+				f.mu.Unlock()
+				go func() { io.Copy(c, far); c.Close() }()
+				b := make([]byte, 32<<10)
+				for {
+					n, err := c.Read(b)
+					if err != nil {
+						return
+					}
+					if f.mu.Lock(); mine && len(f.seen) < 4096 {
+						f.seen = append(f.seen, b[:n]...)
+					}
+					f.mu.Unlock()
+					if _, err := far.Write(b[:n]); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// of is the first n bytes, or as many zeros where fewer came.
+func (f *firstBytes) of(n int) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b := make([]byte, n)
+	copy(b, f.seen)
+	return b
 }

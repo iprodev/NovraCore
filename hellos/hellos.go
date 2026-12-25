@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Package hellos is what is set of how the ways through a CDN begin: the names
-// that decoys show (package decoy), how far they go, the CDN's addresses tried
-// first, and which forms the first message is sent in, in what order. How it is
+// that decoys show (package decoy), how far they go, where a message that goes in
+// two pieces is cut, the CDN's addresses tried first, and which forms the first
+// message is sent in, in what order. How it is
 // done is in the code; what it is done with changes from one week and one
 // network to the next, and comes from where it can be changed: from the user,
 // else from the way's server, which its panel tells, for all or for a country,
@@ -26,16 +27,28 @@ import (
 
 // The forms the first message to a CDN is sent in, in Settings.Forms.
 const (
-	Whole  = "whole"
-	Decoy  = "decoy"  // another name is seen in its place (decoy.Client)
-	Urgent = "oob"    // a byte marked urgent in the name (decoy.Urgent)
-	ECH    = "ech"    // the name encrypted
-	Pieces = "pieces" // in pieces
-	Tiny   = "sni"    // in tiny pieces over the name
+	Whole    = "whole"
+	Decoy    = "decoy"    // another name is seen in its place (decoy.Client)
+	Urgent   = "oob"      // a byte marked urgent in the name (decoy.Urgent)
+	Split    = "split"    // the stream cut after its first bytes (decoy.Split)
+	Disorder = "disorder" // cut in the name, the second piece ahead of the first (decoy.Disorder)
+	Records  = "records"  // in two records of TLS, the first a few bytes (decoy.Records)
+	ECH      = "ech"      // the name encrypted
+	Pieces   = "pieces"   // in pieces
+	Tiny     = "sni"      // in tiny pieces over the name
 )
 
 // Forms are all of them.
-var Forms = []string{Whole, Decoy, Urgent, ECH, Pieces, Tiny}
+var Forms = []string{Whole, Decoy, Urgent, Split, Disorder, Records, ECH, Pieces, Tiny}
+
+// Hides reports whether form is one in which the message goes with the name in
+// it, sent so that a filter is not to read it: what a way's session is told by
+// its "hello" option (Option).
+func Hides(form string) bool { return form == Decoy || form == Urgent || InTwo(form) }
+
+// InTwo reports whether form is one in which the message goes in two pieces, one
+// after the other. A server's own ways over TLS can begin so too.
+func InTwo(form string) bool { return form == Split || form == Disorder || form == Records }
 
 // Settings are what one source sets; what it leaves out the next one does.
 type Settings struct {
@@ -46,6 +59,10 @@ type Settings struct {
 	Clean []string `json:"clean,omitempty"`
 	// TTL is how many routers a decoy goes through; 0, as many as is measured.
 	TTL int `json:"ttl,omitempty"`
+	// Split is after how many bytes the form of that name cuts the stream, and
+	// Record how many bytes of the message the first of the two Records has.
+	Split  int `json:"split,omitempty"`
+	Record int `json:"record,omitempty"`
 	// Forms are the forms used, in the order they are tried in; one that is
 	// not among them is not used.
 	Forms []string `json:"forms,omitempty"`
@@ -56,7 +73,11 @@ const (
 	MostNames = 32
 	MostClean = 64
 	MostTTL   = 64
-	MostBy    = 64
+	// MostSplit is less than the five bytes that say what follows is TLS, and
+	// MostRecord less than there is ahead of the name.
+	MostSplit  = 4
+	MostRecord = 64
+	MostBy     = 64
 )
 
 // name is a host's name, of two labels at least.
@@ -71,6 +92,10 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("clean: at most %d", MostClean)
 	case s.TTL < 0 || s.TTL > MostTTL:
 		return fmt.Errorf("ttl: from 1 to %d, or 0 to measure it", MostTTL)
+	case s.Split < 0 || s.Split > MostSplit:
+		return fmt.Errorf("split: from 1 to %d, or 0 for what is set elsewhere", MostSplit)
+	case s.Record < 0 || s.Record > MostRecord:
+		return fmt.Errorf("record: from 1 to %d, or 0 for what is set elsewhere", MostRecord)
 	}
 	for i, n := range s.Names {
 		if err := CheckName(n); err != nil {
@@ -151,7 +176,7 @@ func (g Given) Validate() error {
 
 // Empty reports whether g sets nothing.
 func (g Given) Empty() bool {
-	return len(g.By) == 0 && len(g.Names) == 0 && len(g.Clean) == 0 && g.TTL == 0 && len(g.Forms) == 0
+	return len(g.By) == 0 && len(g.Names) == 0 && len(g.Clean) == 0 && g.TTL == 0 && g.Split == 0 && g.Record == 0 && len(g.Forms) == 0
 }
 
 //go:embed initial.json
@@ -182,9 +207,11 @@ const (
 // from.
 type Now struct {
 	Settings
-	NamesFrom Source `json:"names_from"`
-	TTLFrom   Source `json:"ttl_from"`
-	FormsFrom Source `json:"forms_from"`
+	NamesFrom  Source `json:"names_from"`
+	TTLFrom    Source `json:"ttl_from"`
+	SplitFrom  Source `json:"split_from"`
+	RecordFrom Source `json:"record_from"`
+	FormsFrom  Source `json:"forms_from"`
 	// Clean are the server's alone, for the network first, then for all; the
 	// user's own are tried before them.
 }
@@ -222,6 +249,12 @@ func On(user Settings, g Given, keys []string) Now {
 		if n.TTLFrom == "" && (f.s.TTL > 0 || f.from == Builtin) {
 			n.TTL, n.TTLFrom = f.s.TTL, f.from
 		}
+		if n.SplitFrom == "" && f.s.Split > 0 {
+			n.Split, n.SplitFrom = f.s.Split, f.from
+		}
+		if n.RecordFrom == "" && f.s.Record > 0 {
+			n.Record, n.RecordFrom = f.s.Record, f.from
+		}
 		if n.FormsFrom == "" && (len(f.s.Forms) > 0 || f.from == Builtin) {
 			n.Forms, n.FormsFrom = f.s.Forms, f.from
 		}
@@ -230,7 +263,7 @@ func On(user Settings, g Given, keys []string) Now {
 }
 
 // Option is the "hello" option of a way's session: the form it sends its first
-// message in, Decoy or Urgent, and what its server gives. Of a server newer than
+// message in, one that Hides, and what its server gives. Of a server newer than
 // this client, what the client does not know is left out as it is read (known).
 type Option struct {
 	As string `json:"as"`
@@ -264,16 +297,21 @@ func (s Settings) known() Settings {
 	s.Names = keep(s.Names, func(n string) bool { return CheckName(n) == nil })
 	s.Clean = keep(s.Clean, func(a string) bool { return CheckAddress(a) == nil })
 	s.Forms = keep(s.Forms, func(f string) bool { return slices.Contains(Forms, f) })
-	if s.TTL < 0 || s.TTL > MostTTL {
-		s.TTL = 0
+	number := func(n *int, most int) {
+		if *n < 0 || *n > most {
+			*n = 0
+		}
 	}
+	number(&s.TTL, MostTTL)
+	number(&s.Split, MostSplit)
+	number(&s.Record, MostRecord)
 	return s
 }
 
 // Validate says what is wrong with o, if anything.
 func (o Option) Validate() error {
-	if o.As != Decoy && o.As != Urgent {
-		return errors.New("as: want " + Decoy + " or " + Urgent)
+	if !Hides(o.As) {
+		return errors.New("as: want " + strings.Join([]string{Decoy, Urgent, Split, Disorder, Records}, ", "))
 	}
 	return nil
 }

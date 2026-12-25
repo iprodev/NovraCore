@@ -412,7 +412,7 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 			so["first"] = config.FormSTUN
 		}
 		delete(so, "fragment")
-	case config.FormDecoy, config.FormOOB:
+	case config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
 		so["hello"] = hellos.Option{As: form}
 		delete(so, "fragment")
 	case config.FormECH:
@@ -435,25 +435,26 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 
 // withGiven puts what the server gives for how its ways through a CDN begin in
 // the first of chains whose form has a place for it: it holds for them all. One
-// over a WebSocket goes before XHTTP's, in which core v0.83 does not look.
+// in a form that core v0.85 knows goes before the others, and of those one over a
+// WebSocket before XHTTP's, in which core v0.83 does not look.
 func withGiven(chains []config.Chain, given hellos.Given) error {
 	if given.Empty() {
 		return nil
 	}
-	at := -1
+	at, best := -1, 0
 	for i, c := range chains {
-		if c.Session == nil {
+		if c.Session == nil || !hellos.Hides(c.Session.Form()) {
 			continue
 		}
-		if form := c.Session.Form(); form != config.FormDecoy && form != config.FormOOB {
-			continue
+		place := 1
+		if !hellos.InTwo(c.Session.Form()) {
+			place += 2
 		}
 		if c.Session.Type == session.CDNName {
-			at = i
-			break
+			place++
 		}
-		if at < 0 {
-			at = i
+		if place > best {
+			at, best = i, place
 		}
 	}
 	if at < 0 {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/cli"
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
@@ -383,13 +384,15 @@ func buildFirst(ctx context.Context, p config.Profile, log *slog.Logger) (*chain
 		tries[i], holds[i] = i, chain.Holds(reg, c)
 	}
 	tries = config.DNSLast(p.Chains, tries) // they carry little
-	// Behind a decoy, or with an urgent byte in its name, a way through a CDN is
-	// for where the others fail.
-	ready := func(i int) bool {
-		s := p.Chains[i].Session
-		return s == nil || s.Form() != config.FormDecoy && s.Form() != config.FormOOB
+	// A form in which a filter is not to read the name is for where the others
+	// fail.
+	turn := func(i int) chain.Turn {
+		if s := p.Chains[i].Session; s != nil && hellos.Hides(s.Form()) {
+			return chain.NotYet
+		}
+		return chain.InTurn
 	}
-	r := chain.Race(ctx, tries, holds, ready, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
+	r := chain.Race(ctx, tries, holds, turn, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
 		bctx, cancel := context.WithTimeout(ctx, buildTimeout)
 		defer cancel()
 		ch, err := chain.Build(bctx, reg, env, p.Chains[i])

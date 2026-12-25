@@ -17,6 +17,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -454,17 +455,31 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 	}
 	network := e.networkNow()
 	order = config.DNSLast(p.Chains, e.byForms(network, p.Chains, order))
-	ready := func(i int) bool { return !e.helloWaits(network, p.Chains[i]) }
+	now := newRound()
+	turn := func(i int) chain.Turn {
+		switch c := p.Chains[i]; {
+		case e.helloWaits(network, c):
+			return chain.NotYet
+		case throughCDN(c) && now.stoppedBeside(c):
+			return chain.Behind
+		}
+		return chain.InTurn
+	}
 	start := time.Now()
 	var mu sync.Mutex
 	did := map[int]pinged{}
-	result := chain.Race(ctx, order, make([][]string, len(p.Chains)), ready, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
+	result := chain.Race(ctx, order, make([][]string, len(p.Chains)), turn, chain.RaceAfter, func(ctx context.Context, i int) (*chain.Chain, error) {
 		// The time each has is what is left of the profile's.
 		o := o
 		o.Timeout = max(time.Until(start.Add(o.Timeout)), time.Millisecond)
 		before := time.Since(start)
-		one, err := e.ping(ctx, p.Chains[i], o)
+		steps := phase.New()
+		defer now.begins(i, p.Chains[i], steps)()
+		one, err := e.ping(phase.With(ctx, steps), p.Chains[i], o)
 		if err != nil {
+			if errors.Is(err, errChoked) || cutOrSilent(err, steps.Milliseconds()) {
+				now.stopped(p.Chains[i])
+			}
 			return nil, err
 		}
 		one.took += before

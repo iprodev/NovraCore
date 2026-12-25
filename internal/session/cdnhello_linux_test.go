@@ -5,8 +5,11 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -60,5 +63,63 @@ func TestADecoyThatArrives(t *testing.T) {
 	}
 	if left := known.Order(ways.Names); left[0] != "a.example.test" || !known.Left(ways.Names) {
 		t.Errorf("the names were blamed: %v", left)
+	}
+}
+
+// A filter that answers a name it stops with a page of its own, and not in TLS,
+// says so of the name as one that cuts the connection does: another is shown, each
+// once, and a decoy is not taken to have arrived, though what was sent was
+// acknowledged.
+func TestAPageInTheServersPlace(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				go io.Copy(io.Discard, c)
+				time.Sleep(300 * time.Millisecond) // all of the first message is there
+				c.Write([]byte("HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/\r\nConnection: close\r\n\r\n"))
+				time.Sleep(50 * time.Millisecond)
+				c.(*net.TCPConn).SetLinger(0) // reset, and not closed
+				c.Close()
+			}()
+		}
+	}()
+	at, err := transport.ParseAddress(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"a.example.test", "b.example.test", "c.example.test"}
+	known := decoy.NewKnown(decoy.Kept{Roads: map[string]decoy.Road{"127.0.0.0/24": {Far: 20, At: time.Now(), Less: 2}}}, nil, nil)
+	var fared []string
+	ways := transport.CDNWays{Names: names, Known: known, Fared: func(name string, stopped bool) { fared = append(fared, fmt.Sprint(name, " ", stopped)) }}
+	for _, form := range []string{"decoy", "oob", "split", "disorder", "records", ""} {
+		opts := map[string]any{"host": "cdn.novra.test", "server": at.String(), "fragment": false}
+		if form != "" {
+			opts["hello"] = map[string]any{"as": form}
+		}
+		st, err := newCDN(t.Context(), transport.Env{CDN: func() transport.CDNWays { return ways }}, carrier.Direct{}, cdnOpts(t, opts))
+		if err != nil {
+			t.Fatalf("%q: %v", form, err)
+		}
+		s := st.(*CDN)
+		_, _, err = s.handshake(t.Context(), at, nil)
+		if !carrier.NotTLS(err) || !cut(err) || !stopped(err) || errors.Is(err, errArrived) {
+			t.Errorf("%q: %v", form, err)
+		}
+		s.Close()
+	}
+	if want := []string{"a.example.test true", "b.example.test true", "c.example.test true"}; !slices.Equal(fared, want) {
+		t.Errorf("the names fared: %q", fared)
+	}
+	if road := known.Kept().Roads["127.0.0.0/24"]; road.Less != 2 || known.Rests() || known.Left(names) {
+		t.Errorf("learned of the road: %+v, resting %v; a name is left: %v", road, known.Rests(), known.Left(names))
 	}
 }

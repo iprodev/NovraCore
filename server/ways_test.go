@@ -157,7 +157,8 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 		"relay > tls:whole > direct", "relay > tls:pieces > direct", "relay > tls:sni > direct",
 		"relay > noise-kcp > dns > dns",
 		"relay > reality:whole > direct", "relay > reality:pieces > direct", "relay > reality:sni > direct",
-		"relay > cdn:whole > direct", "relay > cdn:decoy > direct", "relay > cdn:oob > direct", "relay > cdn:pieces > direct", "relay > cdn:sni > direct",
+		"relay > cdn:whole > direct", "relay > cdn:decoy > direct", "relay > cdn:oob > direct",
+		"relay > cdn:split > direct", "relay > cdn:disorder > direct", "relay > cdn:records > direct", "relay > cdn:pieces > direct", "relay > cdn:sni > direct",
 		"relay > quic > direct",
 	}
 	if strings.Join(ways, ", ") != strings.Join(want, ", ") {

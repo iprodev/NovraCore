@@ -17,8 +17,8 @@ func TestOn(t *testing.T) {
 	var given Given
 	if err := json.Unmarshal([]byte(`{"names":["all.example.test"],"clean":["203.0.113.1"],"by":{
 		"432-11":{"names":["mci.example.test"],"clean":["203.0.113.11"]},
-		"IR":{"names":["ir.example.test"],"clean":["203.0.113.98"],"ttl":9},
-		"DE":{"ttl":4}}}`), &given); err != nil {
+		"IR":{"names":["ir.example.test"],"clean":["203.0.113.98"],"ttl":9,"record":2},
+		"DE":{"ttl":4}},"split":1,"record":8}`), &given); err != nil {
 		t.Fatal(err)
 	}
 	if err := given.Validate(); err != nil {
@@ -26,6 +26,16 @@ func TestOn(t *testing.T) {
 	}
 	mci := []string{"432-11", "AS64500", "IR"}
 	first := Initial()
+	// numbers are s with what it leaves out of the two as it comes with Novra.
+	numbers := func(s Settings) Settings {
+		if s.Split == 0 {
+			s.Split = first.Split
+		}
+		if s.Record == 0 {
+			s.Record = first.Record
+		}
+		return s
+	}
 	for _, tc := range []struct {
 		name  string
 		user  Settings
@@ -33,21 +43,23 @@ func TestOn(t *testing.T) {
 		keys  []string
 		want  Now
 	}{
-		{"nothing set", Settings{}, Given{}, nil, Now{Settings{Names: first.Names, Forms: first.Forms}, Builtin, Builtin, Builtin}},
-		{"for all", Settings{}, given, nil, Now{Settings{Names: []string{"all.example.test"}, Clean: []string{"203.0.113.1"}, Forms: first.Forms}, Panel, Builtin, Builtin}},
+		{"nothing set", Settings{}, Given{}, nil, Now{numbers(Settings{Names: first.Names, Forms: first.Forms}), Builtin, Builtin, Builtin, Builtin, Builtin}},
+		{"for all", Settings{}, given, nil,
+			Now{Settings{Names: []string{"all.example.test"}, Clean: []string{"203.0.113.1"}, Split: 1, Record: 8, Forms: first.Forms}, Panel, Builtin, Panel, Panel, Builtin}},
 		{"for the mobile network, and what it leaves out for the country", Settings{}, given, mci,
-			Now{Settings{Names: []string{"mci.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.98", "203.0.113.1"}, TTL: 9, Forms: first.Forms}, Panel, Panel, Builtin}},
-		{"the user's before all", Settings{Names: []string{"mine.example.test"}, Forms: []string{Urgent}}, given, mci,
-			Now{Settings{Names: []string{"mine.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.98", "203.0.113.1"}, TTL: 9, Forms: []string{Urgent}}, User, Panel, User}},
+			Now{Settings{Names: []string{"mci.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.98", "203.0.113.1"}, TTL: 9, Split: 1, Record: 2, Forms: first.Forms}, Panel, Panel, Panel, Panel, Builtin}},
+		{"the user's before all", Settings{Names: []string{"mine.example.test"}, Split: 3, Forms: []string{Urgent}}, given, mci,
+			Now{Settings{Names: []string{"mine.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.98", "203.0.113.1"}, TTL: 9, Split: 3, Record: 2, Forms: []string{Urgent}}, User, Panel, User, Panel, User}},
 	} {
 		if got := On(tc.user, tc.given, tc.keys); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s:\n%+v, want\n%+v", tc.name, got, tc.want)
 		}
 	}
-	if len(first.Names) == 0 || !slices.Equal(first.Forms[:3], []string{Whole, Decoy, Urgent}) || len(first.Forms) != len(Forms) || first.TTL != 0 {
+	if len(first.Names) == 0 || !slices.Equal(first.Forms, Forms) || first.TTL != 0 || first.Split != 2 || first.Record != 5 {
 		t.Errorf("comes with Novra: %+v", first)
 	}
-	if !(Given{}).Empty() || given.Empty() || !reflect.DeepEqual(given.By["DE"], Settings{TTL: 4}) {
+	if !(Given{}).Empty() || given.Empty() || !reflect.DeepEqual(given.By["DE"], Settings{TTL: 4}) ||
+		(Given{Settings: Settings{Split: 1}}).Empty() || (Given{Settings: Settings{Record: 1}}).Empty() {
 		t.Error("what sets nothing")
 	}
 }
@@ -61,6 +73,11 @@ func TestValidate(t *testing.T) {
 		`{"names":["a.test","a.test"]}`:  "twice",
 		`{"ttl":65}`:                     "ttl",
 		`{"ttl":-1}`:                     "ttl",
+		`{"split":4,"record":64}`:        "",
+		`{"split":5}`:                    "split",
+		`{"split":-1}`:                   "split",
+		`{"record":65}`:                  "record",
+		`{"record":-1}`:                  "record",
 		`{"clean":["cdn.example.test"]}`: "clean",
 		`{"clean":["203.0.113.7:0"]}`:    "port",
 		`{"forms":["fake"]}`:             "forms",
@@ -88,7 +105,7 @@ func TestWhatANewerServerGives(t *testing.T) {
 	var o struct {
 		Hello *Option `json:"hello"`
 	}
-	dec := json.NewDecoder(strings.NewReader(`{"hello":{"as":"decoy","names":["a.example.test","*"],"clean":["203.0.113.7","somewhere"],"ttl":900,"forms":["fake","oob"],"more":true,
+	dec := json.NewDecoder(strings.NewReader(`{"hello":{"as":"decoy","names":["a.example.test","*"],"clean":["203.0.113.7","somewhere"],"ttl":900,"split":9,"record":-3,"forms":["fake","oob"],"more":true,
 		"by":{"IR":{"names":["b.example.test"],"forms":["fake"],"more":[1]},"planet":{"ttl":3}}}}`))
 	dec.DisallowUnknownFields() // as a way's options are read
 	if err := dec.Decode(&o); err != nil {
@@ -102,9 +119,9 @@ func TestWhatANewerServerGives(t *testing.T) {
 	if now := On(Settings{}, o.Hello.Given, []string{"IR"}); !slices.Equal(now.Forms, []string{"oob"}) || !slices.Equal(now.Names, []string{"b.example.test"}) {
 		t.Errorf("what holds: %+v", now)
 	}
-	for _, as := range []string{"", "whole", "fake"} {
-		if (Option{As: as}).Validate() == nil {
-			t.Errorf("a way as %q", as)
+	for _, as := range append([]string{"", "fake"}, Forms...) {
+		if err := (Option{As: as}).Validate(); (err == nil) != slices.Contains([]string{Decoy, Urgent, Split, Disorder, Records}, as) {
+			t.Errorf("a way as %q: %v", as, err)
 		}
 	}
 }

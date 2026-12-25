@@ -4,15 +4,20 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
@@ -36,7 +41,7 @@ func (m *helloMemory) OwnOrder(string) bool { return m.ordered }
 // cdnChains are the ways of a server through a CDN, one in each form, as it
 // gives them in another order than the forms', with a way of another kind among
 // them: 0 pieces, 1 whole, 2 quic, 3 an urgent byte, 4 a decoy, 5 encrypted,
-// 6 tiny pieces.
+// 6 tiny pieces, 7 split, 8 disorder, 9 records.
 func cdnChains(t *testing.T, given map[string]any) []config.Chain {
 	t.Helper()
 	cdn := func(o map[string]any) config.Chain {
@@ -58,6 +63,9 @@ func cdnChains(t *testing.T, given map[string]any) []config.Chain {
 		cdn(map[string]any{"hello": hello(config.FormDecoy)}),
 		cdn(map[string]any{"ech": map[string]string{"cdn.example.test": "AA=="}}),
 		cdn(map[string]any{"fragment": map[string]any{"name_only": true}}),
+		cdn(map[string]any{"hello": hello(config.FormSplit)}),
+		cdn(map[string]any{"hello": hello(config.FormDisorder)}),
+		cdn(map[string]any{"hello": hello(config.FormRecords)}),
 	}
 }
 
@@ -70,9 +78,9 @@ func withDecoys(t *testing.T, chains []int) []int {
 }
 
 // The ways through a CDN are tried in the order of their forms, whatever order
-// their server gives them in, each in the place such a way has; those behind a
-// decoy or with an urgent byte only once a way that showed its name was stopped
-// on the network, and none in a form that is not used.
+// their server gives them in, each in the place such a way has; those in which a
+// filter is not to read the name only once a way that showed it was stopped on the
+// network, and none in a form that is not used.
 func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 	const network = "mobile 432-11"
 	chains := cdnChains(t, nil)
@@ -86,13 +94,13 @@ func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 		}
 	}
 	is("on a network where nothing was stopped", network, 1, 2, 5, 0, 6)
-	if not := e.notUsed(network, chains); !not[3] || !not[4] || not[0] || not[1] || not[2] || not[5] {
+	if not := e.notUsed(network, chains); !maps.Equal(not, map[int]bool{3: true, 4: true, 7: true, 8: true, 9: true}) {
 		t.Errorf("not used there: %v", not)
 	}
 	if !e.helloStopped(network, chains[1], "") && !e.knownOn(network).Stops() {
 		t.Fatal("the network stopped none")
 	}
-	is("once one was stopped", network, 1, 4, 2, 3, 5, 0, 6)
+	is("once one was stopped", network, 1, 4, 2, 3, 7, 8, 9, 5, 0, 6)
 	is("on another network", "wifi elsewhere", 1, 2, 5, 0, 6)
 
 	// The one that connected last goes first, whatever its form.
@@ -106,7 +114,7 @@ func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 	// The user's order of the ways stands, and their own of the forms before it.
 	m.ordered = true
 	e.noteHellos("p", chains)
-	is("in the user's order of the ways", network, 0, 1, 2, 3, 4, 5, 6)
+	is("in the user's order of the ways", network, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
 	e.ApplyCDN(config.CDNSettings{Forms: []string{hellos.Urgent, hellos.Whole}})
 	is("in the user's order of the forms", network, 3, 2, 1)
 	e.ApplyCDN(config.CDNSettings{Forms: []string{hellos.Tiny}})
@@ -204,14 +212,21 @@ func TestTheFormsOfXHTTPThroughACDN(t *testing.T) {
 	}
 }
 
-// withoutOption is c without one of its session's options.
+// withoutOption is c without one of its session's options, and withOption with
+// another in its place.
 func withoutOption(t *testing.T, c config.Chain, name string) config.Chain {
+	return withOption(t, c, name, nil)
+}
+
+func withOption(t *testing.T, c config.Chain, name string, value any) config.Chain {
 	t.Helper()
 	var o map[string]any
 	if err := json.Unmarshal(c.Session.Options, &o); err != nil {
 		t.Fatal(err)
 	}
-	delete(o, name)
+	if o[name] = value; value == nil {
+		delete(o, name)
+	}
 	st := config.Stage{Type: c.Session.Type}
 	st.Options, _ = json.Marshal(o)
 	c.Session = &st
@@ -222,11 +237,11 @@ func withoutOption(t *testing.T, c config.Chain, name string) config.Chain {
 // alone, and what the user set before it.
 func TestWhatAServerGivesForANetwork(t *testing.T) {
 	chains := cdnChains(t, map[string]any{
-		"names": []string{"all.example.test"}, "clean": []string{"203.0.113.9"}, "ttl": 7,
+		"names": []string{"all.example.test"}, "clean": []string{"203.0.113.9"}, "ttl": 7, "split": 1,
 		"by": map[string]any{
 			"432-11":  map[string]any{"names": []string{"mci.example.test"}, "clean": []string{"203.0.113.11"}, "forms": []string{"decoy", "whole"}},
 			"AS64500": map[string]any{"names": []string{"isp.example.test"}},
-			"IR":      map[string]any{"names": []string{"ir.example.test"}, "ttl": 9},
+			"IR":      map[string]any{"names": []string{"ir.example.test"}, "ttl": 9, "record": 4},
 		},
 	})
 	m := &helloMemory{hintMemory: hintMemory{places: map[string]relay.Place{"wifi home": {Country: "IR", ASN: 64500}}}}
@@ -238,15 +253,16 @@ func TestWhatAServerGivesForANetwork(t *testing.T) {
 		return e.cdnWays(chains[4])()
 	}
 	for n, want := range map[string]transport.CDNWays{
-		"wifi elsewhere": {Names: []string{"all.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 7},
-		"wifi home":      {Names: []string{"isp.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 9},
+		"wifi elsewhere": {Names: []string{"all.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 7, Record: 5},
+		"wifi home":      {Names: []string{"isp.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 9, Record: 4},
 		// Never seen there by a server: its codes tell the country.
-		"mobile 432-11": {Names: []string{"mci.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.9"}, TTL: 9},
-		"mobile 432-35": {Names: []string{"ir.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 9},
-		"mobile 240-01": {Names: []string{"all.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 7},
+		"mobile 432-11": {Names: []string{"mci.example.test"}, Clean: []string{"203.0.113.11", "203.0.113.9"}, TTL: 9, Record: 4},
+		"mobile 432-35": {Names: []string{"ir.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 9, Record: 4},
+		"mobile 240-01": {Names: []string{"all.example.test"}, Clean: []string{"203.0.113.9"}, TTL: 7, Record: 5},
 	} {
 		got := on(n)
-		if got.Network != n || got.Known != e.knownOn(n) || !slices.Equal(got.Names, want.Names) || !slices.Equal(got.Clean, want.Clean) || got.TTL != want.TTL || len(got.Own) != 0 {
+		if got.Network != n || got.Known != e.knownOn(n) || !slices.Equal(got.Names, want.Names) || !slices.Equal(got.Clean, want.Clean) || got.TTL != want.TTL ||
+			got.Split != 1 || got.Record != want.Record || len(got.Own) != 0 {
 			t.Errorf("on %s: %+v, want %+v", n, got, want)
 		}
 	}
@@ -259,8 +275,8 @@ func TestWhatAServerGivesForANetwork(t *testing.T) {
 		t.Errorf("the forms given for a network that stops ways: %v", got)
 	}
 
-	e.ApplyCDN(config.CDNSettings{Addresses: []string{"203.0.113.77"}, Names: []string{"mine.example.test"}, TTL: 5})
-	if got := on("mobile 432-11"); !slices.Equal(got.Names, []string{"mine.example.test"}) || got.TTL != 5 || !slices.Equal(got.Own, []string{"203.0.113.77"}) || !slices.Equal(got.Clean, []string{"203.0.113.11", "203.0.113.9"}) {
+	e.ApplyCDN(config.CDNSettings{Addresses: []string{"203.0.113.77"}, Names: []string{"mine.example.test"}, TTL: 5, Split: 3, Record: 9})
+	if got := on("mobile 432-11"); !slices.Equal(got.Names, []string{"mine.example.test"}) || got.TTL != 5 || got.Split != 3 || got.Record != 9 || !slices.Equal(got.Own, []string{"203.0.113.77"}) || !slices.Equal(got.Clean, []string{"203.0.113.11", "203.0.113.9"}) {
 		t.Errorf("what the user set does not go first: %+v", got)
 	}
 	e.ApplyCDN(config.CDNSettings{})
@@ -279,6 +295,7 @@ func TestWhatAServerGivesForANetwork(t *testing.T) {
 func TestWhatSaysThatNamesAreStopped(t *testing.T) {
 	chains := cdnChains(t, nil)
 	reset, silent := error(io.ErrUnexpectedEOF), error(context.DeadlineExceeded)
+	page := fmt.Errorf("session cdn: TLS: %w", utls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"})
 	connected := map[string]int{phase.Connect: 20}
 	answered := map[string]int{phase.Connect: 20, phase.Answer: 40}
 	for _, tc := range []struct {
@@ -297,9 +314,13 @@ func TestWhatSaysThatNamesAreStopped(t *testing.T) {
 		{"no connection", 1, silent, nil, true, false, false},
 		{"refused", 1, errors.New("connection refused"), connected, true, false, false},
 		{"the account", 1, &noise.RefusedError{Reason: noise.Expired}, answered, true, false, false},
-		{"a decoy cut", 4, reset, connected, true, false, false},
-		{"an urgent byte cut", 3, reset, connected, true, false, false},
+		{"a decoy cut", 4, reset, connected, true, true, false},
+		{"an urgent byte cut", 3, reset, connected, true, true, false},
 		{"another kind", 2, reset, connected, true, false, false},
+		{"a page in its place", 1, page, answered, false, true, true},
+		{"a page in its place, as Go says it", 1, fmt.Errorf("session cdn: TLS: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}), answered, false, true, true},
+		{"a page in the place of an urgent byte", 3, page, answered, false, true, false},
+		{"a page where another kind is asked for", 2, page, answered, false, false, false},
 	} {
 		e := &Engine{log: quietLog()}
 		if may := e.helloFailed("n", chains[tc.chain], tc.err, tc.steps, tc.besides); may != tc.may || e.knownOn("n").Stops() != tc.stops {
@@ -457,19 +478,79 @@ func TestAWayThatStandsStill(t *testing.T) {
 			t.Errorf("%v after %v: %v", tc.at, tc.took, got)
 		}
 	}
+}
+
+// What a round knows of the ways through a CDN it tries: whether the network may
+// stop them by the names they show, whether one behind a decoy is under way, and
+// which forms came to nothing over which kind of session.
+func TestWhatARoundKnowsOfTheForms(t *testing.T) {
+	way := func(kind, server string, o map[string]any) config.Chain {
+		o["server"], o["host"], o["path"] = "cdn.example.test:443", "cdn.example.test", "/x"
+		c := novraChain(t, kind, o)
+		if server != "" {
+			c = withOption(t, c, "server_key", strings.Repeat(server, 32))
+		}
+		return c
+	}
+	as := func(form string) map[string]any { return map[string]any{"hello": map[string]any{"as": form}} }
+	whole := func() map[string]any { return map[string]any{"fragment": false} }
+	quic := novraChain(t, "quic", map[string]any{"server": "203.0.113.2:443"})
+
 	r := newRound()
-	ended := r.showing(1, phase.New())
-	if r.suspected() || r.decoyWithin(time.Hour) {
-		t.Error("suspected as it begins")
+	ended := r.begins(1, way("cdn", "", whole()), phase.New())
+	if r.suspected() || r.decoyWithin(time.Hour) || !r.didBegin(1) || r.didBegin(2) {
+		t.Error("suspected as it begins, or not seen to")
 	}
 	ended()
-	over := r.behindDecoy(2)
+	over := r.begins(2, way("cdn", "", as(config.FormDecoy)), phase.New())
 	if !r.decoyWithin(time.Hour) || r.decoyWithin(0) {
 		t.Error("a decoy under way is not seen")
 	}
 	over()
-	r.suspect()
-	if !r.suspected() || r.decoyWithin(time.Hour) {
-		t.Error("what was suspected is forgotten, or a decoy that ended is under way")
+	r.begins(3, quic, phase.New())()
+	r.stopped(quic)
+	r.stopped(way("cdn", "", as(config.FormDecoy)))
+	if r.suspected() || r.decoyWithin(time.Hour) {
+		t.Error("a decoy that ended is under way, or says what a name that is seen would")
+	}
+	for _, tc := range []struct {
+		what   string
+		c      config.Chain
+		beside bool
+	}{
+		{"the form over the other kind", way("xhttp", "", as(config.FormDecoy)), true},
+		{"the form over the same kind", way("cdn", "", as(config.FormDecoy)), false},
+		{"another form", way("xhttp", "", as(config.FormSplit)), false},
+		{"the form to another server", way("xhttp", "ab", as(config.FormDecoy)), false},
+	} {
+		if got := r.stoppedBeside(tc.c); got != tc.beside {
+			t.Errorf("%s: %v", tc.what, got)
+		}
+	}
+	r.stopped(way("xhttp", "", whole()))
+	if !r.suspected() || !r.stoppedBeside(way("cdn", "", whole())) {
+		t.Error("one that showed its name was stopped, and that is not known")
+	}
+	// In pieces, whether it says so or not.
+	r.stopped(way("cdn", "", map[string]any{}))
+	if !r.stoppedBeside(way("xhttp", "", map[string]any{"fragment": true})) {
+		t.Error("the form that a way has without saying so is another")
+	}
+
+	// One that stands still, as long as it does.
+	r = newRound()
+	steps := phase.New()
+	steps.Mark(phase.Connect)
+	ended = r.begins(1, way("cdn", "", as(config.FormSplit)), steps)
+	if r.stoppedBeside(way("xhttp", "", as(config.FormSplit))) {
+		t.Error("a form that is just tried is one that came to nothing")
+	}
+	time.Sleep(stillFor + 50*time.Millisecond)
+	if !r.stoppedBeside(way("xhttp", "", as(config.FormSplit))) || r.suspected() {
+		t.Error("one that stands still is not seen to, or says what a name that is seen would")
+	}
+	ended()
+	if r.stoppedBeside(way("xhttp", "", as(config.FormSplit))) {
+		t.Error("one that ended is known to stand still")
 	}
 }

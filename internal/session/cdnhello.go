@@ -27,14 +27,15 @@ import (
 // helloTLS is how a way makes TLS over TCP: with its ClientHello whole, in pieces,
 // or, through a CDN, so that a filter reads another name in it, or none (package
 // decoy). That is done where the connection is TCP's own, straight over the
-// network; where it cannot be the ClientHello goes as it is.
+// network, outside of any tunnel of this device's (sockmark); where it cannot be
+// the ClientHello goes as it is.
 type helloTLS struct {
 	way      string // the session's name, for what is said of it
 	below    transport.StreamDialer
 	host     string // the name asked for
 	tls      carrier.Options
 	fragment *tlsfrag.Fragment
-	hello    string // hellos.Decoy, hellos.Urgent, or neither
+	hello    string // one that hellos.Hides, or ""
 	ways     func() transport.CDNWays
 	logger   *slog.Logger
 }
@@ -45,16 +46,21 @@ func cdnWaysOf(env transport.Env) func() transport.CDNWays {
 		return env.CDN
 	}
 	first := hellos.Initial()
-	return func() transport.CDNWays { return transport.CDNWays{Names: first.Names, TTL: first.TTL} }
+	return func() transport.CDNWays {
+		return transport.CDNWays{Names: first.Names, TTL: first.TTL, Split: first.Split, Record: first.Record}
+	}
 }
 
-// helloForm reads the "hello" option of a way through a CDN.
-func helloForm(o *hellos.Option, fragment *tlsfrag.Fragment, ech bool) (string, error) {
+// helloForm reads the "hello" option of a way, cdn saying that it goes through a
+// CDN: straight to its server one can begin in two pieces alone.
+func helloForm(o *hellos.Option, fragment *tlsfrag.Fragment, cdn, ech bool) (string, error) {
 	switch {
 	case o == nil:
 		return "", nil
 	case o.Validate() != nil:
 		return "", fmt.Errorf("hello: %v", o.Validate())
+	case !cdn && !hellos.InTwo(o.As):
+		return "", fmt.Errorf("hello: %s is for a way through a CDN", o.As)
 	case fragment != nil || ech:
 		return "", errors.New("hello: the ClientHello goes whole, its name as it is (fragment, ech)")
 	}
@@ -64,13 +70,16 @@ func helloForm(o *hellos.Option, fragment *tlsfrag.Fragment, ech bool) (string, 
 // handshake makes TLS to at for the name, offering protocols, and returns the one
 // agreed on.
 func (s *helloTLS) handshake(ctx context.Context, at transport.Address, protocols []string) (conn net.Conn, agreed string, err error) {
-	switch s.hello {
-	case hellos.Decoy:
+	if s.hello == hellos.Decoy {
 		conn, agreed, err = s.behindDecoy(ctx, at, protocols)
-	case hellos.Urgent:
-		conn, agreed, err = s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) { return urgently(ctx, s.below, at) })
-	default:
-		conn, agreed, err = s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) { return inPieces(ctx, s.below, at, s.fragment) })
+	} else {
+		conn, agreed, err = s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) {
+			raw, err := s.below.DialStream(ctx, at)
+			if err != nil {
+				return nil, err
+			}
+			return begins(raw, s.hello, s.fragment, s.ways), nil
+		})
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -86,17 +95,31 @@ func (s *helloTLS) tlsOver(ctx context.Context, protocols []string, dial func(co
 	return s.tls.DialTLS(ctx, s.host, protocols, dial)
 }
 
-// inPieces is a connection to at, whose first message is cut as fragment
-// says, if it is given.
-func inPieces(ctx context.Context, below transport.StreamDialer, at transport.Address, fragment *tlsfrag.Fragment) (net.Conn, error) {
-	raw, err := below.DialStream(ctx, at)
-	if err != nil || fragment == nil {
-		return raw, err
+// begins is raw, just made, its first message, a ClientHello, to be sent in form,
+// which hellos.Hides but for a decoy, or cut as fragment says; with neither, and
+// in a form where raw is not TCP's own, as it is. ways has the numbers of those
+// in two pieces.
+func begins(raw net.Conn, form string, fragment *tlsfrag.Fragment, ways func() transport.CDNWays) net.Conn {
+	tcp, straight := raw.(*net.TCPConn)
+	if straight {
+		switch form {
+		case hellos.Urgent:
+			return decoy.Urgent(tcp)
+		case hellos.Split:
+			return decoy.Split(tcp, ways().Split)
+		case hellos.Disorder:
+			return decoy.Disorder(tcp)
+		case hellos.Records:
+			return decoy.Records(tcp, ways().Record)
+		}
 	}
-	if tcp, ok := raw.(*net.TCPConn); ok {
-		tcp.SetNoDelay(true)
+	if fragment == nil {
+		return raw
 	}
-	return tlsfrag.Client(raw, *fragment), nil
+	if straight {
+		tcp.SetNoDelay(true) // each piece its own segment
+	}
+	return tlsfrag.Client(raw, *fragment)
 }
 
 // eachName opens the session's own connection with once, which returns the name a
@@ -125,16 +148,6 @@ func shownOn(conn net.Conn) (name string, until time.Time) {
 		return c.name, time.Now().Add(2 * decoy.AnswersWithin)
 	}
 	return "", time.Time{}
-}
-
-// urgently is a connection to at whose ClientHello has an urgent byte in the
-// server's name.
-func urgently(ctx context.Context, below transport.StreamDialer, at transport.Address) (net.Conn, error) {
-	raw, err := below.DialStream(ctx, at)
-	if tcp, ok := raw.(*net.TCPConn); ok && err == nil {
-		return decoy.Urgent(tcp), nil
-	}
-	return raw, err
 }
 
 // shownConn is a connection on which a decoy showed name.
@@ -205,9 +218,11 @@ func anotherName(err error) bool {
 // nothing came in time.
 func stopped(err error) bool { return cut(err) || errors.Is(err, os.ErrDeadlineExceeded) }
 
-// cut reports whether err is of a connection that was cut.
+// cut reports whether err is of a connection that was cut, or on which someone
+// else answered, as a filter does that has a page of its own shown for a site it
+// stops.
 func cut(err error) bool {
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || carrier.NotTLS(err)
 }
 
 // behind makes TLS to the CDN at at behind a decoy that shows name, and notes
@@ -268,12 +283,14 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		return shownConn{made, name}, agreed, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, "", err // no connection was made, or it is not wanted any more
-	case conn.Arrived():
+	case !carrier.NotTLS(err) && conn.Arrived():
 		if ways.TTL == 0 {
 			ways.Known.Arrived(to)
 		}
 		return nil, "", errors.Join(errArrived, err)
 	case cut(err):
+		// A filter's own page acknowledges what was sent as the server would
+		// one that arrived.
 		ways.NameFailed(name)
 		return nil, "", err
 	}

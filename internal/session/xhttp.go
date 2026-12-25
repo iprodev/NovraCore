@@ -123,8 +123,8 @@ type xhttpOptions struct {
 	// First is what is sent before QUIC's first packet, with HTTP3, as for
 	// quic: udpway.FirstSTUN, as a call begins, or nothing if empty.
 	First string `json:"first,omitempty"`
-	// Hello, if given, has the ClientHello to a CDN go whole behind a decoy, or
-	// with an urgent byte in its name, as for cdn: not with HTTP3.
+	// Hello, if given, says how the ClientHello goes to a CDN, as for cdn, or, as
+	// for tls, to the server itself: not with HTTP3, nor Plain.
 	Hello *hellos.Option `json:"hello,omitempty"`
 	// ECH is the ECH configuration to ask a CDN for Host with, as for
 	// cdn, over HTTP/3 too.
@@ -189,10 +189,12 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 			return nil, bad("mode: %s needs HTTP/2, which goes over TLS; plain sends %s", XHTTPStreamUp, XHTTPPacketUp)
 		case opts.HTTP3:
 			return nil, bad("http3 goes over QUIC, which has TLS; plain has none")
+		case opts.Hello != nil:
+			return nil, bad("hello is for a TLS ClientHello, and plain has none")
 		}
 	}
-	if opts.Host == "" && (len(opts.Servers) > 0 || len(opts.ECH) > 0 || opts.Hello != nil) {
-		return nil, bad("servers, ech and hello are for a way through a CDN (host)")
+	if opts.Host == "" && (len(opts.Servers) > 0 || len(opts.ECH) > 0) {
+		return nil, bad("servers and ech are for a way through a CDN (host)")
 	}
 	if opts.First != "" && (!opts.HTTP3 || opts.First != udpway.FirstSTUN) {
 		return nil, bad("first: %q is not %s, before HTTP/3 (http3)", opts.First, udpway.FirstSTUN)
@@ -220,7 +222,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	form, err := helloForm(opts.Hello, fragment, ech != nil)
+	form, err := helloForm(opts.Hello, fragment, opts.Host != "", ech != nil)
 	if err != nil {
 		return nil, bad("%v", err)
 	}

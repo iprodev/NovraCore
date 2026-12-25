@@ -203,10 +203,16 @@ const (
 
 // FormDecoy and FormOOB are the forms of a session through a CDN whose
 // ClientHello goes whole behind another that shows another name, or with an
-// urgent byte in its name ("hello", hellos.Option).
+// urgent byte in its name ("hello", hellos.Option); FormSplit, FormDisorder and
+// FormRecords those of any over TLS whose ClientHello goes in two pieces: cut in
+// the stream of TCP after its first bytes, cut in the name and the second piece
+// ahead of the first, or in two records of TLS.
 const (
-	FormDecoy = hellos.Decoy
-	FormOOB   = hellos.Urgent
+	FormDecoy    = hellos.Decoy
+	FormOOB      = hellos.Urgent
+	FormSplit    = hellos.Split
+	FormDisorder = hellos.Disorder
+	FormRecords  = hellos.Records
 )
 
 // FormRelay is the form of a WebRTC session through TURN relays alone
@@ -217,9 +223,10 @@ const FormRelay = "relay"
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
 // TLS at all, FormH3 where it goes over HTTP/3, FormH3STUN where STUN goes ahead
-// of that, FormECH and FormH3ECH where its name goes encrypted, FormDecoy and
-// FormOOB where another name is seen, or none, FormRelay where it goes through
-// relays; "" where they say nothing.
+// of that, FormECH and FormH3ECH where its name goes encrypted, FormDecoy,
+// FormOOB, FormSplit, FormDisorder and FormRecords where a filter is not to read
+// its name ("hello"), FormRelay where it goes through relays; "" where they say
+// nothing.
 func (s Stage) Form() string {
 	var o struct {
 		Fragment json.RawMessage   `json:"fragment"`

@@ -15,6 +15,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/reality"
@@ -49,6 +50,8 @@ type realityOptions struct {
 	Fragment  json.RawMessage `json:"fragment"`
 	ServerKey string          `json:"server_key"`
 	UserKey   string          `json:"user_key"`
+	// Hello, if given, has the ClientHello go in two pieces, as for tls.
+	Hello *hellos.Option `json:"hello,omitempty"`
 }
 
 // Reality is the client side of the reality session.
@@ -59,6 +62,8 @@ type Reality struct {
 	name        string
 	fingerprint carrier.Fingerprint
 	fragment    *tlsfrag.Fragment
+	hello       string
+	ways        func() transport.CDNWays
 	keys        keys
 	serverKey   *ecdh.PublicKey
 	logger      *slog.Logger
@@ -92,12 +97,16 @@ func newReality(ctx context.Context, env transport.Env, below transport.Stage, r
 		return nil, fmt.Errorf("%w: session reality: the handshake has to be a browser's", transport.ErrBadOptions)
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName {
+	if below.Name() == carrier.DirectName && opts.Hello == nil {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session reality: fragment: %v", transport.ErrBadOptions, err)
+	}
+	form, err := helloForm(opts.Hello, fragment, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: session reality: %v", transport.ErrBadOptions, err)
 	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
@@ -117,6 +126,8 @@ func newReality(ctx context.Context, env transport.Env, below transport.Stage, r
 		name:        opts.Name,
 		fingerprint: fingerprint,
 		fragment:    fragment,
+		hello:       form,
+		ways:        cdnWaysOf(env),
 		keys:        ks,
 		serverKey:   serverKey,
 		logger:      logger.With("component", RealityName),
@@ -163,13 +174,6 @@ func (s *Reality) dial(ctx context.Context) (*leg, error) {
 // handshake makes the TLS handshake with the note in the hello, and checks
 // that the server's certificate is the one only the server can make.
 func (s *Reality) handshake(ctx context.Context, raw net.Conn) (net.Conn, error) {
-	stream := raw
-	if s.fragment != nil {
-		if tcp, ok := raw.(*net.TCPConn); ok {
-			tcp.SetNoDelay(true)
-		}
-		stream = tlsfrag.Client(raw, *s.fragment)
-	}
 	var authKey []byte
 	verify := func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 || authKey == nil {
@@ -185,7 +189,7 @@ func (s *Reality) handshake(ctx context.Context, raw net.Conn) (net.Conn, error)
 		return nil
 	}
 	cfg := &utls.Config{ServerName: s.name, InsecureSkipVerify: true, VerifyPeerCertificate: verify}
-	conn, err := carrier.BrowserConn(phase.Answering(ctx, stream), cfg, s.fingerprint, nil)
+	conn, err := carrier.BrowserConn(phase.Answering(ctx, begins(raw, s.hello, s.fragment, s.ways)), cfg, s.fingerprint, nil)
 	if err != nil {
 		return nil, err
 	}
