@@ -72,12 +72,17 @@ const (
 	// itsCopies is how many queries are out to it while it is not known to answer.
 	itsCopies = 16
 
-	// A UDP socket is asked over itsSocketQueries times, or for itsSocketLives, and
-	// itsSockets are used at once. One for each query, as to a resolver, would fill the
-	// table of a home's router, or what an operator allows one subscriber, within a minute.
+	// A UDP socket is asked over itsSocketQueries times, but for itsSocketLeast at least,
+	// and for itsSocketLives at most; and itsSockets are used at once. One for each query,
+	// as to a resolver, would fill the table of a home's router, or what an operator allows
+	// one subscriber, within a minute. One is left at once when itsSocketLost queries in a
+	// row were lost over it: there are networks that stop what goes from one port to
+	// another after so many packets.
 	itsSockets       = 3
 	itsSocketQueries = 64
+	itsSocketLeast   = 2 * time.Second
 	itsSocketLives   = 15 * time.Second
+	itsSocketLost    = 4
 
 	// itsStreams is how many TCP connections it is asked over at most; another is opened
 	// when each has itsStreamDepth queries under way.
@@ -255,6 +260,7 @@ type itself struct {
 type itsSocket struct {
 	conn net.Conn
 	used int
+	lost int // in a row
 	at   time.Time
 }
 
@@ -429,7 +435,8 @@ func (s *itself) socketLocked(a *asked, name string, now time.Time) {
 		return
 	}
 	s.socks = slices.DeleteFunc(s.socks, func(k *itsSocket) bool {
-		old := k.used >= itsSocketQueries || now.Sub(k.at) >= itsSocketLives
+		age := now.Sub(k.at)
+		old := k.used >= itsSocketQueries && age >= itsSocketLeast || age >= itsSocketLives || k.lost >= itsSocketLost
 		if old {
 			// Its last answers are still on their way.
 			time.AfterFunc(itsLate, func() { k.conn.Close() })
@@ -684,6 +691,9 @@ func (s *itself) took(resp []byte, over string) {
 	s.win.came(now, a.sent, held, sure)
 	switch {
 	case sure:
+		if a.sock != nil {
+			a.sock.lost = 0
+		}
 		s.passedLocked(a, now)
 	case trip < s.win.base.Duration && over == itselfUDP:
 		s.early = min(s.early+1, itsEarly) // the first was not lost, only late
@@ -972,6 +982,9 @@ func (s *itself) lookLocked(now time.Time) (due time.Time, give [][]byte) {
 				soonest(at)
 			default:
 				s.win.lost(a.sent)
+				if a.sock != nil {
+					a.sock.lost++
+				}
 				s.againLocked(a, now)
 			}
 		}

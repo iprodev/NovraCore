@@ -38,7 +38,9 @@ type between struct {
 	loss    atomic.Int64 // of a hundred
 	late    atomic.Int64 // of a hundred answers, that come half a tenth of a second later
 	apart   atomic.Bool  // a third of the sockets go another way, as much longer
+	most    atomic.Int64 // so many packets from one port, and no more go through; 0: any
 	again   atomic.Int64 // questions asked before
+	ports   atomic.Int64 // ports asked from
 	asked   atomic.Int64 // over UDP
 	stream  atomic.Int64 // connections over TCP
 	mu      sync.Mutex
@@ -75,7 +77,7 @@ func (b *between) lost() bool { return rand.Int64N(100) < b.loss.Load() }
 
 func (b *between) serveUDP() {
 	var mu sync.Mutex
-	out := map[netip.AddrPort]*net.UDPConn{}
+	out, had := map[netip.AddrPort]*net.UDPConn{}, map[netip.AddrPort]int64{}
 	defer func() {
 		mu.Lock()
 		for _, c := range out {
@@ -113,7 +115,10 @@ func (b *between) serveUDP() {
 			b.udp.WriteToUDPAddrPort(resp, from)
 			continue
 		}
-		if b.noUDP.Load() || b.lost() {
+		if had[from]++; had[from] == 1 {
+			b.ports.Add(1)
+		}
+		if most := b.most.Load(); b.noUDP.Load() || b.lost() || most > 0 && had[from] > most {
 			continue
 		}
 		mu.Lock()
@@ -628,6 +633,37 @@ func TestWhatIsLateIsNotTakenForLost(t *testing.T) {
 			t.Logf("%d queries, %d of them asked again", asked, again)
 			if asked < 1000 || again > asked*6/100 {
 				t.Errorf("%d of %d queries were asked again", again, asked)
+			}
+			if st := l.stats(); !st.Open {
+				t.Errorf("%+v", st)
+			}
+		})
+	}
+}
+
+// Not many ports are asked from, however much is asked; and where a network lets so many
+// packets through from one, another is taken soon.
+func TestThePortsItIsAskedFrom(t *testing.T) {
+	for _, most := range []int64{0, 40} {
+		t.Run(fmt.Sprint(most), func(t *testing.T) {
+			t.Parallel()
+			l := newItsLab(t, func(l *itsLab) { l.resolver.noUDP.Store(true) })
+			l.until("an answer", 3*time.Second, func() bool {
+				l.client.WriteTo([]byte("first"), nil)
+				time.Sleep(50 * time.Millisecond)
+				return l.stats().Open
+			})
+			time.Sleep(300 * time.Millisecond)
+			l.itself.most.Store(most)
+			ports, asked := l.itself.ports.Load(), l.itself.asked.Load()
+			got := l.talk(2*time.Millisecond, 5*time.Second)
+			ports, asked = l.itself.ports.Load()-ports, l.itself.asked.Load()-asked
+			t.Logf("%d queries from %d ports, and %d packets came back", asked, ports, got)
+			if most == 0 && ports > 12 {
+				t.Errorf("%d queries from %d ports", asked, ports)
+			}
+			if got < 1500 {
+				t.Errorf("%d packets came back", got)
 			}
 			if st := l.stats(); !st.Open {
 				t.Errorf("%+v", st)
