@@ -37,6 +37,9 @@ const (
 	// itselfLasts is for how long after its last query to the server itself a client is
 	// taken to ask it: longer than it waits between two when idle.
 	itselfLasts = 1500 * time.Millisecond
+	// itselfOrders is for how long after it its packets still go in order (packetQueue): what
+	// was under way is to come first, and there may be a windowful.
+	itselfOrders = 30 * time.Second
 
 	// maxStreams is the most TCP connections served at once; further ones
 	// are closed as they arrive.
@@ -681,10 +684,9 @@ func (c *sessionConn) touch(id ClientID, rec Record, itself bool) {
 	if itself {
 		q.itself = q.lastSeen
 	}
+	inOrder := !q.itself.IsZero() && q.lastSeen.Sub(q.itself) < itselfOrders
 	c.mu.Unlock()
-	if itself {
-		q.out.order(true)
-	}
+	q.out.order(inOrder)
 }
 
 // took notes that an answer to the client of q took so many of its packets.

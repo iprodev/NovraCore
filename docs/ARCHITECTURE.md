@@ -894,7 +894,8 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   the queue, half as large as the data's, so that they never put data out,
   and while both wait at the client every other query begins with data; an
   answer is filled with whatever waits and fits what is left of it, past
-  what does not. For a client that asks the server itself (core v0.88.0) the
+  what does not. For a client that asks the server itself (core v0.88.0), and for
+  half a minute after it last did, the
   segments wait by their numbers: one sent again goes before those after it, so
   that what a way that ends takes with it does not wait for all the rest; one that
   still waits stays as it is, since its header says when it was sent, by which KCP
