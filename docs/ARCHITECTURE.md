@@ -2735,9 +2735,9 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   that carried the upload well was left as one the network had stopped. The client
   now finds how quick each way is, by how much of what it was given the server has
   had, and in what time (`flow`), and has as much under way (64 KiB before that is
-  known) as goes in a second, or
-  in half a second more than its path takes where that is longer; a quarter of that
-  for one round trip every five seconds, for the time of the path alone to show.
+  known) as goes in a second, or in half a second more than its path takes where
+  that is longer; a quarter of that for one round trip every five seconds, for the
+  time of the path alone to show.
   While that is less than the 4 MiB, the streams wait their turn before the session
   as they do over DNS. Where it is more, on a quick line, nothing changes, nor does
   what the server sends.
@@ -2789,6 +2789,23 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   search for addresses of a CDN fills each with 128 KiB at the least. And a chain
   connects only once its own way answered: it shares a session with others to the
   same server, and what was asked through it could be answered over theirs.
+
+Measured with the real programs over a line made for it (90 KB a second up,
+8 Mbit/s down, 140 ms there and back; a message every half second beside an upload
+of 5 MB), three times or more over each of eight kinds of way: a CDN's WebSocket,
+XHTTP over HTTP/2 and HTTP/3, QUIC, WebRTC, REALITY, scrambled TCP, SSH.
+
+| | v0.84.0 | v0.85.0 |
+|---|---|---|
+| the upload | stood still after 9 to 66 s, not over after 237 s, over every kind | whole in 60 to 65 s: 86 to 93 % of the line, 87 over WebRTC, whose own bytes are a tenth |
+| messages answered within 3 s while it went on | almost none | all |
+| the way said to be stopped, lost or left | up to 12 times | never |
+| every connection stopped amid it: found | after 2.5 to 11 s, on average, by kind | after 2.2 to 2.7 s |
+| and the upload goes on | after 3 to 16 s, or never | after 2.8 to 4.3 s, 5.0 at the most |
+| 60 Mbit/s, 40 MB over one connection: up, down | 2.8 to 3.4 MB/s, by kind | as much, within 3 % (XHTTP up to 11 % more) |
+| one way of seven works, and is stopped; connected again after the loss | 17 to 19 s | 1 s |
+| TCP to the CDN stopped after 75 KB, WebRTC free: "connected" on WebRTC | after 11 s, each time | 7.2 s the first time, 1.8 s from then on |
+| nothing stopped: connected after | 0.6 to 1.6 s, by kind | the same |
 
 **Scrambled TCP** (implemented, core v0.79.0; experimental). The
 `scrambled` way (`internal/scramble`, `session.ScrambledName`) is there to
