@@ -51,9 +51,9 @@ def ip(link, p):
 plain = ip
 def ip(link, p):
     q = plain(link, p)
-    good = lambda q: q and len(q) > 40 and ((q[0] == 0x45 and q[9] == 6) or (q[0] >> 4 == 6 and q[6] == 6)) and 443 in struct.unpack(">HH", q[20:24] if q[0] >> 4 == 4 else q[40:44])
+    good = lambda q: q and len(q) >= 40 and ((q[0] == 0x45 and q[9] == 6) or (q[0] >> 4 == 6 and q[6] == 6)) and 443 in struct.unpack(">HH", q[20:24] if q[0] >> 4 == 4 else q[40:44])
     if good(q): return q
-    for off in range(0, min(len(p) - 40, 220)): # wherever it is
+    for off in range(0, min(len(p) - 39, 220)): # wherever it is
         if p[off] == 0x45 and good(p[off:]): return p[off:]
     return q
 
