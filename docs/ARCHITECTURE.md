@@ -1572,7 +1572,8 @@ for none), a date their access ends (none for never), and can be turned off.
   (`GET /api/reality`); with `watch` on and `spares` given, after three
   failures in a row the way moves to the first spare that fits, keeping
   the names it had, so that the links clients have go on.
-- **History.** The machine's figures (CPU, memory, load, the network in
+- **History.** The machine's figures (CPU, and beside it `steal`, what the
+  machine's host gave of its processors to others, memory, load, the network in
   bytes and packets, the disks' reads and writes, who is online) are kept
   every 2 seconds for half an hour, every minute for 2 days, and every 10
   minutes for 7 days; the last two are written to `history.json.gz` beside

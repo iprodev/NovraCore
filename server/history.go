@@ -24,8 +24,11 @@ import (
 // its averages, with the peaks in the Max fields.
 type HistoryPoint struct {
 	Time time.Time `json:"t"`
-	// CPU is how busy the processors were, in percent.
-	CPU float64 `json:"cpu"`
+	// CPU is how busy the processors were, in percent; Steal, how much of
+	// them the machine's host gave to others (SystemView), which points kept
+	// before 2026-12-25 have in CPU.
+	CPU   float64 `json:"cpu"`
+	Steal float64 `json:"steal"`
 	// Load is the load average of the last minute.
 	Load float64 `json:"load"`
 	// Memory and Swap are bytes used.
@@ -114,7 +117,7 @@ func (h *history) run(ctx context.Context, online func() int, path string) {
 // point reads the machine now.
 func (h *history) point(now time.Time, online int) HistoryPoint {
 	r := h.sampler.rates()
-	p := HistoryPoint{Time: now.UTC().Truncate(time.Second), CPU: float64(int(r.cpu*10)) / 10,
+	p := HistoryPoint{Time: now.UTC().Truncate(time.Second), CPU: tenths(r.cpu), Steal: tenths(r.steal),
 		Up: r.send, Down: r.recv, PacketsUp: r.pktOut, PacketsDown: r.pktIn,
 		DiskRead: r.diskRead, DiskWrite: r.diskWrite, Online: online}
 	p.Load = loadNow()[0]
@@ -149,11 +152,12 @@ func (h *history) add(p HistoryPoint) {
 // summary is points as one: their averages, and their peaks.
 func summary(ps []HistoryPoint) HistoryPoint {
 	s := HistoryPoint{Time: ps[0].Time}
-	var cpu, load float64
+	var cpu, steal, load float64
 	var mem, swap, up, down, pu, pd, dr, dw int64
 	var tcp, udp, online int
 	for _, p := range ps {
 		cpu += p.CPU
+		steal += p.Steal
 		load += p.Load
 		mem, swap, up, down = mem+p.Memory, swap+p.Swap, up+p.Up, down+p.Down
 		pu, pd, dr, dw = pu+p.PacketsUp, pd+p.PacketsDown, dr+p.DiskRead, dw+p.DiskWrite
@@ -163,7 +167,7 @@ func summary(ps []HistoryPoint) HistoryPoint {
 		s.DownMax = max(s.DownMax, p.Down, p.DownMax)
 	}
 	n := len(ps)
-	s.CPU = float64(int(cpu/float64(n)*10)) / 10
+	s.CPU, s.Steal = tenths(cpu/float64(n)), tenths(steal/float64(n))
 	s.Load = float64(int(load/float64(n)*100)) / 100
 	s.Memory, s.Swap, s.Up, s.Down = mem/int64(n), swap/int64(n), up/int64(n), down/int64(n)
 	s.PacketsUp, s.PacketsDown, s.DiskRead, s.DiskWrite = pu/int64(n), pd/int64(n), dr/int64(n), dw/int64(n)
