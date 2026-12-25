@@ -61,7 +61,9 @@ more of the server's ways is kept up and takes over within a second or two
 when the first stops; split, the session's bytes go over several
 connections together, which helps where each connection is slowed. A way
 that falls silent is given up within seconds, and what is opened while the
-next is being made waits for it instead of failing. Once connected, the
+next is being made waits for it instead of failing; one that is only slow, an
+upload filling the line, is kept, and leaves room for what else is asked. Once
+connected, the
 client tells its server how the server's ways did — which it tried, which
 connected and how soon, the mobile network it is on — so that whoever runs
 the server sees which ways work where; never the device's address, and it

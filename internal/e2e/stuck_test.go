@@ -454,6 +454,7 @@ func TestEveryConnectionStopsAmidAnUpload(t *testing.T) {
 		return b
 	}
 	t.Run("the line is good again", func(t *testing.T) {
+		t.Parallel()
 		b := begin(t)
 		time.Sleep(40 * time.Second)
 		if c, took := b.tries.longest(); took > tryMost {
@@ -473,6 +474,7 @@ func TestEveryConnectionStopsAmidAnUpload(t *testing.T) {
 	})
 	for _, after := range []time.Duration{2 * time.Second, 12 * time.Second, 30 * time.Second} {
 		t.Run(fmt.Sprintf("disconnected after %v", after), func(t *testing.T) {
+			t.Parallel()
 			b := begin(t)
 			time.Sleep(after)
 			state := b.eng.Status().StateName

@@ -410,6 +410,15 @@ unreachable, so that what tries QUIC goes on to TCP, but for the ports of
 what is asked of the local network itself (DHCP, SSDP, mDNS, NAT-PMP). Such
 addresses are kept between runs, the names never.
 
+Some VPNs answer for every name with an address they make up, in the blocks set
+aside for measuring networks (198.18.0.0/15 and 2001:2::/48, where nothing on the
+internet is), and applications keep those after that VPN is gone. From core
+v0.85.0 a connection to one goes to the site by the name the application asks it
+for, as the rules say of that name (it is looked for there whatever the rules
+need); one that says none is refused at once, and so are datagrams, so that the
+name is asked again. A rule of the user's that sends such addresses directly
+stands, and the tunnel's device keeps its own (198.18.110.0/30).
+
 What is reached directly does not wait for the tunnel: it works while the
 engine is connecting or reconnecting. A name reached directly is looked up by
 the system's resolver, as any direct connection is. Putting `private` in
@@ -1698,7 +1707,9 @@ Noise channel:
   bytes: the far end puts them in order and drops what it had. Acks say how
   much was read (the sender frees it) and how much came in order (the sender
   forgets it was under way). Each end keeps what it wrote until it is read,
-  up to 16 MiB, and each way has at most 4 MiB under way.
+  up to 16 MiB, and each way has at most 4 MiB under way; on the client, from
+  core v0.85.0 on, no more than about a second of its line (§9.3, "Uploads over a
+  slow line").
 - Each end pings each way (a token, answered with a pong that carries an
   ack): at once when it is added, after 10 s without a word, and when what
   it carries has not arrived after twice its round trip (at least 300 ms).
@@ -2702,6 +2713,73 @@ the first was pinged again, for up to half a minute; the server's end, which
 pings seldom, most of all. Seen after a line stood still, a connection having
 been made in the place of another. Now the bytes go on the best way that answers
 whenever the one they go on is passed over (`durable.relieve`).
+
+**Uploads over a slow line, and what else two logs showed** (implemented, core
+v0.85.0). They came from a fixed line in Iran that carries some 90 KB a second
+up, and whose network stops each connection over TCP to a CDN after 75 to 105 KB.
+What was wrong was shown by a test of v0.84.0 first, each time.
+
+- *Nothing waits for a close.* What closes a way says goodbye first, which over a
+  CDN's WebSocket, over SSH and over HTTP/2 to WARP waits for the write under way;
+  one that a stopped connection takes no more of never ends. So an attempt did not
+  end, nor its round, and in the last 98 s of a log nothing else was tried; and
+  after a loss the next chain waited for the lost one to be closed. Now a
+  connection has 200 ms for the goodbye of its kind (`soonClosed`), the session's
+  CLOSE 400 ms on a way that takes nothing (`way.bye`), and then the sockets under
+  it are closed (`wire.Meter.Cut`). A dial whose time is over is waited for 300 ms
+  more, and the engine closes chains beside what it does next (`Engine.shut`).
+- *About a second of the line under way* (`internal/session/pace.go`). What a way
+  was given and its far end has not had waits below the session, in the order it
+  was given: in the system's buffers, in the CDN's, on the line. Up to 4 MiB, it
+  was 45 s of such a line, with the pings and each new request behind it, and a way
+  that carried the upload well was left as one the network had stopped. The client
+  now finds how quick each way is, by how much of what it was given the server has
+  had, and in what time (`flow`), and has as much under way as goes in a second, or
+  in half a second more than its path takes where that is longer; a quarter of that
+  for one round trip every five seconds, for the time of the path alone to show.
+  While that is less than the 4 MiB, the streams wait their turn before the session
+  as they do over DNS. Where it is more, on a quick line, nothing changes, nor does
+  what the server sends.
+- *A POST is a quarter of a second of the line* (`postSize`), from 8 to 256 KiB.
+  The server has nothing of one before it has it whole, and the four of 256 KiB
+  under way at once took 11 s.
+- *Slow is not stopped.* In the logs none to four packets came on a stopped
+  connection in the 25 s after its last word, and over a hundred in five seconds
+  on one that carried the upload. So a way is silent only where its connection
+  carries nothing either: what the sockets say was taken and came
+  (`wire.Meter.Taken`; packets where they do not say) counts as a word where it is
+  more than 2000 bytes, and 4 KiB a second, since the last (`way.look`), and so
+  does the answer to a POST. What the server takes counts beside what comes where
+  what is asked through the tunnel has no answer (`outbound.moved`). And a new way
+  over which the server took 32 KiB of the upload that waited is one that carries
+  (`provesTaken`), though what is asked through it waits behind that.
+- *After every way was stopped.* What had gone on a way that was passed over while
+  no other answered goes again as soon as one does, on either end; the server sent
+  it again only once it gave that way up, after 70 s, and the session stood still
+  till then. A way that joins while none answers says that it comes in the place of
+  the one before, which has servers of before do the same. And the session goes on
+  over a way that was heard of since another fell silent (`lateSince`), not over
+  one that was the quicker until both were stopped.
+- *One that did well goes first again* (`internal/engine/well.go`). A chain lost
+  within five minutes went after all the others for half an hour, for a network
+  that lets each connect and stops it seconds later; so did the only one that
+  worked, having carried 4 MB, and its turn came 27 s after the loss. Now one that
+  carried a megabyte as the one in use, or lasted 30 s, is the first tried after it
+  was lost, unless another did better within the half hour, lasting longer. It has
+  another turn after the others in the same round, as the network may be back only
+  then; and that it did well is forgotten once another connects where it does not.
+  One that stopped sooner goes last, as before.
+- *More is asked where a way stops soon* (`internal/engine/short.go`). One that
+  network stopped after 75 KB had brought the 64 KiB it was filled with: it was
+  taken for one that carries, "connected" was said, and 0.8 s later it was dead.
+  Where a way is stopped within 20 s having brought from 64 to 256 KiB, the ways
+  made on that network after it are filled with twice or four times as much, for a
+  day or until one brought 256 KiB (`noise.FillMore`: a server of before fills with
+  64 KiB as it did); its kind rests at once, and those like it, every way over TCP
+  to a CDN among them, are tried after the others, over other servers too. The
+  search for addresses of a CDN fills each with 128 KiB at the least. And a chain
+  connects only once its own way answered: it shares a session with others to the
+  same server, and what was asked through it could be answered over theirs.
 
 **Scrambled TCP** (implemented, core v0.79.0; experimental). The
 `scrambled` way (`internal/scramble`, `session.ScrambledName`) is there to
