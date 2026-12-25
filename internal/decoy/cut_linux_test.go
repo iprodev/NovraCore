@@ -7,15 +7,20 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
 // tap keeps the first thing written to a connection: the ClientHello, as it is
@@ -50,7 +55,7 @@ func message(b []byte) (msg []byte, records int) {
 
 // What a filter on the way sees of a ClientHello in two pieces: with a split,
 // two bytes alone in the first packet; with two records, one of them in each of
-// two packets; and in disorder the second piece first, the name whole in no
+// two packets; and in disorder the message's beginning last, the name whole in no
 // packet. The server has the message that was meant each time, over IPv4 and
 // IPv6, and it takes no longer, but for the disorder's round trip.
 func TestAClientHelloInTwoPieces(t *testing.T) {
@@ -113,22 +118,27 @@ func TestAClientHelloInTwoPieces(t *testing.T) {
 				}
 			}},
 			{"disorder", func(c *net.TCPConn) net.Conn { return decoy.Disorder(c) }, 2, func(t *testing.T, hello []byte, seen []packet, at []int) {
-				// What is behind the cut, and then what is before it: that may
-				// be more than one packet.
-				if at[0] == 0 || !slices.Contains(at, 0) || slices.IndexFunc(at, func(o int) bool { return o < at[0] }) != slices.Index(at, 0) {
-					t.Errorf("the pieces came to the filter in this order: %v", at)
+				// What the message begins with, one packet, comes last, the
+				// second piece ahead of it.
+				_, cut, _ := tlsfrag.NameAt(hello[5:])
+				if slices.Index(at, 0) != len(at)-1 || !slices.Contains(at, 5+cut) {
+					t.Errorf("cut at %d, it came to the filter in this order: %v", 5+cut, at)
 				}
 				for i, p := range seen {
 					if bytes.Contains(p.payload, []byte(name)) {
 						t.Errorf("packet %d has the whole name", i)
 					}
 				}
-				if !bytes.Contains(hello[:at[0]], []byte(name[:4])) || bytes.Contains(hello[:at[0]], []byte(name)) {
-					t.Error("it was not cut inside the name")
-				}
 			}},
 		} {
-			for _, fp := range []carrier.Fingerprint{carrier.FingerprintChrome, carrier.FingerprintSafari} {
+			// Chrome's has its parts in another order each time, and the name in
+			// its first packet or behind it: either is looked at.
+			var near, behind bool
+			for i := 0; i < 2 || i < 40 && form.name == "disorder" && !(near && behind); i++ {
+				fp := carrier.FingerprintChrome
+				if i == 1 {
+					fp = carrier.FingerprintSafari
+				}
 				what := network + ", " + form.name + ", " + string(fp)
 				var mu sync.Mutex
 				var seen, came []packet
@@ -141,7 +151,17 @@ func TestAClientHelloInTwoPieces(t *testing.T) {
 				}
 				r.watch(func(p packet) bool { up(p, &seen); return true }, func(p packet) { up(p, &came) })
 				var raw net.Conn
-				r.near.in(t, func() { raw, err = net.Dial(network, net.JoinHostPort(far, "443")) })
+				// How it is sent again is for the system to say, and this is what
+				// most have, phones too.
+				r.near.in(t, func() {
+					d := net.Dialer{Control: func(_, _ string, c syscall.RawConn) (err error) {
+						cerr := c.Control(func(fd uintptr) {
+							err = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, "cubic")
+						})
+						return errors.Join(cerr, err)
+					}}
+					raw, err = d.Dial(network, net.JoinHostPort(far, "443"))
+				})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -201,6 +221,9 @@ func TestAClientHelloInTwoPieces(t *testing.T) {
 				}
 				if d, ok := c.(*decoy.Conn); ok && d.AsItIs() != nil {
 					t.Errorf("%s: it went as it is: %v", what, d.AsItIs())
+				}
+				if _, cut, _ := tlsfrag.NameAt(meant.hello[5:]); fp == carrier.FingerprintChrome {
+					near, behind = near || cut < 1200, behind || cut > 1500
 				}
 				t.Logf("%s: the handshake took %v; the filter saw pieces of %v", what, took.Round(time.Millisecond), func() (out []int) {
 					for _, p := range hello {
