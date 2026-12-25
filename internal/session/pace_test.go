@@ -3,9 +3,12 @@
 package session
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
+	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -417,5 +420,68 @@ func TestAPostIsAsLargeAsTheLineIsQuick(t *testing.T) {
 		if n := c.postSize(); float64(n) < 0.9*float64(tc.want) || float64(n) > 1.1*float64(tc.want) {
 			t.Errorf("on a line of %d bytes a second: %d bytes, not about %d", tc.rate, n, tc.want)
 		}
+	}
+}
+
+// roundTrip is what a request gets, as a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Four POSTs are under way at a time, whatever waits going together in the next;
+// but what fills one goes at once beside them where all go over one connection,
+// so that an upload does not wait behind small ones.
+func TestAPostThatIsFullDoesNotWait(t *testing.T) {
+	for _, one := range []bool{true, false} {
+		sizes := make(chan int, 64)
+		answer := make(chan struct{})
+		s := &XHTTP{}
+		s.logger = slog.New(slog.DiscardHandler)
+		c := &xhttpClient{s: s, conn: newXHTTPConn(nil, nil), base: "http://server.test/way"}
+		c.rt = &xhttpRequests{h2: one, close: func() {}, RoundTripper: roundTrip(func(r *http.Request) (*http.Response, error) {
+			n, _ := io.Copy(io.Discard, r.Body)
+			sizes <- int(n)
+			select {
+			case <-answer:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		go c.packetsUp()
+		under := func() (n []int) {
+			for {
+				select {
+				case s := <-sizes:
+					n = append(n, s)
+				case <-time.After(100 * time.Millisecond):
+					return n
+				}
+			}
+		}
+		for range xhttpPosts {
+			c.conn.Write(make([]byte, 100))
+			if n := under(); !slices.Equal(n, []int{100}) {
+				t.Fatalf("over one connection %v: a small one goes as %v", one, n)
+			}
+		}
+		c.conn.Write(make([]byte, 100))
+		if n := under(); len(n) > 0 {
+			t.Errorf("over one connection %v: beside four small ones another small one goes: %v", one, n)
+		}
+		c.conn.Write(make([]byte, 40*xhttpFirstPost))
+		n := under()
+		switch full := slices.Repeat([]int{xhttpFirstPost}, xhttpPostsFull-xhttpPosts); {
+		case one && !slices.Equal(n, full):
+			t.Errorf("beside four small ones full ones go as %v", n)
+		case !one && len(n) > 0:
+			t.Errorf("over connections of their own, beside four others go %v", n)
+		}
+		close(answer)
+		if n := under(); len(n) == 0 {
+			t.Errorf("over one connection %v: once they are answered nothing more goes", one)
+		}
+		c.close()
 	}
 }

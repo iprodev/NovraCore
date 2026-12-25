@@ -2734,7 +2734,8 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   was 45 s of such a line, with the pings and each new request behind it, and a way
   that carried the upload well was left as one the network had stopped. The client
   now finds how quick each way is, by how much of what it was given the server has
-  had, and in what time (`flow`), and has as much under way as goes in a second, or
+  had, and in what time (`flow`), and has as much under way (64 KiB before that is
+  known) as goes in a second, or
   in half a second more than its path takes where that is longer; a quarter of that
   for one round trip every five seconds, for the time of the path alone to show.
   While that is less than the 4 MiB, the streams wait their turn before the session
@@ -2742,7 +2743,9 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   what the server sends.
 - *A POST is a quarter of a second of the line* (`postSize`), from 8 to 256 KiB.
   The server has nothing of one before it has it whole, and the four of 256 KiB
-  under way at once took 11 s.
+  under way at once took 11 s. Beside four, one that is full goes at once, up to
+  sixteen, where all go over one connection: an upload does not wait behind the
+  small ones of a moment before.
 - *Slow is not stopped.* In the logs none to four packets came on a stopped
   connection in the 25 s after its last word, and over a hundred in five seconds
   on one that carried the upload. So a way is silent only where its connection
