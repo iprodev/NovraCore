@@ -1357,8 +1357,12 @@ bytes:
   the first piece with a TTL of one, and the second as usual: the first is lost at
   the first router, the server says that it has what comes after, and the system
   sends the first again, so that a filter farther on sees the second ahead of it,
-  and the name in neither. It takes about a round trip more, and no root; the
-  socket goes outside the tunnel, or the piece would be lost inside it. `records`
+  and the name in neither. Where the name is behind the first packet, as in about
+  half of Chrome's messages, Linux and Android lose that packet alone, and the rest
+  of the first piece goes as usual: what is lost they send again a packet for each
+  answer, and a second one would take another round trip. It takes about one and a
+  half more, and no root; the socket goes outside the tunnel, or the piece would be
+  lost inside it. `records`
   sends the message in two records of TLS, five bytes of it in the first unless
   told otherwise, and never cut in the name: a filter that puts the stream together
   and reads the first record alone does not come to the name. (`pieces` and `sni`
