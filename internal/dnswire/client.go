@@ -66,6 +66,9 @@ type ClientConn struct {
 	id    ClientID
 	shape shape
 	mtu   int
+	// zones are the tunnel's, and then those of others' that the link asks the server
+	// itself under (transport.Renamer): a query carries as much as fits under each.
+	zones []Zone
 
 	out  *packetQueue
 	in   chan []byte
@@ -113,7 +116,24 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		cfg.Record = RecordTXT
 	}
 	names := shapeFor(cfg.Stealth)
-	mtu := upstreamMTU(cfg.Profile, names, cfg.Zone)
+	zones := []Zone{cfg.Zone}
+	if rn, ok := link.(transport.Renamer); ok {
+		for _, o := range OtherZones(rn.OtherNames(), cfg.Zone) {
+			// One so long that the tunnel's packets have no room under it is left.
+			if upstreamMTU(cfg.Profile, names, append(zones[:len(zones):len(zones)], o)) >= minUpstreamPacket {
+				zones = append(zones, o)
+			}
+		}
+		rn.RenameWith(func(query []byte, name string) ([]byte, error) {
+			for _, o := range zones[1:] {
+				if o.name == name {
+					return Rename(query, cfg.Zone, o)
+				}
+			}
+			return nil, fmt.Errorf("dnswire: no query goes under %s", name)
+		})
+	}
+	mtu := upstreamMTU(cfg.Profile, names, zones)
 	if mtu < minUpstreamPacket {
 		return nil, fmt.Errorf("dnswire: zone %s leaves room for packets of only %d bytes, less than the %d needed",
 			cfg.Zone, mtu, minUpstreamPacket)
@@ -124,6 +144,7 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		id:           NewClientID(),
 		shape:        names,
 		mtu:          mtu,
+		zones:        zones,
 		out:          newPacketQueue(queueSize),
 		in:           make(chan []byte, queueSize),
 		poll:         make(chan struct{}, pollBurst),
@@ -133,7 +154,7 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 	}
 	if rc, ok := link.(transport.RecordChooser); ok {
 		valid := func(resp []byte) bool {
-			_, _, _, err := parseAnswer(resp, cfg.Zone)
+			_, _, _, _, err := c.parse(resp)
 			return err == nil
 		}
 		if cfg.Auto {
@@ -155,7 +176,7 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 	}
 	if ct, ok := link.(transport.CarryTeller); ok {
 		ct.TellCarried(func(resp []byte) bool {
-			payload, _, _, err := parseAnswer(resp, cfg.Zone)
+			payload, _, _, _, err := c.parse(resp)
 			if err != nil {
 				return false
 			}
@@ -261,7 +282,7 @@ func (c *ClientConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *ClientConn) sendLoop() {
 	defer c.wg.Done()
 
-	capacity := c.shape.capacity(c.cfg.Zone)
+	capacity := c.shape.capacityIn(c.zones)
 	pollDelay := initPollDelay
 	timer := time.NewTimer(pollDelay)
 	defer timer.Stop()
@@ -474,7 +495,7 @@ func (c *ClientConn) recvLoop() {
 			continue
 		}
 
-		payload, rec, room, err := parseAnswer(buf[:n], c.cfg.Zone)
+		payload, question, rec, room, err := c.parse(buf[:n])
 		if err != nil {
 			continue
 		}
@@ -488,10 +509,6 @@ func (c *ClientConn) recvLoop() {
 			// seconds where the resolvers' budgets pace them. What comes
 			// later rides on a query the server holds, or the next poll.
 			c.dropOwedPolls()
-			continue
-		}
-		question, err := questionName(buf[:n])
-		if err != nil {
 			continue
 		}
 		if packets = taken.fresh(question, packets); len(packets) == 0 {
@@ -521,6 +538,17 @@ func (c *ClientConn) recvLoop() {
 	}
 }
 
+// parse is parseAnswer for an answer under any of the link's zones, with what its question
+// asked about before the zone (questionData).
+func (c *ClientConn) parse(resp []byte) (payload []byte, question string, rec Record, room int, err error) {
+	question, z, err := questionData(resp, c.zones)
+	if err != nil {
+		return nil, "", 0, 0, err
+	}
+	payload, rec, room, err = parseAnswer(resp, z)
+	return payload, question, rec, room, err
+}
+
 // recentAnswers is how many answered queries are remembered, to tell the
 // answer to a twin query from its pair's.
 const recentAnswers = 128
@@ -546,8 +574,8 @@ func newRecent() *recent {
 
 // fresh returns those of packets, the answer to the query named question,
 // not taken with an earlier answer to it, and remembers them taken.
-func (r *recent) fresh(question []byte, packets [][]byte) [][]byte {
-	q := maphash.Bytes(r.seed, question)
+func (r *recent) fresh(question string, packets [][]byte) [][]byte {
+	q := maphash.String(r.seed, question)
 	had, known := r.taken[q]
 	if !known {
 		if r.held == recentAnswers {

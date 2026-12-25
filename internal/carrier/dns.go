@@ -17,6 +17,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -69,11 +70,48 @@ type dnsOptions struct {
 	// service: "auto" (the default) while queries are lost, and while a
 	// connection begins; "off"; or "always".
 	Twins string `json:"twins"`
+	// Itself, if given, is the tunnel's server, asked itself beside the
+	// resolvers (itself.go).
+	Itself *itselfOptions `json:"itself"`
 	// Fragment, Pins, CA and ECH are read by TLSOptions.
 	Fragment json.RawMessage   `json:"fragment"`
 	Pins     []string          `json:"pins"`
 	CA       string            `json:"ca"`
 	ECH      map[string]string `json:"ech"`
+}
+
+// itselfOptions is where the tunnel's server is asked itself, and what came of it on this
+// network before.
+type itselfOptions struct {
+	Addr  string   `json:"addr"`
+	Names []string `json:"names"`
+	// Over is over what it answered: "udp" or "tcp".
+	Over string `json:"over,omitempty"`
+	// Until, in Unix seconds, is until when it is not asked, having answered none of the
+	// last Fails times.
+	Until int64 `json:"until,omitempty"`
+	Fails int   `json:"fails,omitempty"`
+}
+
+func (o itselfOptions) config() (ItselfConfig, error) {
+	addr, err := netip.ParseAddrPort(o.Addr)
+	if err != nil {
+		return ItselfConfig{}, err
+	}
+	if len(o.Names) == 0 {
+		return ItselfConfig{}, errors.New("no names to ask it under")
+	}
+	if err := CheckItselfNames(o.Names); err != nil {
+		return ItselfConfig{}, err
+	}
+	if o.Over != "" && o.Over != itselfUDP && o.Over != itselfTCP {
+		return ItselfConfig{}, fmt.Errorf("%q is not udp or tcp", o.Over)
+	}
+	cfg := ItselfConfig{Addr: addr, Names: o.Names, Over: o.Over, Fails: max(o.Fails, 0)}
+	if o.Until > 0 {
+		cfg.Until = time.Unix(o.Until, 0)
+	}
+	return cfg, nil
 }
 
 // TLSOptions reads what a DNS carrier's options say of the connections
@@ -150,6 +188,10 @@ type DNS struct {
 	// services are the services of every link it opens: their budgets
 	// and bans are the carrier's, not one link's.
 	services *serviceSet
+	// its is what came of asking the tunnel's server itself, by the last link that did;
+	// itsTold is told of each change of it.
+	its     ItselfStats
+	itsTold func(ItselfStats)
 	// system, if set, returns the resolvers of the network the device is
 	// on: one service (ServiceOf).
 	system func() []string
@@ -214,6 +256,11 @@ func newDNS(_ context.Context, env transport.Env, _ transport.Stage, raw json.Ra
 		}
 		d.cfg.bans[service] = n
 	}
+	if opts.Itself != nil {
+		if d.cfg.itself, err = opts.Itself.config(); err != nil {
+			return nil, fmt.Errorf("%w: itself: %v", transport.ErrBadOptions, err)
+		}
+	}
 	d.system = env.System
 	if env.Logger != nil {
 		d.cfg.log = env.Logger.With("component", "carrier")
@@ -277,6 +324,7 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 		maps.Copy(records, learnedOf(p.Stats()))
 	}
 	cfg.records = records
+	cfg.itsChanged = d.itsChanged
 	p := newPool(d.resolvers, cfg)
 	p.setOff(d.off)
 	if d.pools == nil {
@@ -294,6 +342,46 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 		d.mu.Unlock()
 	}
 	return p, nil
+}
+
+// itsChanged takes what came of asking the server itself: the links opened later begin
+// from it.
+func (d *DNS) itsChanged(st ItselfStats) {
+	d.mu.Lock()
+	d.its = st
+	if st.Open {
+		d.cfg.itself.Over = st.Over
+	}
+	d.cfg.itself.Until, d.cfg.itself.Fails = st.Again, st.Fails
+	told := d.itsTold
+	d.mu.Unlock()
+	if told != nil {
+		told(st)
+	}
+}
+
+// TellItself has told told of what comes of asking the tunnel's server itself, each time it
+// begins to answer, or no longer does.
+func (d *DNS) TellItself(told func(ItselfStats)) {
+	d.mu.Lock()
+	d.itsTold = told
+	d.mu.Unlock()
+}
+
+// Itself returns what came of asking the tunnel's server itself; ok is false where it is not
+// asked so.
+func (d *DNS) Itself() (st ItselfStats, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st = d.its
+	for p := range d.pools {
+		if p.its != nil {
+			if now := p.its.now(); now.Asked {
+				st = now
+			}
+		}
+	}
+	return st, d.cfg.itself.Addr.IsValid()
 }
 
 // Add takes more resolvers, in any form ParseResolver reads, into the

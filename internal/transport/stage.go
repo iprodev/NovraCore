@@ -123,6 +123,16 @@ type Prober interface {
 	SetProber(probe func(rec uint16) ([]byte, error))
 }
 
+// Renamer is a link of DNS queries that asks the tunnel's server itself too, and there
+// under names of others' in the place of the tunnel's zone (OtherNames; none where it
+// does not). The wire above makes its queries of a size that fits every one of them,
+// gives how one is written under another name, and reads the answers to such as those
+// to its own.
+type Renamer interface {
+	OtherNames() []string
+	RenameWith(rename func(query []byte, name string) ([]byte, error))
+}
+
 // PacketSizer reports the largest packet a link can carry.
 type PacketSizer interface {
 	MaxPacketSize() int

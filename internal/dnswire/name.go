@@ -3,10 +3,12 @@
 package dnswire
 
 import (
+	"bytes"
 	"encoding/base32"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -17,6 +19,10 @@ const (
 	maxNameLen = 253
 	// maxLabelLen is the longest DNS label.
 	maxLabelLen = 63
+	// maxWireName is the longest name in a message, its lengths and its end counted,
+	// and headerLen what a message has before its question.
+	maxWireName = 255
+	headerLen   = 12
 	// minUpstreamPayload is the smallest per-query capacity worth running
 	// a tunnel over; zones that leave less are rejected.
 	minUpstreamPayload = 50
@@ -113,6 +119,15 @@ func (s shape) nameLen(n int, z Zone) int {
 	return chars + labels + len(z.name) // one dot after each data label
 }
 
+// capacityIn is the largest payload that one query name carries under any of zones.
+func (s shape) capacityIn(zones []Zone) int {
+	n := s.capacity(zones[0])
+	for _, z := range zones[1:] {
+		n = min(n, s.capacity(z))
+	}
+	return n
+}
+
 // capacity is the largest payload, in bytes, that one query name under z
 // carries in this shape.
 func (s shape) capacity(z Zone) int {
@@ -163,6 +178,73 @@ func splitName(name string, z Zone) (prefix string, inZone bool) {
 		return "", false // e.g. "xt.example.com" is not inside "t.example.com"
 	}
 	return name[:len(name)-len(z.name)-1], true
+}
+
+// splitIn is splitName for the zone among zones that name is in: the longest, where one
+// is inside another.
+func splitIn(name string, zones []Zone) (prefix string, z Zone, ok bool) {
+	for _, o := range zones {
+		if p, in := splitName(name, o); in && (!ok || len(o.name) > len(z.name)) {
+			prefix, z, ok = p, o, true
+		}
+	}
+	return prefix, z, ok
+}
+
+// OtherZones are names of others' as zones a query can go under, without those that are
+// none, or that z is.
+func OtherZones(names []string, z Zone) []Zone {
+	var out []Zone
+	for _, n := range names {
+		if o, err := ParseZone(n); err == nil && o != z && !slices.Contains(out, o) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// Rename is query, one for a name in z, for the same name under another zone: the
+// labels that carry data are the same, by which the server knows the two for one.
+func Rename(query []byte, z, to Zone) ([]byte, error) {
+	// The question is the first thing after the header, and its name is never
+	// compressed: labels, each with its length, to one of length 0.
+	end := headerLen
+	for {
+		if end >= len(query) {
+			return nil, ErrMalformed
+		}
+		n := int(query[end])
+		if n > maxLabelLen {
+			return nil, ErrMalformed
+		}
+		end += 1 + n
+		if n == 0 {
+			break
+		}
+	}
+	own := z.wire()
+	at := end - len(own)
+	if at < headerLen || !bytes.EqualFold(query[at:end], own) {
+		return nil, fmt.Errorf("dnswire: the query is not for a name in %s", z)
+	}
+	other := to.wire()
+	if at-headerLen+len(other) > maxWireName {
+		return nil, errNameTooLong
+	}
+	out := make([]byte, 0, len(query)-len(own)+len(other))
+	out = append(out, query[:at]...)
+	out = append(out, other...)
+	return append(out, query[end:]...), nil
+}
+
+// wire is the zone's name as a message has it, the root's empty label with it.
+func (z Zone) wire() []byte {
+	b := make([]byte, 0, len(z.name)+2)
+	for label := range strings.SplitSeq(z.name, ".") {
+		b = append(b, byte(len(label)))
+		b = append(b, label...)
+	}
+	return append(b, 0)
 }
 
 // decodePrefix decodes the data labels of a query name.

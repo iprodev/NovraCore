@@ -519,13 +519,13 @@ func (s *service) missed(sent, now time.Time, leaves []time.Duration) (again boo
 }
 
 // mayBan reports whether the service has been silent long enough to be
-// banned, if the others answer: answered nothing for silence, and at least
-// banAfter queries in a row left unanswered. It returns when its silence
-// began.
+// banned, if the others answer: it answered before, nothing for silence, and at
+// least banAfter queries in a row were left unanswered. It returns when its
+// silence began.
 func (s *service) mayBan(now time.Time, silence time.Duration) (from time.Time, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.bannedUntil.IsZero() || s.unanswered < banAfter {
+	if !s.bannedUntil.IsZero() || s.unanswered < banAfter || s.lastAnswer.IsZero() {
 		return time.Time{}, false
 	}
 	since := s.silentFrom

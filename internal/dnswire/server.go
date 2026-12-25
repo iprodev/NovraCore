@@ -53,6 +53,10 @@ const (
 type ServerConfig struct {
 	Zone    Zone
 	Profile Profile
+	// Others, if set, says under which names of others' the server is asked itself
+	// now, without a resolver between: a tunnel query under one is taken as one in Zone
+	// is, and any other is refused as every query is that is not in Zone.
+	Others func() []Zone
 	// ResponseDelay bounds how long a query waits for data. Zero means
 	// one second.
 	ResponseDelay time.Duration
@@ -320,8 +324,11 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 	}
 	prefix, inZone := splitName(q.question.Name.String(), s.cfg.Zone)
 	if !inZone {
-		answer(dnsmessage.RCodeRefused, false)
-		return
+		// Under a name of others' only the tunnel's own queries are answered.
+		if prefix = s.underOther(q); prefix == "" {
+			answer(dnsmessage.RCodeRefused, false)
+			return
+		}
 	}
 	if q.optCount == 1 && q.ednsVersion != 0 {
 		answer(rcodeBadVers, true)
@@ -370,7 +377,7 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 	}
 
 	s.sessions.touch(id, rec)
-	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(q.question.Name.String())}
+	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(prefix)}
 	switch verdict, kept := s.twins.arrive(pr, time.Now()); verdict {
 	case twinJoined:
 		return // answered with its pair, which waits
@@ -388,6 +395,29 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		// Too many queries waiting: answer this one empty right away.
 		s.answer(pr, []byte{})
 	}
+}
+
+// underOther is what the name q asks about has before a name of others' that the server is
+// asked itself under, where q is one of the tunnel's queries; "" for any other.
+func (s *Server) underOther(q query) string {
+	if s.cfg.Others == nil || q.optCount == 1 && q.ednsVersion != 0 {
+		return ""
+	}
+	if _, tunnel := recordOf(q.question.Type); !tunnel {
+		return ""
+	}
+	prefix, _, ok := splitIn(q.question.Name.String(), s.cfg.Others())
+	if !ok || prefix == "" {
+		return ""
+	}
+	payload, err := decodePrefix(prefix)
+	if err != nil {
+		return ""
+	}
+	if _, _, _, err := s.cfg.Profile.ParseUpstream(payload); err != nil {
+		return ""
+	}
+	return prefix
 }
 
 // answer answers p with payload, and the copies of it that waited for it.

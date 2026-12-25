@@ -489,26 +489,26 @@ func TestTwinAnswersAreToldApartByTheirQuery(t *testing.T) {
 	big, small, other := []byte("big"), []byte("small"), []byte("other")
 	r := newRecent()
 	same := func(got [][]byte, want ...[]byte) bool { return samePackets(got, want) }
-	if got := r.fresh([]byte("q1"), [][]byte{big, small}); !same(got, big, small) {
+	if got := r.fresh("q1", [][]byte{big, small}); !same(got, big, small) {
 		t.Fatalf("first answer: %q", got)
 	}
-	if got := r.fresh([]byte("q1"), [][]byte{small}); !same(got) {
+	if got := r.fresh("q1", [][]byte{small}); !same(got) {
 		t.Errorf("the twin's, in a less roomy type: %q, want nothing", got)
 	}
-	if got := r.fresh([]byte("q2"), [][]byte{small}); !same(got, small) {
+	if got := r.fresh("q2", [][]byte{small}); !same(got, small) {
 		t.Errorf("another query's answer, with a packet sent again alike: %q", got)
 	}
-	if got := r.fresh([]byte("q2"), [][]byte{big, small}); !same(got, big) {
+	if got := r.fresh("q2", [][]byte{big, small}); !same(got, big) {
 		t.Errorf("the roomier answer, after the twin's: %q, want the packet not yet taken", got)
 	}
-	if got := r.fresh([]byte("q2"), [][]byte{other}); !same(got, other) {
+	if got := r.fresh("q2", [][]byte{other}); !same(got, other) {
 		t.Errorf("a late twin answered afresh: %q", got)
 	}
 	// The oldest queries are forgotten.
 	for i := 0; i < recentAnswers; i++ {
-		r.fresh([]byte{'n', byte(i), byte(i >> 8)}, [][]byte{other})
+		r.fresh(string([]byte{'n', byte(i), byte(i >> 8)}), [][]byte{other})
 	}
-	if got := r.fresh([]byte("q1"), [][]byte{big}); !same(got, big) {
+	if got := r.fresh("q1", [][]byte{big}); !same(got, big) {
 		t.Errorf("a query forgotten: %q", got)
 	}
 	if len(r.taken) > recentAnswers {

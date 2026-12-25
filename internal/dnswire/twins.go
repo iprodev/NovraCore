@@ -106,10 +106,11 @@ func newTwins(keep time.Duration, max, maxPer int64) *twins {
 	}
 }
 
-// key is what a query is known by: its whole name, which a twin shares and
-// no other query does (each carries a nonce of its own, profile.go), in
-// any case of letters, as resolvers may change it.
-func (t *twins) key(name string) uint64 { return maphash.String(t.seed, strings.ToLower(name)) }
+// key is what a query is known by: what its name has before the zone, which a
+// twin shares, under another zone too, and no other query does (each carries a
+// nonce of its own, profile.go), in any case of letters, as resolvers may
+// change it.
+func (t *twins) key(prefix string) uint64 { return maphash.String(t.seed, strings.ToLower(prefix)) }
 
 // arrive takes note of query p. For twinKept it returns the answer kept.
 func (t *twins) arrive(p pendingResponse, now time.Time) (twinVerdict, []byte) {
