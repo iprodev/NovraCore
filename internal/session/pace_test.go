@@ -304,7 +304,7 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 			}
 			now = now.Add(5 * time.Millisecond)
 		}
-		if r := f.rate(); r < 0.85*tc.rate || r > 1.25*tc.rate {
+		if r, known := f.rate(); !known || r < 0.85*tc.rate || r > 1.25*tc.rate {
 			t.Errorf("%.0f bytes a second, %v: found to be %.0f", tc.rate, tc.path, r)
 		}
 		// But for a line so slow that the least there is under way takes long,
@@ -324,6 +324,75 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 		if share := float64(short) * 0.005 / 25; share > 0.1 {
 			t.Errorf("%.0f bytes a second, %v: the line had nothing to carry for %.0f %% of the time", tc.rate, tc.path, 100*share)
 		}
+	}
+}
+
+// What little goes over a flow, before there is much to go, does not tell how
+// quick it is: of an upload that begins then there is as much under way at first
+// as where nothing went before. On a quick line it waits for no more than TCP has
+// it wait: that lets twice as much out for each round trip, from ten packets on.
+func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
+	const (
+		most  = 4 << 20
+		path  = 140 * time.Millisecond
+		acked = 20 * time.Millisecond // what the far end waits before it says so
+	)
+	upload := func(size int, before, paced bool) time.Duration {
+		var f flow
+		now := time.Now()
+		if before {
+			for range 10 {
+				g := f.give(700, false, now)
+				now = now.Add(path + acked)
+				f.comes(700, g, now)
+				now = now.Add(500 * time.Millisecond)
+			}
+		}
+		type piece struct {
+			n int
+			g given
+		}
+		start, given, came, window := now, 0, 0, 14_600
+		var under []piece
+		for came < size {
+			for room := f.room(time.Second, most, now); given < size && (!paced || f.under < room); {
+				n := min(step(room), size-given)
+				under = append(under, piece{n, f.give(n, given+n < size, now)})
+				given += n
+			}
+			out := min(window, given-came) // goes out in this round trip
+			window += out                  // more by what came
+			now = now.Add(path)
+			at := now.Add(acked)
+			for came += out; len(under) > 0 && under[0].n <= out; under = under[1:] {
+				out -= under[0].n
+				f.comes(under[0].n, under[0].g, at)
+			}
+			if len(under) > 0 && out > 0 {
+				p := under[0]
+				f.comes(out, p.g, at)
+				under[0].n -= out
+			}
+			if paced {
+				now = at
+			}
+		}
+		return now.Sub(start)
+	}
+	for _, size := range []int{1 << 20, 3 << 20} {
+		free := upload(size, false, false)
+		for _, before := range []bool{false, true} {
+			// Each round trip is longer by what the far end waits.
+			if took := upload(size, before, true); took > free*(path+acked)/path {
+				t.Errorf("%d MiB, a little having gone before: %v; it takes %v, and %v with nothing held back", size>>20, before, took, free)
+			}
+		}
+	}
+	c := &xhttpClient{}
+	now := time.Now()
+	c.posts.comes(700, c.posts.give(700, false, now), now.Add(path))
+	if n := c.postSize(); n != xhttpFirstPost {
+		t.Errorf("a POST after a small one carries %d bytes", n)
 	}
 }
 

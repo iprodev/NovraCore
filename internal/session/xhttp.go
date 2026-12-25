@@ -648,11 +648,12 @@ func (c *xhttpClient) news() time.Time {
 func (c *xhttpClient) postSize() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r := c.posts.rate()
-	if r == 0 {
-		return xhttpFirstPost
+	least := xhttpLeastPost
+	r, known := c.posts.rate()
+	if !known {
+		least = xhttpFirstPost
 	}
-	return int(min(max(r*xhttpPostFor.Seconds(), xhttpLeastPost), xhttpMaxPost))
+	return min(max(int(r*xhttpPostFor.Seconds()), least), xhttpMaxPost)
 }
 
 // header has a request say what a browser's does. Without TLS it is there to be

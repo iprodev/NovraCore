@@ -53,6 +53,9 @@ type flow struct {
 	// before, in bytes a second; quickAt, when this one began.
 	quick   [2]float64
 	quickAt time.Time
+	// full: it was found so while there was more to go in than went; what was
+	// found before says only how quick the flow is at the least.
+	full bool
 	// near is the least time anything took in this span and the one before,
 	// nearAt when this one began, and took how long the last took.
 	near   [2]time.Duration
@@ -99,6 +102,7 @@ func (f *flow) comes(n int, g given, now time.Time) {
 	// in where that is longer: much of it may have come before, unknown, behind
 	// something that was lost.
 	r := float64(f.came-g.came) / max(now.Sub(g.cameAt), g.at.Sub(g.wentAt), time.Millisecond).Seconds()
+	f.full = f.full || g.more
 	switch {
 	case r >= f.quick[0]:
 		f.quick[0] = r
@@ -115,8 +119,9 @@ func (f *flow) comes(n int, g given, now time.Time) {
 // drop forgets what is under way: it is not to come any more.
 func (f *flow) drop() { f.under = 0 }
 
-// rate is how quick the flow is, in bytes a second; 0 where it is not known.
-func (f *flow) rate() float64 { return max(f.quick[0], f.quick[1]) }
+// rate is how quick the flow is, in bytes a second, or, where that is not known,
+// how quick at the least, perhaps 0.
+func (f *flow) rate() (r float64, known bool) { return max(f.quick[0], f.quick[1]), f.full }
 
 // least is the least time anything took of late.
 func (f *flow) least() time.Duration {
@@ -140,13 +145,13 @@ func (f *flow) dips(now time.Time) bool {
 // come through in d, or in half that and what its path alone takes, where that
 // is longer; most at the most.
 func (f *flow) room(d time.Duration, most int, now time.Time) int {
-	r := f.rate()
-	if r == 0 {
-		return min(roomFirst, most)
-	}
+	r, known := f.rate()
 	n := r * max(d, d/2+f.least()).Seconds()
 	if n >= float64(most) {
 		return most
+	}
+	if !known {
+		return min(max(int(n), roomFirst), most)
 	}
 	if f.dips(now) {
 		if n /= nearDip; f.near[1] > 0 {
