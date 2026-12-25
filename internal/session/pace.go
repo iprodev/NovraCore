@@ -150,6 +150,15 @@ func (f *flow) dips(now time.Time) bool {
 	return in >= nearSpan/2 && in < nearSpan/2+min(f.took, nearSpan/2)
 }
 
+// dipEnds is in how long the flow is to be short no more (dips); 0 where it is
+// not.
+func (f *flow) dipEnds(now time.Time) time.Duration {
+	if !f.dips(now) {
+		return 0
+	}
+	return nearSpan/2 + min(f.took, nearSpan/2) - now.Sub(f.nearAt)
+}
+
 // room is how many bytes may be under way for the flow to have about as many as
 // come through in d, or in half that and what its path alone takes, where that
 // is longer; most at the most.
@@ -298,8 +307,10 @@ const (
 	strays     = 2000
 	movesLeast = 4 << 10
 	// lookAfter is how long after the last word it is counted from: what came
-	// with that has come by then.
+	// with that has come by then. lookEvery is how often it is looked at then,
+	// while a word is due.
 	lookAfter = 300 * time.Millisecond
+	lookEvery = 100 * time.Millisecond
 )
 
 // look sees whether w's connection carries while nothing is said over it. Under
