@@ -19,7 +19,7 @@ func (w *way) answers(d *durable, now time.Time, took time.Duration) {
 		w.stalled, w.upSince = false, now
 		w.minRTT = took
 	}
-	d.reconsider()
+	d.reconsider(now)
 }
 
 // Two ways, as seen on a mobile network: one that took 153 ms and now takes
@@ -99,13 +99,165 @@ func TestAWayIsTakenByWhatItTakesNow(t *testing.T) {
 	was := &way{rtt: 900 * time.Millisecond, sample: 1100 * time.Millisecond, minRTT: 150 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
 	in := &way{rtt: time.Second, minRTT: time.Second, heard: now, wake: make(chan struct{}, 1)}
 	d.ways, d.primary = []*way{was, in}, in
-	d.reconsider()
+	d.reconsider(now)
 	if d.primary != in {
 		t.Error("moved to a way that took 150 ms once and takes a second now")
 	}
 	was.rtt, was.sample = 200*time.Millisecond, 180*time.Millisecond
-	d.reconsider()
+	d.reconsider(now)
 	if d.primary != was {
 		t.Error("did not move to a way that takes a fifth of the time")
 	}
+}
+
+// A way that is much quicker, but was not heard of for a while, may have stopped
+// since, as where a network stopped all there were: the session is not moved to
+// it from one that answers before it was asked, and answered.
+func TestAWayNotHeardOfIsAskedFirst(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	was := &way{rtt: 160 * time.Millisecond, minRTT: 150 * time.Millisecond, heard: now.Add(-3 * time.Second), wake: make(chan struct{}, 1)}
+	in := &way{rtt: 500 * time.Millisecond, minRTT: 500 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
+	for _, last := range []bool{false, true} { // off a way over DNS too
+		in.last = last
+		d.ways, d.primary = []*way{was, in}, in
+		was.heard, was.pingNow = now.Add(-3*time.Second), false
+		if in.answers(d, now, 500*time.Millisecond); d.primary != in {
+			t.Errorf("over DNS %v: moved to a way that said nothing for three seconds", last)
+		}
+		if !was.pingNow {
+			t.Errorf("over DNS %v: the way was not asked", last)
+		}
+		if was.answers(d, now.Add(160*time.Millisecond), 160*time.Millisecond); d.primary != was {
+			t.Errorf("over DNS %v: not moved to the way once it answered", last)
+		}
+	}
+}
+
+// Where the way in use fell silent, one that was not heard of since it was asked
+// may have stopped with it, however quick it was: the session goes on over one
+// that was heard of since; and where there is none, no way counts as answering.
+func TestAWayThatMayHaveStoppedToo(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	asked := now.Add(-3 * time.Second)
+	newWay := func(name string, rtt, heard time.Duration) *way {
+		return &way{name: name, rtt: rtt, minRTT: rtt, heard: now.Add(-heard), wake: make(chan struct{}, 1)}
+	}
+	silent := newWay("silent", 200*time.Millisecond, 3500*time.Millisecond)
+	silent.pingAt, silent.askedAt = asked, asked
+	beside := newWay("beside", 150*time.Millisecond, 4*time.Second)
+	fresh := newWay("fresh", 600*time.Millisecond, 100*time.Millisecond)
+
+	d.ways, d.primary = []*way{silent, beside}, silent
+	if d.answered() {
+		t.Error("a way is said to answer that was not heard of since the other was asked")
+	}
+	d.ways = append(d.ways, fresh)
+	if !d.answered() {
+		t.Error("the way that answers is not said to")
+	}
+	d.mu.Lock()
+	d.passOver(silent)
+	d.mu.Unlock()
+	if d.primary != fresh {
+		t.Errorf("the session goes on over the way %q", d.primary.name)
+	}
+	// Heard of again, the quicker is the better.
+	beside.heard = now
+	if b := d.best(); b != beside {
+		t.Errorf("the best is said to be the way %q", b.name)
+	}
+	// And with none silent, however long ago it was heard of.
+	silent.pingAt, silent.stalled = time.Time{}, false
+	beside.heard = now.Add(-9 * time.Second)
+	if b := d.best(); b != beside || !d.answered() {
+		t.Errorf("with none silent, the best is said to be the way %q", b.name)
+	}
+}
+
+// A way kept ready beside the one in use waits behind what that has on the line:
+// it is not taken for stopped, nor given up, for eight times as long as that one
+// takes to answer now, also while that one is a little late itself. On a line
+// that is not full it is as it was, and where the one in use may be stopped.
+func TestAWayBesideABusyOneIsWaitedFor(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	in := &way{name: "in use", began: now.Add(-time.Minute), freeRTT: 140 * time.Millisecond, wake: make(chan struct{}, 1)}
+	made := &way{name: "beside", fills: true, ask: 64 << 10, onChoke: func(*way) {}, wake: make(chan struct{}, 1)}
+	d.ways, d.primary = []*way{in, made}, in
+	for _, c := range []struct {
+		what                  string
+		takes, upload, silent time.Duration // of the one in use, and what goes on it
+		choked, given, behind time.Duration
+	}{
+		{"the line is free", 140 * time.Millisecond, 0, 0, 2500 * time.Millisecond, 3 * time.Second, 140 * time.Millisecond},
+		{"an upload fills it", 140 * time.Millisecond, 1200 * time.Millisecond, 0, 9600 * time.Millisecond, 10800 * time.Millisecond, 1200 * time.Millisecond},
+		{"it answers late too", 1200 * time.Millisecond, 0, 0, 9600 * time.Millisecond, 10800 * time.Millisecond, 1200 * time.Millisecond},
+		{"the one in use is late", 1200 * time.Millisecond, 0, 2 * time.Second, 16 * time.Second, 18 * time.Second, 2 * time.Second},
+		{"the one in use is silent", 1200 * time.Millisecond, 1200 * time.Millisecond, 9 * time.Second, 2500 * time.Millisecond, 3 * time.Second, 0},
+	} {
+		in.rtt, in.sample, in.heard = c.takes/2, c.takes, now.Add(-c.silent)
+		in.flow = flow{}
+		if c.upload > 0 {
+			for range 3 {
+				in.flow.give(1000, true, now.Add(-c.upload))
+			}
+			in.flow.comes(1000, given{at: now.Add(-c.upload)}, now)
+		}
+		if in.pingAt, in.askedAt = (time.Time{}), (time.Time{}); c.silent > 0 {
+			in.pingAt, in.askedAt = in.heard, in.heard
+		}
+		for _, x := range []struct {
+			after           time.Duration
+			choked, givenUp bool
+		}{
+			{c.choked - 100*time.Millisecond, false, false},
+			{c.choked + 100*time.Millisecond, true, false},
+			{c.given + 100*time.Millisecond, true, true},
+		} {
+			at := now.Add(-x.after)
+			made.began, made.heard, made.pingAt, made.askedAt, made.owedAt = at, at, at, at, at
+			d.mu.Lock()
+			choked, given := d.choked(made, now), now.Sub(made.askedAt) >= d.quietAfter(made, now)
+			d.mu.Unlock()
+			if choked != x.choked || given != x.givenUp {
+				t.Errorf("%s: silent for %v, it is taken for choked: %v, and to be given up: %v", c.what, x.after, choked, given)
+			}
+		}
+		if p, ok := d.proof(made); !ok || p.Behind.Round(10*time.Millisecond) != c.behind {
+			t.Errorf("%s: it is said to wait %v", c.what, p.Behind)
+		}
+	}
+}
+
+// An answer is due on a way since the first of the session's bytes under way on
+// it that had none, or since a word last came: not since the last of them went,
+// as some more go on a way that has stopped, until there is no room on it.
+func TestAnAnswerIsDueSinceTheFirstOfWhatWent(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	w := &way{wake: make(chan struct{}, 1)}
+	start := time.Now().Add(-10 * time.Second)
+	at := func(s float64) time.Time { return start.Add(time.Duration(s * float64(time.Second))) }
+	due := func(what string, want time.Time) {
+		t.Helper()
+		if got := d.dueSince(w); !got.Equal(want) {
+			t.Errorf("%s: due since %v, not %v", what, got.Sub(start), want.Sub(start))
+		}
+	}
+	w.heard, w.began = at(0), at(0)
+	due("nothing went", time.Time{})
+	w.goes(span{0, 1000}, true, at(1))
+	w.goes(span{1000, 2000}, true, at(1.5))
+	due("some went, and more", at(1))
+	w.has(1000, at(1.6))
+	w.heard = at(1.6)
+	w.goes(span{2000, 3000}, false, at(1.9))
+	due("some of it came, and more went", at(1.6))
+	w.has(3000, at(2.5))
+	w.heard = at(2.5)
+	w.goes(span{3000, 4000}, false, at(4))
+	due("all of it came, and more went later", at(4))
+	w.lastPing = at(4.8)
+	due("it was asked since", time.Time{})
 }

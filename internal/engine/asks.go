@@ -28,8 +28,9 @@ var (
 	deadAfter  = 3 * time.Second
 	// deadLate: what was answered only after it counts as not answered.
 	deadLate = 5 * time.Second
-	// deadTrickle is how many bytes a second may come meanwhile: with
-	// more, something is carried, and what is asked waits behind it.
+	// deadTrickle is how many bytes a second may come meanwhile, or be taken
+	// by the far end (moved): with more, something is carried, a download or
+	// an upload, and what is asked waits behind it.
 	deadTrickle = 4 << 10
 	// deadLook is how often it is looked at, and deadProbe how long the
 	// check may take.
@@ -59,7 +60,7 @@ type asks struct {
 	firstCame uint64
 }
 
-// ask is one thing asked: when, and the bytes received by then.
+// ask is one thing asked: when, and the bytes that had come by then.
 type ask struct {
 	at   time.Time
 	came uint64
@@ -183,8 +184,8 @@ func howEnded(err error) askEnd {
 // ask notes something asked through the tunnel, until the function it
 // returns is told how it ended.
 func (o *outbound) ask() func(error) {
-	q := o.asks.begin(time.Now(), o.received.Load())
-	return func(err error) { o.asks.end(q, howEnded(err), time.Now(), o.received.Load()) }
+	q := o.asks.begin(time.Now(), o.moved())
+	return func(err error) { o.asks.end(q, howEnded(err), time.Now(), o.moved()) }
 }
 
 // askingClient is a resolver's client reached through the tunnel: what is

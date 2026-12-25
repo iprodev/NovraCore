@@ -35,6 +35,8 @@ func (w *world) RefusesPacket(dst transport.Address) bool { return w.nowhere[dst
 
 func (w *world) Sniffs() bool { return w.names }
 
+func (w *world) NameOnly(transport.Address) bool { return false }
+
 // spoke writes what an application was seen to speak, if anything.
 func spoke(seen Seen) string {
 	if seen.Protocol == "" {

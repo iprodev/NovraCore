@@ -229,7 +229,7 @@ func (e *tunnelExit) open(ctx context.Context, dst transport.Address, handshake 
 	stop()
 	stream.SetDeadline(time.Time{})
 	if err != nil {
-		stream.Close()
+		go stream.Close() // its last frame may wait behind others
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

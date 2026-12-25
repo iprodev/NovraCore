@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/iprodev/novracore/internal/ingress"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -233,9 +234,55 @@ func (e *Engine) keepFalse() {
 // the names it hides.
 var localServices = []uint16{67, 68, 137, 138, 1900, 5350, 5351, 5353}
 
+// benchmarks are the blocks set aside for measuring networks (RFC 2544, RFC
+// 5180): nothing on the internet is there. Some VPNs answer for every name with
+// an address of theirs in them, to tell by it later which site a connection is
+// for, and applications keep those after that VPN is gone.
+var benchmarks = []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("2001:2::/48")}
+
+// errMadeUp is what a destination known by such an address alone gets, at once:
+// the application is to ask for the name again.
+var errMadeUp = &transport.DialError{Code: transport.DialConnectionRefused, Err: errors.New("the address is no one's: another VPN gave it in place of a site's")}
+
+// madeUp reports whether dst is an address in benchmarks, but for those of the
+// tunnel's own device.
+func madeUp(dst transport.Address) bool {
+	ip, ok := dst.IP()
+	if !ok {
+		return false
+	}
+	ip = ip.Unmap()
+	in := func(p netip.Prefix) bool { return p.Contains(ip) }
+	return slices.ContainsFunc(benchmarks, in) && !slices.ContainsFunc(ingress.Own, in)
+}
+
+// byName is q with the name the application was seen to want in the place of the
+// address it has, ok false where it was seen to want none.
+func byName(q router.Query) (named router.Query, ok bool) {
+	name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
+	if _, err := netip.ParseAddr(name); err == nil || !strings.Contains(name, ".") {
+		return q, false
+	}
+	dst, err := transport.ParseAddress(net.JoinHostPort(name, strconv.Itoa(int(q.Dst.Port()))))
+	if err != nil {
+		return q, false
+	}
+	return router.Query{Network: q.Network, Dst: dst, Protocol: q.Protocol}, true
+}
+
+// sendsDirectly reports whether a rule of the user's sends q directly: to a
+// network of theirs, whatever its addresses.
+func (r *routed) sendsDirectly(ctx context.Context, q router.Query) bool {
+	d := r.router.Decide(ctx, q)
+	return d.Action == router.Direct && d.Why != "default"
+}
+
 // falsePacket reports whether datagrams to dst go nowhere: it is an address
-// false for every name here.
+// false for every name here, or one made up.
 func (r *routed) falsePacket(dst transport.Address) bool {
+	if madeUp(dst) {
+		return !r.sendsDirectly(context.Background(), router.Query{Network: "udp", Dst: dst})
+	}
 	ip, ok := dst.IP()
 	if r.falses == nil || !ok || !ip.Unmap().IsPrivate() || slices.Contains(localServices, dst.Port()) {
 		return false

@@ -98,6 +98,10 @@ const (
 	cdnTryParallel = 32
 	// cdnCheckParallel is how many are checked whole at once.
 	cdnCheckParallel = 4
+	// cdnCheckSize is with how much a way is filled at an address, at the
+	// least, for it to be one that works: some networks stop every connection
+	// to a CDN after 75 to 105 KB, whatever its address (short.go).
+	cdnCheckSize = 2 * transport.ProofSize
 )
 
 // cdnChain is the index and the session options of p's way through a CDN, over a
@@ -417,7 +421,7 @@ func (e *Engine) checkCDN(ctx context.Context, c config.Chain, found []FoundAddr
 				one, err := onlyAt(c, found[i].Address)
 				if err == nil {
 					var r PingResult
-					e.pingChain(ctx, one, PingOptions{URL: url, Timeout: 8 * time.Second}, &r)
+					e.pingChain(ctx, one, PingOptions{URL: url, Timeout: 8 * time.Second, proves: cdnCheckSize}, &r)
 					found[i].Works = r.MS > 0
 				}
 				mu.Lock()

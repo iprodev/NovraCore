@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// slowLine is a line that carries so many bytes a second from the first end of
+// a session to the second, and as much as it is given the other way, whatever
+// goes over it taking delay.
+type slowLine struct {
+	up    float64
+	delay time.Duration
+	mu    sync.Mutex
+	free  time.Time // when the line has sent what it was given
+}
+
+// lineWay is a way over a slow line: what is given to it waits in a buffer, as
+// the system's, until the line takes it; and nothing is, or comes, once it is
+// cut, which neither end is told.
+type lineWay struct {
+	l          *slowLine
+	cut        atomic.Bool
+	a, b       net.Conn
+	wayA, wayB *way
+}
+
+// lineBuffer is what a way over a slow line holds of what it was given.
+const lineBuffer = 512 << 10
+
+func (l *slowLine) way(t *testing.T, a, b *durable, instead bool, onChoke func(*way)) *lineWay {
+	t.Helper()
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	w := &lineWay{l: l, a: a1, b: b1}
+	go w.pass(a2, b2, true)
+	go w.pass(b2, a2, false)
+	ra, rb := a.hasReceived(), b.hasReceived()
+	var err error
+	if w.wayA, err = a.attachWay(a1, rb, wayOptions{instead: instead, onChoke: onChoke}); err != nil {
+		t.Fatal(err)
+	}
+	if w.wayB, err = b.attachWay(b1, ra, wayOptions{instead: instead}); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func (w *lineWay) pass(from, to net.Conn, up bool) {
+	type piece struct {
+		b  []byte
+		at time.Time
+	}
+	const size = 1400
+	given, going := make(chan []byte, lineBuffer/size), make(chan piece, 1<<12)
+	go func() {
+		defer close(given)
+		for {
+			b := make([]byte, size)
+			n, err := from.Read(b)
+			if err != nil {
+				return
+			}
+			given <- b[:n]
+		}
+	}()
+	go func() {
+		defer close(going)
+		for b := range given {
+			at := time.Now()
+			if up {
+				w.l.mu.Lock()
+				if w.l.free.Before(at) {
+					w.l.free = at
+				}
+				w.l.free = w.l.free.Add(time.Duration(float64(len(b)) / w.l.up * 1e9))
+				at = w.l.free
+				w.l.mu.Unlock()
+				time.Sleep(time.Until(at))
+			}
+			going <- piece{b, at.Add(w.l.delay)}
+		}
+	}()
+	for p := range going {
+		time.Sleep(time.Until(p.at))
+		if w.cut.Load() {
+			continue
+		}
+		if _, err := to.Write(p.b); err != nil {
+			from.Close()
+			for range going {
+			}
+			return
+		}
+	}
+	if !w.cut.Load() {
+		to.Close()
+	}
+}
+
+// slowBench is a session over a slow line, an upload going on in it, and a
+// message sent every half second beside, which is echoed.
+type slowBench struct {
+	line *slowLine
+	a, b *durable
+	got  atomic.Int64 // of the upload, at the far end
+	mu   sync.Mutex
+	sent []time.Time     // when each message was
+	took []time.Duration // how long each of those answered took, in their order
+	last time.Time       // when a message was last answered
+}
+
+func newSlowBench(t *testing.T, up float64, delay time.Duration) (b *slowBench, begin func()) {
+	b = &slowBench{line: &slowLine{up: up, delay: delay}, a: newDurable(clientDurable, testLogger("client")), b: newDurable(serverDurable, testLogger("server"))}
+	open := streamsOver(t, b.a, b.b, func(s net.Conn) {
+		kind := make([]byte, 1)
+		if _, err := io.ReadFull(s, kind); err != nil {
+			return
+		}
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := s.Read(buf)
+			if kind[0] == 'u' {
+				b.got.Add(int64(n))
+			} else if n > 0 {
+				s.Write(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	return b, func() {
+		up, chat := open(), open()
+		go func() {
+			up.Write([]byte("u"))
+			for chunk := make([]byte, 32<<10); ; {
+				if _, err := up.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			for {
+				var m [8]byte
+				if _, err := io.ReadFull(chat, m[:]); err != nil {
+					return
+				}
+				now := time.Now()
+				b.mu.Lock()
+				b.took, b.last = append(b.took, now.Sub(time.Unix(0, int64(binary.BigEndian.Uint64(m[:]))))), now
+				b.mu.Unlock()
+			}
+		}()
+		go func() {
+			chat.Write([]byte("m"))
+			for {
+				var m [8]byte
+				now := time.Now()
+				b.mu.Lock()
+				b.sent = append(b.sent, now)
+				b.mu.Unlock()
+				binary.BigEndian.PutUint64(m[:], uint64(now.UnixNano()))
+				if _, err := chat.Write(m[:]); err != nil {
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+		}()
+	}
+}
+
+// goesOn sees for d that the upload comes through, and returns the longest it
+// did not.
+func (b *slowBench) goesOn(d time.Duration) (longest time.Duration) {
+	last, at := b.got.Load(), time.Now()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if n := b.got.Load(); n != last {
+			last, at = n, time.Now()
+		}
+		longest = max(longest, time.Since(at))
+	}
+	return longest
+}
+
+// An upload over a line that takes 90 KiB a second fills it, and neither the
+// messages beside it wait long nor is its way taken for one the network
+// stopped: about a second of the line is under way at a time, whatever the way
+// below would take.
+func TestAnUploadLeavesRoomOnASlowLine(t *testing.T) {
+	const up = 90 << 10
+	b, begin := newSlowBench(t, up, 70*time.Millisecond)
+	var choked atomic.Int32
+	b.line.way(t, b.a, b.b, false, func(*way) { choked.Add(1) })
+	time.Sleep(300 * time.Millisecond)
+	begin()
+	began := time.Now()
+	time.Sleep(20 * time.Second)
+	if n := choked.Load(); n > 0 {
+		t.Errorf("the way was taken for stopped, %d times", n)
+	}
+	if share := float64(b.got.Load()) / up / time.Since(began).Seconds(); share < 0.85 {
+		t.Errorf("the upload took %.0f %% of the line", 100*share)
+	} else {
+		t.Logf("the upload took %.0f %% of the line", 100*share)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	late, all := 0, 0
+	for i, at := range b.sent {
+		switch {
+		case i < len(b.took) && b.took[i] <= 3*time.Second:
+		case i >= len(b.took) && time.Since(at) <= 3*time.Second:
+			continue // it may yet
+		default:
+			late++
+		}
+		all++
+	}
+	slices.Sort(b.took)
+	if all == 0 || late > all/20 {
+		t.Errorf("%d of %d messages were not answered within 3 s", late, all)
+	} else {
+		t.Logf("%d messages, %d not answered within 3 s; half of them within %v, the last after %v", all, late, b.took[len(b.took)/2].Round(time.Millisecond), b.took[len(b.took)-1].Round(time.Millisecond))
+	}
+}
+
+// After every way of a session was cut amid an upload, and others were made in
+// their place one after another, it goes on, and does not stop later.
+func TestAnUploadGoesOnAfterItsWaysWereCut(t *testing.T) {
+	b, begin := newSlowBench(t, 90<<10, 70*time.Millisecond)
+	first := b.line.way(t, b.a, b.b, false, nil)
+	time.Sleep(300 * time.Millisecond)
+	beside := b.line.way(t, b.a, b.b, false, nil)
+	begin()
+	if longest := b.goesOn(4 * time.Second); longest > 2*time.Second {
+		t.Errorf("nothing of the upload came for %v", longest)
+	}
+	first.cut.Store(true)
+	beside.cut.Store(true)
+	time.Sleep(2500 * time.Millisecond)
+	third := b.line.way(t, b.a, b.b, true, nil)
+	time.Sleep(time.Second)
+	b.a.leave(first.wayA)
+	b.a.leave(beside.wayA)
+	time.Sleep(300 * time.Millisecond)
+	b.a.leave(third.wayA)
+	time.Sleep(700 * time.Millisecond)
+	b.line.way(t, b.a, b.b, false, nil)
+	if longest := b.goesOn(20 * time.Second); longest > 3*time.Second {
+		t.Errorf("nothing of the upload came for %v", longest)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d := time.Since(b.last); d > 3*time.Second {
+		t.Errorf("no message was answered for %v", d)
+	}
+}
+
+// A flow is found to be as quick as the line it goes over, its path as long as
+// it is, and has about a second of the line under way, whatever the line; but
+// where a second of it is more than a way may have under way at all, as much as
+// that.
+func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
+	const most = 4 << 20
+	for _, tc := range []struct {
+		rate float64 // bytes a second
+		path time.Duration
+	}{{10_000, 140 * time.Millisecond}, {20_000, 140 * time.Millisecond}, {90_000, 140 * time.Millisecond}, {90_000, 900 * time.Millisecond}, {1_000_000, 60 * time.Millisecond}, {7_500_000, 140 * time.Millisecond}} {
+		var f flow
+		type piece struct {
+			n  int
+			g  given
+			at time.Time
+		}
+		var under []piece
+		start := time.Now()
+		now, free := start, start
+		short := 0
+		for now.Before(start.Add(30 * time.Second)) {
+			for len(under) > 0 && !under[0].at.After(now) {
+				p := under[0]
+				under = under[1:]
+				f.comes(p.n, p.g, p.at)
+			}
+			for f.under < f.room(time.Second, most, now) {
+				n := step(f.room(time.Second, most, now))
+				if free.Before(now) {
+					free = now
+				}
+				free = free.Add(time.Duration(float64(n) / tc.rate * 1e9))
+				under = append(under, piece{n, f.give(n, true, now), free.Add(tc.path)})
+			}
+			if free.Before(now) && now.Sub(start) > 5*time.Second {
+				short++ // the line had nothing to carry
+			}
+			now = now.Add(5 * time.Millisecond)
+		}
+		if r, known := f.rate(); !known || r < 0.85*tc.rate || r > 1.25*tc.rate {
+			t.Errorf("%.0f bytes a second, %v: found to be %.0f", tc.rate, tc.path, r)
+		}
+		// But for a line so slow that the least there is under way takes long,
+		// or so quick that it is never without a queue.
+		queue := max(2*time.Second/5, time.Duration(roomLeast/tc.rate*1e9))
+		if least := f.least(); least < tc.path || least > tc.path+queue && tc.rate < most {
+			t.Errorf("%.0f bytes a second, %v: its path found to take %v", tc.rate, tc.path, least)
+		}
+		want := min(tc.rate*max(1, 0.5+tc.path.Seconds()), most)
+		room := 0
+		for i := range 20 { // over a dip, which is a part of one span
+			room = max(room, f.room(time.Second, most, now.Add(time.Duration(i)*nearSpan/20)))
+		}
+		if float64(room) < 0.8*want || float64(room) > 1.7*want {
+			t.Errorf("%.0f bytes a second, %v: %d bytes under way, not about %.0f", tc.rate, tc.path, room, want)
+		}
+		if share := float64(short) * 0.005 / 25; share > 0.1 {
+			t.Errorf("%.0f bytes a second, %v: the line had nothing to carry for %.0f %% of the time", tc.rate, tc.path, 100*share)
+		}
+	}
+}
+
+// What little goes over a flow, before there is much to go, does not tell how
+// quick it is: of an upload that begins then there is as much under way at first
+// as where nothing went before. On a quick line it waits for no more than TCP has
+// it wait: that lets twice as much out for each round trip, from ten packets on.
+func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
+	const (
+		most  = 4 << 20
+		path  = 140 * time.Millisecond
+		acked = 20 * time.Millisecond // what the far end waits before it says so
+	)
+	upload := func(size int, before, paced bool) time.Duration {
+		var f flow
+		now := time.Now()
+		if before {
+			for range 10 {
+				g := f.give(700, false, now)
+				now = now.Add(path + acked)
+				f.comes(700, g, now)
+				now = now.Add(500 * time.Millisecond)
+			}
+		}
+		type piece struct {
+			n int
+			g given
+		}
+		start, given, came, window := now, 0, 0, 14_600
+		var under []piece
+		for came < size {
+			for room := f.room(time.Second, most, now); given < size && (!paced || f.under < room); {
+				n := min(step(room), size-given)
+				under = append(under, piece{n, f.give(n, given+n < size, now)})
+				given += n
+			}
+			out := min(window, given-came) // goes out in this round trip
+			window += out                  // more by what came
+			now = now.Add(path)
+			at := now.Add(acked)
+			for came += out; len(under) > 0 && under[0].n <= out; under = under[1:] {
+				out -= under[0].n
+				f.comes(under[0].n, under[0].g, at)
+			}
+			if len(under) > 0 && out > 0 {
+				p := under[0]
+				f.comes(out, p.g, at)
+				under[0].n -= out
+			}
+			if paced {
+				now = at
+			}
+		}
+		return now.Sub(start)
+	}
+	for _, size := range []int{1 << 20, 3 << 20} {
+		free := upload(size, false, false)
+		for _, before := range []bool{false, true} {
+			// Each round trip is longer by what the far end waits.
+			if took := upload(size, before, true); took > free*(path+acked)/path {
+				t.Errorf("%d MiB, a little having gone before: %v; it takes %v, and %v with nothing held back", size>>20, before, took, free)
+			}
+		}
+	}
+	c := &xhttpClient{}
+	now := time.Now()
+	c.posts.comes(700, c.posts.give(700, false, now), now.Add(path))
+	if n := c.postSize(); n != xhttpFirstPost {
+		t.Errorf("a POST after a small one carries %d bytes", n)
+	}
+}
+
+// A POST carries about what goes up in a quarter of a second, as POSTs were
+// found to go, so that the server has what is in it soon.
+func TestAPostIsAsLargeAsTheLineIsQuick(t *testing.T) {
+	c := &xhttpClient{}
+	if n := c.postSize(); n != xhttpFirstPost {
+		t.Errorf("the first: %d bytes", n)
+	}
+	for _, tc := range []struct {
+		rate, want int
+	}{{10_000, xhttpLeastPost}, {90_000, 22_500}, {400_000, 100_000}, {8_000_000, xhttpMaxPost}} {
+		c := &xhttpClient{}
+		now := time.Now()
+		for range 40 {
+			n := c.postSize()
+			g := c.posts.give(n, true, now)
+			now = now.Add(time.Duration(float64(n) / float64(tc.rate) * 1e9))
+			c.posts.comes(n, g, now)
+		}
+		if n := c.postSize(); float64(n) < 0.9*float64(tc.want) || float64(n) > 1.1*float64(tc.want) {
+			t.Errorf("on a line of %d bytes a second: %d bytes, not about %d", tc.rate, n, tc.want)
+		}
+	}
+}
+
+// roundTrip is what a request gets, as a function.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Four POSTs are under way at a time, whatever waits going together in the next;
+// but what fills one goes at once beside them where all go over one connection,
+// so that an upload does not wait behind small ones.
+func TestAPostThatIsFullDoesNotWait(t *testing.T) {
+	for _, one := range []bool{true, false} {
+		sizes := make(chan int, 64)
+		answer := make(chan struct{})
+		s := &XHTTP{}
+		s.logger = slog.New(slog.DiscardHandler)
+		c := &xhttpClient{s: s, conn: newXHTTPConn(nil, nil), base: "http://server.test/way"}
+		c.rt = &xhttpRequests{h2: one, close: func() {}, RoundTripper: roundTrip(func(r *http.Request) (*http.Response, error) {
+			n, _ := io.Copy(io.Discard, r.Body)
+			sizes <- int(n)
+			select {
+			case <-answer:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		go c.packetsUp()
+		under := func() (n []int) {
+			for {
+				select {
+				case s := <-sizes:
+					n = append(n, s)
+				case <-time.After(100 * time.Millisecond):
+					return n
+				}
+			}
+		}
+		for range xhttpPosts {
+			c.conn.Write(make([]byte, 100))
+			if n := under(); !slices.Equal(n, []int{100}) {
+				t.Fatalf("over one connection %v: a small one goes as %v", one, n)
+			}
+		}
+		c.conn.Write(make([]byte, 100))
+		if n := under(); len(n) > 0 {
+			t.Errorf("over one connection %v: beside four small ones another small one goes: %v", one, n)
+		}
+		c.conn.Write(make([]byte, 40*xhttpFirstPost))
+		n := under()
+		switch full := slices.Repeat([]int{xhttpFirstPost}, xhttpPostsFull-xhttpPosts); {
+		case one && !slices.Equal(n, full):
+			t.Errorf("beside four small ones full ones go as %v", n)
+		case !one && len(n) > 0:
+			t.Errorf("over connections of their own, beside four others go %v", n)
+		}
+		close(answer)
+		if n := under(); len(n) == 0 {
+			t.Errorf("over one connection %v: once they are answered nothing more goes", one)
+		}
+		c.close()
+	}
+}

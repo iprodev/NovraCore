@@ -46,7 +46,7 @@ func (e *Engine) stalls(now time.Time) bool {
 	if silenceOf(ch) >= within {
 		return true
 	}
-	since, dead := e.out.asks.dead(now, e.out.received.Load())
+	since, dead := e.out.asks.dead(now, e.out.moved())
 	return dead && now.Sub(since) >= within
 }
 

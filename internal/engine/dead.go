@@ -85,14 +85,17 @@ func (l *left) leaving(ch *chain.Chain, now time.Time) (none <-chan struct{}, mo
 }
 
 // blame notes that chain index was left at now, and that another answered
-// what it did not.
-func (e *Engine) blame(s *session, index int, now time.Time) {
+// what it did not; well, that it had done well until then (well.go).
+func (e *Engine) blame(s *session, index int, well bool, now time.Time) {
 	s.left.mu.Lock()
 	if s.left.ways == nil {
 		s.left.ways = map[int]time.Time{}
 	}
 	s.left.ways[index] = now
 	s.left.mu.Unlock()
+	if well {
+		return
+	}
 	// Connecting again, the others go first.
 	e.mu.Lock()
 	defer e.mu.Unlock()

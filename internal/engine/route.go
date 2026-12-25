@@ -87,6 +87,16 @@ func (r *routed) tunnelFor(ctx context.Context, d router.Decision) (*outbound, e
 }
 
 func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, error) {
+	if madeUp(q.Dst) {
+		named, ok := byName(q)
+		switch {
+		case ok:
+			r.log.Debug("an address no one has, as another VPN gives in place of a site's: the site is reached by its name", "dst", q.Dst.String(), "name", q.Name)
+			q = named
+		case !r.sendsDirectly(ctx, q):
+			return nil, errMadeUp
+		}
+	}
 	d := r.decide(ctx, q)
 	switch d.Action {
 	case router.Block:
@@ -159,17 +169,20 @@ func (t tunDialer) v6(dst transport.Address) bool {
 // protocol.
 func (t tunDialer) Sniffs() bool { return t.router.Sniffs() }
 
+// NameOnly reports whether dst is an address that VPNs make up for sites.
+func (t tunDialer) NameOnly(dst transport.Address) bool { return madeUp(dst) }
+
 // DialStream opens a stream to dst, of which seen says what the
 // application wants and speaks, the way the rules say.
 func (t tunDialer) DialStream(ctx context.Context, dst transport.Address, seen ingress.Seen) (net.Conn, error) {
-	if t.v6(dst) {
+	if t.v6(dst) && !madeUp(dst) {
 		return nil, errNoIPv6
 	}
 	return t.dialStream(ctx, router.Query{Network: "tcp", Dst: dst, Name: seen.Name, Protocol: seen.Protocol})
 }
 
 // RefusesPacket says whether datagrams to dst go nowhere: an IPv6
-// destination with IPv4 only, or an address known to be false.
+// destination with IPv4 only, or an address known to be false, or made up.
 func (t tunDialer) RefusesPacket(dst transport.Address) bool {
 	return t.v6(dst) || t.falsePacket(dst)
 }

@@ -51,6 +51,12 @@ var (
 	settleMost = 6 * time.Second
 )
 
+// provesTaken is how many of the session's bytes the server has to have had over
+// a way, besides having filled it, for the way to carry: where an upload waits
+// for one, what is asked to see that it does waits behind that, and says
+// nothing of the way.
+const provesTaken = 32 << 10
+
 // errChoked is a way that came up, and through which nothing more came after
 // the first bytes.
 var errChoked = errors.New("the network stopped the connection after its first packets")
@@ -131,10 +137,10 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 		case p.Came >= p.Asked:
 			out.health = healthy
 			return out
-		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
+		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= silentMost(p) && !movingOf(ch):
 			out.health = choked
 			return out
-		case doubt != nil && (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT):
+		case doubt != nil && (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT, 3*p.Behind):
 			doubt()
 			doubt = nil
 		}
@@ -148,8 +154,15 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 	}
 }
 
+// silentMost is how long nothing comes on a way, an answer being due, for it to
+// be choked, p saying how soon it answers.
+func silentMost(p transport.Proof) time.Duration {
+	return max(knob(&provesSilent), 4*p.RTT, transport.BehindTimes*p.Behind)
+}
+
 // probeAndProve sees that ch, just built, carries: that a stream through it
-// is answered (probe), and that its way brings more than its first bytes.
+// is answered (probe), or that the server takes what the session had to say
+// (provesTaken); and that its way brings more than its first bytes.
 // Both are asked at once. Where the way is choked the error is errChoked.
 // On an error ch's stages are left quiet. doubt is prove's.
 func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string, doubt func()) (proof, error) {
@@ -170,14 +183,65 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 		<-probed
 		return p, errChoked
 	}
-	if err := <-probed; err != nil {
+	if err := probedOrTaken(ch, probed); err != nil {
 		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}
-	if ctx.Err() != nil {
+	itself := answersItself(ctx, ch)
+	switch {
+	case ctx.Err() != nil:
 		return p, ctx.Err()
+	case !itself:
+		if now, ok := provesOf(ch); ok {
+			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+		}
+		p.health = choked
+		return p, errChoked
 	}
 	quiet(ch, false)
 	return p, nil
+}
+
+// answersItself reports whether ch's own way answers, now that what was asked
+// through ch was answered: that goes over any way of the session, and so over
+// that of another chain which came up beside ch's while that one was silent.
+// Such a one is waited for as any that is silent.
+func answersItself(ctx context.Context, ch *chain.Chain) bool {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		own, ok := ownOf(ch)
+		if !ok {
+			return standing(ch) // lost meanwhile; or it cannot be told
+		}
+		if own.Silent == 0 {
+			return true
+		}
+		if p, _ := provesOf(ch); own.Silent >= silentMost(p) && !movingOf(ch) {
+			return false
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// probedOrTaken waits for what the probe of ch comes to, or for its server to
+// have taken enough over its way.
+func probedOrTaken(ch *chain.Chain, probed <-chan error) error {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-probed:
+			return err
+		case <-tick.C:
+			if own, ok := ownOf(ch); ok && own.Taken >= provesTaken {
+				return nil
+			}
+		}
+	}
 }
 
 // silentSince reports whether nothing has come on ch's own way since heard,
@@ -262,6 +326,14 @@ func (r *round) connected(index int, a attempt) {
 		r.tries = map[int]attempt{}
 	}
 	r.tries[index] = a
+}
+
+// didConnect reports whether chain index connected, in a turn of it.
+func (r *round) didConnect(index int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.tries[index]
+	return ok
 }
 
 // suspect notes that a way may have been stopped for the name it showed.

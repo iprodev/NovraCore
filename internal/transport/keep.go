@@ -52,9 +52,12 @@ func (k *Keeper) Close() error {
 	all := k.held
 	k.held = map[string]io.Closer{}
 	k.mu.Unlock()
+	// Side by side: a session says goodbye as it ends.
+	var closing sync.WaitGroup
 	for _, v := range all {
-		v.Close()
+		closing.Go(func() { v.Close() })
 	}
+	closing.Wait()
 	return nil
 }
 
@@ -115,13 +118,21 @@ type OwnWay struct {
 	// Silent is how long it has owed an answer and had none: 0 while it
 	// owes nothing.
 	Silent time.Duration
-	// Received is how many bytes have come on it from the far end.
-	Received uint64
+	// Received is how many bytes have come on it from the far end; Taken, how
+	// many of the session's that went on it the far end is known to have.
+	Received, Taken uint64
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count
 	// Shown is the name a decoy showed on it (Shows).
 	Shown string
+}
+
+// Taker is implemented by stages that carry a session: Taken is how many of its
+// bytes the far end has said it has. While that grows the session carries,
+// though nothing comes.
+type Taker interface {
+	Taken() uint64
 }
 
 // Mover is implemented by stages whose own way can go on over another of its
@@ -137,6 +148,11 @@ type Mover interface {
 // its first packets, ten or a few dozen, has stopped it by then.
 const ProofSize = 64 << 10
 
+// ProofMost is the most a way is filled with: where one that brought ProofSize
+// was stopped soon after, those made next on the network are to bring more
+// before they are taken (Env.ProveSize).
+const ProofMost = 4 * ProofSize
+
 // Prover is implemented by stages whose own way is filled when it is made
 // (Env.Prove), by its server, or, to WARP, by one that is asked through it: Proof
 // says how that goes; ok false where it was not asked for, the server not knowing
@@ -144,6 +160,10 @@ const ProofSize = 64 << 10
 type Prover interface {
 	Proof() (p Proof, ok bool)
 }
+
+// BehindTimes is how many times as long as the way in use takes to answer now
+// another kept beside it may be silent.
+const BehindTimes = 8
 
 // Proof is how the filling of a way goes.
 type Proof struct {
@@ -153,6 +173,9 @@ type Proof struct {
 	// RTT how soon it answers.
 	Made, Heard time.Time
 	RTT         time.Duration
+	// Behind is how long what goes on it may wait behind what the way in use has
+	// on the line: only one silent for BehindTimes as long is stopped.
+	Behind time.Duration
 	// Due: an answer is owed on it now, of a stage that is no Hearing.
 	Due bool
 	// Gone: the way was lost meanwhile.

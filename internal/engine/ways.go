@@ -318,7 +318,7 @@ func (e *Engine) keepWays(s *session) {
 					if e.askAll(s.ctx, x.ch, at.settings.Health.Targets, knob(&deadProbe)) == nil && had {
 						resting[at.index] = now.Add(knob(&deadRest))
 						e.wayStopped(s, network, chosenChain, before)
-						e.blame(s, at.index, now)
+						e.blame(s, at.index, e.steady.didWellUntil(network, chosenChain, time.Now()), now)
 					}
 				} else {
 					e.setSteadiness(SteadyMoved)
@@ -695,7 +695,7 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 // envAlone is what chain c is built with on its own, beside the session: a
 // session of its own, of one connection.
 func (e *Engine) envAlone(c config.Chain) transport.Env {
-	return transport.Env{Logger: e.log, Prove: true, PortLimits: e.limitsHere, RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}
+	return transport.Env{Logger: e.log, Prove: true, ProveSize: e.proofSize(e.networkNow(), time.Now()), PortLimits: e.limitsHere, RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}
 }
 
 // envFor is what chain c of session s is built with: one connection to its
@@ -703,7 +703,7 @@ func (e *Engine) envAlone(c config.Chain) transport.Env {
 // its ways told of.
 func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split bool) transport.Env {
 	return transport.Env{Logger: e.log, Keep: s.keep.Load(), Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
-		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Prove: true, Trial: s.trial, PortLimits: e.limitsHere,
+		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Prove: true, ProveSize: e.proofSize(e.networkNow(), time.Now()), Trial: s.trial, PortLimits: e.limitsHere,
 		RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), WARP: e.warpWays, System: e.systemResolvers}
 }
 
@@ -767,6 +767,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 		return nil, false, ctx.Err()
 	case did.proof.health == choked:
 		if counted && e.surelyChoked(ctx, s, ch, did.proof) {
+			e.noteShort(network, profiled, did.proof.came, did.proof.lived, time.Now())
 			if again = e.anotherName(network, profiled, ch); !again {
 				did.err = errChoked
 				e.checked(s, network, at.profile.Chains, i, did)

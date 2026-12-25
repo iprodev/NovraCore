@@ -53,6 +53,10 @@ type Dialer interface {
 	// by the name it wants, or by what it speaks. Where it could, that
 	// is looked at before the destination is reached.
 	Sniffs() bool
+	// NameOnly reports whether dst is an address that is no one's, which an
+	// application was given for a site: that can be reached by its name alone,
+	// which is looked for whatever Sniffs says.
+	NameOnly(dst transport.Address) bool
 	// DialStream opens a stream to dst, of which seen says what was
 	// learned; it is empty where nothing was looked at.
 	DialStream(ctx context.Context, dst transport.Address, seen Seen) (net.Conn, error)
@@ -218,7 +222,7 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 	// takes as long as it takes.
 	defer cancel()
 
-	if !in.dial.Sniffs() || serverFirst[flow.Dst.Port()] {
+	if !in.dial.Sniffs() && !in.dial.NameOnly(dst) || serverFirst[flow.Dst.Port()] {
 		// Nothing to wait for: the destination is reached first, and
 		// the application is told what came of it, as by the
 		// destination itself.

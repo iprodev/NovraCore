@@ -87,6 +87,8 @@ type netSteady struct {
 	pairs  map[string]*pairAt  // by pair: key + " " + kind
 	chains map[string]*chainAt // by chain digest
 	addrs  map[string]*addrAt  // by key
+	// lost: the last connection there was lost (well.go).
+	lost bool
 	// losses are when counted ways that lived less than unsteadyLived
 	// were lost (one for losses within youngIncident), within
 	// unsteadyWithin; and guarded, until when the network is unsteady.
@@ -122,6 +124,7 @@ type chainAt struct {
 	inRow int       // its ways lost young in a row
 	last  time.Time // the last of them
 	held  time.Time // when one of its ways last held
+	stood stood     // how it did when it last did well as the one in use
 }
 
 // addrAt is an address that rests as a whole.
@@ -380,6 +383,23 @@ func (st *steady) stoppedByDNS(network string, c config.Chain, now time.Time) (r
 	return r, fresh
 }
 
+// stoppedShort has c's kind of way rest at its address on network from the first
+// time, one of it having been stopped soon after it was taken for one that
+// carries (short.go).
+func (st *steady) stoppedShort(network string, c config.Chain, now time.Time) (rested, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	key := st.keyLocked(c)
+	if key == "" {
+		return rested{}, false
+	}
+	p := st.net(network).pair(key + " " + kindOf(c))
+	if now.Before(p.until) {
+		return rested{}, false
+	}
+	return p.rest(key, kindOf(c), now), true
+}
+
 // restsByDNS reports whether c's kind rests at its address on network for
 // having been stopped while a way over DNS answered.
 func (st *steady) restsByDNS(network string, c config.Chain, now time.Time) bool {
@@ -615,6 +635,10 @@ func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.WayNews) {
 	now := time.Now()
 	e.fateOf(s, network, c, n)
+	short := n.Lost && n.Counted && e.noteShort(network, c, n.Received, n.Lived, now)
+	if n.Lost || n.Held {
+		e.noteLong(network, s.held().Chains, c, n.Received)
+	}
 	if n.Left || n.Held && n.Received < transport.ProofSize {
 		return
 	}
@@ -626,6 +650,9 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 	e.noteWay(network, c, n, now)
 	e.noteLostCarried(network, s.held().Chains, c, n, now)
 	r, ok := e.steady.news(network, c, n, now)
+	if !ok && short {
+		r, ok = e.steady.stoppedShort(network, c, now)
+	}
 	if !ok {
 		return
 	}

@@ -49,6 +49,8 @@ type PingOptions struct {
 	Ways bool
 	// Forms, with Ways, times every form of each kind too.
 	Forms bool
+	// proves is with how much, at the least, a way is filled (short.go).
+	proves uint64
 }
 
 // DefaultPingURL is a page that answers 204 at once, for the asking.
@@ -357,7 +359,9 @@ func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinge
 	bctx, cancel := context.WithDeadline(ctx, start.Add(o.Timeout))
 	defer cancel()
 	c = e.warpReady(e.networkNow(), c)
-	ch, err := chain.Build(bctx, e.cfg.Registry, e.envAlone(c), c)
+	env := e.envAlone(c)
+	env.ProveSize = max(env.ProveSize, o.proves)
+	ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return pinged{}, err
 	}

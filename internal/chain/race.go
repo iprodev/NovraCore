@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -73,15 +74,22 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 	// Room for every attempt, so that none waits to say how it went.
 	outcomes := make(chan outcome, len(order))
 	done := make(chan struct{})
-	// over closes what the attempts still running build, once they have
-	// ended, and then says that it is all over.
-	over := func(running int) {
+	// over closes what was built for nothing, and what the attempts still
+	// running build, once they have ended, side by side, and then says that it
+	// is all over.
+	over := func(running int, built *Chain) {
 		go func() {
-			for ; running > 0; running-- {
-				if o := <-outcomes; o.ch != nil {
-					o.ch.Close()
+			var closing sync.WaitGroup
+			shut := func(ch *Chain) {
+				if ch != nil {
+					closing.Go(func() { ch.Close() })
 				}
 			}
+			shut(built)
+			for ; running > 0; running-- {
+				shut((<-outcomes).ch)
+			}
+			closing.Wait()
 			close(done)
 		}()
 	}
@@ -173,7 +181,7 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 		}
 		select {
 		case <-ctx.Done():
-			over(running)
+			over(running, nil)
 			return Result{Index: -1, Failures: failed(order, failures), Done: done}
 		case <-tick:
 			due = true
@@ -186,13 +194,12 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 				// Built as the race was called off: select chose this
 				// outcome over the end of ctx, which was there as well.
 				// A race called off comes to nothing.
-				o.ch.Close()
-				over(running)
+				over(running, o.ch)
 				return Result{Index: -1, Failures: failed(order, failures), Done: done}
 			}
 			if o.err == nil {
 				cancel() // the others
-				over(running)
+				over(running, nil)
 				return Result{Index: order[o.at], Chain: o.ch, Failures: failed(order, failures), Done: done}
 			}
 			failures[o.at] = o.err

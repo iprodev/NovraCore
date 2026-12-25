@@ -79,6 +79,10 @@ type deviceRoute struct{ t *tunnelDevice }
 
 func (d deviceRoute) Sniffs() bool { return d.t.route.Load().dial.Sniffs() }
 
+func (d deviceRoute) NameOnly(dst transport.Address) bool {
+	return d.t.route.Load().dial.NameOnly(dst)
+}
+
 func (d deviceRoute) DialStream(ctx context.Context, dst transport.Address, seen ingress.Seen) (net.Conn, error) {
 	return d.t.route.Load().dial.DialStream(ctx, dst, seen)
 }

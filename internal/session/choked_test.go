@@ -260,3 +260,49 @@ func TestAWayIsFilled(t *testing.T) {
 		t.Error("filled without being asked to")
 	}
 }
+
+// Where more is asked for (Env.ProveSize), as where a way was stopped soon after
+// it was taken, the server fills the way with so much; and one of before, which
+// has no more than 64 KiB to give, is asked for that.
+func TestAWayIsFilledWithMore(t *testing.T) {
+	proofOf := func(srv testServer, after int64, size uint64) transport.Proof {
+		t.Helper()
+		w := newChokingWay(t, srv.addr)
+		w.after.Store(after)
+		tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), transport.Env{Prove: true, ProveSize: size})
+		if err := tn.Warm(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		tn.Quiet(true)
+		var p transport.Proof
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			var ok bool
+			if p, ok = tn.Proof(); !ok {
+				t.Fatal("not filled")
+			}
+			if p.Came == p.Asked {
+				break
+			}
+		}
+		return p
+	}
+	srv := startEchoServer(t, true)
+	for _, size := range []uint64{0, transport.ProofSize, 2 * transport.ProofSize, transport.ProofMost} {
+		want := max(size, transport.ProofSize)
+		if p := proofOf(srv, 0, size); p.Asked != want || p.Came != want {
+			t.Errorf("asked for %d: %+v", size, p)
+		}
+	}
+	// A network that stops a connection after 100 KB.
+	if p := proofOf(srv, 100<<10, 0); p.Came != p.Asked {
+		t.Errorf("64 KiB of 100 KB did not come: %+v", p)
+	}
+	if p := proofOf(srv, 100<<10, 2*transport.ProofSize); p.Came >= p.Asked || p.Came < transport.ProofSize {
+		t.Errorf("128 KiB came over a connection stopped after 100 KB: %+v", p)
+	}
+	serverFillsMore = false
+	defer func() { serverFillsMore = true }()
+	if p := proofOf(startEchoServer(t, true), 0, 2*transport.ProofSize); p.Asked != transport.ProofSize || p.Came != p.Asked {
+		t.Errorf("of a server that fills with 64 KiB: %+v", p)
+	}
+}

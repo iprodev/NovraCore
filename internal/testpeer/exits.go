@@ -32,7 +32,9 @@ type Exits struct {
 	mu      sync.Mutex
 	broken  map[string]bool
 	silent  map[string]bool
+	cuts    map[string]int // how often those of a name were cut
 	slow    map[string]time.Duration
+	stuck   map[string]chan struct{}
 	built   []string
 	open    int
 	dials   int
@@ -46,7 +48,7 @@ type Exits struct {
 
 // NewExits returns a set of exits that all work.
 func NewExits() *Exits {
-	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, slow: map[string]time.Duration{}, holding: map[string]int{}}
+	return &Exits{broken: map[string]bool{}, silent: map[string]bool{}, cuts: map[string]int{}, slow: map[string]time.Duration{}, stuck: map[string]chan struct{}{}, holding: map[string]int{}}
 }
 
 // Clashes returns the names two open exits held at the same time, once
@@ -84,11 +86,33 @@ func (x *Exits) Silence(name string, on bool) {
 	x.silent[name] = on
 }
 
+// Cut makes the exits of a name that are built carry nothing any more, as a
+// network that stops the connections there are; those built after it do.
+func (x *Exits) Cut(name string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.cuts[name]++
+}
+
 // Slow makes every stream through the named exit take d longer to open.
 func (x *Exits) Slow(name string, d time.Duration) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.slow[name] = d
+}
+
+// Stick has the exit of a name be closed only once that ends, or ends it: what
+// closes one waits.
+func (x *Exits) Stick(name string, on bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if over := x.stuck[name]; over != nil {
+		close(over)
+	}
+	delete(x.stuck, name)
+	if on {
+		x.stuck[name] = make(chan struct{})
+	}
 }
 
 // Builds returns the names of the exits built since it was last asked, in
@@ -176,7 +200,7 @@ func (x *Exits) Spec() transport.Spec {
 				}
 				x.holding[name]++
 			}
-			return &fakeExit{exits: x, name: options.Name, packets: options.Packets, holds: options.Holds}, nil
+			return &fakeExit{exits: x, name: options.Name, packets: options.Packets, holds: options.Holds, cuts: x.cuts[options.Name]}, nil
 		},
 		Holds: func(raw json.RawMessage) []string {
 			var options exitOptions
@@ -207,6 +231,7 @@ type fakeExit struct {
 	name    string
 	packets bool
 	holds   []string
+	cuts    int // of its name, when it was built
 	once    sync.Once
 }
 
@@ -222,6 +247,11 @@ func (f *fakeExit) Capabilities() transport.Capability {
 func (f *fakeExit) Close() error {
 	f.once.Do(func() {
 		f.exits.mu.Lock()
+		if over := f.exits.stuck[f.name]; over != nil {
+			f.exits.mu.Unlock()
+			<-over
+			f.exits.mu.Lock()
+		}
 		f.exits.open--
 		for _, name := range f.holds {
 			f.exits.holding[name]--
@@ -234,7 +264,7 @@ func (f *fakeExit) Close() error {
 func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
 	f.exits.mu.Lock()
 	f.exits.dials++
-	silent := f.exits.silent[f.name]
+	silent := f.exits.silent[f.name] || f.exits.cuts[f.name] > f.cuts
 	slow := f.exits.slow[f.name]
 	f.exits.reached = append(f.exits.reached, dst.String())
 	f.exits.through = append(f.exits.through, f.name+">"+dst.String())

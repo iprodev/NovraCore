@@ -140,8 +140,8 @@ func (s *Server) Serve(ctx context.Context, pc net.PacketConn) error {
 
 // run is one peer: DTLS, SCTP, then its data channels, until it is quiet
 // too long or ctx is done.
-func (s *Server) run(ctx context.Context, pr *peer, local net.Addr, logger *slog.Logger) {
-	ctx, cancel := context.WithCancel(ctx)
+func (s *Server) run(serving context.Context, pr *peer, local net.Addr, logger *slog.Logger) {
+	ctx, cancel := context.WithCancel(serving)
 	defer cancel()
 	pr.heard.Store(time.Now().UnixNano())
 	go func() {
@@ -183,7 +183,9 @@ func (s *Server) run(ctx context.Context, pr *peer, local net.Addr, logger *slog
 		if err != nil {
 			return
 		}
-		go s.Handle(ctx, NewStream(dc, local, pr.addr, nil))
+		// Under what the server runs under, not the peer: a session that began
+		// here may go on over another.
+		go s.Handle(serving, NewStream(dc, local, pr.addr, nil))
 	}
 }
 

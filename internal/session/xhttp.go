@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -62,10 +63,19 @@ const (
 )
 
 const (
-	// xhttpMaxPost is the most a POST of packet-up carries.
-	xhttpMaxPost = 256 << 10
-	// xhttpPosts is how many POSTs may be under way at once.
-	xhttpPosts = 4
+	// xhttpMaxPost is the most a POST of packet-up carries. The server has
+	// nothing of one before it has it whole, and so one carries no more than
+	// goes up in xhttpPostFor, as POSTs were found to: xhttpFirstPost before
+	// that is known, and xhttpLeastPost at the least.
+	xhttpMaxPost   = 256 << 10
+	xhttpFirstPost = 16 << 10
+	xhttpLeastPost = 8 << 10
+	xhttpPostFor   = 250 * time.Millisecond
+	// xhttpPosts is how many POSTs may be under way at once; and, where all go
+	// over one connection, xhttpPostsFull how many as long as each that goes
+	// beside so many is as large as a POST is to be.
+	xhttpPosts     = 4
+	xhttpPostsFull = 16
 	// xhttpBuffer bounds what waits to go up, or to be read.
 	xhttpBuffer = 4 << 20
 	// XHTTPContentType is what the server says its long answer is: a
@@ -538,7 +548,12 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 		return nil, shown, handshakeError(ctx, err)
 	}
 	rt.settled()
-	return (&leg{conn: secure, raw: c.conn, shown: shown, close: func() { c.close() }}).agreedOn(agreed), shown, nil
+	l = &leg{conn: secure, raw: c.conn, shown: shown, close: func() { c.close() }}
+	if rt.h2 {
+		// Over the connection that brings the session's answers too.
+		l.news = c.news
+	}
+	return l.agreedOn(agreed), shown, nil
 }
 
 // ask begins a leg over rt: its long GET, answered. The GET comes first:
@@ -615,6 +630,33 @@ type xhttpClient struct {
 	// ctx ends when the leg does, and with it every request.
 	ctx    context.Context
 	cancel context.CancelFunc
+	// posts are the POSTs under way, and how quickly they go; answered, when
+	// one last was, in nanoseconds since the epoch.
+	mu       sync.Mutex
+	posts    flow
+	answered atomic.Int64
+}
+
+// news is when the server last answered a POST: it has what that carried,
+// though the session's own answer to it may not have come yet.
+func (c *xhttpClient) news() time.Time {
+	at := c.answered.Load()
+	if at == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, at)
+}
+
+// postSize is how much the next POST carries, at the most.
+func (c *xhttpClient) postSize() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	least := xhttpLeastPost
+	r, known := c.posts.rate()
+	if !known {
+		least = xhttpFirstPost
+	}
+	return min(max(int(r*xhttpPostFor.Seconds()), least), xhttpMaxPost)
 }
 
 // header has a request say what a browser's does. Without TLS it is there to be
@@ -671,29 +713,53 @@ func (c *xhttpClient) download() {
 
 // packetsUp sends what is written in POSTs, each with its place.
 func (c *xhttpClient) packetsUp() {
-	slots := make(chan struct{}, xhttpPosts)
-	var seq uint64
-	var failed sync.Once
+	var (
+		seq    uint64
+		failed sync.Once
+		under  atomic.Int32
+	)
+	most := int32(xhttpPosts)
+	if c.rt.h2 {
+		most = xhttpPostsFull
+	}
+	// What waits goes, together, once there are fewer than xhttpPosts under way;
+	// what fills one goes at once, for those under way may have been small, and a
+	// quick line would be idle behind them.
+	goes := func(waiting int) bool {
+		n := under.Load()
+		return waiting > 0 && n < xhttpPosts || n < most && waiting >= c.postSize()
+	}
 	for {
-		chunk, err := c.conn.out.take(xhttpMaxPost)
+		if err := c.conn.out.wait(goes); err != nil {
+			return
+		}
+		chunk, err := c.conn.out.take(c.postSize())
 		if err != nil {
 			return
 		}
-		select {
-		case slots <- struct{}{}:
-		case <-c.ctx.Done():
-			return
-		}
-		n := seq
+		n, more := seq, c.conn.out.waiting() > 0
 		seq++
+		under.Add(1)
+		c.mu.Lock()
+		as := c.posts.give(len(chunk), more, time.Now())
+		c.mu.Unlock()
 		go func() {
-			defer func() { <-slots }()
+			defer func() {
+				under.Add(-1)
+				c.conn.out.wake()
+			}()
 			if err := c.post(c.base+"/"+strconv.FormatUint(n, 10), chunk); err != nil {
 				failed.Do(func() {
 					c.s.logger.Debug("a POST failed; the leg ends", "err", err)
 					c.closeWith(err)
 				})
+				return
 			}
+			now := time.Now()
+			c.answered.Store(now.UnixNano())
+			c.mu.Lock()
+			c.posts.comes(len(chunk), as, now)
+			c.mu.Unlock()
 		}()
 	}
 }
@@ -912,6 +978,34 @@ func (p *halfPipe) read(b []byte) (int, error) {
 	}
 	p.cond.Broadcast()
 	return n, nil
+}
+
+// wait waits until so many bytes wait to be taken as ok says will do, asked
+// again whenever that changes, and on wake.
+func (p *halfPipe) wait(ok func(waiting int) bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for !ok(len(p.buf)) && p.err == nil {
+		p.cond.Wait()
+	}
+	if len(p.buf) == 0 {
+		return p.err
+	}
+	return nil
+}
+
+// wake has what waits asked again whether it may go on.
+func (p *halfPipe) wake() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cond.Broadcast()
+}
+
+// waiting is how many bytes there are to take.
+func (p *halfPipe) waiting() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.buf)
 }
 
 // take waits for bytes and returns at most max of them, without regard to

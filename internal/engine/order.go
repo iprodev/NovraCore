@@ -245,7 +245,8 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 // young lately: the kinds that held on the network; those not tried at
 // their address, at addresses that do not rest first; the others; those
 // lost young at their address before; the ways over DNS; and the kinds
-// that carry little here (small.go).
+// that carry little here (small.go). Of those that did not hold, the ones like
+// one that was stopped soon after it was taken come last (short.go).
 func (e *Engine) moveOrder(network string, chains []config.Chain, from int, now time.Time) []int {
 	peer := chains[from].Peer()
 	seen := map[string]bool{}
@@ -282,7 +283,8 @@ func (e *Engine) moveOrder(network string, chains []config.Chain, from int, now 
 			other = append(other, i)
 		}
 	}
-	return slices.Concat(held, untried, behind, other, young, dns, little)
+	rest := e.shortLast(network, chains, slices.Concat(untried, behind, other, young), now)
+	return slices.Concat(held, rest, dns, little)
 }
 
 // exitOrder is the order the ways are tried in, one at a time, to take the

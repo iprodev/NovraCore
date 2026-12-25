@@ -61,6 +61,12 @@ type Tally struct {
 	Big    time.Time `json:"big,omitzero"`
 	Proven time.Time `json:"proven,omitzero"`
 	Tries  int       `json:"tries,omitempty"`
+	// Short is when a way of it was last stopped soon after it was taken,
+	// having brought what it was filled with; Brought, how much; and ToCDN,
+	// that it goes to a CDN over TCP (short.go).
+	Short   time.Time `json:"short,omitzero"`
+	Brought uint64    `json:"brought,omitempty"`
+	ToCDN   bool      `json:"to_cdn,omitempty"`
 	// lastYoung is when the last way was lost young.
 	lastYoung time.Time
 }
@@ -143,6 +149,8 @@ const (
 	carriedSmall
 	carriedBig
 	provenOnce
+	// stoppedShort: stopped soon after it was taken for one that carries.
+	stoppedShort
 )
 
 // fresh returns the tallies, read from the memory the first time.
@@ -221,6 +229,8 @@ func (e *Engine) noteWith(network string, c config.Chain, what freshOutcome, now
 		t.Big = now
 	case provenOnce:
 		t.Proven = now
+	case stoppedShort:
+		t.Short = now
 	}
 	if also != nil {
 		also(t)
@@ -396,6 +406,9 @@ type failures struct {
 func (f *failures) add(one failureOf) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if slices.ContainsFunc(f.list, func(o failureOf) bool { return o.index == one.index }) {
+		return // it had another turn
+	}
 	f.list = append(f.list, one)
 }
 

@@ -696,9 +696,7 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 	}()
 	giveUp := func(why error) (*chain.Chain, *phase.Phases, error) {
 		cancel()
-		if b := <-done; b.ch != nil {
-			b.ch.Close()
-		}
+		h.e.shut((<-done).ch)
 		return nil, steps, why
 	}
 	tick := time.NewTicker(20 * time.Millisecond)
@@ -820,7 +818,7 @@ func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c co
 		up()
 		did, err := e.probeAndProve(ctx, ch, s.settings.Health.Targets, func() { h.search(way.Endpoint) })
 		if ctx.Err() != nil {
-			ch.Close()
+			e.shut(ch)
 			return nil, steps, did, ctx.Err()
 		}
 		h.fared(way, steps, err, did.attrs()...)
@@ -834,7 +832,7 @@ func (e *Engine) connectWARP(ctx, ahead context.Context, s *session, i int, c co
 			e.mu.Unlock()
 			return ch, steps, did, nil
 		}
-		ch.Close()
+		e.shut(ch)
 		last = err
 		if errors.Is(err, errChoked) {
 			// The tunnel is no good any more: unlike a way of a server's, it is
