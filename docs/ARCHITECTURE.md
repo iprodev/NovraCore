@@ -758,15 +758,29 @@ Implemented:
     the genuine. After 4 s it is given up.
   - *Once it answers* the queries go there, and to a resolver one every 2 s, then
     every 10 s, so that these stay known. How many are out at once is found from
-    what the line brings (`carrier/window.go`), not from a budget: it doubles from
-    16 each round trip while the answers grow with it; then it is a quarter over
-    what the line brought within its least round trip, and just that for a while
-    where more was lost than is usual on the line, or the answers came to wait.
-    Loss that is the line's own is told from too many queries by asking for less:
-    where as much comes, the line was full; where less does, it was not. A query
-    passed by the answer to a later one for longer than a quarter of a round trip
-    is asked again: the server has the answer, if it was that which was lost.
-    UDP sockets are used for 64 queries each, three at a time: one for each query
+    what the line brings (`carrier/window.go`), not from a budget. It doubles from
+    16 each round trip while more is answered each time and the answers do not come
+    to wait. Then it stays for some round trips, and is a quarter wider on trial: if
+    more comes, that is kept and more tried at once; if not, it is as it was, and
+    the next trial is later, after 4 round trips to 32. Where queries are lost, one
+    with fewer goes before each: if as much comes, the rest were lost for being too
+    many, as on a line that drops what is over so many a second. So neither chance
+    loss nor a phone's uneven line holds it back: a window of what came within the
+    least round trip, as was tried first, found 33 answers a second on a simulated
+    line of 80 ms, 40 ms later on average, that carries 500, and this one 430.
+    Where all the answers of two round trips wait 100 ms or more, or more is lost
+    than is usual there, it goes back to what came.
+  - *What is lost* there is asked again: the server has the answer still, if it was
+    that which was lost. A query is lost if the answer to a later one over the same
+    socket came a quarter of a round trip before (over another socket, whose way may
+    be another, a whole one), told only by answers to queries asked once: an answer
+    to one asked twice may be to the first, and taken for the second would have all
+    those asked in between asked again, and their answers the next ones, and so on
+    (seen in the laboratory: 436 of 725 queries in a quarter of a second). Where the
+    answer to one asked again comes sooner than any can, it was only late, and from
+    then on it is waited longer. With all those out lost no answer tells it: once it
+    was quiet for longer than an answer takes, one more is asked, window or not.
+  - UDP sockets are used for 64 queries each, three at a time: one for each query
     would fill a home router's table within a minute.
   - *When it falls silent* (nothing for two round trips and 0.3 s, though newer
     queries went out) what it left unanswered goes to the resolvers at once, to
@@ -880,7 +894,14 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   the queue, half as large as the data's, so that they never put data out,
   and while both wait at the client every other query begins with data; an
   answer is filled with whatever waits and fits what is left of it, past
-  what does not. While the client marks its
+  what does not. For a client that asks the server itself (core v0.88.0) the
+  segments wait by their numbers: one sent again goes before those after it, so
+  that what a way that ends takes with it does not wait for all the rest; one that
+  still waits stays as it is, since its header says when it was sent, by which KCP
+  knows how long the way takes; and none gets past one that does not fit what is
+  left of an answer, since KCP takes a windowful for lost where a later segment is
+  acknowledged first and it has nothing new to send (on a line of 1 Mbit/s half of
+  what went was that: 44 KB/s came, and 72 without). While the client marks its
   queries as ones that may come twice (it finds 5 % of them lost), two
   copies of a segment may wait at the server, and the newer one's place is
   taken: with one, over a line of 300 ms that lost 30 % each way, 32 KiB
@@ -987,6 +1008,12 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   window is 64 KB of packets of the link's size (64 to 256 packets: 72 in
   TXT answers, 151 in AAAA, 256 in A), and each end receives up to 256, so
   that small packets keep as much in flight; the DNS link's queues hold 256.
+  For a client that asks the server itself (§6.2) the server's window follows the
+  line (core v0.88.0, `session/follow.go`), as 64 KB each round trip would be the
+  limit there: twice as wide where a round trip's worth was taken and a query found
+  nothing left, up to 256 packets; and where more than half of it waited all through
+  four round trips, twice the rest, down to 16. At 140 ms and 12 Mbit/s that is 650
+  to 770 KB/s for 300, and on a line that carries little, messages wait less.
   Fast retransmission stays off: resolvers with different delays reorder
   packets, and it then resends what was not lost.
 - **Forward error correction: measured, and not built** (2026-12-11).
