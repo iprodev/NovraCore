@@ -102,9 +102,12 @@ func (q *packetQueue) push(p []byte) {
 		}
 	case c.Keyed && q.replace(c.Key, p):
 	default:
-		at := len(q.data)
-		for q.inOrder && c.Keyed && at > 0 && q.data[at-1].keyed && q.data[at-1].key > c.Key {
-			at--
+		at := -1
+		if q.inOrder && c.Keyed {
+			at = slices.IndexFunc(q.data, func(o queued) bool { return o.keyed && o.key > c.Key })
+		}
+		if at < 0 {
+			at = len(q.data)
 		}
 		q.data = slices.Insert(q.data, at, queued{p: p, key: c.Key, keyed: c.Keyed})
 		if len(q.data) > q.limit {

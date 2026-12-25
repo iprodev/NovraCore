@@ -128,12 +128,9 @@ type Prober interface {
 // does not). The wire above makes its queries of a size that fits every one of them,
 // gives how one is written under another name, and reads the answers to such as those
 // to its own.
-// Itself says whether that server answers now, and the queries go to it as they come, and
-// not as a resolver's budget lets them.
 type Renamer interface {
 	OtherNames() []string
 	RenameWith(rename func(query []byte, name string) ([]byte, error))
-	Itself() bool
 }
 
 // PacketSizer reports the largest packet a link can carry.

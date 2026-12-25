@@ -1263,9 +1263,6 @@ func (p *pool) OtherNames() []string {
 	return slices.Clone(p.its.names)
 }
 
-// Itself reports whether the tunnel's server itself answers now, and queries go to it.
-func (p *pool) Itself() bool { return p.its != nil && p.its.answers() }
-
 // RenameWith takes how a query is written under one of them.
 func (p *pool) RenameWith(rename func(query []byte, name string) ([]byte, error)) {
 	if p.its != nil {

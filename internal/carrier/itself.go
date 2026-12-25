@@ -1063,13 +1063,6 @@ func (s *itself) twins() bool {
 	return s.state != itsClosed || s.rename != nil && !s.stats.Asked && !time.Now().Before(s.until)
 }
 
-// answers reports whether the server itself answers.
-func (s *itself) answers() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.state == itsOpen
-}
-
 // open reports whether the server itself answers, or did a moment ago.
 func (s *itself) open() bool {
 	s.mu.Lock()

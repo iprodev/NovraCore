@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,10 +92,6 @@ type ClientConn struct {
 	// twins tells, where the link may send a query twice, whether it does
 	// now (transport.Twinner).
 	twins func() bool
-	// itself tells whether the server itself is asked now, with no budget
-	// (transport.Renamer), and polls then how many queries are owed.
-	itself func() bool
-	polls  *polls
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -178,9 +173,6 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 	}
 	if tw, ok := link.(transport.Twinner); ok {
 		c.twins = tw.Twins
-	}
-	if rn, ok := link.(transport.Renamer); ok && len(zones) > 1 {
-		c.itself, c.polls = rn.Itself, newPolls()
 	}
 	if ct, ok := link.(transport.CarryTeller); ok {
 		ct.TellCarried(func(resp []byte) bool {
@@ -398,11 +390,6 @@ func (c *ClientConn) send(packets [][]byte) error {
 	if err != nil {
 		return err
 	}
-	if c.polls != nil {
-		if prefix, ok := splitName(name.String(), c.cfg.Zone); ok {
-			c.polls.asked(strings.ToLower(prefix))
-		}
-	}
 	_, err = c.link.WriteTo(msg, transport.PeerAddr{})
 	return err
 }
@@ -522,9 +509,6 @@ func (c *ClientConn) recvLoop() {
 			// seconds where the resolvers' budgets pace them. What comes
 			// later rides on a query the server holds, or the next poll.
 			c.dropOwedPolls()
-			if c.polls != nil {
-				c.polls.answered(question, false, true, time.Now())
-			}
 			continue
 		}
 		if packets = taken.fresh(question, packets); len(packets) == 0 {
@@ -542,12 +526,7 @@ func (c *ClientConn) recvLoop() {
 		// One more query in flight for an answer the server filled: it
 		// has more waiting than the queries now under way carry.
 		owed := 1
-		filled := room > 0 && len(payload) >= rec.capacity(room)*6/10
-		if c.polls == nil {
-			if filled {
-				owed = 2
-			}
-		} else if more := c.polls.answered(question, filled, false, time.Now()); filled && (more || !c.itself()) {
+		if room > 0 && len(payload) >= rec.capacity(room)*6/10 {
 			owed = 2
 		}
 		for range owed {

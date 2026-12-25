@@ -113,6 +113,35 @@ func TestTheQueueLetsWhatFitsPast(t *testing.T) {
 	same(t, drain(q), "a long acks", "1 long packet", "2 long packet")
 }
 
+// Where segments wait by their numbers, one sent again goes before those after it; its copy
+// that waits stays, also where two may; and a small one does not get past one that does not
+// fit what is left of an answer, but past one that fits none.
+func TestTheQueueInOrder(t *testing.T) {
+	q := newPacketQueue(8)
+	q.classifyWith(byFirstByte)
+	q.order(true)
+	q.allow(2)
+	for _, p := range []string{"4 new", "5", "x", "7", "3 again", "2 again", "8", "4 again", "6 late"} {
+		q.push([]byte(p))
+	}
+	if n := q.waiting(); n != 8 {
+		t.Errorf("%d wait", n)
+	}
+	short := func(p []byte) bool { return len(p) < 3 }
+	if p := q.takeFit(short, false); p != nil {
+		t.Errorf("%q got past the first", p)
+	}
+	if p := q.takeFit(short, true); string(p) != "5" {
+		t.Errorf("past those that fit no answer went %q", p)
+	}
+	same(t, drain(q), "2 again", "3 again", "4 new", "x", "6 late", "7", "8")
+	q.push([]byte("a1"))
+	q.push([]byte("9 long one"))
+	if p := q.takeFit(short, false); string(p) != "a1" {
+		t.Errorf("acknowledgements first, not %q", p)
+	}
+}
+
 // While data and acknowledgements both wait, every other query is the
 // data's; and however many acknowledgements come, none puts out data.
 func TestAcknowledgementsLeaveRoomForData(t *testing.T) {

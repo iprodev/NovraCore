@@ -223,6 +223,69 @@ func TestAQueryUnderTwoNamesIsOne(t *testing.T) {
 	}
 }
 
+// The server says of a client how many packets it took, how few were left, and whether it
+// asks the server itself: under a name of others', not under the zone, as through a resolver.
+func TestWhatAClientTakes(t *testing.T) {
+	var others atomic.Pointer[[]Zone]
+	z, names := mustZone(t, "t.example.com"), zonesOf(t, "a.example")
+	others.Store(&names)
+	srv, addr := startOthers(t, &others)
+	id := NewClientID()
+	ask := func(under *Zone, packets ...[]byte) {
+		t.Helper()
+		name, err := fullShape.encode(Native.AppendUpstream(nil, id, false, packets), z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, _ := buildQuery(name, RecordTXT)
+		if under != nil {
+			if q, err = Rename(q, z, *under); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := dialLink(t, addr)
+		defer link.Close()
+		link.WriteTo(q, nil)
+		link.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, _, err := link.ReadFrom(make([]byte, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ask(nil, []byte("up"))
+	_, client, err := srv.Sessions().ReadFrom(make([]byte, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	says := func(taken, left int, itself bool) {
+		t.Helper()
+		if a, b, c := srv.Pace(client); a != taken || b != left || c != itself {
+			t.Errorf("%d taken, %d left, itself %v; want %d, %d, %v", a, b, c, taken, left, itself)
+		}
+	}
+	says(0, 0, false)
+	big := make([]byte, srv.MaxPacketSize())
+	for range 5 {
+		srv.Sessions().WriteTo(big, client)
+	}
+	ask(nil)
+	says(1, 4, false)
+	ask(&names[0])
+	ask(&names[0])
+	says(2, 2, true)
+	says(0, 0, true)
+	for range 3 {
+		ask(&names[0])
+	}
+	says(2, 0, true)
+	if _, _, itself := srv.Pace(ClientAddr(NewClientID())); itself {
+		t.Error("one that never asked anything asks the server itself")
+	}
+	time.Sleep(itselfLasts)
+	ask(nil)
+	says(0, 0, false)
+}
+
 // renaming is a link that has the server asked under other names, every other query.
 type renaming struct {
 	udpLink
@@ -232,7 +295,6 @@ type renaming struct {
 	most   atomic.Int32 // the longest name a query went under
 }
 
-func (l *renaming) Itself() bool                                      { return false }
 func (l *renaming) OtherNames() []string                              { return l.names }
 func (l *renaming) RenameWith(f func([]byte, string) ([]byte, error)) { l.rename = f }
 
