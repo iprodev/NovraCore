@@ -68,8 +68,8 @@ const (
 	windowSays = 8
 	// windowHold is how many rounds no more is asked for once too much was: twice as
 	// many each time more was asked for in vain, up to windowHolds.
-	windowHold  = 8
-	windowHolds = 64
+	windowHold  = 4
+	windowHolds = 32
 	// windowTells is how many outcomes tell whether less comes where less is asked for.
 	windowTells = 48
 )
@@ -82,9 +82,10 @@ func (w *window) room() int { return int(w.size) }
 // filled notes that a query waited for room.
 func (w *window) filled() { w.full = true }
 
-// came notes an answer at now, trip after its query; sure is that the trip is that query's,
-// not one of a query asked twice.
-func (w *window) came(now time.Time, trip time.Duration, sure bool) {
+// came notes an answer at now, trip after its query, of which the server may have held it
+// for so long for want of anything to send; sure is that the trip is that query's, not one of
+// a query asked twice.
+func (w *window) came(now time.Time, trip, held time.Duration, sure bool) {
 	if w.baseAt.IsZero() || now.Sub(w.baseAt) >= windowBase {
 		w.before, w.least, w.baseAt = w.least, 0, now
 	}
@@ -101,7 +102,7 @@ func (w *window) came(now time.Time, trip time.Duration, sure bool) {
 		return
 	}
 	w.answered++
-	w.trips += trip
+	w.trips += max(trip-held, w.base)
 	w.over(now)
 }
 
@@ -138,7 +139,8 @@ func (w *window) over(now time.Time) {
 		return // it was not asked for more
 	}
 	if !w.seen {
-		w.usual, w.seen = min(share, 0.5), true
+		// What a line loses is not known from a few queries.
+		w.usual, w.seen = min(max(share, 0.05), 0.5), true
 	}
 	// Chance alone loses more in one round than in another, of few queries the most.
 	chance := 2 * math.Sqrt(max(w.usual, 0.05)*(1-min(w.usual, 0.95))/float64(n))
@@ -151,8 +153,13 @@ func (w *window) over(now time.Time) {
 		}
 		w.doubling, w.steady, w.flat = !w.steady, true, 0
 		w.less, w.lessTook, w.lessCame = 0, 0, 0
-		w.holds = min(windowHolds, max(windowHold, 2*w.holds))
-		w.hold = w.holds
+		if w.hold == 0 {
+			w.holds = min(windowHolds, max(windowHold, 2*w.holds))
+			w.hold = w.holds
+		} else {
+			// It was not asked for more: it carries less than it did, or that was chance.
+			w.hold = max(w.hold, windowHold)
+		}
 		// What came of it is what the line carries.
 		w.rates = [windowRates]float64{rate}
 		w.at, w.lowered, w.from = 1, now, time.Time{}
@@ -200,7 +207,7 @@ func (w *window) set() {
 	w.size = slices.Max(w.rates[:]) * w.base.Seconds()
 	if w.hold == 0 {
 		// Those that will be lost by chance take places too.
-		w.size = w.size*windowOver/(1-w.usual) + 3
+		w.size = w.size*windowOver/(1-w.usual) + 2
 	}
 	w.size = min(windowMost, max(windowLeast, w.size))
 }

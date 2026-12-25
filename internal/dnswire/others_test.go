@@ -232,6 +232,7 @@ type renaming struct {
 	most   atomic.Int32 // the longest name a query went under
 }
 
+func (l *renaming) Itself() bool                                      { return false }
 func (l *renaming) OtherNames() []string                              { return l.names }
 func (l *renaming) RenameWith(f func([]byte, string) ([]byte, error)) { l.rename = f }
 

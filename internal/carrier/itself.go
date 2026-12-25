@@ -66,6 +66,9 @@ const (
 	itsHold = time.Second
 	// itsTries is how often one query is asked, over as long as itsLate.
 	itsTries = 4
+	// itsEarly is how often it is waited longer for one that was passed, since the answer
+	// came after all.
+	itsEarly = 3
 	// itsCopies is how many queries are out to it while it is not known to answer.
 	itsCopies = 16
 
@@ -194,8 +197,11 @@ type asked struct {
 	tries int
 	over  string // what it went over the last time; "" for more than one
 	st    *itsStream
-	// passed is when the answer to a query sent after it came first.
-	passed time.Time
+	sock  *itsSocket
+	// passed is when the answer to a query sent after it over the same socket came first;
+	// behind, over another, whose way may be another too; next, when the next query was
+	// sent, until when the server may hold this one.
+	passed, behind, next time.Time
 }
 
 // itself asks the tunnel's server itself, for a pool.
@@ -221,6 +227,7 @@ type itself struct {
 
 	out   map[question]*asked
 	order []*asked // those out, by when each was last sent
+	late  *asked   // the last one sent
 	given []*asked // those left to the resolvers: an answer may still come
 	win   *window
 
@@ -236,6 +243,7 @@ type itself struct {
 	over      string // over what it answers
 	last      time.Time
 	srtt      time.Duration
+	early     int       // how often a query was asked again too early, up to itsEarly
 	begun     time.Time // when it was first asked
 	resolvers time.Time // when a query last went to a resolver too
 	stats     ItselfStats
@@ -283,7 +291,7 @@ func (s *itself) beginLocked(now time.Time) {
 		s.stats.Asked = true
 	}
 	s.setLocked(itsAsking, now)
-	s.refused, s.dead, s.others = false, false, 0
+	s.refused, s.dead, s.others, s.early = false, false, 0, 0
 	// Where it answered over TCP before, that is not waited for.
 	if s.over == itselfTCP {
 		s.connectLocked()
@@ -359,7 +367,11 @@ func (s *itself) outLocked() int {
 // postLocked sends a: over what the server answers over, under a name it was answered under;
 // or, while that is not known, over UDP under two names, and over TCP where it is reached.
 func (s *itself) postLocked(a *asked, now time.Time) {
-	a.sent, a.passed = now, time.Time{}
+	if s.late != nil && s.late != a && s.late.next.IsZero() {
+		s.late.next = now
+	}
+	s.late = a
+	a.sent, a.passed, a.behind, a.next, a.sock = now, time.Time{}, time.Time{}, time.Time{}, nil
 	a.tries++
 	s.stats.Sent++
 	if s.state == itsOpen {
@@ -436,6 +448,7 @@ func (s *itself) socketLocked(a *asked, name string, now time.Time) {
 		}
 	}
 	k.used++
+	a.sock = k
 	if _, err := k.conn.Write(query); err != nil && !errors.Is(err, net.ErrClosed) {
 		s.refusedLocked(now)
 	}
@@ -633,11 +646,17 @@ func (s *itself) took(resp []byte, over string) {
 	}
 	s.stats.Answered++
 	trip, sure := now.Sub(a.sent), a.tries == 1 // or it may be the answer to the first
+	// The server holds a query it has nothing for till the next one comes.
+	held := trip
+	if !a.next.IsZero() {
+		held = a.next.Sub(a.sent)
+	}
+	held = min(held, itsHold, max(trip-s.win.base, 0))
 	if brought && sure {
 		if s.srtt == 0 {
-			s.srtt = trip
+			s.srtt = trip - held
 		} else {
-			s.srtt += (trip - s.srtt) / 8
+			s.srtt += (trip - held - s.srtt) / 8
 		}
 	}
 	name := ""
@@ -657,8 +676,13 @@ func (s *itself) took(resp []byte, over string) {
 		s.openLocked(over, now)
 	}
 	s.last = now
-	s.win.came(now, trip, sure)
-	s.passedLocked(a, now)
+	s.win.came(now, trip, held, sure)
+	switch {
+	case sure:
+		s.passedLocked(a, now)
+	case trip < s.win.base && over == itselfUDP:
+		s.early = min(s.early+1, itsEarly) // the first was not lost, only late
+	}
 	s.dropLocked(a)
 	s.mu.Unlock()
 	poke(s.free)
@@ -710,7 +734,9 @@ func (s *itself) dropLocked(a *asked) {
 }
 
 // passedLocked notes that those sent before a over UDP are still out while a is answered:
-// the server answers a query at once when a newer one comes, so they are late or lost.
+// the server answers a query at once when a newer one comes, so they are late or lost. a was
+// asked once: of one asked again it is not known which time was answered, and those asked in
+// between are not to be taken for lost, and asked again, one after the other.
 func (s *itself) passedLocked(a *asked, now time.Time) {
 	if s.over != itselfUDP {
 		return
@@ -719,15 +745,34 @@ func (s *itself) passedLocked(a *asked, now time.Time) {
 		if o == a {
 			return
 		}
-		if o.over == itselfUDP && o.passed.IsZero() {
-			o.passed = now
-			s.armLocked(now.Add(s.lateLocked()))
+		if o.over != itselfUDP {
+			continue
 		}
+		if o.sock == a.sock && o.passed.IsZero() {
+			o.passed = now
+		} else if o.behind.IsZero() {
+			o.behind = now
+		} else {
+			continue
+		}
+		s.armLocked(s.lostLocked(o))
 	}
 }
 
-// lateLocked is how much later than the answer to a newer query one may still come.
-func (s *itself) lateLocked() time.Duration { return max(s.srtt/4, 30*time.Millisecond) }
+// lostLocked is when a is lost, if no answer comes; the zero time if it is not known to be
+// late.
+func (s *itself) lostLocked(a *asked) (at time.Time) {
+	late := time.Duration(1+s.early) * max(s.srtt/4, 30*time.Millisecond)
+	if !a.passed.IsZero() {
+		at = a.passed.Add(late)
+	}
+	if !a.behind.IsZero() {
+		if t := a.behind.Add(max(late, s.srtt)); at.IsZero() || t.Before(at) {
+			at = t
+		}
+	}
+	return at
+}
 
 // againLocked asks a once more, unless it was often enough.
 func (s *itself) againLocked(a *asked, now time.Time) {
@@ -904,15 +949,14 @@ func (s *itself) lookLocked(now time.Time) (due time.Time, give [][]byte) {
 			})
 		}
 	case itsOpen:
-		late := s.lateLocked()
 		for _, a := range slices.Clone(s.order) {
-			if a.over == itselfUDP && !a.passed.IsZero() {
-				if now.Sub(a.passed) >= late {
-					s.win.lost(now, a.sent)
-					s.againLocked(a, now)
-				} else {
-					soonest(a.passed.Add(late))
-				}
+			switch at := s.lostLocked(a); {
+			case a.over != itselfUDP || at.IsZero():
+			case now.Before(at):
+				soonest(at)
+			default:
+				s.win.lost(now, a.sent)
+				s.againLocked(a, now)
 			}
 		}
 		if s.over == itselfUDP && s.refused {
@@ -1001,6 +1045,13 @@ func (s *itself) twins() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state != itsClosed || s.rename != nil && !s.stats.Asked && !time.Now().Before(s.until)
+}
+
+// answers reports whether the server itself answers.
+func (s *itself) answers() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == itsOpen
 }
 
 // open reports whether the server itself answers, or did a moment ago.

@@ -107,7 +107,7 @@ func (l line) tried(w *window, r *rand.Rand, start time.Time, lasts time.Duratio
 			if e.lost {
 				w.lost(now, e.sent)
 			} else {
-				w.came(now, now.Sub(e.sent), true)
+				w.came(now, now.Sub(e.sent), 0, true)
 			}
 			if now.After(from) {
 				if e.lost {
@@ -143,12 +143,16 @@ func TestTheWindowFindsWhatTheLineCarries(t *testing.T) {
 		{trip: 140 * time.Millisecond, police: 200}, // it drops what is over
 		{trip: 140 * time.Millisecond, police: 60},
 		{trip: 100 * time.Millisecond, police: 400, loss: 0.03},
+		{trip: 140 * time.Millisecond, loss: 0.08}, // more than is ever asked for
 	} {
 		name := fmt.Sprintf("%v, %.0f a second, %d wait, %.0f %% lost, %.0f let", l.trip, l.rate, l.queue, 100*l.loss, l.police)
 		t.Run(name, func(t *testing.T) {
 			carries := l.rate
 			if l.police > 0 {
 				carries = l.police
+			}
+			if carries == 0 {
+				carries = 1e6
 			}
 			// No more than the window at its widest brings.
 			carries = min(carries, windowMost/l.trip.Seconds()) * (1 - l.loss/2)
@@ -173,13 +177,52 @@ func TestTheWindowFindsWhatTheLineCarries(t *testing.T) {
 	}
 }
 
-// It is there soon: a line that carries much is used within a second and a half.
+// It is there soon: a line that carries much is used within a second and a half; one that
+// loses some by chance, however that falls, within three, and never but for a moment is it
+// narrow after.
 func TestTheWindowIsWideSoon(t *testing.T) {
 	l := line{trip: 140 * time.Millisecond, rate: 480, queue: 150}
 	w := newWindow()
 	l.tried(w, rand.New(rand.NewPCG(1, 1)), time.Unix(1e9, 0), 1500*time.Millisecond, 0)
 	if w.room() < 60 {
 		t.Errorf("after a second and a half it is %d", w.room())
+	}
+	narrow, late := 0, 0
+	const runs, looks = 200, 27
+	for seed := range uint64(runs) {
+		l := line{trip: 140 * time.Millisecond, loss: 0.08}
+		w, r, at := newWindow(), rand.New(rand.NewPCG(seed, 2)), time.Unix(1e9, 0)
+		l.tried(w, r, at, 3*time.Second, 0)
+		at = at.Add(3 * time.Second)
+		if w.room() < 60 {
+			late++
+		}
+		for range looks {
+			l.tried(w, r, at, time.Second, 0)
+			if at = at.Add(time.Second); w.room() < 60 {
+				narrow++
+			}
+		}
+	}
+	t.Logf("after three seconds %d of %d are narrow, and later %d of %d looks find one", late, runs, narrow, runs*looks)
+	if late > runs/20 || narrow > runs*looks/100 {
+		t.Errorf("after three seconds %d of %d are narrow, and later %d of %d looks find one", late, runs, narrow, runs*looks)
+	}
+}
+
+// A query the server held for want of anything to send did not wait in the line.
+func TestAHeldQueryIsNoneThatWaited(t *testing.T) {
+	w, now := newWindow(), time.Unix(1e9, 0)
+	for range 400 {
+		w.filled()
+		for range 8 {
+			now = now.Add(20 * time.Millisecond)
+			w.came(now, 140*time.Millisecond, 0, true)
+			w.came(now, 900*time.Millisecond, 760*time.Millisecond, true)
+		}
+	}
+	if w.holds > 0 || w.room() < windowStart/2 {
+		t.Errorf("held back %d rounds, and room for %d", w.holds, w.room())
 	}
 }
 

@@ -36,16 +36,20 @@ type between struct {
 	another atomic.Bool // a resolver of the operator's answers over UDP: no such name
 	delay   time.Duration
 	loss    atomic.Int64 // of a hundred
+	late    atomic.Int64 // of a hundred answers, that come half a tenth of a second later
+	apart   atomic.Bool  // a third of the sockets go another way, as much longer
+	again   atomic.Int64 // questions asked before
 	asked   atomic.Int64 // over UDP
 	stream  atomic.Int64 // connections over TCP
 	mu      sync.Mutex
 	conns   []net.Conn
 	names   map[string]int // zones asked under
+	before  map[string]bool
 }
 
 func newBetween(t *testing.T, to netip.AddrPort, delay time.Duration) *between {
 	t.Helper()
-	b := &between{t: t, to: to, delay: delay, names: map[string]int{}}
+	b := &between{t: t, to: to, delay: delay, names: map[string]int{}, before: map[string]bool{}}
 	for range 20 {
 		tcp, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -92,6 +96,11 @@ func (b *between) serveUDP() {
 			for _, z := range append([]string{itsZone}, itsNames...) {
 				if len(q.name) > len(z)+2 && q.name[len(q.name)-len(z)-1:] == z+"." {
 					b.names[z]++
+					if what := q.name[:len(q.name)-len(z)-1]; b.before[what] {
+						b.again.Add(1)
+					} else {
+						b.before[what] = true
+					}
 				}
 			}
 			b.mu.Unlock()
@@ -126,8 +135,11 @@ func (b *between) serveUDP() {
 					if b.noUDP.Load() || b.lost() {
 						continue
 					}
-					resp := slices.Clone(buf[:n])
-					time.AfterFunc(b.delay, func() { b.udp.WriteToUDPAddrPort(resp, from) })
+					resp, delay := slices.Clone(buf[:n]), b.delay
+					if rand.Int64N(100) < b.late.Load() || b.apart.Load() && from.Port()%3 == 0 {
+						delay += 50 * time.Millisecond
+					}
+					time.AfterFunc(delay, func() { b.udp.WriteToUDPAddrPort(resp, from) })
 				}
 			}()
 		}
@@ -589,6 +601,38 @@ func TestWhatIsLostIsAskedAgain(t *testing.T) {
 	}
 	if st := l.stats(); !st.Open {
 		t.Errorf("%+v", st)
+	}
+}
+
+// What is only late is not taken for lost, but for a few: not where some answers come late,
+// nor where the sockets go ways of different lengths; and one asked again too early does not
+// make others be.
+func TestWhatIsLateIsNotTakenForLost(t *testing.T) {
+	for name, set := range map[string]func(b *between){
+		"some come late":  func(b *between) { b.late.Store(4) },
+		"ways of lengths": func(b *between) { b.apart.Store(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := newItsLab(t, func(l *itsLab) { l.resolver.noUDP.Store(true) })
+			l.until("an answer", 3*time.Second, func() bool {
+				l.client.WriteTo([]byte("first"), nil)
+				time.Sleep(50 * time.Millisecond)
+				return l.stats().Open
+			})
+			time.Sleep(300 * time.Millisecond)
+			set(l.itself)
+			again, asked := l.itself.again.Load(), l.itself.asked.Load()
+			l.talk(2*time.Millisecond, 4*time.Second)
+			again, asked = l.itself.again.Load()-again, l.itself.asked.Load()-asked
+			t.Logf("%d queries, %d of them asked again", asked, again)
+			if asked < 1000 || again > asked*6/100 {
+				t.Errorf("%d of %d queries were asked again", again, asked)
+			}
+			if st := l.stats(); !st.Open {
+				t.Errorf("%+v", st)
+			}
+		})
 	}
 }
 
