@@ -185,9 +185,11 @@ type CDNView struct {
 	// for them on the network the device is on.
 	Servers []engine.CDNNow `json:"servers"`
 	// Initial is what comes with Novra: what holds where neither the user nor
-	// a server sets anything. Decoys, that this system sends them.
-	Initial hellos.Settings `json:"initial"`
-	Decoys  bool            `json:"decoys"`
+	// a server sets anything. Decoys, that this system sends them; Disorders, that
+	// it sends a first message's second half ahead of its first.
+	Initial   hellos.Settings `json:"initial"`
+	Decoys    bool            `json:"decoys"`
+	Disorders bool            `json:"disorders"`
 }
 
 // IDParams name a profile.

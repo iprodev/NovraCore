@@ -1362,7 +1362,8 @@ bytes:
   of the first piece goes as usual: what is lost they send again a packet for each
   answer, and a second one would take another round trip. It takes about one and a
   half more, and no root; the socket goes outside the tunnel, or the piece would be
-  lost inside it. `records`
+  lost inside it. Windows does not have it: it sends what was lost again with what
+  follows, as much as a packet holds, and so the name whole. `records`
   sends the message in two records of TLS, five bytes of it in the first unless
   told otherwise, and never cut in the name: a filter that puts the stream together
   and reads the first record alone does not come to the name. (`pieces` and `sni`

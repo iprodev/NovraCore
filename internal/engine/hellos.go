@@ -255,6 +255,10 @@ type CDNNow struct {
 // Decoys reports whether this system sends decoys.
 func Decoys() bool { return decoy.Supported() }
 
+// Disorders reports whether this system sends a first message's second half ahead
+// of its first.
+func Disorders() bool { return decoy.Disorders() }
+
 // CDNNow is what holds for p, by server; none where no way of it goes through a
 // CDN.
 func (e *Engine) CDNNow(p config.Profile) []CDNNow {

@@ -186,6 +186,7 @@
   "cdn.cancel": null,
   "cdn.now": {
     "decoys": true,
+    "disorders": true,
     "initial": {
       "forms": [
         "whole",
