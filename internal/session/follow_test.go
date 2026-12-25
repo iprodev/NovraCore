@@ -56,14 +56,8 @@ func TestTheWindowWaitsForTheClient(t *testing.T) {
 }
 
 type windowTold struct {
-	mu            sync.Mutex
-	send, resends int
-}
-
-func (w *windowTold) SetNoDelay(_, _, resend, _ int) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.resends = resend
+	mu   sync.Mutex
+	send int
 }
 
 func (w *windowTold) SetWindowSize(send, receive int) {
@@ -80,8 +74,7 @@ func (w *windowTold) now() int {
 	return w.send
 }
 
-// A client that no longer asks the server itself has the window every other has, and what is
-// lost of what was under way is soon sent again.
+// A client that no longer asks the server itself has the window every other has.
 func TestTheWindowOfOneThatAsksResolvers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -106,9 +99,4 @@ func TestTheWindowOfOneThatAsksResolvers(t *testing.T) {
 	itself = false
 	mu.Unlock()
 	until(72)
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	if conn.resends != followResends {
-		t.Errorf("one is sent again after %d", conn.resends)
-	}
 }

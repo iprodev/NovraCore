@@ -283,7 +283,8 @@ const (
 // number when it carries one segment of data and nothing else, which KCP
 // sends again while a copy of it may still wait; of acknowledgements alone
 // when that is all it carries. A packet KCP did not write, or one of other
-// segments, is neither.
+// segments, is neither. One of several segments, or of some with
+// acknowledgements, is known by the last of them.
 func kcpClass(p []byte) transport.PacketClass {
 	var c transport.PacketClass
 	pushes, acks, others := 0, 0, 0
@@ -308,7 +309,8 @@ func kcpClass(p []byte) transport.PacketClass {
 	}
 	c.Keyed = pushes == 1 && acks == 0 && others == 0
 	c.AckOnly = acks > 0 && pushes == 0 && others == 0
-	if !c.Keyed {
+	c.Segments = pushes > 0 && others == 0
+	if !c.Segments {
 		c.Key = 0
 	}
 	return c

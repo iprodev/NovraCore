@@ -32,26 +32,20 @@ import (
 //   - each of the two has its own room, in which, when it is full, the
 //     oldest packet is dropped, not the newest: acknowledgements never put
 //     out data;
-//   - and for a client that asks the server itself, or did a moment ago,
-//     whose session has more under way (session.follow), a segment sent
-//     again goes before those that come after it (inOrder): where that way
-//     ends in the middle of a download, what was lost on it does not wait
-//     for all that is of no use before it. One that waits is dropped once it
-//     is known to have arrived (arrived): then most of what waits has, and
-//     it was only the acknowledgements that were lost. And while the client
-//     asks the server itself, one stays as it is when it is sent again: its
-//     header says when it was sent, by which the session knows how long the
-//     way takes, and sends less of it again.
+//   - and for a client that asks the server itself, or did a moment ago, the
+//     segments wait by their numbers (order.go).
 type packetQueue struct {
-	mu       sync.Mutex
-	acks     []queued
-	data     []queued
-	limit    int  // of data; acknowledgements have half as many
-	copies   int  // of one segment that may wait (allow)
-	inOrder  bool // the segments wait by their numbers (order)
-	asItIs   bool // and one that waits stays as it is when it is sent again
-	acked    bool // the last packet taken by take was acknowledgements
-	classify func([]byte) transport.PacketClass
+	mu     sync.Mutex
+	acks   []queued
+	data   []queued
+	limit  int  // of data; acknowledgements have half as many
+	copies int  // of one segment that may wait (allow)
+	acked  bool // the last packet taken by take was acknowledgements
+	// inOrder, that the segments wait by their numbers; again, that one that went and was
+	// lost goes again; went, those that did (order.go).
+	inOrder, again bool
+	went           []went
+	classify       func([]byte) transport.PacketClass
 	// ready holds a token while a packet may be waiting: a taker that
 	// found none waits on it.
 	ready chan struct{}
@@ -74,24 +68,6 @@ func (q *packetQueue) allow(copies int) {
 	q.mu.Lock()
 	q.copies = copies
 	q.mu.Unlock()
-}
-
-// order has the segments wait by their numbers from now on, or as they come; and one that
-// waits stay as it is when it is sent again (asItIs), or have the newer header.
-func (q *packetQueue) order(inOrder, asItIs bool) {
-	q.mu.Lock()
-	q.inOrder, q.asItIs = inOrder, asItIs
-	q.mu.Unlock()
-}
-
-// arrived drops the segments that wait by their numbers here and that p, a packet from the
-// far end, says arrived.
-func (q *packetQueue) arrived(p []byte, acks func(p []byte, key uint64) bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.inOrder && acks != nil {
-		q.data = slices.DeleteFunc(q.data, func(o queued) bool { return o.keyed && acks(p, o.key) })
-	}
 }
 
 // classifyWith has the queue know its packets by classify.
@@ -117,28 +93,26 @@ func (q *packetQueue) push(p []byte) {
 			q.dropped++
 			q.acks = q.acks[1:]
 		}
+	case q.inOrder && c.Segments && q.there(c.Key):
+		q.replaced++
+	case q.inOrder:
+		q.insert(queued{p: p, key: c.Key, keyed: c.Segments})
 	case c.Keyed && q.replace(c.Key, p):
 	default:
-		at := -1
-		if q.inOrder && c.Keyed {
-			at = slices.IndexFunc(q.data, func(o queued) bool { return o.keyed && o.key > c.Key })
-		}
-		if at < 0 {
-			at = len(q.data)
-		}
-		q.data = slices.Insert(q.data, at, queued{p: p, key: c.Key, keyed: c.Keyed})
-		limit := q.limit
-		if q.inOrder {
-			limit *= 2 // a windowful of segments, each once, and what is none; the first is needed most
-		}
-		if len(q.data) > limit {
+		q.data = append(q.data, queued{p: p, key: c.Key, keyed: c.Keyed})
+		if len(q.data) > q.limit {
 			q.dropped++
 			q.data = q.data[1:]
 		}
 	}
 	q.mu.Unlock()
+	poke(q.ready)
+}
+
+// poke puts a token in c, if it holds none.
+func poke(c chan struct{}) {
 	select {
-	case q.ready <- struct{}{}:
+	case c <- struct{}{}:
 	default:
 	}
 }
@@ -153,12 +127,10 @@ func (q *packetQueue) replace(key uint64, p []byte) bool {
 			waiting++
 		}
 	}
-	if waiting == 0 || waiting < q.copies && !q.inOrder {
+	if waiting < q.copies {
 		return false
 	}
-	if !q.asItIs {
-		q.data[newest].p = p
-	}
+	q.data[newest].p = p
 	q.replaced++
 	return true
 }
@@ -196,11 +168,8 @@ func (q *packetQueue) takeIf(fits func([]byte) bool) []byte {
 
 // takeFit takes the oldest packet that fits says fits, of acknowledgements
 // first, nil if none does: what does not fit stays where it is, and holds
-// up nothing behind it.
-//
-// Where the segments wait by their numbers one does hold up those behind it, but for the
-// first of an answer: a small one that got ahead of a windowful in the room left over
-// would be acknowledged before it, and the session take all that for lost.
+// up nothing behind it; but where the segments wait by their numbers, if it is not the
+// first of an answer (order.go).
 func (q *packetQueue) takeFit(fits func([]byte) bool, first bool) []byte {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -221,6 +190,9 @@ func (q *packetQueue) takeFit(fits func([]byte) bool, first bool) []byte {
 // held.
 func (q *packetQueue) takeAt(from *[]queued, i int) []byte {
 	p := (*from)[i].p
+	if o := (*from)[i]; q.again && o.keyed {
+		q.goes(o)
+	}
 	if i == 0 {
 		(*from)[0] = queued{}
 		*from = (*from)[1:]
@@ -228,10 +200,7 @@ func (q *packetQueue) takeAt(from *[]queued, i int) []byte {
 		*from = slices.Delete(*from, i, i+1)
 	}
 	if len(q.acks)+len(q.data) > 0 {
-		select {
-		case q.ready <- struct{}{}:
-		default:
-		}
+		poke(q.ready)
 	}
 	return p
 }

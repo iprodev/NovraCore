@@ -86,7 +86,22 @@ func TestKCPsPacketsAreKnown(t *testing.T) {
 		t.Errorf("the segment sent again was not known as the same: %d packets", len(fromA))
 	}
 
-	if c := kcpClass([]byte("not a packet of KCP's at all")); c.Keyed || c.AckOnly {
+	// Two small segments in one packet are known by the last, and so are they with an
+	// acknowledgement before them.
+	two := func(ps ...[]byte) []byte { return bytes.Join(ps, nil) }
+	small := func(sn byte) []byte {
+		p := make([]byte, kcpOverhead+3)
+		p[0], p[4], p[12], p[20] = 9, kcpPush, sn, 3
+		return p
+	}
+	ack := make([]byte, kcpOverhead)
+	ack[0], ack[4], ack[12] = 9, kcpAck, 77
+	for _, p := range [][]byte{two(small(4), small(5)), two(ack, small(4), small(5))} {
+		if c := kcpClass(p); c.Keyed || c.AckOnly || !c.Segments || c.Key != 9<<32|5 {
+			t.Errorf("two segments in one packet: %+v", c)
+		}
+	}
+	if c := kcpClass([]byte("not a packet of KCP's at all")); c.Keyed || c.AckOnly || c.Segments {
 		t.Errorf("a packet KCP did not write: %+v", c)
 	}
 }

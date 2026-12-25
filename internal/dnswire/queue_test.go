@@ -3,6 +3,7 @@
 package dnswire
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/iprodev/novracore/internal/transport"
@@ -16,7 +17,7 @@ func byFirstByte(p []byte) transport.PacketClass {
 	case p[0] == 'a':
 		return transport.PacketClass{AckOnly: true}
 	case p[0] >= '0' && p[0] <= '9':
-		return transport.PacketClass{Keyed: true, Key: uint64(p[0])}
+		return transport.PacketClass{Keyed: true, Segments: true, Key: uint64(p[0])}
 	}
 	return transport.PacketClass{}
 }
@@ -114,12 +115,12 @@ func TestTheQueueLetsWhatFitsPast(t *testing.T) {
 }
 
 // Where segments wait by their numbers, one sent again goes before those after it; its copy
-// that waits stays, also where two may; and a small one does not get past one that does not
-// fit what is left of an answer, but past one that fits none.
+// that waits stays, also where two may; a small one does not get past one that does not fit
+// what is left of an answer, but past one that fits none; and what arrived is dropped.
 func TestTheQueueInOrder(t *testing.T) {
 	q := newPacketQueue(8)
 	q.classifyWith(byFirstByte)
-	q.order(true, true)
+	q.order(true, false)
 	q.allow(2)
 	for _, p := range []string{"4 new", "5", "x", "7", "3 again", "2 again", "8", "4 again", "6 late"} {
 		q.push([]byte(p))
@@ -141,23 +142,18 @@ func TestTheQueueInOrder(t *testing.T) {
 		t.Errorf("acknowledgements first, not %q", p)
 	}
 	drain(q)
-	// What is known to have arrived is dropped; and one has the newer header once the client
-	// asks through resolvers.
-	acks := func(p []byte, key uint64) bool { return uint64(p[0]) == key }
-	for _, p := range []string{"1", "2", "3 old", "x"} {
+	acks := func(p []byte, key uint64) bool { return bytes.IndexByte(p, byte(key)) >= 0 }
+	for _, p := range []string{"1", "2", "3", "x"} {
 		q.push([]byte(p))
 	}
-	q.arrived([]byte("2"), acks)
-	q.arrived([]byte("x"), acks)
-	q.order(true, false)
-	q.push([]byte("3 new"))
-	same(t, drain(q), "1", "3 new", "x")
+	q.arrived([]byte("2x"), acks)
+	same(t, drain(q), "1", "3", "x")
 	q.order(false, false)
 	q.push([]byte("1"))
 	q.arrived([]byte("1"), acks)
 	same(t, drain(q), "1")
 	// A windowful fills it, and the first of that is not dropped for what comes besides.
-	q.order(true, true)
+	q.order(true, false)
 	for i := range 8 {
 		q.push([]byte{byte('0' + i)})
 	}
@@ -166,6 +162,48 @@ func TestTheQueueInOrder(t *testing.T) {
 	}
 	if got := drain(q); len(got) != 16 || got[0] != "0" {
 		t.Errorf("%q", got)
+	}
+}
+
+// Where what is lost goes again, one that went does so once enough packets said of later
+// ones that they arrived, ahead of those that wait; not what the session sends again a moment
+// after it went, but that a while after.
+func TestTheQueueSendsAgainWhatIsLost(t *testing.T) {
+	q := newPacketQueue(8)
+	q.classifyWith(byFirstByte)
+	q.order(true, true)
+	acks := func(p []byte, key uint64) bool { return bytes.IndexByte(p, byte(key)) >= 0 }
+	for _, p := range []string{"0", "1", "2", "3", "4", "5", "6"} {
+		q.push([]byte(p))
+	}
+	for range 6 {
+		q.take() // 0 to 5
+	}
+	q.arrived([]byte("0"), acks)
+	q.push([]byte("1")) // the session's, too soon
+	for _, p := range []string{"2", "3", "5"} {
+		q.arrived([]byte(p), acks)
+		if n := q.len(); n != 1 {
+			t.Fatalf("after %s arrived %d wait", p, n)
+		}
+	}
+	q.arrived([]byte("5"), acks) // said twice: that is known
+	if n := q.len(); n != 1 {
+		t.Fatalf("%d wait", n)
+	}
+	same(t, []string{string(q.take())}, "6")
+	q.arrived([]byte("6"), acks)
+	same(t, drain(q), "1")
+	if len(q.went) != 2 {
+		t.Errorf("%d went and are not known to have arrived", len(q.went)) // 1 again, and 4
+	}
+	for i := range q.went {
+		q.went[i].at = q.went[i].at.Add(-orderWaits)
+	}
+	q.push([]byte("4"))
+	same(t, drain(q), "4")
+	if q.order(true, false); len(q.went) > 0 {
+		t.Error("what went is still remembered once the client asks the server itself")
 	}
 }
 

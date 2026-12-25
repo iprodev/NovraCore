@@ -142,11 +142,13 @@ type PacketSizer interface {
 // for a link that keeps its packets in a queue until they can go (a way
 // over DNS): Keyed, that the packet carries one segment, Key, which a later
 // packet of the same Key sends again; AckOnly, that it carries nothing but
-// acknowledgements.
+// acknowledgements; Segments, that it carries one or more segments, perhaps
+// with acknowledgements, of which Key is the last.
 type PacketClass struct {
-	Key     uint64
-	Keyed   bool
-	AckOnly bool
+	Key      uint64
+	Keyed    bool
+	AckOnly  bool
+	Segments bool
 }
 
 // Classifier is a link whose queue can be told how to know its packets, by

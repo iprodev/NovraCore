@@ -35,10 +35,11 @@ const (
 	pendingQueueSize = 256
 
 	// itselfLasts is for how long after its last query to the server itself a client is
-	// taken to ask it: longer than it waits between two when idle.
-	itselfLasts = 1500 * time.Millisecond
-	// itselfOrders is for how long after it its packets still go in order (packetQueue): what
-	// was under way is to come first, and there may be a windowful.
+	// taken to ask it, longer than it waits between two when idle; and itselfOthers, until
+	// how many came since then through resolvers.
+	itselfLasts  = 1500 * time.Millisecond
+	itselfOthers = 3
+	// itselfOrders is for how long after it its packets still go in order (order.go).
 	itselfOrders = 30 * time.Second
 
 	// maxStreams is the most TCP connections served at once; further ones
@@ -649,10 +650,17 @@ type clientQueue struct {
 	lastSeen time.Time
 	// record is the type of the client's latest query.
 	record Record
-	// itself is when the client last asked the server itself; taken and left are what Pace
-	// says: left is -1 with no query answered since.
+	// itself is when the client last asked the server itself, and others how many queries
+	// came through resolvers since; taken and left are what Pace says: left is -1 with no
+	// query answered since.
 	itself      time.Time
+	others      int
 	taken, left int
+}
+
+// asksItself reports whether the client asks the server itself now.
+func (q *clientQueue) asksItself(now time.Time) bool {
+	return !q.itself.IsZero() && now.Sub(q.itself) < itselfLasts && q.others < itselfOthers
 }
 
 func newSessionConn() *sessionConn {
@@ -683,12 +691,12 @@ func (c *sessionConn) touch(id ClientID, rec Record, itself bool) {
 	c.mu.Lock()
 	q.lastSeen = time.Now()
 	q.record = rec
-	if itself {
-		q.itself = q.lastSeen
+	if q.others++; itself {
+		q.itself, q.others = q.lastSeen, 0
 	}
-	ago := q.lastSeen.Sub(q.itself)
+	inOrder, now := q.lastSeen.Sub(q.itself) < itselfOrders, q.asksItself(q.lastSeen)
 	c.mu.Unlock()
-	q.out.order(ago < itselfOrders, ago < itselfLasts)
+	q.out.order(inOrder, inOrder && !now)
 }
 
 // took notes that an answer to the client of q took so many of its packets.
@@ -712,7 +720,7 @@ func (c *sessionConn) pace(id ClientID, now time.Time) (taken, left int, itself 
 	}
 	taken, left = q.taken, max(q.left, 0)
 	q.taken, q.left = 0, -1
-	return taken, left, !q.itself.IsZero() && now.Sub(q.itself) < itselfLasts
+	return taken, left, q.asksItself(now)
 }
 
 // record is the record type the client last asked for; TXT if it is not
