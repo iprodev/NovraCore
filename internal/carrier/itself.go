@@ -1069,11 +1069,14 @@ func AskItself(ctx context.Context, cfg ItselfConfig, w ItselfWire) ItselfStats 
 	}
 }
 
-// twins reports whether a query may go to the server itself and to a resolver.
+// twins reports whether what the server itself does not answer may be asked again through a
+// resolver, for which the server is to keep its answers. Not before it answered: where it
+// never does, the server would have more of each segment wait than one, as for a line that
+// loses much, and the first seconds bring less.
 func (s *itself) twins() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state != itsClosed || s.rename != nil && !s.stats.Asked && !time.Now().Before(s.until)
+	return s.state == itsOpen || s.state == itsDoubt
 }
 
 // open reports whether the server itself answers, or did a moment ago.
