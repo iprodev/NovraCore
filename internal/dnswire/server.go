@@ -630,6 +630,8 @@ type sessionConn struct {
 	// classify is how the session over the link knows its packets, for
 	// each client's queue (packetQueue).
 	classify func([]byte) transport.PacketClass
+	// acks is what it says of the packets that come.
+	acks func(p []byte, key uint64) bool
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -684,9 +686,9 @@ func (c *sessionConn) touch(id ClientID, rec Record, itself bool) {
 	if itself {
 		q.itself = q.lastSeen
 	}
-	inOrder := !q.itself.IsZero() && q.lastSeen.Sub(q.itself) < itselfOrders
+	ago := q.lastSeen.Sub(q.itself)
 	c.mu.Unlock()
-	q.out.order(inOrder)
+	q.out.order(ago < itselfOrders, ago < itselfLasts)
 }
 
 // took notes that an answer to the client of q took so many of its packets.
@@ -735,6 +737,12 @@ func (c *sessionConn) expire(before time.Time) {
 }
 
 func (c *sessionConn) deliver(p []byte, from ClientAddr) {
+	c.mu.Lock()
+	acks, q := c.acks, c.clients[ClientID(from)]
+	c.mu.Unlock()
+	if q != nil {
+		q.out.arrived(p, acks)
+	}
 	select {
 	case c.in <- inbound{p: append([]byte(nil), p...), from: from}:
 	default:
@@ -776,6 +784,13 @@ func (c *sessionConn) ClassifyWith(classify func([]byte) transport.PacketClass) 
 	for _, q := range c.clients {
 		q.out.classifyWith(classify)
 	}
+}
+
+// AcksWith has each client's queue drop the segments that a packet of its says arrived.
+func (c *sessionConn) AcksWith(acks func(p []byte, key uint64) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acks = acks
 }
 
 func (c *sessionConn) Close() error {

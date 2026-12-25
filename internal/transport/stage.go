@@ -155,6 +155,13 @@ type Classifier interface {
 	ClassifyWith(classify func(p []byte) PacketClass)
 }
 
+// Acknowledged is a link that drops the segments that still wait in its queue once they are
+// known to have arrived: acks says whether p, a packet from the far end, tells that of the
+// one of that Key.
+type Acknowledged interface {
+	AcksWith(acks func(p []byte, key uint64) bool)
+}
+
 // PeerAddr is the net.Addr of the fixed peer at the other end of a link.
 type PeerAddr struct{}
 

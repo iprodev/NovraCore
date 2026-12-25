@@ -14,11 +14,16 @@ const (
 	// the window to be made narrower: a client asks more by degrees, and may be about to.
 	followRounds = 4
 	followIdle   = time.Second
+	// followAfter is for how long after a client last asked the server itself a segment is
+	// sent again once followResends after it were acknowledged.
+	followAfter   = 30 * time.Second
+	followResends = 8
 )
 
 // windowed is what follow needs of a KCP session.
 type windowed interface {
 	SetWindowSize(send, receive int)
+	SetNoDelay(nodelay, interval, resend, nc int)
 	GetSRTT() int32
 }
 
@@ -28,8 +33,16 @@ type windowed interface {
 // window for all would be the limit then, not the line: 64 KB each round trip are a quarter
 // of 12 Mbit/s at 140 ms. And on a line that carries little it holds what takes seconds to
 // go, and whatever else is said meanwhile waits behind it. It ends with ctx.
+//
+// Where that way ends in the middle of a download, the windowful that is under way goes
+// through resolvers, which takes seconds; and as long as that KCP would wait before it sends
+// again one of them that is lost there, with all that is after it waiting at the client. So
+// for a while then it is sent again once some after it were acknowledged, which it is not
+// else: resolvers of different delays put answers out of order.
 func follow(ctx context.Context, conn windowed, start int, pace func() (taken, left int, itself bool)) {
 	w, last := followed{window: start}, time.Now()
+	var asked time.Time // itself, the last time
+	resends := 0
 	t := time.NewTimer(followIdle)
 	defer t.Stop()
 	for {
@@ -41,10 +54,19 @@ func follow(ctx context.Context, conn windowed, start int, pace func() (taken, l
 		now, was := time.Now(), w.window
 		taken, left, itself := pace()
 		trip := min(max(time.Duration(conn.GetSRTT())*time.Millisecond, 50*time.Millisecond), followIdle)
-		if !itself {
-			w = followed{window: start}
-		} else {
+		again := 0
+		if itself {
+			asked = now
 			w.round(taken, left, float64(now.Sub(last))/float64(trip))
+		} else {
+			w = followed{window: start}
+			if !asked.IsZero() && now.Sub(asked) < followAfter {
+				again = followResends
+			}
+		}
+		if again != resends {
+			resends = again
+			conn.SetNoDelay(0, 0, resends, 1)
 		}
 		if w.window != was {
 			conn.SetWindowSize(w.window, kcpMaxWindow)

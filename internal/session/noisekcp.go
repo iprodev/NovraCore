@@ -178,6 +178,9 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 	if c, ok := pc.(transport.Classifier); ok {
 		c.ClassifyWith(kcpClass)
 	}
+	if a, ok := pc.(transport.Acknowledged); ok {
+		a.AcksWith(kcpAcks)
+	}
 	ln, err := kcp.ServeConn(nil, 0, 0, pc)
 	if err != nil {
 		return err
@@ -309,4 +312,23 @@ func kcpClass(p []byte) transport.PacketClass {
 		c.Key = 0
 	}
 	return c
+}
+
+// kcpAcks reports whether p, a packet of KCP's from the far end, says that the segment key
+// (kcpClass) arrived: by itself, or as one of all those before another.
+func kcpAcks(p []byte, key uint64) bool {
+	conv, sn := uint32(key>>32), uint32(key)
+	for len(p) >= kcpOverhead {
+		n := binary.LittleEndian.Uint32(p[20:24])
+		if uint64(n) > uint64(len(p)-kcpOverhead) {
+			return false
+		}
+		if binary.LittleEndian.Uint32(p[0:4]) == conv {
+			if int32(binary.LittleEndian.Uint32(p[16:20])-sn) > 0 || p[4] == kcpAck && binary.LittleEndian.Uint32(p[12:16]) == sn {
+				return true
+			}
+		}
+		p = p[kcpOverhead+int(n):]
+	}
+	return false
 }

@@ -52,6 +52,25 @@ func TestKCPsPacketsAreKnown(t *testing.T) {
 		}
 	}
 
+	// Each of them says of every segment that it arrived, by itself or as one of those before;
+	// of none that was not sent, nor of another conversation's.
+	for key := range keys {
+		n := 0
+		for _, p := range fromB {
+			if kcpAcks(p, key) {
+				n++
+			}
+		}
+		if n == 0 {
+			t.Errorf("nothing says that segment %x arrived", key)
+		}
+		for _, p := range fromB {
+			if kcpAcks(p, key+100) || kcpAcks(p, key+1<<32) || kcpAcks(p[:10], key) || kcpAcks(append([]byte{9}, p...), key) {
+				t.Errorf("%x says of others that they arrived", p)
+			}
+		}
+	}
+
 	// Unacknowledged, the first segment goes again: the same key.
 	first := kcpClass(fromA[0]).Key
 	fromA = nil

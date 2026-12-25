@@ -119,7 +119,7 @@ func TestTheQueueLetsWhatFitsPast(t *testing.T) {
 func TestTheQueueInOrder(t *testing.T) {
 	q := newPacketQueue(8)
 	q.classifyWith(byFirstByte)
-	q.order(true)
+	q.order(true, true)
 	q.allow(2)
 	for _, p := range []string{"4 new", "5", "x", "7", "3 again", "2 again", "8", "4 again", "6 late"} {
 		q.push([]byte(p))
@@ -139,6 +139,33 @@ func TestTheQueueInOrder(t *testing.T) {
 	q.push([]byte("9 long one"))
 	if p := q.takeFit(short, false); string(p) != "a1" {
 		t.Errorf("acknowledgements first, not %q", p)
+	}
+	drain(q)
+	// What is known to have arrived is dropped; and one has the newer header once the client
+	// asks through resolvers.
+	acks := func(p []byte, key uint64) bool { return uint64(p[0]) == key }
+	for _, p := range []string{"1", "2", "3 old", "x"} {
+		q.push([]byte(p))
+	}
+	q.arrived([]byte("2"), acks)
+	q.arrived([]byte("x"), acks)
+	q.order(true, false)
+	q.push([]byte("3 new"))
+	same(t, drain(q), "1", "3 new", "x")
+	q.order(false, false)
+	q.push([]byte("1"))
+	q.arrived([]byte("1"), acks)
+	same(t, drain(q), "1")
+	// A windowful fills it, and the first of that is not dropped for what comes besides.
+	q.order(true, true)
+	for i := range 8 {
+		q.push([]byte{byte('0' + i)})
+	}
+	for range 8 {
+		q.push([]byte("x"))
+	}
+	if got := drain(q); len(got) != 16 || got[0] != "0" {
+		t.Errorf("%q", got)
 	}
 }
 
