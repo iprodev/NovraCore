@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -174,20 +175,18 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 			o["ca"] = string(caPEM)
 		})
 	}
+	way := func(name string) config.Chain { return p.Chains[slices.Index(ways, "relay > "+name+" > direct")] }
 	chains := map[string]config.Chain{
-		"reality":                              p.Chains[4],
-		"reality in tiny pieces over the name": p.Chains[6],
-		"cdn behind another name":              cdn(p.Chains[8]),
-		"cdn with an urgent byte":              cdn(p.Chains[9]),
-		"cdn in pieces":                        cdn(p.Chains[10]),
-		"cdn": withOptions(t, p.Chains[7], func(o map[string]any) {
-			if o["server"] != "cdn.novra.test:443" || o["host"] != "cdn.novra.test" || o["path"] != "/a-secret-path" {
-				t.Errorf("the CDN's chain: %v", o)
-			}
-			o["server"] = strings.TrimPrefix(edge.URL, "https://")
-			o["ca"] = string(caPEM)
-		}),
-		"quic hopping every second": withOptions(t, p.Chains[12], func(o map[string]any) {
+		"reality":                              way("reality:whole"),
+		"reality in tiny pieces over the name": way("reality:sni"),
+		"cdn":                                  cdn(way("cdn:whole")),
+		"cdn behind another name":              cdn(way("cdn:decoy")),
+		"cdn with an urgent byte":              cdn(way("cdn:oob")),
+		"cdn, cut after its first bytes":       cdn(way("cdn:split")),
+		"cdn, its second half first":           cdn(way("cdn:disorder")),
+		"cdn in two records":                   cdn(way("cdn:records")),
+		"cdn in pieces":                        cdn(way("cdn:pieces")),
+		"quic hopping every second": withOptions(t, way("quic"), func(o map[string]any) {
 			if o["ports"] != fmt.Sprintf("%d-%d", quicBase+1, quicBase+3) || o["name"] != "quic.novra.test" || o["pins"] == nil {
 				t.Errorf("the QUIC chain: %v", o)
 			}
