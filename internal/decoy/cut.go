@@ -44,10 +44,10 @@ func Records(c *net.TCPConn, first int) *Conn {
 // Disorder is c with its ClientHello cut in two in the middle of the server's
 // name, in the stream of TCP, the first piece going through one router and no
 // farther. It is lost there, and the system sends it again once the server says
-// that it has the second and not the first: a filter farther on sees the second
-// first, and in neither the name. It takes about a round trip more. c is to go
-// straight over the network: through a tunnel of this device's, its first piece
-// is lost inside it.
+// that it has the second and not the first: a filter farther on sees what the
+// message begins with last, and in no packet the name. It takes about a round trip
+// more. c is to go straight over the network: through a tunnel of this device's,
+// what is to be lost is lost inside it, and sent again there.
 func Disorder(c *net.TCPConn) *Conn {
 	return &Conn{TCPConn: c, hello: func(b []byte) error {
 		_, at, _ := tlsfrag.NameAt(b[recordHeader:])
