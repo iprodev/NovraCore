@@ -346,20 +346,56 @@ func TestXHTTPOverHTTP3(t *testing.T) {
 		t.Errorf("no Alt-Svc in the answer over TCP:\n%.400s", answer)
 	}
 
-	link, err := ts.UserLink("alice")
+	// What goes first there is chosen, each a way of its own in the link, in one order;
+	// a STUN request and nothing if nothing is.
+	n := len(views)
+	inLink := func() (over3 []config.Chain, forms []string) {
+		t.Helper()
+		link, err := ts.UserLink("alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _ := config.DecodeLink(link)
+		for _, c := range p.Chains {
+			if strings.HasPrefix(c.Stages(), "relay > xhttp:h3") {
+				over3, forms = append(over3, c), append(forms, c.Session.Form())
+			}
+		}
+		return over3, forms
+	}
+	if _, forms := inLink(); !slices.Equal(forms, []string{config.FormH3STUN, config.FormH3}) || !slices.Equal(views[n-1].HTTP3First, []string{"stun", "whole"}) {
+		t.Errorf("with nothing chosen the link has %v, and the way says %v", forms, views[n-1].HTTP3First)
+	}
+	open, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true, ServerName: "h3.novra.test"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _ := config.DecodeLink(link)
-	var over3 []config.Chain
-	for _, c := range p.Chains {
-		if strings.HasPrefix(c.Stages(), "relay > xhttp:h3") {
-			over3 = append(over3, c)
+	defer open.Close()
+	for _, c := range []struct{ first, forms []string }{
+		{[]string{"dns"}, []string{config.FormH3DNS}},
+		{[]string{"whole", "stun"}, []string{config.FormH3STUN, config.FormH3}},
+		{[]string{}, []string{config.FormH3STUN, config.FormH3}},
+		{[]string{"whole", "dns", "stun"}, []string{config.FormH3STUN, config.FormH3DNS, config.FormH3}},
+	} {
+		if _, err := ts.ChangeWay(n, ChangeWayRequest{HTTP3First: &c.first}); err != nil {
+			t.Fatal(err)
+		}
+		if _, forms := inLink(); !slices.Equal(forms, c.forms) {
+			t.Errorf("with %v first the link has %v", c.first, forms)
 		}
 	}
-	if len(over3) != 2 || over3[0].Session.Form() != config.FormH3STUN || over3[1].Session.Form() != config.FormH3 {
-		t.Fatalf("the chains over HTTP/3 in the link: %+v", over3)
+	for _, bad := range [][]string{{"quic"}, {"dns", "dns"}} {
+		if _, err := ts.ChangeWay(n, ChangeWayRequest{HTTP3First: &bad}); err == nil {
+			t.Errorf("%v was taken", bad)
+		}
 	}
+	// It is the links' alone: the way was not stopped for it.
+	fmt.Fprint(open, "GET / HTTP/1.1\r\nHost: h3.novra.test\r\nConnection: close\r\n\r\n")
+	if answer, _ := io.ReadAll(open); len(answer) == 0 {
+		t.Error("the way was started anew for what its links say")
+	}
+
+	over3, _ := inLink()
 	dest, body := payloadServer(t, 1<<20)
 	for _, c := range over3 {
 		form := c.Session.Form()
@@ -393,25 +429,24 @@ func TestXHTTPOverHTTP3(t *testing.T) {
 			switch {
 			case len(b) == 96 && bytes.Equal(b[:8], []byte{0, 1, 0, 76, 0x21, 0x12, 0xa4, 0x42}):
 				began = append(began, "STUN")
+			case len(b) > 12 && len(b) < 100 && bytes.Equal(b[2:12], []byte{1, 0x20, 0, 1, 0, 0, 0, 0, 0, 1}):
+				began = append(began, "DNS")
 			case b[0]&0xc0 == 0xc0 && len(b) >= 1200:
 				began = append(began, "QUIC")
 			default:
 				began = append(began, fmt.Sprintf("%x", b))
 			}
 		}
-		want := []string{"QUIC", "QUIC", "QUIC"}
-		if form == config.FormH3STUN {
-			want = []string{"STUN", "STUN", "QUIC"}
-		}
+		want := map[string][]string{config.FormH3: {"QUIC", "QUIC", "QUIC"}, config.FormH3STUN: {"STUN", "STUN", "QUIC"}, config.FormH3DNS: {"DNS", "QUIC", "QUIC"}}[form]
 		if !slices.Equal(began, want) {
 			t.Errorf("%s begins with %v", form, began)
 		}
 	}
 
-	// STUN goes ahead of HTTP/3 alone, and nothing else does.
+	// STUN and DNS go ahead of HTTP/3 alone, and nothing else does.
 	for what, bad := range map[string]func(o map[string]any){
 		"over TCP":       func(o map[string]any) { delete(o, "http3") },
-		"a DNS query":    func(o map[string]any) { o["first"] = "dns" },
+		"something else": func(o map[string]any) { o["first"] = "uneven" },
 		"behind a decoy": func(o map[string]any) { o["host"], o["hello"] = "a.test", map[string]any{"as": "decoy"} },
 	} {
 		if ch, err := build(t, withOptions(t, over3[0], bad), 5*time.Second); !errors.Is(err, transport.ErrBadOptions) {

@@ -410,11 +410,14 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 		so["fragment"] = true
 	case config.FormSNI:
 		so["fragment"] = tinyPieces
-	case config.FormH3, config.FormH3STUN:
+	case config.FormH3, config.FormH3STUN, config.FormH3DNS:
 		// QUIC's ClientHello goes whole, in QUIC's own packets.
 		so["http3"] = true
-		if form == config.FormH3STUN {
+		switch form {
+		case config.FormH3STUN:
 			so["first"] = config.FormSTUN
+		case config.FormH3DNS:
+			so["first"] = config.FormDNS
 		}
 		delete(so, "fragment")
 	case config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
@@ -613,8 +616,7 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]b
 }
 
 // wayChains are the chains of way in i, as in reaches it: one for each of
-// its forms, and through each of its relays. One over HTTP/3 that begins as a
-// call does goes before one that does not.
+// its forms, and through each of its relays.
 func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []byte, ech map[string][]byte, u *User) ([]config.Chain, error) {
 	var c config.Chain
 	var err error
@@ -674,7 +676,7 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 		chains = append(chains, fc)
 	}
 	if in.Type == InboundXHTTP && in.HTTP3 {
-		over3 := []string{config.FormH3STUN, config.FormH3}
+		over3 := in.over3()
 		if slices.Contains(forms, config.FormECH) {
 			over3 = slices.Insert(over3, 0, config.FormH3ECH)
 			if len(in.Forms) == 1 {

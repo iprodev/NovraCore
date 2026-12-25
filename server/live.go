@@ -58,7 +58,8 @@ type ways struct {
 // wayKey is a way in as it is written: two ways are the same way when
 // nothing of them differs.
 func wayKey(in Inbound) string {
-	in.Direct = nil // followed as the way runs (Server.itselfZones)
+	in.Direct = nil     // followed as the way runs (Server.itselfZones)
+	in.HTTP3First = nil // for the links alone
 	b, _ := json.Marshal(in)
 	return string(b)
 }

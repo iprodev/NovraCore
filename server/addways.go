@@ -499,6 +499,9 @@ type WayView struct {
 	Mode        string   `json:"mode,omitempty"`
 	Plain       bool     `json:"plain,omitempty"`
 	HTTP3       bool     `json:"http3,omitempty"`
+	// HTTP3First is what goes first over HTTP/3, for an XHTTP way over TLS, also
+	// while it does not go over that: what holds if nothing was named.
+	HTTP3First []string `json:"http3_first,omitempty"`
 	// Cert is what the way's certificate is, where it has one.
 	Cert        *WayCert `json:"cert,omitempty"`
 	Decoy       string   `json:"decoy,omitempty"`
@@ -570,6 +573,10 @@ func (s *Server) wayView(f *File, i int) WayView {
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
 	switch in.Type {
+	case InboundXHTTP:
+		if !in.Plain {
+			v.HTTP3First = in.http3First()
+		}
 	case InboundSSH:
 		v.SSHUser = in.User
 	case InboundTURN:
@@ -710,10 +717,12 @@ type ChangeWayRequest struct {
 	// Obfs true scrambles a QUIC way's packets (with a new password if
 	// it had none), false stops it.
 	Obfs *bool `json:"obfs,omitempty"`
-	// HTTP3 has an XHTTP way over TLS offer HTTP/3 as well, or not.
-	HTTP3   *bool   `json:"http3,omitempty"`
-	SSHUser *string `json:"ssh_user,omitempty"`
-	Banner  *string `json:"banner,omitempty"`
+	// HTTP3 has an XHTTP way over TLS offer HTTP/3 as well, or not; HTTP3First
+	// replaces what goes first there (none: the usual).
+	HTTP3      *bool     `json:"http3,omitempty"`
+	HTTP3First *[]string `json:"http3_first,omitempty"`
+	SSHUser    *string   `json:"ssh_user,omitempty"`
+	Banner     *string   `json:"banner,omitempty"`
 	// Peers are where a TURN way may relay to besides this machine;
 	// Relays, the relays a WebRTC way is reached through (all of them).
 	Peers  *[]string `json:"peers,omitempty"`
@@ -757,6 +766,7 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	set(&in.Banner, req.Banner)
 	list(&in.ServerNames, req.ServerNames)
 	list(&in.Forms, req.Forms)
+	list(&in.HTTP3First, req.HTTP3First)
 	list(&in.Resolvers, req.Resolvers)
 	list(&in.Peers, req.Peers)
 	list(&in.Clean, req.Clean)

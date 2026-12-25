@@ -64,10 +64,21 @@ func read(t *testing.T, c *net.UDPConn) [][]byte {
 // What goes first goes once, ahead of the first packet, and again ahead of the
 // next after a silence, by the clock on the wall.
 func TestGreeting(t *testing.T) {
+	for kind, begins := range map[string][]string{FirstSTUN: {"stun", "stun"}, FirstDNS: {"dns"}} {
+		t.Run(kind, func(t *testing.T) { testGreeting(t, kind, begins) })
+	}
+	pc, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	defer pc.Close()
+	if Greeting(pc, "") != net.PacketConn(pc) {
+		t.Error("a socket with nothing to go first was wrapped")
+	}
+}
+
+func testGreeting(t *testing.T, kind string, begins []string) {
 	srv, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	defer srv.Close()
 	pc, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	g := Greeting(pc, FirstSTUN)
+	g := Greeting(pc, kind)
 	defer g.Close()
 	send := func(m string) { g.WriteTo([]byte(m), srv.LocalAddr()) }
 	quiet := func(d time.Duration) { g.(*greeting).sent -= int64(d) }
@@ -80,16 +91,16 @@ func TestGreeting(t *testing.T) {
 	send("five")
 	var got []string
 	for _, b := range read(t, srv) {
-		if stunmsg.Is(b) {
+		switch {
+		case stunmsg.Is(b):
 			got = append(got, "stun")
-		} else {
+		case len(b) > 12 && b[2] == 1 && b[5] == 1: // a query, of one question
+			got = append(got, "dns")
+		default:
 			got = append(got, string(b))
 		}
 	}
-	if want := []string{"stun", "stun", "one", "two", "three", "stun", "stun", "four", "five"}; !slices.Equal(got, want) {
+	if want := slices.Concat(begins, []string{"one", "two", "three"}, begins, []string{"four", "five"}); !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
-	}
-	if Greeting(pc, "") != net.PacketConn(pc) {
-		t.Error("a socket with nothing to go first was wrapped")
 	}
 }

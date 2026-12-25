@@ -245,6 +245,10 @@ type Inbound struct {
 	// as well, QUIC over UDP: to the server itself, which then listens
 	// on Listen's UDP port too and says so to its TCP clients (Alt-Svc),
 	// as a site that offers it does; or, through a CDN, to the CDN.
+	// HTTP3First is what goes first there, each a way of its own in links:
+	// a STUN request ("stun"), a DNS query ("dns"), or nothing but QUIC's
+	// own packets ("whole"), as for a way over QUIC (Forms); the first and
+	// the last if none are given.
 	Host string `json:"host,omitempty"`
 	// Clean, for a way through a CDN (CDN, or XHTTP with a Host), are
 	// addresses of the CDN that work where its name does not (clean IPs):
@@ -254,11 +258,12 @@ type Inbound struct {
 	// Hosts are more ways to reach the way: other addresses, or other
 	// names the CDN serves it under. Each gives its own chains in links,
 	// after the way's own.
-	Hosts []WayHost `json:"hosts,omitempty"`
-	Path  string    `json:"path,omitempty"`
-	Mode  string    `json:"mode,omitempty"`
-	Plain bool      `json:"plain,omitempty"`
-	HTTP3 bool      `json:"http3,omitempty"`
+	Hosts      []WayHost `json:"hosts,omitempty"`
+	Path       string    `json:"path,omitempty"`
+	Mode       string    `json:"mode,omitempty"`
+	Plain      bool      `json:"plain,omitempty"`
+	HTTP3      bool      `json:"http3,omitempty"`
+	HTTP3First []string  `json:"http3_first,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -338,6 +343,29 @@ func (in Inbound) overTLS() bool {
 		return !in.Plain
 	}
 	return false
+}
+
+// http3First is what goes first on the inbound's way over HTTP/3: what it names, or
+// a STUN request and nothing.
+func (in Inbound) http3First() []string {
+	if len(in.HTTP3First) > 0 {
+		return in.HTTP3First
+	}
+	return []string{config.FormSTUN, config.FormWhole}
+}
+
+// over3 are the forms links give for the inbound over HTTP/3, those that begin as
+// something else before the one that does not.
+func (in Inbound) over3() []string {
+	var forms []string
+	for _, o := range []struct{ first, form string }{
+		{config.FormSTUN, config.FormH3STUN}, {config.FormDNS, config.FormH3DNS}, {config.FormWhole, config.FormH3},
+	} {
+		if slices.Contains(in.http3First(), o.first) {
+			forms = append(forms, o.form)
+		}
+	}
+	return forms
 }
 
 // viaCDN reports whether clients reach the inbound through a CDN.
@@ -949,8 +977,16 @@ func (in Inbound) validate() error {
 	if in.Type != InboundCDN && in.Type != InboundXHTTP && (in.Host != "" || in.Path != "") {
 		return errors.New("host and path are for CDN and XHTTP")
 	}
-	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain || in.HTTP3) {
-		return errors.New("mode, plain and http3 are for XHTTP")
+	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain || in.HTTP3 || len(in.HTTP3First) > 0) {
+		return errors.New("mode, plain, http3 and http3_first are for XHTTP")
+	}
+	for i, first := range in.HTTP3First {
+		if first != config.FormWhole && first != config.FormSTUN && first != config.FormDNS {
+			return fmt.Errorf("http3_first: %q is not whole, stun or dns", first)
+		}
+		if slices.Contains(in.HTTP3First[:i], first) {
+			return fmt.Errorf("http3_first: %q twice", first)
+		}
 	}
 	if in.Plain && in.HTTP3 {
 		return errors.New("http3 goes over QUIC, which has TLS; plain has none")

@@ -257,7 +257,7 @@ type Try struct {
 	// "dns"; "quic-obfs" is a QUIC way with its packets scrambled. Form is
 	// its form as a profile has it, where the way says: how a TLS
 	// ClientHello was sent ("whole", "pieces", "decoy", "oob", …), that it
-	// went over HTTP/3 ("h3", "h3-stun"), or what went first ("stun",
+	// went over HTTP/3 ("h3", "h3-stun", "h3-dns"), or what went first ("stun",
 	// "dns"; "uneven", scrambled TCP's second form).
 	Way  string `json:"way"`
 	Form string `json:"form,omitempty"`

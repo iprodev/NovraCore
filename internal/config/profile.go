@@ -187,10 +187,11 @@ const FormPlain = "plain"
 
 // FormH3 is the form of a session over HTTP/3 ("http3": true): QUIC over
 // UDP, whose ClientHello goes in QUIC's own packets. FormH3STUN is the same,
-// begun as a call is, with STUN ("first").
+// begun as a call is, with STUN ("first"), and FormH3DNS with a DNS query.
 const (
 	FormH3     = "h3"
 	FormH3STUN = "h3-stun"
+	FormH3DNS  = "h3-dns"
 )
 
 // FormECH is the form of a session through a CDN whose name goes encrypted
@@ -226,8 +227,8 @@ const FormDirect = "direct"
 // Form is the form the stage sends its TLS ClientHello in, where its
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
-// TLS at all, FormH3 where it goes over HTTP/3, FormH3STUN where STUN goes ahead
-// of that, FormECH and FormH3ECH where its name goes encrypted, FormDecoy,
+// TLS at all, FormH3 where it goes over HTTP/3, FormH3STUN and FormH3DNS where STUN
+// or a DNS query goes ahead of that, FormECH and FormH3ECH where its name goes encrypted, FormDecoy,
 // FormOOB, FormSplit, FormDisorder and FormRecords where a filter is not to read
 // its name ("hello"), FormRelay where it goes through relays; "" where they say
 // nothing.
@@ -246,8 +247,11 @@ func (s Stage) Form() string {
 	if json.Unmarshal(s.Options, &o) != nil {
 		return ""
 	}
-	if o.HTTP3 && o.First == FormSTUN {
+	switch {
+	case o.HTTP3 && o.First == FormSTUN:
 		return FormH3STUN
+	case o.HTTP3 && o.First == FormDNS:
+		return FormH3DNS
 	}
 	if o.First != "" {
 		return o.First

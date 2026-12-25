@@ -2482,9 +2482,15 @@ and says so in every answer over TCP (`Alt-Svc: h3=":443"; ma=86400`), as
 a site that offers HTTP/3 does; through a CDN, it is the CDN that is
 reached over HTTP/3. Links give such a way more chains: `xhttp:h3`
 (`"http3": true`, no fragment, QUIC's ClientHello going whole in its own
-packets), and before it, since core v0.84.0, `xhttp:h3-stun`, the same begun as
-a call is (`"first": "stun"`: "A port that begins as a call does", §9.3), for a
-filter that stops a flow over UDP that begins as QUIC. The client takes them
+packets), and before it, for a filter that tells a flow over UDP by its first
+packets and stops one that begins as QUIC, `xhttp:h3-stun`, the same begun as a
+call is (`"first": "stun"`: "A port that begins as a call does", §9.3; core
+v0.84.0), and `xhttp:h3-dns`, begun with a DNS query (`"first": "dns"`, core
+v0.88.0), as a way over QUIC has them: ahead of the first packet of each socket,
+and again after 15 s of silence. Which of the three links have is the owner's
+choice (`"http3_first": ["stun", "dns", "whole"]`, `whole` being nothing), and
+they come in that order; with none named, STUN and nothing. A core that does not
+know one leaves that chain and goes on at once. The client takes them
 over QUIC (quic-go's HTTP/3, pins or an authority as for TLS), stream-up to the
 server itself. What becomes of them is told with the steps and the packets, as
 of the other ways.
