@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -142,6 +143,8 @@ func runServer(t *testing.T, path string) *testServer {
 	}
 	// No test asks the internet for the names it makes up.
 	s.ech.look = func(context.Context, string) ([]byte, error) { return nil, errors.New("not looked up in tests") }
+	s.machine.interfaces = func() []string { return nil }
+	s.machine.lookup = func(context.Context, string) ([]netip.Addr, error) { return nil, errors.New("not looked up in tests") }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()

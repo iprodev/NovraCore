@@ -249,15 +249,18 @@ func (e *Engine) systemResolvers() []string {
 // in the record type the settings say, or, in auto, first in the one
 // learned for it on this network. When none of those reaches the tunnel's
 // server and the settings allow it, others are searched for, and what is
-// found goes first. Any other chain is returned as it is.
+// found goes first; not where that server answers itself, which is asked
+// beside them where the chain says where it is (itself.go). Any other chain
+// is returned as it is.
 func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network string) config.Chain {
-	c := s.held().Chains[i]
-	t, err := discover.TunnelOf(c)
+	whole := s.held().Chains[i]
+	t, err := discover.TunnelOf(whole)
 	if err != nil {
-		return c
+		return whole
 	}
 	dt := s.settings.DNSTunnel
-	digest := c.Digest()
+	digest := whole.Digest()
+	c, its := discover.SplitItself(whole)
 	own := discover.Merge(dt.Resolvers, t.Resolvers)
 	if dt.Replaces() {
 		own = dt.Resolvers
@@ -275,8 +278,18 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 	if len(resolvers) == 0 {
 		e.log.Warn("every resolver of the chain is left out", "chain", i)
 	}
-	if s.settings.Discovery.Enabled && !discover.Reaches(ctx, t, resolvers, reachTimeout) && ctx.Err() == nil {
-		if found := e.search(ctx, s, i, t, append(slices.Clone(resolvers), dt.Off...), network, digest); len(found) > 0 {
+	if its.Addr.IsValid() {
+		note := e.recallItself(s.held().ID, network, digest)
+		its.Over, its.Fails = note.over, note.fails
+		if until := note.until(); time.Now().Before(until) {
+			its.Until = until
+		}
+	}
+	if s.settings.Discovery.Enabled {
+		var ok bool
+		if ok, its = e.reached(ctx, s, whole, network, t, resolvers, its); !ok && ctx.Err() == nil {
+			var found []string
+			found, its = e.searchBeside(ctx, s, i, whole, t, append(slices.Clone(resolvers), dt.Off...), network, digest, its)
 			resolvers = discover.Merge(found, resolvers)
 		}
 	}
@@ -290,10 +303,38 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 	if err == nil {
 		out, err = discover.WithBans(out, e.recallBans(s.held().ID, network, digest))
 	}
+	if err == nil {
+		out, err = discover.WithItself(out, its)
+	}
 	if err != nil {
-		return c
+		return whole
 	}
 	return out
+}
+
+// searchBeside is search; and where the server itself did not answer on the network lately,
+// and was not asked now for that, it is asked beside it, nothing else reaching it: where it
+// answers, the search is ended.
+func (e *Engine) searchBeside(ctx context.Context, s *session, i int, c config.Chain, t discover.Tunnel, tried []string, network, digest string, its carrier.ItselfConfig) ([]string, carrier.ItselfConfig) {
+	if !its.Addr.IsValid() || its.Until.IsZero() {
+		return e.search(ctx, s, i, t, tried, network, digest), its
+	}
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
+	itself := make(chan itselfAnswer, 1)
+	go func() {
+		a := <-e.askItself(sctx, s, c, network, t, its)
+		if a.open {
+			stop()
+		}
+		itself <- a
+	}()
+	found := e.search(sctx, s, i, t, tried, network, digest)
+	if len(found) > 0 {
+		stop()
+	}
+	a := <-itself
+	return found, a.its
 }
 
 // search looks for resolvers that carry chain i's tunnel, among those of

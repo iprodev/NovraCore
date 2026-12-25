@@ -219,6 +219,10 @@ const (
 // ("relays").
 const FormRelay = "relay"
 
+// FormDirect is, in what a server is told of a way over DNS, that it was asked itself, on
+// port 53, without a resolver between.
+const FormDirect = "direct"
+
 // Form is the form the stage sends its TLS ClientHello in, where its
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
@@ -318,6 +322,17 @@ func (s Stage) withoutKeys() *Stage {
 	delete(fields, "waits")
 	s.Options, _ = json.Marshal(fields)
 	return &s
+}
+
+// withoutRecords is the stage, a DNS carrier, without what it says of resolvers' record
+// types, among which a link says where the tunnel's server is asked itself.
+func (s Stage) withoutRecords() Stage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(s.Options, &fields) == nil {
+		delete(fields, "records")
+		s.Options, _ = json.Marshal(fields)
+	}
+	return s
 }
 
 // UnmarshalJSON reads a stage object such as {"type":"dns","zone":"t.x"}.
@@ -450,13 +465,17 @@ func (c Chain) Stages() string {
 // name goes encrypted with, nor its credentials for relays, nor the addresses of
 // a CDN it is tried at first, nor what its server gives for how it begins: a CDN
 // changes its keys every few hours, a link made another day has other
-// credentials, a panel gives other addresses and names, and the way is the same.
+// credentials, a panel gives other addresses and names, and the way is the same. Nor is
+// where a way over DNS says that its server is asked itself.
 func (c Chain) Digest() string {
 	c.Off, c.Old = false, false // the same way, on or off, given still or not
 	if c.Session != nil && slices.ContainsFunc([]string{`"ech"`, `"relays"`, `"hello"`, `"servers"`}, func(key string) bool {
 		return bytes.Contains(c.Session.Options, []byte(key))
 	}) {
 		c.Session = c.Session.withoutKeys()
+	}
+	if c.Wire != nil && bytes.Contains(c.Carrier.Options, []byte(`"records"`)) {
+		c.Carrier = c.Carrier.withoutRecords()
 	}
 	raw, err := json.Marshal(c)
 	if err != nil {

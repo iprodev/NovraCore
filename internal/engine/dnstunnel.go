@@ -72,10 +72,15 @@ func (e *Engine) noteDNS(s *session, i int, c config.Chain, ch *chain.Chain, net
 		if !ok {
 			continue
 		}
+		whole := s.held().Chains[i]
 		e.mu.Lock()
 		e.dns = slices.DeleteFunc(e.dns, func(b *builtDNS) bool { return b.gen != e.current || len(b.dns.Stats()) == 0 })
-		e.dns = append(e.dns, &builtDNS{s: s, gen: s.gen, index: i, profile: s.held().ID, network: network, digest: s.held().Chains[i].Digest(), tunnel: t, dns: d})
+		e.dns = append(e.dns, &builtDNS{s: s, gen: s.gen, index: i, profile: s.held().ID, network: network, digest: whole.Digest(), tunnel: t, dns: d})
 		e.mu.Unlock()
+		d.TellItself(func(st carrier.ItselfStats) { e.itselfFared(s, whole, network, st) })
+		if st, ok := d.Itself(); ok {
+			e.itselfFared(s, whole, network, st) // what came of it as it was made
+		}
 		return
 	}
 }
@@ -127,10 +132,15 @@ type ResolverStatus struct {
 	Service     string `json:"service,omitempty"`
 	Banned      bool   `json:"banned,omitempty"`
 	BannedUntil int64  `json:"banned_until,omitempty"`
+	// Itself is that it is no resolver but the tunnel's server, asked itself:
+	// Address is empty then, and Over says over what it answers ("udp", "tcp").
+	Itself bool   `json:"itself,omitempty"`
+	Over   string `json:"over,omitempty"`
 }
 
 // Resolvers returns the resolvers of the chains over DNS that are
-// connected, by chain, each chain's busiest first.
+// connected, by chain, each chain's busiest first; ahead of them its server,
+// where that was asked itself.
 func (e *Engine) Resolvers() []ResolverStatus {
 	out := []ResolverStatus{}
 	for _, b := range e.activeDNS() {
@@ -138,6 +148,14 @@ func (e *Engine) Resolvers() []ResolverStatus {
 		var total uint64
 		for _, st := range stats {
 			total += st.Sent
+		}
+		if its, ok := b.dns.Itself(); ok && its.Asked {
+			total += its.Sent
+			r := ResolverStatus{Chain: b.place(), Itself: true, Over: its.Over, RTTMS: its.RTT.Milliseconds(), Alive: its.Open, Sent: its.Sent, Answered: its.Answered}
+			if total > 0 {
+				r.Share = float64(its.Sent) / float64(total)
+			}
+			out = append(out, r)
 		}
 		slices.SortStableFunc(stats, func(x, y carrier.ResolverStats) int {
 			switch {
@@ -293,6 +311,9 @@ func (e *Engine) moreResolvers(ctx context.Context, s *session) {
 	}
 	system := carrier.SystemSet(e.systemResolvers())
 	for _, b := range e.activeDNS() {
+		if its, ok := b.dns.Itself(); ok && its.Open {
+			continue // its server answers itself, and no more are needed
+		}
 		stats := b.dns.Stats()
 		answering, banned := map[string]bool{}, map[string]bool{}
 		have := slices.Clone(s.settings.DNSTunnel.Off)

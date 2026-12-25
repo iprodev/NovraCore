@@ -58,6 +58,7 @@ type ways struct {
 // wayKey is a way in as it is written: two ways are the same way when
 // nothing of them differs.
 func wayKey(in Inbound) string {
+	in.Direct = nil // followed as the way runs (Server.itselfZones)
 	b, _ := json.Marshal(in)
 	return string(b)
 }
@@ -213,7 +214,9 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		}
 		s.log.Info("serving DNS", "zone", zone.String(), "listen", conn.LocalAddr().String())
 		all, client := in.twinMemory()
-		return func() error { return serveDNS(ctx, zone, conn, ln, all, client, cfg, s.handle, s.log) }, []io.Closer{conn, ln}, nil
+		return func() error {
+			return serveDNS(ctx, zone, s.itselfZones(in), conn, ln, all, client, cfg, s.handle, s.log)
+		}, []io.Closer{conn, ln}, nil
 	case InboundTLS:
 		ln, cc, err := listenTCP(in.listen(), s.log)
 		if err != nil {

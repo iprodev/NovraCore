@@ -55,7 +55,7 @@ func ClientProfile(o LinkOptions) (config.Profile, error) {
 	if len(o.Resolvers) == 0 {
 		return config.Profile{}, errors.New("server: at least one resolver is needed")
 	}
-	c, err := dnsChain(o.Exit, Inbound{Zone: o.Zone, Resolvers: o.Resolvers, Stealth: o.Stealth, Record: o.Record}, o.PublicKey, o.UserKey)
+	c, err := dnsChain(o.Exit, Inbound{Zone: o.Zone, Resolvers: o.Resolvers, Stealth: o.Stealth, Record: o.Record}, "", o.PublicKey, o.UserKey)
 	if err != nil {
 		return config.Profile{}, err
 	}
@@ -113,8 +113,9 @@ func keyOptions(o map[string]any, public, user []byte) error {
 	return nil
 }
 
-// dnsChain is the chain of a DNS way in.
-func dnsChain(exit string, in Inbound, public, user []byte) (config.Chain, error) {
+// dnsChain is the chain of a DNS way in; itself is where the server is asked itself
+// (File.itselfKey), "" for nowhere.
+func dnsChain(exit string, in Inbound, itself string, public, user []byte) (config.Chain, error) {
 	zone, err := dnswire.ParseZone(in.Zone)
 	if err != nil {
 		return config.Chain{}, err
@@ -161,7 +162,11 @@ func dnsChain(exit string, in Inbound, public, user []byte) (config.Chain, error
 	if err != nil {
 		return config.Chain{}, err
 	}
-	carrierStage, err := stage(map[string]any{"type": carrier.DNSName, "resolvers": resolvers})
+	co := map[string]any{"type": carrier.DNSName, "resolvers": resolvers}
+	if itself != "" {
+		co["records"] = map[string]string{itself: "txt"}
+	}
+	carrierStage, err := stage(co)
 	if err != nil {
 		return config.Chain{}, err
 	}
@@ -474,7 +479,7 @@ func withGiven(chains []config.Chain, given hellos.Given) error {
 	if err := json.Unmarshal(s.Options, &so); err != nil {
 		return err
 	}
-	so["hello"] = hellos.Option{As: s.Form(), Given: given}
+	so["hello"] = hellos.Option{As: s.Form(), Given: given.Clients()}
 	st, err := stage(so)
 	if err != nil {
 		return err
@@ -641,7 +646,7 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 	case InboundQUIC:
 		c, err = quicChain(exit, in, pin, public, userKey)
 	case InboundDNS:
-		c, err = dnsChain(exit, in, public, userKey)
+		c, err = dnsChain(exit, in, f.itselfKey(in), public, userKey)
 	}
 	if err != nil {
 		return nil, err
@@ -734,7 +739,7 @@ func (s *Server) userProfile(name string) (config.Profile, error) {
 	if !f.hasWays() {
 		return config.Profile{}, errNoWays
 	}
-	return UserProfile(f, s.public, s.pins(f), s.ech.configs(), &u)
+	return UserProfile(s.located(f), s.public, s.pins(f), s.ech.configs(), &u)
 }
 
 // errNoWays is why a server with no way in on gives no links.
@@ -752,7 +757,7 @@ func (s *Server) KeylessLink() (string, error) {
 	if !f.hasWays() {
 		return "", errNoWays
 	}
-	p, err := UserProfile(f, s.public, s.pins(f), s.ech.configs(), nil)
+	p, err := UserProfile(s.located(f), s.public, s.pins(f), s.ech.configs(), nil)
 	if err != nil {
 		return "", err
 	}

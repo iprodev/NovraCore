@@ -507,10 +507,13 @@ type WayView struct {
 	Resolvers   []string `json:"resolvers,omitempty"`
 	Record      string   `json:"record,omitempty"`
 	Stealth     bool     `json:"stealth,omitempty"`
-	Ports       string   `json:"ports,omitempty"`
-	Obfs        bool     `json:"obfs,omitempty"`
-	SSHUser     string   `json:"ssh_user,omitempty"`
-	Banner      string   `json:"banner,omitempty"`
+	// Direct is whether links have clients ask the server itself on a DNS
+	// way, and where.
+	Direct  *WayDirect `json:"direct,omitempty"`
+	Ports   string     `json:"ports,omitempty"`
+	Obfs    bool       `json:"obfs,omitempty"`
+	SSHUser string     `json:"ssh_user,omitempty"`
+	Banner  string     `json:"banner,omitempty"`
 	// Peers and Secret are a TURN way's: where it may relay to besides
 	// this machine, and what its users' credentials are made with (for
 	// another server's WebRTC way to name it). Relays are a WebRTC way's.
@@ -523,6 +526,14 @@ type WayView struct {
 	// server is not running.
 	State string `json:"state,omitempty"`
 	Error string `json:"error,omitempty"`
+}
+
+// WayDirect is how it stands with asking the server itself on its DNS way.
+type WayDirect struct {
+	On bool `json:"on"`
+	// Address is where it is asked, on port 53: "" where no address of the
+	// machine's is known, and links cannot say one.
+	Address string `json:"address,omitempty"`
 }
 
 // reach is where clients reach a way, as people read it.
@@ -565,6 +576,11 @@ func (s *Server) wayView(f *File, i int) WayView {
 		v.Peers, v.Secret = in.Peers, in.Secret
 	case InboundWebRTC:
 		v.Relays = in.Relays
+	case InboundDNS:
+		v.Direct = &WayDirect{On: f.asksItself(in)}
+		if at := s.located(f).itselfAt(in); v.Direct.On && at.IsValid() {
+			v.Direct.Address = at.String()
+		}
 	}
 	if in.viaCDN() {
 		names := []string{in.Host}
@@ -687,7 +703,10 @@ type ChangeWayRequest struct {
 	Resolvers   *[]string `json:"resolvers,omitempty"`
 	Record      *string   `json:"record,omitempty"`
 	Stealth     *bool     `json:"stealth,omitempty"`
-	Ports       *string   `json:"ports,omitempty"`
+	// Direct has links say where clients ask the server itself on a DNS way,
+	// or not (Inbound.Direct).
+	Direct *bool   `json:"direct,omitempty"`
+	Ports  *string `json:"ports,omitempty"`
 	// Obfs true scrambles a QUIC way's packets (with a new password if
 	// it had none), false stops it.
 	Obfs *bool `json:"obfs,omitempty"`
@@ -773,6 +792,10 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	}
 	if req.Stealth != nil {
 		in.Stealth = *req.Stealth
+	}
+	if req.Direct != nil {
+		direct := *req.Direct
+		in.Direct = &direct
 	}
 	if req.HTTP3 != nil {
 		in.HTTP3 = *req.HTTP3

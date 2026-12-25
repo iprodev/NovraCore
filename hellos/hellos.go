@@ -88,6 +88,7 @@ const (
 	MostSplit  = 4
 	MostRecord = 64
 	MostBy     = 64
+	MostDNS    = 8
 )
 
 // name is a host's name, of two labels at least.
@@ -160,6 +161,16 @@ func CheckAddress(a string) error {
 type Given struct {
 	Settings
 	By map[string]Settings `json:"by,omitempty"`
+	// DNS are the names a server is asked itself under on its DNS way in, without a
+	// resolver between: other sites', in the place of the tunnel's own (DNSNames if none
+	// are given). They are for the server, and its links say them in that way (Clients).
+	DNS []string `json:"dns,omitempty"`
+}
+
+// Clients is what of g its clients are given with a way over TLS.
+func (g Given) Clients() Given {
+	g.DNS = nil
+	return g
 }
 
 // place is a key of Given.By.
@@ -169,6 +180,9 @@ var place = regexp.MustCompile(`^([0-9]{3}-[0-9]{2,3}|AS[1-9][0-9]{0,9}|[A-Z]{2}
 func (g Given) Validate() error {
 	if err := g.Settings.Validate(); err != nil {
 		return err
+	}
+	if err := CheckDNS(g.DNS); err != nil {
+		return fmt.Errorf("dns: %w", err)
 	}
 	if len(g.By) > MostBy {
 		return fmt.Errorf("by: at most %d networks", MostBy)
@@ -184,13 +198,46 @@ func (g Given) Validate() error {
 	return nil
 }
 
-// Empty reports whether g sets nothing.
+// CheckDNS says what is wrong with names for a server to be asked itself under, if
+// anything.
+func CheckDNS(names []string) error {
+	if len(names) > MostDNS {
+		return fmt.Errorf("at most %d", MostDNS)
+	}
+	for i, n := range names {
+		if err := CheckName(n); err != nil {
+			return err
+		}
+		if slices.Contains(names[:i], n) {
+			return fmt.Errorf("%q twice", n)
+		}
+	}
+	return nil
+}
+
+// Empty reports whether g sets nothing of how the ways over TLS begin.
 func (g Given) Empty() bool {
 	return len(g.By) == 0 && len(g.Names) == 0 && len(g.Clean) == 0 && g.TTL == 0 && g.Split == 0 && g.Record == 0 && len(g.Forms) == 0
 }
 
 //go:embed initial.json
 var initial []byte
+
+// DNSNames are the names that come with Novra for a server to be asked itself under
+// (Given.DNS): of sites under which names of no meaning are asked for all day, by every
+// device.
+var DNSNames = sync.OnceValue(func() []string {
+	var s struct {
+		DNS []string `json:"dns"`
+	}
+	if err := json.Unmarshal(initial, &s); err != nil {
+		panic(err)
+	}
+	if err := CheckDNS(s.DNS); err != nil || len(s.DNS) == 0 {
+		panic(fmt.Sprint("dns: ", err))
+	}
+	return s.DNS
+})
 
 // Initial is what comes with Novra.
 var Initial = sync.OnceValue(func() Settings {

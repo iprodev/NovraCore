@@ -126,7 +126,7 @@ func Serve(ctx context.Context, cfg Config, conn net.PacketConn, ln net.Listener
 		}
 	}
 	log.Info("serving", "zone", zone.String(), "listen", conn.LocalAddr().String(), "mode", modeName(cfg.Mode))
-	return serveDNS(ctx, zone, conn, ln, 0, 0, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
+	return serveDNS(ctx, zone, nil, conn, ln, 0, 0, session.ServerConfig{PrivateKey: cfg.PrivateKey, Logger: log.With("component", "session")}, handle, log)
 }
 
 // exitHooks are what a relay asks the server of a stream's user
@@ -153,11 +153,12 @@ func exitHandler(mode, upstream string, policy Policy, route relay.Router, hooks
 
 // serveDNS answers DNS for zone on conn (and ln, unless nil) and serves the
 // sessions that arrive in it, until ctx is cancelled. It closes both.
+// others, if not nil, says under which names of others' the server is asked itself;
 // twinMemory and twinMemoryClient cap what answers kept for twin queries
 // take, in bytes; zero for the defaults.
-func serveDNS(ctx context.Context, zone dnswire.Zone, conn net.PacketConn, ln net.Listener, twinMemory, twinMemoryClient int64, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) error {
+func serveDNS(ctx context.Context, zone dnswire.Zone, others func() []dnswire.Zone, conn net.PacketConn, ln net.Listener, twinMemory, twinMemoryClient int64, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) error {
 	dns, err := dnswire.NewServer(conn, dnswire.ServerConfig{
-		Zone: zone, Profile: dnswire.Native, Listener: ln, Logger: log.With("component", "dnswire"),
+		Zone: zone, Others: others, Profile: dnswire.Native, Listener: ln, Logger: log.With("component", "dnswire"),
 		TwinMemory: twinMemory, TwinMemoryPerClient: twinMemoryClient,
 	})
 	if err != nil {

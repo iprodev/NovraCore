@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -101,7 +102,7 @@ func (o itselfOptions) config() (ItselfConfig, error) {
 	if len(o.Names) == 0 {
 		return ItselfConfig{}, errors.New("no names to ask it under")
 	}
-	if err := CheckItselfNames(o.Names); err != nil {
+	if err := hellos.CheckDNS(o.Names); err != nil {
 		return ItselfConfig{}, err
 	}
 	if o.Over != "" && o.Over != itselfUDP && o.Over != itselfTCP {
@@ -349,10 +350,13 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 func (d *DNS) itsChanged(st ItselfStats) {
 	d.mu.Lock()
 	d.its = st
-	if st.Open {
-		d.cfg.itself.Over = st.Over
+	d.cfg.itself.Until = st.Again
+	switch {
+	case st.Open:
+		d.cfg.itself.Over, d.cfg.itself.Fails = st.Over, 0
+	case st.Fails > 0:
+		d.cfg.itself.Fails = st.Fails
 	}
-	d.cfg.itself.Until, d.cfg.itself.Fails = st.Again, st.Fails
 	told := d.itsTold
 	d.mu.Unlock()
 	if told != nil {

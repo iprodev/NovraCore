@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/sockmark"
 )
 
@@ -136,23 +137,6 @@ type ItselfStats struct {
 	Sent, Answered uint64
 }
 
-// MostItselfNames is how many names the server is asked under at most.
-const MostItselfNames = 8
-
-// CheckItselfNames says what is wrong with names to ask the server itself under, if
-// anything.
-func CheckItselfNames(names []string) error {
-	if len(names) > MostItselfNames {
-		return fmt.Errorf("at most %d names", MostItselfNames)
-	}
-	for _, n := range names {
-		if !validHostName(n) || !strings.Contains(n, ".") {
-			return fmt.Errorf("%q is not a site's name", n)
-		}
-	}
-	return nil
-}
-
 // ItselfKey is how the DNS way of a link says where the tunnel's server is asked itself, and
 // under which names, if not under those that come with Novra: as a resolver that is none of
 // the way's, among the record types it gives for them ("records"). Every version reads that,
@@ -184,7 +168,7 @@ func ParseItselfKey(key string) (addr netip.AddrPort, names []string, err error)
 		return netip.AddrPort{}, nil, fmt.Errorf("%w: %q is not the tunnel's server", ErrBadResolver, key)
 	}
 	names = strings.Split(strings.ToLower(strings.TrimPrefix(e.Path, "/")), ",")
-	if err := CheckItselfNames(names); err != nil {
+	if err := hellos.CheckDNS(names); err != nil {
 		return netip.AddrPort{}, nil, fmt.Errorf("%w: %q: %v", ErrBadResolver, key, err)
 	}
 	if addr = e.Addr; addr.Port() == SchemeHTTPS.DefaultPort() {
@@ -812,9 +796,13 @@ func (s *itself) closeLocked(now time.Time, why string) {
 			why = ItselfFell
 		}
 	}
-	s.until = now.Add(again[min(s.fails, len(again)-1)])
-	s.fails++
-	if !s.stats.Opened {
+	if s.until = now.Add(again[min(s.fails, len(again)-1)]); s.stats.Opened {
+		s.fails++
+	} else if s.p.noneAnswers(now, itsLate) {
+		// Nothing else goes through either: that says nothing of it.
+		s.until = now.Add(itsWithout)
+	} else {
+		s.fails++
 		s.stats.Fails = s.fails
 	}
 	said := s.stats.Open || s.stats.Why != why
@@ -966,6 +954,46 @@ func (s *itself) closedLocked(now time.Time) time.Time {
 		next = s.until
 	}
 	return next
+}
+
+// ItselfWire is what the wire knows of the queries the server is asked with.
+type ItselfWire struct {
+	// Query makes one of no session.
+	Query func() ([]byte, error)
+	// Rename writes it under another name; Valid tells an answer to such a one that is the
+	// tunnel's.
+	Rename func(query []byte, name string) ([]byte, error)
+	Valid  func(resp []byte) bool
+}
+
+// AskItself asks the tunnel's server itself with queries of no session, until it answers, is
+// given up or ctx is done, and says what came of it.
+func AskItself(ctx context.Context, cfg ItselfConfig, w ItselfWire) ItselfStats {
+	cfg.Until = time.Time{}
+	p := newPool(nil, poolConfig{timeout: defaultQueryTimeout, twins: TwinsOff, itself: cfg, log: slog.New(slog.DiscardHandler)})
+	defer p.Close()
+	if p.its == nil {
+		return ItselfStats{}
+	}
+	p.RenameWith(w.Rename)
+	p.ChooseRecords(nil, w.Valid)
+	next := time.NewTimer(0)
+	defer next.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return p.its.now()
+		case <-p.its.free:
+		case <-next.C:
+			if query, err := w.Query(); err == nil {
+				p.WriteTo(query, nil)
+			}
+			next.Reset(400 * time.Millisecond)
+		}
+		if st := p.its.now(); st.Open || st.Why != "" {
+			return st
+		}
+	}
 }
 
 // twins reports whether a query may go to the server itself and to a resolver.

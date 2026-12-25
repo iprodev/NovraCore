@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -72,7 +73,8 @@ type File struct {
 	// used, in what order. How far a decoy goes (TTL) is to the CDN alone.
 	// It goes with a form in which a filter is not to read the name, "decoy" and
 	// those after it (Inbound.Forms). What it leaves out is what comes with the
-	// client; and what a client's user set goes before it.
+	// client; and what a client's user set goes before it. Its DNS are the names
+	// the DNS way is asked itself under (Inbound.Direct).
 	CDN hellos.Given `json:"cdn,omitzero"`
 	// Panel is the NovraPanel that manages the server's users, as the
 	// panel named itself when it took the server on: the command line
@@ -86,6 +88,9 @@ type File struct {
 	// State is the file where what each user has used is kept. Default
 	// "/var/lib/novra-server/state.json".
 	State string `json:"state,omitempty"`
+	// self is the machine's own public address, where the file says none
+	// (Server.located).
+	self netip.Addr
 	// Log is how much to log: "debug", "info" (the default), "warn" or
 	// "error".
 	Log string `json:"log,omitempty"`
@@ -188,6 +193,14 @@ type Inbound struct {
 	Resolvers []string `json:"resolvers,omitempty"`
 	Record    string   `json:"record,omitempty"`
 	Stealth   bool     `json:"stealth,omitempty"`
+	// Direct has links say the server's own address, for clients to ask it
+	// itself on port 53 too, beside the resolvers: without them where they
+	// are closed or let little through, and where a network lets a query go
+	// straight to it. It goes under names of other sites' (File.CDN's DNS),
+	// under which the server answers the tunnel's queries alone. If not given,
+	// that is so where another way in reaches the server straight too: one that
+	// is behind a CDN alone does not give its address away.
+	Direct *bool `json:"direct,omitempty"`
 	// TwinMemoryMB caps, in megabytes, what the answers kept for clients'
 	// twin queries take (a client on a lossy line sends some queries
 	// twice, through two resolvers; the second gets the first's answer):
@@ -921,8 +934,8 @@ func (in Inbound) validate() error {
 			return fmt.Errorf("listen: %v", err)
 		}
 	}
-	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth || in.TwinMemoryMB != 0 || in.TwinMemoryClientMB != 0) {
-		return errors.New("zone, resolvers, record, stealth and twin_memory are for DNS")
+	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth || in.TwinMemoryMB != 0 || in.TwinMemoryClientMB != 0 || in.Direct != nil) {
+		return errors.New("zone, resolvers, record, stealth, direct and twin_memory are for DNS")
 	}
 	if in.TwinMemoryMB < 0 || in.TwinMemoryMB > maxTwinMemoryMB || in.TwinMemoryClientMB < 0 || in.TwinMemoryClientMB > maxTwinMemoryMB {
 		return fmt.Errorf("twin_memory_mb and twin_memory_client_mb: from 1 to %d", maxTwinMemoryMB)
