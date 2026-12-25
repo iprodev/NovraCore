@@ -78,6 +78,10 @@ type options struct {
 	wait                            time.Duration
 	capture                         string
 	dns, cdnRanges                  string
+	resolverRules                   resolverRules
+	resolvers                       []*resolver
+	port53                          port53
+	shut53, shut53At, direct        string
 }
 
 func main() {
@@ -110,6 +114,12 @@ func main() {
 	flag.StringVar(&o.keptServer, "keep-server", "", "a `file` to keep the server's log in, which then says more")
 	flag.DurationVar(&o.wait, "wait", 90*time.Second, "how long it is waited for a connection")
 	flag.StringVar(&o.capture, "capture", "", "a `file` to keep what comes to the filter in, for tcpdump -r")
+	flag.DurationVar(&o.resolverRules.delay, "resolver-delay", 30*time.Millisecond, "with a way of kind true-dns: how long a resolver is from the server, there and back")
+	flag.IntVar(&o.resolverRules.limit, "resolver-limit", 0, "how many queries a second one lets through; 0, any number")
+	flag.BoolVar(&o.port53.operator, "operator", false, "the operator takes every query to port 53 to a resolver of its own")
+	flag.StringVar(&o.shut53, "shut", "", "what of port 53 is closed, with + between: resolvers, itself-udp, itself-tcp")
+	flag.StringVar(&o.shut53At, "shut-at", "", "`what@when`, of the same, once the user is there; and what@when-till, till then; with commas")
+	flag.StringVar(&o.direct, "direct", "", "whether the server's DNS way says where it is: true or false; as it has it, if not given")
 	flag.StringVar(&control, "control", "cubic", "how TCP keeps to the line at both ends; nothing for how this machine has it")
 	flag.StringVar(&o.ports, "ports", "20000-20099", "the server's ports")
 	flag.StringVar(&o.first, "first", "", "what goes first: stun or dns")
@@ -205,13 +215,19 @@ func run(o *options) error {
 	if err != nil {
 		return fmt.Errorf("the client's network: %w", err)
 	}
-	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32")
+	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32", operatorAddr+"/32")
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
 	}
 	o.rule.flows = map[flowKey]*flowSeen{}
+	if o.shut53 != "" {
+		o.port53.set(o.shut53, true)
+	}
+	if o.resolvers, err = startResolvers(o, sv); err != nil {
+		return fmt.Errorf("the resolvers: %w", err)
+	}
 	mbit := func(v float64) float64 { return v * 1e6 / 8 }
-	l := &line{rule: &o.rule, began: time.Now(), hops: o.hops, serverHops: o.serverHops, filterAt: o.filterAt, says: o.says,
+	l := &line{rule: &o.rule, port53: &o.port53, began: time.Now(), hops: o.hops, serverHops: o.serverHops, filterAt: o.filterAt, says: o.says,
 		up:   pipe{out: sv.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.up), loss: o.loss / 100},
 		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
 	if o.stands != "" {
@@ -308,6 +324,21 @@ func run(o *options) error {
 		}
 		time.AfterFunc(o.rule.cutAt, again)
 	}
+	for _, s := range split(o.shut53At) {
+		what, when, _ := strings.Cut(s, "@")
+		from, till, again := strings.Cut(when, "-")
+		at, err := time.ParseDuration(from)
+		if err != nil {
+			fatal(err)
+		}
+		time.AfterFunc(at, func() { o.port53.set(what, true); o.rule.cutNow(time.Now()) })
+		if again {
+			if at, err = time.ParseDuration(till); err != nil {
+				fatal(err)
+			}
+			time.AfterFunc(at, func() { o.port53.set(what, false) })
+		}
+	}
 	if o.upload > 0 || o.download > 0 {
 		u.moves(ctx, cancel, o)
 	}
@@ -361,6 +392,9 @@ func run(o *options) error {
 		os.WriteFile(o.keptServer, sb, 0o644)
 	}
 	report(o, u, l, b, connected, since, slept)
+	if len(o.resolvers) > 0 {
+		fmt.Printf("%-34s %s\n", "", o.port53.told(o.resolvers))
+	}
 	if o.events {
 		events(o, u, b, began)
 	}
@@ -424,6 +458,19 @@ func (o *options) runs(config string) []string {
 	return args
 }
 
+// startResolvers starts the resolvers there are, on the server's side.
+func startResolvers(o *options, sv *space) ([]*resolver, error) {
+	var all []*resolver
+	for _, a := range append(slices.Clone(probed), operatorAddr) {
+		r := &resolver{addr: a, rules: o.resolverRules, own: a == operatorAddr}
+		if err := sv.in(r.serve); err != nil {
+			return nil, err
+		}
+		all = append(all, r)
+	}
+	return all, nil
+}
+
 // startServer starts the server with one way, and returns its user's link.
 func startServer(o *options, sv *space) (string, error) {
 	dir := cmp.Or(o.serverDir, filepath.Join(o.work, "server"))
@@ -471,6 +518,13 @@ func startServer(o *options, sv *space) (string, error) {
 				}
 			}
 			ways = append(ways, in)
+		}
+	}
+	if o.direct != "" {
+		for _, w := range ways {
+			if in := w.(map[string]any); in["type"] == "dns" {
+				in["direct"] = o.direct == "true"
+			}
 		}
 	}
 	if o.kinds == "" && (o.way == "cdn" || o.way == "both") {

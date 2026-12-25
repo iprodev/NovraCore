@@ -25,10 +25,10 @@ import (
 )
 
 // kindsKnown are the kinds of way -kinds takes.
-var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "quic", "webrtc", "reality", "scrambled", "ssh", "tls", "web"}
+var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "quic", "webrtc", "reality", "scrambled", "ssh", "tls", "web", "dns", "true-dns"}
 
 func oneOfEach(way string) bool {
-	return way == "every" || way == "every-cdn-first" || way == "twenty" || slices.Contains([]string{"real", "real-dns", "real-tls", "tls-real", "real-web", "web-real"}, way)
+	return way == "every" || way == "every-cdn-first" || way == "twenty" || slices.Contains([]string{"real", "real-dns", "real-true-dns", "real-tls", "tls-real", "real-web", "web-real"}, way)
 }
 
 // everyWay are the server's ways with -way every, or, the CDN's ahead of the
@@ -44,7 +44,7 @@ func everyWay(way string) (out []any) {
 		kinds = append(kinds[6:], kinds[:6]...)
 	case "real":
 		kinds = []string{"cdn", "scrambled", "webrtc", "quic", "reality", "xhttp", "ssh"}
-	case "real-dns", "real-tls", "real-web":
+	case "real-dns", "real-true-dns", "real-tls", "real-web":
 		kinds = []string{"cdn", "scrambled", "webrtc", "quic", "reality", "xhttp", "ssh", strings.TrimPrefix(way, "real-")}
 	case "tls-real", "web-real":
 		kinds = []string{strings.TrimSuffix(way, "-real"), "cdn", "scrambled", "webrtc", "quic", "reality", "xhttp", "ssh"}
@@ -100,6 +100,8 @@ func inboundOf(kind string) map[string]any {
 		return map[string]any{"type": "ssh", "listen": ":2222", "address": serverAddr, "user": "ops", "secret": "a-long-enough-secret"}
 	case "dns":
 		return map[string]any{"type": "dns", "listen": serverAddr + ":53", "zone": "t.lab.test", "resolvers": []string{serverAddr}}
+	case "true-dns":
+		return map[string]any{"type": "dns", "listen": serverAddr + ":53", "zone": strings.TrimSuffix(labZone, ".")}
 	case "tls":
 		return map[string]any{"type": "tls", "listen": serverAddr + ":443", "address": serverAddr, "name": "lab.test", "forms": []string{"whole"}}
 	case "web":
@@ -120,6 +122,8 @@ func isOf(kind string, s map[string]any) bool {
 		return s["type"] == "xhttp" && s["host"] == nil
 	case "quic", "scrambled":
 		return s["type"] == kind && s["first"] == nil
+	case "dns", "true-dns":
+		return s["type"] == "noise-kcp"
 	}
 	return s["type"] == kind
 }

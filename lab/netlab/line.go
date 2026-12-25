@@ -21,6 +21,7 @@ import (
 type line struct {
 	up, down pipe // from the client; to it
 	rule     *rule
+	port53   *port53
 	// stands, if both are set: of every standsEvery the line carries nothing
 	// for standsFor.
 	standsEvery, standsFor time.Duration
@@ -128,6 +129,9 @@ func (l *line) read(from *os.File, up bool) {
 		}
 		now := time.Now()
 		if l.standsEvery > 0 && now.Sub(l.began)%l.standsEvery > l.standsEvery-l.standsFor {
+			continue
+		}
+		if !l.port53.passes(b[:n], up) {
 			continue
 		}
 		hops := l.hops
