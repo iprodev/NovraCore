@@ -137,7 +137,7 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 		case p.Came >= p.Asked:
 			out.health = healthy
 			return out
-		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesSilent), 4*p.RTT) && !movingOf(ch):
+		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= silentMost(p) && !movingOf(ch):
 			out.health = choked
 			return out
 		case doubt != nil && (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT):
@@ -152,6 +152,12 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 			return out
 		}
 	}
+}
+
+// silentMost is how long nothing comes on a way, an answer being due, for it to
+// be choked, p saying how soon it answers.
+func silentMost(p transport.Proof) time.Duration {
+	return max(knob(&provesSilent), 4*p.RTT)
 }
 
 // probeAndProve sees that ch, just built, carries: that a stream through it
@@ -210,7 +216,7 @@ func answersItself(ctx context.Context, ch *chain.Chain) bool {
 		if own.Silent == 0 {
 			return true
 		}
-		if own.Silent >= knob(&provesSilent) && !movingOf(ch) {
+		if p, _ := provesOf(ch); own.Silent >= silentMost(p) && !movingOf(ch) {
 			return false
 		}
 		select {

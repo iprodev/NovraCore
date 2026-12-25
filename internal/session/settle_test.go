@@ -175,3 +175,49 @@ func TestAWayThatMayHaveStoppedToo(t *testing.T) {
 		t.Errorf("with none silent, the best is said to be the way %q", b.name)
 	}
 }
+
+// A way kept ready beside the one in use waits behind what that has on the line:
+// it is not taken for stopped, nor given up, while the one in use takes so long
+// to answer too. On a line that is not full, and where it is the one in use that
+// fell silent, it is as it was.
+func TestAWayBesideABusyOneIsWaitedFor(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	in := &way{name: "in use", began: now.Add(-time.Minute), wake: make(chan struct{}, 1)}
+	made := &way{name: "beside", fills: true, ask: 64 << 10, onChoke: func(*way) {}, wake: make(chan struct{}, 1)}
+	d.ways, d.primary = []*way{in, made}, in
+	for _, c := range []struct {
+		what                 string
+		takes, silent        time.Duration // of the one in use
+		choked, given, inRTT time.Duration
+	}{
+		{"the line is free", 140 * time.Millisecond, 0, 2500 * time.Millisecond, 3 * time.Second, 140 * time.Millisecond},
+		{"an upload fills it", 1200 * time.Millisecond, 0, 4800 * time.Millisecond, 6 * time.Second, 1200 * time.Millisecond},
+		{"the one in use is silent", 1200 * time.Millisecond, 9 * time.Second, 2500 * time.Millisecond, 3 * time.Second, 0},
+	} {
+		in.rtt, in.sample, in.heard = c.takes/2, c.takes, now.Add(-c.silent)
+		if in.pingAt, in.askedAt = (time.Time{}), (time.Time{}); c.silent > 0 {
+			in.pingAt, in.askedAt = in.heard, in.heard
+		}
+		for _, x := range []struct {
+			after           time.Duration
+			choked, givenUp bool
+		}{
+			{c.choked - 100*time.Millisecond, false, false},
+			{c.choked + 100*time.Millisecond, true, false},
+			{c.given + 100*time.Millisecond, true, true},
+		} {
+			at := now.Add(-x.after)
+			made.began, made.heard, made.pingAt, made.askedAt, made.owedAt = at, at, at, at, at
+			d.mu.Lock()
+			choked, given := d.choked(made, now), now.Sub(made.askedAt) >= d.quietAfter(made, now)
+			d.mu.Unlock()
+			if choked != x.choked || given != x.givenUp {
+				t.Errorf("%s: silent for %v, it is taken for choked: %v, and to be given up: %v", c.what, x.after, choked, given)
+			}
+		}
+		if p, ok := d.proof(made); !ok || p.RTT != c.inRTT {
+			t.Errorf("%s: it is said to answer in %v", c.what, p.RTT)
+		}
+	}
+}

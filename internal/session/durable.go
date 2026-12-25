@@ -1052,7 +1052,7 @@ func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
 	if d.portStopped(w, since, now) {
 		d.nextPort(w, now)
 	}
-	if w.onChoke != nil && !w.chokeSaid && now.Sub(since) >= d.chokeAfter(w) && !d.trying(w, since, now) {
+	if w.onChoke != nil && !w.chokeSaid && now.Sub(since) >= d.chokeAfter(w, now) && !d.trying(w, since, now) {
 		w.chokeSaid = true
 		go w.onChoke(w)
 	}
@@ -1137,9 +1137,23 @@ func (d *durable) soonAfter(w *way) time.Duration {
 
 // chokeAfter is how long an answer is due on w before it is taken for
 // choked. What of the session's is queued on the way does not make it longer:
-// it comes through all the while, and is heard of (lastWord).
-func (d *durable) chokeAfter(w *way) time.Duration {
-	return max(d.cfg.chokeAfter, 4*w.ownRTT())
+// it comes through all the while, and is heard of (lastWord). What is queued on
+// the line by the one in use does (busyFor). Under mu.
+func (d *durable) chokeAfter(w *way, now time.Time) time.Duration {
+	return max(d.cfg.chokeAfter, 4*w.ownRTT(), 4*d.busyFor(w, now))
+}
+
+// busyFor is how long the way that carries the session takes to answer now,
+// where w is kept beside it and does not: an upload that fills the line holds up
+// what goes on w as long, or has it lost, and sent again a second or two later;
+// w is not stopped for that. 0 where w carries the session itself, or that one
+// does not answer. Under mu.
+func (d *durable) busyFor(w *way, now time.Time) time.Duration {
+	p := d.primary
+	if p == nil || p == w || d.split || !d.answersWhile(p, w, now) {
+		return 0
+	}
+	return max(p.takes(), p.silentFor(now))
 }
 
 // choked reports whether w is to be said to be choked now: an answer is due
@@ -1149,7 +1163,7 @@ func (d *durable) choked(w *way, now time.Time) bool {
 	if w.onChoke == nil || d.cfg.chokeAfter <= 0 || w.chokeSaid || w.leaving || w.pingAt.IsZero() || d.trying(w, w.silentSince(), now) {
 		return false
 	}
-	return w.movedAt.After(w.silentSince()) || now.Sub(w.owedSince()) >= d.chokeAfter(w)
+	return w.movedAt.After(w.silentSince()) || now.Sub(w.owedSince()) >= d.chokeAfter(w, now)
 }
 
 // silentSince is since when w owes an answer to a ping and nothing has come:
@@ -1731,13 +1745,14 @@ func (d *durable) stallAfter(w *way) time.Duration {
 // way answering meanwhile, before it is given up; 0, never. A young way
 // waits three times as long as the others take to answer now, if longer:
 // on a line that is slow for a while, a way just made is not given up for
-// being as slow as the others. Under mu.
+// being as slow as the others; five times where it waits behind what the one
+// in use has on the line (busyFor). Under mu.
 func (d *durable) quietAfter(w *way, now time.Time) time.Duration {
 	if d.cfg.quietDead <= 0 {
 		return 0
 	}
 	if d.young(w, now) && d.cfg.youngQuiet > 0 {
-		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.rtt, 3*d.othersTake(w, now))
+		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.rtt, 3*d.othersTake(w, now), 5*d.busyFor(w, now))
 	}
 	return max(d.cfg.quietDead, 8*w.rtt)
 }
@@ -1897,10 +1912,10 @@ func (d *durable) proof(w *way) (transport.Proof, bool) {
 	if w == nil || !w.fills || w.last || w.askedFor == 0 && w.ask == 0 {
 		return transport.Proof{}, false
 	}
-	asked := max(w.askedFor, uint64(w.ask))
+	asked, now := max(w.askedFor, uint64(w.ask)), time.Now()
 	count, _ := w.meter.Count()
-	w.look(time.Now())
-	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: w.rtt, Gone: w.gone, Count: count}, true
+	w.look(now)
+	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: max(w.rtt, d.busyFor(w, now)), Gone: w.gone, Count: count}, true
 }
 
 // moving reports whether w is silent, an answer being due on it, and may yet
@@ -2246,7 +2261,7 @@ func (d *durable) nextWake(w *way) time.Duration {
 			next = min(next, in)
 		}
 	case w.onChoke != nil && !w.chokeSaid:
-		next = min(next, max(d.chokeAfter(w)-now.Sub(w.owedSince()), 0))
+		next = min(next, max(d.chokeAfter(w, now)-now.Sub(w.owedSince()), 0))
 	}
 	if !d.since.IsZero() && d.ackWay() == w {
 		next = min(next, d.cfg.ackDelay-now.Sub(d.since))

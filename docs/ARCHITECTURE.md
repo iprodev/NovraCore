@@ -2753,6 +2753,9 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   what is asked through the tunnel has no answer (`outbound.moved`). And a new way
   over which the server took 32 KiB of the upload that waited is one that carries
   (`provesTaken`), though what is asked through it waits behind that.
+  A way kept ready beside the one in use is not taken for stopped either while it
+  waits behind what that one has on the line: it is given four times as long as
+  that one takes to answer now, before it counts as silent (`busyFor`).
 - *After every way was stopped.* What had gone on a way that was passed over while
   no other answered goes again as soon as one does, on either end; the server sent
   it again only once it gave that way up, after 70 s, and the session stood still
