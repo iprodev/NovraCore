@@ -162,7 +162,7 @@ func line(trace, key string) string {
 // The ways of a real server through Cloudflare, of the link in NOVRA_LINK:
 // each comes up and carries 5 MB down and 1 MB up, with its name encrypted
 // and without, behind another and with an urgent byte in it, and over HTTP/3
-// with STUN ahead and without. A form that is not in the link, as the server is
+// with STUN ahead, with a DNS query, and without. A form that is not in the link, as the server is
 // older or its owner chose others, is tried all the same: with the name
 // encrypted by the configuration of its DNS record.
 func TestLiveLink(t *testing.T) {
@@ -239,6 +239,7 @@ func TestLiveLink(t *testing.T) {
 			}
 		case config.FormH3:
 			with[config.FormH3STUN] = map[string]any{"first": config.FormSTUN}
+			with[config.FormH3DNS] = map[string]any{"first": config.FormDNS}
 		}
 		for form, more := range with {
 			if !given[way(c, o)+form] {
