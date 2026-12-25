@@ -106,7 +106,7 @@ func TestTheQueueLetsWhatFitsPast(t *testing.T) {
 		q.push([]byte(p))
 	}
 	var got []string
-	for p := q.takeFit(func(p []byte) bool { return len(p) < 4 }); p != nil; p = q.takeFit(func(p []byte) bool { return len(p) < 4 }) {
+	for p := q.takeFit(func(p []byte) bool { return len(p) < 4 }, false); p != nil; p = q.takeFit(func(p []byte) bool { return len(p) < 4 }, false) {
 		got = append(got, string(p))
 	}
 	same(t, got, "a1", "s", "r")

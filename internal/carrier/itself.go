@@ -341,7 +341,12 @@ func (s *itself) ask(msg []byte, now time.Time, went *bool) (enough, full bool) 
 	if s.state == itsOpen {
 		if len(s.order) >= s.win.room() {
 			s.win.filled()
-			return false, true
+			// Where nothing comes any more, those out may all be lost: one more is asked,
+			// whose answer says so.
+			if at := s.quietLocked(); now.Before(at) {
+				s.armLocked(at)
+				return false, true
+			}
 		}
 	} else if s.outLocked() >= itsCopies {
 		return false, false
@@ -651,7 +656,7 @@ func (s *itself) took(resp []byte, over string) {
 	if !a.next.IsZero() {
 		held = a.next.Sub(a.sent)
 	}
-	held = min(held, itsHold, max(trip-s.win.base, 0))
+	held = min(held, itsHold, max(trip-s.win.base.Duration, 0))
 	if brought && sure {
 		if s.srtt == 0 {
 			s.srtt = trip - held
@@ -676,11 +681,11 @@ func (s *itself) took(resp []byte, over string) {
 		s.openLocked(over, now)
 	}
 	s.last = now
-	s.win.came(now, trip, held, sure)
+	s.win.came(now, a.sent, held, sure)
 	switch {
 	case sure:
 		s.passedLocked(a, now)
-	case trip < s.win.base && over == itselfUDP:
+	case trip < s.win.base.Duration && over == itselfUDP:
 		s.early = min(s.early+1, itsEarly) // the first was not lost, only late
 	}
 	s.dropLocked(a)
@@ -786,6 +791,16 @@ func (s *itself) againLocked(a *asked, now time.Time) {
 	s.postLocked(a, now)
 }
 
+// quietLocked is when it is quiet for longer than an answer takes: since the last one came,
+// and the last query went.
+func (s *itself) quietLocked() time.Time {
+	from := s.last
+	if s.late != nil && s.late.sent.After(from) {
+		from = s.late.sent
+	}
+	return from.Add(s.srtt + max(s.srtt/4, 100*time.Millisecond))
+}
+
 // waitsLocked is after how long from now it is silent, if nothing comes: a query is answered
 // once another came after it, or the server held it long enough; and one may have been lost.
 // 0 with none out.
@@ -800,7 +815,7 @@ func (s *itself) waitsLocked() time.Duration {
 	if s.last.After(from) {
 		from = s.last
 	}
-	trip := min(max(2*s.win.base, s.srtt*3/2), 1200*time.Millisecond) + 300*time.Millisecond
+	trip := min(max(2*s.win.base.Duration, s.srtt*3/2), 1200*time.Millisecond) + 300*time.Millisecond
 	if s.over == itselfTCP {
 		trip += 500 * time.Millisecond // it may have to send something again
 	}
@@ -811,7 +826,8 @@ func (s *itself) waitsLocked() time.Duration {
 // resolvers too, and to it over other sockets, and over TCP.
 func (s *itself) doubtLocked(now time.Time) {
 	s.setLocked(itsDoubt, now)
-	s.win.lowered = now
+	s.win.changed, s.win.skips = now, true
+	s.win.begin(now)
 	s.refused, s.dead, s.others = false, false, 0
 	s.closeSocketsLocked()
 	s.connectLocked()
@@ -955,7 +971,7 @@ func (s *itself) lookLocked(now time.Time) (due time.Time, give [][]byte) {
 			case now.Before(at):
 				soonest(at)
 			default:
-				s.win.lost(now, a.sent)
+				s.win.lost(a.sent)
 				s.againLocked(a, now)
 			}
 		}

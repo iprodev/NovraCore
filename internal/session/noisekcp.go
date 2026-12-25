@@ -235,6 +235,15 @@ func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handl
 		}
 		return
 	}
+	if cfg.Pace != nil {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		mtu := cfg.MTU
+		if cfg.MTUFor != nil {
+			mtu = cfg.MTUFor(conn.RemoteAddr())
+		}
+		go follow(ctx, conn, kcpSendWindow(min(mtu, kcpMaxMTU)), func() (int, int, bool) { return cfg.Pace(conn.RemoteAddr()) })
+	}
 	Run(ctx, secured, cfg, handle)
 }
 

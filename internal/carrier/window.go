@@ -4,77 +4,126 @@ package carrier
 
 import (
 	"math"
-	"slices"
 	"time"
 )
 
-// window is how many queries may be out at once to the tunnel's server itself (self.go):
+// window is how many queries may be out at once to the tunnel's server itself (itself.go):
 // as many as the line between brings answers to, which is found as it is used. No one's
 // limits are to be kept to there, as a resolver's are; and a line asked for more than it
 // carries loses what is over, or keeps it waiting.
 //
-// It begins at windowStart and doubles each round trip for as long as the answers grow
-// with it. Then it is kept a little over what the line was seen to bring within its least
-// round trip (windowOver), so that a line that carries more shows it; and at that alone for
-// a while, longer each time, where more was lost than is usual on it, or the answers came
-// to wait. What a line loses by chance, however little it is asked for, holds nothing back:
-// there less comes where less is asked for, and from a line that was full as much does.
+// It begins at windowStart and doubles each round trip for as long as more is answered each
+// time, and the answers do not come to wait. Then it stays as it is for some round trips, by
+// which it is known how much comes, and is a quarter wider on trial: if more comes, that is
+// kept, and more tried at once; if not, it is as it was, and the next trial later. So
+// neither what a line loses by chance, however little it is asked for, holds it back, nor
+// that one answer takes longer than another, as on a phone's: only whether more comes
+// counts. Where queries are lost, one with fewer goes before each such trial: if as many
+// answers come, the rest were asked for nothing, as on a line that drops what is over so
+// many a second.
 //
-// A round is a round trip, or as many queries as say something. One in which the window
-// was never full says only what the line carries at least.
+// Where the line carries less than it did, it is seen by what is lost over the usual, or by
+// all the answers of two round trips waiting: then it goes back to what came, or by those
+// that waited.
+//
+// A round trip is from one moment to the first answer to a query sent after it. One in which
+// the window was never full says nothing of how wide it should be.
 type window struct {
-	size   float64
-	steady bool // it no longer doubles
+	size float64
+	base lowest // how long a query takes that does not wait
 
-	// base is the least round trip lately, of this windowBase and the one before.
-	base, before, least time.Duration
-	baseAt              time.Time
+	// What came since the window is as it is, or was last looked at: of whole round trips,
+	// and of the one under way, from then on. The first one after a change (skips) still
+	// shows the window as it was.
+	changed      time.Time
+	from         time.Time
+	skips        bool
+	whole, under count
+	full         bool
 
-	// The round under way. What was asked before lowered says nothing of the window as it
-	// is since.
-	lowered        time.Time
-	from           time.Time
-	answered, gone int
-	trips          time.Duration
-	full           bool
+	usual  float64 // the share of queries lost
+	seen   bool    // usual is known
+	waited int     // for how many round trips in a row all the answers have
 
-	rates [windowRates]float64 // answers a second, of the last rounds that say so
-	at    int
+	doing windowDoing
+	rate  float64 // answers a second at this size; doubling, the most until now
 	flat  int     // doublings in a row that brought no more
-	usual float64 // the share of queries lost where no more is asked for than comes
-	seen  bool    // usual is known
-
-	hold  int // rounds left in which no more is asked for than comes
-	holds int // how many those were the last time
-	// Of the round that was too much: how much came of it, how much of the best before
-	// it, and whether that ended the doubling; and what has come since, asked for less.
-	blamed, brought float64
-	doubling        bool
-	less            int
-	lessTook        time.Duration
-	lessCame        int
+	hold  int     // round trips until the next trial
+	holds int     // how many those were the last time
+	trial float64 // so many times wider it is on trial, or narrower
+	fewer bool    // the next trial is with fewer
 }
+
+// count is what came of queries over some time.
+type count struct {
+	trips          int
+	took           time.Duration
+	answered, gone int
+	quickest       time.Duration
+}
+
+func (c *count) add(o count) {
+	c.trips, c.took = c.trips+o.trips, c.took+o.took
+	c.answered, c.gone = c.answered+o.answered, c.gone+o.gone
+	if o.quickest > 0 && (c.quickest == 0 || o.quickest < c.quickest) {
+		c.quickest = o.quickest
+	}
+}
+
+type windowDoing int
+
+const (
+	windowDoubles windowDoing = iota
+	windowHolds
+	windowTries
+)
 
 const (
 	windowStart = 16
 	windowLeast = 4
-	// windowMost is more than a session over DNS has use for: its data under way fits
-	// some seventy answers, or 256 queries.
-	windowMost  = 256
-	windowOver  = 1.25
-	windowRates = 10
-	windowBase  = 10 * time.Second
-	// A round has windowSays outcomes at least.
-	windowSays = 8
-	// windowHold is how many rounds no more is asked for once too much was: twice as
-	// many each time more was asked for in vain, up to windowHolds.
-	windowHold  = 4
-	windowHolds = 32
-	// windowTells is how many outcomes tell whether less comes where less is asked for.
-	windowTells = 48
+	// windowMost is about as many answers as a session over DNS has under way at most.
+	windowMost = 256
+	windowBase = 20 * time.Second
+	// It is looked at after windowSays outcomes at least; on trial, windowTells, and
+	// windowTrips round trips.
+	windowSays  = 8
+	windowTells = 24
+	windowTrips = 2
+	// The first trial is after windowRounds round trips, and each one after a trial in vain
+	// after twice as many, up to windowLongest.
+	windowRounds  = 4
+	windowLongest = 32
+	// windowTrial is how much wider it is on trial, and windowTrials at most, after some
+	// that were not in vain. More comes where it is windowGain of that.
+	windowTrial  = 1.25
+	windowTrials = 2.0
+	windowGain   = 0.4
+	// windowLoses is what share of the queries is lost where fewer are tried too.
+	windowLoses = 0.03
+	// windowWait is how long all the answers may wait, or half a round trip.
+	windowWait = 100 * time.Millisecond
 )
 
 func newWindow() *window { return &window{size: windowStart} }
+
+// lowest is the least of what it was told in this windowBase and the one before.
+type lowest struct {
+	at            time.Time
+	now, before   time.Duration
+	time.Duration // 0 until it was told something
+}
+
+func (l *lowest) told(d time.Duration, now time.Time) {
+	if l.at.IsZero() || now.Sub(l.at) >= windowBase {
+		l.before, l.now, l.at = l.now, 0, now
+	}
+	if l.now == 0 || d < l.now {
+		l.now = d
+	}
+	if l.Duration = l.now; l.before > 0 && l.before < l.now {
+		l.Duration = l.before
+	}
+}
 
 // room is how many queries may be out at once.
 func (w *window) room() int { return int(w.size) }
@@ -82,132 +131,152 @@ func (w *window) room() int { return int(w.size) }
 // filled notes that a query waited for room.
 func (w *window) filled() { w.full = true }
 
-// came notes an answer at now, trip after its query, of which the server may have held it
-// for so long for want of anything to send; sure is that the trip is that query's, not one of
-// a query asked twice.
-func (w *window) came(now time.Time, trip, held time.Duration, sure bool) {
-	if w.baseAt.IsZero() || now.Sub(w.baseAt) >= windowBase {
-		w.before, w.least, w.baseAt = w.least, 0, now
+// came notes an answer at now to a query sent at that time, which the server may have held
+// for so long for want of anything to send; sure is that it is the answer to that one, not to
+// the same asked before.
+func (w *window) came(now, sent time.Time, held time.Duration, sure bool) {
+	trip := now.Sub(sent)
+	if sure {
+		w.base.told(trip, now)
+		if trip = max(trip-held, w.base.Duration); w.under.quickest == 0 || trip < w.under.quickest {
+			w.under.quickest = trip
+		}
 	}
-	if sure && (w.least == 0 || trip < w.least) {
-		w.least = trip
+	w.under.answered++
+	switch {
+	case w.from.IsZero():
+		w.begin(now)
+	case sure && !sent.Before(w.from):
+		w.under.trips, w.under.took = 1, now.Sub(w.from)
+		if !w.skips {
+			w.whole.add(w.under)
+		}
+		w.under, w.from, w.skips = count{}, now, false
+		w.look(now)
 	}
-	if w.base = w.least; w.before > 0 && (w.base == 0 || w.before < w.base) {
-		w.base = w.before
-	}
-	if !sure {
-		trip = w.base
-	}
-	if now.Add(-trip).Before(w.lowered) {
-		return
-	}
-	w.answered++
-	w.trips += max(trip-held, w.base)
-	w.over(now)
 }
 
-// lost notes at now that a query sent at that time came to nothing.
-func (w *window) lost(now, sent time.Time) {
-	if sent.Before(w.lowered) {
-		return
+// lost notes that a query sent at that time came to nothing.
+func (w *window) lost(sent time.Time) {
+	if !sent.Before(w.changed) {
+		w.under.gone++
 	}
-	w.gone++
-	w.over(now)
 }
 
-// over ends the round if it is over, and sets the window by what it brought.
-func (w *window) over(now time.Time) {
-	if w.from.IsZero() {
-		// The round is counted from its first outcome on.
-		w.from, w.answered, w.gone, w.trips = now, 0, 0, 0
-		return
-	}
-	n, took := w.answered+w.gone, now.Sub(w.from)
-	if n < windowSays || took < max(w.base, 20*time.Millisecond) || w.full && float64(n) < w.size/2 {
-		return
-	}
-	rate, share, full := float64(w.answered)/took.Seconds(), float64(w.gone)/float64(n), w.full
-	waited := time.Duration(0)
-	if w.answered > 0 {
-		waited = w.trips/time.Duration(w.answered) - w.base
-	}
-	came := w.answered
-	w.from, w.answered, w.gone, w.trips, w.full = now, 0, 0, 0, false
+// begin counts anew from now on.
+func (w *window) begin(now time.Time) {
+	w.from, w.whole, w.under, w.full = now, count{}, count{}, false
+}
 
-	best := slices.Max(w.rates[:])
-	if !full && rate <= best {
-		return // it was not asked for more
+// look sets the window by what came, if that says enough.
+func (w *window) look(now time.Time) {
+	c, n := w.whole, w.whole.answered+w.whole.gone
+	if tries := w.doing == windowTries; n < windowSays || tries && (n < windowTells || c.trips < windowTrips) {
+		return
 	}
+	full, was := w.full, w.size
+	w.whole, w.full = count{}, false
+	share, rate := float64(c.gone)/float64(n), float64(c.answered)/c.took.Seconds()
+
 	if !w.seen {
 		// What a line loses is not known from a few queries.
 		w.usual, w.seen = min(max(share, 0.05), 0.5), true
 	}
-	// Chance alone loses more in one round than in another, of few queries the most.
+	// Chance alone loses more of some queries than of others, of few the most.
 	chance := 2 * math.Sqrt(max(w.usual, 0.05)*(1-min(w.usual, 0.95))/float64(n))
-	lossy := share > w.usual+0.1+chance
-	waits := waited > max(w.base/2, 100*time.Millisecond) && w.steady || waited > max(w.base, 200*time.Millisecond)
-	if full && (lossy || waits) {
-		w.brought, w.blamed = max(best, rate), 0
-		if lossy && !waits && w.hold == 0 {
-			w.blamed = rate
-		}
-		w.doubling, w.steady, w.flat = !w.steady, true, 0
-		w.less, w.lessTook, w.lessCame = 0, 0, 0
-		if w.hold == 0 {
-			w.holds = min(windowHolds, max(windowHold, 2*w.holds))
-			w.hold = w.holds
-		} else {
-			// It was not asked for more: it carries less than it did, or that was chance.
-			w.hold = max(w.hold, windowHold)
-		}
-		// What came of it is what the line carries.
-		w.rates = [windowRates]float64{rate}
-		w.at, w.lowered, w.from = 1, now, time.Time{}
-		w.set()
-		return
-	}
-	w.rates[w.at%windowRates] = rate
-	w.at++
-	if w.hold > 0 || !full {
+	loses := share > w.usual+0.1+chance
+	if !full || w.doing == windowHolds {
 		w.usual += (min(share, 0.5) - w.usual) / 8
 	}
-	switch {
-	case w.hold > 0:
-		w.hold--
-		w.less, w.lessTook, w.lessCame = w.less+n, w.lessTook+took, w.lessCame+came
-		if w.blamed > 0 && w.less >= windowTells {
-			if float64(w.lessCame) < 0.92*w.blamed*w.lessTook.Seconds() {
-				// Less came: the loss is the line's own.
-				w.usual = max(w.usual, 1-float64(w.lessCame)/float64(w.less))
-				w.hold, w.holds, w.steady = 0, 0, !w.doubling
-				w.rates[w.at%windowRates] = w.brought
-				w.at++
-			}
-			w.blamed = 0
-		}
-	case !w.steady && full:
-		if rate >= 1.2*best {
-			w.flat = 0
-		} else if w.flat++; w.flat >= 3 {
-			w.steady = true
-		}
-		if !w.steady {
-			w.size = min(windowMost, 2*w.size)
-		}
-	case full && rate >= 1.2*best:
-		w.holds = 0 // the line carries more than it did
+	if !full {
+		return
 	}
-	if w.steady {
-		w.set()
+	waited := max(c.quickest-w.base.Duration, 0)
+	if waited > max(w.base.Duration/2, windowWait) {
+		w.waited += c.trips
+	} else {
+		w.waited = 0
+	}
+	// In one alone they do where the line stood still for a moment.
+	waits := w.waited >= 2
+
+	switch {
+	case w.doing == windowDoubles:
+		if rate >= 1.2*w.rate {
+			w.flat = 0
+		} else {
+			w.flat++
+		}
+		w.rate = max(w.rate, rate)
+		if w.flat < 2 && !loses && waited <= max(w.base.Duration/4, 40*time.Millisecond) {
+			w.size = min(windowMost, 2*w.size)
+			return
+		}
+		w.size /= float64(int(1) << w.flat)
+		w.rest(windowRounds)
+		w.rate = 0
+	case w.doing == windowTries && w.trial < 1:
+		if rate >= (1-windowGain*(1-w.trial))*w.rate {
+			// As much comes, asked for less.
+			w.rate, w.holds = rate, 0
+			w.try(w.trial)
+			break
+		}
+		w.size /= w.trial
+		w.doing, w.hold = windowHolds, windowRounds // and then one with more
+	case w.doing == windowTries:
+		if !waits && rate >= (1+windowGain*(w.trial-1))*w.rate {
+			// Going on from there.
+			w.rate, w.holds = rate, 0
+			w.try(min(windowTrials, 1+1.5*(w.trial-1)))
+			break
+		}
+		w.size /= w.trial
+		w.rest(min(windowLongest, max(windowRounds, 2*w.holds)))
+	default:
+		if w.rate == 0 {
+			w.rate = rate
+		}
+		w.rate += (rate - w.rate) / 4
+		if w.hold -= c.trips; w.hold <= 0 {
+			if w.fewer = !w.fewer && w.usual > windowLoses; w.fewer {
+				w.try(1 / windowTrial)
+			} else {
+				w.try(windowTrial)
+			}
+		}
+	}
+	// Whatever it does, it goes back where the line is asked for too much.
+	if waits || loses {
+		back := was * (1 - share)
+		if waits {
+			back = was - rate*waited.Seconds()
+		}
+		if w.size = min(w.size, back); w.doing == windowTries {
+			w.rest(windowRounds)
+		}
+		w.rate, w.waited = 0, 0
+	}
+	if w.size = min(windowMost, max(windowLeast, w.size)); w.size != was {
+		w.changed, w.skips = now, true
+		w.begin(now)
 	}
 }
 
-// set sets the window by what the line was seen to bring lately.
-func (w *window) set() {
-	w.size = slices.Max(w.rates[:]) * w.base.Seconds()
-	if w.hold == 0 {
-		// Those that will be lost by chance take places too.
-		w.size = w.size*windowOver/(1-w.usual) + 2
+// rest has it stay as it is for so many round trips.
+func (w *window) rest(trips int) {
+	w.doing, w.hold, w.holds = windowHolds, trips, trips
+}
+
+// try has it be so much wider on trial, or narrower.
+func (w *window) try(by float64) {
+	if by > 1 && w.size >= windowMost || by < 1 && w.size <= windowLeast {
+		w.rest(windowRounds)
+		return
 	}
-	w.size = min(windowMost, max(windowLeast, w.size))
+	if by > 1 {
+		by = max(by, 1+1/w.size)
+	}
+	w.doing, w.trial = windowTries, by
+	w.size *= w.trial
 }

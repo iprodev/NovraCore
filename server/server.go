@@ -170,6 +170,7 @@ func serveDNS(ctx context.Context, zone dnswire.Zone, others func() []dnswire.Zo
 	}
 	cfg.MTU = dns.MaxPacketSize()
 	cfg.MTUFor = dns.MaxPacketSizeFor
+	cfg.Pace = dns.Pace
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

@@ -34,6 +34,10 @@ const (
 	// pendingQueueSize bounds queries waiting for an answer.
 	pendingQueueSize = 256
 
+	// itselfLasts is for how long after its last query to the server itself a client is
+	// taken to ask it: longer than it waits between two when idle.
+	itselfLasts = 1500 * time.Millisecond
+
 	// maxStreams is the most TCP connections served at once; further ones
 	// are closed as they arrive.
 	maxStreams = 256
@@ -154,6 +158,18 @@ func (s *Server) MaxPacketSizeFor(addr net.Addr) int {
 		return s.mtu[s.sessions.record(ClientID(id))]
 	}
 	return s.mtu[RecordTXT]
+}
+
+// Pace says what the client at addr took of the packets for it since this was last asked:
+// how many, and how few still waited, at the least, once a query of its was answered; and
+// whether it asks the server itself, where it is only the line that says how much it takes,
+// and not a resolver's patience.
+func (s *Server) Pace(addr net.Addr) (taken, left int, itself bool) {
+	id, ok := addr.(ClientAddr)
+	if !ok {
+		return 0, 0, false
+	}
+	return s.sessions.pace(ClientID(id), time.Now())
 }
 
 // Serve answers queries until ctx is cancelled or the DNS connection fails.
@@ -323,7 +339,8 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		return
 	}
 	prefix, inZone := splitName(q.question.Name.String(), s.cfg.Zone)
-	if !inZone {
+	itself := !inZone // by the client, with no resolver between
+	if itself {
 		// Under a name of others' only the tunnel's own queries are answered.
 		if prefix = s.underOther(q); prefix == "" {
 			answer(dnsmessage.RCodeRefused, false)
@@ -376,7 +393,7 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		return
 	}
 
-	s.sessions.touch(id, rec)
+	s.sessions.touch(id, rec, itself)
 	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(prefix)}
 	switch verdict, kept := s.twins.arrive(pr, time.Now()); verdict {
 	case twinJoined:
@@ -517,6 +534,8 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 		return []byte{}, nil
 	}
 	cq := s.sessions.queue(rec.id)
+	taken := 0
+	defer func() { s.sessions.took(cq, taken) }()
 	if rec.twin {
 		cq.out.allow(2)
 	} else {
@@ -530,14 +549,14 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 	defer timer.Stop()
 
 	for {
-		p := cq.out.takeFit(fits)
+		p := cq.out.takeFit(fits, len(payload) == 0)
 		for p == nil {
 			if len(payload) > 0 {
 				return payload, nil // only the first packet is waited for
 			}
 			select {
 			case <-cq.out.ready:
-				p = cq.out.takeFit(fits)
+				p = cq.out.takeFit(fits, true)
 			case <-timer.C:
 				return payload, nil
 			case r := <-s.pending:
@@ -548,6 +567,7 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 		}
 		if size(p) <= roomiest {
 			payload = s.cfg.Profile.AppendFrame(payload, p)
+			taken++
 		}
 	}
 }
@@ -624,6 +644,10 @@ type clientQueue struct {
 	lastSeen time.Time
 	// record is the type of the client's latest query.
 	record Record
+	// itself is when the client last asked the server itself; taken and left are what Pace
+	// says: left is -1 with no query answered since.
+	itself      time.Time
+	taken, left int
 }
 
 func newSessionConn() *sessionConn {
@@ -640,20 +664,51 @@ func (c *sessionConn) queue(id ClientID) *clientQueue {
 	defer c.mu.Unlock()
 	q, ok := c.clients[id]
 	if !ok {
-		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now()}
+		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now(), left: -1}
 		q.out.classifyWith(c.classify)
 		c.clients[id] = q
 	}
 	return q
 }
 
-// touch notes that the client just sent a query asking for rec records.
-func (c *sessionConn) touch(id ClientID, rec Record) {
+// touch notes that the client just sent a query asking for rec records, and whether it
+// asked the server itself.
+func (c *sessionConn) touch(id ClientID, rec Record, itself bool) {
 	q := c.queue(id)
 	c.mu.Lock()
 	q.lastSeen = time.Now()
 	q.record = rec
+	if itself {
+		q.itself = q.lastSeen
+	}
 	c.mu.Unlock()
+	if itself {
+		q.out.order(true)
+	}
+}
+
+// took notes that an answer to the client of q took so many of its packets.
+func (c *sessionConn) took(q *clientQueue, taken int) {
+	left := q.out.waiting()
+	c.mu.Lock()
+	q.taken += taken
+	if q.left < 0 || left < q.left {
+		q.left = left
+	}
+	c.mu.Unlock()
+}
+
+// pace is what Server.Pace says.
+func (c *sessionConn) pace(id ClientID, now time.Time) (taken, left int, itself bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, ok := c.clients[id]
+	if !ok {
+		return 0, 0, false
+	}
+	taken, left = q.taken, max(q.left, 0)
+	q.taken, q.left = 0, -1
+	return taken, left, !q.itself.IsZero() && now.Sub(q.itself) < itselfLasts
 }
 
 // record is the record type the client last asked for; TXT if it is not

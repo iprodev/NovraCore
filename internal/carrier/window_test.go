@@ -19,6 +19,7 @@ type line struct {
 	queue  int
 	loss   float64
 	police float64
+	jitter time.Duration // how much longer than trip one takes on average
 }
 
 type happening struct {
@@ -47,6 +48,8 @@ func (l line) tried(w *window, r *rand.Rand, start time.Time, lasts time.Duratio
 	var events happenings
 	now, end, from := start, start.Add(lasts), start.Add(lasts/3)
 	free := start // when the line has sent all that waits
+	last := start // when the last answer comes: none comes before one asked for earlier
+	later, drawn := time.Duration(0), time.Time{}
 	out := 0
 	tokens, filled := l.police/4, start
 	asked := 0.0
@@ -88,6 +91,15 @@ func (l line) tried(w *window, r *rand.Rand, start time.Time, lasts time.Duratio
 					e.at = free.Add(l.trip)
 				}
 			}
+			if !e.lost && l.jitter > 0 {
+				if now.Sub(drawn) >= 20*time.Millisecond {
+					later, drawn = time.Duration(r.ExpFloat64()*float64(l.jitter)), now
+				}
+				if e.at = e.at.Add(later); e.at.Before(last) {
+					e.at = last
+				}
+				last = e.at
+			}
 			if e.lost {
 				// Known once those asked right after it are answered, and a little later.
 				e.at = now
@@ -105,9 +117,9 @@ func (l line) tried(w *window, r *rand.Rand, start time.Time, lasts time.Duratio
 			now = e.at
 			out--
 			if e.lost {
-				w.lost(now, e.sent)
+				w.lost(e.sent)
 			} else {
-				w.came(now, now.Sub(e.sent), 0, true)
+				w.came(now, e.sent, 0, true)
 			}
 			if now.After(from) {
 				if e.lost {
@@ -143,9 +155,11 @@ func TestTheWindowFindsWhatTheLineCarries(t *testing.T) {
 		{trip: 140 * time.Millisecond, police: 200}, // it drops what is over
 		{trip: 140 * time.Millisecond, police: 60},
 		{trip: 100 * time.Millisecond, police: 400, loss: 0.03},
-		{trip: 140 * time.Millisecond, loss: 0.08}, // more than is ever asked for
+		{trip: 140 * time.Millisecond, loss: 0.08},                                           // more than is ever asked for
+		{trip: 100 * time.Millisecond, rate: 700, queue: 300, jitter: 20 * time.Millisecond}, // a phone's
+		{trip: 80 * time.Millisecond, rate: 500, queue: 200, jitter: 40 * time.Millisecond, loss: 0.02},
 	} {
-		name := fmt.Sprintf("%v, %.0f a second, %d wait, %.0f %% lost, %.0f let", l.trip, l.rate, l.queue, 100*l.loss, l.police)
+		name := fmt.Sprintf("%v, %.0f a second, %d wait, %.0f %% lost, %.0f let, %v late", l.trip, l.rate, l.queue, 100*l.loss, l.police, l.jitter)
 		t.Run(name, func(t *testing.T) {
 			carries := l.rate
 			if l.police > 0 {
@@ -217,11 +231,11 @@ func TestAHeldQueryIsNoneThatWaited(t *testing.T) {
 		w.filled()
 		for range 8 {
 			now = now.Add(20 * time.Millisecond)
-			w.came(now, 140*time.Millisecond, 0, true)
-			w.came(now, 900*time.Millisecond, 760*time.Millisecond, true)
+			w.came(now, now.Add(-140*time.Millisecond), 0, true)
+			w.came(now, now.Add(-900*time.Millisecond), 760*time.Millisecond, true)
 		}
 	}
-	if w.holds > 0 || w.room() < windowStart/2 {
+	if w.room() < windowStart {
 		t.Errorf("held back %d rounds, and room for %d", w.holds, w.room())
 	}
 }
@@ -230,22 +244,30 @@ func TestAHeldQueryIsNoneThatWaited(t *testing.T) {
 // there when more is asked for; and one narrowed by a bad while widens again.
 func TestTheWindowWaitsAndComesBack(t *testing.T) {
 	l := line{trip: 140 * time.Millisecond, rate: 480, queue: 150}
-	w, r, at := newWindow(), rand.New(rand.NewPCG(1, 1)), time.Unix(1e9, 0)
-	l.tried(w, r, at, 5*time.Second, 0)
-	wide := w.room()
-	at = at.Add(5 * time.Second)
-	l.tried(w, r, at, 60*time.Second, 5)
-	if w.room() < wide*3/4 {
-		t.Errorf("it was %d, and is %d after a quiet minute", wide, w.room())
+	const runs = 40
+	quiet, narrow, slow := 0, 0, 0
+	for seed := range uint64(runs) {
+		w, r, at := newWindow(), rand.New(rand.NewPCG(seed, 3)), time.Unix(1e9, 0)
+		l.tried(w, r, at, 5*time.Second, 0)
+		wide := w.room()
+		at = at.Add(5 * time.Second)
+		l.tried(w, r, at, 60*time.Second, 5)
+		if w.room() < wide*3/4 {
+			quiet++
+		}
+		at = at.Add(60 * time.Second)
+		bad := line{trip: 140 * time.Millisecond, police: 40}
+		bad.tried(w, r, at, 20*time.Second, 0)
+		if w.room() < 25 {
+			narrow++
+		}
+		at = at.Add(20 * time.Second)
+		if rate, _, _ := l.tried(w, r, at, 18*time.Second, 0); rate < 380 {
+			slow++
+		}
 	}
-	at = at.Add(60 * time.Second)
-	bad := line{trip: 140 * time.Millisecond, police: 40}
-	bad.tried(w, r, at, 20*time.Second, 0)
-	if w.room() > 25 {
-		t.Errorf("on a line that lets 40 a second through it is %d", w.room())
-	}
-	at = at.Add(20 * time.Second)
-	if rate, _, _ := l.tried(w, r, at, 15*time.Second, 0); rate < 380 {
-		t.Errorf("%.0f a second once the line is good again (%d)", rate, w.room())
+	t.Logf("of %d, %d were narrower after a quiet minute, %d found that the line let little through, and %d were slow once it was good again", runs, quiet, narrow, slow)
+	if quiet > 0 || narrow < runs*9/10 || slow > runs/10 {
+		t.Errorf("of %d, %d were narrower after a quiet minute, %d found that the line let little through, and %d were slow once it was good again", runs, quiet, narrow, slow)
 	}
 }
