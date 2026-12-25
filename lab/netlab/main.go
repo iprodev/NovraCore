@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,7 +66,7 @@ type options struct {
 	upload, download                float64
 	uploadAt                        time.Duration
 	kinds                           string
-	events                          bool
+	events, cpu                     bool
 }
 
 func main() {
@@ -106,6 +107,7 @@ func main() {
 	flag.IntVar(&o.rule.brings, "bytes", 75_000, "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped")
 	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
+	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected")
 	flag.StringVar(&count, "count", "40-56", "how many packets it lets through, both ways together")
 	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
 	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
@@ -275,7 +277,11 @@ func run(o *options) error {
 			slept = u.afterSleep(before, woke)
 		})
 	}
+	before := cpuOf(c.Process.Pid)
 	u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
+	if o.cpu {
+		fmt.Printf("%-34s processor: the client %.2f s in %.1f s\n", o.name, cpuOf(c.Process.Pid)-before, time.Since(since).Seconds())
+	}
 	b, _ := os.ReadFile(log)
 	stopClient()
 	if o.verbose {
@@ -293,6 +299,19 @@ func run(o *options) error {
 		events(o, u, b, began)
 	}
 	return nil
+}
+
+// cpuOf is how many seconds of the processor's time process pid has had.
+func cpuOf(pid int) float64 {
+	b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	_, rest, _ := strings.Cut(string(b), ") ")
+	f := strings.Fields(rest)
+	if len(f) < 13 {
+		return 0
+	}
+	user, _ := strconv.ParseFloat(f[11], 64)
+	sys, _ := strconv.ParseFloat(f[12], 64)
+	return (user + sys) / 100
 }
 
 func tail(b []byte, n int) string {
