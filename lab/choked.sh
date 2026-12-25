@@ -3,7 +3,8 @@
 # where the network stops TCP after its first packets.
 runs=$1 way=$2; shift 2
 cd "${LAB:-.}" # where bin/ has netlab-new, and the clients and servers built
-declare -A N=([packets]="-rule count -of cdn-tcp -count 42-90 -for 1s" [bytes]="-rule bytes -both -bytes 70000-80000 -for 1s" [down]="-rule bytes -bytes 70000-80000 -for 25s" [anytcp]="-rule count -of tcp -count 40-56 -for 1s")
+declare -A N=([packets]="-rule count -of cdn-tcp -count 42-90 -for 1s" [bytes]="-rule bytes -both -bytes 70000-80000 -for 1s" [down]="-rule bytes -bytes 70000-80000 -for 25s" [anytcp]="-rule count -of tcp -count 40-56 -for 1s"
+ [servertcp]="-rule count -of server-tcp -count 42-90 -for 1s" [serverhello]="-rule count -of server-tcp -count 3 -for 1s" [serverdark]="-dark server -for 1s" [hellodark]="-rule count -of server-tcp -count 3 -dark cdn-udp,udp -for 1s")
 export NETS="${NETS:-packets bytes anytcp}"
 for r in $(seq $runs); do for v in "$@"; do c=${v%%:*} s=${v##*:}; for n in $NETS; do
  rm -f logs/ch-$way-$n-$c-$r.log
@@ -13,7 +14,7 @@ python3 - "$runs" "$way" "$@" <<'PY'
 import re,sys,datetime,os,statistics
 runs,way,vs=int(sys.argv[1]),sys.argv[2],sys.argv[3:]
 for n in os.environ['NETS'].split():
-    bad=('cdn','xhttp','tls','reality','ssh','scrambled') if n=='anytcp' else ('cdn','xhttp')
+    bad=('cdn','xhttp','tls','reality','ssh','scrambled') if n=='anytcp' else ('tls','reality','ssh','scrambled') if n in ('servertcp','serverhello','serverdark','hellodark') else ('cdn','xhttp')
     for v in vs:
         c=v.split(':')[0]; out=[]; tried=[]
         for r in range(1,runs+1):
