@@ -55,14 +55,15 @@ for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
 flows, seen = {}, set()
 packets = pcap(open(sys.argv[1], "rb").read())
 print(len(packets), "packets,", len(ports), "connections")
-for when, link, p, _ in packets:
+for when, link, p, orig in packets:
     q = ip(link, p)
     if not q: continue
+    long = orig - (len(p) - len(q)) # what the card is to cut has no length of its own
     if q[0] >> 4 == 4:
-        ttl, h, total = q[8], (q[0] & 15) * 4, struct.unpack(">H", q[2:4])[0]
+        ttl, h, total = q[8], (q[0] & 15) * 4, struct.unpack(">H", q[2:4])[0] or long
         if q[9] != 6: continue
     else:
-        ttl, h, total = q[7], 40, 40 + struct.unpack(">H", q[4:6])[0]
+        ttl, h, total = q[7], 40, 40 + struct.unpack(">H", q[4:6])[0] if q[4:6] != b"\0\0" else long
         if q[6] != 6: continue
     t = q[h:]
     if len(t) < 14: continue
@@ -86,6 +87,7 @@ for when, link, p, _ in packets:
     elif not up:
         f["out"].append((ms, f"{ms:7.1f} ms      came: has {(ack - f['syn'] - 1) & 0xffffffff}, {n} bytes" + (", RST" if flags & 4 else "")))
 for port, what in ports.items():
+    if "whole" in what: continue
     print("--", what)
     out = [l for _, l in sorted(flows.get(port, {"out": []})["out"])]
-    for l in out[:12]: print("  ", l)
+    for l in out[:9]: print("  ", l)
