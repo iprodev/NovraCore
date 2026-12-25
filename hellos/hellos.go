@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package hellos is what is set of how the ways through a CDN begin: the names
-// that decoys show (package decoy), how far they go, where a message that goes in
-// two pieces is cut, the CDN's addresses tried first, and which forms the first
-// message is sent in, in what order. How it is
-// done is in the code; what it is done with changes from one week and one
+// Package hellos is what is set of how the ways over TLS begin, through a CDN and
+// straight to a server: the names that decoys show (package decoy), how far they go
+// to a CDN, where a message that goes in two pieces is cut, the CDN's addresses
+// tried first, and which forms the first message is sent in, in what order. How it
+// is done is in the code; what it is done with changes from one week and one
 // network to the next, and comes from where it can be changed: from the user,
 // else from the way's server, which its panel tells, for all or for a country,
 // a provider or a mobile network alone, else from what comes with Novra
@@ -25,7 +25,7 @@ import (
 	"sync"
 )
 
-// The forms the first message to a CDN is sent in, in Settings.Forms.
+// The forms the first message is sent in, in Settings.Forms.
 const (
 	Whole    = "whole"
 	Decoy    = "decoy"    // another name is seen in its place (decoy.Client)
@@ -38,8 +38,12 @@ const (
 	Tiny     = "sni"      // in tiny pieces over the name
 )
 
-// Forms are all of them.
-var Forms = []string{Whole, Decoy, Urgent, Split, Disorder, Records, ECH, Pieces, Tiny}
+// Forms are all of them, those of a way through a CDN; and Straight those of one
+// straight to a server: nobody there says how to encrypt the name for it.
+var (
+	Forms    = []string{Whole, Decoy, Urgent, Split, Disorder, Records, ECH, Pieces, Tiny}
+	Straight = slices.DeleteFunc(slices.Clone(Forms), func(f string) bool { return f == ECH })
+)
 
 // Hides reports whether form is one in which the message goes with the name in
 // it, sent so that a filter is not to read it: what a way's session is told by
@@ -47,8 +51,14 @@ var Forms = []string{Whole, Decoy, Urgent, Split, Disorder, Records, ECH, Pieces
 func Hides(form string) bool { return form == Decoy || form == Urgent || InTwo(form) }
 
 // InTwo reports whether form is one in which the message goes in two pieces, one
-// after the other. A server's own ways over TLS can begin so too.
+// after the other. A way over REALITY can begin so too.
 func InTwo(form string) bool { return form == Split || form == Disorder || form == Records }
+
+// OfName reports whether form is about the name a way asks for: one that asks for
+// none has no use for it.
+func OfName(form string) bool {
+	return form == Decoy || form == Urgent || form == Disorder || form == ECH || form == Tiny
+}
 
 // Settings are what one source sets; what it leaves out the next one does.
 type Settings struct {

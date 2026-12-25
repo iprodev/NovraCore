@@ -393,8 +393,17 @@ func TestTheConnectionGoesOnOverTheWaysGiven(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Logf("at the new address after %v", time.Since(began).Round(100*time.Millisecond))
-	if body := fetchThroughSOCKS5(t, ctx, eng.Status().SOCKS5, origin.URL); string(body) != "ok" {
-		t.Errorf("through the tunnel after: %q", body)
+	// The session moves there while it counts as connected, and what is asked for
+	// before it has is not answered.
+	for {
+		body, err := askThroughSOCKS5(ctx, eng.Status().SOCKS5, origin.URL)
+		if err == nil && string(body) == "ok" {
+			break
+		}
+		if ctx.Err() != nil || time.Since(began) > 30*time.Second {
+			t.Fatalf("through the tunnel after: %q, %v", body, err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		p, err := st.Profile(id)

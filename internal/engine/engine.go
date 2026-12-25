@@ -1284,9 +1284,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			err   error
 		)
 		defer now.begins(i, this, steps)()
-		if throughCDN(this) {
+		if roadOf(this) != none {
 			// The next forms are in turn already.
-			doubt = func() { now.stopped(this); now.silentAfter(i, this, false) }
+			doubt = func() { now.stopped(this, false); now.silentAfter(i, this, false) }
 		}
 		toWARP, notWARP := discover.WARPOf(c)
 		if notWARP == nil {
@@ -1346,7 +1346,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			e.madeWay(s, network, this, a)
 		case ctx.Err() == nil:
 			if e.helloFailed(network, this, err, steps.Milliseconds(), now.besides(i, start)) {
-				now.stopped(this)
+				now.stopped(this, why(err) == "reset")
 			}
 			e.keepTry(s, network, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
 			failedNow.add(failureOf{i, err})
@@ -1365,15 +1365,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// Kept open until the round is over, to see whether it answers
 			// again.
 			e.log.Warn("a chain connected, and then nothing more came through it", append([]any{"chain", i, "steps", steps.String()}, did.attrs()...)...)
-			now.stopped(this)
+			now.stopped(this, false)
 			now.went(i, ch, did)
 			ch = nil
 		case ctx.Err() != nil:
 			// Another chain connected first, or connecting was called
 			// off soon: this one did not fail.
-			if throughCDN(this) && showsItself(this) && standsStill(steps) && now.besides(i, time.Now().Add(-stillFor)) {
+			if roadOf(this) != none && showsItself(this) && standsStill(steps) && now.besides(i, time.Now().Add(-stillFor)) {
 				// But it stood still while the other connected.
-				e.knownOn(network).Stopped()
+				e.knownOf(network, this).Stopped()
 			}
 			if outer.Err() == nil && time.Since(start) >= e.raceAfter && !now.didConnect(i) {
 				// Nor did it connect in the time it had before the other.

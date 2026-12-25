@@ -1316,13 +1316,15 @@ bytes:
   which has names and links from the repository's secrets and prints none):
   taken over HTTP/2 as Chrome, Firefox and Go and over HTTP/3, with an old
   configuration too, and the CDN way carried through it.
-- **The name kept from being read, through a CDN** (`internal/decoy`, `hellos`,
-  core v0.83.0). A filter that reads the name in the first message (the
+- **The name kept from being read** (`internal/decoy`, `hellos`, core v0.83.0).
+  A filter that reads the name in the first message (the
   ClientHello) lets a connection through by it, resets it, shows a page of its
   own in its place, or carries its first few dozen packets and then nothing. The
   ways through a CDN over TCP, `cdn` and, since core v0.84.0, `xhttp`, have two
   forms for it, and since core v0.86.0 five, chains of their own in the link
-  (`"hello": {"as": "decoy"}`, `"oob"`, `"split"`, `"disorder"`, `"records"`).
+  (`"hello": {"as": "decoy"}`, `"oob"`, `"split"`, `"disorder"`, `"records"`); and
+  since core v0.87.0 so do those straight to a server under its own name, `tls` and
+  `xhttp`.
   *Behind a decoy* the filter sees a whole ClientHello for another name, of a
   known site behind the same CDN, in the place of the beginning of the real
   one: its packet goes through fewer routers than there are to the CDN, and is
@@ -1367,8 +1369,10 @@ bytes:
   sends the message in two records of TLS, five bytes of it in the first unless
   told otherwise, and never cut in the name: a filter that puts the stream together
   and reads the first record alone does not come to the name. (`pieces` and `sni`
-  cut it into dozens of records.) Straight to a server, `tls`, `reality` and
-  `xhttp` have these three where their way's `forms` name them.
+  cut it into dozens of records.) `reality`, whose name is another site's and let
+  through, has these three where its `forms` name them, and none of the others. A way
+  that is known by its address alone, and so sends no name, has none that is about
+  one: whole, `split`, `records` and `pieces` are left.
   *When.* A way's own name is shown for as long as nothing is wrong. That the
   network stops connections by their names is taken from one that showed its
   own: reset with its first message unanswered; answered with something that is no
@@ -1393,19 +1397,34 @@ bytes:
   that may be stopped stands beside it; the turn is meanwhile that of the ways that
   are not through the CDN. An order the
   user gave a profile's ways stands, unless they set the forms' too.
+  *Straight to a server* all that holds too, but by itself: what is stopped on the
+  way to the CDN says nothing of the way to the server, nor the other way about, and
+  so it is with the distance a decoy goes, which there is always the one measured to
+  the server, and with whether decoys go at all. The names are known to both
+  together. And there not the name alone may be what is stopped, but the server's own
+  address, which is no other site's. So where one that shows its name is cut, by a
+  reset or a page, the others follow in their order; but where it goes silent, as it
+  begins or after its first packets, all the others of that server's (but one whole
+  over the other kind of session) are for the end of the round, once the ways of other
+  kinds were begun. (Tried at once, five more forms that all went silent had the CDN's
+  way, the next in the link, wait 23 s in place of 10; so it is 4.) A client that does
+  not know when these forms are to be tried is not to take them for ways like any
+  other: they say `waits`, which cores before v0.87.0 refuse, and go on at once with
+  the forms they know.
   *With what.* Names, addresses, TTL, where `split` cuts, the size of the first of
   the `records` and the forms are not in the code: each comes from the user (the
   settings' `cdn`), else from what the way's server gives
   for the network the device is on, by a mobile network's code, a provider's
   number or a country's code, the nearest first, or for all (`"cdn"` in the
   server's file, `/api/cdn`, which NovraPanel sets for all its servers), else
-  from `hellos/initial.json`. The server's goes in the links with the first way
-  in one of the five forms, `decoy` or `oob` if there is one, which older apps know,
-  and a `cdn` way's if there is one, and to apps that are
+  from `hellos/initial.json`. The addresses and the TTL are the CDN's; the rest holds
+  straight to a server too. The server's goes in the links with the first way
+  in one of the five forms, through a CDN if there is one, `decoy` or `oob` if there
+  is one, which older apps know, and a `cdn` way's if there is one, and to apps that are
   connected with the server's ways; it is not part of a chain's digest, so what is remembered of a way, and
   whether the user turned it off, stays when a list changes. `cdn.now` says
   what holds, and where each comes from. Reports have a row of their own for
-  each form (`cdn·decoy`, `xhttp·split`), and one that went as it is counts as
+  each form (`cdn·decoy`, `xhttp·split`, `tls·oob`), and one that went as it is counts as
   `whole`; that behind a decoy says which names were shown and how each fared,
   so that it is seen which name works on which network. They stand in the
   client's log too.
@@ -1454,6 +1473,39 @@ bytes:
   With Cloudflare itself, from GitHub's machines, a server's XHTTP way carried
   5 MB down and 1 MB up behind a decoy, with an urgent byte, and over HTTP/3 with
   STUN ahead of it.
+
+  Straight to a server that is 12 routers away, a round trip of 140 ms (branch `lab`,
+  `straight.sh`, `allforms.sh`, `choked.sh`): seconds to the first connection, the
+  server's name being stopped by a reset or by a page of the filter's own, which
+  came to the same. First each form of a `tls` way alone, two to four runs each:
+
+  | the filter | whole | `decoy` | `oob` | `split` | `disorder` | `records` | `pieces` | `sni` |
+  |---|---|---|---|---|---|---|---|---|
+  | none | 1.2 | 1.7 | 1.2 | 1.2 | 1.4 | 1.2 | 1.5 | 1.4 |
+  | knows TLS by the first packet, and then reads all | – | 1.6 | 1.2 | 1.2 | 1.4 | – | – | – |
+  | looks for the name in each packet by itself | – | – | 1.2 | – | 1.4 | – | 1.5 | 1.3 |
+  | reads the first record alone, and stops one that is cut | – | 1.6 | 1.2 | – | – | 1.2 | – | – |
+  | reads all of the stream | – | 1.6 | 1.2 | – | – | – | – | – |
+
+  An `xhttp` way straight to the server is 0.1 to 0.2 s later in each. Then a `tls`
+  way with the forms it has by itself, and all the ways of a server, that one the
+  first in the link; a line is where it was not connected in 40 s:
+
+  | the network | `tls` alone, v0.86.0 | v0.87.0 | all ways, v0.86.0 | v0.87.0 |
+  |---|---|---|---|---|
+  | nothing is stopped | 1.2 | 1.2 | 1.2 | 1.2 |
+  | knows TLS by the first packet | – | 1.9 | 3.1 | 1.9 |
+  | looks for the name in each packet | 1.6 | 2.9 | 1.7 | 2.8 |
+  | reads the first record alone | – | 1.9 | 2.6 | 1.9 |
+  | reads all of the stream | – | 1.9 | 2.9 | 1.9 |
+  | the server goes silent once TCP is made | | | 10.1 | 4.1 |
+  | the same, after 42 to 90 packets | | | 7.5 | 4.2 |
+  | every connection over TCP does, after 40 to 56 | | | 8.9 | 9.8 |
+  | the server is not reached at all | | | 10.1 | 10.1 |
+
+  (In the third row each of a decoy's four names is cut before `oob` has its turn, as
+  through a CDN.) Apps on cores v0.82 to v0.86 with such a server's link connect as
+  they do with the server of their time.
 - **`quic`** (`internal/udpway`, `server/quic.go`). QUIC (quic-go) on UDP,
   `:443` by default (beside TCP 443, which TLS or reality may hold), with
   ALPN `h3` and the server's own certificate, pinned in the link as for

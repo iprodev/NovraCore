@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -456,6 +457,15 @@ func startSOCKS5WithDialer(t *testing.T, ctx context.Context, d transport.Stream
 
 func fetchThroughSOCKS5(t *testing.T, ctx context.Context, proxy, url string) []byte {
 	t.Helper()
+	body, err := askThroughSOCKS5(ctx, proxy, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+// askThroughSOCKS5 is fetchThroughSOCKS5 where none may come.
+func askThroughSOCKS5(ctx context.Context, proxy, url string) ([]byte, error) {
 	client := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			dst, err := transport.ParseAddress(addr)
@@ -477,14 +487,14 @@ func fetchThroughSOCKS5(t *testing.T, ctx context.Context, proxy, url string) []
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("GET through the tunnel: %v", err)
+		return nil, fmt.Errorf("GET through the tunnel: %w", err)
 	}
 	defer resp.Body.Close()
 	var buf bytes.Buffer
 	if _, err := io.Copy(&buf, resp.Body); err != nil {
-		t.Fatalf("reading body after %d bytes: %v", buf.Len(), err)
+		return nil, fmt.Errorf("reading body after %d bytes: %w", buf.Len(), err)
 	}
-	return buf.Bytes()
+	return buf.Bytes(), nil
 }
 
 // TestDatagramsEndToEnd sends UDP through the tunnel: over the relay exit a

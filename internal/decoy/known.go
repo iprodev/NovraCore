@@ -49,17 +49,26 @@ const AnswersWithin = 3 * time.Second
 
 // Known is what was learned on one network: which names a filter there lets
 // through, as decoys, how far servers are, and whether it is one that stops
-// connections by their names at all. A nil Known has learned nothing, and
-// learns nothing.
+// connections by their names at all. It is of the ways through a CDN; Straight has
+// that of the ways straight to a server, which know the names together with them. A
+// nil Known has learned nothing, and learns nothing.
 type Known struct {
-	log  *slog.Logger
-	keep func()
+	log      *slog.Logger
+	keep     func()
+	names    *names
+	straight *Known
 
 	mu       sync.Mutex
-	kept     Kept
+	kept     Kept           // but for Names and Straight
 	silent   map[string]int // by Road: in a row, since one was answered or it was measured
 	measured map[string]int // how often it was for that, since one was answered
 	counting map[string]chan struct{}
+}
+
+// names is how the names that decoys show fared on a network.
+type names struct {
+	mu sync.Mutex
+	of map[string]Fared
 }
 
 // Kept is what is kept of it between runs.
@@ -75,6 +84,8 @@ type Kept struct {
 	// Form is how the first message went (package hellos) on the connection that
 	// got through last while the network was one that stops them.
 	Form string `json:"form,omitempty"`
+	// Straight is that of the ways straight to a server, without Names.
+	Straight *Kept `json:"straight,omitempty"`
 }
 
 // Fared is when a name last got a connection through, and when one with it
@@ -98,10 +109,21 @@ func NewKnown(kept Kept, log *slog.Logger, keep func()) *Known {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	kept.Names, kept.Roads = maps.Clone(kept.Names), maps.Clone(kept.Roads)
-	if kept.Names == nil {
-		kept.Names = map[string]Fared{}
+	all := &names{of: maps.Clone(kept.Names)}
+	if all.of == nil {
+		all.of = map[string]Fared{}
 	}
+	var straight Kept
+	if kept.Straight != nil {
+		straight = *kept.Straight
+	}
+	k := newKnown(kept, all, log, keep)
+	k.straight = newKnown(straight, all, log, keep)
+	return k
+}
+
+func newKnown(kept Kept, all *names, log *slog.Logger, keep func()) *Known {
+	kept.Names, kept.Straight, kept.Roads = nil, nil, maps.Clone(kept.Roads)
 	if kept.Roads == nil {
 		kept.Roads = map[string]Road{}
 	}
@@ -110,22 +132,41 @@ func NewKnown(kept Kept, log *slog.Logger, keep func()) *Known {
 			delete(kept.Roads, r)
 		}
 	}
-	return &Known{log: log, keep: keep, kept: kept, silent: map[string]int{}, measured: map[string]int{}, counting: map[string]chan struct{}{}}
+	return &Known{log: log, keep: keep, names: all, kept: kept, silent: map[string]int{}, measured: map[string]int{}, counting: map[string]chan struct{}{}}
+}
+
+// Straight is what was learned there of the ways straight to a server: another
+// place, by another road, whose own name is stopped or not whatever becomes of the
+// CDN's.
+func (k *Known) Straight() *Known {
+	if k == nil {
+		return nil
+	}
+	return k.straight
 }
 
 // Kept is what is to be kept of k, without what stands no more.
 func (k *Known) Kept() Kept {
 	k.mu.Lock()
-	defer k.mu.Unlock()
 	out, now := k.kept, time.Now()
-	out.Names, out.Roads = maps.Clone(k.kept.Names), maps.Clone(k.kept.Roads)
+	out.Roads = maps.Clone(k.kept.Roads)
+	k.mu.Unlock()
 	maps.DeleteFunc(out.Roads, func(_ string, r Road) bool { return now.Sub(r.At) >= roadFor })
+	if k.straight == nil {
+		return out
+	}
+	if straight := k.straight.Kept(); !straight.Empty() {
+		out.Straight = &straight
+	}
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
+	out.Names = maps.Clone(k.names.of)
 	return out
 }
 
 // Empty reports whether nothing is known.
 func (k Kept) Empty() bool {
-	return len(k.Names) == 0 && len(k.Roads) == 0 && k.Stopped.IsZero() && k.Rests.IsZero()
+	return len(k.Names) == 0 && len(k.Roads) == 0 && k.Stopped.IsZero() && k.Rests.IsZero() && (k.Straight == nil || k.Straight.Empty())
 }
 
 func (k *Known) keepLocked() {
@@ -142,11 +183,11 @@ func (k *Known) Order(names []string) []string {
 	if k == nil {
 		return out
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
 	now := time.Now()
 	place := func(n string) (int, int64) {
-		switch f := k.kept.Names[n]; {
+		switch f := k.names.of[n]; {
 		case f.Worked.After(f.Failed):
 			return 0, -f.Worked.UnixNano()
 		case f.Failed.IsZero() || now.Sub(f.Failed) >= failedFor:
@@ -175,19 +216,19 @@ func (k *Known) fared(name string, worked bool) {
 	if k == nil || name == "" {
 		return
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	f, now := k.kept.Names[name], time.Now()
+	k.names.mu.Lock()
+	f, now := k.names.of[name], time.Now()
 	did := f.Worked.After(f.Failed)
 	if worked {
 		f.Worked = now
 	} else {
 		f.Failed = now
 	}
-	if len(k.kept.Names) >= keptNames {
-		clear(k.kept.Names)
+	if len(k.names.of) >= keptNames {
+		clear(k.names.of)
 	}
-	k.kept.Names[name] = f
+	k.names.of[name] = f
+	k.names.mu.Unlock()
 	if did != worked || !worked {
 		k.log.Info("a name in a decoy on this network", "name", redact.Shown(name), "gets through", worked)
 	}
@@ -249,15 +290,15 @@ func (k *Known) Left(names []string) bool {
 	if k == nil {
 		return len(names) > 0
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
 	return slices.ContainsFunc(names, func(n string) bool {
-		f := k.kept.Names[n]
+		f := k.names.of[n]
 		return f.Failed.IsZero() || f.Worked.After(f.Failed) || time.Since(f.Failed) >= failedFor
 	})
 }
 
-// Rests reports whether no decoy goes on the network, those sent not having
+// Rests reports whether no decoy goes on the network there, those sent not having
 // been answered, or having arrived.
 func (k *Known) Rests() bool {
 	if k == nil {

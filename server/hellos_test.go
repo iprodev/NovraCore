@@ -116,6 +116,9 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 		"xhttp:oob":    {ofForms(f.Inbounds[2], "split"), ofForms(f.Inbounds[3], "split", "oob")},
 		"cdn:disorder": {ofForms(f.Inbounds[3], "records"), ofForms(f.Inbounds[2], "whole", "disorder", "split")},
 		"tls:split":    {ofForms(f.Inbounds[0], "whole", "split")},
+		// Straight to the server alone no core before v0.86 looks for it.
+		"tls:decoy":     {f.Inbounds[0]},
+		"xhttp:records": {f.Inbounds[0], ofForms(f.Inbounds[3], "whole", "records")},
 	} {
 		if got := in(ways...); !slices.Equal(got, []string{want}) {
 			t.Errorf("given in %v, and not in %s", got, want)
@@ -143,8 +146,9 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 	through := []Inbound{{Type: InboundCDN, Host: "a.test", Path: "/x"}, {Type: InboundXHTTP, Host: "a.test", Path: "/x"}}
 	straight := []Inbound{{Type: InboundTLS, Name: "a.test"}, {Type: InboundXHTTP, Name: "a.test", Path: "/x"}, {Type: InboundReality, Address: "a.test", Target: "b.test:443"}}
 	neither := []Inbound{{Type: InboundXHTTP, Address: "a.test", Path: "/x", Plain: true}, {Type: InboundQUIC, Name: "a.test"}}
+	own, reality := straight[:2], straight[2:]
 	for forms, where := range map[string][][]Inbound{
-		"decoy": {through}, "oob": {through}, "decoy oob whole": {through}, "decoy decoy": nil, "split split": nil, "fake": nil,
+		"decoy": {through, own}, "oob": {through, own}, "decoy oob whole": {through, own}, "decoy decoy": nil, "split split": nil, "fake": nil, "ech": {through},
 		"split": {through, straight}, "disorder": {through, straight}, "records": {through, straight}, "whole records split disorder": {through, straight},
 	} {
 		for _, in := range slices.Concat(through, straight, neither) {
@@ -157,15 +161,23 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 			}
 		}
 	}
-	// None has them but where they are named; and with no name to cut, none is
-	// cut in it.
-	for _, in := range straight {
-		if got := in.forms(false); !slices.Equal(got, []string{"whole", "pieces", "sni"}) {
-			t.Errorf("the forms of %s where none are named: %v", in.Type, got)
+	// Where none are named, one straight to the server under its own name has what
+	// one through a CDN has, but for the name encrypted; one over REALITY has none
+	// that hides it; and with no name to hide or cut, none is about it.
+	for _, in := range own {
+		if got := strings.Join(in.forms(false), " "); got != "whole decoy oob split disorder records pieces sni" {
+			t.Errorf("the forms of %s where none are named: %s", in.Type, got)
 		}
 	}
-	if got := (Inbound{Type: InboundTLS, Address: "203.0.113.1", Forms: hellos.Forms}).forms(true); slices.Contains(got, "disorder") || slices.Contains(got, "sni") || !slices.Contains(got, "split") {
-		t.Errorf("the forms of a way that sends no name: %v", got)
+	if got := strings.Join(reality[0].forms(false), " "); got != "whole pieces sni" {
+		t.Errorf("the forms of REALITY where none are named: %s", got)
+	}
+	for _, named := range [][]string{nil, hellos.Straight} {
+		for _, in := range []Inbound{{Type: InboundTLS, Address: "203.0.113.1", Forms: named}, {Type: InboundXHTTP, Address: "203.0.113.1", Path: "/x", Forms: named}} {
+			if got := strings.Join(in.forms(true), " "); got != "whole split records pieces" {
+				t.Errorf("the forms of %s that sends no name, where %v are named: %s", in.Type, named, got)
+			}
+		}
 	}
 
 	// Each carries: a decoy cannot go here, the CDN being on this machine, and so
@@ -198,10 +210,11 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 	}
 }
 
-// The ways straight to a server begin in two pieces where that was chosen for them,
-// and carry; behind a decoy, or with an urgent byte, which are for a CDN, they are
-// not made.
-func TestTheWaysStraightToAServerInTwoPieces(t *testing.T) {
+// The ways straight to a server carry in each of the forms; over REALITY, which has
+// those in two pieces where they were chosen, no other is made. Those of the server's
+// own name that hide it say that they wait, for the clients that would not have them
+// do so.
+func TestTheWaysStraightToAServerInEachForm(t *testing.T) {
 	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("the real site")) }))
 	_, cert := testCA(t, "www.target.test")
 	site.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -211,10 +224,9 @@ func TestTheWaysStraightToAServerInTwoPieces(t *testing.T) {
 	at := func() string { return fmt.Sprintf("127.0.0.1:%d", freePort(t, false)) }
 	realityAt, xhttpAt := at(), at()
 	ts := startServer(t, func(f *File) {
-		f.Inbounds[0].Forms = two
 		f.Inbounds = append(f.Inbounds,
 			Inbound{Type: InboundReality, Listen: realityAt, Address: realityAt, Target: strings.TrimPrefix(site.URL, "https://"), ServerNames: []string{"www.target.test"}, Forms: two},
-			Inbound{Type: InboundXHTTP, Listen: xhttpAt, Address: xhttpAt, Name: "x.novra.test", Path: "/a-secret-path", Forms: two})
+			Inbound{Type: InboundXHTTP, Listen: xhttpAt, Address: xhttpAt, Name: "x.novra.test", Path: "/a-secret-path"})
 	})
 	link, err := ts.UserLink("alice")
 	if err != nil {
@@ -225,42 +237,49 @@ func TestTheWaysStraightToAServerInTwoPieces(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest, body := payloadServer(t, 1<<18)
-	seen := map[string]bool{}
+	seen := map[string][]string{}
 	for _, c := range p.Chains {
 		if c.OverDNS() {
 			continue
 		}
-		way := c.Session.Type + ":" + c.Session.Form()
-		seen[way] = true
+		kind, form := c.Session.Type, c.Session.Form()
+		seen[kind] = append(seen[kind], form)
 		// What the server is sent first goes through here.
 		var first firstBytes
-		ch, err := build(t, withOptions(t, c, func(o map[string]any) { o["server"] = first.before(t, o["server"].(string)) }), 20*time.Second)
+		ch, err := build(t, withOptions(t, c, func(o map[string]any) {
+			o["server"] = first.before(t, o["server"].(string))
+			if waits := o["waits"] == true; waits != (kind != "reality" && hellos.Hides(form)) {
+				t.Errorf("%s:%s waits: %v", kind, form, waits)
+			}
+		}), 20*time.Second)
 		if err != nil {
-			t.Errorf("%s: %v", way, err)
+			t.Errorf("%s:%s: %v", kind, form, err)
 			continue
 		}
 		if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
-			t.Errorf("%s: fetched %d bytes, %v", way, len(got), err)
+			t.Errorf("%s:%s: fetched %d bytes, %v", kind, form, len(got), err)
 		}
 		ch.Close()
 		b := first.of(1024)
-		if inRecords := b[0] == 0x16 && int(b[3])<<8|int(b[4]) == hellos.Initial().Record && b[10] == 0x16; inRecords != (c.Session.Form() == config.FormRecords) {
-			t.Errorf("%s: begins with %x", way, b[:11])
+		if inRecords := b[0] == 0x16 && int(b[3])<<8|int(b[4]) == hellos.Initial().Record && b[10] == 0x16; inRecords != (form == config.FormRecords) {
+			t.Errorf("%s:%s: begins with %x", kind, form, b[:11])
 		}
-		for _, form := range []string{config.FormDecoy, config.FormOOB, config.FormWhole} {
-			if ch, err := build(t, withOptions(t, c, func(o map[string]any) { o["hello"] = map[string]any{"as": form} }), 5*time.Second); !errors.Is(err, transport.ErrBadOptions) {
-				t.Errorf("%s straight to the server as %s: %v", c.Session.Type, form, err)
+		for _, as := range []string{config.FormDecoy, config.FormOOB, config.FormWhole} {
+			if kind != "reality" && as != config.FormWhole {
+				continue
+			}
+			ch, err := build(t, withOptions(t, c, func(o map[string]any) { delete(o, "fragment"); o["hello"] = map[string]any{"as": as} }), 5*time.Second)
+			if !errors.Is(err, transport.ErrBadOptions) {
+				t.Errorf("%s straight to the server as %s: %v", kind, as, err)
 				if ch != nil {
 					ch.Close()
 				}
 			}
 		}
 	}
-	for _, way := range []string{"tls", "reality", "xhttp"} {
-		for _, form := range two {
-			if !seen[way+":"+form] {
-				t.Errorf("no way over %s in the form %s", way, form)
-			}
+	for kind, want := range map[string][]string{"tls": hellos.Straight, "xhttp": hellos.Straight, "reality": two} {
+		if !slices.Equal(seen[kind], want) {
+			t.Errorf("the ways over %s are in the forms %v", kind, seen[kind])
 		}
 	}
 }

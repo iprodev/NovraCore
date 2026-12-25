@@ -19,12 +19,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
@@ -287,15 +289,18 @@ func TestUsersOverEveryWay(t *testing.T) {
 	for _, c := range p.Chains {
 		ways = append(ways, c.Stages())
 	}
-	// TLS in its three forms: whole, in pieces, in tiny pieces over the
-	// name.
-	if want := "relay > tls:whole > direct, relay > tls:pieces > direct, relay > tls:sni > direct, relay > noise-kcp > dns > dns"; strings.Join(ways, ", ") != want {
+	var names, want []string
+	for _, form := range hellos.Straight {
+		names, want = append(names, "tls "+form), append(want, "relay > tls:"+form+" > direct")
+	}
+	names, want = append(names, "dns"), append(want, "relay > noise-kcp > dns > dns")
+	if !slices.Equal(ways, want) {
 		t.Fatalf("alice's link: %q", ways)
 	}
 	if p.Name != "novra.test (alice)" || p.ID != "novra-test" {
 		t.Errorf("profile %q, %q", p.ID, p.Name)
 	}
-	for i, name := range []string{"tls whole", "tls in pieces", "tls in tiny pieces over the name", "dns"} {
+	for i, name := range names {
 		t.Run(name, func(t *testing.T) {
 			ch, err := connect(t, link, i)
 			if err != nil {

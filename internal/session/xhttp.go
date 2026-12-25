@@ -123,9 +123,10 @@ type xhttpOptions struct {
 	// First is what is sent before QUIC's first packet, with HTTP3, as for
 	// quic: udpway.FirstSTUN, as a call begins, or nothing if empty.
 	First string `json:"first,omitempty"`
-	// Hello, if given, says how the ClientHello goes to a CDN, as for cdn, or, as
-	// for tls, to the server itself: not with HTTP3, nor Plain.
+	// Hello, if given, says how the ClientHello goes, as for cdn, or, with Waits,
+	// for tls: not with HTTP3, nor Plain.
 	Hello *hellos.Option `json:"hello,omitempty"`
+	Waits bool           `json:"waits,omitempty"`
 	// ECH is the ECH configuration to ask a CDN for Host with, as for
 	// cdn, over HTTP/3 too.
 	ECH map[string]string `json:"ech,omitempty"`
@@ -222,7 +223,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	if err != nil {
 		return nil, bad("%v", err)
 	}
-	form, err := helloForm(opts.Hello, fragment, opts.Host != "", ech != nil)
+	form, err := helloForm(opts.Hello, fragment, true, ech != nil)
 	if err != nil {
 		return nil, bad("%v", err)
 	}
@@ -245,7 +246,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		tlsOpts.Roots = roots
 	}
 	s := &XHTTP{
-		helloTLS: helloTLS{way: XHTTPName, below: dialer, tls: tlsOpts, fragment: fragment, hello: form, ways: cdnWaysOf(env)},
+		helloTLS: helloTLS{way: XHTTPName, below: dialer, tls: tlsOpts, fragment: fragment, hello: form, ways: cdnWaysOf(env), straight: opts.Host == ""},
 		places:   cdnPlaces{server: server, only: true},
 		path:     strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, keys: ks, http3: opts.HTTP3, first: opts.First,
 	}

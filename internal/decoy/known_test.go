@@ -45,9 +45,9 @@ func TestNamesAreTriedInTurn(t *testing.T) {
 	if !slices.Equal(names, []string{"a.test", "b.test", "c.test", "d.test"}) {
 		t.Error("the list itself was put in another order")
 	}
-	f := k.kept.Names["b.test"]
+	f := k.names.of["b.test"]
 	f.Failed = f.Failed.Add(-failedFor)
-	k.kept.Names["b.test"] = f
+	k.names.of["b.test"] = f
 	is("one failed long ago", "a.test", "b.test", "c.test", "d.test")
 
 	raw, _ := json.Marshal(k.Kept())
@@ -132,5 +132,55 @@ func TestHowFarADecoyGoes(t *testing.T) {
 	}
 	if r := roadOf(netip.MustParseAddr("2001:db8:12:34::1")); r != "2001:db8:12::/48" {
 		t.Error(r)
+	}
+}
+
+// The ways straight to a server know the names together with those through a CDN,
+// and the rest by themselves: what is stopped on the one road, how far it is there,
+// and that no decoy goes, say nothing of the other. Both are kept.
+func TestStraightToAServerIsAnotherRoad(t *testing.T) {
+	kept := func(k *Known) *Known {
+		t.Helper()
+		raw, err := json.Marshal(k.Kept())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back Kept
+		if err := json.Unmarshal(raw, &back); err != nil {
+			t.Fatal(err)
+		}
+		return NewKnown(back, nil, nil)
+	}
+	k := NewKnown(Kept{}, nil, nil)
+	if !k.Kept().Empty() || k.Kept().Straight != nil {
+		t.Errorf("nothing was learned, and kept is %+v", k.Kept())
+	}
+	k.Straight().Stopped()
+	k.Straight().Went("oob")
+	for when, k := range map[string]*Known{"at once": k, "after a restart": kept(k)} {
+		if k.Stops() || !k.Straight().Stops() || k.Goes() != "" || k.Straight().Goes() != "oob" {
+			t.Errorf("%s: stopped straight to the server: through the CDN %v (%q), straight %v (%q)", when, k.Stops(), k.Goes(), k.Straight().Stops(), k.Straight().Goes())
+		}
+	}
+
+	k = NewKnown(Kept{}, nil, nil)
+	k.Stopped()
+	k.Failed("a.test")
+	k.Straight().Worked("b.test")
+	k.restLocked("a test")
+	if k.Straight().Stops() || k.Straight().Rests() || !k.Rests() {
+		t.Error("what is stopped at the CDN holds straight to the server too")
+	}
+	names := []string{"a.test", "c.test", "b.test"}
+	for when, k := range map[string]*Known{"at once": k, "after a restart": kept(k)} {
+		for road, k := range map[string]*Known{"through a CDN": k, "straight": k.Straight()} {
+			if got := k.Order(names); !slices.Equal(got, []string{"b.test", "c.test", "a.test"}) {
+				t.Errorf("%s, %s: %q", when, road, got)
+			}
+		}
+	}
+	var none *Known
+	if none.Straight() != nil {
+		t.Error("where nothing is learned something is, straight")
 	}
 }

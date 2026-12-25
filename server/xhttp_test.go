@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
@@ -48,13 +49,19 @@ func TestXHTTP(t *testing.T) {
 	for _, c := range p.Chains {
 		ways = append(ways, c.Stages())
 	}
-	want := "relay > tls:whole > direct, relay > tls:pieces > direct, relay > tls:sni > direct, relay > noise-kcp > dns > dns, " +
-		"relay > xhttp:whole > direct, relay > xhttp:pieces > direct, relay > xhttp:sni > direct, relay > xhttp:pieces > direct"
-	if got := strings.Join(ways, ", "); got != want {
-		t.Fatalf("the ways of the link: %s", got)
+	of := func(way string) (all []string) {
+		for _, form := range hellos.Straight {
+			all = append(all, "relay > "+way+":"+form+" > direct")
+		}
+		return all
 	}
+	want := slices.Concat(of("tls"), []string{"relay > noise-kcp > dns > dns"}, of("xhttp"), []string{"relay > xhttp:pieces > direct"})
+	if !slices.Equal(ways, want) {
+		t.Fatalf("the ways of the link: %q", ways)
+	}
+	whole, sni := slices.Index(ways, "relay > xhttp:whole > direct"), slices.Index(ways, "relay > xhttp:sni > direct")
 	// The link's address carries the port the server listens on.
-	xhttp := p.Chains[4]
+	xhttp := p.Chains[whole]
 	withOptions(t, xhttp, func(o map[string]any) {
 		if o["server"] != fmt.Sprintf("127.0.0.1:%d", direct) || o["name"] != "x.novra.test" || o["pins"] == nil || o["path"] != "/a-secret" {
 			t.Errorf("the direct chain: %v", o)
@@ -75,7 +82,7 @@ func TestXHTTP(t *testing.T) {
 	}
 	h2edge, h1edge := edge(true), edge(false)
 	throughEdge := func(e *httptest.Server) config.Chain {
-		return withOptions(t, p.Chains[7], func(o map[string]any) {
+		return withOptions(t, p.Chains[len(p.Chains)-1], func(o map[string]any) {
 			if o["host"] != "cdn.novra.test" || o["server"] != "cdn.novra.test:443" || o["path"] != "/another-secret" {
 				t.Errorf("the CDN's chain: %v", o)
 			}
@@ -93,7 +100,7 @@ func TestXHTTP(t *testing.T) {
 	chains := map[string]config.Chain{
 		"direct, stream-up":          xhttp,
 		"direct, packet-up":          withOptions(t, xhttp, func(o map[string]any) { o["mode"] = "packet-up" }),
-		"direct, in tiny pieces":     p.Chains[6],
+		"direct, in tiny pieces":     p.Chains[sni],
 		"CDN over HTTP/2":            throughEdge(h2edge),
 		"CDN over HTTP/1.1":          throughEdge(h1edge),
 		"CDN over HTTP/2, stream-up": withOptions(t, throughEdge(h2edge), func(o map[string]any) { o["mode"] = "stream-up" }),

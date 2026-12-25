@@ -119,9 +119,17 @@ func (e *Engine) shorts(network string, chains []config.Chain, now time.Time) ma
 }
 
 // alike reports whether what a network does to a way of a it mostly does to one
-// of b: both go to a CDN over TCP, or both are of a kind, to the same server.
+// of b: both go to a CDN over TCP, or both are of a kind, to the same server, however
+// they begin there over TLS.
 func alike(a, b config.Chain) bool {
-	return throughCDN(a) && throughCDN(b) || !a.OverDNS() && !b.OverDNS() && kindOf(a) == kindOf(b) && a.Server() == b.Server()
+	if throughCDN(a) && throughCDN(b) {
+		return true
+	}
+	of := kindOf
+	if roadOf(a) == straight && roadOf(b) == straight {
+		of = func(c config.Chain) string { return c.Session.Type }
+	}
+	return !a.OverDNS() && !b.OverDNS() && of(a) == of(b) && a.Server() == b.Server()
 }
 
 // shortLast puts, of tries, those a way like which was stopped soon after it was

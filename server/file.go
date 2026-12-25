@@ -65,10 +65,11 @@ type File struct {
 	// or name: where the ways added later are reached. The ways' own
 	// addresses say it if not given.
 	Address string `json:"address,omitempty"`
-	// CDN is what links give their clients of how the ways through a CDN
-	// begin, for all networks and for a mobile network, a provider or a
-	// country alone: the names shown in the place of the server's own, the
-	// CDN's addresses tried first, and which forms are used, in what order.
+	// CDN is what links give their clients of how the ways through a CDN, and
+	// those straight to the server over TLS, begin, for all networks and for a
+	// mobile network, a provider or a country alone: the names shown in the place
+	// of the server's own, the CDN's addresses tried first, and which forms are
+	// used, in what order. How far a decoy goes (TTL) is to the CDN alone.
 	// It goes with a form in which a filter is not to read the name, "decoy" and
 	// those after it (Inbound.Forms). What it leaves out is what comes with the
 	// client; and what a client's user set goes before it.
@@ -293,16 +294,17 @@ type Inbound struct {
 	// over TLS: tls, reality, cdn and xhttp.
 	//
 	// In five more a filter is not to read the name of a ClientHello that the
-	// far end has whole. Through a CDN alone: "decoy", another that shows another
-	// name (File.CDN) going ahead of it, not to arrive; and "oob", with a byte of
-	// the name marked urgent, which the CDN leaves out. In two pieces, one after
-	// the other: "split", cut in the stream of TCP after its first bytes;
-	// "disorder", cut in the name, the first piece coming after the second; and
-	// "records", in two records of TLS, the first a few bytes. A way through a
-	// CDN has them all if none are given, whole the first there and those five
-	// after it; clients try them only where the network stopped one that showed
-	// its name. One straight to the server has those in two pieces where they are
-	// named.
+	// far end has whole: "decoy", another that shows another name (File.CDN)
+	// going ahead of it, not to arrive; "oob", with a byte of the name marked
+	// urgent, which the far end leaves out; and in two pieces, one after the
+	// other, "split", cut in the stream of TCP after its first bytes, "disorder",
+	// cut in the name, the first piece coming after the second, and "records", in
+	// two records of TLS, the first a few bytes. A way of the server's own name,
+	// through a CDN or straight to the server, has them all if none are given,
+	// whole the first there and those five after it; clients try them only where
+	// the network stopped one that showed its name. One over REALITY, whose name is
+	// another site's, has those in two pieces where they are named. A way known by
+	// its address alone has none that is about a name.
 	//
 	// For QUIC and scrambled ways they are what goes first, "whole" for
 	// nothing but the way's own packets, which it is if none are given: for
@@ -344,18 +346,21 @@ func (in Inbound) forms(ech bool) []string {
 	}
 	forms := in.Forms
 	if len(forms) == 0 {
-		if in.viaCDN() {
+		switch {
+		case in.viaCDN():
 			forms = hellos.Forms
-		} else {
+		case in.Type == InboundReality:
 			forms = []string{config.FormWhole, config.FormPieces, config.FormSNI}
+		default:
+			forms = hellos.Straight
 		}
 	}
 	if !ech {
 		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormECH })
 	}
 	if !in.sendsName() {
-		// No name is sent to cut the hello around, or in.
-		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormSNI || f == config.FormDisorder })
+		// There is none to show another in the place of, or to cut in.
+		forms = slices.DeleteFunc(slices.Clone(forms), hellos.OfName)
 	}
 	return forms
 }
@@ -992,8 +997,8 @@ func (in Inbound) validate() error {
 			}
 		case hellos.InTwo(form):
 		case form == config.FormDecoy, form == config.FormOOB:
-			if !in.viaCDN() {
-				return fmt.Errorf("forms: %s is for the ways through a CDN", form)
+			if in.Type == InboundReality {
+				return fmt.Errorf("forms: %s is not for REALITY, whose name is another site's", form)
 			}
 		case form != config.FormWhole && form != config.FormPieces && form != config.FormSNI:
 			return fmt.Errorf("forms: %q is not %s", form, strings.Join(hellos.Forms, ", "))
