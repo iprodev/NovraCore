@@ -295,7 +295,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		case toCDN:
 			what = "cdn-udp"
 		}
-		if to := k.server.Addr().String(); (toCDN || to == serverAddr || to == webAddr) && slices.Contains(r.dark, what) {
+		if to := k.server.Addr().String(); (toCDN || (to == serverAddr || to == webAddr) && k.server.Port() != 53) && slices.Contains(r.dark, what) {
 			return nil, nil, false
 		}
 		if proto == 17 && k.server.Port() != 53 && slices.Contains(r.dark, "udp") {

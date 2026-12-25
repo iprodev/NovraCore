@@ -135,7 +135,7 @@ func main() {
 	flag.StringVar(&bytesTo, "bytes", "75000", "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped; or from-to")
 	flag.BoolVar(&o.rule.both, "both", false, "with -rule bytes: what it takes to the CDN counts too")
 	flag.StringVar(&o.rule.of, "of", "", "with -rule count: what is counted: everything if not given, or tcp, or cdn-tcp, TCP to the CDN, or server-tcp, to the server itself")
-	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server; udp, all of it but DNS")
+	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server, all of it but port 53 (-shut); udp, all of it but DNS")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
 	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected; with -idle, what each end takes, and how often it wakes")
 	flag.IntVar(&o.subs, "subs", 0, "in place of connecting, a subscription's page behind the CDN is fetched so often, each time by a client that knows nothing yet")
