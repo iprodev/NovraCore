@@ -72,16 +72,16 @@ type Settings struct {
 	Subscriptions SubscriptionSettings `json:"subscriptions"`
 	// Log is how much the engine says of what it does.
 	Log LogSettings `json:"log,omitzero"`
-	// CDN is how ways through a CDN reach it.
+	// CDN is how ways through a CDN reach it, and how those over TLS begin.
 	CDN CDNSettings `json:"cdn,omitzero"`
 	// WARP is where WARP is looked for: the user's own lists, each in the place of
 	// the one that comes with Novra. No server gives any of it.
 	WARP places.Lists `json:"warp,omitzero"`
 }
 
-// CDNSettings are how ways through a CDN reach it. What the user leaves out, but
-// for Addresses, is what the way's server gives, else what comes with Novra
-// (hellos.On).
+// CDNSettings are how ways through a CDN reach it, and how they and those straight to
+// a server over TLS begin. What the user leaves out, but for Addresses, is what the
+// way's server gives, else what comes with Novra (hellos.On).
 type CDNSettings struct {
 	// Addresses are the user's own addresses of the CDN that work on
 	// their network (clean IPs): a way through a CDN tries them first,
@@ -91,16 +91,15 @@ type CDNSettings struct {
 	// Names are those that are shown in the place of the server's own, by the
 	// form decoy, in the order they are tried in.
 	Names []string `json:"names,omitempty"`
-	// TTL is how many routers what shows them goes through, not to arrive; 0,
-	// as many as is measured.
+	// TTL is how many routers what shows them goes through on the way to the CDN,
+	// not to arrive; 0, as many as is measured, as it always is to a server itself.
 	TTL int `json:"ttl,omitempty"`
 	// Split is after how many bytes the form split cuts, and Record how many
-	// bytes the first of the two records has in the form records: for the ways
-	// straight to a server that begin so, too.
+	// bytes the first of the two records has in the form records.
 	Split  int `json:"split,omitempty"`
 	Record int `json:"record,omitempty"`
-	// Forms are the forms a way through a CDN begins in, in the order they are
-	// tried in; one that is not among them is not used.
+	// Forms are the forms such a way begins in, in the order they are tried in; one
+	// that is not among them is not used.
 	Forms []string `json:"forms,omitempty"`
 }
 

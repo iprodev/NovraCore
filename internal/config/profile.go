@@ -201,7 +201,7 @@ const (
 	FormH3ECH = "h3-ech"
 )
 
-// FormDecoy and FormOOB are the forms of a session through a CDN whose
+// FormDecoy and FormOOB are the forms of a session over TLS, but for REALITY, whose
 // ClientHello goes whole behind another that shows another name, or with an
 // urgent byte in its name ("hello", hellos.Option); FormSplit, FormDisorder and
 // FormRecords those of any over TLS whose ClientHello goes in two pieces: cut in
@@ -285,8 +285,9 @@ func (s Stage) Form() string {
 
 // withoutKeys is the stage without what is given anew while the way stays
 // the same: its ECH configurations, the names they are for kept, the
-// credentials for its relays, the further addresses of a CDN, and what its
-// server gives for how it begins, the form kept.
+// credentials for its relays, the further addresses of a CDN, what its
+// server gives for how it begins, the form kept, and that it waits for its turn,
+// which is said to older clients.
 func (s Stage) withoutKeys() *Stage {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(s.Options, &fields) != nil {
@@ -314,6 +315,7 @@ func (s Stage) withoutKeys() *Stage {
 		fields["hello"], _ = json.Marshal(hello)
 	}
 	delete(fields, "servers")
+	delete(fields, "waits")
 	s.Options, _ = json.Marshal(fields)
 	return &s
 }

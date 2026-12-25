@@ -165,6 +165,12 @@ func TestRenewedKeys(t *testing.T) {
 		a.Digest() == wayTo(t, "1", "cdn@c").Digest() || a.Session.Form() != FormDecoy || bytes.Equal(WaysTag([]Chain{a}), WaysTag([]Chain{b})) {
 		t.Errorf("other names made another way of it, or are not told of: %s and %s", a.Digest(), b.Digest())
 	}
+	// Nor does it whether it says, to older clients, that it waits for its turn.
+	waits := named(FormDecoy, "a.example.test")
+	waits.Session.Options = bytes.Replace(waits.Session.Options, []byte("{"), []byte(`{"waits":true,`), 1)
+	if waits.Digest() != named(FormDecoy, "a.example.test").Digest() {
+		t.Error("one that says that it waits is another way")
+	}
 
 	// And the addresses of a CDN it is tried at first.
 	at := func(servers ...string) Chain {

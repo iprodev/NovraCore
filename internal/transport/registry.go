@@ -94,7 +94,8 @@ type Env struct {
 	RTC func(ctx context.Context, answer, servers string) (net.Conn, error)
 }
 
-// CDNWays is how ways through a CDN reach it on a network.
+// CDNWays is how ways through a CDN reach it on a network, and how they and those
+// straight to a server over TLS begin there.
 type CDNWays struct {
 	// Network names it, "" where it cannot be told.
 	Network string
