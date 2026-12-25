@@ -161,6 +161,10 @@ type Prover interface {
 	Proof() (p Proof, ok bool)
 }
 
+// BehindTimes is how many times as long as the way in use takes to answer now
+// another kept beside it may be silent.
+const BehindTimes = 8
+
 // Proof is how the filling of a way goes.
 type Proof struct {
 	// Asked is how many bytes were asked for, Came how many came.
@@ -169,6 +173,9 @@ type Proof struct {
 	// RTT how soon it answers.
 	Made, Heard time.Time
 	RTT         time.Duration
+	// Behind is how long what goes on it may wait behind what the way in use has
+	// on the line: only one silent for BehindTimes as long is stopped.
+	Behind time.Duration
 	// Due: an answer is owed on it now, of a stage that is no Hearing.
 	Due bool
 	// Gone: the way was lost meanwhile.

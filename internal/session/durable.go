@@ -1138,19 +1138,20 @@ func (d *durable) soonAfter(w *way) time.Duration {
 // chokeAfter is how long an answer is due on w before it is taken for
 // choked. What of the session's is queued on the way does not make it longer:
 // it comes through all the while, and is heard of (lastWord). What is queued on
-// the line by the one in use does (busyFor). Under mu.
+// the line by the one in use does (behind). Under mu.
 func (d *durable) chokeAfter(w *way, now time.Time) time.Duration {
-	return max(d.cfg.chokeAfter, 4*w.ownRTT(), 4*d.busyFor(w, now))
+	return max(d.cfg.chokeAfter, 4*w.ownRTT(), transport.BehindTimes*d.behind(w, now))
 }
 
-// busyFor is how long the way that carries the session takes to answer now,
-// where w is kept beside it and does not: an upload that fills the line holds up
-// what goes on w as long, or has it lost, and sent again a second or two later;
-// w is not stopped for that. 0 where w carries the session itself, or that one
-// does not answer. Under mu.
-func (d *durable) busyFor(w *way, now time.Time) time.Duration {
+// behind is how long what goes on w, kept beside the way that carries the
+// session, may wait behind what that one has on the line: as long as that one
+// takes to answer now. An upload that fills the line has some of what goes on w
+// lost, too, and sent again one, two and four seconds later: w is not stopped
+// for that. 0 where w carries the session itself, or that one is silent for so
+// long that it may be stopped. Under mu.
+func (d *durable) behind(w *way, now time.Time) time.Duration {
 	p := d.primary
-	if p == nil || p == w || d.split || !d.answersWhile(p, w, now) {
+	if p == nil || p == w || d.split || p.stalled || p.silentFor(now) >= max(d.cfg.chokeAfter, 4*p.ownRTT()) {
 		return 0
 	}
 	return max(p.takes(), p.silentFor(now))
@@ -1745,14 +1746,14 @@ func (d *durable) stallAfter(w *way) time.Duration {
 // way answering meanwhile, before it is given up; 0, never. A young way
 // waits three times as long as the others take to answer now, if longer:
 // on a line that is slow for a while, a way just made is not given up for
-// being as slow as the others; five times where it waits behind what the one
-// in use has on the line (busyFor). Under mu.
+// being as slow as the others; more where it waits behind what the one in use
+// has on the line (behind). Under mu.
 func (d *durable) quietAfter(w *way, now time.Time) time.Duration {
 	if d.cfg.quietDead <= 0 {
 		return 0
 	}
 	if d.young(w, now) && d.cfg.youngQuiet > 0 {
-		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.rtt, 3*d.othersTake(w, now), 5*d.busyFor(w, now))
+		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.rtt, 3*d.othersTake(w, now), (transport.BehindTimes+1)*d.behind(w, now))
 	}
 	return max(d.cfg.quietDead, 8*w.rtt)
 }
@@ -1915,7 +1916,7 @@ func (d *durable) proof(w *way) (transport.Proof, bool) {
 	asked, now := max(w.askedFor, uint64(w.ask)), time.Now()
 	count, _ := w.meter.Count()
 	w.look(now)
-	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: max(w.rtt, d.busyFor(w, now)), Gone: w.gone, Count: count}, true
+	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: w.rtt, Behind: d.behind(w, now), Gone: w.gone, Count: count}, true
 }
 
 // moving reports whether w is silent, an answer being due on it, and may yet
