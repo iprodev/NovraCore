@@ -1572,7 +1572,8 @@ for none), a date their access ends (none for never), and can be turned off.
   (`GET /api/reality`); with `watch` on and `spares` given, after three
   failures in a row the way moves to the first spare that fits, keeping
   the names it had, so that the links clients have go on.
-- **History.** The machine's figures (CPU, memory, load, the network in
+- **History.** The machine's figures (CPU, and beside it `steal`, what the
+  machine's host gave of its processors to others, memory, load, the network in
   bytes and packets, the disks' reads and writes, who is online) are kept
   every 2 seconds for half an hour, every minute for 2 days, and every 10
   minutes for 7 days; the last two are written to `history.json.gz` beside
@@ -2186,6 +2187,20 @@ ways do not hold (`steadiness`); where the session was moved, it says so.
 Each server's connections are paced besides: twelve at once, then one more
 every three seconds. (Since core v0.69.0 the rests are by kind of way, and
 the pace is the engine's cap: see below.)
+
+**What an idle way costs** (core v0.86.0). A way's writer sleeps until what it
+has to do next: an ack, a ping, a look at a way that owes an answer. From core
+v0.32.0 to v0.85.0 it woke some 900 times a second for most of a way's life: a
+ping goes once nothing was heard for its time, nor asked, and the writer woke
+for the sooner of the two; and it did while a ping was not answered. A phone
+with nothing to say took 4 to 5 % of one of the server's processors, and as much
+of its own. Over a line of 140 ms any kind of way but DNS takes 0.16 to 0.27 %
+of one at the server now. When pings go, and when a silent way is given up,
+after 25 s at the client and 70 s at the server, is as it was. What the loop
+found in passing is planned (`nextWake`) or told by what brings it about
+(`kick`): that a word is due on a way on which some of the session's bytes came,
+that a late way is looked at as another answers, that there is more room on a
+way, and whether its connection carries.
 
 **False addresses** (implemented, core v0.49.0). A connection of the
 tunnel device's to an address of the local network, whose application sent

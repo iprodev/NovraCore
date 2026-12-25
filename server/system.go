@@ -24,6 +24,9 @@ type SystemView struct {
 	// percent of all of them; Cores, how many there are.
 	CPU   float64 `json:"cpu"`
 	Cores int     `json:"cores"`
+	// Steal is how much of them the machine's host gave to others while
+	// this machine had something to do, in percent: none of it is CPU.
+	Steal float64 `json:"steal"`
 	// Load is the load average over 1, 5 and 15 minutes.
 	Load   [3]float64 `json:"load"`
 	Memory Amounts    `json:"memory"`
@@ -100,7 +103,7 @@ type sampler struct {
 
 type reading struct {
 	at             time.Time
-	busy, all      uint64
+	cpu            cpuTimes
 	sent, recv     int64
 	pktOut, pktIn  int64
 	diskRd, diskWr int64
@@ -108,28 +111,48 @@ type reading struct {
 
 // rates are how fast things moved between two readings, per second.
 type rates struct {
-	cpu                 float64
+	cpu, steal          float64
 	send, recv          int64
 	pktOut, pktIn       int64
 	diskRead, diskWrite int64
 	now                 reading
 }
 
+// procStat is where Linux says how the processors' time went.
+var procStat = "/proc/stat"
+
+// cpuTimes is how the time of all processors together went, in ticks since the
+// machine started: busy, stolen by the machine's host for others, and in all.
+type cpuTimes struct{ busy, stolen, all uint64 }
+
+// cpuTimesOf reads them from what /proc/stat says: user, nice, system, idle,
+// iowait, irq, softirq, steal, guest and guest_nice, of which the last two are
+// in the first two already. Older systems say fewer.
+func cpuTimesOf(stat []byte) (t cpuTimes) {
+	line, _, _ := bytes.Cut(stat, []byte("\n"))
+	f := strings.Fields(string(line))
+	if len(f) < 5 || f[0] != "cpu" {
+		return t
+	}
+	for i, v := range f[1:min(len(f), 9)] {
+		n, _ := strconv.ParseUint(v, 10, 64)
+		t.all += n
+		switch i {
+		case 3, 4: // idle, and idle for want of a disk
+		case 7:
+			t.stolen += n
+		default:
+			t.busy += n
+		}
+	}
+	return t
+}
+
 // read reads the counters now.
 func read() reading {
 	r := reading{at: time.Now()}
-	if b, err := os.ReadFile("/proc/stat"); err == nil {
-		line, _, _ := bytes.Cut(b, []byte("\n"))
-		f := strings.Fields(string(line))
-		if len(f) > 4 && f[0] == "cpu" {
-			for i, v := range f[1:] {
-				n, _ := strconv.ParseUint(v, 10, 64)
-				r.all += n
-				if i != 3 && i != 4 { // idle and iowait
-					r.busy += n
-				}
-			}
-		}
+	if b, err := os.ReadFile(procStat); err == nil {
+		r.cpu = cpuTimesOf(b)
 	}
 	if b, err := os.ReadFile("/proc/net/dev"); err == nil {
 		sc := bufio.NewScanner(bytes.NewReader(b))
@@ -199,8 +222,12 @@ func (s *sampler) rates() rates {
 	now := read()
 	s.last = now
 	out := rates{now: now}
-	if d := now.all - prev.all; d > 0 && now.all >= prev.all {
-		out.cpu = float64(now.busy-prev.busy) / float64(d) * 100
+	if now.cpu.all > prev.cpu.all {
+		// One of them may go back a little, as iowait is known to.
+		of := func(a, b uint64) float64 {
+			return float64(a-min(a, b)) / float64(now.cpu.all-prev.cpu.all) * 100
+		}
+		out.cpu, out.steal = of(now.cpu.busy, prev.cpu.busy), of(now.cpu.stolen, prev.cpu.stolen)
 	}
 	if secs := now.at.Sub(prev.at).Seconds(); secs > 0 {
 		per := func(a, b int64) int64 { return max(int64(float64(a-b)/secs), 0) }
@@ -211,11 +238,14 @@ func (s *sampler) rates() rates {
 	return out
 }
 
+// tenths is v with one place after the point.
+func tenths(v float64) float64 { return float64(int(v*10)) / 10 }
+
 // System returns the machine's figures now.
 func (s *Server) System() SystemView {
 	v := SystemView{Time: s.now(), Cores: runtime.NumCPU()}
 	rt := s.sampler.rates()
-	v.CPU = float64(int(rt.cpu*10)) / 10
+	v.CPU, v.Steal = tenths(rt.cpu), tenths(rt.steal)
 	v.Net = Traffic{Sent: rt.now.sent, Received: rt.now.recv, SendRate: rt.send, RecvRate: rt.recv, SendPackets: rt.pktOut, RecvPackets: rt.pktIn}
 	v.DiskIO = DiskIO{ReadRate: rt.diskRead, WriteRate: rt.diskWrite}
 	v.Load = loadNow()

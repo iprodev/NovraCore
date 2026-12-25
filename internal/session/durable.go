@@ -466,6 +466,8 @@ type way struct {
 	askedFor uint64
 	fillLeft int
 	filled   int
+	// wakes counts how often its writer woke, for what tests see.
+	wakes    atomic.Uint64
 	progress time.Time // when what it carried last arrived, or it began to carry
 	arrived  time.Time // when what it carried last arrived
 	stalled  bool
@@ -1644,7 +1646,7 @@ func (d *durable) readLoop(w *way) {
 		ok := true
 		switch typ {
 		case frameData:
-			w.dataAt = now
+			d.brought(w, now)
 			ok = len(p) > 8 && d.take(binary.BigEndian.Uint64(p), p[8:])
 		case frameAck:
 			ok = len(p) == 16 && d.ackFrom(binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), now)
@@ -1678,6 +1680,12 @@ func (d *durable) readLoop(w *way) {
 				w.pingAt, w.askedAt = time.Time{}, time.Time{}
 				w.askedOthers = false
 				w.progress = now
+				w.kick() // when it is pinged next is found anew
+				for _, o := range d.ways {
+					if o != w && !o.pingAt.IsZero() {
+						o.kick() // it may be late, and this one answers
+					}
+				}
 				w.passed(w.pingPut, now)
 				if w.stalled {
 					// What it took before it stopped says nothing of now.
@@ -1695,7 +1703,7 @@ func (d *durable) readLoop(w *way) {
 			d.cond.Broadcast()
 		case framePad:
 			if ok = w.pads; w.askedFor > 0 {
-				w.dataAt = now // the rest of what was asked for is due
+				d.brought(w, now) // the rest of what was asked for is due
 			}
 		case frameFill:
 			if ok = w.fills && len(p) == 4; ok && !w.gone {
@@ -1730,6 +1738,16 @@ func (d *durable) readLoop(w *way) {
 			d.closeWith(errProtocol, true)
 			return
 		}
+	}
+}
+
+// brought notes that some of the session's bytes came on w: a word is due on it
+// from now on (dueSince), which its writer, asleep until its next ping, is to
+// know. Under mu.
+func (d *durable) brought(w *way, now time.Time) {
+	first := !w.dataAt.After(w.lastPing)
+	if w.dataAt = now; first && d.cfg.soonPing > 0 {
+		w.kick()
 	}
 }
 
@@ -1807,6 +1825,15 @@ func (w *way) silentFor(now time.Time) time.Duration {
 		return 0
 	}
 	return now.Sub(w.askedAt)
+}
+
+// lateIn is in how long w, on which a ping is unanswered, is late with it, if
+// nothing comes until then: silentFor as long as stallAfter. Under mu.
+func (d *durable) lateIn(w *way, now time.Time) time.Duration {
+	if last := w.lastWord(); last.After(w.askedAt) {
+		return max(d.stallAfter(w), silentAfterWord) - now.Sub(last)
+	}
+	return d.stallAfter(w) - now.Sub(w.askedAt)
 }
 
 // silentAfterWord is how long nothing comes on a way that owes an answer,
@@ -2126,6 +2153,7 @@ func (d *durable) writeLoop(w *way) {
 				frame = append(frame, make([]byte, n)...)
 				sent = n
 			}
+			w.look(now)
 			if !w.pingAt.IsZero() {
 				w.pingNow = false
 				switch asked := w.silentSince(); {
@@ -2156,7 +2184,6 @@ func (d *durable) writeLoop(w *way) {
 				frame = append(frame, framePing, 0, 8)
 				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)
 			}
-			w.look(now)
 			late := w.silentFor(now) >= d.stallAfter(w)
 			if late && !w.askedOthers {
 				// Late: are the others? Their answers tell.
@@ -2213,21 +2240,27 @@ func (d *durable) writeLoop(w *way) {
 		case <-w.done:
 			return
 		}
+		w.wakes.Add(1)
 	}
 }
 
 // nextWake is how long the writer of w may sleep: until an ack is due, a
-// ping, a way is to be passed over, or given up.
+// ping, a way is to be passed over, or given up. What else changes that has it
+// woken (kick).
 func (d *durable) nextWake(w *way) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
 	next := d.cfg.deadAfter - now.Sub(w.heard)
+	owes, due := !w.pingAt.IsZero(), d.dueSince(w)
 	if w.lastPing.IsZero() {
 		next = min(next, w.firstPing.Sub(now))
 	}
 	if every := d.pingAfter(w, now); every > 0 && !w.lastPing.IsZero() {
-		next = min(next, every-now.Sub(w.heard), every-now.Sub(w.lastPing))
+		if !owes {
+			// One goes once nothing was heard for that long, nor asked.
+			next = min(next, max(every-now.Sub(w.heard), every-now.Sub(w.lastPing)))
+		}
 		if d.young(w, now) {
 			// Its youth ends: pings come less often from then on.
 			next = min(next, max(d.cfg.youngFor-now.Sub(w.began), time.Millisecond))
@@ -2236,38 +2269,49 @@ func (d *durable) nextWake(w *way) time.Duration {
 	// Once late, or past its quiet time, a silent way is looked at again
 	// now and then: whether it is passed over, or given up, turns on
 	// whether another answers meanwhile.
-	if !w.pingAt.IsZero() && !w.stalled {
+	if owes && !w.stalled {
 		if left := d.stallAfter(w) - now.Sub(w.askedAt); left > 0 {
 			next = min(next, left)
 		} else {
 			next = min(next, silentLook)
 		}
 	}
-	if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() {
+	if owes && !w.askedOthers {
+		if left := d.lateIn(w, now); left > 0 {
+			next = min(next, left)
+		}
+	}
+	if q := d.quietAfter(w, now); q > 0 && owes {
 		if left := max(q-now.Sub(w.askedAt), q-now.Sub(w.lastWord())); left > 0 {
 			next = min(next, left)
 		} else {
 			next = min(next, silentLook)
 		}
 	}
-	if w.inflightLen > 0 && w.pingAt.IsZero() {
+	if w.inflightLen > 0 && !owes {
 		next = min(next, d.probeAfter(w)-now.Sub(w.progress))
 	}
-	if !w.pingAt.IsZero() && w.meter != nil {
-		next = min(next, max(lookAfter-now.Sub(w.heard), silentLook)) // look
-	}
-	if due := d.dueSince(w); !due.IsZero() && w.pingAt.IsZero() {
+	if !due.IsZero() && !owes {
 		next = min(next, d.soonAfter(w)-now.Sub(due))
 	}
+	if w.meter != nil && (owes || !due.IsZero()) {
+		// A word is due: whether its connection carries is looked at.
+		next = min(next, max(lookAfter-now.Sub(w.heard), lookEvery))
+	}
 	switch asked := w.silentSince(); {
-	case w.pingAt.IsZero():
+	case !owes:
 	case d.trying(w, asked, now):
 		next = min(next, d.portSilentAfter(w)-now.Sub(w.portQuiet(asked)), portsWithin-now.Sub(asked))
 		if in, again := d.asksPortAgain(w, now); again {
 			next = min(next, in)
 		}
-	case w.onChoke != nil && !w.chokeSaid:
+	case w.onChoke != nil && !w.chokeSaid && !w.leaving:
 		next = min(next, max(d.chokeAfter(w, now)-now.Sub(w.owedSince()), 0))
+	}
+	if d.cfg.queued > 0 && !w.last && d.waiting() > 0 && d.mayCarry(w) {
+		if left := w.flow.dipEnds(now); left > 0 {
+			next = min(next, left) // there is more room from then on
+		}
 	}
 	if !d.since.IsZero() && d.ackWay() == w {
 		next = min(next, d.cfg.ackDelay-now.Sub(d.since))

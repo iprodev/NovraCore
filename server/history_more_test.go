@@ -3,6 +3,8 @@
 package server
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -75,5 +77,56 @@ func TestReadingsOfTheMachine(t *testing.T) {
 	var v SystemView
 	if _, err := ts.call("GET", "/api/system", nil, &v); err != nil || v.DiskIO.ReadRate < 0 || v.Net.RecvPackets < 0 {
 		t.Errorf("%+v %v", v, err)
+	}
+}
+
+// What the machine's host gave of its processors to others is not this
+// machine's use of them, and is told apart: a server with nobody on it looked a
+// quarter busy where its host was. What guests use is counted once.
+func TestWhatTheHostTakesOfTheProcessors(t *testing.T) {
+	stat := filepath.Join(t.TempDir(), "stat")
+	defer func(path string) { procStat = path }(procStat)
+	procStat = stat
+	// user nice system idle iowait irq softirq steal guest guest_nice
+	set := func(ticks ...int) {
+		t.Helper()
+		line := "cpu "
+		for _, n := range ticks {
+			line += fmt.Sprint(" ", n)
+		}
+		if err := os.WriteFile(stat, []byte(line+"\ncpu0 1 2 3 4\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name          string
+		before, after []int
+		cpu, steal    float64
+	}{
+		{"the host alone takes", []int{100, 0, 100, 1000, 10, 0, 0, 50, 0, 0}, []int{100, 0, 100, 1000, 10, 0, 0, 150, 0, 0}, 0, 100},
+		{"the host takes a quarter, the rest is idle", []int{100, 0, 100, 1000, 10, 0, 0, 50, 0, 0}, []int{100, 0, 100, 1070, 15, 0, 0, 75, 0, 0}, 0, 25},
+		{"programs, the system and interrupts", []int{100, 5, 100, 1000, 10, 1, 1, 50, 0, 0}, []int{110, 10, 110, 1060, 10, 3, 3, 56, 0, 0}, 30.5, 6.3},
+		{"a guest, which is in user too", []int{100, 10, 100, 1000, 10, 0, 0, 0, 50, 5}, []int{140, 20, 100, 1050, 10, 0, 0, 0, 90, 15}, 50, 0},
+		{"an old system, that knows of no steal", []int{100, 0, 100, 1000}, []int{120, 0, 120, 1060}, 40, 0},
+	} {
+		var s sampler
+		set(c.before...)
+		s.last = read()
+		set(c.after...)
+		if r := s.rates(); tenths(r.cpu) != c.cpu || tenths(r.steal) != c.steal {
+			t.Errorf("%s: %.1f %% busy and %.1f %% taken by the host, want %.1f and %.1f", c.name, r.cpu, r.steal, c.cpu, c.steal)
+		}
+	}
+	// And in the history, a minute of it.
+	var h history
+	set(100, 0, 100, 1000, 10, 0, 0, 50)
+	h.sampler.last = read()
+	set(100, 0, 100, 1070, 15, 0, 0, 75)
+	p := h.point(time.Now(), 0)
+	if p.CPU != 0 || p.Steal != 25 {
+		t.Errorf("a point of the history: %.1f %% busy and %.1f %% taken by the host", p.CPU, p.Steal)
+	}
+	if s := summary([]HistoryPoint{p, {CPU: 10, Steal: 5}}); s.CPU != 5 || s.Steal != 15 || s.CPUMax != 10 {
+		t.Errorf("two of them as one: %+v", s)
 	}
 }
