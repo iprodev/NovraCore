@@ -42,7 +42,7 @@ jobs:
         # The engine's own tests run on Linux (check.yml); here those of
         # what is new for these systems.
         run: |
-          go test ./internal/config ./internal/sockmark ./internal/sysproxy ./internal/tundev ./internal/hostdns ./cmd/novrad
+          go test ./internal/config ./internal/sockmark ./internal/sysproxy ./internal/tundev ./internal/hostdns ./internal/decoy ./cmd/novrad
           go test -run 'TestSystemProxy|TestHTTPProxy' ./internal/engine
       - name: Wintun
         if: runner.os == 'Windows'

@@ -1306,8 +1306,8 @@ bytes:
   name its ways ask a CDN for, over HTTPS at three resolvers, every hour,
   the last found kept while looks fail (`server/ech.go`); the ways' `ech`
   in the API says for each name `on`, `off` or `lookup_failed`. Where it
-  is on, links have the form `ech` behind `whole` and the two that show
-  another name, below, and `h3-ech` first of those over HTTP/3; where a
+  is on, links have the form `ech` behind `whole` and those that hide the
+  name otherwise, below, and `h3-ech` first of those over HTTP/3; where a
   network stops ECH, as Russia's do, the client puts it behind the others
   itself. It is a kind
   of way of its own (what is seen on the wire is another name), and its
@@ -1316,12 +1316,13 @@ bytes:
   which has names and links from the repository's secrets and prints none):
   taken over HTTP/2 as Chrome, Firefox and Go and over HTTP/3, with an old
   configuration too, and the CDN way carried through it.
-- **Another name shown, through a CDN** (`internal/decoy`, `hellos`, core
-  v0.83.0). A filter that reads the name in the first message (the
-  ClientHello) lets a connection through by it, resets it, or carries its
-  first few dozen packets and then nothing. The ways through a CDN over TCP,
-  `cdn` and, since core v0.84.0, `xhttp`, have two forms for it, chains of
-  their own in the link (`"hello": {"as": "decoy"}`, `"oob"`).
+- **The name kept from being read, through a CDN** (`internal/decoy`, `hellos`,
+  core v0.83.0). A filter that reads the name in the first message (the
+  ClientHello) lets a connection through by it, resets it, shows a page of its
+  own in its place, or carries its first few dozen packets and then nothing. The
+  ways through a CDN over TCP, `cdn` and, since core v0.84.0, `xhttp`, have two
+  forms for it, and since core v0.87.0 five, chains of their own in the link
+  (`"hello": {"as": "decoy"}`, `"oob"`, `"split"`, `"disorder"`, `"records"`).
   *Behind a decoy* the filter sees a whole ClientHello for another name, of a
   known site behind the same CDN, in the place of the beginning of the real
   one: its packet goes through fewer routers than there are to the CDN, and is
@@ -1347,30 +1348,53 @@ bytes:
   reads a name that is none, and the server's system takes the byte out again;
   this every system can. Where either cannot be done, the message goes as it
   is.
+  *In two pieces*, one written right after the other, for a filter that does not
+  put them together as the server does: what filters do, and which of these gets
+  through, is not the same everywhere, and changes. `split` cuts the stream of
+  TCP after its first bytes, two unless told otherwise, and leaves the record of
+  TLS as it is: a filter that knows TLS by the first packet with something in it
+  reads too little there. `disorder` cuts it in the middle of the name and sends
+  the first piece with a TTL of one, and the second as usual: the first is lost at
+  the first router, the server says that it has what comes after, and the system
+  sends the first again, so that a filter farther on sees the second ahead of it,
+  and the name in neither. It takes about a round trip more, and no root; the
+  socket goes outside the tunnel, or the piece would be lost inside it. `records`
+  sends the message in two records of TLS, five bytes of it in the first unless
+  told otherwise, and never cut in the name: a filter that puts the stream together
+  and reads the first record alone does not come to the name. (`pieces` and `sni`
+  cut it into dozens of records.) Straight to a server, `tls`, `reality` and
+  `xhttp` have these three where their way's `forms` name them.
   *When.* A way's own name is shown for as long as nothing is wrong. That the
   network stops connections by their names is taken from one that showed its
-  own: reset with its first message unanswered; choked after its first
+  own: reset with its first message unanswered; answered with something that is no
+  TLS, as a filter's own page (since core v0.87.0; behind a decoy that says the same
+  of the name shown, and not that the decoy arrived); choked after its first
   packets; or no further, TCP once made, for 2 s or four times as long as TCP
   took. Then the forms are tried in their order: whole, behind a decoy, with an
-  urgent byte, ECH, in pieces, in tiny pieces. It is kept for seven days,
-  unless seen again. A name whose connection was reset, or carried only its
+  urgent byte, split, in disorder, in two records, ECH, in pieces, in tiny pieces.
+  One that came to nothing over a WebSocket goes behind every other over XHTTP for
+  that round of connecting, and the other way about: what stops the one mostly
+  stops the other, and each would be a try more to wait for. It is kept for seven
+  days, unless seen again. A name whose connection was reset, or carried only its
   first packets, gives way to the next, within the same try where it can (four
   names at the most), and says nothing against the way while others are left;
   what got through is shown first the next time, by all the ways on that
   network. While connecting, a decoy has a head start on the other ways through
   the CDN, so that none that shows its own name stands beside it. An order the
   user gave a profile's ways stands, unless they set the forms' too.
-  *With what.* Names, addresses, TTL and forms are not in the code: each comes
-  from the user (the settings' `cdn`), else from what the way's server gives
+  *With what.* Names, addresses, TTL, where `split` cuts, the size of the first of
+  the `records` and the forms are not in the code: each comes from the user (the
+  settings' `cdn`), else from what the way's server gives
   for the network the device is on, by a mobile network's code, a provider's
   number or a country's code, the nearest first, or for all (`"cdn"` in the
   server's file, `/api/cdn`, which NovraPanel sets for all its servers), else
   from `hellos/initial.json`. The server's goes in the links with the first way
-  in one of the two forms, a `cdn` way's if there is one, and to apps that are
+  in one of the five forms, `decoy` or `oob` if there is one, which older apps know,
+  and a `cdn` way's if there is one, and to apps that are
   connected with the server's ways; it is not part of a chain's digest, so what is remembered of a way, and
   whether the user turned it off, stays when a list changes. `cdn.now` says
   what holds, and where each comes from. Reports have a row of their own for
-  each form (`cdn·decoy`, `xhttp·oob`), and one that went as it is counts as
+  each form (`cdn·decoy`, `xhttp·split`), and one that went as it is counts as
   `whole`; that behind a decoy says which names were shown and how each fared,
   so that it is seen which name works on which network. They stand in the
   client's log too.
@@ -3068,6 +3092,18 @@ DEFLATE-compressed profile JSON. The same payload is used for QR codes.
 Secrets in links are limited to what a client needs: the server's public
 key, never its private one, and the user's own private key, which makes the
 link the user's secret.
+
+A subscription's page is fetched through the tunnel while there is one. With
+none, as the first time there never is, it is asked for as the ways through a CDN
+begin (`internal/engine/page.go`, core v0.87.0): whole, and where that is stopped
+in the next of their forms, with the user's or its servers' names, order and
+numbers, and by what is known of the network, which its tries teach as the ways'
+do. Its address comes from `internal/names`, which puts the last good one in the
+place of one that no server on the internet has. Behind the CDN, or where its name
+is looked up falsely or not at all, it is asked for at addresses of the CDN too:
+those of the user's and the servers' that work, or a few others. The sockets go
+outside the tunnel. A page with a pin, one at an address and one over plain HTTP go
+over a plain connection, and one at a server of its own as well at first.
 
 A page that gives links (a subscription: a panel's page for a customer) can
 offer one that holds them all and says where they came from:
