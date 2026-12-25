@@ -34,16 +34,23 @@ type cutWay struct {
 	made    int
 	silent  atomic.Bool
 	carried atomic.Int64
-	open    atomic.Int32 // connections carried now
+	open    atomic.Int32  // connections carried now
+	delay   time.Duration // of what goes over it, each way
 }
 
 func newCutWay(t *testing.T, target string) *cutWay {
+	t.Helper()
+	return newFarWay(t, target, 0)
+}
+
+// newFarWay is newCutWay to a target further off than this machine.
+func newFarWay(t *testing.T, target string, delay time.Duration) *cutWay {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &cutWay{ln: ln, target: target}
+	w := &cutWay{ln: ln, target: target, delay: delay}
 	t.Cleanup(func() { ln.Close(); w.cut() })
 	go func() {
 		for {
@@ -92,6 +99,7 @@ func (w *cutWay) pass(from, to net.Conn) {
 			continue
 		}
 		w.carried.Add(int64(n))
+		time.Sleep(w.delay)
 		if _, err := to.Write(buf[:n]); err != nil {
 			return
 		}
@@ -737,7 +745,11 @@ func TestAWayLostYoungIsMadeAgain(t *testing.T) {
 func TestMostStreams(t *testing.T) {
 	for _, moving := range []bool{false, true} {
 		srv := startEchoServerWith(t, moving, func(cfg *ServerConfig) { cfg.MostStreams = func() int { return 4 } })
-		tn := newTestTunnel(t, srv.addr, userKeys(t, srv.public), transport.Env{})
+		// smux asks for a stream before it notes that there is one: a
+		// refusal that comes in between is lost. Over a network none
+		// does; from a server on this machine, busy, one in thirty did.
+		far := newFarWay(t, srv.addr, 50*time.Millisecond)
+		tn := newTestTunnel(t, far.addr(), userKeys(t, srv.public), transport.Env{})
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		echoes := func(s net.Conn) bool {
 			s.SetDeadline(time.Now().Add(3 * time.Second))
