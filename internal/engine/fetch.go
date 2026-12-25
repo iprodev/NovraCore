@@ -48,6 +48,14 @@ func (e *Engine) FetchAs(ctx context.Context, raw, accept string) (Fetched, erro
 
 // FetchAsAgent is FetchAs calling itself agent to the page ("" Novra).
 func (e *Engine) FetchAsAgent(ctx context.Context, raw, accept, agent string) (Fetched, error) {
+	return e.fetch(ctx, raw, accept, agent, func(ctx context.Context, u *url.URL, pin []byte) (Fetched, error) {
+		var d net.Dialer
+		return fetchWith(ctx, u.String(), accept, agent, &http.Transport{TLSClientConfig: pinnedTo(u.Hostname(), pin), DialContext: d.DialContext})
+	})
+}
+
+// fetch gets a page through the tunnel, or else as directly says.
+func (e *Engine) fetch(ctx context.Context, raw, accept, agent string, directly func(ctx context.Context, u *url.URL, pin []byte) (Fetched, error)) (Fetched, error) {
 	u, pin, err := pageAddress(raw)
 	if err != nil {
 		return Fetched{}, err
@@ -55,22 +63,19 @@ func (e *Engine) FetchAsAgent(ctx context.Context, raw, accept, agent string) (F
 	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	if e != nil && e.Status().State == StateConnected {
-		f, err := fetchWith(ctx, u.String(), accept, agent, pin, func(ctx context.Context, address string) (net.Conn, error) {
+		f, err := fetchWith(ctx, u.String(), accept, agent, &http.Transport{TLSClientConfig: pinnedTo(u.Hostname(), pin), DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
 			dst, err := transport.ParseAddress(address)
 			if err != nil {
 				return nil, err
 			}
 			return e.out.DialStream(ctx, dst)
-		})
+		}})
 		if err == nil || ctx.Err() != nil {
 			return f, err
 		}
 		e.log.Debug("a page could not be fetched through the tunnel: fetching it directly", "err", err)
 	}
-	var d net.Dialer
-	return fetchWith(ctx, u.String(), accept, agent, pin, func(ctx context.Context, address string) (net.Conn, error) {
-		return d.DialContext(ctx, "tcp", address)
-	})
+	return directly(ctx, u, pin)
 }
 
 // FetchDirect is FetchAs with no engine: directly.
@@ -100,16 +105,11 @@ func pageAddress(raw string) (*url.URL, []byte, error) {
 	return u, pin, nil
 }
 
-func fetchWith(ctx context.Context, raw, accept, agent string, pin []byte, dial func(context.Context, string) (net.Conn, error)) (Fetched, error) {
-	if agent == "" {
-		agent = "Novra"
-	}
+// pinnedTo is the TLS of a page at host: whose certificate browsers take, or, with
+// a pin, is the one that is the hash of.
+func pinnedTo(host string, pin []byte) *tls.Config {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if pin != nil {
-		host := ""
-		if u, err := url.Parse(raw); err == nil {
-			host = u.Hostname()
-		}
 		tlsConfig.InsecureSkipVerify = true // checked below instead
 		tlsConfig.VerifyPeerCertificate = func(raws [][]byte, _ [][]*x509.Certificate) error {
 			if len(raws) == 0 {
@@ -140,13 +140,20 @@ func fetchWith(ctx context.Context, raw, accept, agent string, pin []byte, dial 
 			return nil
 		}
 	}
-	tr := &http.Transport{
-		Proxy:               nil,
-		DialContext:         func(ctx context.Context, _, address string) (net.Conn, error) { return dial(ctx, address) },
-		TLSClientConfig:     tlsConfig,
-		TLSHandshakeTimeout: 15 * time.Second,
-		ForceAttemptHTTP2:   false,
+	return tlsConfig
+}
+
+// pageStatusError is a page that answered, and not with what was asked for.
+type pageStatusError struct{ status string }
+
+func (e *pageStatusError) Error() string { return "the page answered " + e.status }
+
+// fetchWith gets a page over tr, over HTTP/1.1.
+func fetchWith(ctx context.Context, raw, accept, agent string, tr *http.Transport) (Fetched, error) {
+	if agent == "" {
+		agent = "Novra"
 	}
+	tr.TLSHandshakeTimeout = 15 * time.Second
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
@@ -161,7 +168,7 @@ func fetchWith(ctx context.Context, raw, accept, agent string, pin []byte, dial 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return Fetched{}, fmt.Errorf("the page answered %s", resp.Status)
+		return Fetched{}, &pageStatusError{resp.Status}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, fetchMost+1))
 	if err != nil {

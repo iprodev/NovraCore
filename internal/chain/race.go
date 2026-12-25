@@ -40,6 +40,19 @@ type Result struct {
 	Done <-chan struct{}
 }
 
+// Turn is whether a chain that was not started yet may be.
+type Turn int
+
+const (
+	// InTurn: in its place.
+	InTurn Turn = iota
+	// Behind: once every other that may be was started.
+	Behind
+	// NotYet: it is passed over until it may be, as how those before it fare can
+	// tell, or until nothing else is left to try.
+	NotYet
+)
+
 // readyEvery is how often a chain that was not ready is asked for again.
 const readyEvery = 100 * time.Millisecond
 
@@ -54,15 +67,13 @@ const readyEvery = 100 * time.Millisecond
 // started until that attempt has ended, and the next one that holds
 // nothing in use is started in its place.
 //
-// ready, if not nil, says whether a chain may be started now, by its index: one
-// that may not is passed over until it may, as how those before it fare can
-// tell, or until nothing else is left to try.
+// turn, if not nil, says whether a chain may be started now, by its index.
 //
 // When a chain connects, every other attempt is cancelled and what they
 // build is closed, which Race does not wait for: Result.Done says when it
 // is over. When ctx ends first, every attempt is cancelled and Race
 // returns no chain.
-func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) bool, after time.Duration, try Try) Result {
+func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) Turn, after time.Duration, try Try) Result {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -117,13 +128,38 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 		}
 		return true
 	}
-	// start starts the first chain waiting that holds nothing in use and is
-	// ready, or, with none under way, any, and says whether there was one.
-	start := func() bool {
-		k := slices.IndexFunc(waiting, func(at int) bool { return free(at) && (ready == nil || ready(order[at])) })
-		if k < 0 && running == 0 {
-			k = slices.IndexFunc(waiting, free)
+	// next is the place in waiting of the chain to be started, of those that hold
+	// nothing in use: the first in turn, else the first of those behind the
+	// others, else, with none under way, the first there is; -1 for none.
+	next := func() int {
+		if turn == nil {
+			return slices.IndexFunc(waiting, free)
 		}
+		behind, first := -1, -1
+		for k, at := range waiting {
+			if !free(at) {
+				continue
+			}
+			switch turn(order[at]) {
+			case InTurn:
+				return k
+			case Behind:
+				if behind < 0 {
+					behind = k
+				}
+			}
+			if first < 0 {
+				first = k
+			}
+		}
+		if behind < 0 && running == 0 {
+			return first
+		}
+		return behind
+	}
+	// start starts it, and says whether there was one.
+	start := func() bool {
+		k := next()
 		if k < 0 {
 			return false
 		}
@@ -148,7 +184,7 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 	}
 
 	// due says that a chain is to be started as soon as one may be; asked
-	// again every so often where that is ready's to say.
+	// again every so often where that is turn's to say.
 	due := true
 	var timer *time.Timer
 	defer func() {
@@ -174,7 +210,7 @@ func Race(ctx context.Context, order []int, holds [][]string, ready func(i int) 
 		var tick <-chan time.Time
 		switch {
 		case len(waiting) == 0:
-		case due && ready != nil:
+		case due && turn != nil:
 			tick = time.After(readyEvery)
 		case !due && timer != nil:
 			tick = timer.C

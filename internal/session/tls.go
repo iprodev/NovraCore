@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net"
 	"strings"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
@@ -51,6 +51,9 @@ type tlsOptions struct {
 	Fragment  json.RawMessage `json:"fragment"`
 	ServerKey string          `json:"server_key"`
 	UserKey   string          `json:"user_key"`
+	// Hello, if given, has the ClientHello go in two pieces (hellos.InTwo): not
+	// with Fragment.
+	Hello *hellos.Option `json:"hello,omitempty"`
 }
 
 // TLS is the client side of the session over TLS.
@@ -61,6 +64,8 @@ type TLS struct {
 	name     string
 	tls      carrier.Options
 	fragment *tlsfrag.Fragment
+	hello    string
+	ways     func() transport.CDNWays
 	keys     keys
 	logger   *slog.Logger
 }
@@ -101,12 +106,16 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		name = server.Host()
 	}
 	var def *tlsfrag.Fragment
-	if below.Name() == carrier.DirectName {
+	if below.Name() == carrier.DirectName && opts.Hello == nil {
 		def = &tlsfrag.Default
 	}
 	fragment, err := tlsfrag.Parse(opts.Fragment, def)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session tls: fragment: %v", transport.ErrBadOptions, err)
+	}
+	form, err := helloForm(opts.Hello, fragment, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: session tls: %v", transport.ErrBadOptions, err)
 	}
 	ks, err := parseKeys(opts.ServerKey, opts.UserKey)
 	if err != nil {
@@ -122,6 +131,8 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		name:     name,
 		tls:      carrier.Options{Fingerprint: fingerprint, Pins: pins},
 		fragment: fragment,
+		hello:    form,
+		ways:     cdnWaysOf(env),
 		keys:     ks,
 		logger:   logger.With("component", TLSName),
 	}
@@ -142,14 +153,7 @@ func (s *TLS) dial(ctx context.Context) (*leg, error) {
 	if err != nil {
 		return nil, err
 	}
-	stream := raw
-	if s.fragment != nil {
-		if tcp, ok := raw.(*net.TCPConn); ok {
-			tcp.SetNoDelay(true) // each piece its own segment
-		}
-		stream = tlsfrag.Client(raw, *s.fragment)
-	}
-	conn, _, err := s.tls.HandshakeTLS(ctx, stream, s.name, nil)
+	conn, _, err := s.tls.HandshakeTLS(ctx, begins(raw, s.hello, s.fragment, s.ways), s.name, nil)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

@@ -42,7 +42,7 @@ func (s *stand) isClosed() bool {
 type field struct {
 	t     *testing.T
 	holds [][]string
-	ready func(i int) bool
+	turn  func(i int) Turn
 
 	mu        sync.Mutex
 	began     time.Time
@@ -160,7 +160,7 @@ func (f *field) chainOf(i int) *stand {
 // race runs Race in the background, and gives its result when it ends.
 func (f *field) race(ctx context.Context, order []int, after time.Duration) <-chan Result {
 	out := make(chan Result, 1)
-	go func() { out <- Race(ctx, order, f.holds, f.ready, after, f.try) }()
+	go func() { out <- Race(ctx, order, f.holds, f.turn, after, f.try) }()
 	return out
 }
 
@@ -432,14 +432,14 @@ func TestHolds(t *testing.T) {
 	}
 }
 
-// A chain that is not ready is passed over, and started as soon as it is, or
+// A chain that is not in turn yet is passed over, and started as soon as it is, or
 // once nothing else is left to try.
-func TestAChainThatIsNotReadyWaits(t *testing.T) {
+func TestAChainThatIsNotInTurnWaits(t *testing.T) {
 	var ready atomic.Bool
 	var mu sync.Mutex
 	var order []int
 	began := time.Now()
-	r := Race(context.Background(), []int{0, 1, 2}, nil, func(i int) bool { return i != 1 || ready.Load() }, 20*time.Millisecond, func(ctx context.Context, i int) (*Chain, error) {
+	r := Race(context.Background(), []int{0, 1, 2}, nil, unless(func(i int) bool { return i == 1 && !ready.Load() }, NotYet), 20*time.Millisecond, func(ctx context.Context, i int) (*Chain, error) {
 		mu.Lock()
 		order = append(order, i)
 		mu.Unlock()
@@ -458,7 +458,7 @@ func TestAChainThatIsNotReadyWaits(t *testing.T) {
 	<-r.Done
 
 	order = nil
-	r = Race(context.Background(), []int{0, 1}, nil, func(i int) bool { return i != 0 }, time.Hour, func(_ context.Context, i int) (*Chain, error) {
+	r = Race(context.Background(), []int{0, 1}, nil, unless(func(i int) bool { return i == 0 }, NotYet), time.Hour, func(_ context.Context, i int) (*Chain, error) {
 		order = append(order, i)
 		if i == 1 {
 			return nil, errors.New("no")
@@ -466,6 +466,47 @@ func TestAChainThatIsNotReadyWaits(t *testing.T) {
 		return &Chain{}, nil
 	})
 	if r.Index != 0 || !reflect.DeepEqual(order, []int{1, 0}) {
-		t.Errorf("chain %d, started %v: one that is never ready is not the last", r.Index, order)
+		t.Errorf("chain %d, started %v: one that is never in turn is not the last", r.Index, order)
+	}
+}
+
+// unless is each chain's turn: one that is asks for has the other, and the others
+// theirs.
+func unless(is func(i int) bool, other Turn) func(i int) Turn {
+	return func(i int) Turn {
+		if is(i) {
+			return other
+		}
+		return InTurn
+	}
+}
+
+// Chains that are behind the others are started after them, as they come, and
+// ahead of one that is not in turn; one that comes to be behind them once
+// others failed, too.
+func TestChainsBehindTheOthers(t *testing.T) {
+	var mu sync.Mutex
+	var order []int
+	failed := map[int]bool{}
+	turn := func(i int) Turn {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case i == 1 && failed[0], i == 4:
+			return Behind
+		case i == 2:
+			return NotYet
+		}
+		return InTurn
+	}
+	r := Race(context.Background(), []int{0, 1, 2, 3, 4, 5}, nil, turn, time.Hour, func(_ context.Context, i int) (*Chain, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, i)
+		failed[i] = true
+		return nil, errors.New("no")
+	})
+	if r.Index != -1 || !reflect.DeepEqual(order, []int{0, 3, 5, 1, 4, 2}) {
+		t.Errorf("started %v", order)
 	}
 }

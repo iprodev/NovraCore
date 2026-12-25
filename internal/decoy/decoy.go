@@ -19,8 +19,11 @@
 // is no name: TCP carries a byte marked urgent among the others, and the
 // server's system takes it out.
 //
-// Both change what is seen and nothing that is meant: where one cannot be done,
-// the ClientHello goes as it is.
+// In two pieces (Split, Disorder, Records) it reads the name only where it puts
+// them together again as the server does.
+//
+// They all change what is seen and nothing that is meant: where one cannot be
+// done, the ClientHello goes as it is.
 package decoy
 
 import (

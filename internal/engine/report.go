@@ -85,7 +85,6 @@ func why(err error) string {
 		dnsErr  *net.DNSError
 		certErr *tls.CertificateVerificationError
 		alert   tls.AlertError
-		header  tls.RecordHeaderError
 	)
 	switch {
 	case errors.As(err, &refused):
@@ -98,12 +97,12 @@ func why(err error) string {
 		return "ech_rejected"
 	case errors.As(err, &dnsErr):
 		return "dns"
-	case errors.As(err, &certErr), errors.As(err, &alert), errors.As(err, &header):
+	case errors.As(err, &certErr), errors.As(err, &alert):
 		return "tls"
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return "refused"
-	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return "reset"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), carrier.NotTLS(err):
+		return "reset" // or another answered in the server's place, which comes to the same
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
 		return "timeout"
 	}

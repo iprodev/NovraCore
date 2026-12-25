@@ -106,6 +106,10 @@ type CDNWays struct {
 	// TTL, through how many routers it goes, 0 for as many as is measured.
 	Names []string
 	TTL   int
+	// Split is after how many bytes a first message that is cut in the stream of
+	// TCP is, and Record how many bytes of one in two records of TLS the first
+	// has (hellos.Settings).
+	Split, Record int
 	// Known is what was learned there of names and distances; nil, nothing.
 	Known *decoy.Known
 	// Fared, if set, is told of each name that was shown on a connection that came

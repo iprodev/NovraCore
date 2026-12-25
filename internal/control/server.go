@@ -597,7 +597,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err != nil {
 			return nil, err
 		}
-		view := CDNView{Servers: s.Engine.CDNNow(profile), Initial: hellos.Initial(), Decoys: engine.Decoys()}
+		view := CDNView{Servers: s.Engine.CDNNow(profile), Initial: hellos.Initial(), Decoys: engine.Decoys(), Disorders: engine.Disorders()}
 		if view.Servers == nil {
 			view.Servers = []engine.CDNNow{}
 		}

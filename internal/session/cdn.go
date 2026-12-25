@@ -68,9 +68,9 @@ type cdnOptions struct {
 	// CA, in PEM, are certificate authorities trusted beside the system's:
 	// for a CDN of one's own.
 	CA string `json:"ca"`
-	// Hello, if given, has the ClientHello go whole behind a decoy, or with an
-	// urgent byte in its name (package decoy): not with Fragment, nor ECH. What
-	// it says beyond which of them is the engine's to read (Env.CDN).
+	// Hello, if given, has the ClientHello go behind a decoy, with an urgent byte
+	// in its name, or in two pieces (package decoy): not with Fragment, nor ECH.
+	// What it says beyond which of them is the engine's to read (Env.CDN).
 	Hello *hellos.Option `json:"hello,omitempty"`
 	// ECH is the ECH configuration to ask for Host with (an ECHConfigList
 	// in base64, as its DNS HTTPS record gives it), by name: only the
@@ -139,7 +139,7 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
 	}
-	form, err := helloForm(opts.Hello, fragment, ech != nil)
+	form, err := helloForm(opts.Hello, fragment, true, ech != nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session cdn: %v", transport.ErrBadOptions, err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/decoy"
@@ -22,15 +23,20 @@ import (
 )
 
 // How the ways through a CDN begin. A network may let a connection through by
-// the name its first message asks for, and reset the others, or let them carry
-// a few dozen packets and no more. The forms of a way through a CDN are
-// therefore tried in an order of their own (hellos.Settings.Forms): whole as
-// long as nothing is wrong; and only once the network stopped one that showed
-// its name, by which it is known to do so (decoy.Known.Stops), behind a decoy
-// that shows another, then with an urgent byte in the name, then the others.
-// The one that connected is tried first the next time, as any way is; and which
-// names get through is learned by network, by all the ways there together, and
-// kept between runs.
+// the name its first message asks for, and reset the others, show a page of its
+// own in their place, or let them carry a few dozen packets and no more. The
+// forms of a way through a CDN are therefore tried in an order of their own
+// (hellos.Settings.Forms): whole as long as nothing is wrong; and only once the
+// network stopped one that showed its name, by which it is known to do so
+// (decoy.Known.Stops), those in which a filter is not to read it (hellos.Hides):
+// behind a decoy that shows another, then with an urgent byte in the name, then in
+// two pieces; then the others. A form that came to nothing over a WebSocket goes
+// behind all the others over XHTTP, and the other way about, for the round
+// (round.stoppedBeside); and so do those in two pieces once a way whose name was
+// hidden otherwise came up and was stopped after its first packets, which is not for
+// its name (round.late). The one that connected is tried first the next time, as
+// any way is; and which names get through is learned by network, by all the ways
+// there together, and kept between runs.
 const (
 	// hellosName is what it is kept under between runs.
 	hellosName = "hellos"
@@ -142,12 +148,13 @@ func (e *Engine) noteHellos(profile string, chains []config.Chain) {
 	}
 	now := map[string]helloServer{}
 	for _, c := range chains {
-		if !throughCDN(c) || c.Old {
+		g := givenOf(c)
+		if c.Old || !throughCDN(c) && g.Empty() {
 			continue
 		}
 		sv := now[c.Peer()]
 		sv.ordered = ordered
-		if g := givenOf(c); !g.Empty() {
+		if !g.Empty() {
 			sv.given = g // in one of the server's ways
 		}
 		now[c.Peer()] = sv
@@ -162,12 +169,12 @@ func (e *Engine) noteHellos(profile string, chains []config.Chain) {
 }
 
 // givenOf is what the server of c gives with it for all its ways through a CDN,
-// if anything.
+// and those straight to it that begin in two pieces, if anything.
 func givenOf(c config.Chain) hellos.Given {
 	var o struct {
 		Hello *hellos.Option `json:"hello"`
 	}
-	if json.Unmarshal(c.Session.Options, &o) != nil || o.Hello == nil || o.Hello.Validate() != nil {
+	if c.Session == nil || json.Unmarshal(c.Session.Options, &o) != nil || o.Hello == nil || o.Hello.Validate() != nil {
 		return hellos.Given{}
 	}
 	return o.Hello.Given
@@ -193,25 +200,45 @@ func throughCDN(c config.Chain) bool {
 }
 
 // showsItself reports whether c, through a CDN, begins with its own name to be
-// seen: neither behind a decoy nor with an urgent byte in it.
-func showsItself(c config.Chain) bool {
-	form := c.Session.Form()
-	return form != config.FormDecoy && form != config.FormOOB
+// seen: in none of the forms in which a filter is not to read it.
+func showsItself(c config.Chain) bool { return !hellos.Hides(c.Session.Form()) }
+
+// formOf is the form c, through a CDN, begins in.
+func formOf(c config.Chain) string {
+	// In pieces, where it does not say.
+	return cmp.Or(c.Session.Form(), config.FormPieces)
+}
+
+// sendsForm reports whether this system can send a first message in form.
+func sendsForm(form string) bool {
+	switch form {
+	case config.FormDecoy:
+		return decoy.Supported()
+	case config.FormDisorder:
+		return decoy.Disorders()
+	}
+	return true
 }
 
 // hellosOn is what holds on network for the ways through a CDN to the server
 // peer names, and whether the user put those in an order of their own.
 func (e *Engine) hellosOn(network, peer string) (now hellos.Now, ordered bool) {
+	e.hellos.mu.Lock()
+	sv := e.hellos.servers[peer]
+	e.hellos.mu.Unlock()
+	return e.hellosGiven(network, peer, sv.given), sv.ordered
+}
+
+// hellosGiven is what holds there where the server gives given.
+func (e *Engine) hellosGiven(network, peer string, given hellos.Given) hellos.Now {
 	var hints relay.Hints
 	if m, ok := e.cfg.Memory.(HintMemory); ok && peer != "" {
 		hints, _ = m.RecallHints(peer)
 	}
 	keys := e.placeKeys(network, hints.You)
-	h := &e.hellos
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	sv := h.servers[peer]
-	return hellos.On(h.user, sv.given, keys), sv.ordered
+	e.hellos.mu.Lock()
+	defer e.hellos.mu.Unlock()
+	return hellos.On(e.hellos.user, given, keys)
 }
 
 // CDNNow is what holds of how the ways of a profile through a CDN begin, to one
@@ -221,7 +248,7 @@ type CDNNow struct {
 	Host string `json:"host"`
 	hellos.Now
 	// Stops: the network was seen lately to stop connections by the names they
-	// show; until then none goes behind a decoy, or with an urgent byte.
+	// show; until then none goes in a form that hides its own.
 	Stops bool `json:"stops"`
 	// Shown is the name a decoy shows next.
 	Shown string `json:"shown,omitempty"`
@@ -229,6 +256,10 @@ type CDNNow struct {
 
 // Decoys reports whether this system sends decoys.
 func Decoys() bool { return decoy.Supported() }
+
+// Disorders reports whether this system sends a first message's second half ahead
+// of its first.
+func Disorders() bool { return decoy.Disorders() }
 
 // CDNNow is what holds for p, by server; none where no way of it goes through a
 // CDN.
@@ -267,7 +298,7 @@ func (e *Engine) cdnWays(c config.Chain) func() transport.CDNWays {
 		e.hellos.mu.Lock()
 		own := e.hellos.user.Clean
 		e.hellos.mu.Unlock()
-		return transport.CDNWays{Network: network, Own: own, Clean: now.Clean, Names: now.Names, TTL: now.TTL, Known: e.knownOn(network), Fared: func(name string, stopped bool) {
+		return transport.CDNWays{Network: network, Own: own, Clean: now.Clean, Names: now.Names, TTL: now.TTL, Split: now.Split, Record: now.Record, Known: e.knownOn(network), Fared: func(name string, stopped bool) {
 			fate := relay.NameSilent
 			if stopped {
 				fate = relay.NameStopped
@@ -278,8 +309,8 @@ func (e *Engine) cdnWays(c config.Chain) func() transport.CDNWays {
 }
 
 // helloPlaces is, of each of chains through a CDN, by its index, the place of
-// its form among those used on network: -1 for one in a form that is not, or
-// behind a decoy where none can be sent, or none gets through. sorts are those
+// its form among those used on network: -1 for one in a form that is not, or that
+// this system cannot send, or behind a decoy where none gets through. sorts are those
 // whose places are the order they are tried in: not where the user put the
 // profile's ways in an order of their own, unless the forms' is theirs too.
 func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[int]int, sorts map[int]bool) {
@@ -304,12 +335,9 @@ func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[
 			h = holds{now.Forms, !ordered || now.FormsFrom == hellos.User, now.TTL == 0 && e.knownOn(network).Rests()}
 			peers[c.Peer()] = h
 		}
-		form := c.Session.Form()
-		if form == "" {
-			form = config.FormPieces // what a way that does not say does
-		}
+		form := formOf(c)
 		places[i], sorts[i] = slices.Index(h.forms, form), h.sorts
-		if form == config.FormDecoy && (!decoy.Supported() || h.rests) {
+		if !sendsForm(form) || form == config.FormDecoy && h.rests {
 			places[i] = -1
 		}
 	}
@@ -342,10 +370,46 @@ func (e *Engine) byForms(network string, chains []config.Chain, order []int) []i
 }
 
 // helloWaits reports whether c is in a form that is not to be tried on network
-// yet: behind a decoy, or with an urgent byte, where no way was stopped for the
-// name it showed.
+// yet: one that hides its name, where no way was stopped for the name it showed.
 func (e *Engine) helloWaits(network string, c config.Chain) bool {
 	return throughCDN(c) && !showsItself(c) && !e.knownOn(network).Stops()
+}
+
+// turns says of each of tries, the ways of a round in their order, whether it may be
+// started now, by how those before it fared: of is a way by its index, and inTurn
+// those that keep their place whatever their form.
+func (e *Engine) turns(network string, now *round, of func(i int) config.Chain, tries []int, inTurn func(i int) bool) func(i int) chain.Turn {
+	late := func(i int) bool { return now.late(of(i)) }
+	behind := func(i int) bool { return throughCDN(of(i)) && !late(i) && now.stoppedBeside(of(i)) }
+	// waits reports whether i has yet to have its turn. A way over DNS takes some
+	// seconds, and longer beside one that comes up and is stopped: the session is
+	// theirs both, and waits on it.
+	waits := func(i int) bool {
+		if of(i).OverDNS() {
+			return !now.didBegin(i, dnsAlone)
+		}
+		return !now.didBegin(i, 0)
+	}
+	return func(i int) chain.Turn {
+		c := of(i)
+		switch {
+		case c.OverDNS() && slices.ContainsFunc(tries, func(o int) bool { return behind(o) && waits(o) }):
+			return chain.Behind // as ever: after those too
+		case !throughCDN(c) || inTurn(i):
+			return chain.InTurn
+		case e.helloWaits(network, c) && !now.suspected():
+			return chain.NotYet
+		case formOf(c) != config.FormDecoy && now.decoyWithin(e.raceAfter):
+			// One behind a decoy has its head start alone: another through the CDN
+			// may come up beside it and be stopped, and it would wait on that.
+			return chain.NotYet
+		case late(i) && slices.ContainsFunc(tries, func(o int) bool { return !late(o) && waits(o) }):
+			return chain.NotYet
+		case behind(i) || late(i):
+			return chain.Behind
+		}
+		return chain.InTurn
+	}
 }
 
 // notUsed are chains' ways through a CDN that are not to be tried on network
@@ -411,30 +475,37 @@ func (e *Engine) helloNews(network string, c config.Chain, n transport.WayNews) 
 	case n.Lost && n.Counted && (n.Choked || n.Shown != "" && n.Received < transport.ProofSize && n.Lived < transport.YoungFor):
 		return e.helloStopped(network, c, n.Shown)
 	case n.Held && n.Received >= transport.ProofSize && throughCDN(c):
-		e.knownOn(network).Worked(n.Shown)
+		known := e.knownOn(network)
+		known.Worked(n.Shown)
+		known.Went(formOf(c))
 	}
 	return false
 }
 
 // helloFailed takes that a way of c did not connect on network, with err, having
 // got through steps, and reports whether the network may have stopped it as it
-// began, by the name it showed. It surely did where it was reset with its first
-// message unanswered; or, that never having been answered, where another
-// connection was meanwhile (besides).
+// began. It surely did, by the name it showed, where it was reset with its first
+// message unanswered, or that was answered by another than the server
+// (carrier.NotTLS); or, that never having been answered, where another connection
+// was meanwhile (besides).
 func (e *Engine) helloFailed(network string, c config.Chain, err error, steps map[string]int, besides bool) bool {
-	if !throughCDN(c) || !showsItself(c) {
+	if !throughCDN(c) || !cutOrSilent(err, steps) {
 		return false
 	}
-	_, made := steps[phase.Connect]
 	_, answered := steps[phase.Answer]
-	reason := why(err)
-	if !made || reason != "reset" && reason != "timeout" {
-		return false
-	}
-	if !answered && (reason == "reset" || besides) {
+	if showsItself(c) && (!answered || carrier.NotTLS(err)) && (why(err) == "reset" || besides) {
 		e.knownOn(network).Stopped()
 	}
 	return true
+}
+
+// cutOrSilent reports whether a way failed with err, having got through steps,
+// as one does that the network stops: TCP was made, and then it was cut, or no
+// more came.
+func cutOrSilent(err error, steps map[string]int) bool {
+	_, made := steps[phase.Connect]
+	reason := why(err)
+	return made && (reason == "reset" || reason == "timeout")
 }
 
 // stillFor is how long a way through a CDN gets no further, TCP being made, for

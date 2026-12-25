@@ -79,9 +79,9 @@ type Settings struct {
 	WARP places.Lists `json:"warp,omitzero"`
 }
 
-// CDNSettings are how ways through a CDN reach it. What the user leaves out of
-// Names, TTL and Forms is what the way's server gives, else what comes with
-// Novra (hellos.On).
+// CDNSettings are how ways through a CDN reach it. What the user leaves out, but
+// for Addresses, is what the way's server gives, else what comes with Novra
+// (hellos.On).
 type CDNSettings struct {
 	// Addresses are the user's own addresses of the CDN that work on
 	// their network (clean IPs): a way through a CDN tries them first,
@@ -94,6 +94,11 @@ type CDNSettings struct {
 	// TTL is how many routers what shows them goes through, not to arrive; 0,
 	// as many as is measured.
 	TTL int `json:"ttl,omitempty"`
+	// Split is after how many bytes the form split cuts, and Record how many
+	// bytes the first of the two records has in the form records: for the ways
+	// straight to a server that begin so, too.
+	Split  int `json:"split,omitempty"`
+	Record int `json:"record,omitempty"`
 	// Forms are the forms a way through a CDN begins in, in the order they are
 	// tried in; one that is not among them is not used.
 	Forms []string `json:"forms,omitempty"`
@@ -101,7 +106,7 @@ type CDNSettings struct {
 
 // Hellos are the settings as package hellos has them.
 func (c CDNSettings) Hellos() hellos.Settings {
-	return hellos.Settings{Names: c.Names, Clean: c.Addresses, TTL: c.TTL, Forms: c.Forms}
+	return hellos.Settings{Names: c.Names, Clean: c.Addresses, TTL: c.TTL, Split: c.Split, Record: c.Record, Forms: c.Forms}
 }
 
 // MaxCDNAddresses is how many addresses of the CDN may be given.
@@ -440,7 +445,7 @@ func (s *Settings) Validate() error {
 			return bad("cdn.addresses: %v", err)
 		}
 	}
-	if err := (hellos.Settings{Names: s.CDN.Names, TTL: s.CDN.TTL, Forms: s.CDN.Forms}).Validate(); err != nil {
+	if err := (hellos.Settings{Names: s.CDN.Names, TTL: s.CDN.TTL, Split: s.CDN.Split, Record: s.CDN.Record, Forms: s.CDN.Forms}).Validate(); err != nil {
 		return bad("cdn.%v", err)
 	}
 	if err := s.WARP.Validate(); err != nil {

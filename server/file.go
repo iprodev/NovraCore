@@ -69,9 +69,9 @@ type File struct {
 	// begin, for all networks and for a mobile network, a provider or a
 	// country alone: the names shown in the place of the server's own, the
 	// CDN's addresses tried first, and which forms are used, in what order.
-	// It goes with the forms "decoy" and "oob" (Inbound.Forms). What it leaves
-	// out is what comes with the client; and what a client's user set goes
-	// before it.
+	// It goes with a form in which a filter is not to read the name, "decoy" and
+	// those after it (Inbound.Forms). What it leaves out is what comes with the
+	// client; and what a client's user set goes before it.
 	CDN hellos.Given `json:"cdn,omitzero"`
 	// Panel is the NovraPanel that manages the server's users, as the
 	// panel named itself when it took the server on: the command line
@@ -292,12 +292,17 @@ type Inbound struct {
 	// record says that the CDN takes it so. All if none are given. For the ways
 	// over TLS: tls, reality, cdn and xhttp.
 	//
-	// Through a CDN there are two more, in which the ClientHello goes whole and
-	// a filter does not read its name: "decoy", another that shows another name
-	// (File.CDN) going ahead of it, not to arrive; and "oob", with a byte of the
-	// name marked urgent, which the CDN leaves out. Of them all, whole is the
-	// first there, and those two after it; clients try them only where the
-	// network stopped one that showed its name.
+	// In five more a filter is not to read the name of a ClientHello that the
+	// far end has whole. Through a CDN alone: "decoy", another that shows another
+	// name (File.CDN) going ahead of it, not to arrive; and "oob", with a byte of
+	// the name marked urgent, which the CDN leaves out. In two pieces, one after
+	// the other: "split", cut in the stream of TCP after its first bytes;
+	// "disorder", cut in the name, the first piece coming after the second; and
+	// "records", in two records of TLS, the first a few bytes. A way through a
+	// CDN has them all if none are given, whole the first there and those five
+	// after it; clients try them only where the network stopped one that showed
+	// its name. One straight to the server has those in two pieces where they are
+	// named.
 	//
 	// For QUIC and scrambled ways they are what goes first, "whole" for
 	// nothing but the way's own packets, which it is if none are given: for
@@ -349,8 +354,8 @@ func (in Inbound) forms(ech bool) []string {
 		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormECH })
 	}
 	if !in.sendsName() {
-		// No name is sent to cut the hello around.
-		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormSNI })
+		// No name is sent to cut the hello around, or in.
+		forms = slices.DeleteFunc(slices.Clone(forms), func(f string) bool { return f == config.FormSNI || f == config.FormDisorder })
 	}
 	return forms
 }
@@ -985,12 +990,13 @@ func (in Inbound) validate() error {
 			if !in.viaCDN() {
 				return errors.New("forms: ech is for the ways through a CDN")
 			}
+		case hellos.InTwo(form):
 		case form == config.FormDecoy, form == config.FormOOB:
 			if !in.viaCDN() {
 				return fmt.Errorf("forms: %s is for the ways through a CDN", form)
 			}
 		case form != config.FormWhole && form != config.FormPieces && form != config.FormSNI:
-			return fmt.Errorf("forms: %q is not whole, pieces, sni, ech, decoy or oob", form)
+			return fmt.Errorf("forms: %q is not %s", form, strings.Join(hellos.Forms, ", "))
 		}
 		if seen[form] {
 			return fmt.Errorf("forms: %q twice", form)

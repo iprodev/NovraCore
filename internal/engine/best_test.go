@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +63,10 @@ func slowWay(t *testing.T, target string, delay time.Duration) string {
 	return ln.Addr().String()
 }
 
+// portsGiven are the ports freePort gave: one given once is not given again, or
+// two ways of a server might be on the same.
+var portsGiven sync.Map
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	for range 20 {
@@ -72,6 +77,10 @@ func freePort(t *testing.T) int {
 		port := ln.Addr().(*net.TCPAddr).Port
 		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
 		ln.Close()
+		if _, given := portsGiven.LoadOrStore(port, true); err == nil && given {
+			pc.Close()
+			continue
+		}
 		if err == nil {
 			pc.Close()
 			return port

@@ -136,17 +136,17 @@ type addrAt struct {
 // kindOf is the kind of way c is: its session stage's type, and where its
 // form is another protocol on the wire, the form too: QUIC that begins as
 // STUN or as DNS, scrambled TCP that begins unevenly, XHTTP over HTTP/3, begun as
-// STUN or not, or without TLS, WebRTC through relays; or where another name is
-// seen on it, or
-// none: through a CDN with the server's name encrypted, behind a decoy, or with
-// an urgent byte in it. The other forms of TLS (whole, in pieces, the name in
-// pieces) are one kind.
+// STUN or not, or without TLS, WebRTC through relays; or where a filter is not to
+// read the server's name in it: encrypted, behind a decoy, with an urgent byte in
+// it, or in two pieces (hellos.Hides). The other forms of TLS (whole, in pieces, the
+// name in pieces) are one kind.
 func kindOf(c config.Chain) string {
 	if c.Session == nil {
 		return c.Stages()
 	}
 	switch f := c.Session.Form(); f {
-	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormH3STUN, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH, config.FormDecoy, config.FormOOB:
+	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormH3STUN, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH,
+		config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
 		return c.Session.Type + "·" + f
 	}
 	return c.Session.Type
@@ -492,8 +492,8 @@ func (st *steady) carries(network string, c config.Chain) bool {
 }
 
 // addrRests reports whether c's address rests as a whole on network: not to a
-// way through a CDN behind a decoy, or with an urgent byte in its name, as what
-// is stopped there is what the others show.
+// way through a CDN in a form in which a filter is not to read its name, as what is
+// stopped there is what the others show.
 func (st *steady) addrRests(network string, c config.Chain, now time.Time) bool {
 	if throughCDN(c) && !showsItself(c) {
 		return false

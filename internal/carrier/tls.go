@@ -161,6 +161,15 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 	return conn, conn.ConnectionState().NegotiatedProtocol, nil
 }
 
+// NotTLS reports whether err is that what answered on a connection was no TLS: not
+// a server that was asked for by a ClientHello, but someone on the way to it, as a
+// filter that shows a page of its own in the place of a site it stops.
+func NotTLS(err error) bool {
+	var ours tls.RecordHeaderError
+	var theirs utls.RecordHeaderError
+	return errors.As(err, &ours) || errors.As(err, &theirs)
+}
+
 // verifyPinned returns a check of a resolver's certificates for when pins
 // are given: a leaf whose key is pinned passes; any other must be signed
 // for name by an authority among the roots, as without pins.

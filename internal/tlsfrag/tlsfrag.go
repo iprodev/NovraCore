@@ -50,6 +50,11 @@ const NameOnlyBytes = 128
 // a ClientHello of 500 bytes takes about a tenth of a second longer.
 var Default = Fragment{MinSize: 8, MaxSize: 64, MinDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond}
 
+// Tiny cuts records of 1 to 4 bytes, over the name alone, and writes them 5 to
+// 15 ms apart: for a censor that puts larger pieces together again. All of a
+// ClientHello in such pieces would take over ten seconds.
+var Tiny = Fragment{MinSize: 1, MaxSize: 4, MinDelay: 5 * time.Millisecond, MaxDelay: 15 * time.Millisecond, NameOnly: true}
+
 // Limits of a Fragment.
 const (
 	MaxSize  = 1024

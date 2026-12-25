@@ -158,11 +158,17 @@ func (r *Resolver) Last(host string) []netip.Addr {
 }
 
 // Learned keeps addrs as host's last good addresses: what an answer gave that came
-// another way than by looking it up here.
+// another way than by looking it up here. One that is held is forgotten: it may be
+// a censor's.
 func (r *Resolver) Learned(host string, addrs []netip.Addr) {
-	if r != nil {
-		r.remember(strings.ToLower(host), addrs)
+	if r == nil {
+		return
 	}
+	key := strings.ToLower(host)
+	r.remember(key, addrs)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.answers, key)
 }
 
 // fly looks host up for everyone who asks meanwhile.
@@ -216,7 +222,7 @@ func (r *Resolver) recall(key string) []netip.Addr {
 func (r *Resolver) remember(key string, addrs []netip.Addr) {
 	var good []netip.Addr
 	for _, a := range addrs {
-		if public(a) {
+		if Public(a) {
 			good = append(good, a)
 		}
 	}
@@ -375,8 +381,8 @@ func dialBoth(ctx context.Context, d *net.Dialer, network string, first, other [
 	}
 }
 
-// public tells whether a server on the internet may have a.
-func public(a netip.Addr) bool {
+// Public tells whether a server on the internet may have a.
+func Public(a netip.Addr) bool {
 	a = a.Unmap()
 	if !a.IsValid() || a.IsUnspecified() || a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsMulticast() {
 		return false
@@ -388,7 +394,7 @@ var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
 func anyPublic(addrs []netip.Addr) bool {
 	for _, a := range addrs {
-		if public(a) {
+		if Public(a) {
 			return true
 		}
 	}

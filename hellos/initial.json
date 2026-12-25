@@ -1,5 +1,7 @@
 {
   "names": ["chatgpt.com", "www.chess.com", "auth.vercel.com", "hcaptcha.com"],
   "ttl": 0,
-  "forms": ["whole", "decoy", "oob", "ech", "pieces", "sni"]
+  "split": 2,
+  "record": 5,
+  "forms": ["whole", "decoy", "oob", "split", "disorder", "records", "ech", "pieces", "sni"]
 }

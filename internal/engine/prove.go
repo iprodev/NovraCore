@@ -6,10 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
@@ -56,6 +59,10 @@ var (
 // for one, what is asked to see that it does waits behind that, and says
 // nothing of the way.
 const provesTaken = 32 << 10
+
+// dnsAlone is how long a way over DNS is tried before those that are for the end of
+// the round (round.late).
+const dnsAlone = 10 * time.Second
 
 // errChoked is a way that came up, and through which nothing more came after
 // the first bytes.
@@ -289,13 +296,37 @@ type round struct {
 	over     bool
 	answered []wayAnswered
 	silent   []silentWay
-	tries    map[int]attempt // of those that connected
-	// suspects: a way through a CDN may have been stopped for the name it
-	// showed; plain, the steps of the tries of such ways that are under way,
-	// and decoys, when those behind a decoy began, by their chain (hellos.go).
+	tries    map[int]attempt   // of those that connected
+	begun    map[int]time.Time // the chains tried, and since when
+	// Of the ways through a CDN (hellos.go): suspects, that one may have been
+	// stopped for the name it showed; hidden, that one whose own name was not to be
+	// seen came up and was stopped after its first packets all the same; cdn, the
+	// tries under way, by their chain; and gone, those that came to nothing as they
+	// began.
 	suspects bool
-	plain    map[int]*phase.Phases
-	decoys   map[int]time.Time
+	hidden   bool
+	cdn      map[int]cdnTry
+	gone     []cdnTry
+}
+
+// cdnTry is a try of a way through a CDN: of what server's, over which kind of
+// session, in what form, and, while it is under way, when it began, what steps it
+// got through, whether its own name is to be seen, and whether it came up and it is
+// yet to be told if it carries.
+type cdnTry struct {
+	peer, kind, form string
+	began            time.Time
+	steps            *phase.Phases
+	shows, untold    bool
+}
+
+func cdnTryOf(c config.Chain) cdnTry {
+	return cdnTry{peer: c.Peer(), kind: c.Session.Type, form: formOf(c)}
+}
+
+// beside reports whether t is the same try as o but for the kind of session.
+func (t cdnTry) beside(o cdnTry) bool {
+	return t.peer == o.peer && t.form == o.form && t.kind != o.kind
 }
 
 type wayAnswered struct {
@@ -318,6 +349,16 @@ func (r *round) answers(index int) {
 	r.answered = append(r.answered, wayAnswered{index, time.Now()})
 }
 
+// came notes that chain index came up, by the first name it showed.
+func (r *round) came(index int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t, ok := r.cdn[index]; ok {
+		t.untold = true
+		r.cdn[index] = t
+	}
+}
+
 // connected notes how chain index connected.
 func (r *round) connected(index int, a attempt) {
 	r.mu.Lock()
@@ -336,63 +377,116 @@ func (r *round) didConnect(index int) bool {
 	return ok
 }
 
-// suspect notes that a way may have been stopped for the name it showed.
-func (r *round) suspect() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.suspects = true
-}
-
-// suspected reports whether one may have been, or stands still as if it were.
+// suspected reports whether a way may have been stopped for the name it showed,
+// or stands still as if it were.
 func (r *round) suspected() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, steps := range r.plain {
-		if standsStill(steps) {
+	for _, t := range r.cdn {
+		if t.shows && standsStill(t.steps) {
 			return true
 		}
 	}
 	return r.suspects
 }
 
-// showing notes that a try of chain index, through a CDN with its own name to
-// be seen, begins, and gets through steps; and what it returns, that it ended.
-func (r *round) showing(index int, steps *phase.Phases) (ended func()) {
+// begins notes that a try of chain index, c, does, and gets through steps; and
+// what it returns, that it ended.
+func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.plain == nil {
-		r.plain = map[int]*phase.Phases{}
+	if r.begun == nil {
+		r.begun, r.cdn = map[int]time.Time{}, map[int]cdnTry{}
 	}
-	r.plain[index] = steps
+	r.begun[index] = time.Now()
+	if !throughCDN(c) {
+		return func() {}
+	}
+	t := cdnTryOf(c)
+	t.began, t.steps, t.shows = time.Now(), steps, showsItself(c)
+	r.cdn[index] = t
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		delete(r.plain, index)
+		delete(r.cdn, index)
 	}
 }
 
-// behindDecoy notes that a try of chain index, behind a decoy, begins; and what
-// it returns, that it ended.
-func (r *round) behindDecoy(index int) (ended func()) {
+// didBegin reports whether chain index was tried, for d or longer.
+func (r *round) didBegin(index int, d time.Duration) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.decoys == nil {
-		r.decoys = map[int]time.Time{}
+	since, ok := r.begun[index]
+	return ok && time.Since(since) >= d
+}
+
+// stopped notes that a way of c, through a CDN, may have been stopped by the
+// network as it began.
+func (r *round) stopped(c config.Chain) {
+	if !throughCDN(c) {
+		return
 	}
-	r.decoys[index] = time.Now()
-	return func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		delete(r.decoys, index)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.suspects = r.suspects || showsItself(c)
+	r.gone = append(r.gone, cdnTryOf(c))
+}
+
+// silentAfter notes that chain index, c, came up, and that nothing more comes on it
+// after its first packets; told, that this is certain, and not suspected alone.
+func (r *round) silentAfter(index int, c config.Chain, told bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if form := formOf(c); throughCDN(c) && (form == config.FormDecoy || form == config.FormOOB) {
+		r.hidden = true
+	}
+	if t, ok := r.cdn[index]; ok && told {
+		t.untold = false
+		r.cdn[index] = t
 	}
 }
 
-// decoyWithin reports whether one began within d and is under way.
+// late reports whether c, a way through a CDN, is for the end of the round: in two
+// pieces, where another whose own name was hidden, behind another or by an urgent
+// byte, was stopped once it was up. It is not for their names that ways are stopped
+// here then, and one more way of hiding it would only keep the others waiting.
+func (r *round) late(c config.Chain) bool {
+	if !throughCDN(c) || !hellos.InTwo(formOf(c)) {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hidden
+}
+
+// stoppedBeside reports whether the form of c, a way through a CDN, came to
+// nothing in the round over another kind of session with the server, or stands
+// still there as if it had: what stops the one mostly stops the other.
+func (r *round) stoppedBeside(c config.Chain) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.gone) == 0 && len(r.cdn) == 0 {
+		return false
+	}
+	t := cdnTryOf(c)
+	if slices.ContainsFunc(r.gone, t.beside) {
+		return true
+	}
+	for _, o := range r.cdn {
+		if t.beside(o) && standsStill(o.steps) {
+			return true
+		}
+	}
+	return false
+}
+
+// decoyWithin reports whether a try behind a decoy is under way that began within d,
+// or is up by its first name and yet to be told if it carries.
 func (r *round) decoyWithin(d time.Duration) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, at := range r.decoys {
-		if time.Since(at) < d {
+	for _, t := range r.cdn {
+		if t.form == config.FormDecoy && (t.untold || time.Since(t.began) < d) {
 			return true
 		}
 	}
