@@ -234,8 +234,9 @@ func TestLiveLink(t *testing.T) {
 		with := map[string]map[string]any{}
 		switch c.Session.Form() {
 		case config.FormWhole:
-			with[config.FormDecoy] = map[string]any{"hello": map[string]any{"as": config.FormDecoy}}
-			with[config.FormOOB] = map[string]any{"hello": map[string]any{"as": config.FormOOB}}
+			for _, form := range []string{config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords} {
+				with[form] = map[string]any{"hello": map[string]any{"as": form}}
+			}
 		case config.FormH3:
 			with[config.FormH3STUN] = map[string]any{"first": config.FormSTUN}
 		}
@@ -394,7 +395,7 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 	ts.ech.note(host, list, nil)
 	_, by := waysOf(t, ts)
 	dest, body := payloadServer(t, 1<<20)
-	for _, way := range []string{"cdn:whole", "cdn:ech", "cdn:oob", "cdn:decoy"} {
+	for _, way := range []string{"cdn:whole", "cdn:ech", "cdn:oob", "cdn:decoy", "cdn:split", "cdn:disorder", "cdn:records"} {
 		t.Run(way, func(t *testing.T) {
 			c, ok := by[way]
 			if !ok {

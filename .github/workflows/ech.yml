@@ -11,8 +11,8 @@ name: ech
 #              Its ways through Cloudflare carry 5 MB down and 1 MB up, in every
 #              form there is.
 # Then a server on this runner is reached through a quick tunnel, over its
-# way through a CDN: as it is, encrypted, with an urgent byte in the name, and
-# behind another name.
+# way through a CDN: as it is, encrypted, with an urgent byte in the name, behind
+# another name, and in two pieces.
 # And where WARP is looked for is held against WARP itself: its endpoints are asked
 # for their key, with no device.
 on:
