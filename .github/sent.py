@@ -48,6 +48,15 @@ def ip(link, p):
         return ip(dlt, p[n:])
     return None
 
+plain = ip
+def ip(link, p):
+    q = plain(link, p)
+    good = lambda q: q and len(q) > 40 and ((q[0] == 0x45 and q[9] == 6) or (q[0] >> 4 == 6 and q[6] == 6)) and 443 in struct.unpack(">HH", q[20:24] if q[0] >> 4 == 4 else q[40:44])
+    if good(q): return q
+    for off in range(0, min(len(p) - 40, 220)): # wherever it is
+        if p[off] == 0x45 and good(p[off:]): return p[off:]
+    return q
+
 ports = {}
 for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
     m = re.search(r"port (\d+), host (\d+), (\w+)", line)
@@ -87,7 +96,10 @@ for when, link, p, orig in packets:
         f["out"].append((ms, f"{ms:7.1f} ms  sent, TTL {ttl:3d}, bytes {(seq - f['syn'] - 1) & 0xffffffff} to {(seq - f['syn'] - 1 + n) & 0xffffffff}"))
     elif not up:
         f["out"].append((ms, f"{ms:7.1f} ms      came: has {(ack - f['syn'] - 1) & 0xffffffff}, {n} bytes" + (", RST" if flags & 4 else "")))
-print("link types", links)
+print("link types", links, "flows", len(flows), "begun", sum(1 for f in flows.values() if f["syn"] is not None))
+for when, link, p, orig in packets[:4]: # what is ahead of a packet, no address in it
+    q = ip(link, p) or b""
+    print("  a packet of", len(p), "of", orig, "begins", p[:0].hex(), "with", len(p) - len(q), "ahead; protocol", q[9] if len(q) > 9 else None)
 for port, what in ports.items():
     if "whole" in what: continue
     print("--", what)

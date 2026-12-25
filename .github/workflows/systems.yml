@@ -37,7 +37,7 @@ jobs:
         run: |
           case "$RUNNER_OS" in
           Windows) pktmon start --capture --comp nics --pkt-size 200 --file-name cap.etl ;;
-          *) sudo tcpdump -i any -s 200 -U -w cap.pcap 'tcp port 443' > tcpdump.log 2>&1 &
+          *) sudo tcpdump -i "$( [ "$RUNNER_OS" = macOS ] && route -n get default | awk '/interface:/{print $2}' || echo any )" -s 300 -U -w cap.pcap 'tcp port 443' > tcpdump.log 2>&1 &
              sleep 2 ;;
           esac
       - name: the forms
@@ -49,6 +49,6 @@ jobs:
         run: |
           case "$RUNNER_OS" in
           Windows) pktmon stop > /dev/null; pktmon etl2pcap cap.etl --out cap.pcap > /dev/null ;;
-          *) sleep 1; sudo pkill tcpdump; sleep 1 ;;
+          *) sleep 1; sudo pkill tcpdump; sleep 1; sudo chmod a+r cap.pcap; grep -v "^$" tcpdump.log ;;
           esac
           python .github/sent.py cap.pcap forms.log || python3 .github/sent.py cap.pcap forms.log
