@@ -42,7 +42,7 @@ def ip(link, p):
     if link == 276: return p[20:]
     if link in (0, 108): return p[4:]
     if link in (12, 101): return p
-    if link == 149: # DLT_USER2 / PKTAP of macOS
+    if link in (149, 258): # PKTAP, as macOS has it
         n = struct.unpack("<I", p[:4])[0]
         dlt = struct.unpack("<I", p[8:12])[0]
         return ip(dlt, p[n:])
@@ -52,10 +52,11 @@ ports = {}
 for line in open(sys.argv[2], encoding="utf-8", errors="replace"):
     m = re.search(r"port (\d+), host (\d+), (\w+)", line)
     if m: ports[int(m[1])] = f"host {m[2]}, {m[3]}"
-flows, seen = {}, set()
+flows, seen, links = {}, set(), {}
 packets = pcap(open(sys.argv[1], "rb").read())
 print(len(packets), "packets,", len(ports), "connections")
 for when, link, p, orig in packets:
+    links[link] = links.get(link, 0) + 1
     q = ip(link, p)
     if not q: continue
     long = orig - (len(p) - len(q)) # what the card is to cut has no length of its own
@@ -86,8 +87,18 @@ for when, link, p, orig in packets:
         f["out"].append((ms, f"{ms:7.1f} ms  sent, TTL {ttl:3d}, bytes {(seq - f['syn'] - 1) & 0xffffffff} to {(seq - f['syn'] - 1 + n) & 0xffffffff}"))
     elif not up:
         f["out"].append((ms, f"{ms:7.1f} ms      came: has {(ack - f['syn'] - 1) & 0xffffffff}, {n} bytes" + (", RST" if flags & 4 else "")))
+print("link types", links)
 for port, what in ports.items():
     if "whole" in what: continue
     print("--", what)
     out = [l for _, l in sorted(flows.get(port, {"out": []})["out"])]
     for l in out[:9]: print("  ", l)
+    if "disorder" in what:
+        # The place it was cut at, and whether any packet has both sides of it.
+        m = [re.search(r"TTL +(\d+), bytes (\d+) to (\d+)", l) for l in out]
+        m = [(int(x[1]), int(x[2]), int(x[3])) for x in m if x]
+        low = [x for x in m if x[0] == 1]
+        if low:
+            cut = max(x[2] for x in low)
+            over = [x for x in m if x[1] < cut - 4 and x[2] > cut + 4]
+            print("   cut at", cut, "; sent with both sides of the cut in one packet:", over[:3] or "none")

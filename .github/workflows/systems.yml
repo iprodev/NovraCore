@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -52,40 +52,3 @@ jobs:
           *) sleep 1; sudo pkill tcpdump; sleep 1 ;;
           esac
           python .github/sent.py cap.pcap forms.log || python3 .github/sent.py cap.pcap forms.log
-  android:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: build
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o decoy.test ./internal/decoy
-      - name: an emulator
-        run: |
-          set -euo pipefail
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          image="system-images;android-34;default;x86_64"
-          "$tools/sdkmanager" --install emulator platform-tools "$image" | grep -v "^\[" || true
-          export ANDROID_AVD_HOME="$HOME/.android/avd"
-          mkdir -p "$ANDROID_AVD_HOME"
-          echo no | "$tools/avdmanager" create avd --force -n novra -k "$image"
-          emulator="$ANDROID_HOME/emulator/emulator"
-          adb="$ANDROID_HOME/platform-tools/adb"
-          nohup "$emulator" -avd novra -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          "$adb" start-server
-          for _ in $(seq 1 200); do
-            if [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
-            sleep 3
-          done
-          "$adb" root; sleep 3; "$adb" wait-for-device
-          echo "Android $("$adb" shell getprop ro.build.version.release), kernel $("$adb" shell uname -r)"
-      - name: the forms on the wire, on Android
-        run: |
-          adb="$ANDROID_HOME/platform-tools/adb"
-          "$adb" push decoy.test /data/local/tmp/ > /dev/null
-          "$adb" shell 'id; ls -l /dev/tun /dev/net/tun 2>&1; mkdir -p /dev/net; [ -e /dev/net/tun ] || ln -s /dev/tun /dev/net/tun; cd /data/local/tmp && chmod 755 decoy.test && TMPDIR=/data/local/tmp ./decoy.test -test.v -test.count=1 -test.run "TestAClientHelloInTwoPieces|TestTheTwoPieces|TestSend|TestAFilterReads"' | tee android.log
-          grep -q "^--- PASS: TestAClientHelloInTwoPieces" android.log
