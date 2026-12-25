@@ -69,6 +69,7 @@ type options struct {
 	serverDir                       string
 	kept, keptServer                string
 	over3                           bool
+	h3First                         string
 	upload, download                float64
 	streams                         int
 	uploadAt                        time.Duration
@@ -91,6 +92,7 @@ func main() {
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
 	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three; or every, one of each kind in all its forms, or every-cdn-first; or real, in the order the project's own servers have them; or real-tls and tls-real, with a way over TLS after them or before, and real-web and web-real, with one over XHTTP straight to the server")
+	flag.StringVar(&o.h3First, "h3-first", "", "what goes first over HTTP/3, as the server's file has it: of stun, dns, whole, with commas; as it has it, if not given")
 	flag.BoolVar(&o.over3, "over3", false, "with -way xhttp: over HTTP/3 alone")
 	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
 	flag.Float64Var(&o.upload, "upload", 0, "so many MB are uploaded over one connection, beside the messages and in place of the page; the run ends some seconds after")
@@ -128,7 +130,7 @@ func main() {
 	flag.Float64Var(&o.up, "up", 3, "Mbit/s from it")
 	flag.Float64Var(&o.loss, "loss", 0.2, "per cent of the packets lost, each way")
 	flag.DurationVar(&o.lasts, "for", 100*time.Second, "how long the user is there")
-	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, time, name, cut, bytes, or nothing")
+	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, dns, time, name, cut, bytes, or nothing")
 	flag.DurationVar(&o.rule.cutAt, "cut-at", 0, "with -rule cut: when, after the user is there, every connection there is is stopped for good")
 	flag.DurationVar(&o.rule.cutEvery, "cut-every", 0, "with -rule cut: and again after so long, each time")
 	flag.DurationVar(&o.rule.cutDark, "cut-dark", 0, "with -rule cut: for how long nothing gets through at all then")
@@ -253,7 +255,7 @@ func run(o *options) error {
 	if oneOfEach(o.way) {
 		requests = true
 	} else if len(ways) > 0 {
-		requests = slices.Contains(ways, "xhttp") || slices.Contains(ways, "h3-stun")
+		requests = slices.Contains(ways, "xhttp") || slices.ContainsFunc(ways, func(k string) bool { return strings.HasPrefix(k, "h3") })
 		if requests && slices.Contains(ways, "cdn") {
 			return errors.New("the lab's CDN passes on a WebSocket or requests, not both")
 		}
@@ -508,16 +510,26 @@ func startServer(o *options, sv *space) (string, error) {
 	if kinds := splitKinds(o.kinds); len(kinds) > 0 {
 		ways = nil
 		for _, k := range kinds {
-			if k == "xhttp" && slices.Contains(kinds, "h3-stun") {
-				continue // the same way in serves both
-			}
 			in := inboundOf(k)
+			if i := slices.IndexFunc(ways, func(w any) bool { return w.(map[string]any)["listen"] == in["listen"] && in["type"] == "xhttp" }); i >= 0 {
+				if in["http3"] == true { // the same way in serves both
+					ways[i].(map[string]any)["http3"] = true
+				}
+				continue
+			}
 			if in["forms"] != nil && o.forms != "" {
 				if delete(in, "forms"); o.forms != "all" {
 					in["forms"] = split(o.forms)
 				}
 			}
 			ways = append(ways, in)
+		}
+	}
+	if o.h3First != "" {
+		for _, w := range ways {
+			if in := w.(map[string]any); in["http3"] == true {
+				in["http3_first"] = split(o.h3First)
+			}
 		}
 	}
 	if o.direct != "" {

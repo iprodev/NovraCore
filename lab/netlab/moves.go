@@ -25,7 +25,7 @@ import (
 )
 
 // kindsKnown are the kinds of way -kinds takes.
-var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "quic", "webrtc", "reality", "scrambled", "ssh", "tls", "web", "dns", "true-dns"}
+var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "h3-dns", "h3", "quic", "webrtc", "reality", "scrambled", "ssh", "tls", "web", "web-h3-stun", "web-h3-dns", "web-h3", "dns", "true-dns"}
 
 func oneOfEach(way string) bool {
 	return way == "every" || way == "every-cdn-first" || way == "twenty" || slices.Contains([]string{"real", "real-dns", "real-true-dns", "real-tls", "tls-real", "real-web", "web-real"}, way)
@@ -86,8 +86,8 @@ func inboundOf(kind string) map[string]any {
 	switch kind {
 	case "cdn":
 		return map[string]any{"type": "cdn", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "forms": []string{"whole"}}
-	case "xhttp", "h3-stun":
-		return map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": kind == "h3-stun", "forms": []string{"whole"}}
+	case "xhttp", "h3-stun", "h3-dns", "h3":
+		return map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": kind != "xhttp", "forms": []string{"whole"}}
 	case "quic":
 		return map[string]any{"type": "quic", "listen": ":443", "address": serverAddr, "name": "lab.test"}
 	case "webrtc":
@@ -104,8 +104,8 @@ func inboundOf(kind string) map[string]any {
 		return map[string]any{"type": "dns", "listen": serverAddr + ":53", "zone": strings.TrimSuffix(labZone, ".")}
 	case "tls":
 		return map[string]any{"type": "tls", "listen": serverAddr + ":443", "address": serverAddr, "name": "lab.test", "forms": []string{"whole"}}
-	case "web":
-		return map[string]any{"type": "xhttp", "listen": webAddr + ":443", "address": webAddr, "name": "web.lab.test", "path": "/a-third-path-of-the-labs", "forms": []string{"whole"}}
+	case "web", "web-h3-stun", "web-h3-dns", "web-h3":
+		return map[string]any{"type": "xhttp", "listen": webAddr + ":443", "address": webAddr, "name": "web.lab.test", "path": "/a-third-path-of-the-labs", "http3": kind != "web", "forms": []string{"whole"}}
 	}
 	fatal(fmt.Errorf("no kind of way %q", kind))
 	return nil
@@ -114,12 +114,14 @@ func inboundOf(kind string) map[string]any {
 // isOf reports whether a link's session, by its options, is of a kind.
 func isOf(kind string, s map[string]any) bool {
 	switch kind {
-	case "h3-stun":
-		return s["type"] == "xhttp" && s["http3"] == true && s["first"] == "stun"
 	case "xhttp":
 		return s["type"] == "xhttp" && s["http3"] != true && s["host"] != nil
 	case "web":
-		return s["type"] == "xhttp" && s["host"] == nil
+		return s["type"] == "xhttp" && s["http3"] != true && s["host"] == nil
+	case "h3", "h3-stun", "h3-dns", "web-h3", "web-h3-stun", "web-h3-dns":
+		over3, straight := strings.CutPrefix(kind, "web-")
+		first, _ := s["first"].(string)
+		return s["type"] == "xhttp" && s["http3"] == true && (s["host"] == nil) == straight && strings.TrimPrefix(strings.TrimPrefix(over3, "h3"), "-") == first
 	case "quic", "scrambled":
 		return s["type"] == kind && s["first"] == nil
 	case "dns", "true-dns":

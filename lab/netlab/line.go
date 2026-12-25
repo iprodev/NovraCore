@@ -169,7 +169,8 @@ func (l *line) read(from *os.File, up bool) {
 type rule struct {
 	// kind: "" for all; "count", so many packets of each connection, both
 	// ways together; "stun", the same, but for a flow over UDP that begins as
-	// a call does, which is let through whole; "time", for so long.
+	// a call does, which is let through whole; "dns", that but for one that
+	// begins with a DNS query; "time", for so long.
 	kind   string
 	lo, hi int
 	// from and to bound how long, for "time".
@@ -286,6 +287,9 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		k = flowKey{proto, dst, src}
 	}
 	call := proto == 17 && up && isCall(b[h+8:], r.plain)
+	if r.kind == "dns" {
+		call = proto == 17 && up && isQuery(b[h+8:])
+	}
 	toCDN := k.server.Addr().String() == cdnAddr
 	if len(r.dark) > 0 && !open {
 		what := "server"
@@ -378,7 +382,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		stop = proto == 6 && k.server.Port() == 443 && !f.white && f.up+f.down >= f.most
 	case r.kind == "count":
 		stop = f.up+f.down >= f.most && (r.of == "" || proto == 6 && (r.of == "tcp" || (r.of == "cdn-tcp") == toCDN))
-	case r.kind == "stun":
+	case r.kind == "stun", r.kind == "dns":
 		stop = proto == 17 && !f.white && f.up+f.down >= f.most
 	case r.kind == "time":
 		stop = now.Sub(f.began) >= f.till
@@ -412,6 +416,21 @@ func (r *rule) cutNow(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cut = now
+}
+
+// isQuery reports whether a datagram is a DNS query, of one question.
+func isQuery(p []byte) bool {
+	if len(p) < 17 || len(p) > 512 || p[2]&0xf8 != 0 || binary.BigEndian.Uint16(p[4:]) != 1 || binary.BigEndian.Uint16(p[6:]) != 0 || binary.BigEndian.Uint16(p[8:]) != 0 {
+		return false
+	}
+	i := 12
+	for i < len(p) && p[i] != 0 {
+		if p[i] > 63 {
+			return false
+		}
+		i += 1 + int(p[i])
+	}
+	return i+5 <= len(p) && binary.BigEndian.Uint16(p[i+3:]) == 1
 }
 
 // isCall reports whether a datagram is how a call begins: a STUN binding
