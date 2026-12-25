@@ -40,7 +40,11 @@ const (
 	clientAddr = "192.0.2.2"
 	serverAddr = "203.0.113.1"
 	siteAddr   = "203.0.113.2"
+	// webAddr is another of the server's own, for a second way over TLS at port 443.
+	webAddr = "203.0.113.9"
 )
+
+var serverIP, webIP = net.ParseIP(serverAddr).To4(), net.ParseIP(webAddr).To4()
 
 // probed are what the client asks through a way to know that it carries.
 var probed = []string{"1.1.1.1", "8.8.8.8"}
@@ -59,7 +63,7 @@ type options struct {
 	ran                             *exec.Cmd // the server
 	verbose                         bool
 	name, results                   string
-	hops, filterAt                  int
+	hops, serverHops, filterAt      int
 	says                            bool
 	forms, given, settings          string
 	serverDir                       string
@@ -78,11 +82,11 @@ type options struct {
 
 func main() {
 	var o options
-	var count, till, names, resets, dark string
+	var count, till, names, resets, dark, bytesTo string
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
-	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three; or every, one of each kind in all its forms, or every-cdn-first")
+	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three; or every, one of each kind in all its forms, or every-cdn-first; or real, in the order the project's own servers have them; or real-tls and tls-real, with a way over TLS after them or before, and real-web and web-real, with one over XHTTP straight to the server")
 	flag.BoolVar(&o.over3, "over3", false, "with -way xhttp: over HTTP/3 alone")
 	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
 	flag.Float64Var(&o.upload, "upload", 0, "so many MB are uploaded over one connection, beside the messages and in place of the page; the run ends some seconds after")
@@ -91,6 +95,7 @@ func main() {
 	flag.DurationVar(&o.uploadAt, "upload-at", 3*time.Second, "when they begin")
 	flag.DurationVar(&backlog, "backlog", backlog, "how much the line holds back before it drops")
 	flag.IntVar(&o.hops, "hops", 12, "how many routers there are on the way")
+	flag.IntVar(&o.serverHops, "server-hops", 0, "how many to the server itself, where that is another place than the CDN's")
 	flag.IntVar(&o.filterAt, "filter-at", 4, "at which the filter is")
 	flag.BoolVar(&o.says, "says", true, "a router tells of a packet that ended there")
 	flag.StringVar(&names, "names", "chatgpt.com", "the names, with commas, that the filter lets through whole, with -rule name")
@@ -98,7 +103,7 @@ func main() {
 	flag.StringVar(&o.rule.reads, "reads", "", "how much it puts together to read a name: all if not given; first, record or packet (names.go)")
 	flag.StringVar(&o.rule.answers, "answers", "reset", "what a client that is cut gets: reset, or page, ahead of that")
 	flag.StringVar(&o.serverDir, "server-dir", "", "the server's own directory, kept between runs; one of the run's own if not given")
-	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its way through the CDN in, with commas")
+	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its way through the CDN in, with commas; with -kinds, of all that are over TLS, or all for those that it gives by itself")
 	flag.StringVar(&o.given, "given", "", "what the server gives for how it begins, as JSON")
 	flag.StringVar(&o.settings, "settings", "", "the client's settings, as JSON")
 	flag.StringVar(&o.kept, "keep", "", "a `file` to keep the client's log in")
@@ -117,8 +122,10 @@ func main() {
 	flag.DurationVar(&o.rule.cutAt, "cut-at", 0, "with -rule cut: when, after the user is there, every connection there is is stopped for good")
 	flag.DurationVar(&o.rule.cutEvery, "cut-every", 0, "with -rule cut: and again after so long, each time")
 	flag.DurationVar(&o.rule.cutDark, "cut-dark", 0, "with -rule cut: for how long nothing gets through at all then")
-	flag.IntVar(&o.rule.brings, "bytes", 75_000, "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped")
-	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server")
+	flag.StringVar(&bytesTo, "bytes", "75000", "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped; or from-to")
+	flag.BoolVar(&o.rule.both, "both", false, "with -rule bytes: what it takes to the CDN counts too")
+	flag.StringVar(&o.rule.of, "of", "", "with -rule count: what is counted: everything if not given, or tcp, or cdn-tcp, TCP to the CDN, or server-tcp, to the server itself")
+	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server; udp, all of it but DNS")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
 	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected; with -idle, what each end takes, and how often it wakes")
 	flag.IntVar(&o.subs, "subs", 0, "in place of connecting, a subscription's page behind the CDN is fetched so often, each time by a client that knows nothing yet")
@@ -144,7 +151,12 @@ func main() {
 		}
 		o.rule.hi = o.rule.lo
 	}
-	o.rule.allowed, o.rule.resets, o.rule.own, o.rule.dark = split(names), split(resets), cdnName, split(dark)
+	if _, err := fmt.Sscanf(bytesTo, "%d-%d", &o.rule.brings, &o.rule.bringsTo); err != nil {
+		if _, err := fmt.Sscanf(bytesTo, "%d", &o.rule.brings); err != nil {
+			fatal(err)
+		}
+	}
+	o.rule.allowed, o.rule.resets, o.rule.own, o.rule.dark = split(names), split(resets), map[string]string{cdnAddr: cdnName, serverAddr: "lab.test", webAddr: "web.lab.test"}, split(dark)
 	if o.rule.kind == "time" {
 		o.rule.from, o.rule.to = span(till, "-")
 	}
@@ -193,13 +205,13 @@ func run(o *options) error {
 	if err != nil {
 		return fmt.Errorf("the client's network: %w", err)
 	}
-	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32")
+	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32")
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
 	}
 	o.rule.flows = map[flowKey]*flowSeen{}
 	mbit := func(v float64) float64 { return v * 1e6 / 8 }
-	l := &line{rule: &o.rule, began: time.Now(), hops: o.hops, filterAt: o.filterAt, says: o.says,
+	l := &line{rule: &o.rule, began: time.Now(), hops: o.hops, serverHops: o.serverHops, filterAt: o.filterAt, says: o.says,
 		up:   pipe{out: sv.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.up), loss: o.loss / 100},
 		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
 	if o.stands != "" {
@@ -222,7 +234,7 @@ func run(o *options) error {
 	var ca string
 	ways := splitKinds(o.kinds)
 	requests := o.way == "xhttp"
-	if o.way == "every" || o.way == "every-cdn-first" {
+	if oneOfEach(o.way) {
 		requests = true
 	} else if len(ways) > 0 {
 		requests = slices.Contains(ways, "xhttp") || slices.Contains(ways, "h3-stun")
@@ -436,8 +448,8 @@ func startServer(o *options, sv *space) (string, error) {
 		in["forms"] = []string{o.first}
 	}
 	ways := []any{in}
-	if o.way == "every" || o.way == "every-cdn-first" {
-		ways = everyWay(o.way != "every")
+	if oneOfEach(o.way) {
+		ways = everyWay(o.way)
 	}
 	if o.kinds == "" && o.way == "xhttp" {
 		x := map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": o.over3}
@@ -452,7 +464,13 @@ func startServer(o *options, sv *space) (string, error) {
 			if k == "xhttp" && slices.Contains(kinds, "h3-stun") {
 				continue // the same way in serves both
 			}
-			ways = append(ways, inboundOf(k))
+			in := inboundOf(k)
+			if in["forms"] != nil && o.forms != "" {
+				if delete(in, "forms"); o.forms != "all" {
+					in["forms"] = split(o.forms)
+				}
+			}
+			ways = append(ways, in)
 		}
 	}
 	if o.kinds == "" && (o.way == "cdn" || o.way == "both") {

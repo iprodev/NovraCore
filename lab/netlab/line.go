@@ -29,9 +29,11 @@ type line struct {
 	// hops is how many routers there are to the server's end, the filter at the
 	// filterAt'th; each takes one off what a packet of the client's may go
 	// through, and, says, tells of one that ended there.
-	hops, filterAt int
-	says           bool
-	taken          *capture // what comes to the filter, if it is kept
+	// serverHops is how many there are to the server itself, where that is another
+	// place than the CDN's.
+	hops, serverHops, filterAt int
+	says                       bool
+	taken                      *capture // what comes to the filter, if it is kept
 }
 
 // capture is a file of packets, as tcpdump writes and reads them.
@@ -128,7 +130,11 @@ func (l *line) read(from *os.File, up bool) {
 		if l.standsEvery > 0 && now.Sub(l.began)%l.standsEvery > l.standsEvery-l.standsFor {
 			continue
 		}
-		far := n >= 20 && b[0]>>4 == 4 && up && l.hops > 0 && int(b[8]) <= l.hops
+		hops := l.hops
+		if l.serverHops > 0 && n >= 20 && (string(b[16:20]) == string(serverIP) || string(b[16:20]) == string(webIP)) {
+			hops = l.serverHops
+		}
+		far := n >= 20 && b[0]>>4 == 4 && up && hops > 0 && int(b[8]) <= hops
 		if !far || int(b[8]) > l.filterAt {
 			l.taken.take(b[:n], now)
 			back, on, passes := l.rule.passes(b[:n], up, now, l.open.Load())
@@ -170,10 +176,16 @@ type rule struct {
 	cut             time.Time
 	// cutDark is for how long after a cut nothing gets through.
 	cutDark time.Duration
-	// brings is how many bytes, for "bytes", a connection over TCP to the CDN
-	// brings before it is stopped.
-	brings int
-	// dark is what is never answered: "cdn-tcp", "cdn-udp", "server".
+	// brings to bringsTo is how many bytes, for "bytes", a connection over TCP to
+	// the CDN brings before it is stopped.
+	// both: what it takes counts too.
+	brings, bringsTo int
+	both             bool
+	// of is what "count" is for: everything, or "tcp", or TCP to the CDN, "cdn-tcp", or
+	// to the server itself, "server-tcp".
+	of string
+	// dark is what is never answered: "cdn-tcp", "cdn-udp", "server", or "udp", all
+	// of it but DNS.
 	dark []string
 	// forget is after how long without a packet of the client's (or, any, of
 	// either) a connection is one not seen before.
@@ -187,9 +199,9 @@ type rule struct {
 	// Of a connection over TCP to port 443: allowed are the names it may show,
 	// for kind "name", which has the others carry so many packets and no more;
 	// resets those that have it cut, whatever the kind; and own the one that is
-	// to come to the CDN, alone.
+	// to come to the CDN, or to the server itself, alone.
 	allowed, resets []string
-	own             string
+	own             map[string]string // by the address
 	// reads is how much the filter puts together to read a name (names.go), and
 	// answers what the client gets where one is cut: "reset", or "page", a page of
 	// the filter's own ahead of that.
@@ -212,8 +224,8 @@ type flowSeen struct {
 	flowKey
 	began, last, stoppedAt time.Time
 	up, down               int
-	downBytes              int
-	most                   int
+	upBytes, downBytes     int
+	most, brings           int
 	till                   time.Duration
 	white, cut             bool
 	hello                  stream
@@ -228,7 +240,7 @@ func (r *rule) arrives(b []byte) {
 	}
 	h := int(b[0]&15) * 4
 	s, ok := segmentOf(b, h)
-	if !ok || r.own == "" || binary.BigEndian.Uint16(b[h+2:]) != 443 {
+	if !ok || len(r.own) == 0 || binary.BigEndian.Uint16(b[h+2:]) != 443 {
 		return
 	}
 	k := flowKey{6, netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[12:16])), binary.BigEndian.Uint16(b[h:])), netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[16:20])), 443)}
@@ -246,7 +258,7 @@ func (r *rule) arrives(b []byte) {
 			delete(r.came, k)
 			return
 		}
-		if c.add(s.seq, s.payload, false); c.done && c.name != r.own {
+		if c.add(s.seq, s.payload, false); c.done && c.name != r.own[k.server.Addr().String()] {
 			r.seen.arrived++
 		}
 	}
@@ -279,7 +291,10 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		case toCDN:
 			what = "cdn-udp"
 		}
-		if (toCDN || k.server.Addr().String() == serverAddr) && slices.Contains(r.dark, what) {
+		if to := k.server.Addr().String(); (toCDN || to == serverAddr || to == webAddr) && slices.Contains(r.dark, what) {
+			return nil, nil, false
+		}
+		if proto == 17 && k.server.Port() != 53 && slices.Contains(r.dark, "udp") {
 			return nil, nil, false
 		}
 	}
@@ -303,6 +318,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		if r.hi > r.lo {
 			f.most += rand.IntN(r.hi - r.lo + 1)
 		}
+		f.brings = r.brings + rand.IntN(max(r.bringsTo-r.brings, 0)+1)
 		if r.to > 0 {
 			f.till = r.from + time.Duration(rand.Int64N(int64(r.to-r.from)+1))
 		}
@@ -357,7 +373,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	case r.kind == "name":
 		stop = proto == 6 && k.server.Port() == 443 && !f.white && f.up+f.down >= f.most
 	case r.kind == "count":
-		stop = f.up+f.down >= f.most
+		stop = f.up+f.down >= f.most && (r.of == "" || proto == 6 && (r.of == "tcp" || (r.of == "cdn-tcp") == toCDN))
 	case r.kind == "stun":
 		stop = proto == 17 && !f.white && f.up+f.down >= f.most
 	case r.kind == "time":
@@ -365,7 +381,11 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	case r.kind == "cut":
 		stop = !r.cut.IsZero() && f.began.Before(r.cut)
 	case r.kind == "bytes":
-		stop = proto == 6 && toCDN && f.downBytes >= r.brings
+		n := f.downBytes
+		if r.both {
+			n += f.upBytes
+		}
+		stop = proto == 6 && toCDN && n >= f.brings
 	}
 	if stop {
 		if f.stoppedAt.IsZero() {
@@ -375,6 +395,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	}
 	if up {
 		f.up++
+		f.upBytes += len(b)
 	} else {
 		f.down++
 		f.downBytes += len(b)

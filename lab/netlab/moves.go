@@ -25,19 +25,45 @@ import (
 )
 
 // kindsKnown are the kinds of way -kinds takes.
-var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "quic", "webrtc", "reality", "scrambled", "ssh", "tls"}
+var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "quic", "webrtc", "reality", "scrambled", "ssh", "tls", "web"}
+
+func oneOfEach(way string) bool {
+	return way == "every" || way == "every-cdn-first" || way == "twenty" || slices.Contains([]string{"real", "real-dns", "real-tls", "tls-real", "real-web", "web-real"}, way)
+}
 
 // everyWay are the server's ways with -way every, or, the CDN's ahead of the
-// others, cdn-first: one of each kind, in the forms that it gives by itself. What
-// goes through the CDN comes to a port of its own for a WebSocket and for requests.
-func everyWay(cdnFirst bool) (out []any) {
+// others, every-cdn-first: one of each kind, in the forms that it gives by itself;
+// or, with real, those of the project's own servers in the order they are there; or,
+// with twenty, TCP's first.
+// What goes through the CDN comes to a port of its own for a WebSocket and for
+// requests.
+func everyWay(way string) (out []any) {
 	kinds := []string{"quic", "reality", "tls", "scrambled", "webrtc", "ssh", "xhttp", "cdn"}
-	if cdnFirst {
+	switch way {
+	case "every-cdn-first":
 		kinds = append(kinds[6:], kinds[:6]...)
+	case "real":
+		kinds = []string{"cdn", "scrambled", "webrtc", "quic", "reality", "xhttp", "ssh"}
+	case "real-dns", "real-tls", "real-web":
+		kinds = []string{"cdn", "scrambled", "webrtc", "quic", "reality", "xhttp", "ssh", strings.TrimPrefix(way, "real-")}
+	case "tls-real", "web-real":
+		kinds = []string{strings.TrimSuffix(way, "-real"), "cdn", "scrambled", "webrtc", "quic", "reality", "xhttp", "ssh"}
+	case "twenty":
+		kinds = []string{"cdn", "reality", "xhttp", "quic", "webrtc", "ssh", "scrambled"}
 	}
 	for _, k := range kinds {
 		in := inboundOf(k)
 		delete(in, "forms")
+		if strings.Contains(way, "real") {
+			switch k {
+			case "scrambled":
+				in["forms"] = []string{"whole", "uneven"}
+			case "quic":
+				in["forms"], in["ports"] = []string{"whole", "stun", "dns"}, "20000-20099"
+			case "reality":
+				in["forms"] = []string{"whole"}
+			}
+		}
 		if k == "xhttp" {
 			in["listen"], in["path"], in["http3"] = serverAddr+requestsPort, requestsPath, true
 		}
@@ -72,8 +98,12 @@ func inboundOf(kind string) map[string]any {
 		return map[string]any{"type": "scrambled", "listen": ":9443", "address": serverAddr, "secret": "a-secret-to-scramble-with"}
 	case "ssh":
 		return map[string]any{"type": "ssh", "listen": ":2222", "address": serverAddr, "user": "ops", "secret": "a-long-enough-secret"}
+	case "dns":
+		return map[string]any{"type": "dns", "listen": serverAddr + ":53", "zone": "t.lab.test", "resolvers": []string{serverAddr}}
 	case "tls":
-		return map[string]any{"type": "tls", "listen": ":7443", "address": serverAddr, "name": "lab.test", "forms": []string{"whole"}}
+		return map[string]any{"type": "tls", "listen": serverAddr + ":443", "address": serverAddr, "name": "lab.test", "forms": []string{"whole"}}
+	case "web":
+		return map[string]any{"type": "xhttp", "listen": webAddr + ":443", "address": webAddr, "name": "web.lab.test", "path": "/a-third-path-of-the-labs", "forms": []string{"whole"}}
 	}
 	fatal(fmt.Errorf("no kind of way %q", kind))
 	return nil
@@ -85,7 +115,9 @@ func isOf(kind string, s map[string]any) bool {
 	case "h3-stun":
 		return s["type"] == "xhttp" && s["http3"] == true && s["first"] == "stun"
 	case "xhttp":
-		return s["type"] == "xhttp" && s["http3"] != true
+		return s["type"] == "xhttp" && s["http3"] != true && s["host"] != nil
+	case "web":
+		return s["type"] == "xhttp" && s["host"] == nil
 	case "quic", "scrambled":
 		return s["type"] == kind && s["first"] == nil
 	}
