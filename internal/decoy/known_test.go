@@ -24,15 +24,23 @@ func TestNamesAreTriedInTurn(t *testing.T) {
 			t.Errorf("%s: %q, want %q", when, got, want)
 		}
 	}
+	// Each at a time of its own: a clock may stand still for some milliseconds,
+	// as Windows' does.
+	told := func(tell func(string), name string) {
+		tell(name)
+		for at := time.Now().Round(0); !time.Now().Round(0).After(at); {
+			time.Sleep(time.Millisecond)
+		}
+	}
 	is("nothing known", names...)
-	k.Failed("a.test")
+	told(k.Failed, "a.test")
 	is("the first failed", "b.test", "c.test", "d.test", "a.test")
-	k.Failed("b.test")
-	k.Worked("d.test")
+	told(k.Failed, "b.test")
+	told(k.Worked, "d.test")
 	is("the last worked", "d.test", "c.test", "a.test", "b.test")
-	k.Failed("d.test")
+	told(k.Failed, "d.test")
 	is("and failed after all", "c.test", "a.test", "b.test", "d.test")
-	k.Worked("a.test")
+	told(k.Worked, "a.test")
 	is("one that had failed works", "a.test", "c.test", "b.test", "d.test")
 	if !slices.Equal(names, []string{"a.test", "b.test", "c.test", "d.test"}) {
 		t.Error("the list itself was put in another order")
