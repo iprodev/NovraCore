@@ -23,6 +23,14 @@ type testServer struct {
 
 func startServer(t *testing.T) *testServer {
 	t.Helper()
+	return startServerWith(t, func(_ context.Context, c net.Conn) {
+		defer c.Close()
+		io.Copy(c, c)
+	})
+}
+
+func startServerWith(t *testing.T, handle func(context.Context, net.Conn)) *testServer {
+	t.Helper()
 	cert, err := NewCertificate(365 * 24 * time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -35,10 +43,7 @@ func startServer(t *testing.T) *testServer {
 	}
 	pc := &capturing{PacketConn: raw}
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := &Server{Credentials: creds, Certificate: cert, Handle: func(_ context.Context, c net.Conn) {
-		defer c.Close()
-		io.Copy(c, c)
-	}}
+	srv := &Server{Credentials: creds, Certificate: cert, Handle: handle}
 	go srv.Serve(ctx, pc)
 	t.Cleanup(func() {
 		cancel()
@@ -75,6 +80,36 @@ func TestAClientReachesTheServer(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatal("what came back is not what went")
+	}
+}
+
+// What is handed on of a peer runs under what the server does, not under the
+// peer: a session that began over one goes on over another way once that peer is
+// gone.
+func TestASessionOutlivesThePeerItBeganWith(t *testing.T) {
+	under := make(chan context.Context, 1)
+	s := startServerWith(t, func(ctx context.Context, c net.Conn) {
+		defer c.Close()
+		under <- ctx
+		io.Copy(c, c)
+	})
+	c, err := dialTest(t, s, s.peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(c, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := <-under
+	c.Close()
+	select {
+	case <-ctx.Done():
+		t.Error("what was handed on ended with its peer")
+	case <-time.After(time.Second):
 	}
 }
 
