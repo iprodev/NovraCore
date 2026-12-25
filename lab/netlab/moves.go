@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -147,7 +148,7 @@ func (u *user) moves(ctx context.Context, done context.CancelFunc, o *options) {
 		m.mu.Unlock()
 		var err error
 		if o.upload > 0 {
-			err = u.up(ctx, m.size)
+			err = u.upOver(ctx, m.size, max(o.streams, 1))
 		} else {
 			err = u.down(ctx, m)
 		}
@@ -157,7 +158,21 @@ func (u *user) moves(ctx context.Context, done context.CancelFunc, o *options) {
 	}()
 }
 
-func (u *user) up(ctx context.Context, size int64) error {
+// upOver sends size bytes over so many connections at once.
+func (u *user) upOver(ctx context.Context, size int64, n int) error {
+	errs := make(chan error, n)
+	for range n {
+		go func() { errs <- u.up(ctx, size/int64(n), size/int64(n)*int64(n)) }()
+	}
+	var err error
+	for range n {
+		err = cmp.Or(err, <-errs)
+	}
+	return err
+}
+
+// up sends size bytes, and waits for all of them to have come.
+func (u *user) up(ctx context.Context, size, whole int64) error {
 	c, err := dial(u.cl, 9, 10*time.Second)
 	if err != nil {
 		return err
@@ -175,7 +190,7 @@ func (u *user) up(ctx context.Context, size int64) error {
 	}
 	for ctx.Err() == nil {
 		got.Lock()
-		all := got.sum >= size
+		all := got.sum >= whole
 		got.Unlock()
 		if all {
 			return nil

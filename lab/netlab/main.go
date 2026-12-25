@@ -64,6 +64,7 @@ type options struct {
 	kept, keptServer                string
 	over3                           bool
 	upload, download                float64
+	streams                         int
 	uploadAt                        time.Duration
 	kinds                           string
 	events, cpu                     bool
@@ -80,6 +81,7 @@ func main() {
 	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
 	flag.Float64Var(&o.upload, "upload", 0, "so many MB are uploaded over one connection, beside the messages and in place of the page; the run ends some seconds after")
 	flag.Float64Var(&o.download, "download", 0, "the same, down")
+	flag.IntVar(&o.streams, "streams", 1, "over how many connections at once it is uploaded")
 	flag.DurationVar(&o.uploadAt, "upload-at", 3*time.Second, "when they begin")
 	flag.DurationVar(&backlog, "backlog", backlog, "how much the line holds back before it drops")
 	flag.IntVar(&o.hops, "hops", 12, "how many routers there are on the way")
