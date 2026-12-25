@@ -1110,16 +1110,21 @@ func (d *durable) trying(w *way, asked, now time.Time) bool {
 }
 
 // dueSince is since when a word is due on w, the session's bytes having
-// gone on it since it was last pinged: when the last of them went, or
-// something last came; zero while none is. Under mu.
+// gone on it since it was last pinged: when the first of those that had no
+// answer went, or something last came; zero while none is. More may go on it
+// after it stopped, until there is no room on it. Under mu.
 func (d *durable) dueSince(w *way) time.Time {
 	if d.cfg.soonPing <= 0 || w.last || !w.dataAt.After(w.lastPing) {
 		return time.Time{}
 	}
-	if last := w.lastWord(); last.After(w.dataAt) {
+	since := w.dataAt
+	if w.inflightLen > 0 && w.progress.Before(since) {
+		since = w.progress
+	}
+	if last := w.lastWord(); last.After(since) {
 		return last
 	}
-	return w.dataAt
+	return since
 }
 
 // soonAfter is how long nothing comes on w, after bytes of the session's,

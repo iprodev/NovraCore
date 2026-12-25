@@ -2753,7 +2753,9 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   (`wire.Meter.Taken`; packets where they do not say) counts as a word where it is
   more than 2000 bytes, and 4 KiB a second, since the last (`way.look`), and so
   does the answer to a POST. What the server takes counts beside what comes where
-  what is asked through the tunnel has no answer (`outbound.moved`). And a new way
+  what is asked through the tunnel has no answer (`outbound.moved`). An answer is
+  due since the first of what went and had none (`dueSince`), not the last: some
+  more goes on a way that has stopped, until there is no room on it. And a new way
   over which the server took 32 KiB of the upload that waited is one that carries
   (`provesTaken`), though what is asked through it waits behind that.
   A way kept ready beside the one in use is not taken for stopped either while it

@@ -222,3 +222,34 @@ func TestAWayBesideABusyOneIsWaitedFor(t *testing.T) {
 		}
 	}
 }
+
+// An answer is due on a way since the first of the session's bytes under way on
+// it that had none, or since a word last came: not since the last of them went,
+// as some more go on a way that has stopped, until there is no room on it.
+func TestAnAnswerIsDueSinceTheFirstOfWhatWent(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	w := &way{wake: make(chan struct{}, 1)}
+	start := time.Now().Add(-10 * time.Second)
+	at := func(s float64) time.Time { return start.Add(time.Duration(s * float64(time.Second))) }
+	due := func(what string, want time.Time) {
+		t.Helper()
+		if got := d.dueSince(w); !got.Equal(want) {
+			t.Errorf("%s: due since %v, not %v", what, got.Sub(start), want.Sub(start))
+		}
+	}
+	w.heard, w.began = at(0), at(0)
+	due("nothing went", time.Time{})
+	w.goes(span{0, 1000}, true, at(1))
+	w.goes(span{1000, 2000}, true, at(1.5))
+	due("some went, and more", at(1))
+	w.has(1000, at(1.6))
+	w.heard = at(1.6)
+	w.goes(span{2000, 3000}, false, at(1.9))
+	due("some of it came, and more went", at(1.6))
+	w.has(3000, at(2.5))
+	w.heard = at(2.5)
+	w.goes(span{3000, 4000}, false, at(4))
+	due("all of it came, and more went later", at(4))
+	w.lastPing = at(4.8)
+	due("it was asked since", time.Time{})
+}
