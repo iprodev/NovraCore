@@ -781,7 +781,10 @@ Implemented:
     then on it is waited longer. With all those out lost no answer tells it: once it
     was quiet for longer than an answer takes, one more is asked, window or not.
   - UDP sockets are used for 64 queries each, three at a time: one for each query
-    would fill a home router's table within a minute.
+    would fill a home router's table within a minute, and what an operator allows one
+    subscriber; so each is kept for 2 s at least, however much is asked. One over which
+    four in a row were lost is left at once, for networks that stop a port after so many
+    packets.
   - *When it falls silent* (nothing for two round trips and 0.3 s, though newer
     queries went out) what it left unanswered goes to the resolvers at once, to
     which the server gives the answers it had; the queries go both ways, and to it
