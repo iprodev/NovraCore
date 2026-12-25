@@ -25,10 +25,10 @@ import (
 )
 
 // helloTLS is how a way makes TLS over TCP: with its ClientHello whole, in pieces,
-// or, through a CDN, so that a filter reads another name in it, or none (package
-// decoy). That is done where the connection is TCP's own, straight over the
-// network, outside of any tunnel of this device's (sockmark); where it cannot be
-// the ClientHello goes as it is.
+// or so that a filter reads another name in it, or none (package decoy). That is
+// done where the connection is TCP's own, straight over the network, outside of any
+// tunnel of this device's (sockmark); where it cannot be the ClientHello goes as it
+// is.
 type helloTLS struct {
 	way      string // the session's name, for what is said of it
 	below    transport.StreamDialer
@@ -37,7 +37,16 @@ type helloTLS struct {
 	fragment *tlsfrag.Fragment
 	hello    string // one that hellos.Hides, or ""
 	ways     func() transport.CDNWays
+	straight bool // to the server itself, and not to a CDN
 	logger   *slog.Logger
+}
+
+// far is what the way makes TLS with, for what is said of it.
+func (s *helloTLS) far() string {
+	if s.straight {
+		return "the server"
+	}
+	return "the CDN"
 }
 
 // cdnWaysOf is env's ways through a CDN; without any, what comes with Novra.
@@ -51,16 +60,17 @@ func cdnWaysOf(env transport.Env) func() transport.CDNWays {
 	}
 }
 
-// helloForm reads the "hello" option of a way, cdn saying that it goes through a
-// CDN: straight to its server one can begin in two pieces alone.
-func helloForm(o *hellos.Option, fragment *tlsfrag.Fragment, cdn, ech bool) (string, error) {
+// helloForm reads the "hello" option of a way. own says that the name it asks for is
+// its server's own: one that asks for another site's, over REALITY, begins in two
+// pieces alone.
+func helloForm(o *hellos.Option, fragment *tlsfrag.Fragment, own, ech bool) (string, error) {
 	switch {
 	case o == nil:
 		return "", nil
 	case o.Validate() != nil:
 		return "", fmt.Errorf("hello: %v", o.Validate())
-	case !cdn && !hellos.InTwo(o.As):
-		return "", fmt.Errorf("hello: %s is for a way through a CDN", o.As)
+	case !own && !hellos.InTwo(o.As):
+		return "", fmt.Errorf("hello: %s is not for REALITY, whose name is another site's", o.As)
 	case fragment != nil || ech:
 		return "", errors.New("hello: the ClientHello goes whole, its name as it is (fragment, ech)")
 	}
@@ -169,8 +179,8 @@ var errArrived = errors.New("the decoy arrived at the server")
 // before 4.17 over a device that takes a packet from one place in memory alone.
 var errNotMeant = errors.New("what the server answered is not what was meant: the system may have sent the decoy again")
 
-// behindDecoy makes TLS to the CDN at at behind a decoy, with each name in turn
-// until one gets through: what worked last on the network first.
+// behindDecoy makes TLS to at behind a decoy, with each name in turn until one gets
+// through: what worked last on the network first.
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
 	names := ways.Known.Order(ways.Names)
@@ -225,9 +235,8 @@ func cut(err error) bool {
 	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || carrier.NotTLS(err)
 }
 
-// behind makes TLS to the CDN at at behind a decoy that shows name, and notes
-// what is learned of it: of how far one is to go only where that is measured,
-// and not set.
+// behind makes TLS to at behind a decoy that shows name, and notes what is learned
+// of it: of how far one is to go only where that is measured, and not set.
 func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols []string, name string, ways transport.CDNWays) (net.Conn, string, error) {
 	var (
 		conn *decoy.Conn // that it went on
@@ -266,7 +275,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	}
 	switch {
 	case why != nil:
-		s.logger.Debug("the first message to the CDN went as it is, without a decoy", "why", why)
+		s.logger.Debug("the first message to "+s.far()+" went as it is, without a decoy", "why", why)
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: %w", errAsItIs, err)
 		}
@@ -279,7 +288,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		if ways.TTL == 0 {
 			ways.Known.Answered(to, true)
 		}
-		s.logger.Info("a decoy went ahead to the CDN, and it answered", "name", redact.Shown(name), "routers", ttl)
+		s.logger.Info("a decoy went ahead to "+s.far()+", and it answered", "name", redact.Shown(name), "routers", ttl)
 		return shownConn{made, name}, agreed, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, "", err // no connection was made, or it is not wanted any more

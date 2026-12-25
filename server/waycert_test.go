@@ -102,8 +102,10 @@ func TestWayCertificates(t *testing.T) {
 		f.Inbounds[0].Name, f.Inbounds[0].Listen, f.Inbounds[0].Address = "", addr, addr
 	})
 	chains := tlsChains(t, ts)
-	if _, ok := chains["relay > tls:sni > direct"]; ok || len(chains) != 2 {
-		t.Errorf("a way with no name to send has the forms %v", chains)
+	for _, form := range []string{"whole", "split", "records", "pieces"} {
+		if _, ok := chains["relay > tls:"+form+" > direct"]; !ok || len(chains) != 4 {
+			t.Errorf("a way with no name to send has the forms %v, %s wanted", chains, form)
+		}
 	}
 	for name, o := range chains {
 		if o["pins"] == nil || o["name"] != nil {

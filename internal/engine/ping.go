@@ -460,7 +460,7 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 		switch c := p.Chains[i]; {
 		case e.helloWaits(network, c):
 			return chain.NotYet
-		case throughCDN(c) && now.stoppedBeside(c), now.late(c):
+		case roadOf(c) != none && now.stoppedBeside(c), now.late(c):
 			return chain.Behind
 		}
 		return chain.InTurn
@@ -478,7 +478,7 @@ func (e *Engine) pingAlone(ctx context.Context, p config.Profile, o PingOptions,
 		one, err := e.ping(phase.With(ctx, steps), p.Chains[i], o)
 		if err != nil {
 			if errors.Is(err, errChoked) || cutOrSilent(err, steps.Milliseconds()) {
-				now.stopped(p.Chains[i])
+				now.stopped(p.Chains[i], why(err) == "reset")
 			}
 			if errors.Is(err, errChoked) {
 				now.silentAfter(i, p.Chains[i], true)

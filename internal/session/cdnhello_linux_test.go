@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,11 +12,14 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -121,5 +125,50 @@ func TestAPageInTheServersPlace(t *testing.T) {
 	}
 	if road := known.Kept().Roads["127.0.0.0/24"]; road.Less != 2 || known.Rests() || known.Left(names) {
 		t.Errorf("learned of the road: %+v, resting %v; a name is left: %v", road, known.Rests(), known.Left(names))
+	}
+}
+
+// A way over TLS straight to the server goes behind each name in turn as those
+// through a CDN do, and says of itself what it is; its options may say that it waits
+// for its turn, which is the engine's to see to.
+func TestAWayOverTLSBehindADecoy(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var made atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			made.Add(1)
+			go func() {
+				c.Read(make([]byte, 64))
+				time.Sleep(100 * time.Millisecond) // what the decoy goes ahead of is sent
+				c.(*net.TCPConn).SetLinger(0)
+				c.Close()
+			}()
+		}
+	}()
+	names := []string{"a.example.test", "b.example.test"}
+	known := decoy.NewKnown(decoy.Kept{Straight: &decoy.Kept{Roads: map[string]decoy.Road{"127.0.0.0/24": {Far: 20, At: time.Now(), Less: 2}}}}, nil, nil)
+	var fared []string
+	ways := transport.CDNWays{Names: names, Known: known.Straight(), Fared: func(name string, stopped bool) { fared = append(fared, fmt.Sprint(name, " ", stopped)) }}
+	_, key, _ := noise.GenerateKey()
+	raw, _ := json.Marshal(map[string]any{"server": ln.Addr().String(), "name": "a-server.novra.test", "server_key": noise.FormatKey(key), "hello": map[string]any{"as": "decoy"}, "waits": true})
+	st, err := newTLS(t.Context(), transport.Env{CDN: func() transport.CDNWays { return ways }}, carrier.Direct{}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	l, err := st.(*TLS).dial(t.Context())
+	if l != nil || !cut(err) || !strings.Contains(err.Error(), "session tls: TLS at 127.0.0.1:") {
+		t.Errorf("a way that is cut each time: %v", err)
+	}
+	if want := []string{"a.example.test true", "b.example.test true"}; made.Load() != 2 || !slices.Equal(fared, want) || known.Left(names) {
+		t.Errorf("%d connections, the names fared %q, one is left: %v", made.Load(), fared, known.Left(names))
 	}
 }

@@ -51,23 +51,21 @@ type tlsOptions struct {
 	Fragment  json.RawMessage `json:"fragment"`
 	ServerKey string          `json:"server_key"`
 	UserKey   string          `json:"user_key"`
-	// Hello, if given, has the ClientHello go in two pieces (hellos.InTwo): not
-	// with Fragment.
+	// Hello, if given, says how the ClientHello goes so that a filter does not
+	// read Name in it: not with Fragment.
 	Hello *hellos.Option `json:"hello,omitempty"`
+	// Waits goes with Hello: the way is to be tried only where the network stopped
+	// one that showed its name. The engine does so whether it is there or not; it
+	// is for those before it, which do not know the option, and leave the way alone.
+	Waits bool `json:"waits,omitempty"`
 }
 
 // TLS is the client side of the session over TLS.
 type TLS struct {
 	tunnel
-	below    transport.StreamDialer
-	server   transport.Address
-	name     string
-	tls      carrier.Options
-	fragment *tlsfrag.Fragment
-	hello    string
-	ways     func() transport.CDNWays
-	keys     keys
-	logger   *slog.Logger
+	helloTLS
+	server transport.Address
+	keys   keys
 }
 
 func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -113,7 +111,7 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	if err != nil {
 		return nil, fmt.Errorf("%w: session tls: fragment: %v", transport.ErrBadOptions, err)
 	}
-	form, err := helloForm(opts.Hello, fragment, false, false)
+	form, err := helloForm(opts.Hello, fragment, true, false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: session tls: %v", transport.ErrBadOptions, err)
 	}
@@ -126,15 +124,12 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &TLS{
-		below:    dialer,
-		server:   server,
-		name:     name,
-		tls:      carrier.Options{Fingerprint: fingerprint, Pins: pins},
-		fragment: fragment,
-		hello:    form,
-		ways:     cdnWaysOf(env),
-		keys:     ks,
-		logger:   logger.With("component", TLSName),
+		helloTLS: helloTLS{
+			way: TLSName, below: dialer, host: name, tls: carrier.Options{Fingerprint: fingerprint, Pins: pins}, fragment: fragment, hello: form,
+			ways: cdnWaysOf(env), straight: true, logger: logger.With("component", TLSName),
+		},
+		server: server,
+		keys:   ks,
 	}
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
@@ -149,27 +144,29 @@ func (s *TLS) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	raw, err := s.below.DialStream(ctx, s.server)
+	return s.eachName(ctx, s.dialOnce)
+}
+
+// dialOnce makes a connection, and opens the session's own on it. shown is the
+// name a decoy showed on it, where one did, whatever became of it.
+func (s *TLS) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
+	conn, _, err := s.handshake(ctx, s.server, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	conn, _, err := s.tls.HandshakeTLS(ctx, begins(raw, s.hello, s.fragment, s.ways), s.name, nil)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("session: TLS: %w", err)
+	shown, until := shownOn(conn)
+	if dl, ok := ctx.Deadline(); ok && (until.IsZero() || dl.Before(until)) {
+		until = dl
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(dl)
-	}
+	conn.SetDeadline(until)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
 	secure, agreed, err := s.keys.secure(conn)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
-		return nil, handshakeError(ctx, err)
+		return nil, shown, handshakeError(ctx, err)
 	}
-	return (&leg{conn: secure, raw: conn, close: func() { conn.Close() }}).agreedOn(agreed), nil
+	l = &leg{conn: secure, raw: conn, shown: shown, close: func() { conn.Close() }}
+	return l.agreedOn(agreed), shown, nil
 }

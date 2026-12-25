@@ -155,7 +155,8 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 		ways = append(ways, c.Stages())
 	}
 	want := []string{
-		"relay > tls:whole > direct", "relay > tls:pieces > direct", "relay > tls:sni > direct",
+		"relay > tls:whole > direct", "relay > tls:decoy > direct", "relay > tls:oob > direct",
+		"relay > tls:split > direct", "relay > tls:disorder > direct", "relay > tls:records > direct", "relay > tls:pieces > direct", "relay > tls:sni > direct",
 		"relay > noise-kcp > dns > dns",
 		"relay > reality:whole > direct", "relay > reality:pieces > direct", "relay > reality:sni > direct",
 		"relay > cdn:whole > direct", "relay > cdn:decoy > direct", "relay > cdn:oob > direct",
@@ -247,7 +248,7 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 	// handed to the site, whose certificate it does not take.
 	other, _, _ := noise.GenerateKey()
 	otherPub, _ := noise.PublicKey(other)
-	wrong := withOptions(t, p.Chains[4], func(o map[string]any) { o["server_key"] = noise.FormatKey(otherPub) })
+	wrong := withOptions(t, way("reality:whole"), func(o map[string]any) { o["server_key"] = noise.FormatKey(otherPub) })
 	if ch, err := build(t, wrong, 10*time.Second); err == nil || !strings.Contains(err.Error(), "did not answer as the link's server") {
 		if ch != nil {
 			ch.Close()

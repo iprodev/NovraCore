@@ -415,6 +415,11 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 	case config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
 		so["hello"] = hellos.Option{As: form}
 		delete(so, "fragment")
+		if so["host"] == nil && c.Session.Type != session.RealityName {
+			// Straight to the server. A client that does not know when it is to try
+			// such a way leaves it alone: core v0.86 would in its place, always.
+			so["waits"] = true
+		}
 	case config.FormECH:
 		so["ech"], so["fragment"] = ech, false
 	case config.FormH3ECH:
@@ -433,10 +438,11 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 	return c, nil
 }
 
-// withGiven puts what the server gives for how its ways through a CDN begin in
-// the first of chains whose form has a place for it: it holds for them all. One
-// in a form that core v0.85 knows goes before the others, and of those one over a
-// WebSocket before XHTTP's, in which core v0.83 does not look.
+// withGiven puts what the server gives for how its ways begin (File.CDN) in the
+// first of chains whose form has a place for it: it holds for them all. One through a
+// CDN goes before one straight to the server, in which cores before v0.86 do not look
+// for it; of those one in a form that core v0.85 knows before the others; and of
+// those one over a WebSocket before XHTTP's, in which core v0.83 does not look.
 func withGiven(chains []config.Chain, given hellos.Given) error {
 	if given.Empty() {
 		return nil
@@ -447,6 +453,9 @@ func withGiven(chains []config.Chain, given hellos.Given) error {
 			continue
 		}
 		place := 1
+		if toCDN(c.Session) {
+			place += 4
+		}
 		if !hellos.InTwo(c.Session.Form()) {
 			place += 2
 		}
@@ -472,6 +481,14 @@ func withGiven(chains []config.Chain, given hellos.Given) error {
 	}
 	chains[at].Session = &st
 	return nil
+}
+
+// toCDN reports whether a session of stage s goes through a CDN.
+func toCDN(s *config.Stage) bool {
+	var o struct {
+		Host string `json:"host"`
+	}
+	return s.Type == session.CDNName || s.Type == session.XHTTPName && json.Unmarshal(s.Options, &o) == nil && o.Host != ""
 }
 
 // withRelays is chain c whose WebRTC session goes through relays alone.
