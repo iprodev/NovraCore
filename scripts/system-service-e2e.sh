@@ -26,7 +26,8 @@ case $MODE in package | install) ;; *)
 	exit 2
 	;;
 esac
-ORIGIN=198.19.80.80
+# (Not in 198.18.0.0/15: what goes there is taken for a name another VPN made up.)
+ORIGIN=203.0.113.80
 pids=()
 
 say() { echo "== $*"; }
