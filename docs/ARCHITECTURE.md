@@ -2926,6 +2926,76 @@ one. `settings.ways.learn` set to `off` learns nothing, of QUIC's ports either.
 - *Told.* A report has what was learned with each way that connected (`limit`: `packets`,
   `kb` and `ms`, the least of each; `renewed`, how many were made anew before that, and
   `stopped`, how many were stopped all the same, since it was last told).
+- *Whose word it is.* What a user set in their own app goes first; where they set nothing,
+  what the server's owner has (`learn` in its file, `auto` or `off`; `GET` and `PUT
+  /api/learn`), which the client is told as it connects, with the server's hints
+  (`internal/engine/ports.go`: `learnsTo`). WARP has nothing of the owner's.
+
+**Short connections** (implemented, core v0.91.0). Of a connection that is stopped after
+fewer than 400 packets making it anew in time is no help: the server sends as many at once,
+and does not know of the limit. (Reports from Iran, December 2026: each connection to a CDN
+stopped after 124 to 147 packets on one network, after 50 to 62 on another, in whatever form
+it begins.) There a way of a session is made of many connections: a stream that goes over
+them one after another and a few side by side, each with a share that is used up before the
+network stops it (`internal/short`, `internal/session/bundle.go`). To the session it is one
+way as any other: it is joined to it, pinged, let go for another and lost as any is.
+
+- *When.* After the first connection of a kind that was stopped after fewer than 400 packets,
+  where no other way is known to carry more (`internal/engine/goshort.go`): one that has not
+  carried more than twice as much yet tells nothing. What was open goes on over them, and
+  what was on the one that was stopped goes again there at once. Such a kind is tried after
+  the others, but before those over DNS, and goes over short connections from its first on;
+  it is so for every way over TCP: tls, reality, ssh, scrambled TCP, a CDN and XHTTP. Each
+  is made in the form that got through, a decoy's pause and all; not in pieces, nor with its
+  name in pieces, as those take most of what the network lets one carry.
+- *How much each carries.* With P the fewest packets a connection was stopped after, and S
+  those that making it took, two thirds of P less S, 650 bytes to a packet; half of P for
+  XHTTP. The client says a connection's share, the stream's name and its own number as each
+  begins (a frame of the session's, sealed as all of it is), and both ends put no more on
+  it. Each piece of the stream goes with its place in it, on the oldest connection with room;
+  what does not fit goes on those after it at the same time. What comes is acknowledged a
+  moment later, what came ahead of its order too, on any of the connections. A piece that is
+  not, 0.7 s after it went or four round trips and 0.24 s, goes again on another, and the
+  one it was on takes no more: late counts from the first byte that is not answered.
+- *How many.* Three with room are ready while there is much to carry, more where making one
+  takes long, twelve at the most; one while nothing but small words went for 30 s, so that a
+  device in a pocket makes none. The server begins to fill one as it is made, with up to a
+  megabyte waiting in the session.
+- *It goes on learning.* Of a short connection that is stopped before its share was used up
+  the packets are kept, and P is the second least of the last six. Where a share comes out
+  below 5 KB the network counts something else, time perhaps: it is left for an hour, and
+  ways go as they did.
+- *A way that carries on* is looked for at once, beside: each other kind is filled with more
+  than twice P, and one that brings it takes the session. Every ten minutes one whole
+  connection of the kind in use is tried so too: where it carries on nothing is short any
+  more, and what was learned is forgotten.
+- *With others.* A server says that it takes such connections as it greets each (a flag of
+  the handshake's); to one that does not, and from a client that does not know of it,
+  nothing changes. Devices and traffic are counted as of one connection, for the way runs
+  under the first one's account. A report has one row of a way that went so, once it is
+  over (`short`: `conns`, on how many something was `late`, how many the network `stopped`,
+  the last `share` in bytes, `packets`, P, and `setup`, S).
+
+**How many connections a device may have** (implemented, core v0.91.0). A network may find a
+server by how many connections go to it from one device. A way of a server's may have a bound
+(`device_connections` in its file, 2 to 1000, or none, as at first): of a device's
+connections over that way, all its sessions' together, each of the short ones, and of
+XHTTP's one for all the requests that carry one (`internal/session/seats.go`). Not TURN's,
+which is no way of a client's.
+
+- *The client* is told the number in the welcome of each connection, not in the link, and
+  opens no more (`transport.Seats`): those being made count, and one place is left for the
+  connection made in another's place. With fewer than 24 short connections are let go as
+  soon as nothing is due on them.
+- *The dead give way.* A connection the network stopped would hold its place for 70 s, until
+  the server finds it dead, and a device stand before the door meanwhile. So where a way has
+  a bound, one that was silent for 5 s with an answer due is closed once another of the
+  device's answers; and where there is no room for a new one, the one that owes an answer
+  for longest, for more than a second, gives it its place at once. Where none owes one, all
+  are asked for a word, and only when every one has answered is the new one turned away. The
+  last connection of a device's is not closed so: it may be asleep.
+- *Without a bound* nothing of this is done. How many were turned away is written once a
+  minute, in one line for each way.
 
 **A port that begins as a call does** (implemented, core v0.83.0). Tests of
 others from inside Iran say that its filter tells a flow over UDP by its first
