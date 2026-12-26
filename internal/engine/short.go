@@ -95,7 +95,8 @@ func (t *Tally) wasShort(now time.Time) bool {
 
 // shorts are those of chains a way like which was stopped soon after it was
 // taken, on network, lately: of another profile too, where both go to a CDN; and those
-// of whose kind each connection is known to be stopped after few packets.
+// of whose kind each connection is known to be stopped after few packets, where their
+// server takes short ones.
 func (e *Engine) shorts(network string, chains []config.Chain, now time.Time) map[int]bool {
 	f := &e.freshTallies
 	f.mu.Lock()
@@ -113,7 +114,7 @@ func (e *Engine) shorts(network string, chains []config.Chain, now time.Time) ma
 	f.mu.Unlock()
 	out := map[int]bool{}
 	for i, c := range chains {
-		if toCDN && throughCDN(c) || slices.ContainsFunc(stopped, func(s config.Chain) bool { return alike(s, c) }) || e.stoppedAfter(network, c).Few() > 0 {
+		if toCDN && throughCDN(c) || slices.ContainsFunc(stopped, func(s config.Chain) bool { return alike(s, c) }) || e.stoppedAfter(network, c).Few() > 0 && !e.saidNoShorts(c.Peer()) {
 			out[i] = true
 		}
 	}
@@ -150,10 +151,10 @@ func (e *Engine) shortLast(network string, chains []config.Chain, tries []int, n
 	var shorts, last, never []int
 	untried := false
 	for _, i := range tries {
-		switch few := e.stoppedAfter(network, chains[i]).Few() > 0; {
-		case few && e.shortable(network, chains[i]) != nil:
+		switch c := chains[i]; {
+		case e.mayGoShort(network, c):
 			shorts = append(shorts, i)
-		case few:
+		case e.stoppedAfter(network, c).Few() > 0 && !e.saidNoShorts(c.Peer()):
 			never = append(never, i) // nor can it go over short connections
 		case short[i]:
 			last = append(last, i)

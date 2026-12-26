@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
+	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -366,30 +368,234 @@ func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
 }
 
 // With what is learned turned off nothing goes over short connections; nor does a way that
-// begins in pieces, as making each would take most of what the network lets one carry.
+// begins in pieces, or with its name in pieces, REALITY's too, as making each would take most
+// of what the network lets one carry.
 func TestWhatNeverGoesShort(t *testing.T) {
 	e := New(Config{})
-	chain := func(options string) config.Chain {
-		return config.Chain{Exit: config.Stage{Type: "relay"}, Session: &config.Stage{Type: "tls", Options: []byte(options)}, Carrier: config.Stage{Type: "direct"}}
+	chain := func(kind, options string) config.Chain {
+		return config.Chain{Exit: config.Stage{Type: "relay"}, Session: &config.Stage{Type: kind, Options: []byte(`{"server":"127.0.0.1:443","server_key":"a","user_key":"b",` + options + `}`)}, Carrier: config.Stage{Type: "direct"}}
 	}
-	whole := chain(`{"server":"127.0.0.1:443","key":"a","fragment":null,"hello":{"as":"whole"}}`)
-	for _, form := range []string{config.FormPieces, config.FormSNI} {
-		c := chain(`{"server":"127.0.0.1:443","key":"a","hello":{"as":"` + form + `"}}`)
-		if formOf(c) != form {
-			t.Fatalf("%s, not %s", formOf(c), form)
+	const (
+		// As links have them.
+		wholeSays, piecesSays, sniSays = `"fragment":false`, `"fragment":true`, `"fragment":{"name_only":true,"size":1}`
+	)
+	for _, kind := range []string{"tls", "reality", "cdn", "xhttp"} {
+		more := ""
+		if kind == "cdn" {
+			more = `,"host":"cdn.example.org"`
 		}
-		if e.shortable("net", c) != nil {
-			t.Errorf("%s goes over short connections", form)
+		whole := chain(kind, wholeSays+more)
+		for form, says := range map[string]string{config.FormPieces: piecesSays, config.FormSNI: sniSays} {
+			c := chain(kind, says+more)
+			if formOf(c) != form {
+				t.Fatalf("%s: %s, not %s", kind, formOf(c), form)
+			}
+			if e.shortable("net", c) != nil {
+				t.Errorf("%s: %s goes over short connections", kind, form)
+			}
+			if !e.learns(transport.Env{}, c).Whole {
+				t.Errorf("%s: %s is made of short connections once another form of its kind is", kind, form)
+			}
+			if e.stoppedAfter("net", c) != e.stoppedAfter("net", whole) {
+				t.Errorf("%s: what is known of %s is not what is of the others", kind, form)
+			}
 		}
-		if e.stoppedAfter("net", c) != e.stoppedAfter("net", whole) {
-			t.Errorf("what is known of %s is not what is of the others", form)
+		for _, c := range []config.Chain{whole, chain(kind, `"hello":{"as":"split"}`+more)} {
+			if e.shortable("net", c) == nil || e.learns(transport.Env{}, c).Whole {
+				t.Errorf("%s: %s does not go over short connections", kind, formOf(c))
+			}
 		}
 	}
-	if e.shortable("net", whole) == nil {
-		t.Error("a whole first message does not go over short connections")
+	for _, kind := range []string{"ssh", "scrambled"} { // these have no form to say
+		c := chain(kind, `"user":"ops"`)
+		if e.shortable("net", c) == nil || e.learns(transport.Env{}, c).Whole {
+			t.Errorf("%s does not go over short connections", kind)
+		}
 	}
+	whole := chain("tls", wholeSays)
 	e.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
 	if e.shortable("net", whole) != nil {
 		t.Error("turned off, it goes over them all the same")
+	}
+}
+
+// What a server said of short connections is known in the next run, and changes with what it
+// says then; one that never said is not known.
+func TestWhichServersTakeShortConnections(t *testing.T) {
+	m := &keptMemory{}
+	known := func(peer string, takes, says bool) {
+		t.Helper()
+		if got, said := New(Config{Memory: m}).serverTakesShorts(peer); got != takes || said != says {
+			t.Errorf("%s: takes them %v, said so %v; not %v, %v", peer, got, said, takes, says)
+		}
+	}
+	e := New(Config{Memory: m})
+	known("a", false, false)
+	e.saidTakes("a", true)
+	e.saidTakes("b", false)
+	known("a", true, true)
+	known("b", false, true)
+	known("c", false, false)
+	New(Config{Memory: m}).saidTakes("b", true)
+	known("b", true, true)
+	known("a", true, true)
+	for i := range 2 * takenMost {
+		e.saidTakes(fmt.Sprintf("another %d", i), true)
+	}
+	if n := len(e.takenShorts.servers); n > takenMost {
+		t.Errorf("of %d servers is kept what they said", n)
+	}
+	known(fmt.Sprintf("another %d", 2*takenMost-1), true, true)
+	m.Keep(takenName, json.RawMessage(`"no map"`))
+	known("a", false, false)
+}
+
+// carriedLittle has what a version of before knew, one that had no short connections, of a
+// network that stops each connection after 60 KB: a way over DNS carried there, and the others
+// brought little; and nothing of whether the server takes short ones.
+func (b *kindsBench) carriedLittle() {
+	now := time.Now()
+	b.e.noteCarried("test", b.p.Chains, b.p.Chains[b.dnsAt], true, now.Add(-time.Hour))
+	for _, i := range []int{b.tlsAt, b.xAt, b.sshAt} {
+		c := b.p.Chains[i]
+		b.e.noteCarried("test", b.p.Chains, c, false, now.Add(-time.Hour))
+		b.e.limitStopped("test", c, transport.WayNews{Made: now.Add(-2 * time.Second), Lived: time.Second, Received: 50 << 10, Count: wire.Count{Passed: 90}})
+	}
+	b.e.takenShorts.mu.Lock()
+	b.e.takenShorts.servers = map[string]takesShort{}
+	b.e.takenShorts.mu.Unlock()
+}
+
+// On a network that stops each connection after few packets, where a way over DNS carried and
+// the others brought little, those are not left behind it for that: the session begins over
+// short connections. Where the server takes none, which the first that comes up tells, it is
+// on DNS, and the next time with none of the others made.
+func TestWhatBroughtLittleGoesOverShortConnections(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	for _, takes := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the server takes them: %v", takes), func(t *testing.T) {
+			nsession.ServerShorts = takes
+			t.Cleanup(func() { nsession.ServerShorts = true })
+			b := newKindsBench(t, ctx, 0, true)
+			if err := b.e.Disconnect(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+				w.most.Store(60 << 10)
+			}
+			b.p.ID = "another" // nothing is remembered of it
+			b.carriedLittle()
+			for n := range 2 {
+				made, began := b.made(), time.Now()
+				b.connect(t)
+				took, on := time.Since(began).Round(10*time.Millisecond), b.e.Status().Chain
+				at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == on })
+				_, short := b.fewOf(at)
+				t.Logf("connected over %s after %v, over short connections: %v; %d made of the others", on, took, short, b.made()-made)
+				switch {
+				case took > 2*time.Second:
+					t.Errorf("time %d: connected after %v", n+1, took)
+				case takes && !short:
+					t.Errorf("time %d: on %s, and not over short connections", n+1, on)
+				case !takes && at != b.dnsAt:
+					t.Errorf("time %d: on %s, and not over DNS", n+1, on)
+				case !takes && b.made()-made > int64(1-n):
+					t.Errorf("time %d: %d connections were made for nothing", n+1, b.made()-made)
+				}
+				if longest, answered, asked := b.slowest(3 * time.Second); answered < asked {
+					t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
+				}
+				if err := b.e.Disconnect(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Connected over DNS, as none of the others came up then: one of those known to be stopped
+// after few packets takes the session as DNS is looked to be left, over short connections,
+// though it brought little on the network before.
+func TestDNSIsLeftForShortConnections(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was, most := bestOffDNS, bestDNSMax
+	t.Cleanup(func() { setKnobs(func() { bestOffDNS, bestDNSMax = was, most }) })
+	setKnobs(func() {
+		bestFirst, bestLook, bestOffDNS, bestDNSMax = 3*time.Second, 200*time.Millisecond, 3*time.Second, 3*time.Second
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, true)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ways := []*lineWay{b.tls, b.x, b.ssh}
+	for _, w := range ways {
+		w.most.Store(60 << 10)
+		w.off.Store(true)
+	}
+	b.p.ID = "another" // nothing is remembered of it
+	b.carriedLittle()
+	b.e.raceAfter = 300 * time.Millisecond
+	b.connect(t)
+	if at := b.e.Status().Chain; at != b.p.Chains[b.dnsAt].Stages() {
+		t.Fatalf("connected over %s, which nothing comes through", at)
+	}
+	for _, w := range ways {
+		w.off.Store(false)
+	}
+	began := time.Now()
+	waitFor(t, 30*time.Second, "the session is off DNS", func() bool { return b.e.Status().Chain != b.p.Chains[b.dnsAt].Stages() })
+	on := b.e.Status().Chain
+	t.Logf("on %s after %v", on, time.Since(began).Round(100*time.Millisecond))
+	at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == on })
+	longest, answered, asked := b.slowest(5 * time.Second)
+	if _, short := b.fewOf(at); !short || b.e.Status().Chain != on || answered < asked || longest > 700*time.Millisecond {
+		t.Errorf("on %s and then %s, over short connections: %v; %d of %d asked were answered, the slowest after %v", on, b.e.Status().Chain, short, answered, asked, longest)
+	}
+}
+
+// Of the ways that came up and were stopped one is made again over short connections, and
+// where that hangs the next is begun beside it: the first that comes up has the session.
+func TestOneThatHangsKeepsNoOtherFromItsTurn(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was := lookFirst
+	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
+	setKnobs(func() { lookFirst = 2 * time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+		w.most.Store(60 << 10)
+	}
+	mute, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mute.Close()
+	b.p.ID = "another" // nothing is remembered of it
+	b.p.Chains = append(slices.Clone(b.p.Chains), through(t, b.p.Chains[b.tlsAt], mute.Addr().String()))
+	b.e.raceAfter = 300 * time.Millisecond
+	// Each came up; TLS, whose short connections would carry the most, and XHTTP do not when
+	// they are made again.
+	time.AfterFunc(1800*time.Millisecond, func() {
+		b.tls.off.Store(true)
+		b.x.off.Store(true)
+	})
+	began := time.Now()
+	b.connect(t)
+	at, took := b.e.Status().Chain, time.Since(began).Round(10*time.Millisecond)
+	_, short := b.fewOf(b.sshAt)
+	t.Logf("connected over %s after %v", at, took)
+	if at != b.p.Chains[b.sshAt].Stages() || !short || took > 10*time.Second {
+		t.Errorf("connected over %s after %v, over short connections: %v", at, took, short)
+	}
+	if longest, answered, asked := b.slowest(3 * time.Second); answered < asked {
+		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
 	}
 }

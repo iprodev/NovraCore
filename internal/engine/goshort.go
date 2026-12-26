@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/limits"
+	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -62,13 +64,141 @@ const wholeFor = 850
 // made of short ones: not in pieces, or with its name in pieces, as making each would take
 // most of what the network lets one carry. nil where it may not.
 func (e *Engine) shortable(network string, c config.Chain) *limits.Limits {
-	if roadOf(c) != none {
-		switch formOf(c) {
-		case config.FormPieces, config.FormSNI:
-			return nil
-		}
+	if inPieces(c) {
+		return nil
 	}
 	return e.stoppedAfter(network, c)
+}
+
+// inPieces reports whether the first message of c, a way over TLS, goes in pieces, or its
+// name does; so it does where it does not say (formOf).
+func inPieces(c config.Chain) bool {
+	if roadOf(c) == none && (c.Session == nil || c.Session.Type != nsession.RealityName) {
+		return false
+	}
+	switch formOf(c) {
+	case config.FormPieces, config.FormSNI:
+		return true
+	}
+	return false
+}
+
+// takenShorts is which servers take short connections, by their keys, as each said when it
+// was last connected to, over whatever way; kept between runs. One that never said is asked
+// so: a way of its that is of use over such alone is made ahead of those over DNS, and let
+// go where the server says that it takes none (errNoShorts).
+type takenShorts struct {
+	mu      sync.Mutex
+	loaded  bool
+	servers map[string]takesShort
+}
+
+// takesShort is what one server said, and when it was first known to.
+type takesShort struct {
+	Takes bool      `json:"takes,omitempty"`
+	At    time.Time `json:"at"`
+}
+
+const (
+	// takenName is what that is kept under, and takenMost of how many servers.
+	takenName = "short-connections"
+	takenMost = 64
+)
+
+// errNoShorts is why a way that is of use over short connections alone was not taken.
+var errNoShorts = errors.New("the server takes no short connections, and the network stops each of this way's after few packets")
+
+// loadLocked reads what the last run kept, the first time. Under t.mu.
+func (t *takenShorts) loadLocked(e *Engine) {
+	if t.loaded {
+		return
+	}
+	t.loaded, t.servers = true, map[string]takesShort{}
+	if m, ok := e.cfg.Memory.(KeptMemory); ok {
+		if raw := m.Kept(takenName); len(raw) > 0 && json.Unmarshal(raw, &t.servers) != nil || t.servers == nil {
+			t.servers = map[string]takesShort{}
+		}
+	}
+}
+
+// serverTakesShorts reports whether the server peer takes short connections, and whether
+// that is known.
+func (e *Engine) serverTakesShorts(peer string) (takes, known bool) {
+	t := &e.takenShorts
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.loadLocked(e)
+	s, known := t.servers[peer]
+	return s.Takes, known
+}
+
+// saidNoShorts reports whether the server peer said that it takes no short connections.
+func (e *Engine) saidNoShorts(peer string) bool {
+	takes, known := e.serverTakesShorts(peer)
+	return known && !takes
+}
+
+// noteTakes notes whether c's server takes short connections, as ch, a way of c's that came
+// up, heard; and reports it.
+func (e *Engine) noteTakes(c config.Chain, ch *chain.Chain) bool {
+	takes := takesShorts(ch)
+	if peer := c.Peer(); peer != "" {
+		e.saidTakes(peer, takes)
+	}
+	return takes
+}
+
+// saidTakes notes whether the server peer takes short connections, as it said.
+func (e *Engine) saidTakes(peer string, takes bool) {
+	t := &e.takenShorts
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.loadLocked(e)
+	if s, known := t.servers[peer]; known && s.Takes == takes {
+		return
+	}
+	t.servers[peer] = takesShort{takes, time.Now()}
+	for len(t.servers) > takenMost {
+		oldest := ""
+		for p, s := range t.servers {
+			if oldest == "" || s.At.Before(t.servers[oldest].At) {
+				oldest = p
+			}
+		}
+		delete(t.servers, oldest)
+	}
+	if m, ok := e.cfg.Memory.(KeptMemory); ok {
+		raw, err := json.Marshal(t.servers)
+		if err == nil {
+			err = m.Keep(takenName, raw)
+		}
+		if err != nil {
+			e.log.Debug("whether a server takes short connections could not be kept", "err", err)
+		}
+	}
+}
+
+// mayGoShort reports whether a way of c's, known to be stopped after few packets on network,
+// may go over short connections there: its server takes them, or never said.
+func (e *Engine) mayGoShort(network string, c config.Chain) bool {
+	return e.shortable(network, c).Few() > 0 && !e.saidNoShorts(c.Peer())
+}
+
+// goesWell reports whether a way of c's is of use on network over short connections, more
+// than one over DNS: each carries some, or the session goes over them there as it is.
+func (e *Engine) goesWell(network string, c config.Chain) bool {
+	if !e.mayGoShort(network, c) {
+		return false
+	}
+	lim := e.shortable(network, c)
+	_, on := lim.Short()
+	return on || lim.Few() >= earlyFew
+}
+
+// takenShort has the ways of c's go over short connections on network from now on, where they
+// may (mayGoShort): one is about to have the session. It reports whether they do.
+func (e *Engine) takenShort(network string, c config.Chain) bool {
+	return e.mayGoShort(network, c) && e.shortable(network, c).GoShort()
 }
 
 // stoppedAfter is what was learned on network of connections of c's kind.
@@ -83,7 +213,8 @@ func (e *Engine) stoppedAfter(network string, c config.Chain) *limits.Limits {
 // overShort reports whether a way of c's on network goes over short connections, once it is
 // in use, and after how many packets the network stops one.
 func (e *Engine) overShort(network string, c config.Chain) (few int, on bool) {
-	return e.shortable(network, c).Short()
+	few, on = e.shortable(network, c).Short()
+	return few, on && !e.saidNoShorts(c.Peer())
 }
 
 // stoppedSoon notes that a way of c came up in the round and was stopped, having done p, if
@@ -139,10 +270,11 @@ type shortWay struct {
 
 // shortBeside makes one of the ways of the round, which came up and were stopped after few
 // packets, again, over short connections, by try, once another was looked for for lookFirst
-// and enough was seen (takeShort); and another of them, where that comes to nothing. The
-// first that connects ends the round, by won. It goes on until ctx is done, or the others
-// all came to nothing (last), and then what is left of them had its turn.
-func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chains []config.Chain, before *stoppedWays, try chain.Try, won func()) *shortWay {
+// and enough was seen (takeShort); and another of them beside it once that had its head
+// start, or came to nothing: it may hang as it is made. The first that connects ends the
+// round, by won. It goes on until ctx is done, or the others all came to nothing (last), and
+// then what is left of them had its turn.
+func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network string, chains []config.Chain, before *stoppedWays, try chain.Try, won func()) *shortWay {
 	b := &shortWay{last: make(chan struct{}), ended: make(chan chain.Result, 1)}
 	began, more := time.Now(), make(chan struct{}, 1)
 	r.oneMore = func() {
@@ -166,40 +298,64 @@ func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chai
 		}
 		return shortShare(w.ch, packets)
 	}
-	go func() {
+	s.work.Go(func() {
+		under, made := 0, make(chan chain.Result)
+		defer func() {
+			for ; under > 0; under-- {
+				if m := <-made; m.Chain != nil {
+					e.shut(m.Chain) // another was first
+				}
+			}
+		}()
 		out := chain.Result{Index: -1}
 		defer func() { b.ended <- out }()
-		first := time.NewTimer(knob(&lookFirst))
+		first, next, lasts := time.NewTimer(knob(&lookFirst)), time.NewTimer(time.Hour), b.last
 		defer first.Stop()
-		for !last {
+		defer next.Stop()
+		for due := true; ; {
 			select {
 			case <-ctx.Done():
 				return
 			case <-first.C:
 			case <-more:
-				if time.Since(began) < knob(&lookFirst) {
-					continue
-				}
-			case <-b.last:
-				last = true
-			}
-			for ctx.Err() == nil {
-				w, ok := r.takeShort(share)
-				if !ok {
-					break
-				}
-				tried[w.index] = true
-				e.log.Info("the ways that connected were stopped after few packets, one after another: one is made again over short connections, beside the others",
-					"chain", chains[w.index].Stages(), "after", time.Since(began).Round(100*time.Millisecond).String())
-				before.keep([]silentWay{w}, func(int) bool { return true })
-				if ch, err := try(ctx, w.index); err == nil && ch != nil {
-					out.Chain, out.Index = ch, w.index
+			case <-next.C:
+				due = true
+			case <-lasts:
+				last, lasts = true, nil
+			case m := <-made:
+				if under--; m.Chain != nil {
+					out = m
 					won()
 					return
 				}
+				due = true
 			}
+			if !due || !last && time.Since(began) < knob(&lookFirst) {
+				continue
+			}
+			w, ok := r.takeShort(share)
+			switch {
+			case ok:
+			case last && under == 0:
+				return
+			default:
+				continue
+			}
+			tried[w.index], due = true, false
+			next.Reset(e.raceAfter)
+			under++
+			e.log.Info("the ways that connected were stopped after few packets, one after another: one is made again over short connections, beside the others",
+				"chain", chains[w.index].Stages(), "after", time.Since(began).Round(100*time.Millisecond).String())
+			before.keep([]silentWay{w}, func(int) bool { return true })
+			go func() {
+				ch, err := try(ctx, w.index)
+				if err != nil {
+					ch = nil // it is seen to by try
+				}
+				made <- chain.Result{Index: w.index, Chain: ch}
+			}()
 		}
-	}()
+	})
 	return b
 }
 

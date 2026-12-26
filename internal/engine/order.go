@@ -59,9 +59,7 @@ func (e *Engine) standOf(network string, chains []config.Chain, i int, now time.
 	st.untested = e.untested(network, chains, c, now)
 	st.youngHere = e.steady.youngHere(network, c)
 	st.shaky = e.steady.shaky(network, c, now)
-	if _, short := e.overShort(network, c); !short {
-		st.little, st.littleLately = e.carriesLittle(network, chains, c, now)
-	}
+	st.little, st.littleLately = e.carriesLittle(network, chains, c, now)
 	return st
 }
 
@@ -104,10 +102,21 @@ func (e *Engine) untested(network string, chains []config.Chain, c config.Chain,
 // first; the kinds that carry little here (small.go); the chains lost
 // young lately; and, once in their rest, the best form of each kind that
 // rests. A way over DNS is so never tried before a way of a kind that held
-// here, nor after one that carries little.
+// here, nor after one that carries little. Of the ways that brought little but are of use
+// over short connections (goshort.go) one of each kind is before those over DNS, however
+// many forms it may begin in: where it does not come up, those are not kept waiting by all.
 func (e *Engine) split(network string, chains []config.Chain, tries []int, now time.Time) (first, later []int) {
 	var dns, behind, little, shaky, resting []int
-	seen := map[string]bool{}
+	seen, short := map[string]bool{}, map[string]bool{}
+	another := func(c config.Chain) bool {
+		if brought, _ := e.broughtLittle(network, chains, c, now); !brought || !e.goesWell(network, c) {
+			return false
+		}
+		kind, _ := limitKind(c)
+		had := short[c.Peer()+" "+kind]
+		short[c.Peer()+" "+kind] = true
+		return had
+	}
 	for _, i := range tries {
 		if i < 0 || i >= len(chains) {
 			continue
@@ -123,7 +132,7 @@ func (e *Engine) split(network string, chains []config.Chain, tries []int, now t
 			}
 		case st.shaky:
 			shaky = append(shaky, i)
-		case st.little:
+		case st.little || another(chains[i]):
 			little = append(little, i)
 		case st.addrRests && !st.held:
 			behind = append(behind, i)
@@ -184,8 +193,13 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, making map[
 		if e.steady.kindRests(network, c, now) || e.steady.shaky(network, c, now) {
 			return false
 		}
-		if short && e.stoppedAfter(network, c).Few() > 0 {
-			return false // as the chosen one's are, and one that carries on is wanted
+		if e.stoppedAfter(network, c).Few() > 0 {
+			// One that carries on is wanted, and each of this one's connections is known to
+			// be stopped: beside short ones, as the chosen one's are; and where it brought
+			// little, for a while (small.go).
+			if _, lately := e.broughtLittle(network, chains, c, now); short || lately {
+				return false
+			}
 		}
 		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
 	}

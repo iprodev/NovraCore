@@ -222,6 +222,7 @@ func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 		env.H3Limits = func() *udpway.Limits { return e.portsOn(e.networkNow(), kind, peer) }
 	case kind != "":
 		env.Limits = func() *limits.Limits { return e.limitsOn(e.networkNow(), kind, peer) }
+		env.Whole = inPieces(c)
 	}
 	return env
 }

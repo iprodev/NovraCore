@@ -313,7 +313,7 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 		return false
 	}
 	if same {
-		x, err := e.addWay(s, at, i, s.settings.Ways.Kind() == config.WaysSplit)
+		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, buildTimeout, knob(&provesMost))
 		switch {
 		case err == nil:
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err != nil {
@@ -381,11 +381,12 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	defer cancel()
 	c := e.resolversFor(ctx, s, i, network)
 	env := e.envFor(s, at.settings, at.profile.Chains[i], at.settings.Ways.Kind() == config.WaysSplit)
-	env.Beside = true
+	env.Beside = !e.takenShort(network, at.profile.Chains[i])
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
 	}
+	e.noteTakes(at.profile.Chains[i], ch)
 	if _, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil); err != nil {
 		ch.Close()
 		return nil, err
@@ -423,6 +424,7 @@ func (e *Engine) measureWith(ctx context.Context, s *session, c config.Chain, en
 		return attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	}
 	defer ch.Close()
+	e.noteTakes(c, ch)
 	quiet(ch, true)
 	steps.Mark(phase.Up)
 	did := attempt{took: time.Since(start), phases: steps.Milliseconds()}

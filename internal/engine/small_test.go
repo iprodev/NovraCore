@@ -320,11 +320,12 @@ func awaitThat(t *testing.T, within time.Duration, what string, ok func() bool) 
 // a while, on its own: where it still goes silent after 40 KiB, the way
 // over DNS keeps the session all along, and what is asked is answered;
 // where it carries again, 64 KiB having come through it, it takes the
-// session.
+// session. (With nothing learned of what a connection carries; else it may
+// take it over short ones: TestDNSIsLeftForShortConnections.)
 func TestALittleKindIsTriedAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	b := newLittleBench(t, ctx, 40<<10, config.LearnAuto)
+	b := newLittleBench(t, ctx, 40<<10, config.LearnOff)
 	xhttp := b.p.Chains[b.x]
 
 	// XHTTP is tried, carries 40 KiB, and goes silent: DNS keeps the

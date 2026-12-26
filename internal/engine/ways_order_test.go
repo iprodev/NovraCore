@@ -318,4 +318,59 @@ func TestTheOthersBesideShortConnections(t *testing.T) {
 	if got, want := inTurn(), []int{2, 5, 3, 1}; !slices.Equal(got, want) {
 		t.Errorf("beside short connections the others are made in the order %v, not %v", got, want)
 	}
+	// Where the server takes none, the session goes over a connection as before.
+	b.e.saidTakes(b.chains[0].Peer(), false)
+	if got, want := inTurn(), []int{2, 5, 4, 3, 0}; !slices.Equal(got, want) {
+		t.Errorf("with a server that takes no short connections the others are made in the order %v, not %v", got, want)
+	}
+}
+
+// Of the kinds that brought little where a way over DNS carried, those known to be stopped
+// after few packets are of use over short connections: one of each is tried ahead of the ways
+// over DNS, where the server takes such or never said; not where each carries too little for
+// that, nor in pieces, as none goes over such then.
+func TestThoseThatGoOverShortConnectionsComeBeforeDNS(t *testing.T) {
+	cdn := func(form string) config.Chain {
+		return steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org", "fragment": nil, "hello": map[string]any{"as": form}})
+	}
+	reality := func(fragment any) config.Chain {
+		return steadyChain(t, "reality", "203.0.113.30:8443", map[string]any{"fragment": fragment})
+	}
+	chains := []config.Chain{
+		cdn("whole"),   // 0
+		cdn("split"),   // 1
+		reality(true),  // 2 in pieces
+		reality(false), // 3 whole
+		reality(map[string]any{"name_only": true, "size": 1}),                    // 4 its name in pieces
+		steadyChain(t, "tls", "203.0.113.30:443", nil),                           // 5 carries on, as far as is known
+		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}), // 6 over DNS
+	}
+	tries := []int{0, 1, 2, 3, 4, 5, 6}
+	for _, one := range []struct {
+		what         string
+		packets      int
+		says, takes  bool
+		first, later []int
+	}{
+		{"a server that never said", 50, false, false, []int{0, 3, 5, 6}, []int{1, 2, 4}},
+		{"one that takes short connections", 50, true, true, []int{0, 3, 5, 6}, []int{1, 2, 4}},
+		{"one that takes none", 50, true, false, []int{5, 6}, []int{0, 1, 2, 3, 4}},
+		{"each stopped after too few packets", 20, true, true, []int{5, 6}, []int{0, 1, 2, 3, 4}},
+	} {
+		b := newOrderBench(t, chains...)
+		b.e.noteCarried(b.net, chains, chains[6], true, b.now.Add(-3*time.Minute))
+		for _, c := range chains[:5] {
+			b.e.noteCarried(b.net, chains, c, false, b.now.Add(-2*time.Minute))
+		}
+		for _, i := range []int{0, 3} {
+			b.e.limitStopped(b.net, chains[i], transport.WayNews{Made: b.now.Add(-2 * time.Second), Lived: time.Second, Received: uint64(one.packets) * 600, Count: wire.Count{Passed: one.packets}})
+		}
+		if one.says {
+			b.e.saidTakes(chains[0].Peer(), one.takes)
+		}
+		first, later := b.e.split(b.net, chains, tries, b.now)
+		if !slices.Equal(first, one.first) || !slices.Equal(later, one.later) {
+			t.Errorf("%s: first %v, later %v; want %v, %v", one.what, first, later, one.first, one.later)
+		}
+	}
 }

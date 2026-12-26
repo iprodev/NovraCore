@@ -358,7 +358,7 @@ func (e *Engine) keepWays(s *session) {
 				if dead {
 					within = min(within, knob(&deadMove))
 				}
-				x, err = e.addWayWithin(s, at, i, ways.Kind() == config.WaysSplit, within, knob(&provesMove))
+				x, err = e.addWayTaken(s, at, i, ways.Kind() == config.WaysSplit, within, knob(&provesMove))
 				if err != nil {
 					e.log.Info("a way to move to could not be made; the next is tried", "chain", at.profile.Chains[i].Stages(), "err", err)
 					rest(i, now)
@@ -676,7 +676,7 @@ func (e *Engine) makeTrial(s *session, at lookReply, order []int, over func() bo
 				}
 			}
 		}()
-		return e.addWayCounted(ctx, s, at, i, split, d, knob(&provesMove), false)
+		return e.addWayCounted(ctx, s, at, i, split, d, knob(&provesMove), false, false)
 	}
 	var errs []error
 	ended := func(err error) error {
@@ -781,19 +781,25 @@ func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, er
 	return e.addWayWithin(s, at, i, split, buildTimeout, knob(&provesMost))
 }
 
+// addWayTaken is addWayWithin for a way that is to have the session as soon as it is up: it
+// goes over short connections at once where it is of use so (takenShort).
+func (e *Engine) addWayTaken(s *session, at lookReply, i int, split bool, d, most time.Duration) (*extra, error) {
+	return e.addWayCounted(s.ctx, s, at, i, split, d, most, true, true)
+}
+
 // addWayWithin is addWay, the chain built within d, and seen to carry more
 // than its first bytes within most (prove).
 func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d, most time.Duration) (*extra, error) {
-	return e.addWayCounted(s.ctx, s, at, i, split, d, most, true)
+	return e.addWayCounted(s.ctx, s, at, i, split, d, most, true, false)
 }
 
 // addWayCounted is addWayWithin, until ctx, one of the session's, is done;
 // counted, a chain that fails counts against it (fresh.go), and its server
-// is told (told.go). One that was stopped for the name its decoy showed is made
-// again behind the next (hellos.go).
-func (e *Engine) addWayCounted(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted bool) (*extra, error) {
+// is told (told.go); taken, it is as addWayTaken's. One that was stopped for the
+// name its decoy showed is made again behind the next (hellos.go).
+func (e *Engine) addWayCounted(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted, taken bool) (*extra, error) {
 	for tries := 1; ; tries++ {
-		x, again, err := e.addWayOnce(ctx, s, at, i, split, d, most, counted)
+		x, again, err := e.addWayOnce(ctx, s, at, i, split, d, most, counted, taken)
 		if !again || tries == helloTries {
 			return x, err
 		}
@@ -801,7 +807,7 @@ func (e *Engine) addWayCounted(ctx context.Context, s *session, at lookReply, i 
 }
 
 // addWayOnce is one try of addWayCounted; again: another name is to be tried.
-func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted bool) (x *extra, again bool, err error) {
+func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted, taken bool) (x *extra, again bool, err error) {
 	profiled := at.profile.Chains[i]
 	network := e.Status().Network
 	if e.steady.kindRests(network, profiled, time.Now()) {
@@ -812,7 +818,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	start, steps := time.Now(), phase.New()
 	c := e.resolversFor(bctx, s, i, network)
 	env := e.envFor(s, at.settings, profiled, split)
-	env.Beside = true
+	env.Beside = !taken || !e.takenShort(network, profiled)
 	if few, on := e.overShort(network, at.profile.Chains[at.index]); on {
 		// One that carries on is looked for, to take the session.
 		env.ProveSize = max(env.ProveSize, wholeSize(few))
@@ -829,6 +835,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	steps.Mark(phase.Up)
 	did.phases = steps.Milliseconds()
 	e.noteDNS(s, i, c, ch, network)
+	e.noteTakes(profiled, ch)
 	if !shares(ch) || !standing(ch) {
 		ch.Close()
 		return nil, false, errNotShared

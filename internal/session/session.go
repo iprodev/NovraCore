@@ -354,9 +354,9 @@ var serverLeaves = true
 // variable for tests).
 var serverFillsMore = true
 
-// serverShorts says that a server takes a way that is made of short connections
-// (noise.Short); without, it is as one of before (a variable for tests).
-var serverShorts = true
+// ServerShorts says that a server takes a way that is made of short connections
+// (noise.Short); without, it is as one of before (a variable for tests, the engine's too).
+var ServerShorts = true
 
 // Secured is a connection whose handshake is done, ready to Run.
 type Secured struct {
@@ -439,7 +439,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		if serverFillsMore {
 			offer |= noise.FillMore
 		}
-		if serverShorts {
+		if ServerShorts {
 			offer |= noise.Short
 		}
 	}
