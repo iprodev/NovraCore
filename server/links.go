@@ -786,3 +786,12 @@ func ShortLink(link string) (string, error) {
 	}
 	return config.EncodeShortLink(p)
 }
+
+// LinkProfile is the profile that link holds, of either packing, as JSON.
+func LinkProfile(link string) ([]byte, error) {
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		return nil, fmt.Errorf("server: %w", err)
+	}
+	return json.Marshal(p)
+}

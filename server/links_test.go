@@ -115,7 +115,18 @@ func TestShortLinks(t *testing.T) {
 			t.Errorf("%s: shortened again: %v, %v", name, again == short, err)
 		}
 	}
+	p := linkProfile(t, linkFiles()["one way"])
+	link, _ := config.EncodeLink(p)
+	short, _ := ShortLink(link)
+	for _, l := range []string{link, short} {
+		if got, err := LinkProfile(l); err != nil || !strings.Contains(string(got), p.ID) {
+			t.Errorf("the profile in a link: %s, %v", got, err)
+		}
+	}
 	if _, err := ShortLink("novra://nonsense"); err == nil {
+		t.Error("a link that is none")
+	}
+	if _, err := LinkProfile("novra://nonsense"); err == nil {
 		t.Error("a link that is none")
 	}
 }
