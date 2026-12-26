@@ -344,6 +344,11 @@ func TestAnIdleConnectionIsLeftAsItIs(t *testing.T) {
 				if took := askEcho(t, stream, 1000); took > 500*time.Millisecond {
 					t.Errorf("round %d: answered after %v", round, took)
 				}
+				// Where the network has not stopped it the answer comes on it, sooner than the
+				// other is made.
+				for end := time.Now().Add(2 * time.Second); w.made.Load() == before && time.Now().Before(end); {
+					time.Sleep(10 * time.Millisecond)
+				}
 				if n := w.made.Load() - before; n != 1 {
 					t.Errorf("round %d: %d connections were made for what went then", round, n)
 				}

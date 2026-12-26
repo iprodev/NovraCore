@@ -42,6 +42,7 @@ func (w *way) dial(ctx context.Context, ttl int) (net.Conn, error) {
 		}
 	}
 	w.begun, w.at = append(w.begun, ttl), append(w.at, time.Now())
+	there := ttl >= w.far
 	w.mu.Unlock()
 	takes := w.trip
 	if w.late != nil {
@@ -50,7 +51,6 @@ func (w *way) dial(ctx context.Context, ttl int) (net.Conn, error) {
 	if w.lost != nil && w.lost(ttl, n) {
 		takes += time.Second
 	}
-	there := ttl >= w.far
 	if !there && !w.says {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -69,6 +69,9 @@ func (w *way) dial(ctx context.Context, ttl int) (net.Conn, error) {
 }
 
 func (w *way) count() int { w.mu.Lock(); defer w.mu.Unlock(); return len(w.begun) }
+
+// moves has the server be far routers away from now on.
+func (w *way) moves(far int) { w.mu.Lock(); defer w.mu.Unlock(); w.far = far }
 
 // How far a server is comes out right though what goes through just enough routers
 // is lost, or comes behind what goes through more, as on a line that something else
