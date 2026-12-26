@@ -287,6 +287,9 @@ type Try struct {
 	// before: STUNHelped, STUNNoHelp, or "" where that is not known, as where
 	// none was stopped. Clients from 0.83 on.
 	STUN string `json:"stun,omitempty"`
+	// Limit is what the client learned there of how much the network lets a connection
+	// of the way's kind carry, where it stopped one lately. Clients from 0.90 on.
+	Limit *Limit `json:"limit,omitempty"`
 	// Names are those shown in the place of the server's own on the connections
 	// this one took, by a way behind a decoy, in the order they were tried, and
 	// how each fared: the last is that of the connection it is about, where one
@@ -301,6 +304,19 @@ type Try struct {
 	// phase.Answer, phase.Handshake, phase.Up): where the time went, or where a way
 	// that did not connect stopped. Clients from 0.66 on.
 	Phases map[string]int `json:"phases,omitempty"`
+}
+
+// Limit is how much a connection carried that the network stopped, the least of the
+// last day's by each: packets and KB, both ways together, and milliseconds, 0 where
+// one is not known. Renewed is how many connections were made anew before that since it
+// was last told, or went on over another port, and Stopped how many were stopped all the
+// same.
+type Limit struct {
+	Packets int `json:"packets,omitempty"`
+	KB      int `json:"kb,omitempty"`
+	MS      int `json:"ms,omitempty"`
+	Renewed int `json:"renewed,omitempty"`
+	Stopped int `json:"stopped,omitempty"`
 }
 
 // NameTry is a name that was shown on a connection, and how it fared there.
@@ -403,6 +419,9 @@ func readReport(r io.Reader) (Report, error) {
 			t.Fate = ""
 		}
 		t.LivedMS, t.Packets, t.KB = max(t.LivedMS, 0), both(t.Packets), both(t.KB)
+		if l := t.Limit; l != nil {
+			*l = Limit{max(l.Packets, 0), max(l.KB, 0), max(l.MS, 0), max(l.Renewed, 0), max(l.Stopped, 0)}
+		}
 		t.Names = slices.DeleteFunc(t.Names, func(n NameTry) bool { return hellos.CheckName(n.Name) != nil })
 		if len(t.Names) > MostNames {
 			t.Names = t.Names[len(t.Names)-MostNames:]

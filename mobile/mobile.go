@@ -232,6 +232,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 		eng.ApplyBrowser(settings.Ways)
 		eng.ApplyCDN(settings.CDN)
 		eng.ApplyWARP(settings.WARP)
+		eng.ApplyWays(settings.Ways)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	agent.Lock()

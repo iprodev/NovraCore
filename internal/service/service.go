@@ -141,6 +141,7 @@ func Run(ctx context.Context, o Options) error {
 	eng.SetLogLevel(settings.Log.Level)
 	eng.ApplyCDN(settings.CDN)
 	eng.ApplyWARP(settings.WARP)
+	eng.ApplyWays(settings.Ways)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup

@@ -4,10 +4,12 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -256,5 +258,54 @@ func TestDurableSplitWayFallsSilent(t *testing.T) {
 		})
 		a.Close()
 		b.Close()
+	}
+}
+
+// Where the network stops each connection after some seconds, and one was, the next is
+// made anew before, and so on: no more are stopped, and what is asked all the while is
+// answered as soon as ever. With nothing learned, or it turned off, each is stopped.
+func TestConnectionsAreMadeAnewBeforeTheyAreStopped(t *testing.T) {
+	for _, learns := range []bool{true, false} {
+		t.Run(fmt.Sprint(learns), func(t *testing.T) {
+			t.Parallel()
+			srv := startEchoServer(t, true)
+			w := newChokingWay(t, srv.addr)
+			w.within.Store(int64(3 * time.Second))
+			lim := limits.New(limits.Learned{}, nil, nil)
+			env := transport.Env{Trial: transport.NewGate()}
+			if learns {
+				env.Limits = func() *limits.Limits { return lim }
+			}
+			var stopped atomic.Int32
+			env.Ways = func(n transport.WayNews) {
+				if n.Lost && n.Choked {
+					stopped.Add(1)
+					// On the loopback a packet holds as much as forty do elsewhere.
+					lim.Stopped(n.Made, limits.Carried{Bytes: n.Carried, Lived: n.Lived})
+				}
+			}
+			tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+			stream, err := tn.OpenStream(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			var slow []time.Duration
+			for end := time.Now().Add(25 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+				if took := askEcho(t, stream, 20<<10); took > time.Second {
+					slow = append(slow, took.Round(10*time.Millisecond))
+				}
+			}
+			t.Logf("%d connections, %d stopped, answers after %v", w.made.Load(), stopped.Load(), slow)
+			switch n := stopped.Load(); {
+			case learns && (n < 1 || n > 2 || len(slow) > 2):
+				t.Errorf("%d were stopped", n)
+			case !learns && n < 3:
+				t.Errorf("only %d were stopped, with nothing learned", n)
+			}
+			if told := lim.Tell(); learns && told.Anew < 8 {
+				t.Errorf("%d were made anew in time", told.Anew)
+			}
+		})
 	}
 }

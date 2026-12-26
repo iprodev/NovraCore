@@ -173,6 +173,27 @@ func (l *Limits) Learned() Learned {
 		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged, Proved: l.proved}
 }
 
+// Least is the least that a port let through that was stopped within learnedFor, and the
+// least time one lived; 0 for none.
+func (l *Limits) Least() (packets int, lived time.Duration) {
+	if l == nil {
+		return 0, 0
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, s := range l.stops {
+		if now.Sub(s.At) >= learnedFor {
+			continue
+		}
+		if i == 0 || packets == 0 {
+			packets, lived = s.Packets, s.Lived
+		}
+		packets, lived = min(packets, s.Packets), min(lived, s.Lived)
+	}
+	return packets, lived
+}
+
 // calling is what is known of ports that begin as a call does.
 func (l *Limits) calling() calls {
 	if l == nil {

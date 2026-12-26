@@ -19,6 +19,7 @@ import (
 
 	"github.com/xtaci/smux"
 
+	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
@@ -83,6 +84,7 @@ type tunnel struct {
 	prove     bool                    // transport.Env.Prove
 	proveSize uint64                  // transport.Env.ProveSize
 	trial     *transport.Gate         // transport.Env.Trial
+	limits    func() *limits.Limits   // transport.Env.Limits
 	// quiet: the engine is leaving the stage, which makes its ways again
 	// no more (Quiet).
 	quiet atomic.Bool
@@ -119,11 +121,16 @@ type lane struct {
 	young int
 	addr  netip.Addr // where its own way reached, where that can be told
 
+	// newWay is told when it has another way of its own (renewing).
+	newWay chan struct{}
+
 	restoring atomic.Bool
 	// freshening: another connection is being made in place of its own
 	// way's (choked).
 	freshening atomic.Bool
 }
+
+func newLane(n int) *lane { return &lane{n: n, newWay: make(chan struct{}, 1)} }
 
 // lanesWanted is how many lanes are asked for.
 func (t *tunnel) lanesWanted() int { return int(t.wantLanes.Load()) }
@@ -134,9 +141,9 @@ const MaxLanes = 4
 // setup gives the tunnel what it dials with and what it is.
 func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
 	t.dial, t.keep, t.key, t.split, t.renew, t.log, t.ways = dial, env.Keep, ks.id(), env.Split, env.Renew, log, env.Ways
-	t.heldAfter, t.prove, t.proveSize, t.trial = env.HeldAfter, env.Prove, env.ProveSize, env.Trial
+	t.heldAfter, t.prove, t.proveSize, t.trial, t.limits = env.HeldAfter, env.Prove, env.ProveSize, env.Trial, env.Limits
 	t.wantLanes.Store(int32(min(max(env.Lanes, 1), MaxLanes)))
-	t.lanes = []*lane{{n: 0}}
+	t.lanes = []*lane{newLane(0)}
 	t.trouble = make(chan struct{}, 1)
 	t.done = make(chan struct{})
 }
@@ -213,7 +220,7 @@ func soonClosed(polite func(), m *wire.Meter) func() {
 // first way is filled by the server where that is asked for (Env.Prove), with
 // as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, shown: l.shown}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, shown: l.shown, limits: t.learned()}
 	if !t.last {
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
@@ -224,6 +231,15 @@ func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
 		}
 	}
 	return o
+}
+
+// learned is what was learned, on the network the device is on now, of how much a
+// connection like the tunnel's carries before the network stops it; nil, nothing.
+func (t *tunnel) learned() *limits.Limits {
+	if t.limits == nil || t.last {
+		return nil
+	}
+	return t.limits()
 }
 
 // addrOf is the address l reached, where it can be told.
@@ -629,7 +645,7 @@ func (t *tunnel) took(ln *lane, cs *clientSession, own *way, sh *shared, l *leg)
 	t.renewForLocked(ln, cs, l)
 	if want := t.lanesWanted(); ln.n == 0 && cs.d != nil && !t.last && len(t.lanes) < want {
 		for n := len(t.lanes); n < want; n++ {
-			t.lanes = append(t.lanes, &lane{n: n})
+			t.lanes = append(t.lanes, newLane(n))
 		}
 	}
 	t.saidUpLocked(ln, cs)
@@ -978,7 +994,7 @@ var errNoRenewal = errors.New("session: the server is of an older version and ca
 // renewForLocked starts renewing the lane's way in cs, where asked to and
 // the server, by l, can let a way go. Under t.mu.
 func (t *tunnel) renewForLocked(ln *lane, cs *clientSession, l *leg) {
-	if !t.renew.On() || t.last || cs.d == nil || !l.leaves || ln.renewsFor == cs {
+	if !t.renew.On() && t.limits == nil || t.last || cs.d == nil || !l.leaves || ln.renewsFor == cs {
 		return
 	}
 	ln.renewsFor = cs
@@ -996,27 +1012,43 @@ func pick[T ~int64 | ~uint64](r [2]T) T {
 	return r[0] + T(rand.Int64N(int64(r[1]-r[0])+1))
 }
 
-// renewing makes the lane's way anew when it is due (tunnel.renew), until
-// cs ends or is no longer the lane's.
+// anewRetry is how long after a connection could not be made anew before the network
+// stops the one there is it is tried again: twice as long after each more.
+const anewRetry = 500 * time.Millisecond
+
+// renewing makes the lane's way anew when it is due, by tunnel.renew, or sooner,
+// where it was learned that the network would stop it otherwise (tunnel.learned),
+// until cs ends or is no longer the lane's.
 func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 	every := renewCheck
 	if a := t.renew.After[0]; a > 0 && a/4 < every {
 		every = max(a/4, 10*time.Millisecond)
 	}
-	tick := time.NewTicker(every)
-	defer tick.Stop()
+	look := time.NewTimer(every)
+	defer look.Stop()
 	var (
 		of       *way
 		age      time.Duration
 		carry    uint64
 		failures int
+		not      time.Time // before which one is not made anew by what was learned
 	)
 	for {
+		var reached <-chan struct{}
+		if of != nil {
+			reached = of.reached
+		}
+		lim := t.learned()
+		_, _, changed := lim.Renew()
 		select {
 		case <-t.done:
 			return
-		case <-tick.C:
+		case <-look.C:
+		case <-reached:
+		case <-ln.newWay:
+		case <-changed:
 		}
+		look.Reset(every)
 		t.mu.Lock()
 		own, mine := ln.own, ln.cs == cs && !t.closed
 		t.mu.Unlock()
@@ -1027,16 +1059,34 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 			continue // being restored, or left
 		}
 		if own != of {
-			of, failures = own, 0
+			of, failures, not = own, 0, time.Time{}
 			age, carry = pick(t.renew.After), pick(t.renew.Bytes)
 		}
 		lived, carried := cs.d.wayUse(own)
-		if (age == 0 || lived < age) && (carry == 0 || carried < carry) {
+		soon, much, _ := lim.Renew()
+		learned := (soon > 0 && lived >= soon || much > 0 && carried >= much) && !time.Now().Before(not)
+		if !learned && (age == 0 || lived < age) && (carry == 0 || carried < carry) {
+			if soon > 0 || much > 0 {
+				next := every
+				if soon > lived {
+					next = min(next, soon-lived)
+				}
+				if left := time.Until(not); left > 0 {
+					next = min(next, left)
+				} else if much > 0 {
+					own.tell(much)
+				}
+				look.Reset(next)
+			}
 			continue
 		}
 		err := t.renewWay(ln, cs, own)
 		if err == nil {
-			t.log.Info("the way's connection was made anew", "after", lived.Round(time.Second), "carried", carried, "connection", connectionOf(ln.n, t.lanesWanted()))
+			t.log.Info("the way's connection was made anew", "after", lived.Round(100*time.Millisecond), "carried", carried, "connection", connectionOf(ln.n, t.lanesWanted()), "before the network stops it", learned)
+			if learned {
+				lim.Anew()
+			}
+			look.Reset(0) // the new one is looked at at once
 			continue
 		}
 		if errors.Is(err, errNoRenewal) {
@@ -1047,11 +1097,17 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		// tried again a while later.
 		failures++
 		wait := min(time.Minute<<min(failures-1, 4), 15*time.Minute)
-		if age > 0 {
-			age = lived + wait
-		}
-		if carry > 0 {
-			carry = carried + 64<<20
+		if learned {
+			wait = min(anewRetry<<min(failures-1, 7), time.Minute)
+			not = time.Now().Add(wait)
+			look.Reset(wait)
+		} else {
+			if age > 0 {
+				age = lived + wait
+			}
+			if carry > 0 {
+				carry = carried + 64<<20
+			}
 		}
 		t.log.Debug("the way's connection could not be made anew", "err", err, "again in", wait)
 	}
@@ -1438,6 +1494,10 @@ func (t *tunnel) replaceWay(ln *lane, cs *clientSession, old *way) error {
 // and answered for t.heldAfter, that the way held (transport.Env.HeldAfter).
 // Under t.mu.
 func (t *tunnel) heldLocked(ln *lane, cs *clientSession, own *way) {
+	select {
+	case ln.newWay <- struct{}{}:
+	default:
+	}
 	if t.heldAfter <= 0 || t.ways == nil || t.last || own == nil || cs.d == nil {
 		return
 	}
@@ -1491,7 +1551,7 @@ func (t *tunnel) SetLanes(n int) {
 		return // the lanes come with the first lane's session (took)
 	}
 	for k := len(t.lanes); k < n; k++ {
-		t.lanes = append(t.lanes, &lane{n: k})
+		t.lanes = append(t.lanes, newLane(k))
 	}
 	t.startLanesLocked()
 }

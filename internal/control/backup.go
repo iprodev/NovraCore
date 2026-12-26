@@ -135,6 +135,7 @@ func (s *Server) importBackup(access Access, p BackupImportParams) (BackupImport
 			s.Engine.ApplyBrowser(b.Settings.Ways)
 			s.Engine.ApplyCDN(b.Settings.CDN)
 			s.Engine.ApplyWARP(b.Settings.WARP)
+			s.Engine.ApplyWays(b.Settings.Ways)
 		}
 	}
 	return BackupImportResult{Profiles: len(b.Profiles), Settings: settings}, nil

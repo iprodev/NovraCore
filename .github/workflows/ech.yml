@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "ech or warp alone; both without it"
+        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port; all without it"
         default: ""
 
 permissions:
@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   warp:
-    if: inputs.only != 'ech'
+    if: inputs.only == '' || inputs.only == 'warp'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -61,6 +61,7 @@ jobs:
             echo "::add-mask::$name"
           done
       - name: names encrypted
+        if: ${{ inputs.only != 'h3' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
         run: go test -count=1 -v -run 'TestHidden|TestLiveECH' ./server
@@ -68,13 +69,15 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           NOVRA_LINK: ${{ secrets.ECH_LINK }}
-        run: go test -count=1 -v -timeout 20m -run TestLiveLink ./server
+        run: go test -count=1 -v -timeout 20m -run "${{ inputs.only == 'h3' && 'TestLiveH3' || 'TestLiveLink|TestLiveH3' }}" ./server
       - name: cloudflared
+        if: ${{ inputs.only != 'h3' }}
         run: |
           curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
       - name: a way through a quick tunnel
+        if: ${{ inputs.only != 'h3' }}
         env:
           NOVRA_CLOUDFLARED: /tmp/cloudflared
         run: go test -count=1 -v -run TestLiveWaysThroughCloudflare ./server

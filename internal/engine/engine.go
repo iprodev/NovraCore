@@ -252,9 +252,9 @@ type Engine struct {
 	// falses is what was found of the addresses applications were given
 	// on the local network, by network (falseaddr.go).
 	falses falsehoods
-	// ports is what the networks were seen to let through each of a
-	// server's ports.
-	ports portLimits
+	// limits is what the networks were seen to let a connection carry before
+	// they stop it, by the kind of way (ports.go).
+	limits learnedLimits
 	// onNetwork is the network last seen, for a while (networkNow).
 	onNetwork networkSeen
 	// forcedAt is when the session last had to leave a way (its way
@@ -424,6 +424,7 @@ func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Setting
 	e.ApplyBrowser(s.Ways)
 	e.ApplyCDN(s.CDN)
 	e.ApplyWARP(s.WARP)
+	e.ApplyWays(s.Ways)
 	if err := p.Validate(); err != nil {
 		return err
 	}

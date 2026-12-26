@@ -30,6 +30,7 @@ type Hopper struct {
 	ip     netip.Addr
 	ports  []uint16
 	every  time.Duration // 0: a port is not left by time
+	least  time.Duration // for which one is used, unless nothing comes on it
 	open   func() (*net.UDPConn, error)
 	limits *Limits
 	meter  *wire.Meter
@@ -82,6 +83,10 @@ type HopperConfig struct {
 	Ports []uint16
 	// Every is how often to go on to another port; 0, never by time alone.
 	Every time.Duration
+	// Least is how long each is used at the least, whatever was learned, unless
+	// nothing comes on it any more: a far end that is asked to follow a connection
+	// from one port of this end's to another too often gives it up.
+	Least time.Duration
 	// Open opens a socket. Where it is connected, it is to the server's one
 	// port.
 	Open func() (*net.UDPConn, error)
@@ -162,7 +167,7 @@ func NewHopper(c HopperConfig) (*Hopper, error) {
 		return nil, errors.New("udpway: no ports to hop over")
 	}
 	ip := c.Addr.Unmap()
-	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First,
+	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First,
 		peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, c.Ports[0])),
 		in:   make(chan []byte, 512), done: make(chan struct{}), deadline: deadline.New()}
 	s, err := h.socket()
@@ -252,7 +257,7 @@ func (h *Hopper) replaceLocked(old, fresh *socket) {
 // due reports whether f is to be left before the next packet.
 func (h *Hopper) due(f *flow, now time.Time) bool {
 	began := f.began.Load()
-	if began == 0 {
+	if began == 0 || now.UnixNano()-began < int64(h.least) {
 		return false
 	}
 	calls, every := h.limits.calling() == callsGo, h.every

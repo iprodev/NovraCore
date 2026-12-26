@@ -121,6 +121,8 @@ type OwnWay struct {
 	// Received is how many bytes have come on it from the far end; Taken, how
 	// many of the session's that went on it the far end is known to have.
 	Received, Taken uint64
+	// Carried is how many went and came on it, those of what frames them too.
+	Carried uint64
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count

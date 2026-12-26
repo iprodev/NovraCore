@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package limits is what was learned, on one network and of one kind of way over
+// TCP, of how much the network lets a connection carry before it stops it without a
+// word. Some stop each after so many packets, or so many bytes, or so long. Which of
+// these it goes by is not known, and need not be: of a connection it stopped all three
+// are, and one that is made anew at half of what the least were is made anew in time.
+// (What goes over UDP has the like for its ports, package udpway.)
+package limits
+
+import (
+	"log/slog"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+)
+
+const (
+	// learnedFor is how long what was learned stands.
+	learnedFor = 24 * time.Hour
+	// A connection was stopped by chance, and nothing is learned of it, where
+	// another carried more than passedTimes as much, by each of the three, within
+	// passedFor: whichever the network went by, that one was let go farther.
+	passedFor   = time.Hour
+	passedTimes = 2
+	// Few is fewer packets than a connection is made anew in time for: the server,
+	// which does not know of the limit, sends as many at once.
+	Few = 400
+	// After calm connections made anew with none stopped the next goes on for grows
+	// times as long; where one alone was ever stopped, which may have been chance,
+	// after calmOnce. From half of what the least carried that is twice as much as it
+	// did: where the network stops them, it stops that one well before, and it is
+	// known at once, which one that is made anew just as it is stopped would not tell.
+	// For heldFor after the last was stopped it stays at that half.
+	calm     = 64
+	calmOnce = 8
+	grows    = 4
+	heldFor  = time.Hour
+	// Beyond offAfter there is nothing to be made anew for: connections are, after
+	// so long, by themselves.
+	offAfter = 20 * time.Minute
+	// stopsKept is how many of the connections stopped are kept, and packetTakes how
+	// many bytes a packet stands for where packets are not counted, both ways
+	// together.
+	stopsKept   = 16
+	packetTakes = 650
+)
+
+// Carried is how much a connection carried, both ways together, until something last
+// came on it.
+type Carried struct {
+	Packets int           `json:"packets,omitempty"` // 0 where the system does not tell
+	Bytes   uint64        `json:"bytes"`
+	Lived   time.Duration `json:"lived"`
+}
+
+// packets are its packets, by its bytes where they are not known.
+func (c Carried) packets() int {
+	if c.Packets > 0 {
+		return c.Packets
+	}
+	return int(c.Bytes / packetTakes)
+}
+
+// far reports whether c is more than passedTimes as much as o by each of the three.
+func (c Carried) far(o Carried) bool {
+	return c.packets() > passedTimes*o.packets() && c.Bytes > passedTimes*o.Bytes && c.Lived > passedTimes*o.Lived
+}
+
+// Stop is a connection the network stopped, and when.
+type Stop struct {
+	At time.Time `json:"at"`
+	Carried
+}
+
+// Learned is what Limits learned, to be kept between runs.
+type Learned struct {
+	Stops []Stop `json:"stops,omitempty"`
+	// After and Bytes are when a connection is made anew; Known, how many were
+	// stopped since nothing was learned.
+	After time.Duration `json:"after,omitempty"`
+	Bytes uint64        `json:"bytes,omitempty"`
+	Known int           `json:"known,omitempty"`
+}
+
+// Stale reports whether so long has passed since a connection was last stopped that
+// what was learned says nothing of now.
+func (l Learned) Stale(now time.Time) bool {
+	return len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor
+}
+
+// Limits is what was learned. All the ways of the kind on the network have it
+// together. A nil Limits has learned nothing, and learns nothing.
+type Limits struct {
+	log  *slog.Logger
+	keep func()
+
+	mu    sync.Mutex
+	stops []Stop // the last, the oldest first
+	after time.Duration
+	bytes uint64
+	known int // how many were stopped, since nothing was learned
+	calm  int // how many were made anew since the last of them, or since after last grew
+	// live are the connections there are, and passed how much each of those carried
+	// that ended within passedFor.
+	live   map[*Conn]struct{}
+	passed []Stop
+	// changed is closed when after or bytes change, and another put in its place.
+	changed chan struct{}
+	// told are when the last of those stopped were made: each is told of once, though
+	// the way and the engine may both have found it stopped.
+	told []time.Time
+	// anew and again are how many connections were made anew before they were stopped,
+	// and how many were stopped since something was learned, that nobody was told of.
+	anew, again int
+}
+
+// Conn is a connection there is.
+type Conn struct {
+	of      *Limits
+	made    time.Time
+	carried func() Carried
+}
+
+// New returns a Limits that has learned what was kept, if that is not stale. keep,
+// if not nil, is called each time something was learned.
+func New(kept Learned, log *slog.Logger, keep func()) *Limits {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	l := &Limits{log: log, keep: keep, live: map[*Conn]struct{}{}, changed: make(chan struct{})}
+	if !kept.Stale(time.Now()) {
+		l.stops = kept.Stops[max(0, len(kept.Stops)-stopsKept):]
+		l.known = max(kept.Known, 1)
+		l.after, l.bytes = min(max(kept.After, 0), offAfter), kept.Bytes
+	}
+	return l
+}
+
+// Learned returns what l has learned.
+func (l *Limits) Learned() Learned {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Learned{Stops: slices.Clone(l.stops), After: l.after, Bytes: l.bytes, Known: l.known}
+}
+
+// Carries notes a connection made at made, of which carried says how much it has
+// carried so far; End, that it is no more.
+func (l *Limits) Carries(made time.Time, carried func() Carried) *Conn {
+	if l == nil {
+		return nil
+	}
+	c := &Conn{of: l, made: made, carried: carried}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.live[c] = struct{}{}
+	return c
+}
+
+// End notes that c is no more, last being how much it carried.
+func (c *Conn) End(last Carried) {
+	if c == nil {
+		return
+	}
+	l, now := c.of, time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.live, c)
+	// Of those that carried no more than another by any of the three one is enough.
+	l.passed = slices.DeleteFunc(l.passed, func(s Stop) bool {
+		return now.Sub(s.At) >= passedFor || s.packets() <= last.packets() && s.Bytes <= last.Bytes && s.Lived <= last.Lived
+	})
+	l.passed = append(l.passed, Stop{At: now, Carried: last})
+}
+
+// Renew is when a connection is to be made anew: once it is so old, or has carried so
+// many bytes; 0, not by that. changed is closed when that is another.
+func (l *Limits) Renew() (after time.Duration, bytes uint64, changed <-chan struct{}) {
+	if l == nil {
+		return 0, 0, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.after, l.bytes, l.changed
+}
+
+// Stopped learns from a connection, made at made, that the network stopped, and not the
+// line, having carried so much. It reports whether anything is learned of it: not where
+// it was stopped by chance.
+func (l *Limits) Stopped(made time.Time, s Carried) bool {
+	if l == nil {
+		return false
+	}
+	now := time.Now()
+	l.mu.Lock()
+	others := slices.Clone(l.passed)
+	live := slices.Collect(maps.Keys(l.live))
+	l.mu.Unlock()
+	// What a connection carries is asked with nothing held: it is held itself as it is
+	// noted here (Carries).
+	for _, c := range live {
+		if !c.made.Equal(made) {
+			others = append(others, Stop{At: now, Carried: c.carried()})
+		}
+	}
+	for _, o := range others {
+		if now.Sub(o.At) < passedFor && o.far(s) {
+			return false
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if slices.ContainsFunc(l.told, made.Equal) {
+		return false
+	}
+	l.told = append(l.told[max(0, len(l.told)-stopsKept):], made)
+	if len(l.stops) > 0 {
+		l.again++
+	}
+	l.stops = slices.DeleteFunc(l.stops, func(s Stop) bool { return now.Sub(s.At) >= learnedFor })
+	l.stops = append(l.stops, Stop{At: now, Carried: s})
+	l.stops = l.stops[max(0, len(l.stops)-stopsKept):]
+	l.known++
+	l.calm = 0
+	if s.packets() >= Few {
+		least := l.leastLocked(now, learnedFor)
+		l.setLocked(max(least.Lived/2, 1), max(least.Bytes/2, 1))
+	}
+	l.keepLocked()
+	return true
+}
+
+// leastLocked is the least of each that those carried that were stopped within d, after
+// Few packets or more. Under l.mu.
+func (l *Limits) leastLocked(now time.Time, d time.Duration) (least Carried) {
+	first := true
+	for _, s := range l.stops {
+		if s.packets() < Few || now.Sub(s.At) >= d {
+			continue
+		}
+		if first {
+			first, least = false, s.Carried
+		}
+		least = Carried{Packets: min(least.packets(), s.packets()), Bytes: min(least.Bytes, s.Bytes), Lived: min(least.Lived, s.Lived)}
+	}
+	return least
+}
+
+// Anew notes that a connection was made anew, by what was learned, and had not been
+// stopped.
+func (l *Limits) Anew() {
+	if l == nil {
+		return
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.anew++
+	if l.after == 0 && l.bytes == 0 {
+		return
+	}
+	switch l.calm++; {
+	case l.known == 1 && l.calm >= calmOnce:
+		l.growLocked(now, false)
+	case l.calm >= calm:
+		l.growLocked(now, true)
+	}
+}
+
+// growLocked has connections made anew after grows times as much; held, not after more
+// than half of what the least of those stopped lately carried. Under l.mu.
+func (l *Limits) growLocked(now time.Time, held bool) {
+	l.calm = 0
+	after, bytes := grows*l.after, grows*l.bytes
+	if least := l.leastLocked(now, heldFor); held && least.Lived > 0 {
+		after, bytes = max(min(after, least.Lived/2), l.after), max(min(bytes, least.Bytes/2), l.bytes)
+	}
+	if after >= offAfter {
+		after, bytes = 0, 0
+	}
+	l.setLocked(after, bytes)
+}
+
+// setLocked has connections made anew after so long, and so many bytes. Under l.mu.
+func (l *Limits) setLocked(after time.Duration, bytes uint64) {
+	was, wasBytes := l.after, l.bytes
+	if after == was && bytes == wasBytes {
+		return
+	}
+	l.after, l.bytes = after, bytes
+	close(l.changed)
+	l.changed = make(chan struct{})
+	switch {
+	case after == 0:
+		l.known, l.stops = 0, nil
+		l.log.Info("the network stops connections no more: they are made anew by their age alone again")
+	case was == 0:
+		l.log.Info("the network stops a connection after a while: from now on each is made anew before", "after", after.Round(100*time.Millisecond).String(), "KB", bytes>>10)
+	default:
+		l.log.Debug("when connections are made anew has changed", "after", after.Round(100*time.Millisecond).String(), "KB", bytes>>10)
+	}
+	l.keepLocked()
+}
+
+func (l *Limits) keepLocked() {
+	if l.keep != nil {
+		go l.keep()
+	}
+}
+
+// Told is what a report has of it.
+type Told struct {
+	// Least is the least a connection carried that was stopped: 0 for none.
+	Least Carried
+	// Anew is how many were made anew before that since it was last told, and Again
+	// how many were stopped all the same.
+	Anew, Again int
+}
+
+// Tell is what a report has of it, and what it was not told of before.
+func (l *Limits) Tell() (t Told) {
+	if l == nil {
+		return t
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, s := range l.stops {
+		if now.Sub(s.At) >= learnedFor {
+			continue
+		}
+		if t.Least == (Carried{}) || i == 0 {
+			t.Least = Carried{Packets: s.packets(), Bytes: s.Bytes, Lived: s.Lived}
+		}
+		t.Least = Carried{Packets: min(t.Least.Packets, s.packets()), Bytes: min(t.Least.Bytes, s.Bytes), Lived: min(t.Least.Lived, s.Lived)}
+	}
+	t.Anew, t.Again = l.anew, l.again
+	l.anew, l.again = 0, 0
+	return t
+}

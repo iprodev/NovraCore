@@ -46,11 +46,12 @@ func TestPortLimitsAreKeptByNetwork(t *testing.T) {
 	if l := on("wifi new"); l.Learned().After != 0 {
 		t.Errorf("on a network not known: %+v", l.Learned())
 	}
-	e.ports.nets[""] = udpway.NewLimits(learned(30, now), nil, nil)
+	ports := e.limits.ports[""]
+	ports.nets[""] = udpway.NewLimits(learned(30, now), nil, nil)
 	if on("").Learned().After != 30 {
 		t.Error("on one without a name it is not known for this run")
 	}
-	e.keepPorts()
+	ports.keep(e)
 	var kept map[string]udpway.Learned
 	if err := json.Unmarshal(mem.Kept(portsName), &kept); err != nil {
 		t.Fatal(err)
