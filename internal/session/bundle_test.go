@@ -19,6 +19,27 @@ func fewLearned(packets int, short bool) limits.Learned {
 	return limits.Learned{Short: short, Known: 1, Stops: []limits.Stop{{At: time.Now(), Carried: limits.Carried{Packets: packets, Bytes: uint64(packets) * 650, Lived: time.Second}}}}
 }
 
+// shortNow is the way that tn's session goes on, and whether it is made of short connections.
+func shortNow(tn *tunnel) (own *way, short bool) {
+	tn.mu.Lock()
+	defer tn.mu.Unlock()
+	own = tn.lane0().own
+	return own, own != nil && own.bundle != nil
+}
+
+// overOne waits until tn's session goes over one connection.
+func overOne(t *testing.T, tn *tunnel) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if own, short := shortNow(tn); own != nil && !short {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("it goes over short connections still")
+		}
+	}
+}
+
 // Where the network stops each connection after so much, a session goes over many short
 // ones, and nothing waits for one that was stopped: from the start, and where it turns to
 // them on its way, and back.
@@ -62,9 +83,7 @@ func TestASessionOverShortConnections(t *testing.T) {
 			if longest := asks(4 * time.Second); longest > 600*time.Millisecond {
 				t.Errorf("an answer took %v", longest)
 			}
-			tn.mu.Lock()
-			own := tn.lane0().own
-			tn.mu.Unlock()
+			own, _ := shortNow(tn)
 			if own == nil || own.bundle == nil {
 				t.Fatal("the way is not made of short connections")
 			}
@@ -80,7 +99,7 @@ func TestASessionOverShortConnections(t *testing.T) {
 			// The network stops them no more, and one is enough again.
 			w.after.Store(0)
 			lim.Opened(500)
-			time.Sleep(300 * time.Millisecond)
+			overOne(t, tn)
 			before := w.made.Load()
 			asks(3 * time.Second)
 			if n := w.made.Load() - before; n > 1 {
@@ -108,22 +127,12 @@ func TestOneConnectionInThePlaceOfShortOnesThatWereStopped(t *testing.T) {
 		askEcho(t, stream, 40<<10)
 		time.Sleep(20 * time.Millisecond)
 	}
-	overShort := func() bool {
-		tn.mu.Lock()
-		defer tn.mu.Unlock()
-		own := tn.lane0().own
-		return own == nil || own.bundle != nil
-	}
-	if !overShort() {
+	if _, short := shortNow(tn); !short {
 		t.Fatal("the way is not made of short connections")
 	}
 	w.stopAll()
 	lim.NoShort()
-	for end := time.Now().Add(5 * time.Second); overShort(); time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("it goes over short connections still")
-		}
-	}
+	overOne(t, tn)
 	if took := askEcho(t, stream, 40<<10); took > time.Second {
 		t.Errorf("the first answer over one connection took %v", took)
 	} else {

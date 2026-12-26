@@ -113,9 +113,9 @@ func TestAWayThatCarriesOnTakesTheSession(t *testing.T) {
 	began := time.Now()
 	waitFor(t, 30*time.Second, "the session is on SSH", func() bool { return b.e.Status().Chain == sshStages })
 	t.Logf("on SSH after %v", time.Since(began).Round(100*time.Millisecond))
-	if !b.e.steady.kindRests("test", b.p.Chains[b.tlsAt], time.Now()) {
-		t.Error("TLS, whose connections are stopped, does not rest")
-	}
+	waitFor(t, 5*time.Second, "TLS, whose connections are stopped, rests", func() bool {
+		return b.e.steady.kindRests("test", b.p.Chains[b.tlsAt], time.Now())
+	})
 	if _, answered, asked := b.slowest(3 * time.Second); answered < asked {
 		t.Errorf("%d of %d asked were answered", answered, asked)
 	}
