@@ -31,7 +31,7 @@ import (
 // the others are tried beside it. Some of them would come to nothing after a minute.
 //
 // And the next time there such a way is tried before those that failed there lately, and
-// after aheadOfShort of the others at the most.
+// those not tried there but for one (shortLast).
 
 // wholeEvery is how often a whole connection is tried beside short ones, and lookFirst as
 // above.
@@ -39,8 +39,6 @@ var (
 	wholeEvery = 10 * time.Minute
 	lookFirst  = 10 * time.Second
 )
-
-const aheadOfShort = 3
 
 // wholeTimes: a connection that carried more than so many times what one was stopped after
 // is not going to be.

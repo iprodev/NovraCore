@@ -251,3 +251,47 @@ func TestLimitsAreKept(t *testing.T) {
 		t.Errorf("a day later: after %v", after)
 	}
 }
+
+// After how few packets short connections are stopped, by those there were lately: the next
+// to fewest, but for those few that were stopped far sooner than the others went, as over a
+// port of one that was. It only comes down, until it is found that none are stopped.
+func TestShortConnectionsStoppedSooner(t *testing.T) {
+	stops := func(packets int) *Limits {
+		return New(Learned{Short: true, Known: 1, Stops: []Stop{{At: time.Now(), Carried: Carried{Packets: packets, Lived: time.Second}}}}, nil, nil)
+	}
+	few := func(l *Limits) int { n, _ := l.Short(); return n }
+	for _, tc := range []struct {
+		name string
+		over []int // packets; below 0, stopped after so many
+		want int
+	}{
+		{"none stopped", []int{30, 32, 31, 8, 33}, 53},
+		{"one, by chance", []int{30, 32, 31, -14, 33, 35, 30}, 53},
+		{"two by chance, among many", []int{30, 32, 31, -14, 33, 35, 30, 31, 29, 34, -9, 33, 32}, 53},
+		{"later than was known", []int{30, -56, 31, -54, 33}, 53},
+		{"a little sooner, now and then", []int{30, 32, -41, 33, 31, 35, 30, 32, -40, 33, 31, 30, -46}, 41},
+		{"and two by chance beside", []int{30, 32, -41, 33, -9, 31, 35, 30, 32, -40, 33, 31, 30, -14}, 40},
+		{"far sooner, each of them", []int{30, 32, 31, -21, -23, -22, -20}, 21},
+		{"by time: what each carried until then", []int{97, 95, 10, 10, -11, 10, -10, 10, -11}, 11},
+	} {
+		l := stops(53)
+		for _, n := range tc.over {
+			l.ShortOver(max(n, -n), n < 0)
+		}
+		if got := few(l); got != tc.want {
+			t.Errorf("%s: after %d packets, not %d", tc.name, got, tc.want)
+		}
+		if got := few(New(l.Learned(), nil, nil)); got != tc.want {
+			t.Errorf("%s: after %d packets, not %d, when it is known from before", tc.name, got, tc.want)
+		}
+		for range 2 * shortKept {
+			l.ShortOver(36, false)
+		}
+		if got := few(l); got != tc.want {
+			t.Errorf("%s: after %d packets, not %d, once many more were not stopped", tc.name, got, tc.want)
+		}
+		if l.Opened(300); few(l) != 0 {
+			t.Errorf("%s: something is left of it once one carried on", tc.name)
+		}
+	}
+}

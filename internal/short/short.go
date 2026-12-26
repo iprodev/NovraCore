@@ -185,9 +185,6 @@ type Config struct {
 	Client bool
 	// Changed, if set, is called when another connection may be needed (Need).
 	Changed func()
-	// Stopped, if set, is told of a connection that the network stopped before all of its
-	// share came through.
-	Stopped func(c *Conn)
 	// Most, if set, is told how many connections the server says the device may have, 0 for
 	// any number, as each is welcomed; and Tight, if set, says whether there is room for so
 	// few that one is let go as soon as nothing more is due on it.
@@ -301,7 +298,8 @@ type Conn struct {
 	lateAt       time.Time // when it was found late
 	gone         bool
 	cut          bool       // the far end, or the network, ended it
-	count        wire.Count // of one that was stopped
+	stopped      bool       // the network had stopped it before all that was put on it came
+	count        wire.Count // as it was let go
 }
 
 // New returns a stream with no connection yet.
@@ -444,9 +442,14 @@ func (c *Conn) Came() int {
 // N is the connection's number.
 func (c *Conn) N() uint32 { return c.n }
 
-// Count is what went and came on one that the network stopped, on the wire; zero where
-// that is not known.
-func (c *Conn) Count() wire.Count { return c.count }
+// Over is how c ended, once it is done: what went and came on it, on the wire, zero where
+// that is not known; and whether the network had stopped it before all of its share came
+// through.
+func (c *Conn) Over() (n wire.Count, stopped bool) {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return c.count, c.stopped
+}
 
 // Lived is how long it lived, until something last came on it.
 func (c *Conn) Lived() time.Duration {
@@ -996,6 +999,7 @@ func (s *Stream) lose(c *Conn) {
 // drop has the stream go over c no more. Under mu.
 func (s *Stream) drop(c *Conn) {
 	c.gone = true
+	c.count, _ = c.meter.Count() // before it is closed
 	s.again(c)
 	s.conns = slices.DeleteFunc(s.conns, func(o *Conn) bool { return o == c })
 	close(c.done)
@@ -1023,11 +1027,8 @@ func (s *Stream) tend() {
 			}
 		}
 		last = now
-		next, stopped := s.due(now)
+		next := s.due(now)
 		s.mu.Unlock()
-		for _, c := range stopped {
-			s.cfg.Stopped(c)
-		}
 		timer.Reset(max(next, time.Millisecond))
 		select {
 		case <-s.wake:
@@ -1038,9 +1039,8 @@ func (s *Stream) tend() {
 	}
 }
 
-// due does what is due now, and returns in how long the next is, and those found to have
-// been stopped by the network. Under mu.
-func (s *Stream) due(now time.Time) (next time.Duration, stopped []*Conn) {
+// due does what is due now, and returns in how long the next is. Under mu.
+func (s *Stream) due(now time.Time) (next time.Duration) {
 	next = time.Minute
 	in := func(at time.Time) bool {
 		d := at.Sub(now)
@@ -1071,10 +1071,8 @@ func (s *Stream) due(now time.Time) (next time.Duration, stopped []*Conn) {
 			// something since, and what went on it has not come still.
 			if in(c.lateAt.Add(closesAfter)) {
 				if s.heard.After(c.lateAt) && (c.brought < c.toldPut || c.meter.Owes()) {
-					c.count, _ = c.meter.Count() // before it is closed
-					if s.stats.Stopped++; s.cfg.Stopped != nil {
-						stopped = append(stopped, c)
-					}
+					c.stopped = true
+					s.stats.Stopped++
 				}
 				s.drop(c)
 			}
@@ -1108,7 +1106,7 @@ func (s *Stream) due(now time.Time) (next time.Duration, stopped []*Conn) {
 		}
 		time.AfterFunc(goodbye, func() { s.end(ErrClosed) })
 	}
-	return next, stopped
+	return next
 }
 
 func later(a, b time.Time) time.Time {

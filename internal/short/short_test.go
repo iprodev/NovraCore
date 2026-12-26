@@ -177,12 +177,7 @@ type pair struct {
 
 func newPair(l *line, share int) *pair {
 	p := &pair{l: l, share: share, pokes: make(chan struct{}, 1)}
-	p.a = New(Config{RTT: l.rtt, Client: true, Changed: p.poke, Stopped: func(*Conn) {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.stopped++
-		p.share = max(p.share*8/10, Least) // the next has less to carry
-	}})
+	p.a = New(Config{RTT: l.rtt, Client: true, Changed: p.poke})
 	p.b = New(Config{RTT: l.rtt})
 	p.dial()
 	go func() {
@@ -229,7 +224,19 @@ func (p *pair) dial() {
 	p.mu.Unlock()
 	a, b, _ := p.l.conn()
 	p.b.Add(b, h, nil)
-	p.a.Add(a, h, nil)
+	c, err := p.a.Add(a, h, nil)
+	if err != nil {
+		return
+	}
+	go func() {
+		<-c.Done()
+		if _, stopped := c.Over(); stopped {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.stopped++
+			p.share = max(p.share*8/10, Least) // the next has less to carry
+		}
+	}()
 }
 
 func (p *pair) close() {

@@ -44,6 +44,11 @@ const (
 	// barrenMost: after so many in a row that were let go at once they are as ones that
 	// could not be made.
 	barrenMost = 6
+	// Whether what is left for one's share is worth it goes by the fewest packets that
+	// making one of the last setupsKept took: one may have taken a few more by chance, up to
+	// setupMore of them while there were not so many yet.
+	setupsKept = 8
+	setupMore  = 3
 	// One that takes slowTimes as long to be made as they lately did, and slowLeast at the
 	// least, is waited for no longer before another is begun: it goes over a port, it may
 	// be, of one that the network stopped, and stops too. It is given up after giveUpTimes
@@ -76,6 +81,7 @@ type bundle struct {
 	barren  int           // how many in a row were let go at once (watch)
 	packets int           // after how many the network stops one, as last known
 	setup   int           // how many making the last one took
+	setups  []int         // and the last setupsKept
 	share   int
 }
 
@@ -123,12 +129,12 @@ func (t *tunnel) TakesShorts() bool { return !t.noShorts.Load() }
 // for each is not worth it.
 func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
 	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets}
-	if _, share := b.shareOf(l); share < short.Least {
+	if b.left(packets, setupOf(l)-setupMore) < short.Least {
 		lim.NoShort()
 		return l
 	}
 	rand.Read(b.id[:])
-	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: tookOf(l), Changed: b.poke, Stopped: b.stopped, Most: t.seats.Allow, Tight: func() bool { return tight(t.seats.Most()) }})
+	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: tookOf(l), Changed: b.poke, Most: t.seats.Allow, Tight: func() bool { return tight(t.seats.Most()) }})
 	b.add(l)
 	go b.keep()
 	return &leg{conn: b.st, raw: bundledRaw{l.raw, b.st}, close: b.close, resume: true, leaves: l.leaves, fills: l.fills, shorts: true,
@@ -147,13 +153,23 @@ func tookOf(l *leg) time.Duration {
 	return 0
 }
 
-// shareOf is how many packets making l took, and what is left for its share.
-func (b *bundle) shareOf(l *leg) (setup, share int) {
-	setup = shortSetup
+// setupOf is how many packets making l took.
+func setupOf(l *leg) int {
 	if c, ok := l.meter.Count(); ok && c.Passed > 0 {
-		setup = c.Passed
+		return c.Passed
 	}
-	return setup, b.left(b.packets, setup)
+	return shortSetup
+}
+
+// worthLocked reports whether what is left for one's share is worth it, where the network
+// stops one after packets; where it is not, no more are made. Under mu.
+func (b *bundle) worthLocked(packets int) bool {
+	setup := slices.Min(b.setups)
+	if len(b.setups) < setupsKept {
+		setup -= setupMore
+	}
+	b.over = b.over || b.left(packets, setup) < short.Least
+	return !b.over
 }
 
 // left is what is left for a connection's share where the network stops one after packets
@@ -172,17 +188,18 @@ func (b *bundle) add(l *leg) {
 	if packets, on := b.lim.Short(); on {
 		b.packets = packets
 	}
-	setup, share := b.shareOf(l)
-	if share < short.Least {
-		b.over = true
+	b.setup = setupOf(l)
+	b.setups = append(b.setups, b.setup)
+	b.setups = b.setups[max(0, len(b.setups)-setupsKept):]
+	if !b.worthLocked(b.packets) {
 		b.mu.Unlock()
 		b.lim.NoShort()
 		l.close()
 		return
 	}
 	b.n++
-	b.setup, b.share = setup, share
-	h := short.Hello{ID: b.id, N: b.n, Share: uint32(share), RTT: tookOf(l)}
+	b.share = max(b.left(b.packets, b.setup), short.Least)
+	h := short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: tookOf(l)}
 	b.mu.Unlock()
 	b.meter.Adopt(l.meter)
 	c := &bundled{l, b}
@@ -195,13 +212,18 @@ func (b *bundle) add(l *leg) {
 	}
 }
 
-// watch waits for c to be over: where the far end lets one after another go before anything
-// came on them, the next are made one at a time, and later and later.
+// watch waits for c to be over, and learns of how it ended. Where the far end lets one
+// after another go before anything came on them, the next are made one at a time, and later
+// and later.
 func (b *bundle) watch(c *short.Conn) {
 	<-c.Done()
 	barren := c.Barren()
+	n, stopped := c.Over()
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	packets := n.Passed
+	if packets == 0 {
+		packets = b.setup + c.Came()/short.Packet
+	}
 	switch {
 	case !barren:
 		b.barren = 0
@@ -209,6 +231,23 @@ func (b *bundle) watch(c *short.Conn) {
 		b.barren++
 	default:
 		b.failed = max(b.failed, 1) + 1
+	}
+	b.mu.Unlock()
+	if stopped {
+		b.t.log.Debug("the network stopped a short connection before all of its share came", "after packets", packets, "lived", roundTime(c.Lived()))
+	}
+	if barren {
+		return // it says nothing of the network
+	}
+	b.lim.ShortOver(packets, stopped)
+	if few, on := b.lim.Short(); stopped && on {
+		b.mu.Lock()
+		was := b.over
+		over := !b.worthLocked(few) && !was
+		b.mu.Unlock()
+		if over {
+			b.lim.NoShort()
+		}
 	}
 }
 
@@ -232,27 +271,6 @@ func (b *bundle) poke() {
 	default:
 	}
 }
-
-// stopped learns of a connection that the network stopped before all of its share came.
-func (b *bundle) stopped(c *short.Conn) {
-	n := c.Count()
-	packets := n.Passed
-	if packets == 0 {
-		packets = b.setupNow() + int(c.Came())/short.Packet
-	}
-	b.t.log.Debug("the network stopped a short connection before all of its share came", "after packets", packets, "lived", roundTime(c.Lived()))
-	b.lim.ShortStopped(packets)
-	packets, on := b.lim.Short()
-	b.mu.Lock()
-	over := on && !b.over && b.left(packets, b.setup) < short.Least
-	b.over = b.over || over
-	b.mu.Unlock()
-	if over {
-		b.lim.NoShort()
-	}
-}
-
-func (b *bundle) setupNow() int { b.mu.Lock(); defer b.mu.Unlock(); return b.setup }
 
 // keep makes connections as they are needed, until the stream is over.
 func (b *bundle) keep() {

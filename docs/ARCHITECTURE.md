@@ -2950,6 +2950,12 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   it is so for every way over TCP: tls, reality, ssh, scrambled TCP, a CDN and XHTTP. Each
   is made in the form that got through, a decoy's pause and all; not in pieces, nor with its
   name in pieces, as those take most of what the network lets one carry.
+- *In connecting.* Where one way after another comes up and is stopped so, of two kinds or
+  forms, and one of them with no name of its own to be seen, a way that carries on is looked
+  for for ten seconds: then the session begins over short connections, and the others are
+  tried beside it. (With UDP closed, some of them come to nothing after a minute.) The next
+  time there such a way has its turn after the others that worked on that network lately and
+  one that was not tried on it, and before those that failed.
 - *How much each carries.* With P the fewest packets a connection was stopped after, and S
   those that making it took, two thirds of P less S, 650 bytes to a packet; half of P for
   XHTTP. The client says a connection's share, the stream's name and its own number as each
@@ -2959,14 +2965,24 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   moment later, what came ahead of its order too, on any of the connections. A piece that is
   not, 0.7 s after it went or four round trips and 0.24 s, goes again on another, and the
   one it was on takes no more: late counts from the first byte that is not answered.
+- *Where nothing comes at all.* Then the others that stand ready may be stopped too, as they
+  are where a network lets each live for a second. They are in doubt until something comes on
+  one of them: new ones are made, on which what is due goes first, and once one could be made
+  those still in doubt are left. While nothing comes no more than 8 KB is under way on each,
+  so that there is room for the far end's word of it where P is less than was thought.
+- *One that hangs as it is made*, over a port of one that was stopped perhaps, keeps no other
+  waiting: after a second, or three times as long as making one takes, another is begun, and
+  it is given up after four seconds, or ten times as long.
 - *How many.* Three with room are ready while there is much to carry, more where making one
   takes long, twelve at the most; one while nothing but small words went for 30 s, so that a
   device in a pocket makes none. The server begins to fill one as it is made, with up to a
   megabyte waiting in the session.
-- *It goes on learning.* Of a short connection that is stopped before its share was used up
-  the packets are kept, and P is the second least of the last six. Where a share comes out
-  below 5 KB the network counts something else, time perhaps: it is left for an hour, and
-  ways go as they did.
+- *It goes on learning.* How many packets each short connection carried is kept, of the last
+  twenty-four, and whether it was stopped before its share was used up: P comes down to the
+  second least of those that were, unless more than three others went farther for each that
+  did not. (Some are stopped by chance: over a port that one had before which was stopped,
+  or went far, a few in a hundred and fewer.) Where a share comes out below 5 KB the network
+  counts something else, time perhaps: it is left for an hour, and ways go as they did.
 - *A way that carries on* is looked for at once, beside: each other kind is filled with more
   than twice P, and one that brings it takes the session. Every ten minutes one whole
   connection of the kind in use is tried so too: where it carries on nothing is short any

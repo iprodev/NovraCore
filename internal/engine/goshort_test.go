@@ -195,8 +195,9 @@ func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
 	}
 }
 
-// Those that can go over short connections are tried after three of the others at the most,
-// and before those that failed on the network lately.
+// Those that can go over short connections are tried after the others that worked on the
+// network lately, and one that was not tried there, and before the rest of those and the
+// ones that failed.
 func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
 	now := time.Now()
 	ssh := steadyChain(t, "ssh", "192.0.2.1:22", nil)
@@ -219,8 +220,10 @@ func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
 	if few := e.stoppedAfter("net", ssh).Few(); few != 50 {
 		t.Fatalf("known to be stopped after %d packets, not 50", few)
 	}
-	is(1, 3, 4, 0, 5, 6, 2)
-	for _, c := range chains[1:] {
+	is(1, 0, 3, 4, 5, 6, 2)
+	e.note("net", chains[5], connectedOnce, now)
+	is(1, 5, 0, 3, 4, 6, 2)
+	for _, c := range append(chains[1:], chains[5]) {
 		e.note("net", c, failedOnce, now)
 	}
 	is(0, 1, 2, 3, 4, 5, 6)
