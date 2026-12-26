@@ -1420,20 +1420,45 @@ bytes:
   on Linux and Android: the decoy's bytes stand in a page of the process's
   that is given to the socket's queue and not copied (`vmsplice`, `splice`);
   once they have left the machine with a small TTL, the page is written over
-  with the beginning of the real message, as two TLS records that end where
-  the decoy did, and the TTL is put back. It takes a round trip more. How far
-  the CDN is is counted by connections begun at once through 1 to 32 routers,
-  of which none is used (kept six hours for each /24 or /48); the decoy goes
-  through two fewer, and through one fewer each time it was found to have
-  arrived: nothing had to be sent again, and the server answers, or has
-  acknowledged all of it. Through eight fewer is the least; where it arrives
-  then too, as behind a box that makes TCP anew, no decoy goes on that network
-  for six hours. Nor does one after four in a row that nothing answered, or
-  that were answered with something else, the distance counted anew after two: a
-  system that copies what a socket is given (Linux before 4.17, over a device
-  that takes a packet from one place in memory alone) sends the decoy itself
-  again. To a server nearer than four routers none goes. A distance that was set is taken as it is, and none of this learned of
-  it. *With an urgent byte* in the middle of the name (`MSG_OOB`) the filter
+  with the beginning of the real message, the TTL is put back, and the rest goes.
+  Since core v0.90.0 that is a round trip after the decoy, 30 ms at the least and
+  500 ms at the most, as some filters see what comes right behind a packet ahead of
+  it; it takes two round trips more in all. And what the decoy stands for has the
+  real name in it: Chrome has its extensions in an order of chance, in half of them
+  the name behind the decoy's end, where a filter that reads on finds it; so the
+  order is drawn again until the name ends within the first 490 bytes of 517. It goes
+  in three TLS records: one ends in the middle of the name's domain (`example` of
+  `a.b.example.com`), so that no packet has that in one piece, and one where the
+  decoy did, so that the packet behind it begins with a record's header.
+  *How far the CDN is* is measured by connections that go through so many routers and
+  no more, of which none is used, in two rounds: through 4, 8, 12, 16, 20 and 24 at
+  once (where none is made, through those again, that were not told of, and 30); then
+  through each number from the last that was not enough to the first that was, both once
+  more, and the step below too where that one turns out to be enough. Each round is
+  waited out, half a second or two round trips and 100 ms, 2.5 s at the most: before
+  core v0.90.0 32 connections were begun at once and the first few made were enough,
+  so that one lost, or late behind an upload, had the CDN farther than it is, and the
+  decoys arrive. A round ends sooner only where the routers told of all that ended on
+  the way. On a network one is measured so at a time, and the others are compared with
+  it by three connections: two that go as far as a decoy would, and do not arrive, and
+  one that goes a router farther than the CDN is, and does. It is kept six hours for
+  each /24 or /48.
+  The decoy goes through two routers fewer, and through one fewer each time it was found
+  to have arrived (nothing had to be sent again, and the server answers, or has
+  acknowledged all of it), the distance being measured anew. Through eight fewer, or one
+  router, is the least; where it arrives then too, as behind a box that makes TCP
+  anew, no decoy goes to that address for six hours, and it is left where others
+  are tried; where none to another address was answered, none goes on the network. After
+  two in a row that nothing answered, or that were answered with something else, the
+  distance is measured anew and the next go through one router fewer than there are
+  alone, as the filter may be near the CDN and have seen none; after two more none goes
+  on the network for six hours: a system that copies what a socket is given (Linux
+  before 4.17, over a device that takes a packet from one place in memory alone) sends
+  the decoy itself again. Nothing at all within a second of the rest of the message, or
+  four round trips, not so much as that the CDN has it, is an answer that will not come;
+  where that much came it is waited for 3 s. To a server nearer than four routers none
+  goes. A distance that was set is taken as it is, and none of this learned of
+  it. *With an urgent byte* in the middle of the name's domain (`MSG_OOB`) the filter
   reads a name that is none, and the server's system takes the byte out again;
   this every system can. Where either cannot be done, the message goes as it
   is.
@@ -1442,7 +1467,7 @@ bytes:
   through, is not the same everywhere, and changes. `split` cuts the stream of
   TCP after its first bytes, two unless told otherwise, and leaves the record of
   TLS as it is: a filter that knows TLS by the first packet with something in it
-  reads too little there. `disorder` cuts it in the middle of the name and sends
+  reads too little there. `disorder` cuts it in the middle of the name's domain and sends
   the first piece with a TTL of one, and the second as usual: the first is lost at
   the first router, the server says that it has what comes after, and the system
   sends the first again, so that a filter farther on sees the second ahead of it,
