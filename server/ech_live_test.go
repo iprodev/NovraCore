@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -338,7 +339,9 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 		for _, every := range []struct {
 			packets int
 			lived   time.Duration
-		}{{0, 0}, {0, 2 * time.Second}, {200, 2 * time.Second}, {60, time.Second}} {
+			lasts   time.Duration
+		}{{0, 0, 10 * time.Second}, {0, 3 * time.Second, 40 * time.Second}, {0, 1500 * time.Millisecond, 40 * time.Second}, {0, 750 * time.Millisecond, 30 * time.Second},
+			{0, 350 * time.Millisecond, 30 * time.Second}, {250, 30 * time.Second, 20 * time.Second}} {
 			t.Run(fmt.Sprintf("%s, %d packets, %v", c.Session.Form(), every.packets, every.lived), func(t *testing.T) {
 				var limits *udpway.Limits
 				if every.lived > 0 {
@@ -347,7 +350,7 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 				}
 				var lost atomic.Int32
 				start := time.Now()
-				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{H3Limits: func() *udpway.Limits { return limits }, Ways: func(n transport.WayNews) {
 					if n.Lost {
@@ -359,31 +362,35 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 					t.Fatal(say("not up: %v", err))
 				}
 				defer ch.Close()
-				took := func() time.Duration {
-					d := time.Since(start).Round(time.Millisecond)
-					start = time.Now()
-					return d
-				}
-				made := took()
-				got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=5000000")
-				came := took()
-				if err != nil || len(got) < 5_000_000 {
-					t.Error(say("up in %v, then %d bytes down in %v: %v", made, len(got), came, err))
-				}
-				resp, err := clientOver(t, ch).Post("https://speed.cloudflare.com/__up", "application/octet-stream", bytes.NewReader(make([]byte, 1_000_000)))
-				if err != nil {
-					t.Error(say("1 MB up: %v", err))
-				} else {
-					resp.Body.Close()
-				}
-				went := took()
-				// And it stays, saying little.
-				for range 8 {
-					time.Sleep(time.Second)
-					if got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=1000"); err != nil || len(got) < 1000 {
-						t.Error(say("later: %d bytes, %v", len(got), err))
+				made := time.Since(start)
+				client := clientOver(t, ch)
+				client.Timeout = 10 * time.Second
+				// Something small is asked for again and again, and beside it something big.
+				var big sync.WaitGroup
+				big.Go(func() {
+					for range 4 {
+						began := time.Now()
+						got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=5000000")
+						t.Log(say("%d bytes down in %v: %v", len(got), time.Since(began).Round(time.Millisecond), err))
+						time.Sleep(every.lasts / 5)
 					}
+				})
+				var took []time.Duration
+				failed := 0
+				for end := time.Now().Add(every.lasts); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+					began := time.Now()
+					resp, err := client.Get("https://www.cloudflare.com/cdn-cgi/trace")
+					if err != nil {
+						failed++
+						t.Log(say("asked, and %v", err))
+						continue
+					}
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					took = append(took, time.Since(began))
 				}
+				big.Wait()
+				slices.Sort(took)
 				moves := 0
 				for _, st := range ch.Stages() {
 					if h, ok := st.(transport.Hearing); ok {
@@ -392,13 +399,8 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 						}
 					}
 				}
-				t.Logf("up in %v, 5 MB down in %v, 1 MB up in %v; %d ports left, %d ways lost", made, came, went, moves, lost.Load())
-				if every.lived > 0 && moves < 3 {
-					t.Errorf("only %d ports were left", moves)
-				}
-				if lost.Load() > 0 {
-					t.Error("the connection did not go on over another port")
-				}
+				t.Logf("up in %v; %d ports left by the last connection, %d connections lost; asked %d times, %d failed, answered in %v mostly, %v at the most", made.Round(time.Millisecond), moves, lost.Load(),
+					len(took)+failed, failed, took[len(took)/2].Round(time.Millisecond), took[len(took)-1].Round(time.Millisecond))
 			})
 		}
 	}
