@@ -85,6 +85,8 @@ const (
 	// came for staleFor.
 	freshFor = 55 * time.Second
 	staleFor = 150 * time.Second
+	// connsMost is how many connections a stream has at the most.
+	connsMost = 64
 	// unsentMost is how much is taken from the writer ahead of the connections that are
 	// to carry it, and window how much may be under way.
 	unsentMost = 64 << 10
@@ -267,6 +269,7 @@ type Conn struct {
 	said         bool // what came was said on it once
 	sayClose     bool
 	inflight     []span
+	lost         []span // what was under way when it was found late
 	made         time.Time
 	went         time.Time // when something last went or came
 	heard        time.Time
@@ -294,7 +297,7 @@ func (s *Stream) Add(rw io.ReadWriteCloser, h Hello, meter *wire.Meter) (*Conn, 
 	now := time.Now()
 	c := &Conn{s: s, rw: rw, meter: meter, n: h.N, share: int(h.Share), wake: make(chan struct{}, 1), done: make(chan struct{}), made: now, went: now, heard: now, progress: now}
 	s.mu.Lock()
-	if s.closed || s.closing || slices.ContainsFunc(s.conns, func(o *Conn) bool { return o.n == h.N }) {
+	if s.closed || s.closing || len(s.conns) >= connsMost || slices.ContainsFunc(s.conns, func(o *Conn) bool { return o.n == h.N }) {
 		s.mu.Unlock()
 		rw.Close()
 		return nil, ErrClosed
@@ -330,9 +333,9 @@ func (s *Stream) Stats() Stats {
 	return s.stats
 }
 
-// Need is how many connections there are to be with room, and how many there are; open is
-// how many there are at all.
-func (s *Stream) Need() (want, ready, open int) {
+// Need is how many connections there are to be with room, and how many there are; most is
+// how many more there may be at all.
+func (s *Stream) Need() (want, ready, most int) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -342,7 +345,7 @@ func (s *Stream) Need() (want, ready, open int) {
 			ready++
 		}
 	}
-	return min(Ready+moreEach*len(s.used), Most), ready, len(s.conns)
+	return min(Ready+moreEach*len(s.used), Most), ready, connsMost - len(s.conns)
 }
 
 // Room is how much may go on the connections there are now.
@@ -355,6 +358,20 @@ func (s *Stream) Room() (n int) {
 		}
 	}
 	return n
+}
+
+// Done is closed once the stream goes over c no more.
+func (c *Conn) Done() <-chan struct{} { return c.done }
+
+// Came is how much of its share went and came, as far as is known.
+func (c *Conn) Came() int {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	n := c.spent
+	for _, sp := range c.lost {
+		n -= counts(8 + int(sp.to-sp.from))
+	}
+	return max(n, 0)
 }
 
 // N is the connection's number.
@@ -765,7 +782,7 @@ func without(spans, came []span) []span {
 // isLate has c be used no more, what is under way on it going again on the others. Under
 // mu.
 func (s *Stream) isLate(c *Conn, now time.Time) {
-	c.lateAt = now
+	c.lateAt, c.lost = now, c.inflight
 	s.stats.Late++
 	s.late = append(s.late, told{n: c.n, put: c.put, until: now.Add(tellsFor)})
 	if s.untold.IsZero() {

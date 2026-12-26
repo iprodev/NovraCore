@@ -75,6 +75,9 @@ const (
 	// endian) of pad frames on the way it comes on, once nothing else is to
 	// go (noise.Fill).
 	frameFill = 10
+	// frameShort is the first on a connection that is one of the many a way is made of
+	// (noise.Short): which way's, its number and its share (short.Hello).
+	frameShort = 11
 )
 
 const (
@@ -276,6 +279,9 @@ func (d *durable) pingAfter(w *way, now time.Time) time.Duration {
 	if d.young(w, now) && d.cfg.youngPing > 0 {
 		every = min(d.cfg.youngPing, d.cfg.pingEvery)
 	}
+	if w.short {
+		every = shortPings
+	}
 	if !w.stalled && !w.settled() {
 		// Whether it goes on answering is to be known.
 		every = min(every, settleFirst/2)
@@ -417,6 +423,9 @@ type way struct {
 	ports   ports
 	movedAt time.Time
 	shown   string // wayOptions'
+	// short and bundle are wayOptions'.
+	short  bool
+	bundle *bundle
 	// last is a way over DNS: it answers soon, its queries being small,
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
@@ -907,6 +916,11 @@ type wayOptions struct {
 	// limits, if not nil, is what was learned of how much a connection like the way's
 	// carries before the network stops it.
 	limits *limits.Limits
+	// short: the way is made of many short connections, bundle being the client's end of
+	// them; rtt, how long a word takes on it there and back, where that is known.
+	short  bool
+	bundle *bundle
+	rtt    time.Duration
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -938,7 +952,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, shown: o.shown, name: o.name, from: o.from, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, shown: o.shown, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -961,6 +975,9 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		w.firstPing = now.Add(lo + time.Duration(mrand.Int64N(int64(hi-lo))))
 	default:
 		w.firstPing = now.Add(lo)
+	}
+	if w.short {
+		w.firstPing = now.Add(shortPings)
 	}
 	if len(d.ways) == 0 && d.next > peerHas {
 		// No way carried what was under way: all that the far end has
@@ -1177,7 +1194,24 @@ func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
 		w.chokeSaid = true
 		go w.onChoke(w)
 	}
-	return now.Sub(w.heard) >= d.cfg.deadAfter
+	return now.Sub(w.heard) >= d.deadAfter(w)
+}
+
+// deadAfter is how long nothing is heard on w before it is given up.
+func (d *durable) deadAfter(w *way) time.Duration {
+	if w.short {
+		return max(shortDead, 2*d.cfg.deadAfter)
+	}
+	return d.cfg.deadAfter
+}
+
+// ackAfter is how long what was read and received waits to be said on w, and how much of
+// it, at the most.
+func (d *durable) ackAfter(w *way) (delay time.Duration, step uint64) {
+	if w != nil && w.short {
+		return shortAcks, shortAckStep
+	}
+	return d.cfg.ackDelay, uint64(d.cfg.ackStep)
 }
 
 // portQuiet is since when nothing has come on the port w is on, an answer
@@ -1252,6 +1286,9 @@ func (d *durable) dueSince(w *way) time.Time {
 // before it is pinged.
 func (d *durable) soonAfter(w *way) time.Duration {
 	soon, rtt := d.cfg.soonPing, w.rtt
+	if w.short {
+		soon = max(soon, shortSoon)
+	}
 	if w.ports != nil {
 		soon, rtt = min(soon, soonPingPorts), w.ports.RTT()
 	}
@@ -1266,6 +1303,9 @@ func (d *durable) soonAfter(w *way) time.Duration {
 // it comes through all the while, and is heard of (lastWord). What is queued on
 // the line by the one in use does (behind). Under mu.
 func (d *durable) chokeAfter(w *way, now time.Time) time.Duration {
+	if w.short {
+		return max(shortChokes, 4*w.ownRTT())
+	}
 	return max(d.cfg.chokeAfter, 4*w.ownRTT(), transport.BehindTimes*d.behind(w, now))
 }
 
@@ -1881,6 +1921,9 @@ func (d *durable) brought(w *way, now time.Time) {
 // pinged; stallAfter, how long the ping may go unanswered before w is
 // passed over.
 func (d *durable) probeAfter(w *way) time.Duration {
+	if w.short {
+		return shortSoon
+	}
 	if w.rtt == 0 {
 		return 500 * time.Millisecond
 	}
@@ -2230,8 +2273,8 @@ func (d *durable) writeLoop(w *way) {
 			if w.pong {
 				ack(framePong, w.pongToken)
 				w.pong = false
-			} else if (d.consumed > d.toldRead || d.received > d.toldHas) && d.ackWay() == w &&
-				(d.consumed-d.toldRead >= uint64(d.cfg.ackStep) || d.received-d.toldHas >= uint64(d.cfg.ackStep) || now.Sub(d.since) >= d.cfg.ackDelay) {
+			} else if delay, step := d.ackAfter(w); (d.consumed > d.toldRead || d.received > d.toldHas) && d.ackWay() == w &&
+				(d.consumed-d.toldRead >= step || d.received-d.toldHas >= step || now.Sub(d.since) >= delay) {
 				ack(frameAck, 0)
 			}
 			sent := 0
@@ -2336,7 +2379,7 @@ func (d *durable) writeLoop(w *way) {
 				w.chokeSaid = true
 				go w.onChoke(w)
 			}
-			dead, counted := now.Sub(w.heard) >= d.cfg.deadAfter, false
+			dead, counted := now.Sub(w.heard) >= d.deadAfter(w), false
 			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.askedAt) >= q && now.Sub(w.lastWord()) >= q && !d.trying(w, w.silentSince(), now) && d.answeredEnough(w, now) {
 				dead, counted = true, true
 			}
@@ -2377,7 +2420,7 @@ func (d *durable) nextWake(w *way) time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
-	next := d.cfg.deadAfter - now.Sub(w.heard)
+	next := d.deadAfter(w) - now.Sub(w.heard)
 	owes, due := !w.pingAt.IsZero(), d.dueSince(w)
 	if w.lastPing.IsZero() {
 		next = min(next, w.firstPing.Sub(now))
@@ -2440,7 +2483,8 @@ func (d *durable) nextWake(w *way) time.Duration {
 		}
 	}
 	if !d.since.IsZero() && d.ackWay() == w {
-		next = min(next, d.cfg.ackDelay-now.Sub(d.since))
+		delay, _ := d.ackAfter(w)
+		next = min(next, delay-now.Sub(d.since))
 	}
 	return max(next, time.Millisecond)
 }
@@ -2501,21 +2545,33 @@ func writeHello(w io.Writer, h hello) error {
 }
 
 func readHello(r io.Reader) (hello, error) {
+	h, short, err := readFirst(r)
+	if err == nil && short != nil {
+		err = errProtocol
+	}
+	return h, err
+}
+
+// readFirst reads the client's first frame on a connection: a hello, or what one of the
+// many short ones of a way says (frameShort).
+func readFirst(r io.Reader) (h hello, short []byte, err error) {
 	buf := make([]byte, maxFrame)
 	typ, p, err := readFrame(r, buf)
 	if err != nil {
-		return hello{}, err
+		return hello{}, nil, err
+	}
+	if typ == frameShort {
+		return hello{}, p, nil
 	}
 	if typ != frameHello || len(p) != helloSize || p[0] != helloVersion {
-		return hello{}, errProtocol
+		return hello{}, nil, errProtocol
 	}
-	var h hello
 	h.join = p[1]&helloJoin != 0
 	h.split = p[1]&helloSplit != 0
 	h.instead = p[1]&helloInstead != 0
 	copy(h.id[:], p[2:])
 	h.received = binary.BigEndian.Uint64(p[2+idSize:])
-	return h, nil
+	return h, nil, nil
 }
 
 func writeWelcome(w io.Writer, status byte, received uint64) error {

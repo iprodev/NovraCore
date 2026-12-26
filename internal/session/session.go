@@ -58,7 +58,7 @@ func parseKeys(server, user string) (keys, error) {
 // without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad|noise.Fill|noise.FillMore, deviceName())
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad|noise.Fill|noise.FillMore|noise.Short, deviceName())
 		if agreed&noise.Ways == 0 {
 			agreed = 0
 		}
@@ -101,14 +101,18 @@ func checkProtocol(p string) error {
 
 // leg is a way's connection to the server, its handshake made.
 type leg struct {
-	conn   *noise.Conn
-	raw    net.Conn // what the handshake ran over, for deadlines
+	conn   io.ReadWriteCloser // *noise.Conn, or the many it is made of (bundle)
+	raw    net.Conn           // what the handshake ran over, for deadlines
 	close  func()
 	resume bool // the server keeps sessions that can move
 	leaves bool // and lets their ways go when asked (noise.Leave)
 	pads   bool // and takes pad frames (noise.Pad)
 	fills  bool // and fills a way when asked (noise.Fill)
 	more   bool // and with more than transport.ProofSize (noise.FillMore)
+	shorts bool // and takes a way that is made of short connections (noise.Short)
+	// short is what it is made of, if it is; rtt, how long a word takes on it then.
+	short *bundle
+	rtt   time.Duration
 	// meter counts the packets of the leg's connections.
 	meter *wire.Meter
 	// outgrown, if set, is closed once the link below has no room any
@@ -146,6 +150,7 @@ func (l *leg) agreedOn(agreed noise.Features) *leg {
 	l.pads = l.resume && agreed&noise.Pad != 0
 	l.fills = l.resume && agreed&noise.Fill != 0
 	l.more = l.fills && agreed&noise.FillMore != 0
+	l.shorts = l.resume && agreed&noise.Short != 0
 	return l
 }
 
@@ -335,17 +340,30 @@ var serverLeaves = true
 // variable for tests).
 var serverFillsMore = true
 
+// serverShorts says that a server takes a way that is made of short connections
+// (noise.Short); without, it is as one of before (a variable for tests).
+var serverShorts = true
+
 // Secured is a connection whose handshake is done, ready to Run.
 type Secured struct {
-	conn   *noise.Conn
+	conn   secured
 	pass   *Pass
 	user   []byte
 	resume bool // the session can move
 	leaves bool // and its ways be let go (noise.Leave)
 	pads   bool // and its ways take pad frames (noise.Pad)
 	fills  bool // and are filled when asked (noise.Fill)
-	way    Way
-	done   sync.Once
+	shorts bool // and are made of short connections (noise.Short)
+	// short: it is the many connections a way is made of, not one.
+	short bool
+	way   Way
+	done  sync.Once
+}
+
+// secured is what a session runs over: a connection (*noise.Conn), or many that are one.
+type secured interface {
+	io.ReadWriteCloser
+	Cork(d time.Duration)
 }
 
 // User returns the client's key, nil for a client without one.
@@ -402,6 +420,9 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		if serverFillsMore {
 			offer |= noise.FillMore
 		}
+		if serverShorts {
+			offer |= noise.Short
+		}
 	}
 	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
@@ -412,7 +433,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 	}
 	conn.Cork(corkFor)
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, way: way}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, way: way}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

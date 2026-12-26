@@ -91,6 +91,9 @@ const (
 	// FillMore: with Fill, the server fills a way with more than 64 KiB where
 	// so much is asked for, up to four times that.
 	FillMore Features = 1 << 5
+	// Short: with Ways, a connection may be one of many short ones that a session's
+	// way is made of, each with a share of what it carries (see package short).
+	Short Features = 1 << 6
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in
@@ -182,6 +185,7 @@ func FormatKey(k []byte) string { return hex.EncodeToString(k) }
 
 // Conn is an established Noise channel over a byte stream.
 type Conn struct {
+	took time.Duration // how soon the server answered the client's handshake
 	rw   io.ReadWriteCloser
 	send *noise.CipherState
 	recv *noise.CipherState
@@ -201,6 +205,10 @@ type Conn struct {
 
 // corkMax is the most a cork holds before it lets what it holds go.
 const corkMax = 16 << 10
+
+// Took is how soon the server answered the client's handshake: a round trip; 0 at the
+// server's end.
+func (c *Conn) Took() time.Duration { return c.took }
 
 // Cork holds what is written next until one more write comes, or for d,
 // so that the two go in one piece: the first things said on the channel,
@@ -323,10 +331,12 @@ func ClientFrom(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer F
 	if err := writeFrame(rw, msg); err != nil {
 		return nil, 0, err
 	}
+	asked := time.Now()
 	msg, err = readFrame(rw)
 	if err != nil {
 		return nil, 0, err
 	}
+	took := time.Since(asked)
 	payload, toServer, toClient, err := hs.ReadMessage(nil, msg)
 	if err != nil {
 		return nil, 0, fmt.Errorf("noise: handshake: %w", err)
@@ -341,7 +351,7 @@ func ClientFrom(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer F
 	if len(payload) > 1 {
 		agreed = Features(payload[1]) & offer
 	}
-	return &Conn{rw: rw, send: toServer, recv: toClient}, agreed, nil
+	return &Conn{rw: rw, send: toServer, recv: toClient, took: took}, agreed, nil
 }
 
 // Admit decides whether a client may open a session. user is the client's

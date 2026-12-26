@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/limits"
+	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/short"
+	"github.com/iprodev/novracore/internal/wire"
+)
+
+// A way that is made of short connections (noise.Short).
+//
+// Where the network stops each connection over TCP after few packets, and no other way
+// carries, what is one connection of a way's becomes many: a stream that goes over them one
+// after another and a few side by side, each with a share that is used up before the
+// network stops it (package short). To the session it is one way as any: it is joined to
+// it, answers its pings, is let go for another and lost as any is. The client makes the
+// connections, each as the way's one is made, in the form that got through; and the server
+// takes each for one of the stream its first frame names.
+
+const (
+	// shortPart is how much of what the network lets a connection carry its share is,
+	// with what making it takes.
+	shortPart = 2.0 / 3
+	// shortSetup is how many packets making a connection takes, where the system does not
+	// say.
+	shortSetup = 20
+	// A connection that could not be made is tried again after shortRetry, twice as long
+	// each time in a row, shortRetryMost at the most.
+	shortRetry     = 250 * time.Millisecond
+	shortRetryMost = 5 * time.Second
+)
+
+// bundle is the client's end of the connections of one way.
+type bundle struct {
+	t     *tunnel
+	lim   *limits.Limits
+	st    *short.Stream
+	id    [short.IDSize]byte
+	meter *wire.Meter // of all of them
+	pokes chan struct{}
+
+	mu      sync.Mutex
+	n       uint32 // the last one's number
+	making  int
+	failed  int // in a row
+	packets int // after how many the network stops one, as last known
+	setup   int // how many making the last one took
+	share   int
+}
+
+// connect makes a way's connection to the server: one, or, where it was learned that the
+// network stops each after few packets and nothing else carries, many short ones.
+func (t *tunnel) connect(ctx context.Context) (*leg, error) {
+	l, err := t.connectOne(ctx)
+	lim := t.learned()
+	packets, on := lim.Short()
+	if err != nil || !on {
+		return l, err
+	}
+	if !l.shorts {
+		// A server from before. (It may be another once it is brought up to date.)
+		t.noShorts.Store(true)
+		return l, nil
+	}
+	return t.ofShort(l, lim, packets), nil
+}
+
+// ofShort is the way's connection whose first short one is l; l itself, where what is left
+// for each is not worth it.
+func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
+	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets}
+	if _, share := b.shareOf(l); share < short.Least {
+		lim.NoShort()
+		return l
+	}
+	rand.Read(b.id[:])
+	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: tookOf(l), Changed: b.poke, Stopped: b.stopped})
+	b.add(l)
+	go b.keep()
+	return &leg{conn: b.st, raw: bundledRaw{l.raw, b.st}, close: b.close, resume: true, leaves: l.leaves, fills: l.fills, shorts: true,
+		short: b, rtt: tookOf(l), meter: b.meter, news: b.st.Heard, shown: l.shown}
+}
+
+// tookOf is how long a word takes to the server and back over l, as its handshake did.
+func tookOf(l *leg) time.Duration {
+	if c, ok := l.conn.(*noise.Conn); ok {
+		return c.Took()
+	}
+	return 0
+}
+
+// shareOf is how many packets making l took, and what is left for its share.
+func (b *bundle) shareOf(l *leg) (setup, share int) {
+	setup = shortSetup
+	if c, ok := l.meter.Count(); ok && c.Passed > 0 {
+		setup = c.Passed
+	}
+	part := b.t.part
+	if part == 0 {
+		part = shortPart
+	}
+	return setup, short.Share(b.packets, setup, part)
+}
+
+// add has the stream go over l too.
+func (b *bundle) add(l *leg) {
+	b.mu.Lock()
+	if packets, on := b.lim.Short(); on {
+		b.packets = packets
+	}
+	setup, share := b.shareOf(l)
+	if share < short.Least {
+		b.mu.Unlock()
+		b.lim.NoShort()
+		l.close()
+		return
+	}
+	b.n++
+	b.setup, b.share = setup, share
+	h := short.Hello{ID: b.id, N: b.n, Share: uint32(share), RTT: tookOf(l)}
+	b.mu.Unlock()
+	b.meter.Adopt(l.meter)
+	c := &bundled{l, b}
+	if err := writeFrame(c, frameShort, h.Append(nil)); err != nil {
+		c.Close()
+		return
+	}
+	b.st.Add(c, h, l.meter) // closes it where the stream is over
+}
+
+// bundled is one of the connections.
+type bundled struct {
+	l *leg
+	b *bundle
+}
+
+func (c *bundled) Read(p []byte) (int, error)  { return c.l.conn.Read(p) }
+func (c *bundled) Write(p []byte) (int, error) { return c.l.conn.Write(p) }
+func (c *bundled) Close() error {
+	c.b.meter.Leave(c.l.meter)
+	c.l.close()
+	return nil
+}
+
+func (b *bundle) poke() {
+	select {
+	case b.pokes <- struct{}{}:
+	default:
+	}
+}
+
+// stopped learns of a connection that the network stopped before all of its share came.
+func (b *bundle) stopped(c *short.Conn) {
+	n := c.Count()
+	packets := n.Passed
+	if packets == 0 {
+		packets = b.setupNow() + int(c.Came())/short.Packet
+	}
+	b.t.log.Debug("the network stopped a short connection before all of its share came", "after packets", packets, "lived", roundTime(c.Lived()))
+	b.lim.ShortStopped(packets)
+}
+
+func (b *bundle) setupNow() int { b.mu.Lock(); defer b.mu.Unlock(); return b.setup }
+
+// keep makes connections as they are needed, until the stream is over.
+func (b *bundle) keep() {
+	retry := time.NewTimer(time.Hour)
+	defer retry.Stop()
+	for {
+		want, ready, most := b.st.Need()
+		b.mu.Lock()
+		more := min(want-ready, most) - b.making
+		if b.failed > 0 {
+			more = min(more, 1-b.making) // one at a time, until one is made again
+		}
+		b.making += max(more, 0)
+		b.mu.Unlock()
+		for range more {
+			go b.dial(retry)
+		}
+		select {
+		case <-b.pokes:
+		case <-retry.C:
+		case <-b.st.Done():
+			b.meter.Cut()
+			return
+		}
+	}
+}
+
+// dial makes one connection more.
+func (b *bundle) dial(retry *time.Timer) {
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-b.st.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	b.mu.Lock()
+	if n := b.failed; n > 0 {
+		b.mu.Unlock()
+		select {
+		case <-time.After(min(shortRetry<<min(n-1, 6), shortRetryMost)):
+		case <-ctx.Done():
+		}
+		b.mu.Lock()
+	}
+	b.mu.Unlock()
+	l, err := b.t.connectOne(ctx)
+	if err == nil && !l.shorts {
+		l.close()
+		err = errors.New("the server takes no short connections any more")
+	}
+	b.mu.Lock()
+	b.making--
+	if err != nil {
+		b.failed++
+	} else {
+		b.failed = 0
+	}
+	failed := b.failed
+	b.mu.Unlock()
+	if err == nil {
+		b.add(l)
+	} else if ctx.Err() == nil {
+		b.t.log.Debug("a short connection could not be made", "err", err, "in a row", failed)
+	}
+	b.poke()
+}
+
+// close ends the way: what was written goes yet, for a moment.
+func (b *bundle) close() {
+	b.st.Close()
+	select {
+	case <-b.st.Done():
+	case <-time.After(politeMost):
+	}
+}
+
+// bundledRaw is where the first of them went, with the stream's own deadlines.
+type bundledRaw struct {
+	net.Conn
+	st *short.Stream
+}
+
+func (r bundledRaw) SetDeadline(t time.Time) error { return r.st.SetDeadline(t) }
+
+// ShortStats are what a way that is made of short connections did.
+type ShortStats struct {
+	short.Stats
+	// Packets is after how many packets the network stops a connection, as last known;
+	// Setup, how many making one takes, and Share, what is left for each.
+	Packets, Setup, Share int
+}
+
+func (b *bundle) stats() ShortStats {
+	st := b.st.Stats()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return ShortStats{Stats: st, Packets: b.packets, Setup: b.setup, Share: b.share}
+}
+
+// What goes on a way that is made of short connections comes, or goes again, by itself
+// (package short), and each word on it is some of a connection's share: less is said on it
+// than on another, and later.
+const (
+	// It is pinged after shortPings without a word, and given up after shortDead, at the
+	// server's end after as long again: many of them may be silent in their turn.
+	shortPings = 25 * time.Second
+	shortDead  = 90 * time.Second
+	// What was read and had is said after shortAcks, or once it is shortAckStep more.
+	shortAcks    = 400 * time.Millisecond
+	shortAckStep = 256 << 10
+	// A word is due on it this long after something went; and it is taken for choked once
+	// one was due for shortChokes.
+	shortSoon   = 2500 * time.Millisecond
+	shortChokes = 6 * time.Second
+	// shortWindow is how much is under way on it at the most, and shortAhead how much waits
+	// for it in the session, for what comes after not to wait behind it.
+	shortWindow = 1 << 20
+	shortAhead  = 32 << 10
+)
+
+// streamed is a server's end of a way that is made of short connections, as what a session
+// runs over.
+type streamed struct{ *short.Stream }
+
+func (streamed) Cork(time.Duration) {}
+
+// joinShort takes sec, a short connection, whose first frame said p, for one of the way it
+// is of, which it begins where it is the first. It returns when the connection ends, or,
+// of the first, when the way does.
+func (ss *Sessions) joinShort(ctx context.Context, sec *Secured, cfg ServerConfig, p []byte, handle func(context.Context, net.Conn)) {
+	h, err := short.ReadHello(p)
+	if err != nil || !sec.shorts {
+		sec.Close()
+		return
+	}
+	var name sessionName
+	copy(name.user[:], sec.user)
+	name.id = h.ID
+	ss.mu.Lock()
+	st, first := ss.shorts[name], false
+	if st == nil && h.N == 1 {
+		st, first = short.New(short.Config{Log: cfg.logger(), RTT: h.RTT}), true
+		ss.shorts[name] = st
+	}
+	ss.mu.Unlock()
+	// The answer goes with the first of the stream's bytes, in one piece.
+	sec.conn.Cork(corkFor)
+	if st == nil {
+		// Of a way that is over here: the client begins another.
+		sec.conn.Write(short.AppendWelcome(nil, short.WelcomeGone))
+		time.Sleep(2 * corkFor)
+		sec.Close()
+		return
+	}
+	sec.conn.Write(short.AppendWelcome(nil, short.WelcomeAdded))
+	c, err := st.Add(sec.conn, h, nil)
+	if err != nil {
+		sec.release()
+		if first {
+			ss.forgetShort(name)
+		}
+		return
+	}
+	if !first {
+		// The way runs under the first one's pass.
+		sec.release()
+		<-c.Done()
+		return
+	}
+	way := &Secured{conn: streamed{st}, pass: sec.pass, user: sec.user, resume: true, leaves: sec.leaves, fills: sec.fills, way: sec.way, short: true}
+	sec.pass = nil
+	defer ss.forgetShort(name)
+	defer st.Close()
+	ss.run(ctx, way, cfg, handle)
+}
+
+func (ss *Sessions) forgetShort(name sessionName) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	delete(ss.shorts, name)
+}
