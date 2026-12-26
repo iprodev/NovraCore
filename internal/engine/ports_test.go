@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -255,6 +256,13 @@ func TestTheOwnersWordIsInTheStatus(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	t.Cleanup(func() { stop(); <-done })
+	waitFor(t, 10*time.Second, "the server listens", func() bool {
+		conn, err := net.Dial("tcp", at)
+		if err == nil {
+			conn.Close()
+		}
+		return err == nil
+	})
 	link, err := srv.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)
@@ -265,7 +273,7 @@ func TestTheOwnersWordIsInTheStatus(t *testing.T) {
 	}
 	mem := &hintMemory{hints: map[string]relay.Hints{}, places: map[string]relay.Place{}}
 	connected := func() (*Engine, func()) {
-		e := New(Config{Registry: builtin.Registry(), Memory: mem, Network: func() string { return "wifi 1a2b" }})
+		e := New(Config{Registry: builtin.Registry(), Logger: testLog(t), Memory: mem, Network: func() string { return "wifi 1a2b" }})
 		ectx, stop := context.WithCancel(ctx)
 		over := make(chan struct{})
 		go func() { e.Run(ectx); close(over) }()
