@@ -164,8 +164,8 @@ func (e *Engine) limitTold(network string, c config.Chain, ports *wire.Ports) *r
 // the line, after how much it did. network is where its connection was made.
 func (e *Engine) limitStopped(network string, c config.Chain, n transport.WayNews) {
 	kind, over3 := limitKind(c)
-	if over3 {
-		return // of its ports it is learned as they are left
+	if over3 || n.Short != nil {
+		return // of its ports it is learned as they are left; and of short connections by each
 	}
 	e.limitsOn(network, kind).Stopped(n.Made, n.Idle, limits.Carried{Packets: n.Count.Passed, Bytes: cmp.Or(n.Carried, n.Count.BytesUp+n.Count.BytesDown, n.Received), Lived: n.Lived})
 }

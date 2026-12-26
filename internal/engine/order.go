@@ -59,7 +59,9 @@ func (e *Engine) standOf(network string, chains []config.Chain, i int, now time.
 	st.untested = e.untested(network, chains, c, now)
 	st.youngHere = e.steady.youngHere(network, c)
 	st.shaky = e.steady.shaky(network, c, now)
-	st.little, st.littleLately = e.carriesLittle(network, chains, c, now)
+	if _, short := e.overShort(network, c); !short {
+		st.little, st.littleLately = e.carriesLittle(network, chains, c, now)
+	}
 	return st
 }
 
@@ -168,6 +170,7 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 	chains := at.profile.Chains
 	chosen := chains[at.index]
 	network := e.netNow()
+	_, short := e.overShort(network, chosen)
 	usable := func(i int) bool {
 		c := chains[i]
 		if c.Off || c.OverDNS() || c.Peer() != chosen.Peer() {
@@ -178,6 +181,9 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 		}
 		if e.steady.kindRests(network, c, now) || e.steady.shaky(network, c, now) {
 			return false
+		}
+		if short && e.stoppedAfter(network, c).Few() > 0 {
+			return false // as the chosen one's are, and one that carries on is wanted
 		}
 		return i == at.index || !slices.ContainsFunc(extras, func(x *extra) bool { return x.index == i })
 	}

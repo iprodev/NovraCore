@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/limits"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+// Some networks stop every connection over TCP after fewer packets than one can be made
+// anew in time for (limits.Few): the server, which does not know of it, sends as many at
+// once. Where the chosen chain's are, and no other way is known to carry more, the session
+// goes over many short ones, each let go before (package short), in the form that got
+// through: that carries almost as one that is not stopped does.
+//
+// Such ways stay behind the others, before those over DNS: a way that carries on is looked
+// for beside them, filled with more than twice as much as the network stops one after, and
+// takes the session as soon as there is one. And every wholeEvery one whole connection of
+// the chosen chain is tried: if it carries on, the network stops them no more.
+
+// wholeEvery is how often a whole connection is tried beside short ones.
+var wholeEvery = 10 * time.Minute
+
+// wholeTimes: a connection that carried more than so many times what one was stopped after
+// is not going to be.
+const wholeTimes = 2
+
+// wholeFor is for how many bytes, of what a way is filled with, one packet stands that goes
+// or comes on it: two bring some 1,300 each, and a third says so.
+const wholeFor = 850
+
+// shortable is what was learned on network of connections of c's kind, where the way may be
+// made of short ones: not in pieces, or with its name in pieces, as making each would take
+// most of what the network lets one carry. nil where it may not.
+func (e *Engine) shortable(network string, c config.Chain) *limits.Limits {
+	if roadOf(c) != none {
+		switch formOf(c) {
+		case config.FormPieces, config.FormSNI:
+			return nil
+		}
+	}
+	return e.stoppedAfter(network, c)
+}
+
+// stoppedAfter is what was learned on network of connections of c's kind.
+func (e *Engine) stoppedAfter(network string, c config.Chain) *limits.Limits {
+	kind, over3 := limitKind(c)
+	if over3 {
+		return nil
+	}
+	return e.limitsOn(network, kind)
+}
+
+// overShort reports whether a way of c's on network goes over short connections, once it is
+// in use, and after how many packets the network stops one.
+func (e *Engine) overShort(network string, c config.Chain) (few int, on bool) {
+	return e.shortable(network, c).Short()
+}
+
+// takesShorts reports whether ch's server takes short connections.
+func takesShorts(ch *chain.Chain) bool {
+	for _, st := range ch.Stages() {
+		if s, ok := st.(interface{ TakesShorts() bool }); ok {
+			return s.TakesShorts()
+		}
+	}
+	return false
+}
+
+// inUse tells ch's stages that it is the chain in use now.
+func inUse(ch *chain.Chain) {
+	for _, st := range ch.Stages() {
+		if u, ok := st.(transport.User); ok {
+			u.InUse()
+		}
+	}
+}
+
+// goShort has the session go over short connections where the network stops those of the
+// chosen chain, at.index, after few packets, and none of extras is known to carry more. It
+// reports whether the session goes so, and after how many packets one is stopped.
+func (e *Engine) goShort(network string, chains []config.Chain, index int, chosen *chain.Chain, extras []*extra) (few int, on bool) {
+	c := chains[index]
+	lim := e.shortable(network, c)
+	if few, on = lim.Short(); on {
+		return few, takesShorts(chosen)
+	}
+	if few = lim.Few(); few == 0 || !takesShorts(chosen) || carriesOn(chains, extras, few) != nil || !lim.GoShort() {
+		return 0, false
+	}
+	e.steady.mended(network, c)
+	return few, true
+}
+
+// stoppedWays are ways that came up in a round of connecting in which none did that was not
+// stopped after its first packets, by their chain: open yet, for it is not known whether it
+// was the network or the line that stood still.
+type stoppedWays struct {
+	mu  sync.Mutex
+	all map[int]*silentWay
+}
+
+// keep keeps those of ways that keeps says, and lets the others go.
+func (w *stoppedWays) keep(ways []silentWay, keeps func(i int) bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, one := range ways {
+		if !keeps(one.index) || w.all[one.index] != nil {
+			go one.ch.Close()
+			continue
+		}
+		if w.all == nil {
+			w.all = map[int]*silentWay{}
+		}
+		w.all[one.index] = &one
+	}
+}
+
+// take takes the one of chain i; nil, there is none.
+func (w *stoppedWays) take(i int) *silentWay {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	one := w.all[i]
+	delete(w.all, i)
+	return one
+}
+
+// letGo lets go of all.
+func (w *stoppedWays) letGo() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, one := range w.all {
+		one.letGo()
+	}
+	w.all = nil
+}
+
+func (w *silentWay) letGo() {
+	if w != nil {
+		go w.ch.Close()
+	}
+}
+
+// shortFromNow has the ways of c's go over short connections on network where was, one of
+// them, was stopped after its first packets, as every other way was: ch, the same made
+// again, came up, and nothing comes on was still. It reports whether they do from now on.
+func (e *Engine) shortFromNow(ctx context.Context, s *session, network string, c config.Chain, ch *chain.Chain, was *silentWay) bool {
+	defer was.letGo()
+	lim := e.shortable(network, c)
+	if _, on := lim.Short(); on || !takesShorts(ch) || !silentSince(ctx, was.ch, was.p.heard) || ctx.Err() != nil {
+		return false
+	}
+	e.limitProved(network, c, attempt{err: errChoked, proof: was.p})
+	if !lim.GoShort() {
+		return false
+	}
+	e.keepTry(s, network, c, attempt{err: errChoked, proof: was.p, shown: shownOf(was.ch)})
+	e.steady.mended(network, c)
+	return true
+}
+
+// carriesOn is the one of extras, not over DNS, whose connection has carried more than
+// wholeTimes few packets; nil, none.
+func carriesOn(chains []config.Chain, extras []*extra, few int) *extra {
+	for _, x := range extras {
+		if x.index >= len(chains) || chains[x.index].OverDNS() || !standing(x.ch) {
+			continue
+		}
+		if own, ok := ownOf(x.ch); ok && own.Short == nil && packetsOf(own) > wholeTimes*few {
+			return x
+		}
+	}
+	return nil
+}
+
+// packetsOf is how many packets went and came on own, by its bytes where that is not known.
+func packetsOf(own transport.OwnWay) int {
+	return limits.Carried{Packets: own.Count.Passed, Bytes: max(own.Carried, own.Received)}.Many()
+}
+
+// wholeSize is with how much a way is filled to see that it carries on, where another's
+// connections are stopped after few packets.
+func wholeSize(few int) uint64 { return uint64((wholeTimes*few + few/4) * wholeFor) }
+
+// mended forgets that ways of c's kind were lost at its address on network, and does not
+// have it rest: what they were lost for is seen to.
+func (st *steady) mended(network string, c config.Chain) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if p := st.pairAtLocked(network, c); p != nil {
+		p.until, p.young, p.lastYoung, p.rests = time.Time{}, nil, time.Time{}, 0
+	}
+	ch := st.net(network).chain(c.Digest())
+	ch.inRow, ch.last = 0, time.Time{}
+}
+
+// tryWhole tries one whole connection of chain c of chains on network, beside the session
+// that goes over short ones, each of which the network stops after few packets.
+func (e *Engine) tryWhole(s *session, network string, chains []config.Chain, c config.Chain, few int) {
+	lim := e.shortable(network, c)
+	did := e.measureWhole(s.ctx, s, c, wholeSize(few))
+	if s.ctx.Err() != nil || e.netNow() != network {
+		return
+	}
+	passed := limits.Carried{Packets: did.proof.count.Passed, Bytes: did.proof.came}.Many()
+	switch {
+	case did.proof.health == healthy, passed > wholeTimes*few:
+		lim.Opened(passed)
+		e.noteLong(network, chains, c, transport.ProofMost)
+		s.pokeWays()
+	case errors.Is(did.err, errChoked):
+		e.log.Debug("a whole connection tried beside short ones was stopped: they are gone on with", append([]any{"chain", c.Stages()}, did.proof.attrs()...)...)
+		e.limitProved(network, c, did)
+	case did.err != nil:
+		e.log.Debug("a whole connection could not be tried beside short ones", "chain", c.Stages(), "err", did.err)
+	}
+}
+
+// measureWhole is measureWay, the way filled with size.
+func (e *Engine) measureWhole(ctx context.Context, s *session, c config.Chain, size uint64) attempt {
+	env := e.envAlone(c)
+	env.ProveSize = max(env.ProveSize, size)
+	return e.measureWith(ctx, s, c, env)
+}
+
+// limitProved learns from a, a way of c's made beside the one in use on network, that was
+// stopped as it was filled while that one answered.
+func (e *Engine) limitProved(network string, c config.Chain, a attempt) {
+	if p := a.proof; errors.Is(a.err, errChoked) && p.asked {
+		e.limitStopped(network, c, transport.WayNews{Made: p.heard.Add(-p.lived), Lived: p.lived, Received: p.came, Count: p.count})
+	}
+}

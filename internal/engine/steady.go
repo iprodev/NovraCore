@@ -636,10 +636,13 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 	now := time.Now()
 	if n.Lost && n.Choked {
 		e.limitStopped(network, c, n)
+		if e.shortable(network, c).Few() > 0 {
+			defer s.pokeWays() // it may have to go over short connections
+		}
 	}
 	e.fateOf(s, network, c, n)
-	short := n.Lost && n.Counted && e.noteShort(network, c, n.Received, n.Lived, now)
-	if n.Lost || n.Held {
+	short := n.Short == nil && n.Lost && n.Counted && e.noteShort(network, c, n.Received, n.Lived, now)
+	if n.Short == nil && (n.Lost || n.Held) {
 		e.noteLong(network, s.held().Chains, c, n.Received)
 	}
 	if n.Left || n.Held && n.Received < transport.ProofSize {

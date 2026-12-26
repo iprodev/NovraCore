@@ -80,6 +80,9 @@ var (
 	trialGrace     = time.Second
 	trialGraceMost = 6 * time.Second
 	trialAgain     = time.Second
+	// carriesWithin is how soon a way made beside short connections has to have shown
+	// that it carries on (goshort.go).
+	carriesWithin = 15 * time.Second
 )
 
 // errNotShared is why a chain cannot carry the session of another.
@@ -124,6 +127,10 @@ func (e *Engine) keepWays(s *session) {
 		lanesGiven bool
 		trialNot   time.Time
 		stalled    int // trials in a row in which nothing answered
+		// shortOf is the chosen chain last seen to go over short connections
+		// (goshort.go), and wholeAt, when a whole one is tried beside them.
+		shortOf *chain.Chain
+		wholeAt time.Time
 	)
 	rest := func(i int, now time.Time) {
 		resting[i] = now.Add(min(knob(&extraRest)<<min(failed[i], 5), extraRestMax))
@@ -206,6 +213,18 @@ func (e *Engine) keepWays(s *session) {
 				lanesGiven = true
 			}
 		}
+		// Each connection of the chosen chain's is stopped after few packets: the
+		// session goes over many of them, unless another way carries on.
+		few, short := e.goShort(network, at.profile.Chains, at.index, chosen, extras)
+		switch {
+		case !short:
+			shortOf = nil
+		case shortOf != chosen:
+			shortOf, wholeAt = chosen, now.Add(knob(&wholeEvery))
+		case !now.Before(wholeAt):
+			wholeAt = now.Add(knob(&wholeEvery))
+			s.work.Go(func() { e.tryWhole(s, network, at.profile.Chains, chosenChain, few) })
+		}
 		// Every way of the session silent: the line may be stalling.
 		silence := silenceOf(chosen)
 		if silence >= time.Second {
@@ -226,6 +245,9 @@ func (e *Engine) keepWays(s *session) {
 			case e.steady.shaky(network, at.profile.Chains[x.index], now) || e.steady.kindRests(network, at.profile.Chains[x.index], now):
 				letGo(x, "its ways do not hold on this network")
 				resting[x.index] = now.Add(steadyWindow)
+			case short && now.Sub(x.made) >= knob(&carriesWithin) && carriesOn(at.profile.Chains, []*extra{x}, few) == nil:
+				letGo(x, "it is not known to carry on where connections are stopped after few packets")
+				rest(x.index, now)
 			case standing(x.ch):
 				x.down = time.Time{}
 			case silence > 0:
@@ -239,6 +261,16 @@ func (e *Engine) keepWays(s *session) {
 		}
 		for len(extras) > want {
 			letGo(extras[len(extras)-1], "fewer ways are asked for")
+		}
+
+		// One that carries on takes the session from short connections.
+		if x := carriesOn(at.profile.Chains, extras, few); short && x != nil && now.Sub(lastPromote) >= promoteAfter {
+			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "it carries on, and the connections of the way before are stopped after few packets"}); err == nil {
+				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
+				chosenDown, lastPromote = time.Time{}, now
+				e.remember(at, x.index)
+			}
+			continue
 		}
 
 		// The chosen kind of way does not hold on this network: the
@@ -695,7 +727,7 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 // envAlone is what chain c is built with on its own, beside the session: a
 // session of its own, of one connection.
 func (e *Engine) envAlone(c config.Chain) transport.Env {
-	return e.learns(transport.Env{Logger: e.log, Prove: true, ProveSize: e.proofSize(e.networkNow(), time.Now()), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}, c)
+	return e.learns(transport.Env{Logger: e.log, Beside: true, Prove: true, ProveSize: e.proofSize(e.networkNow(), time.Now()), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}, c)
 }
 
 // envFor is what chain c of session s is built with: one connection to its
@@ -743,7 +775,13 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	defer cancel()
 	start, steps := time.Now(), phase.New()
 	c := e.resolversFor(bctx, s, i, network)
-	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, e.envFor(s, at.settings, profiled, split), c)
+	env := e.envFor(s, at.settings, profiled, split)
+	env.Beside = true
+	if few, on := e.overShort(network, at.profile.Chains[at.index]); on {
+		// One that carries on is looked for, to take the session.
+		env.ProveSize = max(env.ProveSize, wholeSize(few))
+	}
+	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, env, c)
 	did := attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	if err != nil {
 		if ctx.Err() == nil && counted {

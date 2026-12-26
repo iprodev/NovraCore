@@ -13,6 +13,7 @@ import (
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/short"
+	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
 
@@ -30,6 +31,8 @@ const (
 	// shortPart is how much of what the network lets a connection carry its share is,
 	// with what making it takes.
 	shortPart = 2.0 / 3
+	// xhttpPart is that of XHTTP's, of whose packets more go beside what it carries.
+	xhttpPart = 1.0 / 2
 	// shortSetup is how many packets making a connection takes, where the system does not
 	// say.
 	shortSetup = 20
@@ -61,18 +64,41 @@ type bundle struct {
 // network stops each after few packets and nothing else carries, many short ones.
 func (t *tunnel) connect(ctx context.Context) (*leg, error) {
 	l, err := t.connectOne(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// (Of a server of before, till it is brought up to date.)
+	t.noShorts.Store(!l.shorts)
 	lim := t.learned()
-	packets, on := lim.Short()
-	if err != nil || !on {
-		return l, err
+	if packets, on := t.overShort(lim); on {
+		return t.ofShort(l, lim, packets), nil
 	}
-	if !l.shorts {
-		// A server from before. (It may be another once it is brought up to date.)
-		t.noShorts.Store(true)
-		return l, nil
-	}
-	return t.ofShort(l, lim, packets), nil
+	return l, nil
 }
+
+// overShort reports whether the session is to go over short connections, and after how
+// many packets the network stops one.
+func (t *tunnel) overShort(lim *limits.Limits) (packets int, on bool) {
+	if t.whole || t.beside.Load() || t.noShorts.Load() {
+		return 0, false
+	}
+	return lim.Short()
+}
+
+// InUse implements transport.User.
+func (t *tunnel) InUse() {
+	if !t.beside.Swap(false) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, ln := range t.lanes {
+		ln.look()
+	}
+}
+
+// TakesShorts reports whether the server takes short connections, as far as is known.
+func (t *tunnel) TakesShorts() bool { return !t.noShorts.Load() }
 
 // ofShort is the way's connection whose first short one is l; l itself, where what is left
 // for each is not worth it.
@@ -257,19 +283,21 @@ type bundledRaw struct {
 
 func (r bundledRaw) SetDeadline(t time.Time) error { return r.st.SetDeadline(t) }
 
-// ShortStats are what a way that is made of short connections did.
-type ShortStats struct {
-	short.Stats
-	// Packets is after how many packets the network stops a connection, as last known;
-	// Setup, how many making one takes, and Share, what is left for each.
-	Packets, Setup, Share int
-}
-
-func (b *bundle) stats() ShortStats {
+// stats is how the way fares.
+func (b *bundle) stats() transport.ShortWay {
 	st := b.st.Stats()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return ShortStats{Stats: st, Packets: b.packets, Setup: b.setup, Share: b.share}
+	return transport.ShortWay{Made: st.Made, Late: st.Late, Stopped: st.Stopped, Packets: b.packets, Setup: b.setup, Share: b.share}
+}
+
+// shorts is how w fares as a way of short connections; nil, of one that is one.
+func (w *way) shorts() *transport.ShortWay {
+	if w.bundle == nil {
+		return nil
+	}
+	st := w.bundle.stats()
+	return &st
 }
 
 // What goes on a way that is made of short connections comes, or goes again, by itself

@@ -71,7 +71,9 @@ type Carried struct {
 	Lived   time.Duration `json:"lived"`
 }
 
-// packets are its packets, by its bytes where they are not known.
+// Many is how many packets it carried, by its bytes where that is not known.
+func (c Carried) Many() int { return c.packets() }
+
 func (c Carried) packets() int {
 	if c.Packets > 0 {
 		return c.Packets

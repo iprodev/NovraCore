@@ -306,6 +306,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s.logger = logger.With("component", XHTTPName)
+	s.tunnel.part = xhttpPart
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
 }

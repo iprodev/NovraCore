@@ -99,8 +99,9 @@ const (
 	writeBatch = 64 << 10
 	maxFrame   = 1<<16 - 1
 	// fillMost is how much a way is filled in all, however often it is
-	// asked: none of it is counted as the user's.
-	fillMost = transport.ProofMost
+	// asked: none of it is counted as the user's. (A server that takes no short
+	// connections fills one with transport.ProofMost.)
+	fillMost = 1 << 20
 )
 
 // durableConfig sets how a durable connection waits and keeps.
@@ -239,8 +240,9 @@ type WayLoss struct {
 	// Told: the way was told of as one that held. Made is when it was made.
 	Told bool
 	Made time.Time
-	// Idle is transport.WayNews.Idle.
-	Idle time.Duration
+	// Idle and Short are transport.WayNews'.
+	Idle  time.Duration
+	Short *transport.ShortWay
 }
 
 // attrs are what a log says of the loss: why the way was lost, how long it
@@ -1433,7 +1435,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		if errors.Is(err, errSilent) {
 			lived = max(lived-quiet, 0)
 		}
-		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle}
+		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle, Short: w.shorts()}
 		if w.onLost != nil {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
@@ -2103,7 +2105,7 @@ func (d *durable) wayState(w *way) (own transport.OwnWay, ok bool) {
 	if w == nil || w.gone {
 		return transport.OwnWay{}, false
 	}
-	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.flow.came, Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore()}, true
+	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.flow.came, Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore(), Short: w.shorts()}, true
 }
 
 // proof is what is known of whether w carries more than its first bytes

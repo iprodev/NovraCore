@@ -74,6 +74,10 @@ type Env struct {
 	// Limits, if set, is what was learned there of how much a connection over TCP of a
 	// way of this kind carries before the network stops it: it is made anew before.
 	Limits func() *limits.Limits
+	// Beside: the chain is made beside the one in use, or to see how it does: its way is
+	// one connection, and not many short ones (limits.Limits.Short), until the chain is the
+	// one in use (InUse). Whole: it never is made of short ones.
+	Beside, Whole bool
 	// Trial lets one connection made on trial through at a time, of all the
 	// stages' that carry the session, and the engine's own.
 	Trial *Gate
@@ -218,6 +222,9 @@ type WayNews struct {
 	// when the first went that was not answered: where that is long, it is not known
 	// after how much it was stopped, nor for what.
 	Idle time.Duration
+	// Short, if not nil, is how the way fared as one that was made of many short
+	// connections: what else is told of it says nothing of a connection then.
+	Short *ShortWay
 }
 
 // Renewal is when a stage that carries a session that can move, over a

@@ -826,6 +826,7 @@ func (e *Engine) Run(ctx context.Context) {
 					e.steady.didWell(s.network, s.held().Chains[s.index], how)
 				}
 				old := e.out.set(sw.chain)
+				inUse(sw.chain)
 				s.chain, s.since, s.warp, s.movedBefore = sw.chain, time.Now(), sw.warp, e.out.moved()
 				if sw.why != "" {
 					s.index = sw.to
@@ -1257,6 +1258,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	// The round being made; and whether a way that is stopped after its
 	// first packets is taken all the same (anyWay).
 	now, anyWay := newRound(), false
+	// Those of the round before that were stopped so, open yet, where the way may go over
+	// short connections (goshort.go).
+	var before stoppedWays
+	defer before.letGo()
 	stopped := func() event {
 		_, silent := now.end(-1)
 		for _, w := range silent {
@@ -1301,7 +1306,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		for tries := 1; notWARP != nil; tries++ {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, this, split), c)
+			env, was := e.envFor(s, s.settings, this, split), before.take(i)
+			env.Prove = env.Prove && was == nil // it was seen to be stopped
+			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
 			cancel()
 			if err == nil {
 				steps.Mark(phase.Up)
@@ -1309,7 +1316,13 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			took = time.Since(start)
 			if err != nil {
+				was.letGo()
 				break
+			}
+			if was != nil && e.shortFromNow(ctx, s, network, this, ch, was) {
+				e.shut(ch)
+				ch = nil
+				continue
 			}
 			now.answers(i)
 			if tries == 1 {
@@ -1464,7 +1477,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if r.Chain != nil {
 			e.noteTry(network, s.held().Chains, r.Index, won, time.Now())
 		}
-		e.settle(s.ctx, s, network, now, silent)
+		if r.Chain == nil {
+			before.keep(silent, func(i int) bool { return e.shortable(network, of(i)) != nil })
+		} else {
+			e.settle(s.ctx, s, network, now, silent)
+		}
 		if r.Chain == nil && len(silent) > 0 {
 			// Every way that came up was stopped after its first packets,
 			// and no other did: the one that carried the most is taken all
@@ -1479,6 +1496,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			now, anyWay = newRound(), true
 			again, ok := e.race(ctx, s, tries, holds, nil, try)
 			anyWay = false
+			before.letGo()
 			if !ok {
 				return stopped()
 			}

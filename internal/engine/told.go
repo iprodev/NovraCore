@@ -382,6 +382,7 @@ func (e *Engine) takeTries(peer, network string, now time.Time) []untoldTry {
 // the ways did here lately (fresh.go), and to be told to its server. Choked
 // is one that was silent while the way in use answered (measureWay).
 func (e *Engine) checked(s *session, network string, chains []config.Chain, i int, a attempt) {
+	e.limitProved(network, chains[i], a)
 	e.noteTry(network, chains, i, a, time.Now())
 	e.keepTry(s, network, chains[i], a)
 	s.tellSoon(false)
