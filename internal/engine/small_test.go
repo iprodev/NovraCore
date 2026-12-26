@@ -44,7 +44,7 @@ func (w *stingyWay) wait() {
 
 func newStingyWay(t *testing.T, target string, after int64) *stingyWay {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{Control: smallPackets}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ type littleBench struct {
 	fetching atomic.Bool
 }
 
-func newLittleBench(t *testing.T, ctx context.Context, after int64) *littleBench {
+func newLittleBench(t *testing.T, ctx context.Context, after int64, learn string) *littleBench {
 	t.Helper()
 	retry, first, off, most, look := smallRetry, bestFirst, bestOffDNS, bestDNSMax, bestLook
 	t.Cleanup(func() {
@@ -223,6 +223,7 @@ func newLittleBench(t *testing.T, ctx context.Context, after int64) *littleBench
 	settings.SOCKS5.Listen = "127.0.0.1:0"
 	settings.Health.Targets = []string{echo}
 	settings.Discovery.Enabled = false
+	settings.Ways.Learn = learn
 	if err := b.e.Connect(ctx, b.p, settings, ConnectOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func awaitThat(t *testing.T, within time.Duration, what string, ok func() bool) 
 func TestALittleKindIsTriedAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	b := newLittleBench(t, ctx, 40<<10)
+	b := newLittleBench(t, ctx, 40<<10, config.LearnAuto)
 	xhttp := b.p.Chains[b.x]
 
 	// XHTTP is tried, carries 40 KiB, and goes silent: DNS keeps the
@@ -362,7 +363,7 @@ func TestAProofComesOverOneConnection(t *testing.T) {
 	prove := proveFor
 	t.Cleanup(func() { proveFor = prove })
 	proveFor = time.Minute
-	b := newLittleBench(t, ctx, 40<<10)
+	b := newLittleBench(t, ctx, 40<<10, config.LearnAuto)
 	xhttp := b.p.Chains[b.x]
 	awaitThat(t, 3*time.Minute, "XHTTP was not tried on its own", func() bool {
 		tl := b.e.tally(b.network, xhttp, time.Now())
@@ -377,11 +378,11 @@ func TestAProofComesOverOneConnection(t *testing.T) {
 // A kind that takes the session after a proof, and then goes silent after
 // 100 KiB, before it carried a megabyte, is back behind DNS: the session
 // goes back to DNS, and the kind is tried again only after twice as long
-// as the time before.
+// as the time before. So it is where what a connection carries is not learned.
 func TestAKindThatFallsBackWaitsLonger(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	b := newLittleBench(t, ctx, 100<<10)
+	b := newLittleBench(t, ctx, 100<<10, config.LearnOff)
 	b.fetching.Store(true)
 	xhttp := b.p.Chains[b.x]
 	awaitThat(t, 2*time.Minute, "XHTTP, its proof passed, did not take the session", func() bool {
@@ -415,6 +416,37 @@ func TestAKindThatFallsBackWaitsLonger(t *testing.T) {
 	if k := b.e.kindNoteOf(b.network, b.p.Chains, xhttp, now.Add(smallFor+time.Hour)); k.tries != 0 {
 		t.Errorf("a day on, the waits did not begin anew: %d falls back", k.tries)
 	}
+}
+
+// Where it is learned, the kind that goes silent after 100 KiB keeps the session: it goes
+// over short connections, each let go before that, and is not left for the ways over DNS,
+// though its connections were lost having brought little; and what is asked is answered.
+func TestAKindThatFallsBackGoesOverShortConnections(t *testing.T) {
+	if !packetsCounted {
+		t.Skip("how many packets a connection carries is not told as on a network here")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	b := newLittleBench(t, ctx, 100<<10, config.LearnAuto)
+	b.fetching.Store(true)
+	xhttp := b.p.Chains[b.x]
+	awaitThat(t, 2*time.Minute, "XHTTP, its proof passed, did not take the session", func() bool {
+		return strings.Contains(b.e.Status().Chain, "xhttp")
+	})
+	awaitThat(t, time.Minute, "the session did not go over short connections once XHTTP went silent after 100 KiB", func() bool {
+		_, short := b.e.overShort(b.network, xhttp)
+		return short
+	})
+	since := b.e.Status().Since
+	asked, answered, made := b.asked.Load(), b.answered.Load(), b.stingy.made.Load()
+	time.Sleep(30 * time.Second)
+	if st := b.e.Status(); st.State != StateConnected || !strings.Contains(st.Chain, "xhttp") || !st.Since.Equal(since) {
+		t.Errorf("the session did not stay: %s over %s since %v, was %v", st.StateName, st.Chain, st.Since, since)
+	}
+	if a, n := b.answered.Load()-answered, b.asked.Load()-asked; float64(a) < 0.95*float64(n) {
+		t.Errorf("over short connections, %d of %d asked were answered", a, n)
+	}
+	t.Logf("over short connections: %d of %d asked answered, %d connections", b.answered.Load()-answered, b.asked.Load()-asked, b.stingy.made.Load()-made)
 }
 
 // quietPath passes datagrams to target, and none while silent.

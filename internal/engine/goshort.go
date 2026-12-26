@@ -230,6 +230,7 @@ func (e *Engine) tryWhole(s *session, network string, chains []config.Chain, c c
 	case did.proof.health == healthy, passed > wholeTimes*few:
 		lim.Opened(passed)
 		e.noteLong(network, chains, c, transport.ProofMost)
+		e.noteCarried(network, chains, c, true, time.Now())
 		s.pokeWays()
 	case errors.Is(did.err, errChoked):
 		e.log.Debug("a whole connection tried beside short ones was stopped: they are gone on with", append([]any{"chain", c.Stages()}, did.proof.attrs()...)...)

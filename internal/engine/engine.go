@@ -1813,7 +1813,12 @@ func (e *Engine) monitorFor(s *session) {
 			s.kindOn, s.kindFrom = kind, time.Now()
 		}
 		from := s.kindFrom
-		notes.little = func() bool { return e.littleSince(network, chains, c, from) }
+		notes.little = func() bool {
+			if _, short := e.overShort(network, c); short {
+				return false // each of its connections is to bring little (goshort.go)
+			}
+			return e.littleSince(network, chains, c, from)
+		}
 		// Only a session that can go on over another way, or a new
 		// connection, is left so soon: the streams of any other chain end
 		// with it, and it says nothing of whether its way answers.
