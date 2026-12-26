@@ -157,6 +157,21 @@ type ConnectParams struct {
 	Way *int `json:"way,omitempty"`
 }
 
+// DisconnectParams are the parameters of engine.disconnect.
+type DisconnectParams struct {
+	// By is who asked for it, one of askedBy, for the log to say; "" for
+	// one that does not say.
+	By string `json:"by,omitempty"`
+}
+
+// askedBy are those who may ask an app to disconnect, as the log names them.
+var askedBy = map[string]string{
+	"app":          "the app's button",
+	"notification": "the notification",
+	"tile":         "the quick settings tile",
+	"phone":        "the phone, which took the VPN away (onRevoke)",
+}
+
 // ProfileSummary is a profile as profiles.list gives it: what it is called
 // and what it is made of, without its keys.
 type ProfileSummary struct {

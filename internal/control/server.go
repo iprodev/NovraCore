@@ -347,6 +347,19 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		return s.Engine.Faster(ctx)
 
 	case MethodDisconnect:
+		var p DisconnectParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if p.By != "" {
+			by, ok := askedBy[p.By]
+			if !ok {
+				return nil, invalidParams("by: %q is none of app, notification, tile and phone", p.By)
+			}
+			if state := s.Engine.Status().State; state != engine.StateIdle {
+				s.logger().Info("disconnecting", "asked by", by, "while", state.String())
+			}
+		}
 		err := s.Engine.Disconnect(ctx)
 		if errors.Is(err, engine.ErrInvalidTransition) && s.Engine.Status().State == engine.StateIdle {
 			// Asked to be down, and down: that is no failure.
