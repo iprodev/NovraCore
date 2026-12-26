@@ -76,6 +76,15 @@ func TestLimitsLearn(t *testing.T) {
 	if none.left(now, true); !none.stopped(f, 45, 0, now) || none.stopped(f, 5, 0, now) {
 		t.Error("where nothing is learned a stopped port is told of all the same")
 	}
+
+	// What a report has of it: the least of each.
+	l = NewLimits(Learned{Stops: []Stop{{At: now.Add(-learnedFor), Packets: 9, Lived: time.Second}, {At: now, Packets: 90, Lived: 4 * time.Second}, {At: now, Packets: 200, Lived: 3 * time.Second}}}, nil, nil)
+	if n, lived := l.Least(); n != 90 || lived != 3*time.Second {
+		t.Errorf("the least is told as %d packets and %v", n, lived)
+	}
+	if n, lived := none.Least(); n != 0 || lived != 0 {
+		t.Errorf("of nothing learned: %d packets and %v", n, lived)
+	}
 }
 
 // Once a port was stopped each begins as a call does, and nothing is counted;

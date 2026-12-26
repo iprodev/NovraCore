@@ -197,6 +197,11 @@ own browser where the app has given one (the WebView's, in the Android app):
 `""` (the default) where there is one, `off` never. What goes on the wire is
 then the browser's. It is taken by the ways built from then on.
 
+`ways.learn` is whether how much a network lets a connection carry before it stops
+it without a word is learned, by network and kind of way, so that the next goes on over
+another before that: `auto` (the default, also when unset) or `off`, taken at once
+(since core v0.90.0).
+
 `subscriptions` is how subscriptions' pages are fetched: `user_agent`,
 what the engine calls itself to them (`Novra` when unset; one line, at
 most 200 bytes), and `on_open` (true unless set), for an app to fetch them all

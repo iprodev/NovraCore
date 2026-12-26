@@ -2067,7 +2067,8 @@ Noise channel:
   arrived, and is known to have; neither takes the way for lost. Without an
   answer in 10 s the way is closed all the same, and what it had under way
   goes on the others. A client renews its ways' connections so
-  (`transport.Renewal`, `settings.ways.renew`, on unless `"off"`): each
+  (`transport.Renewal`, `settings.ways.renew`, on unless `"off"`; sooner where the
+  network was seen to stop them, "How much a network lets a connection carry"): each
   session stage, for its own way not over DNS, makes a new connection once
   the one it has is older than a time picked at random between 20 and 40
   minutes, or has carried between 512 MiB and 1.5 GiB, joins it to the
@@ -2878,6 +2879,40 @@ share of messages answered within 3 s, and how long a page takes.
 (The lossy line does 88 to 95 % with nothing stopped.) A line that stands still
 for 4 s of every 30, and one of 60 Mbit/s, do as before, and nothing is learned
 on them.
+
+**How much a network lets a connection carry** (implemented, core v0.90.0). Some
+networks stop each connection without a word after so many packets, so many bytes or
+so long, whatever way it is of. How much that is is learned of the ways over TCP and
+over HTTP/3 too, by network and kind of way (`internal/engine/ports.go`: tls, reality,
+ssh, scrambled TCP, the ways through a CDN, and XHTTP to a CDN and straight to a server,
+each over TCP and over HTTP/3), for a day and between runs; the forms a kind begins in are
+one. `settings.ways.learn` set to `off` learns nothing, of QUIC's ports either.
+
+- *Over TCP* (`internal/limits`). Of a connection that the network stopped, and not the
+  line, wherever that is found (the 64 KiB asked of a new one, a way that is silent
+  while another answers, one lost where the next answers), three things are kept: how
+  many packets it carried, how many bytes, and for how long, until the last that came;
+  what is sent again after that is not counted (`wire.Count.Passed`). Which of them the
+  network goes by need not be known: from then on a connection is made anew, the way
+  it always was after half an hour or a gigabyte, at half the shortest time and half the
+  fewest bytes of the last day. It is made before the old one is let go, and nothing
+  waits. For fewer than 400 packets that is no help, the server sending as many at once,
+  and nothing changes.
+- *By chance.* Where another connection of the kind carried more than twice as much, by
+  all three, within the hour, nothing is learned of one that was stopped.
+- *Off again by itself.* After 64 connections made anew and none stopped the next goes on
+  for four times as long, though for an hour after the last was stopped not beyond half of
+  the least; after eight where one alone was ever stopped. Beyond 20 minutes nothing is
+  known any more. Four times and not two, for twice half of it is the limit itself: a
+  connection made anew just as it is stopped waits, and does not tell why.
+- *Over HTTP/3* a QUIC connection goes on over another port of the device's, as a way over
+  QUIC does over the server's (`udpway.Hopper` with the server's one port), also behind a
+  CDN: Cloudflare keeps a connection that moves so every two or three seconds, and gives
+  up one that does several times a second (`server/ech_live_test.go`, December 2026). So
+  a port is used for two seconds at the least, unless nothing comes on it any more.
+- *Told.* A report has what was learned with each way that connected (`limit`: `packets`,
+  `kb` and `ms`, the least of each; `renewed`, how many were made anew before that, and
+  `stopped`, how many were stopped all the same, since it was last told).
 
 **A port that begins as a call does** (implemented, core v0.83.0). Tests of
 others from inside Iran say that its filter tells a flow over UDP by its first

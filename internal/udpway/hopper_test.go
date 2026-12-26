@@ -223,6 +223,31 @@ func TestPortsAreLeftByPackets(t *testing.T) {
 	}
 }
 
+// A port is used for as long as is asked at the least, however few packets it was
+// learned to let through; but not where nothing comes on it any more.
+func TestAPortIsUsedForAWhile(t *testing.T) {
+	const least = 300 * time.Millisecond
+	one := newServerOf(t, 1, nil)
+	h := one.hopper(t, HopperConfig{Least: least, Limits: NewLimits(Learned{After: 6, Known: 2, Stops: []Stop{{At: time.Now(), Packets: 20, Call: true}}}, nil, nil)})
+	began := time.Now()
+	for i := 0; one.sockets() < 3 && time.Since(began) < 10*least; i++ {
+		if err := ask(h, string(rune('a'+i%26))); err != nil {
+			t.Fatalf("packet %d: %v", i, err)
+		}
+		if n, within := one.sockets(), time.Since(began); n > 1+int(within/least) {
+			t.Fatalf("%d sockets within %v", n, within)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := time.Since(began); n > 3*least {
+		t.Errorf("the third socket after %v", n)
+	}
+	h.Stopped()
+	if err := ask(h, "on another"); err != nil || one.sockets() != 4 {
+		t.Errorf("once nothing comes: %d sockets, %v", one.sockets(), err)
+	}
+}
+
 // lasts asks so many questions, going on to the next port each time nothing
 // comes, and returns at which it was so.
 func lasts(t *testing.T, h *Hopper, questions int) (silent []int) {
