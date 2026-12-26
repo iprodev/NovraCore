@@ -34,6 +34,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/iprodev/novracore/sharelink"
 )
 
 const (
@@ -83,6 +85,9 @@ type options struct {
 	resolvers                       []*resolver
 	port53                          port53
 	shut53, shut53At, direct        string
+	cdns, cdnList, synRate, always  int
+	filled, swaps                   float64
+	beside                          int
 }
 
 func main() {
@@ -156,7 +161,17 @@ func main() {
 	flag.BoolVar(&o.verbose, "v", false, "")
 	flag.StringVar(&o.name, "name", "", "what the run is called")
 	flag.StringVar(&o.results, "results", "", "a `file` to add the run's numbers to, a line of JSON")
+	flag.IntVar(&o.cdns, "cdns", 1, "how many addresses the CDN has, each in a network of its own; with more than one the client has them as the user's own")
+	flag.IntVar(&o.cdnList, "cdn-list", 0, "how many addresses there are in that list, those after the CDN's answering nothing: they begin 6 s apart, divided by as many")
+	flag.StringVar(&cdnName, "cdn-name", cdnName, "the name the CDN serves the server under")
+	flag.IntVar(&o.synRate, "syn-rate", 0, "how many connections over TCP may be begun in a second; the first packets of more are dropped")
+	flag.IntVar(&o.always, "always", 0, "at which of the CDN's addresses, from 1, a packet with something in it arrives however few routers it is to go through")
+	flag.Float64Var(&o.filled, "filled", 0, "the share of the line up that something else uses")
+	flag.IntVar(&o.beside, "beside", 0, "how many connections over TCP upload beside the client, as much as the line takes, from two seconds before it begins")
+	flag.Float64Var(&o.swaps, "swaps", 0, "how often, of 1, the filter sees two packets of one connection less than 10 ms apart the other way about")
+	flag.BoolVar(&o.rule.inOrder, "in-order", false, "the filter cuts a connection whose first packet with something in it is not the first")
 	flag.Parse()
+	moreCDNs(o.cdns)
 	if _, err := fmt.Sscanf(count, "%d-%d", &o.rule.lo, &o.rule.hi); err != nil {
 		if _, err := fmt.Sscanf(count, "%d", &o.rule.lo); err != nil {
 			fatal(err)
@@ -168,7 +183,18 @@ func main() {
 			fatal(err)
 		}
 	}
-	o.rule.allowed, o.rule.resets, o.rule.own, o.rule.dark = split(names), split(resets), map[string]string{cdnAddr: cdnName, serverAddr: "lab.test", webAddr: "web.lab.test"}, split(dark)
+	o.rule.allowed, o.rule.resets, o.rule.own, o.rule.dark = split(names), split(resets), map[string]string{serverAddr: "lab.test", webAddr: "web.lab.test"}, split(dark)
+	for _, a := range cdns {
+		o.rule.own[a] = cdnName
+	}
+	if o.cdns > 1 && o.settings == "" {
+		list := slices.Clone(cdns)
+		for i := 1; len(list) < o.cdnList; i++ {
+			list = append(list, fmt.Sprintf("198.19.%d.3", i))
+		}
+		b, _ := json.Marshal(map[string]any{"cdn": map[string]any{"addresses": list}})
+		o.settings = string(b)
+	}
 	if o.rule.kind == "time" {
 		o.rule.from, o.rule.to = span(till, "-")
 	}
@@ -217,7 +243,11 @@ func run(o *options) error {
 	if err != nil {
 		return fmt.Errorf("the client's network: %w", err)
 	}
-	sv, err := newSpace("203.0.113.254", serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32", operatorAddr+"/32")
+	more := []string{}
+	for _, a := range cdns[1:] {
+		more = append(more, a+"/32")
+	}
+	sv, err := newSpace("203.0.113.254", append(more, serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32", operatorAddr+"/32")...)
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
 	}
@@ -240,8 +270,15 @@ func run(o *options) error {
 			return err
 		}
 	}
+	l.synRate, l.swaps = o.synRate, o.swaps
+	if o.always > 0 {
+		l.always = cdns[o.always-1]
+	}
 	go l.up.run()
 	go l.down.run()
+	if o.filled > 0 {
+		go l.up.fill(o.filled)
+	}
 	go l.read(cl.tun, true)
 	go l.read(sv.tun, false)
 
@@ -276,6 +313,12 @@ func run(o *options) error {
 		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(o.settings), 0o600); err != nil {
 			return err
 		}
+	}
+	if o.beside > 0 {
+		for range o.beside {
+			go cl.in(uploadBeside)
+		}
+		time.Sleep(2 * time.Second)
 	}
 	log := filepath.Join(work, "client.log")
 	began := time.Now()
@@ -605,11 +648,7 @@ func startServer(o *options, sv *space) (string, error) {
 
 // only is link with the ways alone whose session's options keep is for.
 func only(link string, keep func(map[string]any) bool) (string, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(link, "novra://"))
-	if err != nil {
-		return "", err
-	}
-	b, err := io.ReadAll(flate.NewReader(bytes.NewReader(raw)))
+	b, err := sharelink.Profile(link) // of either packing
 	if err != nil {
 		return "", err
 	}
@@ -631,6 +670,25 @@ func only(link string, keep func(map[string]any) bool) (string, error) {
 	w.Close()
 	return "novra://" + base64.RawURLEncoding.EncodeToString(out.Bytes()), nil
 }
+
+// uploadBeside has something else on the client's machine upload over the line, and not
+// through the client.
+func uploadBeside() error {
+	c, err := net.Dial("tcp4", siteAddr+":9")
+	if err != nil {
+		return err
+	}
+	b := make([]byte, 16<<10)
+	for {
+		n, err := c.Write(b)
+		if err != nil {
+			return err
+		}
+		besideBytes.Add(int64(n))
+	}
+}
+
+var besideBytes atomic.Int64
 
 // site is what the user talks to, beyond the server: an echo and a page.
 func site() error {
@@ -1018,11 +1076,15 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	learned := map[string]int{}
 	for _, line := range strings.Split(string(log), "\n") {
 		for _, w := range []string{"stops each of the server's ports", "ports no more", "when the server's ports are left has changed", "nothing came on the server's port", "begins as a call",
-			"a decoy went ahead", "stopped a connection that showed its name", "made again behind another name", "no decoy goes", "went as it is"} {
+			"a decoy went ahead", "stopped a connection that showed its name", "made again behind another name", "no decoy goes on this network", "no decoy goes to one address", "went as it is", "a decoy arrived"} {
 			if strings.Contains(line, w) {
 				learned[w]++
 			}
 		}
 	}
 	fmt.Printf("%-34s filter: %s; log: %v\n", "", told, learned)
+	if o.beside > 0 {
+		fmt.Printf("%-34s beside, %d KB were uploaded, %.0f %% of the line\n", "", besideBytes.Load()/1000, 100*float64(besideBytes.Load())/(l.up.rate*(time.Since(l.began).Seconds())))
+	}
+	fmt.Printf("%-34s measured by %d first packets, %d at the most in a second, %d dropped\n", "", l.begun.n, l.begun.most, l.begun.dropped)
 }

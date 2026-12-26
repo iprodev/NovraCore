@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -20,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,10 +32,40 @@ import (
 // A CDN of the lab's own: it ends TLS for cdnName at an address beside the
 // server's, and passes on what comes to the server's port 80, as a CDN in its
 // "flexible" mode does. One that is asked for another name says so and ends it.
-const (
-	cdnAddr = "203.0.113.3"
-	cdnName = "cdn.lab.test"
-)
+const cdnAddr = "203.0.113.3"
+
+// cdnName is the name it serves the server under.
+var cdnName = "cdn.lab.test"
+
+// cdns are all the addresses it has, cdnAddr the first, each in a network of its own.
+var cdns = []string{cdnAddr}
+
+// moreCDNs has it answer at n addresses.
+func moreCDNs(n int) {
+	for i := 1; i < n; i++ {
+		cdns = append(cdns, fmt.Sprintf("198.18.%d.3", i))
+	}
+}
+
+func isCDN(addr string) bool { return slices.Contains(cdns, addr) }
+
+// several is one listener for some.
+type several struct {
+	net.Listener
+	came chan net.Conn
+}
+
+func (s *several) from(l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		s.came <- c
+	}
+}
+
+func (s *several) Accept() (net.Conn, error) { return <-s.came, nil }
 
 type front struct {
 	made, other atomic.Int64 // connections for its name, and for others
@@ -71,9 +103,19 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 	if err != nil {
 		return "", err
 	}
-	ln, err := net.Listen("tcp4", cdnAddr+":443")
+	// All of its addresses, but not those of others.
+	all, err := net.Listen("tcp4", cdnAddr+":443")
 	if err != nil {
 		return "", err
+	}
+	ln := &several{Listener: all, came: make(chan net.Conn)}
+	go ln.from(all)
+	for _, a := range cdns[1:] {
+		more, err := net.Listen("tcp4", a+":443")
+		if err != nil {
+			return "", err
+		}
+		go ln.from(more)
 	}
 	dialServer := func() (to net.Conn, err error) {
 		err = sv.in(func() (err error) { to, err = net.Dial("tcp4", serverAddr+":80"); return err })

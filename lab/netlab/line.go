@@ -35,6 +35,44 @@ type line struct {
 	hops, serverHops, filterAt int
 	says                       bool
 	taken                      *capture // what comes to the filter, if it is kept
+
+	// synRate, if set, is how many connections over TCP may be begun in a second: the
+	// first packets of more are dropped. always is an address that what a packet with
+	// something in it is for comes to, however few routers it may go through.
+	synRate int
+	always  string
+	// swaps is how often the filter sees two packets of the client's of one connection
+	// that are closer than swapWithin the other way about.
+	swaps float64
+
+	mu    sync.Mutex // what is done with the client's packets
+	held  map[flowKey]*heldPacket
+	syns  []time.Time // of the last second
+	begun beginnings
+}
+
+const swapWithin = 10 * time.Millisecond
+
+type heldPacket struct {
+	b []byte
+	t *time.Timer
+}
+
+// beginnings are the first packets of connections to the CDN that were to go through a
+// few routers alone, as to measure how far it is: how many, and how many at the most
+// in a second; and how many were dropped (synRate).
+type beginnings struct {
+	n, most, dropped int
+	at               []time.Time
+}
+
+func (b *beginnings) add(now time.Time) {
+	b.n++
+	b.at = append(b.at, now)
+	for now.Sub(b.at[0]) >= time.Second {
+		b.at = b.at[1:]
+	}
+	b.most = max(b.most, len(b.at))
 }
 
 // capture is a file of packets, as tcpdump writes and reads them.
@@ -75,6 +113,7 @@ type item struct {
 }
 
 type pipe struct {
+	mu    sync.Mutex
 	out   *os.File
 	q     chan item
 	delay time.Duration
@@ -91,6 +130,8 @@ func (p *pipe) send(b []byte, now time.Time) {
 	if p.loss > 0 && rand.Float64() < p.loss {
 		return
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.free.Before(now) {
 		p.free = now
 	}
@@ -106,6 +147,26 @@ func (p *pipe) send(b []byte, now time.Time) {
 	}
 }
 
+// fill has something else use a share of the line, as a big upload beside.
+func (p *pipe) fill(share float64) {
+	const size = 1400
+	every := time.Duration(size / (p.rate * share) * 1e9)
+	next := time.Now()
+	for {
+		next = next.Add(every)
+		time.Sleep(time.Until(next))
+		p.mu.Lock()
+		now := time.Now()
+		if p.free.Before(now) {
+			p.free = now
+		}
+		if p.free.Sub(now) <= backlog {
+			p.free = p.free.Add(time.Duration(size / p.rate * 1e9))
+		}
+		p.mu.Unlock()
+	}
+}
+
 func (p *pipe) run() {
 	for it := range p.q {
 		if d := time.Until(it.at); d > 0 {
@@ -117,10 +178,6 @@ func (p *pipe) run() {
 }
 
 func (l *line) read(from *os.File, up bool) {
-	p := &l.down
-	if up {
-		p = &l.up
-	}
 	for {
 		b := make([]byte, 2048)
 		n, err := from.Read(b)
@@ -134,35 +191,112 @@ func (l *line) read(from *os.File, up bool) {
 		if !l.port53.passes(b[:n], up) {
 			continue
 		}
-		hops := l.hops
-		if l.serverHops > 0 && n >= 20 && (string(b[16:20]) == string(serverIP) || string(b[16:20]) == string(webIP)) {
-			hops = l.serverHops
-		}
-		far := n >= 20 && b[0]>>4 == 4 && up && hops > 0 && int(b[8]) <= hops
-		if !far || int(b[8]) > l.filterAt {
-			l.taken.take(b[:n], now)
-			back, on, passes := l.rule.passes(b[:n], up, now, l.open.Load())
-			for _, p := range back {
-				l.down.send(p, now)
-			}
-			if on != nil {
-				l.up.send(on, now)
-			}
-			if !passes {
-				continue
-			}
-		}
-		if far {
-			if at := int(b[8]) - 1; l.says && at >= 0 {
-				l.down.send(tooFar(router(at), b[:n]), now)
-			}
+		if up && l.swaps > 0 {
+			l.swap(b[:n])
 			continue
 		}
-		if up {
-			l.rule.arrives(b[:n])
-		}
-		p.send(b[:n], now)
+		l.pass(b[:n], up, now)
 	}
+}
+
+// swap is pass for the client's packets where the filter may see two that are close
+// the other way about: each with something in it waits for another of its connection.
+func (l *line) swap(b []byte) {
+	h := int(b[0]&15) * 4
+	s, ok := segmentOf(b, h)
+	if len(b) < h+20 || b[9] != 6 || !ok || len(s.payload) == 0 || binary.BigEndian.Uint16(b[h+2:]) != 443 {
+		l.pass(b, true, time.Now())
+		return
+	}
+	k := flowKey{6, netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[12:16])), binary.BigEndian.Uint16(b[h:])), netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[16:20])), 443)}
+	l.mu.Lock()
+	first := l.held[k]
+	if first != nil && first.t.Stop() {
+		delete(l.held, k)
+		l.mu.Unlock()
+		two := [][]byte{first.b, b}
+		if rand.Float64() < l.swaps {
+			two[0], two[1] = b, first.b
+		}
+		for _, b := range two {
+			l.pass(b, true, time.Now())
+		}
+		return
+	}
+	if l.held == nil {
+		l.held = map[flowKey]*heldPacket{}
+	}
+	one := &heldPacket{b: b}
+	one.t = time.AfterFunc(swapWithin, func() {
+		l.mu.Lock()
+		if l.held[k] == one {
+			delete(l.held, k)
+		}
+		l.mu.Unlock()
+		l.pass(b, true, time.Now())
+	})
+	l.held[k] = one
+	l.mu.Unlock()
+}
+
+// pass takes a packet to the filter, or what is before it, and on.
+func (l *line) pass(b []byte, up bool, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	p := &l.down
+	if up {
+		p = &l.up
+	}
+	n := len(b)
+	hops := l.hops
+	if l.serverHops > 0 && n >= 20 && (string(b[16:20]) == string(serverIP) || string(b[16:20]) == string(webIP)) {
+		hops = l.serverHops
+	}
+	far := n >= 20 && b[0]>>4 == 4 && up && hops > 0 && int(b[8]) <= hops
+	if up && n >= 40 && b[0]>>4 == 4 && b[9] == 6 {
+		h := int(b[0]&15) * 4
+		s, ok := segmentOf(b, h)
+		if ok && s.flags&0x12 == 2 {
+			for len(l.syns) > 0 && now.Sub(l.syns[0]) >= time.Second {
+				l.syns = l.syns[1:]
+			}
+			few := int(b[8]) <= 32 && isCDN(netip.AddrFrom4([4]byte(b[16:20])).String())
+			if few {
+				l.begun.add(now)
+			}
+			if l.synRate > 0 && len(l.syns) >= l.synRate {
+				l.begun.dropped++
+				return
+			}
+			l.syns = append(l.syns, now)
+		}
+		if ok && len(s.payload) > 0 && netip.AddrFrom4([4]byte(b[16:20])).String() == l.always {
+			far = false
+		}
+	}
+	if !far || int(b[8]) > l.filterAt {
+		l.taken.take(b, now)
+		back, on, passes := l.rule.passes(b, up, now, l.open.Load())
+		for _, p := range back {
+			l.down.send(p, now)
+		}
+		if on != nil {
+			l.up.send(on, now)
+		}
+		if !passes {
+			return
+		}
+	}
+	if far {
+		if at := int(b[8]) - 1; l.says && at >= 0 {
+			l.down.send(tooFar(router(at), b), now)
+		}
+		return
+	}
+	if up {
+		l.rule.arrives(b)
+	}
+	p.send(b, now)
 }
 
 // rule is what a filter lets through.
@@ -207,6 +341,9 @@ type rule struct {
 	// to come to the CDN, or to the server itself, alone.
 	allowed, resets []string
 	own             map[string]string // by the address
+	// inOrder: a connection is cut whose first packet with something in it is not the
+	// first of what it has.
+	inOrder bool
 	// reads is how much the filter puts together to read a name (names.go), and
 	// answers what the client gets where one is cut: "reset", or "page", a page of
 	// the filter's own ahead of that.
@@ -290,7 +427,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	if r.kind == "dns" {
 		call = proto == 17 && up && isQuery(b[h+8:])
 	}
-	toCDN := k.server.Addr().String() == cdnAddr
+	toCDN := isCDN(k.server.Addr().String())
 	if len(r.dark) > 0 && !open {
 		what := "server"
 		switch {
@@ -347,6 +484,9 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 			if !f.began0 {
 				// Of what it is, one that goes by the first packet knows by that.
 				f.began0 = true
+				if r.inOrder && s.seq != f.hello.isn+1 {
+					f.hello.name, f.hello.done = "(out of order)", true
+				}
 				f.noTLS = r.reads == "first" && !(len(s.payload) >= 5 && s.payload[0] == 22 && s.payload[1] == 3)
 				if form, ok := strings.CutPrefix(r.reads, "only:"); ok {
 					if f.noTLS = formOf(s, f.hello.isn) == form; !f.noTLS {
@@ -360,7 +500,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 			if f.hello.done || f.noTLS {
 				r.saw(f.hello.name)
 				f.white = f.white || slices.Contains(r.allowed, f.hello.name)
-				if (slices.Contains(r.resets, f.hello.name) || f.hello.pieces) && !open {
+				if (slices.Contains(r.resets, f.hello.name) || f.hello.pieces || f.hello.name == "(out of order)") && !open {
 					f.cut, f.stoppedAt = true, now
 					r.seen.resets++
 					end := s.seq + uint32(len(s.payload))
