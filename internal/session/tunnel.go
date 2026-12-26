@@ -1086,7 +1086,10 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		}
 		lived, carried, used := cs.d.wayUse(own)
 		half, most, _ := lim.Renew()
-		soon, much := ahead(half, most, time.Duration(t.makes.Load()), lived, carried)
+		soon, much := half, most
+		if !lim.Trying() {
+			soon, much = ahead(half, most, time.Duration(t.makes.Load()), lived, carried)
+		}
 		now := time.Now()
 		old, idle := soon > 0 && lived >= soon, now.Sub(used) >= soon
 		learned := (old && !idle || much > 0 && carried >= much) && !now.Before(not)

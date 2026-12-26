@@ -191,31 +191,34 @@ func TestLimitsLoosen(t *testing.T) {
 				l.Anew()
 			}
 		}
+		if l.Trying() {
+			t.Error("with nothing learned it is tried whether they are stopped still")
+		}
 		l.Stopped(time.Now(), 0, carried(900, 600, 8*time.Second))
 		anew(calmOnce - 1)
-		if after, _ := renews(l); after != 4*time.Second {
-			t.Errorf("too soon: after %v", after)
+		if after, _ := renews(l); after != 4*time.Second || l.Trying() {
+			t.Errorf("too soon: after %v, tried %v", after, l.Trying())
 		}
 		anew(1)
-		if after, kb := renews(l); after != 16*time.Second || kb != 1200 {
-			t.Errorf("after one stopped, by chance or not: after %v, %d KB", after, kb)
+		if after, kb := renews(l); after != 16*time.Second || kb != 1200 || !l.Trying() {
+			t.Errorf("after one stopped, by chance or not: after %v, %d KB, tried %v", after, kb, l.Trying())
 		}
 		time.Sleep(time.Second)
 		l.Stopped(time.Now(), 0, carried(900, 600, 7*time.Second))
-		if after, kb := renews(l); after != 3500*time.Millisecond || kb != 300 {
-			t.Errorf("a second one: after %v, %d KB", after, kb)
+		if after, kb := renews(l); after != 3500*time.Millisecond || kb != 300 || l.Trying() {
+			t.Errorf("a second one: after %v, %d KB, tried %v", after, kb, l.Trying())
 		}
 		anew(5 * calm)
-		if after, _ := renews(l); after != 3500*time.Millisecond {
+		if after, _ := renews(l); after != 3500*time.Millisecond || l.Trying() {
 			t.Errorf("within the hour it goes on for longer than half of that: %v", after)
 		}
 		time.Sleep(heldFor)
 		anew(calm)
-		if after, kb := renews(l); after != 14*time.Second || kb != 1200 {
-			t.Errorf("an hour on: after %v, %d KB", after, kb)
+		if after, kb := renews(l); after != 14*time.Second || kb != 1200 || !l.Trying() {
+			t.Errorf("an hour on: after %v, %d KB, tried %v", after, kb, l.Trying())
 		}
 		anew(4 * calm)
-		if after, kb := renews(l); after != 0 || kb != 0 || !l.Learned().Stale(time.Now()) {
+		if after, kb := renews(l); after != 0 || kb != 0 || l.Trying() || !l.Learned().Stale(time.Now()) {
 			t.Errorf("in the end: after %v, %d KB", after, kb)
 		}
 		l.Stopped(time.Now(), 0, carried(900, 600, 8*time.Second))
