@@ -28,14 +28,14 @@ func TestAConnectionIsMadeAnewInTime(t *testing.T) {
 	if after, kb := renews(l); after != 0 || kb != 0 {
 		t.Errorf("with nothing learned: after %v, %d KB", after, kb)
 	}
-	if !l.Stopped(next(), carried(130, 90, 2*time.Second)) {
+	if !l.Stopped(next(), 0, carried(130, 90, 2*time.Second)) {
 		t.Error("nothing is learned of one stopped after few packets")
 	}
 	if after, kb := renews(l); after != 0 || kb != 0 {
 		t.Errorf("of one stopped after few packets: after %v, %d KB", after, kb)
 	}
 	_, _, changed := l.Renew()
-	l.Stopped(next(), carried(900, 600, 8*time.Second))
+	l.Stopped(next(), 0, carried(900, 600, 8*time.Second))
 	select {
 	case <-changed:
 	default:
@@ -44,11 +44,11 @@ func TestAConnectionIsMadeAnewInTime(t *testing.T) {
 	if after, kb := renews(l); after != 4*time.Second || kb != 300 {
 		t.Errorf("after %v, %d KB", after, kb)
 	}
-	if l.Stopped(made, carried(500, 100, time.Second)) {
+	if l.Stopped(made, 0, carried(500, 100, time.Second)) {
 		t.Error("the same connection is learned of twice")
 	}
-	l.Stopped(next(), carried(1200, 1000, 6*time.Second))
-	l.Stopped(next(), carried(800, 500, 9*time.Second))
+	l.Stopped(next(), 0, carried(1200, 1000, 6*time.Second))
+	l.Stopped(next(), 0, carried(800, 500, 9*time.Second))
 	if after, kb := renews(l); after != 3*time.Second || kb != 250 {
 		t.Errorf("after two more: after %v, %d KB", after, kb)
 	}
@@ -61,12 +61,12 @@ func TestAConnectionIsMadeAnewInTime(t *testing.T) {
 	}
 	// Where the system tells of no packets they are taken to be as many as its bytes are for.
 	l = New(Learned{}, nil, nil)
-	l.Stopped(next(), Carried{Bytes: 600 << 10, Lived: 8 * time.Second})
+	l.Stopped(next(), 0, Carried{Bytes: 600 << 10, Lived: 8 * time.Second})
 	if after, _ := renews(l); after != 4*time.Second {
 		t.Errorf("with no packets known: after %v", after)
 	}
 	var none *Limits
-	if none.Stopped(made, Carried{}) || none.Carries(made, nil) != nil || none.Tell() != (Told{}) {
+	if none.Stopped(made, 0, Carried{}) || none.Carries(made, nil) != nil || none.Tell() != (Told{}) {
 		t.Error("a nil Limits learns")
 	}
 	none.Anew()
@@ -99,18 +99,85 @@ func TestOneStoppedByChance(t *testing.T) {
 					c.End(tc.other)
 				}
 				mine := l.Carries(time.Now(), func() Carried { return stop })
-				if got := l.Stopped(mine.made, stop); got != tc.want {
+				if got := l.Stopped(mine.made, 0, stop); got != tc.want {
 					t.Errorf("%s, which goes on %v: learned %v", tc.name, live, got)
 				}
 				if !live && !tc.want {
 					time.Sleep(passedFor)
-					if !l.Stopped(time.Now(), stop) {
+					if !l.Stopped(time.Now(), 0, stop) {
 						t.Errorf("%s, an hour ago: nothing is learned", tc.name)
 					}
 				}
 			})
 		}
 	}
+}
+
+// Of one on which nothing went for a while when it was found stopped nothing is learned.
+func TestAnIdleOneTellsNothing(t *testing.T) {
+	l := New(Learned{}, nil, nil)
+	if l.Stopped(time.Now(), idleMost, carried(900, 600, 8*time.Second)) || !l.Learned().Stale(time.Now()) {
+		t.Error("something is learned of one that was idle")
+	}
+	if !l.Stopped(time.Now(), idleMost-time.Millisecond, carried(900, 600, 8*time.Second)) {
+		t.Error("nothing is learned of one that was not")
+	}
+}
+
+// Where connections are stopped by chance while others are made anew in time, the network
+// goes by no certain amount: they are made anew no more, and nothing is learned there for
+// a day, in the next run neither. One such now and then is no matter.
+func TestANetworkThatGoesByNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := New(Learned{}, nil, nil)
+		stop := func(packets int, kb uint64, lived time.Duration) bool {
+			time.Sleep(time.Second)
+			c := l.Carries(time.Now(), func() Carried { return carried(packets, kb, lived) })
+			got := l.Stopped(c.made, 0, carried(packets, kb, lived))
+			c.End(carried(packets, kb, lived))
+			return got
+		}
+		if !stop(900, 600, time.Minute) {
+			t.Fatal("nothing is learned of the first")
+		}
+		for range calmOnce - 2 {
+			l.Anew()
+		}
+		if stop(300, 150, 9*time.Second) {
+			t.Error("one that carried less than half as much is not by chance")
+		}
+		if after, _ := renews(l); after != 30*time.Second {
+			t.Errorf("one by chance: after %v", after)
+		}
+		if stop(200, 100, 20*time.Second); !l.Learned().Loose.Equal(time.Now()) {
+			t.Errorf("two by chance: %+v", l.Learned())
+		}
+		for range 2 {
+			if after, kb := renews(l); after != 0 || kb != 0 {
+				t.Errorf("made anew after %v and %d KB", after, kb)
+			}
+			if stop(5000, 9000, time.Hour) {
+				t.Error("something is learned there")
+			}
+			l = New(l.Learned(), nil, nil)
+		}
+		time.Sleep(looseFor)
+		if !stop(900, 600, time.Minute) {
+			t.Error("nothing is learned a day later")
+		}
+
+		// One in more than sixty-four made anew.
+		for range 4 {
+			stop(300, 150, 9*time.Second)
+			for range calm + 1 {
+				l.Anew()
+			}
+			stop(900, 600, time.Minute)
+		}
+		if after, _ := renews(l); after != 30*time.Second || !l.Learned().Loose.Before(time.Now().Add(-looseFor)) {
+			t.Errorf("one now and then: after %v, %+v", after, l.Learned())
+		}
+	})
 }
 
 // Connections made anew with none stopped have the next go on for longer, far beyond
@@ -124,7 +191,7 @@ func TestLimitsLoosen(t *testing.T) {
 				l.Anew()
 			}
 		}
-		l.Stopped(time.Now(), carried(900, 600, 8*time.Second))
+		l.Stopped(time.Now(), 0, carried(900, 600, 8*time.Second))
 		anew(calmOnce - 1)
 		if after, _ := renews(l); after != 4*time.Second {
 			t.Errorf("too soon: after %v", after)
@@ -134,7 +201,7 @@ func TestLimitsLoosen(t *testing.T) {
 			t.Errorf("after one stopped, by chance or not: after %v, %d KB", after, kb)
 		}
 		time.Sleep(time.Second)
-		l.Stopped(time.Now(), carried(900, 600, 7*time.Second))
+		l.Stopped(time.Now(), 0, carried(900, 600, 7*time.Second))
 		if after, kb := renews(l); after != 3500*time.Millisecond || kb != 300 {
 			t.Errorf("a second one: after %v, %d KB", after, kb)
 		}
@@ -151,7 +218,7 @@ func TestLimitsLoosen(t *testing.T) {
 		if after, kb := renews(l); after != 0 || kb != 0 || !l.Learned().Stale(time.Now()) {
 			t.Errorf("in the end: after %v, %d KB", after, kb)
 		}
-		l.Stopped(time.Now(), carried(900, 600, 8*time.Second))
+		l.Stopped(time.Now(), 0, carried(900, 600, 8*time.Second))
 		if after, _ := renews(l); after != 4*time.Second {
 			t.Errorf("and one stopped after that: after %v", after)
 		}
@@ -162,7 +229,7 @@ func TestLimitsLoosen(t *testing.T) {
 func TestLimitsAreKept(t *testing.T) {
 	kept := make(chan struct{}, 8)
 	l := New(Learned{}, nil, func() { kept <- struct{}{} })
-	l.Stopped(time.Now(), carried(900, 600, 8*time.Second))
+	l.Stopped(time.Now(), 0, carried(900, 600, 8*time.Second))
 	<-kept
 	raw, _ := json.Marshal(l.Learned())
 	var back Learned

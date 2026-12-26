@@ -212,7 +212,7 @@ func (w *way) goes(s span, more bool, now time.Time) {
 	w.put += uint64(n)
 	w.inflight = append(w.inflight, sent{span: s, given: w.flow.give(n, more, now), put: w.put})
 	w.inflightLen += n
-	w.dataAt = now
+	w.used(now)
 }
 
 // has takes from what is under way on w what the far end has, all below has.

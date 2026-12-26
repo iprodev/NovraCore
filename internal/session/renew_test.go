@@ -281,7 +281,7 @@ func TestConnectionsAreMadeAnewBeforeTheyAreStopped(t *testing.T) {
 				if n.Lost && n.Choked {
 					stopped.Add(1)
 					// On the loopback a packet holds as much as forty do elsewhere.
-					lim.Stopped(n.Made, limits.Carried{Bytes: n.Carried, Lived: n.Lived})
+					lim.Stopped(n.Made, n.Idle, limits.Carried{Bytes: n.Carried, Lived: n.Lived})
 				}
 			}
 			tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
@@ -305,6 +305,51 @@ func TestConnectionsAreMadeAnewBeforeTheyAreStopped(t *testing.T) {
 			}
 			if told := lim.Tell(); learns && told.Anew < 8 {
 				t.Errorf("%d were made anew in time", told.Anew)
+			}
+		})
+	}
+}
+
+// One that nothing goes on is made anew once at the most, and then left as it is, though
+// the network stops it: a device in a pocket makes no connections. What goes on it then
+// is answered at once all the same, over another made for it, where the network has
+// stopped it and where it has not; and nothing is learned of it.
+func TestAnIdleConnectionIsLeftAsItIs(t *testing.T) {
+	for _, stopped := range []bool{true, false} {
+		t.Run(fmt.Sprint(stopped), func(t *testing.T) {
+			t.Parallel()
+			srv := startEchoServer(t, true)
+			w := newChokingWay(t, srv.addr)
+			if stopped {
+				w.within.Store(int64(2 * time.Second))
+			}
+			now := time.Now()
+			lim := limits.New(limits.Learned{After: time.Second, Bytes: 1 << 40, Known: 2,
+				Stops: []limits.Stop{{At: now, Carried: limits.Carried{Bytes: 1 << 41, Lived: 2 * time.Second}}, {At: now, Carried: limits.Carried{Bytes: 1 << 41, Lived: 2 * time.Second}}}}, nil, nil)
+			env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }}
+			tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+			stream, err := tn.OpenStream(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			for round := range 2 {
+				askEcho(t, stream, 1000)
+				before := w.made.Load()
+				time.Sleep(4 * time.Second)
+				if n := w.made.Load() - before; n > 1 {
+					t.Errorf("round %d: %d connections were made while nothing went", round, n)
+				}
+				before = w.made.Load()
+				if took := askEcho(t, stream, 1000); took > 500*time.Millisecond {
+					t.Errorf("round %d: answered after %v", round, took)
+				}
+				if n := w.made.Load() - before; n != 1 {
+					t.Errorf("round %d: %d connections were made for what went then", round, n)
+				}
+			}
+			if told := lim.Tell(); told.Again != 0 {
+				t.Errorf("%d were taken to have been stopped", told.Again)
 			}
 		})
 	}

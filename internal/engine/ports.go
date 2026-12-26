@@ -167,7 +167,7 @@ func (e *Engine) limitStopped(network string, c config.Chain, n transport.WayNew
 	if over3 {
 		return // of its ports it is learned as they are left
 	}
-	e.limitsOn(network, kind).Stopped(n.Made, limits.Carried{Packets: n.Count.Passed, Bytes: cmp.Or(n.Carried, n.Count.BytesUp+n.Count.BytesDown, n.Received), Lived: n.Lived})
+	e.limitsOn(network, kind).Stopped(n.Made, n.Idle, limits.Carried{Packets: n.Count.Passed, Bytes: cmp.Or(n.Carried, n.Count.BytesUp+n.Count.BytesDown, n.Received), Lived: n.Lived})
 }
 
 // movingOf reports whether ch's own way, silent, is being tried on others of

@@ -870,7 +870,7 @@ func (t *tunnel) lost(ln *lane, cs *clientSession, addr netip.Addr, shown string
 				ln.young++
 			}
 			t.mu.Unlock()
-			t.tell(transport.WayNews{Lost: true, Addr: addr, Shown: shown, Lane: ln.n, Lived: wl.Lived, Carried: wl.Carried, Received: wl.Received, Err: wl.Err, Counted: wl.Counted, Choked: wl.Counted && errors.Is(wl.Err, errSilent), Count: wl.Count, Told: wl.Told, Made: wl.Made})
+			t.tell(transport.WayNews{Lost: true, Addr: addr, Shown: shown, Lane: ln.n, Lived: wl.Lived, Carried: wl.Carried, Received: wl.Received, Err: wl.Err, Counted: wl.Counted, Choked: wl.Counted && errors.Is(wl.Err, errSilent), Count: wl.Count, Told: wl.Told, Made: wl.Made, Idle: wl.Idle})
 		}
 		t.restore(ln, cs)
 	}
@@ -1018,7 +1018,9 @@ const anewRetry = 500 * time.Millisecond
 
 // renewing makes the lane's way anew when it is due, by tunnel.renew, or sooner,
 // where it was learned that the network would stop it otherwise (tunnel.learned),
-// until cs ends or is no longer the lane's.
+// until cs ends or is no longer the lane's. By what was learned one on which nothing
+// of the session's went for so long is left as it is, stopped or not, until something
+// does, and is made anew then: a phone in a pocket makes none.
 func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 	every := renewCheck
 	if a := t.renew.After[0]; a > 0 && a/4 < every {
@@ -1032,6 +1034,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		carry    uint64
 		failures int
 		not      time.Time // before which one is not made anew by what was learned
+		stale    bool      // it was idle for longer than what was learned lets it live
 	)
 	for {
 		var reached <-chan struct{}
@@ -1059,28 +1062,31 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 			continue // being restored, or left
 		}
 		if own != of {
-			of, failures, not = own, 0, time.Time{}
+			of, failures, not, stale = own, 0, time.Time{}, false
 			age, carry = pick(t.renew.After), pick(t.renew.Bytes)
 		}
-		lived, carried := cs.d.wayUse(own)
+		lived, carried, used := cs.d.wayUse(own)
 		soon, much, _ := lim.Renew()
-		learned := (soon > 0 && lived >= soon || much > 0 && carried >= much) && !time.Now().Before(not)
+		now := time.Now()
+		old, idle := soon > 0 && lived >= soon, now.Sub(used) >= soon
+		learned := (old && !idle || much > 0 && carried >= much) && !now.Before(not)
 		if !learned && (age == 0 || lived < age) && (carry == 0 || carried < carry) {
 			if soon > 0 || much > 0 {
 				next := every
-				if soon > lived {
+				if !old {
 					next = min(next, soon-lived)
 				}
-				if left := time.Until(not); left > 0 {
+				if left := not.Sub(now); left > 0 {
 					next = min(next, left)
-				} else if much > 0 {
-					own.tell(much)
+				} else {
+					stale = stale || old
+					cs.d.tell(own, much, old, used)
 				}
 				look.Reset(next)
 			}
 			continue
 		}
-		err := t.renewWay(ln, cs, own)
+		err := t.renewWay(ln, cs, own, stale)
 		if err == nil {
 			t.log.Info("the way's connection was made anew", "after", lived.Round(100*time.Millisecond), "carried", carried, "connection", connectionOf(ln.n, t.lanesWanted()), "before the network stops it", learned)
 			if learned {
@@ -1115,7 +1121,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 
 // renewWay makes a new connection over the lane's way, joins it to cs,
 // and lets old go once the new one carries the session.
-func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way) error {
+func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, stale bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 	defer cancel()
 	go func() {
@@ -1133,7 +1139,9 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way) error {
 		l.close()
 		return errNoRenewal
 	}
-	own, err := t.join(ln, cs, l)
+	// Where the one there is may have been stopped just now the new one comes in its
+	// place: what went on it, either way, goes again at once.
+	own, err := t.joinAs(ln, cs, l, cs.d.owed(old, stale))
 	if err != nil {
 		if errors.Is(err, errGone) {
 			l.close()
@@ -1345,6 +1353,7 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 		return // lost meanwhile, and told so
 	}
 	lived, carried, got, count := cs.d.state(old)
+	idle := cs.d.idleBefore(old)
 	t.mu.Lock()
 	if lived >= YoungFor {
 		ln.young = 0
@@ -1354,7 +1363,7 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 	t.mu.Unlock()
 	cs.d.leave(old)
 	t.log.Info("the network stopped the connection before, not the line", append(countAttrs(count), "lived", roundTime(lived), "connection", connectionOf(ln.n, t.lanesWanted()))...)
-	t.tell(transport.WayNews{Lost: true, Addr: addr, Shown: old.shown, Lane: ln.n, Lived: lived, Carried: carried, Received: got, Err: errSilent, Counted: true, Choked: true, Told: old.told.Load(), Made: old.began, Count: count})
+	t.tell(transport.WayNews{Lost: true, Addr: addr, Shown: old.shown, Lane: ln.n, Lived: lived, Carried: carried, Received: got, Err: errSilent, Counted: true, Choked: true, Told: old.told.Load(), Made: old.began, Count: count, Idle: idle})
 }
 
 // countAttrs are what a log says of what went and came on a connection.

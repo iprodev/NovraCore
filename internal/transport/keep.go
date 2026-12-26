@@ -123,6 +123,8 @@ type OwnWay struct {
 	Received, Taken uint64
 	// Carried is how many went and came on it, those of what frames them too.
 	Carried uint64
+	// Idle is WayNews.Idle, where an answer is due on it.
+	Idle time.Duration
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count

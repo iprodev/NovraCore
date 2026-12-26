@@ -24,6 +24,15 @@ const (
 	// passedFor: whichever the network went by, that one was let go farther.
 	passedFor   = time.Hour
 	passedTimes = 2
+	// Where chancesMost are stopped so while others are made anew in time, with no more
+	// than calm of those between them, the network stops connections after no certain
+	// amount: that they are made anew is no help, and for looseFor nothing is learned
+	// there.
+	chancesMost = 2
+	looseFor    = 24 * time.Hour
+	// A connection on which nothing had gone or come for idleMost when it was found
+	// stopped tells nothing: neither when it was, nor that it was not for that.
+	idleMost = 3 * time.Second
 	// Few is fewer packets than a connection is made anew in time for: the server,
 	// which does not know of the limit, sends as many at once.
 	Few = 400
@@ -82,12 +91,15 @@ type Learned struct {
 	After time.Duration `json:"after,omitempty"`
 	Bytes uint64        `json:"bytes,omitempty"`
 	Known int           `json:"known,omitempty"`
+	// Loose is when the network was last seen to stop connections after no certain
+	// amount.
+	Loose time.Time `json:"loose,omitzero"`
 }
 
 // Stale reports whether so long has passed since a connection was last stopped that
 // what was learned says nothing of now.
 func (l Learned) Stale(now time.Time) bool {
-	return len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor
+	return (len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor) && now.Sub(l.Loose) >= looseFor
 }
 
 // Limits is what was learned. All the ways of the kind on the network have it
@@ -102,6 +114,10 @@ type Limits struct {
 	bytes uint64
 	known int // how many were stopped, since nothing was learned
 	calm  int // how many were made anew since the last of them, or since after last grew
+	// chances are how many were stopped by chance while others were made anew in time, and
+	// since how many of those the first was; loose is Learned.Loose.
+	chances, sinceChance int
+	loose                time.Time
 	// live are the connections there are, and passed how much each of those carried
 	// that ended within passedFor.
 	live   map[*Conn]struct{}
@@ -133,7 +149,7 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 	if !kept.Stale(time.Now()) {
 		l.stops = kept.Stops[max(0, len(kept.Stops)-stopsKept):]
 		l.known = max(kept.Known, 1)
-		l.after, l.bytes = min(max(kept.After, 0), offAfter), kept.Bytes
+		l.after, l.bytes, l.loose = min(max(kept.After, 0), offAfter), kept.Bytes, kept.Loose
 	}
 	return l
 }
@@ -142,7 +158,7 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Learned{Stops: slices.Clone(l.stops), After: l.after, Bytes: l.bytes, Known: l.known}
+	return Learned{Stops: slices.Clone(l.stops), After: l.after, Bytes: l.bytes, Known: l.known, Loose: l.loose}
 }
 
 // Carries notes a connection made at made, of which carried says how much it has
@@ -186,10 +202,11 @@ func (l *Limits) Renew() (after time.Duration, bytes uint64, changed <-chan stru
 }
 
 // Stopped learns from a connection, made at made, that the network stopped, and not the
-// line, having carried so much. It reports whether anything is learned of it: not where
-// it was stopped by chance.
-func (l *Limits) Stopped(made time.Time, s Carried) bool {
-	if l == nil {
+// line, having carried so much; nothing had gone or come on it for idle when what was not
+// answered went. It reports whether anything is learned of it: not where it was stopped by
+// chance, or idle.
+func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
+	if l == nil || idle >= idleMost {
 		return false
 	}
 	now := time.Now()
@@ -204,17 +221,19 @@ func (l *Limits) Stopped(made time.Time, s Carried) bool {
 			others = append(others, Stop{At: now, Carried: c.carried()})
 		}
 	}
-	for _, o := range others {
-		if now.Sub(o.At) < passedFor && o.far(s) {
-			return false
-		}
-	}
+	chance := slices.ContainsFunc(others, func(o Stop) bool { return now.Sub(o.At) < passedFor && o.far(s) })
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if slices.ContainsFunc(l.told, made.Equal) {
 		return false
 	}
 	l.told = append(l.told[max(0, len(l.told)-stopsKept):], made)
+	if chance {
+		l.chanceLocked(now)
+	}
+	if chance || now.Sub(l.loose) < looseFor {
+		return false
+	}
 	if len(l.stops) > 0 {
 		l.again++
 	}
@@ -229,6 +248,21 @@ func (l *Limits) Stopped(made time.Time, s Carried) bool {
 	}
 	l.keepLocked()
 	return true
+}
+
+// chanceLocked notes that a connection was stopped by chance. Under l.mu.
+func (l *Limits) chanceLocked(now time.Time) {
+	if l.after == 0 && l.bytes == 0 {
+		return
+	}
+	if l.chances == 0 {
+		l.sinceChance = 0
+	}
+	if l.chances++; l.chances >= chancesMost {
+		l.log.Info("the network stops connections after no certain amount: they are made anew by their age alone again")
+		l.loose = now
+		l.setLocked(0, 0)
+	}
 }
 
 // leastLocked is the least of each that those carried that were stopped within d, after
@@ -260,6 +294,9 @@ func (l *Limits) Anew() {
 	if l.after == 0 && l.bytes == 0 {
 		return
 	}
+	if l.sinceChance++; l.sinceChance > calm {
+		l.chances = 0
+	}
 	switch l.calm++; {
 	case l.known == 1 && l.calm >= calmOnce:
 		l.growLocked(now, false)
@@ -284,6 +321,7 @@ func (l *Limits) growLocked(now time.Time, held bool) {
 
 // setLocked has connections made anew after so long, and so many bytes. Under l.mu.
 func (l *Limits) setLocked(after time.Duration, bytes uint64) {
+	now := time.Now()
 	was, wasBytes := l.after, l.bytes
 	if after == was && bytes == wasBytes {
 		return
@@ -293,7 +331,9 @@ func (l *Limits) setLocked(after time.Duration, bytes uint64) {
 	l.changed = make(chan struct{})
 	switch {
 	case after == 0:
-		l.known, l.stops = 0, nil
+		if l.known, l.stops, l.calm, l.chances = 0, nil, 0, 0; now.Sub(l.loose) < looseFor {
+			break
+		}
 		l.log.Info("the network stops connections no more: they are made anew by their age alone again")
 	case was == 0:
 		l.log.Info("the network stops a connection after a while: from now on each is made anew before", "after", after.Round(100*time.Millisecond).String(), "KB", bytes>>10)

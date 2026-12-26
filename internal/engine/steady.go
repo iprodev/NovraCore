@@ -670,7 +670,7 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 func (e *Engine) wayStopped(s *session, network string, c config.Chain, own transport.OwnWay) {
 	e.newsOf(s, network, c, transport.WayNews{
 		Lost: true, Counted: true, Choked: true, Err: errChoked,
-		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Carried: own.Carried, Received: own.Received, Count: own.Count, Shown: own.Shown,
+		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Carried: own.Carried, Received: own.Received, Count: own.Count, Shown: own.Shown, Idle: own.Idle,
 	})
 }
 

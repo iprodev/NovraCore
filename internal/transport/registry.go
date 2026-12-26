@@ -214,6 +214,10 @@ type WayNews struct {
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count
+	// Idle, of a way that went silent, is for how long nothing had gone or come on it
+	// when the first went that was not answered: where that is long, it is not known
+	// after how much it was stopped, nor for what.
+	Idle time.Duration
 }
 
 // Renewal is when a stage that carries a session that can move, over a

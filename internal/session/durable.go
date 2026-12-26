@@ -236,6 +236,8 @@ type WayLoss struct {
 	// Told: the way was told of as one that held. Made is when it was made.
 	Told bool
 	Made time.Time
+	// Idle is transport.WayNews.Idle.
+	Idle time.Duration
 }
 
 // attrs are what a log says of the loss: why the way was lost, how long it
@@ -393,12 +395,14 @@ type way struct {
 	// told: its stage said that it held (transport.WayNews.Told).
 	told atomic.Bool
 	// limited is the way as what was learned of how much one carries knows it
-	// (wayOptions.limits); usage, how much it has. reached says that it carried mark
-	// bytes, once, where that is set (tell).
+	// (wayOptions.limits); usage, how much it has. reached says, once, that it carried
+	// mark bytes, where that is set, or that something of the session's went on it,
+	// where tellUse is (tell).
 	limits  *limits.Limits
 	limited *limits.Conn
 	usage   func() limits.Carried
 	mark    atomic.Uint64
+	tellUse bool // under the durable's mu
 	reached chan struct{}
 	// onChoke is wayOptions'; chokeSaid, that it was called and nothing has
 	// come on the way since. dataAt is when a frame of the session's bytes
@@ -573,17 +577,68 @@ func muchSooner(a, b time.Duration) bool {
 func (w *way) carries(n int) {
 	now := w.carried.Add(uint64(n))
 	if m := w.mark.Load(); m > 0 && now >= m && w.mark.CompareAndSwap(m, 0) {
-		select {
-		case w.reached <- struct{}{}:
-		default:
-		}
+		w.reach()
 	}
 }
 
-// tell has reached told of w once it has carried so many bytes, or now, if it has.
-func (w *way) tell(bytes uint64) {
+func (w *way) reach() {
+	select {
+	case w.reached <- struct{}{}:
+	default:
+	}
+}
+
+// used notes that something of the session's went on w at now, either way. Under mu.
+func (w *way) used(now time.Time) {
+	w.dataAt = now
+	if w.tellUse {
+		w.tellUse = false
+		w.reach()
+	}
+}
+
+// tell has w.reached told once w has carried so many bytes, 0 for not by that, or now, if
+// it has; and, where use, once something of the session's goes on it, or now, if that did
+// after since.
+func (d *durable) tell(w *way, bytes uint64, use bool, since time.Time) {
 	w.mark.Store(bytes)
 	w.carries(0)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if w.tellUse = use; use && w.dataAt.After(since) {
+		w.used(w.dataAt)
+	}
+}
+
+// idleBefore is for how long nothing had gone or come on w when the first went that was
+// not answered; 0 where nothing is due on it. Under mu.
+func (w *way) idleBefore() time.Duration {
+	if w.askedAt.IsZero() {
+		return 0
+	}
+	return max(w.owedAt.Sub(w.lastWord()), 0)
+}
+
+// idleBefore is way.idleBefore.
+func (d *durable) idleBefore(w *way) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return w.idleBefore()
+}
+
+// owed reports whether something of the session's went on w that the far end is not known
+// to have, with nothing heard since, some round trips ago; or, where w is stale, so old
+// that it may have been stopped while it was idle, ever.
+func (d *durable) owed(w *way, stale bool) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if since, last := w.progress, w.lastWord(); !stale || last.After(since) {
+		if last.After(since) {
+			since = last
+		}
+		return w.inflightLen > 0 && time.Since(since) >= d.probeAfter(w)
+	}
+	return w.inflightLen > 0
 }
 
 func (w *way) kick() {
@@ -979,18 +1034,25 @@ func (d *durable) retire(w *way) {
 	}
 	w.asked, w.sayLeave = true, true
 	asked := time.Now()
+	idle := max(w.idleBefore(), 0)
+	if w.askedAt.IsZero() {
+		idle = asked.Sub(w.lastWord())
+	}
 	d.stopCarrying(w)
 	d.mu.Unlock()
 	w.kick()
 	time.AfterFunc(leaveWait, func() {
 		d.mu.Lock()
-		late := !w.gone
+		late := !w.gone && w.lastWord().Before(asked)
 		heard := d.lastWordSince(asked)
 		d.mu.Unlock()
 		if late && heard && w.limits != nil {
 			// Another answered, and it did not: the network stopped it as it was let go.
-			w.limits.Stopped(w.began, w.usage())
+			w.limits.Stopped(w.began, idle, w.usage())
 		}
+		d.mu.Lock()
+		late = !w.gone
+		d.mu.Unlock()
 		if late {
 			d.log.Debug("the far end did not answer in time; the way is let go all the same")
 			d.leave(w)
@@ -1264,10 +1326,17 @@ func (d *durable) load() (moved, backlog uint64) {
 	return d.received + d.written, d.written - d.acked
 }
 
-// wayUse is how long w has carried the session, and the bytes of the
-// frames read and written on it.
-func (d *durable) wayUse(w *way) (time.Duration, uint64) {
-	return time.Since(w.began), w.carried.Load()
+// wayUse is how long w has carried the session, the bytes of the frames read and
+// written on it, and when something of the session's last went on it: when it was made,
+// for nothing yet.
+func (d *durable) wayUse(w *way) (lived time.Duration, carried uint64, used time.Time) {
+	d.mu.Lock()
+	used = w.dataAt
+	d.mu.Unlock()
+	if used.IsZero() {
+		used = w.began
+	}
+	return time.Since(w.began), w.carried.Load(), used
 }
 
 // lose gives w up as lost; a way being let go is let go.
@@ -1294,7 +1363,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		return
 	}
 	w.gone = true
-	quiet := time.Since(w.heard)
+	quiet, idle := time.Since(w.heard), w.idleBefore()
 	d.ways = slices.DeleteFunc(d.ways, func(o *way) bool { return o == w })
 	d.addResend(w.spans())
 	if d.primary == w {
@@ -1318,7 +1387,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		if errors.Is(err, errSilent) {
 			lived = max(lived-quiet, 0)
 		}
-		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began}
+		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle}
 		if w.onLost != nil {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
@@ -1797,7 +1866,7 @@ func (d *durable) readLoop(w *way) {
 // know. Under mu.
 func (d *durable) brought(w *way, now time.Time) {
 	first := !w.dataAt.After(w.lastPing)
-	if w.dataAt = now; first && d.cfg.soonPing > 0 {
+	if w.used(now); first && d.cfg.soonPing > 0 {
 		w.kick()
 	}
 }
@@ -1985,7 +2054,7 @@ func (d *durable) wayState(w *way) (own transport.OwnWay, ok bool) {
 	if w == nil || w.gone {
 		return transport.OwnWay{}, false
 	}
-	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.flow.came, Carried: w.carried.Load(), Shown: w.shown}, true
+	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.flow.came, Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore()}, true
 }
 
 // proof is what is known of whether w carries more than its first bytes
