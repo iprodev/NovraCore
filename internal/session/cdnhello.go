@@ -181,15 +181,18 @@ var errArrived = errors.New("the decoy arrived at the server")
 var errNotMeant = errors.New("what the server answered is not what was meant: the system may have sent the decoy again")
 
 // behindDecoy makes TLS to at behind a decoy, with each name in turn until one gets
-// through: what worked last on the network first.
+// through: what worked last on the network first, by what is known as each has its
+// turn, as another address may have found which are stopped meanwhile.
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
-	names := ways.Known.Order(ways.Names)
-	if len(names) == 0 {
+	if len(ways.Names) == 0 {
 		return s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
 	}
 	var errs []error
-	for _, name := range names {
+	for left := ways.Names; len(left) > 0; {
+		left = ways.Known.Order(left)
+		name := left[0]
+		left = left[1:]
 		var err error
 		for range decoysFurther {
 			var conn net.Conn
