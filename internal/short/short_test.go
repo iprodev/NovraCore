@@ -448,6 +448,42 @@ func TestStreamCloses(t *testing.T) {
 	})
 }
 
+// That one end closes the stream is heard at once at the other, though that has much under
+// way and the network stops the connections: the session goes on elsewhere, and what goes on
+// this one is for nothing. And so is that a word on it was lost.
+func TestTheEndIsHeardAtOnce(t *testing.T) {
+	for i := range 20 {
+		synctest.Test(t, func(t *testing.T) {
+			l := &line{rtt: testRTT, limit: 60}
+			p := newPair(l, Share(60, 0, 2.0/3))
+			go io.Copy(io.Discard, p.a)
+			go func() {
+				b := make([]byte, 16<<10)
+				for {
+					if _, err := p.b.Write(b); err != nil {
+						return
+					}
+				}
+			}()
+			ended := make(chan time.Time, 1)
+			go func() {
+				io.Copy(io.Discard, p.b)
+				ended <- time.Now()
+			}()
+			for range 20 + i {
+				p.a.Write([]byte("a small word"))
+				time.Sleep(97 * time.Millisecond)
+			}
+			began := time.Now()
+			p.a.Close()
+			if took := (<-ended).Sub(began); took > 4*testRTT {
+				t.Errorf("the end was heard after %v", took)
+			}
+			p.close()
+		})
+	}
+}
+
 // There may be only so many pieces ahead of the order, however small: a far end that sends
 // more breaks the protocol.
 func TestPiecesAheadAreBound(t *testing.T) {

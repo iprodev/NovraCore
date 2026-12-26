@@ -123,7 +123,7 @@ const (
 const (
 	frameData    = 1 // 8 bytes: where in the stream; then its bytes
 	frameAck     = 2 // what this end has (appendAck)
-	frameClose   = 3 // the stream ends
+	frameClose   = 3 // 8 bytes: how many there are in all; the stream ends
 	frameWelcome = 4 // the server's answer to a hello: status, and what follows
 	frameAckWith = 5 // frameAck, with more behind it in one piece: it counts for its bytes alone
 	frameHead    = 3
@@ -252,13 +252,16 @@ type Stream struct {
 	back, blind, doubt time.Time
 	stats              Stats
 
-	// closing: Close was called, and what was written goes yet; saidClose, that the far
-	// end is told that this is the end.
-	closing, saidClose, closed bool
-	peerEnd                    bool
-	err                        error
-	deadlines                  [2]time.Time // for reading, and writing
-	deadlineTimer              *time.Timer
+	// closing: Close was called, and what was written goes yet; ended, that it has all come,
+	// and the stream is over goodbye later. ends is how many bytes there are in all, once
+	// the far end says that there are no more, ending, and peerEnd, that those came, or
+	// are waited for no longer.
+	closing, ended, closed bool
+	ends                   uint64
+	ending, peerEnd        bool
+	err                    error
+	deadlines              [2]time.Time // for reading, and writing
+	deadlineTimer          *time.Timer
 }
 
 // told is a connection that was late, to be told of until a time: its number, and how
@@ -526,6 +529,9 @@ func (s *Stream) deal(now time.Time) {
 // dealTo gives what is to go to those that are sure, or that are not, and reports whether
 // there is more. Under mu.
 func (s *Stream) dealTo(now time.Time, sure bool) bool {
+	if s.ending {
+		return false
+	}
 	wary := now.Sub(s.heard) >= s.lateAfter()
 	for _, c := range s.conns {
 		if s.sure(c) != sure {
@@ -633,7 +639,7 @@ func (s *Stream) write(c *Conn) {
 		}
 		c.queue = nil
 		if c.sayClose {
-			batch = append(batch, frameClose, 0, 0)
+			batch = binary.BigEndian.AppendUint64(append(batch, frameClose, 0, 8), s.written)
 			c.sayClose = false
 		}
 		s.mu.Unlock()
@@ -749,8 +755,9 @@ func (s *Stream) read(c *Conn) {
 				go s.cfg.Most(most)
 			}
 		case frameClose:
-			s.peerEnd = true
-			s.cond.Broadcast()
+			if ok = len(p) == 8; ok && !s.ending {
+				s.endsAt(binary.BigEndian.Uint64(p))
+			}
 		default:
 			ok = false
 		}
@@ -818,8 +825,25 @@ func (s *Stream) take(at uint64, b []byte, now time.Time) bool {
 	if len(s.early) == 0 {
 		s.early = nil
 	}
+	s.peerEnd = s.peerEnd || s.ending && s.received >= s.ends
 	s.cond.Broadcast()
 	return true
+}
+
+// endsAt takes that the far end writes no more, and reads nothing: there are at bytes in
+// all, and once they came, or could have, there is no more to read. Nothing goes on any
+// more, so that there is room for what is left of them. Under mu.
+func (s *Stream) endsAt(at uint64) {
+	s.ends, s.ending = at, true
+	if s.peerEnd = s.received >= at; !s.peerEnd {
+		time.AfterFunc(max(endsWithin, 2*s.rtt+ackAfter), func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.peerEnd = true
+			s.cond.Broadcast()
+		})
+	}
+	s.cond.Broadcast()
 }
 
 // acknowledged takes what the far end says it has. Under mu.
@@ -1098,24 +1122,11 @@ func (s *Stream) due(now time.Time) (next time.Duration) {
 		}
 		next = min(next, ackAfter) // it may have been that there was none
 	}
-	if s.closing && (s.acked == s.written || len(s.conns) == 0) {
-		s.sayClose()
+	if s.closing && !s.ended && (s.acked == s.written || len(s.conns) == 0) {
+		s.ended = true
+		time.AfterFunc(goodbye, func() { s.end(ErrClosed) })
 	}
 	return next
-}
-
-// sayClose has the far end told that the stream ends, on each connection there is, as the
-// network may have stopped any; and ends it goodbye later. Under mu.
-func (s *Stream) sayClose() {
-	if s.saidClose {
-		return
-	}
-	s.saidClose = true
-	for _, c := range s.conns {
-		c.sayClose = true
-		c.kick()
-	}
-	time.AfterFunc(goodbye, func() { s.end(ErrClosed) })
 }
 
 func later(a, b time.Time) time.Time {
@@ -1220,13 +1231,17 @@ func (s *Stream) SetDeadline(t time.Time) error {
 }
 
 // closeWithin is the longest what was written has to come once the stream is closed, and
-// goodbye how long the last word has to go.
+// goodbye how long the last word has to go; and endsWithin, how long the far end's last bytes
+// are waited for at the least once it said that there are no more.
 const (
 	closeWithin = 2 * time.Second
 	goodbye     = 50 * time.Millisecond
+	endsWithin  = 300 * time.Millisecond
 )
 
-// Close ends the stream, once the far end has what was written, or after closeWithin.
+// Close ends the stream. The far end is told so now, on each connection there is, as the
+// network may have stopped any: what it has under way is for nothing, and it goes on over
+// another way perhaps. Ours has until the far end has it, or closeWithin.
 func (s *Stream) Close() error {
 	s.mu.Lock()
 	if s.closed || s.closing {
@@ -1234,13 +1249,13 @@ func (s *Stream) Close() error {
 		return nil
 	}
 	s.closing = true
+	for _, c := range s.conns {
+		c.sayClose = true
+		c.kick()
+	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
-	time.AfterFunc(closeWithin, func() {
-		s.mu.Lock()
-		s.sayClose()
-		s.mu.Unlock()
-	})
+	time.AfterFunc(closeWithin, func() { s.end(ErrClosed) })
 	s.look()
 	return nil
 }
