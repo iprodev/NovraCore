@@ -31,3 +31,13 @@ func taken(raw syscall.RawConn) (n uint64) {
 	})
 	return n
 }
+
+// owes reports whether something that went on a TCP connection was not taken yet.
+func owes(raw syscall.RawConn) (yes bool) {
+	raw.Control(func(fd uintptr) {
+		if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+			yes = info.Unacked > 0
+		}
+	})
+	return yes
+}

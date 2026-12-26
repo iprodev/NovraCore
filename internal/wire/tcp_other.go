@@ -10,3 +10,5 @@ import "syscall"
 func connection(syscall.RawConn) (Count, bool) { return Count{}, false }
 
 func taken(syscall.RawConn) uint64 { return 0 }
+
+func owes(syscall.RawConn) bool { return false }

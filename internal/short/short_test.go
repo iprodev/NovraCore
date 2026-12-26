@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package short
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"net"
+	"os"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// line is a line that carries connections: each packet takes half a round trip, and the
+// network stops each connection after so many, both ways together, without a word.
+type line struct {
+	rtt time.Duration
+
+	mu     sync.Mutex
+	limit  int       // packets; 0, any number
+	stands time.Time // until when nothing goes through
+	made   int
+	cut    int // how many were stopped
+	links  []*link
+}
+
+type link struct {
+	l       *line
+	packets int
+	stopped bool
+}
+
+// end is one end of a connection.
+type end struct {
+	k      *link
+	out    chan segment
+	mu     sync.Mutex
+	cond   *sync.Cond
+	in     []byte
+	peer   *end
+	eof    bool
+	closed bool
+}
+
+type segment struct {
+	at time.Time
+	b  []byte
+	fi bool
+}
+
+func (l *line) conn() (a, b *end, k *link) {
+	k = &link{l: l}
+	mk := func() *end {
+		e := &end{k: k, out: make(chan segment, 1<<14)}
+		e.cond = sync.NewCond(&e.mu)
+		return e
+	}
+	a, b = mk(), mk()
+	a.peer, b.peer = b, a
+	go a.carry()
+	go b.carry()
+	l.mu.Lock()
+	l.made++
+	l.links = append(l.links, k)
+	l.mu.Unlock()
+	return a, b, k
+}
+
+// passes counts n packets, and reports whether they go through.
+func (k *link) passes(n int) bool {
+	k.l.mu.Lock()
+	defer k.l.mu.Unlock()
+	if k.stopped {
+		return false
+	}
+	k.packets += n
+	if k.l.limit > 0 && k.packets > k.l.limit {
+		k.stopped = true
+		k.l.cut++
+		return false
+	}
+	return true
+}
+
+func (e *end) carry() {
+	for s := range e.out {
+		if d := time.Until(s.at); d > 0 {
+			time.Sleep(d)
+		}
+		e.k.l.mu.Lock()
+		stands := e.k.l.stands
+		e.k.l.mu.Unlock()
+		if d := time.Until(stands); d > 0 {
+			time.Sleep(d)
+		}
+		p := e.peer
+		p.mu.Lock()
+		p.in = append(p.in, s.b...)
+		p.eof = p.eof || s.fi
+		p.cond.Broadcast()
+		p.mu.Unlock()
+	}
+}
+
+func (e *end) Write(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return 0, net.ErrClosed
+	}
+	for i := 0; i < len(p); i += 1400 {
+		b := p[i:min(i+1400, len(p))]
+		packets := 1
+		if i/1400%2 == 0 {
+			packets = 2 // and what acknowledges it
+		}
+		if e.k.passes(packets) {
+			e.out <- segment{at: time.Now().Add(e.k.l.rtt / 2), b: bytes.Clone(b)}
+		}
+	}
+	return len(p), nil
+}
+
+func (e *end) Read(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for len(e.in) == 0 {
+		switch {
+		case e.closed:
+			return 0, net.ErrClosed
+		case e.eof:
+			return 0, io.EOF
+		}
+		e.cond.Wait()
+	}
+	n := copy(p, e.in)
+	e.in = e.in[n:]
+	return n, nil
+}
+
+func (e *end) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	if e.k.passes(1) {
+		e.out <- segment{at: time.Now().Add(e.k.l.rtt / 2), fi: true}
+	}
+	close(e.out)
+	e.cond.Broadcast()
+	return nil
+}
+
+// pair is a stream over l, whose client makes connections as they are needed, each taking
+// some round trips to make.
+type pair struct {
+	l        *line
+	a, b     *Stream
+	share    int
+	stopped  int
+	most     int // connections at once
+	mu       sync.Mutex
+	n        uint32
+	making   int
+	finished bool
+	pokes    chan struct{}
+}
+
+func newPair(l *line, share int) *pair {
+	p := &pair{l: l, share: share, pokes: make(chan struct{}, 1)}
+	p.a = New(Config{RTT: l.rtt, Client: true, Changed: p.poke, Stopped: func(*Conn) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.stopped++
+		p.share = max(p.share*8/10, Least) // the next has less to carry
+	}})
+	p.b = New(Config{RTT: l.rtt})
+	p.dial()
+	go func() {
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-p.pokes:
+			case <-tick.C:
+			case <-p.a.Done():
+				return
+			}
+			want, ready, open := p.a.Need()
+			p.mu.Lock()
+			p.most = max(p.most, open)
+			more := want - ready - p.making
+			p.making += max(more, 0)
+			p.mu.Unlock()
+			for range more {
+				go func() {
+					time.Sleep(4 * l.rtt)
+					p.mu.Lock()
+					p.making--
+					p.mu.Unlock()
+					p.dial()
+				}()
+			}
+		}
+	}()
+	return p
+}
+
+func (p *pair) poke() {
+	select {
+	case p.pokes <- struct{}{}:
+	default:
+	}
+}
+
+func (p *pair) dial() {
+	p.mu.Lock()
+	p.n++
+	h := Hello{N: p.n, Share: uint32(p.share), RTT: p.l.rtt}
+	p.mu.Unlock()
+	a, b, _ := p.l.conn()
+	p.b.Add(b, h, nil)
+	p.a.Add(a, h, nil)
+}
+
+func (p *pair) close() {
+	p.a.Close()
+	p.b.Close()
+	<-p.a.Done()
+	<-p.b.Done()
+	time.Sleep(time.Minute) // what is under way ends
+}
+
+// carries has each end send n bytes to the other, and reports how long that took.
+func (p *pair) carries(t *testing.T, n int) time.Duration {
+	t.Helper()
+	began := time.Now()
+	var all sync.WaitGroup
+	for _, way := range [][2]*Stream{{p.a, p.b}, {p.b, p.a}} {
+		sent := make([]byte, n)
+		r := rand.NewChaCha8([32]byte{byte(n)})
+		r.Read(sent)
+		all.Go(func() {
+			for at := 0; at < n; {
+				m := min(1+rand.IntN(20000), n-at)
+				if _, err := way[0].Write(sent[at : at+m]); err != nil {
+					t.Error(err)
+					return
+				}
+				at += m
+			}
+		})
+		all.Go(func() {
+			got := make([]byte, n)
+			if _, err := io.ReadFull(way[1], got); err != nil {
+				t.Error(err)
+			} else if !bytes.Equal(got, sent) {
+				t.Error("what came is not what went")
+			}
+		})
+	}
+	all.Wait()
+	return time.Since(began)
+}
+
+const testRTT = 140 * time.Millisecond
+
+// What goes over connections that the network stops after so many packets comes, in order
+// and once, both ways at the same time, and none is stopped where their share is right.
+func TestNoneIsStopped(t *testing.T) {
+	for _, limit := range []int{131, 48, 0} {
+		synctest.Test(t, func(t *testing.T) {
+			l := &line{rtt: testRTT, limit: limit}
+			packets := limit
+			if limit == 0 {
+				packets = 131
+			}
+			p := newPair(l, Share(packets, 0, 2.0/3))
+			took := p.carries(t, 1<<20)
+			st, other := p.a.Stats(), p.b.Stats()
+			t.Logf("after %d packets: 1 MB each way in %v over %d connections, %d at once at the most; client %+v, server %+v", limit, took, st.Made, p.most, st, other)
+			// Both ends may fill one at the same time, and it is stopped as it ends.
+			if l.cut > 2 || st.Late+other.Late > 0 {
+				t.Errorf("after %d packets: %d were stopped, %d and %d late", limit, l.cut, st.Late, other.Late)
+			}
+			if p.close(); p.stopped > 0 {
+				t.Errorf("%d were told to be stopped", p.stopped)
+			}
+		})
+	}
+}
+
+// Where the network stops them before all of their share came all comes all the same,
+// and the client is told of those stopped.
+func TestStoppedBeforeTheirShare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT, limit: 40}
+		p := newPair(l, Share(131, 0, 2.0/3))
+		took := p.carries(t, 300<<10)
+		st := p.a.Stats()
+		p.close()
+		t.Logf("300 KB each way in %v; client %+v, %d told", took, st, p.stopped)
+		if p.stopped < 3 || p.stopped > l.cut {
+			t.Errorf("told of %d stopped, of %d", p.stopped, l.cut)
+		}
+	})
+}
+
+// A line that stands still for a while stops none: what waited goes on, and nothing is told
+// to be stopped.
+func TestTheLineStandsStill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT}
+		p := newPair(l, Share(131, 0, 2.0/3))
+		time.AfterFunc(500*time.Millisecond, func() { l.mu.Lock(); l.stands = time.Now().Add(4 * time.Second); l.mu.Unlock() })
+		took := p.carries(t, 1<<20)
+		p.close()
+		t.Logf("in %v; client %+v", took, p.a.Stats())
+		if p.stopped > 0 {
+			t.Errorf("%d were told to be stopped", p.stopped)
+		}
+		if took > 12*time.Second {
+			t.Errorf("it took %v", took)
+		}
+	})
+}
+
+// The words of one end reach the other soon, one after another, for minutes, over few
+// connections; and those nothing goes on are made anew now and then.
+func TestSmallWords(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT, limit: 131}
+		p := newPair(l, Share(131, 0, 2.0/3))
+		go func() {
+			b := make([]byte, 64)
+			for {
+				if _, err := io.ReadFull(p.b, b); err != nil {
+					return
+				}
+				p.b.Write(b)
+			}
+		}()
+		b := make([]byte, 64)
+		for i := range 400 {
+			b[0] = byte(i)
+			began := time.Now()
+			p.a.Write(b)
+			if _, err := io.ReadFull(p.a, b); err != nil || b[0] != byte(i) {
+				t.Fatal(err, b[0])
+			}
+			if took := time.Since(began); took > testRTT+20*time.Millisecond {
+				t.Errorf("word %d took %v", i, took)
+			}
+			time.Sleep(500*time.Millisecond - time.Since(began))
+		}
+		st := p.a.Stats()
+		t.Logf("%+v", st)
+		if l.cut > 0 || st.Late > 0 || st.Made > 40 {
+			t.Errorf("%d cut, %+v", l.cut, st)
+		}
+		p.close()
+	})
+}
+
+// Closed, a stream's far end reads all that was written, and then its end; deadlines are
+// kept, and nothing is written after.
+func TestStreamCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT}
+		p := newPair(l, Share(131, 0, 2.0/3))
+		p.a.SetDeadline(time.Now().Add(time.Second))
+		if _, err := p.a.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("read until its deadline: %v", err)
+		}
+		p.a.SetDeadline(time.Time{})
+		p.a.Write(make([]byte, 100<<10))
+		p.a.Close()
+		if _, err := p.a.Write([]byte("x")); err == nil {
+			t.Error("written once closed")
+		}
+		got, err := io.ReadAll(p.b)
+		if err != nil || len(got) != 100<<10 {
+			t.Errorf("read %d bytes, %v", len(got), err)
+		}
+		p.close()
+	})
+}
+
+func TestHello(t *testing.T) {
+	h := Hello{ID: [IDSize]byte{1, 2, 3}, N: 7, Share: 44000, RTT: 140 * time.Millisecond}
+	back, err := ReadHello(h.Append(nil))
+	if err != nil || back != h {
+		t.Errorf("%+v, %v", back, err)
+	}
+	for _, bad := range [][]byte{nil, make([]byte, HelloSize), h.Append(nil)[:HelloSize-1]} {
+		if _, err := ReadHello(bad); err == nil {
+			t.Errorf("%v is taken for a hello", bad)
+		}
+	}
+}
