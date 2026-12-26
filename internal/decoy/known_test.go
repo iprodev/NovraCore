@@ -87,7 +87,7 @@ func TestHowFarADecoyGoes(t *testing.T) {
 		for want := 11; want >= 14-lessMost; want-- {
 			k.Arrived(at)
 			before := w.count()
-			if n, err := ttl(k, at); n != want || err != nil || w.count() != before+len(steps)+5 {
+			if n, err := ttl(k, at); n != want || err != nil || w.count() != before+len(steps)+8 {
 				t.Errorf("after one that arrived: %d, %v, by %d connections; want %d", n, err, w.count()-before, want)
 			}
 		}
@@ -148,20 +148,20 @@ func TestDecoysThatNothingAnswersBehind(t *testing.T) {
 				t.Errorf("%s: %d, %v, by %d connections; want %d by %d", when, n, err, w.count()-before, want, conns)
 			}
 		}
-		is("at first", 12, 11)
+		is("at first", 12, 14)
 		k.Answered(at, false)
 		k.Answered(at, true)
 		k.Answered(at, false)
 		is("one unanswered, answered, and unanswered", 12, 0)
 		k.Answered(at, false)
-		is("two in a row", 13, 11)
+		is("two in a row", 13, 14)
 		k.Answered(at, false)
 		k.Answered(at, true)
 		is("one nearer to the server answered", 13, 0)
 		k.Answered(at, false)
 		is("and one unanswered", 13, 0)
 		k.Answered(at, false)
-		is("and two", 13, 11)
+		is("and two", 13, 14)
 		if k.Answered(at, false); k.Rests() {
 			t.Error("one more, and none goes: its name may have been stopped")
 		}
@@ -170,7 +170,7 @@ func TestDecoysThatNothingAnswersBehind(t *testing.T) {
 			t.Errorf("two more, and decoys go on: %v", err)
 		}
 		time.Sleep(restsFor)
-		is("once that is over", 12, 11)
+		is("once that is over", 12, 14)
 	})
 }
 
@@ -220,10 +220,10 @@ func TestAddressesAreComparedWithTheFirst(t *testing.T) {
 		far        []int
 		all, inSec int
 	}{
-		{"all as far", []int{13, 13, 13, 13, 13, 13, 13, 13}, 11 + 7*3, 32},
-		{"a router more or less", []int{13, 12, 14, 13, 12, 13, 14, 12}, 11 + 7*3, 32},
-		{"one is farther", []int{13, 12, 13, 16, 13, 12, 13, 13}, 2*11 + 7*3, 37},
-		{"two are", []int{13, 13, 17, 13, 17, 13, 13, 12}, 2*11 + 8*3, 40},
+		{"all as far", []int{13, 13, 13, 13, 13, 13, 13, 13}, 14 + 7*3, 29},
+		{"a router more or less", []int{13, 12, 14, 13, 12, 13, 14, 12}, 14 + 7*3, 29},
+		{"one is farther", []int{13, 12, 13, 16, 13, 12, 13, 13}, 2*14 + 7*3, 29},
+		{"two are", []int{13, 13, 17, 13, 17, 13, 13, 12}, 2*14 + 8*3, 29},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -270,7 +270,7 @@ func TestOneIsMeasuredAtATime(t *testing.T) {
 			})
 		}
 		all.Wait()
-		if n, most := e.begun(); n != 22 || most > 11+len(steps) {
+		if n, most := e.begun(); n != 28 || most > 14+len(steps) {
 			t.Errorf("%d connections, %d in a second", n, most)
 		}
 	})

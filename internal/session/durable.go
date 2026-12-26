@@ -626,19 +626,25 @@ func (d *durable) idleBefore(w *way) time.Duration {
 	return w.idleBefore()
 }
 
-// owed reports whether something of the session's went on w that the far end is not known
-// to have, with nothing heard since, some round trips ago; or, where w is stale, so old
-// that it may have been stopped while it was idle, ever.
+// owed reports whether an answer is owed on w: something of the session's went on it that
+// the far end is not known to have, or it was asked, with nothing heard since, some round
+// trips ago; or, where w is stale, so old that it may have been stopped while it was idle,
+// ever.
 func (d *durable) owed(w *way, stale bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if since, last := w.progress, w.lastWord(); !stale || last.After(since) {
-		if last.After(since) {
-			since = last
-		}
-		return w.inflightLen > 0 && time.Since(since) >= d.probeAfter(w)
+	now := time.Now()
+	if w.silentFor(now) >= d.probeAfter(w) {
+		return true
 	}
-	return w.inflightLen > 0
+	since, last := w.progress, w.lastWord()
+	if stale && !last.After(since) {
+		return w.inflightLen > 0
+	}
+	if last.After(since) {
+		since = last
+	}
+	return w.inflightLen > 0 && now.Sub(since) >= d.probeAfter(w)
 }
 
 func (w *way) kick() {

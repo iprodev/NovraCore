@@ -354,3 +354,44 @@ func TestAnIdleConnectionIsLeftAsItIs(t *testing.T) {
 		})
 	}
 }
+
+// One that the network stopped just before it was to be made anew is told of as one that
+// was stopped, and is not one made anew in time; and what waited on it is answered as
+// soon as the next is there.
+func TestOneStoppedAsItIsMadeAnew(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	w.within.Store(int64(2 * time.Second))
+	much := limits.Carried{Bytes: 1 << 41, Lived: 2 * time.Hour}
+	lim := limits.New(limits.Learned{After: 2700 * time.Millisecond, Bytes: 1 << 40, Known: 2, Stops: []limits.Stop{{At: time.Now(), Carried: much}}}, nil, nil)
+	stopped := make(chan transport.WayNews, 16)
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }, Ways: func(n transport.WayNews) {
+		if n.Lost && n.Choked {
+			stopped <- n
+		}
+	}}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var longest time.Duration
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		longest = max(longest, askEcho(t, stream, 1000))
+	}
+	if longest > 1300*time.Millisecond {
+		t.Errorf("an answer took %v", longest)
+	}
+	select {
+	case n := <-stopped:
+		if n.Lived < 1800*time.Millisecond || n.Lived > 2200*time.Millisecond || n.Idle > 500*time.Millisecond {
+			t.Errorf("told of one that lived %v, idle before for %v", n.Lived, n.Idle)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the one stopped is not told of")
+	}
+	if told := lim.Tell(); told.Anew != 0 {
+		t.Errorf("%d count as made anew in time", told.Anew)
+	}
+}

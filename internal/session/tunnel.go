@@ -1086,10 +1086,10 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 			}
 			continue
 		}
-		err := t.renewWay(ln, cs, own, stale)
+		silent, err := t.renewWay(ln, cs, own, stale)
 		if err == nil {
-			t.log.Info("the way's connection was made anew", "after", lived.Round(100*time.Millisecond), "carried", carried, "connection", connectionOf(ln.n, t.lanesWanted()), "before the network stops it", learned)
-			if learned {
+			t.log.Info("the way's connection was made anew", "after", lived.Round(100*time.Millisecond), "carried", carried, "connection", connectionOf(ln.n, t.lanesWanted()), "before the network stops it", learned && !silent)
+			if learned && !silent {
 				lim.Anew()
 			}
 			look.Reset(0) // the new one is looked at at once
@@ -1121,7 +1121,13 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 
 // renewWay makes a new connection over the lane's way, joins it to cs,
 // and lets old go once the new one carries the session.
-func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, stale bool) error {
+//
+// Where the one there is may have been stopped just now, for something is owed on it,
+// or it was idle for longer than the network lets one live, stale, the new one comes in
+// its place: what went on it, either way, goes again at once. silent says that it was
+// so, and it was not idle: whether the network stopped it is told as of any (judge).
+func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, stale bool) (silent bool, err error) {
+	began := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 	defer cancel()
 	go func() {
@@ -1133,34 +1139,38 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, stale bool) err
 	}()
 	l, err := t.connect(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !l.resume || !l.leaves {
 		l.close()
-		return errNoRenewal
+		return false, errNoRenewal
 	}
-	// Where the one there is may have been stopped just now the new one comes in its
-	// place: what went on it, either way, goes again at once.
-	own, err := t.joinAs(ln, cs, l, cs.d.owed(old, stale))
+	owed := cs.d.owed(old, stale)
+	own, err := t.joinAs(ln, cs, l, owed)
 	if err != nil {
 		if errors.Is(err, errGone) {
 			l.close()
 		}
-		return err
+		return false, err
 	}
 	t.mu.Lock()
 	if ln.cs != cs || t.closed || ln.own != old {
 		t.mu.Unlock()
 		cs.d.retire(own)
-		return nil
+		return false, nil
 	}
 	oldAddr := ln.addr
 	ln.own, ln.addr = own, addrOf(l)
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
+	if owed && !stale {
+		t.tell(transport.WayNews{Addr: addrOf(l), Lane: ln.n})
+		go t.judge(ln, cs, old, oldAddr, began, false)
+		return true, nil
+	}
 	t.tellLeft(cs, old, oldAddr, ln.n)
 	cs.d.retire(old)
-	return nil
+	return false, nil
 }
 
 // freshWithin is how long another connection made in place of a way's may
