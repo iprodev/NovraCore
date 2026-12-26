@@ -190,7 +190,20 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 		<-probed
 		return p, errChoked
 	}
-	if err := probedOrTaken(ch, probed); err != nil {
+	// Silent after all, before what was asked was answered, or since.
+	wentSilent := func() (proof, error) {
+		if now, ok := provesOf(ch); ok {
+			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+		}
+		p.health = choked
+		return p, errChoked
+	}
+	switch err := probedOrTaken(ch, probed); {
+	case errors.Is(err, errChoked):
+		cancel()
+		<-probed
+		return wentSilent()
+	case err != nil:
 		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}
 	itself := answersItself(ctx, ch)
@@ -198,11 +211,7 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 	case ctx.Err() != nil:
 		return p, ctx.Err()
 	case !itself:
-		if now, ok := provesOf(ch); ok {
-			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
-		}
-		p.health = choked
-		return p, errChoked
+		return wentSilent()
 	}
 	quiet(ch, false)
 	return p, nil
@@ -235,7 +244,9 @@ func answersItself(ctx context.Context, ch *chain.Chain) bool {
 }
 
 // probedOrTaken waits for what the probe of ch comes to, or for its server to
-// have taken enough over its way.
+// have taken enough over its way; or for the way, one that is filled, to go
+// silent, which it may do later than it was looked at for that (prove), having
+// carried others' bytes: errChoked.
 func probedOrTaken(ch *chain.Chain, probed <-chan error) error {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -244,8 +255,13 @@ func probedOrTaken(ch *chain.Chain, probed <-chan error) error {
 		case err := <-probed:
 			return err
 		case <-tick.C:
-			if own, ok := ownOf(ch); ok && own.Taken >= provesTaken {
+			own, ok := ownOf(ch)
+			switch p, filled := provesOf(ch); {
+			case !ok:
+			case own.Taken >= provesTaken:
 				return nil
+			case filled && own.Silent >= silentMost(p) && !movingOf(ch):
+				return errChoked
 			}
 		}
 	}

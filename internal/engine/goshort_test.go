@@ -181,8 +181,10 @@ func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
 	defer mute.Close()
 	b.p.ID = "another" // nothing is remembered of it
 	b.p.Chains = append(slices.Clone(b.p.Chains), through(t, b.p.Chains[b.tlsAt], mute.Addr().String()))
-	b.e.raceAfter = 300 * time.Millisecond
-	for n, most := range []time.Duration{10 * time.Second, 3 * time.Second} {
+	// Longer than it takes to see that what was stopped is so still: the one that is made
+	// again first is to have the session.
+	b.e.raceAfter = 1500 * time.Millisecond
+	for n, most := range []time.Duration{10 * time.Second, 4 * time.Second} {
 		began := time.Now()
 		b.connect(t)
 		took := time.Since(began).Round(10 * time.Millisecond)
