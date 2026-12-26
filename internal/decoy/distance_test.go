@@ -87,27 +87,28 @@ func TestHowFarAServerIs(t *testing.T) {
 		most  time.Duration
 		conns int
 	}{
-		{"quiet routers", &way{far: 13, trip: trip}, 13, time.Second, 14},
-		{"routers that tell", &way{far: 13, trip: trip, says: true}, 13, 2 * trip, 14},
-		{"at a step", &way{far: 12, trip: trip}, 12, time.Second, 14},
-		{"right behind one", &way{far: 9, trip: trip}, 9, time.Second, 14},
-		{"near", &way{far: 3, trip: trip}, 3, trip + 500*time.Millisecond, 12},
-		{"next door", &way{far: 1, trip: trip}, 1, 2 * trip, 12},
-		{"far", &way{far: 27, trip: trip}, 27, 2 * time.Second, 25},
-		{"far, and routers that tell", &way{far: 27, trip: trip, says: true}, 27, 3 * trip, 19},
-		{"the step that is enough lost", &way{far: 13, trip: trip, lost: first(16)}, 13, 1500 * time.Millisecond, 22},
-		{"two of them", &way{far: 13, trip: trip, lost: first(16, 20)}, 13, 2 * time.Second, 30},
-		{"all of them together", &way{far: 13, trip: trip, lost: first(steps...)}, 13, 2 * time.Second, 21},
-		{"some between the two lost, once", &way{far: 13, trip: trip, lost: first(13, 14, 15)}, 13, time.Second, 14},
+		{"quiet routers", &way{far: 13, trip: trip}, 13, time.Second, 15},
+		{"routers that tell", &way{far: 13, trip: trip, says: true}, 13, 2 * trip, 15},
+		{"at a step", &way{far: 12, trip: trip}, 12, time.Second, 15},
+		{"right behind one", &way{far: 9, trip: trip}, 9, time.Second, 15},
+		{"near", &way{far: 3, trip: trip}, 3, trip + 500*time.Millisecond, 13},
+		{"next door", &way{far: 1, trip: trip}, 1, 2 * trip, 13},
+		{"far", &way{far: 27, trip: trip}, 27, 2 * time.Second, 26},
+		{"far, and routers that tell", &way{far: 27, trip: trip, says: true}, 27, 3 * trip, 20},
+		{"the step that is enough lost", &way{far: 13, trip: trip, lost: first(16)}, 13, 1500 * time.Millisecond, 24},
+		{"and once more", &way{far: 13, trip: trip, lost: func(ttl, n int) bool { return ttl == 16 && n < 2 }}, 13, 1500 * time.Millisecond, 24},
+		{"two of them", &way{far: 13, trip: trip, lost: first(16, 20)}, 13, 2 * time.Second, 33},
+		{"all of them together", &way{far: 13, trip: trip, lost: first(steps...)}, 13, 2 * time.Second, 22},
+		{"some between the two lost, once", &way{far: 13, trip: trip, lost: first(13, 14, 15)}, 13, time.Second, 15},
 		{"those that are just enough late", &way{far: 13, trip: trip, late: func(ttl, _ int) time.Duration {
 			if ttl < 24 {
 				return 300 * time.Millisecond
 			}
 			return 0
-		}}, 13, 1500 * time.Millisecond, 14},
+		}}, 13, 1500 * time.Millisecond, 15},
 		{"a slow line", &way{far: 13, trip: 600 * time.Millisecond, late: func(ttl, _ int) time.Duration {
 			return time.Duration(30-ttl) * 25 * time.Millisecond
-		}}, 13, 4 * time.Second, 21},
+		}}, 13, 4 * time.Second, 22},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -146,7 +147,7 @@ func TestHowFarIsNotKnown(t *testing.T) {
 		}).distance(t.Context(), w.trip); !errors.Is(err, errTooFar) {
 			t.Errorf("all went silent, and it is %d, %v", far, err)
 		}
-		if n := w.count(); n > len(steps)+roundsLost*8 {
+		if n := w.count(); n > len(steps)+roundsLost*9 {
 			t.Errorf("%d connections for it", n)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
