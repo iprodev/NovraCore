@@ -634,6 +634,9 @@ func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 // newsOf takes the news n of a way of chain c on network.
 func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.WayNews) {
 	now := time.Now()
+	if n.Lost && n.Choked {
+		e.limitStopped(network, c, n)
+	}
 	e.fateOf(s, network, c, n)
 	short := n.Lost && n.Counted && e.noteShort(network, c, n.Received, n.Lived, now)
 	if n.Lost || n.Held {
@@ -667,7 +670,7 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 func (e *Engine) wayStopped(s *session, network string, c config.Chain, own transport.OwnWay) {
 	e.newsOf(s, network, c, transport.WayNews{
 		Lost: true, Counted: true, Choked: true, Err: errChoked,
-		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count, Shown: own.Shown,
+		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Carried: own.Carried, Received: own.Received, Count: own.Count, Shown: own.Shown, Idle: own.Idle,
 	})
 }
 

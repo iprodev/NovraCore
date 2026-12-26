@@ -45,3 +45,51 @@ func HelloFor(name string, most int) ([]byte, error) {
 	}
 	return nil, fmt.Errorf("carrier: no hello for %s fits in %d bytes", name, most)
 }
+
+// draws is how many orders of a browser's extensions are looked at for one in which
+// the name is as far ahead as it is to be: more than half are, of Chrome's.
+const draws = 100
+
+// specOf is the handshake of a browser, for name; within, if set, is by which byte
+// of the ClientHello's record that is to end (Options.NameWithin).
+func specOf(f Fingerprint, name string, within int) (spec utls.ClientHelloSpec, err error) {
+	for range draws {
+		spec, err = utls.UTLSIdToSpec(handshakes[f])
+		if err != nil || within == 0 || nameEnds(&spec, name) <= within {
+			return spec, err
+		}
+	}
+	// None by chance: right after what always goes first.
+	is := func(e utls.TLSExtension) bool { _, ok := e.(*utls.SNIExtension); return ok }
+	at := slices.IndexFunc(spec.Extensions, is)
+	first := slices.IndexFunc(spec.Extensions, func(e utls.TLSExtension) bool { _, ok := e.(*utls.UtlsGREASEExtension); return !ok })
+	spec.Extensions[first], spec.Extensions[at] = spec.Extensions[at], spec.Extensions[first]
+	return spec, nil
+}
+
+// nameEnds is by which byte of its record the name of a ClientHello as spec has it
+// ends; 0 of one that has none. One that is behind the keys is too far for any use of
+// this.
+func nameEnds(spec *utls.ClientHelloSpec, name string) int {
+	if net.ParseIP(name) != nil {
+		return 0 // an address is not sent
+	}
+	const (
+		// The record's header, the message's, its version, random value and session.
+		ahead = 5 + 4 + 2 + 32 + 1 + 32
+		// The name's extension but for the name.
+		around = 4 + 2 + 1 + 2
+	)
+	at := ahead + 2 + 2*len(spec.CipherSuites) + 1 + len(spec.CompressionMethods) + 2
+	for _, e := range spec.Extensions {
+		switch e.(type) {
+		case *utls.SNIExtension:
+			return at + around + len(name)
+		case *utls.KeyShareExtension:
+			at += 1 << 14 // they are not made yet
+		default:
+			at += e.Len()
+		}
+	}
+	return 0
+}

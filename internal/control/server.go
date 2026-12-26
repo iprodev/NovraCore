@@ -644,6 +644,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 			s.Engine.ApplyBrowser(p.Settings.Ways)
 			s.Engine.ApplyCDN(p.Settings.CDN)
 			s.Engine.ApplyWARP(p.Settings.WARP)
+			s.Engine.ApplyWays(p.Settings.Ways)
 			// And the log is kept at the level asked for from now on.
 			s.Engine.SetLogLevel(p.Settings.Log.Level)
 		}

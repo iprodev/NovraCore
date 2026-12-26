@@ -76,6 +76,15 @@ func TestLimitsLearn(t *testing.T) {
 	if none.left(now, true); !none.stopped(f, 45, 0, now) || none.stopped(f, 5, 0, now) {
 		t.Error("where nothing is learned a stopped port is told of all the same")
 	}
+
+	// What a report has of it: the least of each.
+	l = NewLimits(Learned{Stops: []Stop{{At: now.Add(-learnedFor), Packets: 9, Lived: time.Second}, {At: now, Packets: 90, Lived: 4 * time.Second}, {At: now, Packets: 200, Lived: 3 * time.Second}}}, nil, nil)
+	if n, lived := l.Least(); n != 90 || lived != 3*time.Second {
+		t.Errorf("the least is told as %d packets and %v", n, lived)
+	}
+	if n, lived := none.Least(); n != 0 || lived != 0 {
+		t.Errorf("of nothing learned: %d packets and %v", n, lived)
+	}
 }
 
 // Once a port was stopped each begins as a call does, and nothing is counted;
@@ -160,6 +169,44 @@ func TestLimitsTryCallsFirst(t *testing.T) {
 	}
 }
 
+func TestLimitsOfManyPackets(t *testing.T) {
+	// A port stopped only after many packets was not stopped for how it began. Where that
+	// tells, the next are left by time at once; else they begin as calls do first.
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		many    bool
+		packets int
+		lived   time.Duration
+		calls   calls
+		within  time.Duration
+	}{
+		{"many, and it tells", true, 1100, 7 * time.Second, callsUnknown, 3500 * time.Millisecond},
+		{"many, and it does not", false, 1100, 7 * time.Second, callsGo, 0},
+		{"few", true, 390, 7 * time.Second, callsGo, 0},
+		{"many, but so soon that time says nothing", true, 1100, 900 * time.Millisecond, callsGo, 0},
+	} {
+		l := NewLimits(Learned{}, nil, nil)
+		if tc.many {
+			l.ManyTell()
+		}
+		if !l.stopped(portOf(l, false, tc.packets, now), tc.packets, tc.lived, now) {
+			t.Errorf("%s: nothing was learned", tc.name)
+		}
+		if after, within := l.now(); l.calling() != tc.calls || after != 0 || within != tc.within {
+			t.Errorf("%s: calls %d, left after %d packets and %v; want %d, 0 and %v", tc.name, l.calling(), after, within, tc.calls, tc.within)
+		}
+	}
+	// One that is stopped after few packets later has the next begin as calls do still, and
+	// what time told stands.
+	l := NewLimits(Learned{}, nil, nil).ManyTell()
+	l.stopped(portOf(l, false, 1100, now), 1100, 7*time.Second, now)
+	l.stopped(portOf(l, false, 20, now.Add(2*time.Minute)), 20, 300*time.Millisecond, now.Add(2*time.Minute))
+	if _, within := l.now(); l.calling() != callsGo || within != 3500*time.Millisecond {
+		t.Errorf("then one of 20 packets: calls %d, left after %v", l.calling(), within)
+	}
+}
+
 func TestLimitsLoosen(t *testing.T) {
 	now := time.Now()
 	left := func(l *Limits, n int, at time.Time) (after int) {
@@ -211,10 +258,22 @@ func TestLimitsLoosen(t *testing.T) {
 	if _, w := l.now(); w != 4*time.Second {
 		t.Errorf("within the hour ports are used for %v, stopped after 8 s", w)
 	}
-	for _, want := range []time.Duration{8 * time.Second, 16 * time.Second, 0} {
+	for _, want := range []time.Duration{16 * time.Second, 0} {
 		left(l, calmMoves, now.Add(2*time.Hour))
 		if _, w := l.now(); w != want {
 			t.Errorf("for %v, want %v", w, want)
+		}
+	}
+	// One alone: not after eight, some seconds each, and then well beyond what stopped it.
+	l = NewLimits(Learned{}, nil, nil)
+	l.stopped(passing(l, 1000, now), 1000, 6*time.Second, now)
+	for _, step := range []struct {
+		ports int
+		want  time.Duration
+	}{{calmMovesOnce, 3 * time.Second}, {calmMoves - calmMovesOnce, 12 * time.Second}, {calmMoves, 0}} {
+		left(l, step.ports, now)
+		if _, w := l.now(); w != step.want {
+			t.Errorf("one was stopped after 6 s, and %d ports more were left: they are used for %v, want %v", step.ports, w, step.want)
 		}
 	}
 }

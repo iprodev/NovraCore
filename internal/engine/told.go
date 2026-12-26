@@ -306,6 +306,9 @@ func (e *Engine) keepTry(s *session, network string, c config.Chain, a attempt) 
 		return
 	}
 	if try, ok := tryOf(c, a); ok {
+		if try.OK {
+			try.Limit = e.limitTold(network, c, a.proof.count.Ports)
+		}
 		e.keepTold(c, network, try)
 	}
 }

@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -65,66 +67,61 @@ func TestNamesAreTriedInTurn(t *testing.T) {
 }
 
 // How far a server is stands for a while, for its neighbours too; each decoy
-// that arrives has the next go less far; and where nothing answers it is
-// measured anew, and then none goes for a while.
+// that arrives has the next go less far, and it measured anew, in full; and where
+// they arrive however far they go none goes for a while.
 func TestHowFarADecoyGoes(t *testing.T) {
-	at := netip.MustParseAddrPort("203.0.113.7:443")
-	near := netip.MustParseAddrPort("203.0.113.200:443")
-	ttl := func(k *Known, a netip.AddrPort) (int, error) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // nothing is measured
-		return k.TTL(ctx, &net.Dialer{}, a)
-	}
+	at := netip.MustParseAddr("203.0.113.7")
+	near := netip.MustParseAddr("203.0.113.200")
 	known := func(far int) *Known {
 		return NewKnown(Kept{Roads: map[string]Road{"203.0.113.0/24": {Far: far, At: time.Now(), Less: lessFirst}}}, nil, nil)
 	}
-	k := known(14)
-	for _, a := range []netip.AddrPort{at, near} {
-		if n, err := ttl(k, a); n != 12 || err != nil {
-			t.Errorf("%v: %d, %v", a, n, err)
+	synctest.Test(t, func(t *testing.T) {
+		w := &way{far: 14, trip: 100 * time.Millisecond}
+		ttl := func(k *Known, a netip.Addr) (int, error) { return k.ttl(t.Context(), w.dial, a, w.trip) }
+		k := known(14)
+		for _, a := range []netip.Addr{at, near} {
+			if n, err := ttl(k, a); n != 12 || err != nil || w.count() > 0 {
+				t.Errorf("%v: %d, %v, by %d connections", a, n, err, w.count())
+			}
 		}
-	}
-	if n, err := ttl(k, netip.MustParseAddrPort("192.0.2.7:443")); err == nil {
-		t.Errorf("a decoy goes %d far to where that is not known", n)
-	}
-	for want := 11; want >= 14-lessMost; want-- {
-		k.Arrived(at.Addr())
-		if n, err := ttl(k, at); n != want || err != nil {
-			t.Errorf("after one that arrived: %d, %v; want %d", n, err, want)
+		for want := 11; want >= 14-lessMost; want-- {
+			k.Arrived(at)
+			before := w.count()
+			if n, err := ttl(k, at); n != want || err != nil || w.count() != before+len(steps)+9 {
+				t.Errorf("after one that arrived: %d, %v, by %d connections; want %d", n, err, w.count()-before, want)
+			}
 		}
-	}
-	if k.Arrived(at.Addr()); !k.Rests() {
-		t.Error("they arrive, however far they go, and go on")
-	}
-	if _, err := ttl(k, at); !errors.Is(err, errRests) {
-		t.Error(err)
-	}
-	if _, err := ttl(known(nearest-1), at); !errors.Is(err, errNear) {
-		t.Errorf("to a server %d routers away: %v", nearest-1, err)
-	}
-	if n, err := ttl(known(nearest), at); n != nearest-lessFirst || err != nil {
-		t.Errorf("to one %d away: %d, %v", nearest, n, err)
-	}
-
-	k = known(14)
-	k.Answered(at.Addr(), false)
-	k.Answered(at.Addr(), true)
-	k.Answered(at.Addr(), false)
-	if n, err := ttl(k, at); n != 12 {
-		t.Errorf("one unanswered: %d, %v", n, err)
-	}
-	k.Answered(at.Addr(), false)
-	if _, err := ttl(k, at); !errors.Is(err, errTooFar) && !errors.Is(err, context.Canceled) {
-		t.Errorf("two unanswered in a row, and not measured anew: %v", err)
-	}
-	k.kept.Roads["203.0.113.0/24"] = Road{Far: 14, At: time.Now(), Less: lessFirst}
-	k.Answered(at.Addr(), false)
-	if k.Answered(at.Addr(), false); !k.Rests() {
-		t.Error("two more, and decoys go on")
-	}
+		if k.Arrived(at); !k.Rests() {
+			t.Error("they arrive, however far they go, and go on")
+		}
+		if _, err := ttl(k, at); !errors.Is(err, errRests) {
+			t.Error(err)
+		}
+		if _, err := ttl(known(nearest-1), at); !errors.Is(err, errNear) {
+			t.Errorf("to a server %d routers away: %v", nearest-1, err)
+		}
+		if n, err := ttl(known(nearest), at); n != nearest-lessFirst || err != nil {
+			t.Errorf("to one %d away: %d, %v", nearest, n, err)
+		}
+		// There is nothing left to go less far by.
+		w.moves(5)
+		k = known(5)
+		for range 2 {
+			k.Arrived(at)
+			ttl(k, at)
+		}
+		if k.Rests() {
+			t.Error("none goes any more, and one through one router was not tried")
+		}
+		if k.Arrived(at); !k.Rests() {
+			t.Error("one that goes through one router arrives, and they go on")
+		}
+	})
 
 	old := NewKnown(Kept{Roads: map[string]Road{"203.0.113.0/24": {Far: 14, At: time.Now().Add(-roadFor), Less: 3}, "192.0.2.0/24": {Far: 9}}}, nil, nil)
-	if _, err := ttl(old, at); err == nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // nothing is measured
+	if _, err := old.TTL(ctx, &net.Dialer{}, netip.AddrPortFrom(at, 443), 0); err == nil {
 		t.Error("what was measured long ago stands still")
 	}
 	if kept := old.Kept(); len(kept.Roads) != 0 || !kept.Empty() {
@@ -132,6 +129,209 @@ func TestHowFarADecoyGoes(t *testing.T) {
 	}
 	if r := roadOf(netip.MustParseAddr("2001:db8:12:34::1")); r != "2001:db8:12::/48" {
 		t.Error(r)
+	}
+}
+
+// Where nothing answers behind two in a row the next go one router nearer to the
+// server, whose distance is measured anew, for a filter that is near it and saw none
+// of them; where nothing answers behind two of these either, none goes for a while.
+// One that is answered has both begin anew, and stays as near.
+func TestDecoysThatNothingAnswersBehind(t *testing.T) {
+	at := netip.MustParseAddr("203.0.113.7")
+	synctest.Test(t, func(t *testing.T) {
+		w := &way{far: 14, trip: 100 * time.Millisecond}
+		k := NewKnown(Kept{}, nil, nil)
+		is := func(when string, want, conns int) {
+			t.Helper()
+			before := w.count()
+			if n, err := k.ttl(t.Context(), w.dial, at, w.trip); n != want || err != nil || w.count() != before+conns {
+				t.Errorf("%s: %d, %v, by %d connections; want %d by %d", when, n, err, w.count()-before, want, conns)
+			}
+		}
+		is("at first", 12, 15)
+		k.Answered(at, false)
+		k.Answered(at, true)
+		k.Answered(at, false)
+		is("one unanswered, answered, and unanswered", 12, 0)
+		k.Answered(at, false)
+		is("two in a row", 13, 15)
+		k.Answered(at, false)
+		k.Answered(at, true)
+		is("one nearer to the server answered", 13, 0)
+		k.Answered(at, false)
+		is("and one unanswered", 13, 0)
+		k.Answered(at, false)
+		is("and two", 13, 15)
+		if k.Answered(at, false); k.Rests() {
+			t.Error("one more, and none goes: its name may have been stopped")
+		}
+		k.Answered(at, false)
+		if _, err := k.ttl(t.Context(), w.dial, at, w.trip); !errors.Is(err, errRests) || !k.Rests() {
+			t.Errorf("two more, and decoys go on: %v", err)
+		}
+		time.Sleep(restsFor)
+		is("once that is over", 12, 15)
+	})
+}
+
+// eight is as many addresses of a CDN, each in a network of its own, and how far
+// each is.
+type eight struct {
+	ways map[netip.Addr]*way
+	list []netip.Addr
+}
+
+func newEight(trip time.Duration, far ...int) *eight {
+	e := &eight{ways: map[netip.Addr]*way{}}
+	for i, f := range far {
+		a := netip.AddrFrom4([4]byte{198, 51, byte(100 + i), 7})
+		e.list = append(e.list, a)
+		e.ways[a] = &way{far: f, trip: trip}
+	}
+	return e
+}
+
+// begun is how many connections were begun, and how many at the most in any second.
+func (e *eight) begun() (all, most int) {
+	var at []time.Time
+	for _, w := range e.ways {
+		w.mu.Lock()
+		at = append(at, w.at...)
+		w.mu.Unlock()
+	}
+	slices.SortFunc(at, time.Time.Compare)
+	for i, from := range at {
+		n := 0
+		for _, t := range at[i:] {
+			if t.Sub(from) < time.Second {
+				n++
+			}
+		}
+		most = max(most, n)
+	}
+	return len(at), most
+}
+
+// Of a CDN's addresses that are tried a moment apart the first is measured in full,
+// and the others then compared with it, by three connections each; one that is not
+// as far is measured by itself. No decoy goes as far as its server. (In v0.89.0 each
+// was measured by itself, all at once, with 32.)
+func TestAddressesAreComparedWithTheFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		far        []int
+		all, inSec int
+	}{
+		{"all as far", []int{13, 13, 13, 13, 13, 13, 13, 13}, 15 + 7*3, 30},
+		{"a router more or less", []int{13, 12, 14, 13, 12, 13, 14, 12}, 15 + 7*3, 30},
+		{"one is farther", []int{13, 12, 13, 16, 13, 12, 13, 13}, 2*15 + 7*3, 30},
+		{"two are", []int{13, 13, 17, 13, 17, 13, 13, 12}, 2*15 + 8*3, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := newEight(100*time.Millisecond, tc.far...)
+				k := NewKnown(Kept{}, nil, nil)
+				var all sync.WaitGroup
+				began := time.Now()
+				for i, a := range e.list {
+					all.Go(func() {
+						time.Sleep(time.Duration(i) * 160 * time.Millisecond)
+						ttl, err := k.ttl(t.Context(), e.ways[a].dial, a, e.ways[a].trip)
+						if err != nil || ttl >= tc.far[i] || ttl < tc.far[i]-3 {
+							t.Errorf("a decoy to one %d away goes through %d, %v", tc.far[i], ttl, err)
+						}
+						if took := time.Since(began); i == 0 && took > time.Second {
+							t.Errorf("the first was measured after %v", took)
+						}
+					})
+				}
+				all.Wait()
+				if n, most := e.begun(); n > tc.all || most > tc.inSec {
+					t.Errorf("%d connections, and %d in a second; want %d and %d at the most", n, most, tc.all, tc.inSec)
+				}
+				if took := time.Since(began); took > 3500*time.Millisecond {
+					t.Errorf("all were measured after %v", took)
+				}
+			})
+		})
+	}
+}
+
+// Straight to a server and through a CDN it is measured one after the other too, and
+// not compared: they are two places.
+func TestOneIsMeasuredAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEight(100*time.Millisecond, 13, 13)
+		k := NewKnown(Kept{}, nil, nil)
+		var all sync.WaitGroup
+		for i, k := range []*Known{k, k.Straight()} {
+			all.Go(func() {
+				if ttl, err := k.ttl(t.Context(), e.ways[e.list[i]].dial, e.list[i], 0); ttl != 11 || err != nil {
+					t.Errorf("%d, %v", ttl, err)
+				}
+			})
+		}
+		all.Wait()
+		if n, most := e.begun(); n != 30 || most > 15+len(steps) {
+			t.Errorf("%d connections, %d in a second", n, most)
+		}
+	})
+}
+
+// Where every decoy to one address arrives, and another address answered behind one,
+// none goes to that address alone, whichever came first; and that is kept.
+func TestDecoysThatArriveAtOneAddress(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			e := newEight(100*time.Millisecond, 13, 13, 13)
+			var (
+				mu   sync.Mutex
+				kept Kept
+				k    *Known
+			)
+			k = NewKnown(Kept{}, nil, func() { mu.Lock(); defer mu.Unlock(); kept = k.Kept() })
+			ttl := func(k *Known, i int) (int, error) {
+				return k.ttl(t.Context(), e.ways[e.list[i]].dial, e.list[i], 0)
+			}
+			for i := range 2 {
+				if n, err := ttl(k, i); n != 11 || err != nil {
+					t.Fatalf("%d: %d, %v", i, n, err)
+				}
+			}
+			if before {
+				k.Answered(e.list[0], true)
+			}
+			for range lessMost - lessFirst + 1 {
+				if _, err := ttl(k, 1); err != nil {
+					t.Fatal(err)
+				}
+				k.Arrived(e.list[1])
+			}
+			if k.Rests() == before {
+				t.Errorf("answered before %v, and the network rests: %v", before, k.Rests())
+			}
+			if !before {
+				k.Answered(e.list[0], true) // one that was on its way
+			}
+			synctest.Wait()
+			for when, k := range map[string]*Known{"at once": k, "after a restart": NewKnown(kept, nil, nil)} {
+				if k.Rests() {
+					t.Errorf("%s: no decoy goes on the network, for one address", when)
+				}
+				if _, err := ttl(k, 1); !errors.Is(err, ErrArrives) {
+					t.Errorf("%s: to where they arrive: %v", when, err)
+				}
+				for _, i := range []int{0, 2} {
+					if n, err := ttl(k, i); n != 11 || err != nil {
+						t.Errorf("%s: to another: %d, %v", when, n, err)
+					}
+				}
+			}
+			time.Sleep(restsFor)
+			if n, err := ttl(k, 1); n != 11 || err != nil {
+				t.Errorf("once that is over: %d, %v", n, err)
+			}
+		})
 	}
 }
 

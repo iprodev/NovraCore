@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -302,6 +304,108 @@ func TestLiveLink(t *testing.T) {
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
 		})
+	}
+}
+
+// A way over HTTP/3 of a real server through Cloudflare (NOVRA_LINK) goes on over
+// another port of this end's, again and again, with all that is under way on it: no
+// connection is made anew, and 5 MB come down and 1 MB goes up.
+func TestLiveH3OverAnotherPort(t *testing.T) {
+	link := strings.TrimSpace(os.Getenv("NOVRA_LINK"))
+	if link == "" {
+		t.Skip("NOVRA_LINK holds no link")
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal("NOVRA_LINK holds no link that can be read") // the error may quote it
+	}
+	tried := false
+	for _, c := range p.Chains {
+		if c.Session == nil || c.Session.Type != "xhttp" {
+			continue
+		}
+		var o struct {
+			Server string `json:"server"`
+			Host   string `json:"host"`
+			Path   string `json:"path"`
+			HTTP3  bool   `json:"http3"`
+		}
+		json.Unmarshal(c.Session.Options, &o)
+		if !o.HTTP3 || o.Host == "" {
+			continue
+		}
+		tried = true
+		say := hidden([]string{strings.ToLower(o.Host), strings.ToLower(o.Path)})
+		for _, every := range []struct {
+			packets int
+			lived   time.Duration
+			lasts   time.Duration
+		}{{0, 0, 10 * time.Second}, {0, 3 * time.Second, 40 * time.Second}, {0, 1500 * time.Millisecond, 40 * time.Second}, {0, 750 * time.Millisecond, 30 * time.Second},
+			{0, 350 * time.Millisecond, 30 * time.Second}, {250, 30 * time.Second, 20 * time.Second}} {
+			t.Run(fmt.Sprintf("%s, %d packets, %v", c.Session.Form(), every.packets, every.lived), func(t *testing.T) {
+				var limits *udpway.Limits
+				if every.lived > 0 {
+					limits = udpway.NewLimits(udpway.Learned{After: every.packets, Within: every.lived, Known: 2,
+						Stops: []udpway.Stop{{At: time.Now(), Packets: max(3*every.packets, 401), Lived: 2 * every.lived, Call: true}}}, nil, nil)
+				}
+				var lost atomic.Int32
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{H3Limits: func() *udpway.Limits { return limits }, Ways: func(n transport.WayNews) {
+					if n.Lost {
+						lost.Add(1)
+						t.Log(say("a way was lost after %v: %v", n.Lived, n.Err))
+					}
+				}}, c)
+				if err != nil {
+					t.Fatal(say("not up: %v", err))
+				}
+				defer ch.Close()
+				made := time.Since(start)
+				client := clientOver(t, ch)
+				client.Timeout = 10 * time.Second
+				// Something small is asked for again and again, and beside it something big.
+				var big sync.WaitGroup
+				big.Go(func() {
+					for range 4 {
+						began := time.Now()
+						got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=5000000")
+						t.Log(say("%d bytes down in %v: %v", len(got), time.Since(began).Round(time.Millisecond), err))
+						time.Sleep(every.lasts / 5)
+					}
+				})
+				var took []time.Duration
+				failed := 0
+				for end := time.Now().Add(every.lasts); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+					began := time.Now()
+					resp, err := client.Get("https://www.cloudflare.com/cdn-cgi/trace")
+					if err != nil {
+						failed++
+						t.Log(say("asked, and %v", err))
+						continue
+					}
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					took = append(took, time.Since(began))
+				}
+				big.Wait()
+				slices.Sort(took)
+				moves := 0
+				for _, st := range ch.Stages() {
+					if h, ok := st.(transport.Hearing); ok {
+						if own, ok := h.Own(); ok && own.Count.Ports != nil {
+							moves = own.Count.Ports.Moves
+						}
+					}
+				}
+				t.Logf("up in %v; %d ports left by the last connection, %d connections lost; asked %d times, %d failed, answered in %v mostly, %v at the most", made.Round(time.Millisecond), moves, lost.Load(),
+					len(took)+failed, failed, took[len(took)/2].Round(time.Millisecond), took[len(took)-1].Round(time.Millisecond))
+			})
+		}
+	}
+	if !tried {
+		t.Error("the link has no way over HTTP/3 through a CDN")
 	}
 }
 

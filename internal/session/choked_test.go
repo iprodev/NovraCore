@@ -21,7 +21,10 @@ import (
 type chokingWay struct {
 	ln    net.Listener
 	after atomic.Int64 // bytes from the server on each connection; 0, all
-	made  atomic.Int32
+	// within is how long each is carried; 0, as long as it is there.
+	within atomic.Int64
+	slow   atomic.Int64 // how long the server's first word on each takes more
+	made   atomic.Int32
 
 	mu    sync.Mutex
 	times []time.Time   // when each connection was made
@@ -61,14 +64,17 @@ func newChokingWay(t *testing.T, target string) *chokingWay {
 			conns = append(conns, c, s)
 			w.mu.Unlock()
 			var choked atomic.Bool
-			go w.pass(c, s, &choked, 0)
-			go w.pass(s, c, &choked, w.after.Load())
+			if d := w.within.Load(); d > 0 {
+				time.AfterFunc(time.Duration(d), func() { choked.Store(true) })
+			}
+			go w.pass(c, s, &choked, 0, false)
+			go w.pass(s, c, &choked, w.after.Load(), true)
 		}
 	}()
 	return w
 }
 
-func (w *chokingWay) pass(from, to net.Conn, choked *atomic.Bool, after int64) {
+func (w *chokingWay) pass(from, to net.Conn, choked *atomic.Bool, after int64, server bool) {
 	defer to.Close()
 	buf := make([]byte, 16<<10)
 	var came int64
@@ -76,6 +82,9 @@ func (w *chokingWay) pass(from, to net.Conn, choked *atomic.Bool, after int64) {
 		n, err := from.Read(buf)
 		if err != nil {
 			return
+		}
+		if came == 0 && server {
+			time.Sleep(time.Duration(w.slow.Load()))
 		}
 		w.mu.Lock()
 		stall := w.stall

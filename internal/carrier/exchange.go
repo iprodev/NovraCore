@@ -82,6 +82,10 @@ type Options struct {
 	// that has one is asked with Encrypted ClientHello: what is seen in
 	// the clear is the configuration's public name, not the resolver's.
 	ECH map[string][]byte
+	// NameWithin, if set, has the name of a ClientHello end within so many bytes of
+	// its record: a browser that has its extensions in an order of chance, as Chrome,
+	// is imitated in one of those in which it does.
+	NameWithin int
 }
 
 // dial opens a stream to a resolver.

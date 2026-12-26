@@ -16,7 +16,7 @@ import (
 func TestReport(t *testing.T) {
 	sent := Report{Engine: "v0.40.0", OS: "android", Operator: "432-11", Tries: []Try{
 		{Way: "reality", Port: 443, Why: "timeout"},
-		{Way: "tls", Form: "pieces", Port: 8443, OK: true, MS: 640},
+		{Way: "tls", Form: "pieces", Port: 8443, OK: true, MS: 640, Limit: &Limit{Packets: 900, KB: 600, MS: 8000, Renewed: 12, Stopped: 1}},
 	}}
 	for _, tc := range []struct {
 		name string

@@ -3,6 +3,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -180,15 +181,18 @@ var errArrived = errors.New("the decoy arrived at the server")
 var errNotMeant = errors.New("what the server answered is not what was meant: the system may have sent the decoy again")
 
 // behindDecoy makes TLS to at behind a decoy, with each name in turn until one gets
-// through: what worked last on the network first.
+// through: what worked last on the network first, by what is known as each has its
+// turn, as another address may have found which are stopped meanwhile.
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
-	names := ways.Known.Order(ways.Names)
-	if len(names) == 0 {
+	if len(ways.Names) == 0 {
 		return s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
 	}
 	var errs []error
-	for _, name := range names {
+	for left := ways.Names; len(left) > 0; {
+		left = ways.Known.Order(left)
+		name := left[0]
+		left = left[1:]
 		var err error
 		for range decoysFurther {
 			var conn net.Conn
@@ -244,7 +248,9 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		ttl  int
 		why  error // it goes on none
 	)
-	made, agreed, err := s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) {
+	with := s.tls
+	with.NameWithin = decoy.NameWithin
+	made, agreed, err := with.DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
 		raw, err := s.below.DialStream(ctx, at)
 		if err != nil {
 			return nil, err
@@ -260,14 +266,22 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 			return raw, nil
 		}
 		if ttl = ways.TTL; ttl == 0 {
-			if ttl, why = ways.Known.TTL(ctx, sockmark.Dialer(), there); why != nil {
+			ttl, err = ways.Known.TTL(ctx, sockmark.Dialer(), there, decoy.Trip(tcp))
+			if ctx.Err() != nil || errors.Is(err, decoy.ErrArrives) {
+				// It is not wanted any more, or other addresses are to answer: the name
+				// is not shown for it.
+				raw.Close()
+				return nil, cmp.Or(ctx.Err(), err)
+			}
+			if why = err; why != nil {
 				return raw, nil
 			}
 		}
 		to = there.Addr()
 		conn = decoy.Client(tcp, func(most int) ([]byte, error) { return carrier.HelloFor(name, most) }, ttl)
-		conn.Sent = func() { phase.Mark(ctx, phase.Decoy) }
-		conn.SetReadDeadline(time.Now().Add(decoy.AnswersWithin))
+		waits := func() { conn.SetReadDeadline(time.Now().Add(decoy.AnswersWithin)) }
+		waits()
+		conn.Sent = func() { waits(); phase.Mark(ctx, phase.Decoy) }
 		return conn, nil
 	})
 	if conn != nil && why == nil {

@@ -39,6 +39,6 @@
 104.28.1.1                                                 # an exit of WARP's
 142.250.185.14 157.240.1.174                               # Google, Instagram
 
-# No machine's: a section of RFC 7766, half of IPv6, and IPv6 that stands for
-# IPv4 (NAT64)
-6.2.1.1 8000:: 64:ff9b::/96
+# No machine's: a section of RFC 7766, half of IPv6, IPv6 that stands for IPv4
+# (NAT64), and the relays of 6to4 there are no more (RFC 7526)
+6.2.1.1 8000:: 64:ff9b::/96 192.88.99.0/24

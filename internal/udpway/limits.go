@@ -40,10 +40,15 @@ const (
 	withinMost  = 30 * time.Second
 	// After calmMoves ports left with none stopped they are left after twice
 	// as much; where one alone was ever stopped, which may have been chance,
-	// after calmMovesOnce. Once more than offAfter would be let through,
-	// nothing is counted any more.
+	// after calmMovesOnce, but not where that was by time: there a port is left
+	// every few seconds, and a stopped one is found out after as long as many
+	// more of them take. And one is used for timeGrows times as long then, not
+	// twice, which is just as long as it was: where it is time that stops them,
+	// it stops that one, and it is known at once. Once more than offAfter would
+	// be let through, nothing is counted any more.
 	calmMoves     = 64
 	calmMovesOnce = 8
+	timeGrows     = 4
 	offAfter      = 256
 	// A connection that leaves more ports than this within a second is on a
 	// network that lets so much through that it counts nothing: they are
@@ -91,6 +96,7 @@ type Limits struct {
 
 	log  *slog.Logger
 	keep func()
+	many bool // ManyTell
 
 	mu     sync.Mutex
 	stops  []Stop
@@ -165,12 +171,42 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 	return l
 }
 
+// ManyTell has a port that let stopMost packets through before it was stopped tell at once
+// after how long the next are to be left. What stops one for how it began does so after its
+// first packets: that the next begin as calls do would be no help, and cost one more stopped.
+// It is for before a way has l; it returns l.
+func (l *Limits) ManyTell() *Limits {
+	l.many = true
+	return l
+}
+
 // Learned returns what l has learned.
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return Learned{After: int(l.after.Load()), Within: time.Duration(l.within.Load()), Stops: slices.Clone(l.stops), Known: l.known,
 		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged, Proved: l.proved}
+}
+
+// Least is the least that a port let through that was stopped within learnedFor, and the
+// least time one lived; 0 for none.
+func (l *Limits) Least() (packets int, lived time.Duration) {
+	if l == nil {
+		return 0, 0
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, s := range l.stops {
+		if now.Sub(s.At) >= learnedFor {
+			continue
+		}
+		if i == 0 || packets == 0 {
+			packets, lived = s.Packets, s.Lived
+		}
+		packets, lived = min(packets, s.Packets), min(lived, s.Lived)
+	}
+	return packets, lived
 }
 
 // calling is what is known of ports that begin as a call does.
@@ -290,10 +326,10 @@ func (l *Limits) left(now time.Time, fast bool) {
 	switch {
 	case fast && l.after.Load() > 0:
 		l.growLocked(now, false)
-	case l.known == 1 && l.calm >= calmMovesOnce:
+	case l.known == 1 && l.calm >= calmMovesOnce && l.after.Load() > 0:
 		l.growLocked(now, false)
 	case l.calm >= calmMoves:
-		l.growLocked(now, true)
+		l.growLocked(now, l.known > 1 || l.after.Load() > 0)
 	}
 }
 
@@ -311,8 +347,13 @@ func (l *Limits) growLocked(now time.Time, held bool) {
 	if after > offAfter {
 		after = 0
 	}
-	if within *= 2; held && shortest > 0 {
-		within = max(min(within, shortest/2), withinLeast)
+	switch {
+	case held && shortest > 0:
+		within = max(min(2*within, shortest/2), withinLeast)
+	case was == 0:
+		within *= timeGrows
+	default:
+		within *= 2
 	}
 	if within >= withinMost {
 		within = 0
@@ -386,7 +427,7 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 	stop := Stop{At: now, Packets: packets, Lived: lived, Call: f.call}
 	l.stops = slices.DeleteFunc(l.stops, func(s Stop) bool { return now.Sub(s.At) >= stopsFor })
 	l.stops = append(l.stops, stop)
-	if !f.call && l.calling() == callsUnknown {
+	if !f.call && l.calling() == callsUnknown && !(l.many && packets >= stopMost && lived >= livedLeast) {
 		l.plain.Store(int32(packets))
 		l.judgeLocked(callsGo, now)
 	}

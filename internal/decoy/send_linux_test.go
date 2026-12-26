@@ -165,6 +165,13 @@ func (r *road) watch(seen func(packet) bool, came func(packet)) {
 	r.seen, r.came = seen, came
 }
 
+// takes has a packet take so long, one way.
+func (r *road) takes(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delay = d
+}
+
 func (r *road) carry(from, to *os.File, up bool) {
 	type item struct {
 		at time.Time
@@ -191,11 +198,11 @@ func (r *road) carry(from, to *os.File, up bool) {
 		}
 		p.up = up
 		r.mu.Lock()
-		seen, came := r.seen, r.came
+		seen, came, delay := r.seen, r.came, r.delay
 		r.mu.Unlock()
 		if !up {
 			if seen == nil || seen(p) {
-				q <- item{time.Now().Add(r.delay), b}
+				q <- item{time.Now().Add(delay), b}
 			}
 			continue
 		}
@@ -205,7 +212,7 @@ func (r *road) carry(from, to *os.File, up bool) {
 		if came != nil {
 			came(p)
 		}
-		q <- item{time.Now().Add(r.delay), b}
+		q <- item{time.Now().Add(delay), b}
 	}
 }
 
@@ -279,7 +286,7 @@ func TestSend(t *testing.T) {
 			t.Fatalf("%s: %v", tc.network, err)
 		}
 		began := time.Now()
-		if err := decoy.Send(c.(*net.TCPConn), real, fake, 10); err != nil {
+		if err := decoy.Send(c.(*net.TCPConn), real, fake, 10, nil); err != nil {
 			t.Fatalf("%s: %v", tc.network, err)
 		}
 		went := time.Since(began)
@@ -380,7 +387,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			}()
 		}
 	}()
-	n, err := decoy.DistanceWith(context.Background(), func(ctx context.Context, ttl int) (c net.Conn, err error) {
+	n, err := decoy.DistanceWith(context.Background(), 40*time.Millisecond, func(ctx context.Context, ttl int) (c net.Conn, err error) {
 		r.near.in(t, func() {
 			c, err = (&net.Dialer{Control: decoy.TTLControl(ttl, nil)}).DialContext(ctx, "tcp4", farIP+":443")
 		})

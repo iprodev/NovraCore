@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/warp/places"
@@ -67,6 +68,12 @@ type Env struct {
 	// the network stops it: a way that can go on over another leaves each
 	// before.
 	PortLimits func() *udpway.Limits
+	// H3Limits is the same of a way over HTTP/3, whose server has one port: what is
+	// left for another there is the device's own.
+	H3Limits func() *udpway.Limits
+	// Limits, if set, is what was learned there of how much a connection over TCP of a
+	// way of this kind carries before the network stops it: it is made anew before.
+	Limits func() *limits.Limits
 	// Trial lets one connection made on trial through at a time, of all the
 	// stages' that carry the session, and the engine's own.
 	Trial *Gate
@@ -207,6 +214,10 @@ type WayNews struct {
 	// Count is what went and came on it, on the wire; zero where that is
 	// not known.
 	Count wire.Count
+	// Idle, of a way that went silent, is for how long nothing had gone or come on it
+	// when the first went that was not answered: where that is long, it is not known
+	// after how much it was stopped, nor for what.
+	Idle time.Duration
 }
 
 // Renewal is when a stage that carries a session that can move, over a

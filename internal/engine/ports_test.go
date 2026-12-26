@@ -5,11 +5,13 @@ package engine
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -46,17 +48,115 @@ func TestPortLimitsAreKeptByNetwork(t *testing.T) {
 	if l := on("wifi new"); l.Learned().After != 0 {
 		t.Errorf("on a network not known: %+v", l.Learned())
 	}
-	e.ports.nets[""] = udpway.NewLimits(learned(30, now), nil, nil)
+	ports := e.limits.ports[""]
+	ports.nets[""] = udpway.NewLimits(learned(30, now), nil, nil)
 	if on("").Learned().After != 30 {
 		t.Error("on one without a name it is not known for this run")
 	}
-	e.keepPorts()
+	ports.keep(e)
 	var kept map[string]udpway.Learned
 	if err := json.Unmarshal(mem.Kept(portsName), &kept); err != nil {
 		t.Fatal(err)
 	}
 	if want := map[string]udpway.Learned{"mobile 432-11": learned(15, now.Add(-2*time.Hour)), "wifi 1a2b": learned(20, now.Add(-time.Hour))}; !reflect.DeepEqual(kept, want) {
 		t.Errorf("kept %+v, want %+v", kept, want)
+	}
+}
+
+// How much a connection carries is learned by network and kind of way: what is learned
+// through a CDN is not of a way straight to the server, nor of one over HTTP/3 of one
+// over TCP; nothing of a way over DNS, nor through another stage; and nothing at all
+// where the user turned it off.
+func TestLimitsAreLearnedByKind(t *testing.T) {
+	network := "mobile 432-11"
+	mem := &keptMemory{}
+	e := New(Config{Memory: mem, Network: func() string { return network }})
+	chains := map[string]config.Chain{
+		"tls":              novraChain(t, "tls", map[string]any{"server": "s.example.org:443"}),
+		"reality":          novraChain(t, "reality", map[string]any{"server": "s.example.org:443"}),
+		"ssh":              novraChain(t, "ssh", map[string]any{"server": "s.example.org:22"}),
+		"scrambled":        novraChain(t, "scrambled", map[string]any{"server": "s.example.org:443"}),
+		"cdn":              novraChain(t, "cdn", map[string]any{"host": "cdn.example.org"}),
+		"xhttp":            novraChain(t, "xhttp", map[string]any{"host": "cdn.example.org"}),
+		"xhttp-straight":   novraChain(t, "xhttp", map[string]any{"server": "s.example.org:443"}),
+		"h3 h3":            novraChain(t, "xhttp", map[string]any{"host": "cdn.example.org", "http3": true}),
+		"h3 h3-straight":   novraChain(t, "xhttp", map[string]any{"server": "s.example.org:443", "http3": true}),
+		"none, quic":       novraChain(t, "quic", map[string]any{"server": "s.example.org:443"}),
+		"none, dns":        novraChain(t, "dns", map[string]any{"zones": []string{"t.example.org"}}),
+		"none, no session": {},
+		"none, over another": func() config.Chain {
+			c := novraChain(t, "tls", map[string]any{"server": "s.example.org:443"})
+			c.Carrier.Type = "warp"
+			return c
+		}(),
+	}
+	seen := map[any]string{}
+	for name, c := range chains {
+		env := e.envAlone(c)
+		if env.PortLimits() == nil {
+			t.Errorf("%s: QUIC's ports are learned nothing of", name)
+		}
+		switch over3 := strings.HasPrefix(name, "h3 "); {
+		case strings.HasPrefix(name, "none"):
+			if env.Limits != nil || env.H3Limits != nil {
+				t.Errorf("%s: something is learned", name)
+			}
+			continue
+		case over3 != (env.H3Limits != nil) || over3 == (env.Limits != nil):
+			t.Errorf("%s: over HTTP/3 %v, TCP %v", name, env.H3Limits != nil, env.Limits != nil)
+			continue
+		case over3:
+			if l := env.H3Limits(); seen[l] != "" || l == env.PortLimits() || l != e.envAlone(c).H3Limits() {
+				t.Errorf("%s has what %q has", name, seen[l])
+			} else {
+				seen[l] = name
+			}
+		default:
+			if l := env.Limits(); seen[l] != "" || l != e.envAlone(c).Limits() {
+				t.Errorf("%s has what %q has", name, seen[l])
+			} else {
+				seen[l] = name
+			}
+		}
+	}
+
+	// From the news of one the network stopped, to the ways of its kind there, the
+	// server told of it, and the next run.
+	news := transport.WayNews{Lost: true, Choked: true, Made: time.Now().Add(-9 * time.Second), Lived: 8 * time.Second, Received: 500 << 10,
+		Count: wire.Count{Passed: 900, BytesUp: 100 << 10, BytesDown: 560 << 10}}
+	s := &session{tell: make(chan bool, 1)}
+	e.newsOf(s, network, chains["cdn"], news)
+	e.newsOf(s, network, chains["cdn"], news)
+	if after, bytes, _ := e.envAlone(chains["cdn"]).Limits().Renew(); after != 4*time.Second || bytes != 330<<10 {
+		t.Errorf("made anew after %v and %d KB", after, bytes>>10)
+	}
+	if after, _, _ := e.envAlone(chains["tls"]).Limits().Renew(); after != 0 {
+		t.Errorf("tls, of which none was stopped, is made anew after %v", after)
+	}
+	if got, want := e.limitTold(network, chains["cdn"], nil), (&relay.Limit{Packets: 900, KB: 660, MS: 8000}); !reflect.DeepEqual(got, want) {
+		t.Errorf("the server is told %+v, want %+v", got, want)
+	}
+	if got := e.limitTold(network, chains["tls"], nil); got != nil {
+		t.Errorf("of tls it is told %+v", got)
+	}
+	e.limits.conns["cdn"].keep(e)
+	next := New(Config{Memory: mem, Network: func() string { return network }})
+	if after, _, _ := next.envAlone(chains["cdn"]).Limits().Renew(); after != 4*time.Second {
+		t.Errorf("the next run has it made anew after %v", after)
+	}
+	next.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
+	if env := next.envAlone(chains["cdn"]); env.Limits() != nil || env.PortLimits() != nil {
+		t.Error("turned off, it is learned all the same")
+	}
+	next.newsOf(s, network, chains["tls"], news)
+	next.ApplyWays(config.WaysSettings{})
+	if after, _, _ := next.envAlone(chains["tls"]).Limits().Renew(); after != 0 {
+		t.Error("something was learned while it was turned off")
+	}
+	network = "wifi 1a2b"
+	next.onNetwork.at = time.Time{}
+	if after, _, _ := next.envAlone(chains["cdn"]).Limits().Renew(); after != 0 {
+		t.Error("it is known on another network")
 	}
 }
 

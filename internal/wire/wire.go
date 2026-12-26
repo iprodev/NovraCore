@@ -26,6 +26,10 @@ import (
 type Count struct {
 	PacketsUp, PacketsDown int
 	BytesUp, BytesDown     uint64
+	// Passed is how many of the packets, both ways together, are known to have got
+	// through: not what was sent and not acknowledged, nor what was sent again. Of a
+	// connection that the network stopped it is after how many.
+	Passed int
 	// Ports is how a way that can go on over another of its server's ports
 	// did so; nil for one that never did, and of which nothing else is known.
 	Ports *Ports
@@ -34,6 +38,7 @@ type Count struct {
 func (c Count) and(d Count) Count {
 	c.PacketsUp, c.PacketsDown = c.PacketsUp+d.PacketsUp, c.PacketsDown+d.PacketsDown
 	c.BytesUp, c.BytesDown = c.BytesUp+d.BytesUp, c.BytesDown+d.BytesDown
+	c.Passed += d.Passed
 	return c
 }
 
@@ -53,8 +58,9 @@ const stopsKept = 16
 
 // Meter counts the packets of the connections noted in it.
 type Meter struct {
-	// datagrams, and their bytes
+	// datagrams, and their bytes; passedUp is what up was when one last came
 	up, down, upBytes, downBytes atomic.Int64
+	passedUp                     atomic.Int64
 	datagram                     atomic.Bool
 
 	mu    sync.Mutex
@@ -187,6 +193,7 @@ func (c *counted) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (c *counted) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)
 	if err == nil {
+		c.m.passedUp.Store(c.m.up.Load())
 		c.m.down.Add(1)
 		c.m.downBytes.Add(int64(n))
 	}
@@ -237,6 +244,7 @@ func (m *Meter) Count() (c Count, ok bool) {
 	}
 	if ok = m.datagram.Load(); ok {
 		c = Count{PacketsUp: int(m.up.Load()), PacketsDown: int(m.down.Load()), BytesUp: uint64(m.upBytes.Load()), BytesDown: uint64(m.downBytes.Load())}
+		c.Passed = int(m.passedUp.Load()) + c.PacketsDown
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

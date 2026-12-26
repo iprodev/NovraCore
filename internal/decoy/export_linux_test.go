@@ -2,11 +2,22 @@
 
 package decoy
 
+import (
+	"context"
+	"net"
+	"time"
+)
+
 // The tests that make TLS stand outside the package: what makes it here,
 // carrier, stands on this one.
 var (
-	Send         = send
-	DistanceWith = distance
-	Again        = again
-	TTLControl   = ttlControl
+	Send       = send
+	Again      = again
+	TTLControl = ttlControl
+	Recut      = recut
 )
+
+// DistanceWith is how far a server is by the connections dial makes.
+func DistanceWith(ctx context.Context, trip time.Duration, dial func(ctx context.Context, ttl int) (net.Conn, error)) (int, error) {
+	return reach(dial).distance(ctx, trip)
+}

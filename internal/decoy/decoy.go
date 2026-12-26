@@ -10,10 +10,11 @@
 // it lets through, in the place of the beginning of the real one. The decoy's
 // packet goes through fewer routers than there are to the server, and is lost
 // on the way; the server says that something is missing, and the system sends
-// that again, which is then the real message (send). It takes a round trip
-// more. Neither the name nor how far the server is can be known from here:
+// that again, which is then the real message (send). It takes two round trips
+// more. What the decoy stands for has the real name in it (NameWithin), cut in the
+// middle of its domain, so that no packet has that in one piece either. Neither the name nor how far the server is can be known from here:
 // names come from the settings, what was learned of them is kept by network
-// (Known), and the distance is measured (Distance).
+// (Known), and the distance is measured (Known.TTL).
 //
 // With an urgent byte (Urgent) in the middle of the name what the filter reads
 // is no name: TCP carries a byte marked urgent among the others, and the
@@ -31,6 +32,9 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/tlsfrag"
 )
 
 // Supported reports whether decoys can be sent from this system.
@@ -49,6 +53,8 @@ type Conn struct {
 	hello func(b []byte) error
 	// behind: a decoy goes ahead of it, and may arrive.
 	behind bool
+	// over is closed, once, when the connection is to be, where a decoy goes ahead.
+	over func()
 
 	mu     sync.Mutex
 	said   bool
@@ -56,12 +62,18 @@ type Conn struct {
 	judged bool // arrived is known
 	// arrived: the server has the decoy, and took it for the ClientHello.
 	arrived bool
+	// answered: something was read. sound ends the wait for that where the server
+	// has not acknowledged anything either.
+	answered bool
+	sound    *time.Timer
 }
 
 // Client is c with a decoy ahead of its ClientHello, which goes through ttl
-// routers.
+// routers. A read ends with os.ErrDeadlineExceeded where nothing at all came back
+// from the server within soundWithin of what follows the decoy.
 func Client(c *net.TCPConn, fake Fake, ttl int) *Conn {
-	return &Conn{TCPConn: c, behind: true, hello: func(b []byte) error {
+	over := make(chan struct{})
+	return &Conn{TCPConn: c, behind: true, over: sync.OnceFunc(func() { close(over) }), hello: func(b []byte) error {
 		seen, err := fake(len(b) - leastBehind)
 		if err != nil {
 			return errors.Join(errNothingSent, err)
@@ -70,7 +82,7 @@ func Client(c *net.TCPConn, fake Fake, ttl int) *Conn {
 		if err != nil {
 			return errors.Join(errNothingSent, err)
 		}
-		return send(c, real, seen, ttl)
+		return send(c, real, seen, ttl, over)
 	}}
 }
 
@@ -80,9 +92,21 @@ func Urgent(c *net.TCPConn) *Conn {
 	return &Conn{TCPConn: c, hello: func(b []byte) error { return sendUrgent(c, b) }}
 }
 
-// leastBehind is how much of the real message goes behind the decoy at least:
-// what tells the server that something is missing.
-const leastBehind = 24
+const (
+	// leastBehind is how much of the real message goes behind the decoy at least:
+	// what tells the server that something is missing.
+	leastBehind = 24
+	// NameWithin is by which byte of a ClientHello's record its name is to end, for
+	// a decoy to be seen in its place: one that is as long as browsers have them,
+	// 517 bytes, less the headers of the records it is cut in (recut). What is behind
+	// the decoy is seen as it is.
+	NameWithin = 490
+	// soundWithin is how long anything at all is waited for from the server once all
+	// of the message went, or soundTrips round trips where that is longer: it
+	// acknowledges what comes at once.
+	soundWithin = time.Second
+	soundTrips  = 4
+)
 
 func (c *Conn) Write(b []byte) (int, error) {
 	c.mu.Lock()
@@ -94,6 +118,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 			if c.Sent != nil {
 				c.Sent()
 			}
+			c.listenLocked()
 			return len(b), nil
 		case !errors.Is(err, errNothingSent):
 			return 0, err
@@ -124,8 +149,49 @@ func (c *Conn) Read(b []byte) (int, error) {
 
 // Close sees whether the decoy arrived where nothing answered.
 func (c *Conn) Close() error {
+	if c.over != nil {
+		c.over()
+	}
 	c.judge(false)
 	return c.TCPConn.Close()
+}
+
+// listenLocked ends the wait for an answer behind a decoy, as its deadline would,
+// where nothing at all comes from the server, not so much as that it has any of what
+// was sent. A network that stops a connection without a word is told by that sooner
+// than by the answer, which a server may take its time for.
+func (c *Conn) listenLocked() {
+	if !c.behind {
+		return
+	}
+	then, ok := standingOf(c.TCPConn)
+	if !ok {
+		return
+	}
+	c.sound = time.AfterFunc(max(soundWithin, soundTrips*then.trip), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if now, ok := standingOf(c.TCPConn); ok && !c.answered && now.apart == 0 && now.out >= then.out {
+			c.TCPConn.SetReadDeadline(time.Now())
+		}
+	})
+}
+
+// standing is how a connection of TCP's stands, by what the system says of it.
+type standing struct {
+	stands bool          // neither end has closed it, and nothing cut it
+	trip   time.Duration // a round trip, 0 if none was measured
+	// out is how many segments went that were not acknowledged, and apart how many
+	// of these the far end said it has beyond what is missing. Both are known on every
+	// system; how many bytes were acknowledged is not, before Linux 4.1.
+	out, apart int
+}
+
+// Trip is how long a round trip on c takes, as far as the system knows; 0 where it
+// does not.
+func Trip(c *net.TCPConn) time.Duration {
+	s, _ := standingOf(c)
+	return s.trip
 }
 
 // Arrived reports whether the decoy was taken by the server, also once c is
@@ -146,6 +212,12 @@ func (c *Conn) judge(answered bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if answered && !c.answered {
+		c.answered = true
+		if c.sound != nil {
+			c.sound.Stop()
+		}
+	}
 	if c.judged || !c.said || c.err != nil {
 		return
 	}
@@ -170,14 +242,27 @@ func isHello(b []byte) bool {
 		recordHeader+int(binary.BigEndian.Uint16(b[3:])) == len(b)
 }
 
-// recut is record b as two, the first of n bytes.
+// recut is record b as several. The first n bytes of them, which a decoy is seen
+// for, end where a record does, so that the packet behind the decoy begins with the
+// header of another: a filter may drop one that does not. And the name is cut in the
+// middle of its domain, on whichever side of that it is.
 func recut(b []byte, n int) ([]byte, error) {
-	body := b[recordHeader:]
-	if n <= recordHeader || n-recordHeader >= len(body) {
+	body, at := b[recordHeader:], n-recordHeader
+	if at <= 0 || at >= len(body) {
 		return nil, errors.New("decoy: longer than what it stands for")
 	}
-	head := func(b []byte, n int) []byte { return binary.BigEndian.AppendUint16(b, uint16(n)) }
-	out := make([]byte, 0, len(b)+recordHeader)
-	out = append(head(append(out, b[:3]...), n-recordHeader), body[:n-recordHeader]...)
-	return append(head(append(out, b[:3]...), len(body)-(n-recordHeader)), body[n-recordHeader:]...), nil
+	cuts := []int{at}
+	switch _, name, _ := tlsfrag.NameAt(body); {
+	case name > at:
+		cuts = []int{at, name}
+	case name > 0 && name < at-recordHeader:
+		// The header of one more record comes out of the same n bytes.
+		cuts = []int{name, at - recordHeader}
+	}
+	out, from := make([]byte, 0, len(b)+len(cuts)*recordHeader), 0
+	for _, to := range append(cuts, len(body)) {
+		out = append(out, record(b, body[from:to])...)
+		from = to
+	}
+	return out, nil
 }

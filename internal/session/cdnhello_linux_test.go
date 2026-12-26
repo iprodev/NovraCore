@@ -23,10 +23,9 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// Where a decoy arrives the server answers it, and not what it stands for. The
-// next goes through a router fewer, until as few as can be are too many: none
-// goes any more, and the first message goes as it is. A distance that was set is
-// not tried twice.
+// Where a decoy arrives the server answers it, and not what it stands for. How far it
+// is is measured anew then, in the same try: too near for a decoy, here, and the first
+// message goes as it is. A distance that was set is not tried twice.
 func TestADecoyThatArrives(t *testing.T) {
 	const host = "cdn.novra.test"
 	port, ca := fakeCDN(t, "127.0.0.1", host)
@@ -55,15 +54,18 @@ func TestADecoyThatArrives(t *testing.T) {
 		t.Errorf("a distance that was set taught of the one measured: %d fewer", less)
 	}
 
-	// Measured, all of it is found in one try, and that is made as it is then.
+	// Measured, that is found in one try, and it is made as it is then.
 	ways.TTL = 0
 	conn, _, err := s.behindDecoy(ctx, at, nil)
 	if err != nil {
 		t.Fatalf("with a distance that is measured: %v", err)
 	}
 	conn.Close()
-	if c, ok := conn.(shownConn); ok || !known.Rests() {
+	if c, ok := conn.(shownConn); ok || known.Rests() {
 		t.Errorf("behind %s, where none is to go; known not to get there: %v", c.name, known.Rests())
+	}
+	if r := known.Kept().Roads["127.0.0.0/24"]; r.Far != 1 || r.Less != 3 {
+		t.Errorf("it is measured to be %d routers away, and the next goes through %d fewer", r.Far, r.Less)
 	}
 	if left := known.Order(ways.Names); left[0] != "a.example.test" || !known.Left(ways.Names) {
 		t.Errorf("the names were blamed: %v", left)

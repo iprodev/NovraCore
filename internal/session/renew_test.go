@@ -4,10 +4,12 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -256,5 +258,214 @@ func TestDurableSplitWayFallsSilent(t *testing.T) {
 		})
 		a.Close()
 		b.Close()
+	}
+}
+
+func TestAhead(t *testing.T) {
+	const s, ms = time.Second, time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		soon         time.Duration
+		much         uint64
+		makes, lived time.Duration
+		carried      uint64
+		wantSoon     time.Duration
+		wantMuch     uint64
+	}{
+		{"nothing learned", 0, 0, s, 3 * s, 5000, 0, 0},
+		{"made at once", 3 * s, 6000, 0, s, 1000, 3 * s, 6000},
+		{"by what goes meanwhile", 3 * s, 6000, 500 * ms, 2 * s, 4000, 2500 * ms, 5000},
+		{"by no more than half", 3 * s, 6000, 9 * s, 2 * s, 4000, 1500 * ms, 3000},
+		{"just made", 3 * s, 6000, 500 * ms, 0, 0, 2500 * ms, 6000},
+		{"by time alone", 3 * s, 0, s, 2 * s, 4000, 2 * s, 0},
+	} {
+		if soon, much := ahead(tc.soon, tc.much, tc.makes, tc.lived, tc.carried); soon != tc.wantSoon || much != tc.wantMuch {
+			t.Errorf("%s: %v, %d; want %v, %d", tc.name, soon, much, tc.wantSoon, tc.wantMuch)
+		}
+	}
+}
+
+// A connection that takes long to be made is begun as much sooner: the new one is there
+// when the one before has lived, and carried, half of what the network lets one, and not
+// so long after that it is stopped meanwhile.
+func TestConnectionsThatTakeLongAreBegunSooner(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	w.within.Store(int64(3 * time.Second))
+	lim := limits.New(limits.Learned{After: 1500 * time.Millisecond, Bytes: 1 << 40, Known: 2, Stops: []limits.Stop{{At: time.Now(), Carried: limits.Carried{Bytes: 1 << 41, Lived: 3 * time.Second}}}}, nil, nil)
+	var stopped atomic.Int32
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }, Ways: func(n transport.WayNews) {
+		if n.Lost && n.Choked {
+			stopped.Add(1)
+		}
+	}}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	w.slow.Store(int64(700 * time.Millisecond))
+	tn.makes.Store(int64(700 * time.Millisecond))
+	var ages []time.Duration
+	made, at := w.made.Load(), time.Now()
+	for end := time.Now().Add(9 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		askEcho(t, stream, 1000)
+		if n := w.made.Load(); n != made {
+			made, ages, at = n, append(ages, time.Since(at).Round(10*time.Millisecond)), time.Now()
+		}
+	}
+	t.Logf("%d connections, one begun after %v", made, ages)
+	if stopped.Load() > 0 {
+		t.Errorf("%d were stopped", stopped.Load())
+	}
+	// Begun 0.8 s after the one before was made, which was 0.7 s after that was begun.
+	for i, a := range ages {
+		if i > 0 && (a < 1300*time.Millisecond || a > 1900*time.Millisecond) {
+			t.Errorf("one was begun %v after the one before", a)
+		}
+	}
+	if len(ages) < 4 {
+		t.Errorf("only %d were made", len(ages))
+	}
+}
+
+// Where the network stops each connection after some seconds, and one was, the next is
+// made anew before, and so on: no more are stopped, and what is asked all the while is
+// answered as soon as ever. With nothing learned, or it turned off, each is stopped.
+func TestConnectionsAreMadeAnewBeforeTheyAreStopped(t *testing.T) {
+	for _, learns := range []bool{true, false} {
+		t.Run(fmt.Sprint(learns), func(t *testing.T) {
+			t.Parallel()
+			srv := startEchoServer(t, true)
+			w := newChokingWay(t, srv.addr)
+			w.within.Store(int64(3 * time.Second))
+			lim := limits.New(limits.Learned{}, nil, nil)
+			env := transport.Env{Trial: transport.NewGate()}
+			if learns {
+				env.Limits = func() *limits.Limits { return lim }
+			}
+			var stopped atomic.Int32
+			env.Ways = func(n transport.WayNews) {
+				if n.Lost && n.Choked {
+					stopped.Add(1)
+					// On the loopback a packet holds as much as forty do elsewhere.
+					lim.Stopped(n.Made, n.Idle, limits.Carried{Bytes: n.Carried, Lived: n.Lived})
+				}
+			}
+			tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+			stream, err := tn.OpenStream(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			var slow []time.Duration
+			for end := time.Now().Add(25 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+				if took := askEcho(t, stream, 20<<10); took > time.Second {
+					slow = append(slow, took.Round(10*time.Millisecond))
+				}
+			}
+			t.Logf("%d connections, %d stopped, answers after %v", w.made.Load(), stopped.Load(), slow)
+			switch n := stopped.Load(); {
+			case learns && (n < 1 || n > 2 || len(slow) > 2):
+				t.Errorf("%d were stopped", n)
+			case !learns && n < 3:
+				t.Errorf("only %d were stopped, with nothing learned", n)
+			}
+			if told := lim.Tell(); learns && told.Anew < 8 {
+				t.Errorf("%d were made anew in time", told.Anew)
+			}
+		})
+	}
+}
+
+// One that nothing goes on is made anew once at the most, and then left as it is, though
+// the network stops it: a device in a pocket makes no connections. What goes on it then
+// is answered at once all the same, over another made for it, where the network has
+// stopped it and where it has not; and nothing is learned of it.
+func TestAnIdleConnectionIsLeftAsItIs(t *testing.T) {
+	for _, stopped := range []bool{true, false} {
+		t.Run(fmt.Sprint(stopped), func(t *testing.T) {
+			t.Parallel()
+			srv := startEchoServer(t, true)
+			w := newChokingWay(t, srv.addr)
+			if stopped {
+				w.within.Store(int64(2 * time.Second))
+			}
+			now := time.Now()
+			lim := limits.New(limits.Learned{After: time.Second, Bytes: 1 << 40, Known: 2,
+				Stops: []limits.Stop{{At: now, Carried: limits.Carried{Bytes: 1 << 41, Lived: 2 * time.Second}}, {At: now, Carried: limits.Carried{Bytes: 1 << 41, Lived: 2 * time.Second}}}}, nil, nil)
+			env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }}
+			tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+			stream, err := tn.OpenStream(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			for round := range 2 {
+				askEcho(t, stream, 1000)
+				before := w.made.Load()
+				time.Sleep(4 * time.Second)
+				if n := w.made.Load() - before; n > 1 {
+					t.Errorf("round %d: %d connections were made while nothing went", round, n)
+				}
+				before = w.made.Load()
+				if took := askEcho(t, stream, 1000); took > 500*time.Millisecond {
+					t.Errorf("round %d: answered after %v", round, took)
+				}
+				// Where the network has not stopped it the answer comes on it, sooner than the
+				// other is made.
+				for end := time.Now().Add(2 * time.Second); w.made.Load() == before && time.Now().Before(end); {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if n := w.made.Load() - before; n != 1 {
+					t.Errorf("round %d: %d connections were made for what went then", round, n)
+				}
+			}
+			if told := lim.Tell(); told.Again != 0 {
+				t.Errorf("%d were taken to have been stopped", told.Again)
+			}
+		})
+	}
+}
+
+// One that the network stopped just before it was to be made anew is told of as one that
+// was stopped, and is not one made anew in time; and what waited on it is answered as
+// soon as the next is there.
+func TestOneStoppedAsItIsMadeAnew(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	w.within.Store(int64(2 * time.Second))
+	much := limits.Carried{Bytes: 1 << 41, Lived: 2 * time.Hour}
+	lim := limits.New(limits.Learned{After: 2700 * time.Millisecond, Bytes: 1 << 40, Known: 2, Stops: []limits.Stop{{At: time.Now(), Carried: much}}}, nil, nil)
+	stopped := make(chan transport.WayNews, 16)
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }, Ways: func(n transport.WayNews) {
+		if n.Lost && n.Choked {
+			stopped <- n
+		}
+	}}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var longest time.Duration
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		longest = max(longest, askEcho(t, stream, 1000))
+	}
+	if longest > 1300*time.Millisecond {
+		t.Errorf("an answer took %v", longest)
+	}
+	select {
+	case n := <-stopped:
+		if n.Lived < 1800*time.Millisecond || n.Lived > 2200*time.Millisecond || n.Idle > 500*time.Millisecond {
+			t.Errorf("told of one that lived %v, idle before for %v", n.Lived, n.Idle)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the one stopped is not told of")
+	}
+	if told := lim.Tell(); told.Anew != 0 {
+		t.Errorf("%d count as made anew in time", told.Anew)
 	}
 }

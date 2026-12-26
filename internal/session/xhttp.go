@@ -32,6 +32,7 @@ import (
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
@@ -149,6 +150,10 @@ type XHTTP struct {
 	http3 bool
 	h3    *tls.Config
 	first string
+	// names and limits are for its sockets, where they are the device's own (direct).
+	direct bool
+	names  *names.Resolver
+	limits func() *udpway.Limits // transport.Env.H3Limits
 }
 
 func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -250,6 +255,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		helloTLS: helloTLS{way: XHTTPName, below: dialer, tls: tlsOpts, fragment: fragment, hello: form, ways: cdnWaysOf(env), straight: opts.Host == ""},
 		places:   cdnPlaces{server: server, only: true},
 		path:     strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, keys: ks, http3: opts.HTTP3, first: opts.First,
+		direct: below.Name() == carrier.DirectName, names: env.Names, limits: env.H3Limits,
 	}
 	switch {
 	case opts.Plain:
@@ -362,10 +368,18 @@ func (s *XHTTP) connect(ctx context.Context, at transport.Address, protocols []s
 	return &xhttpConnection{conn, at, proto}, nil
 }
 
+// h3PortLeast is how long a way over HTTP/3 uses a port of the device's at the least,
+// where it goes on over another before the network stops it: Cloudflare gives a
+// connection up that changes it several times a second, and one in some twenty changes
+// that come 1.5 s apart, and none of those 2 and 3 s apart (ech.yml, December 2026).
+const h3PortLeast = 2 * time.Second
+
 // h3Connection is one QUIC connection, and what is under it.
 type h3Connection struct {
 	conn  *quic.Conn
 	under []io.Closer
+	// ports is what goes on over another port of the device's; nil where it cannot.
+	ports ports
 }
 
 // connectH3 makes one QUIC connection to the server or the CDN at at. Where
@@ -377,16 +391,18 @@ func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls
 			tlsCfg = tlsCfg.Clone()
 			tlsCfg.EncryptedClientHelloConfigList = ech
 		}
-		pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, at)
+		pc, peer, err := s.socketH3(ctx, at)
 		if err != nil {
 			return h3Connection{}, err
 		}
-		// QUIC needs an address for its peer; the socket has only the one.
-		peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
-		tr := &quic.Transport{Conn: wire.Datagrams(ctx, udpway.Greeting(peerFixed{pc, peer}, s.first))}
+		tr := &quic.Transport{Conn: wire.Datagrams(ctx, pc)}
 		conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
 		if err == nil {
-			return h3Connection{conn, []io.Closer{tr, pc}}, nil
+			c := h3Connection{conn: conn, under: []io.Closer{tr, pc}}
+			if h, ok := pc.(*udpway.Hopper); ok {
+				c.ports = quicPorts{h, conn}
+			}
+			return c, nil
 		}
 		tr.Close()
 		pc.Close()
@@ -400,11 +416,37 @@ func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls
 	}
 }
 
+// socketH3 opens what QUIC's packets to at go through: straight over the network a
+// port of the device's, that is left for another before the network stops it, once it
+// was learned that it does (udpway.Limits); through another stage, one socket.
+func (s *XHTTP) socketH3(ctx context.Context, at transport.Address) (net.PacketConn, net.Addr, error) {
+	if s.direct {
+		c := udpway.HopperConfig{First: s.first, Meter: wire.Of(ctx), Least: h3PortLeast}
+		if s.limits != nil {
+			c.Limits = s.limits()
+		}
+		h, err := oneHopper(ctx, s.names, at, c)
+		if err != nil {
+			return nil, nil, err
+		}
+		return h, h.Peer(), nil
+	}
+	pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, at)
+	if err != nil {
+		return nil, nil, err
+	}
+	// QUIC needs an address for its peer; the socket has only the one.
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
+	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
+}
+
 // roundTripperH3 is one QUIC connection over UDP to the server, or the CDN,
-// for the leg's requests.
-func (s *XHTTP) roundTripperH3() (http.RoundTripper, func()) {
+// for the leg's requests. on is what it goes on over another port with, once it is
+// made.
+func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() ports, closeRT func()) {
 	var mu sync.Mutex
 	var opened []io.Closer
+	var last ports
 	t := &http3.Transport{
 		TLSClientConfig: s.h3,
 		QUICConfig:      quicConfig(false),
@@ -421,13 +463,14 @@ func (s *XHTTP) roundTripperH3() (http.RoundTripper, func()) {
 				return nil, err
 			}
 			mu.Lock()
-			opened = append(opened, c.under...)
+			opened, last = append(opened, c.under...), c.ports
 			mu.Unlock()
 			phase.Mark(ctx, phase.Handshake)
 			return c.conn, nil
 		},
 	}
-	return t, func() {
+	on = func() ports { mu.Lock(); defer mu.Unlock(); return last }
+	return t, on, func() {
 		t.Close()
 		mu.Lock()
 		defer mu.Unlock()
@@ -442,6 +485,8 @@ type xhttpRequests struct {
 	http.RoundTripper
 	h2    bool // over HTTP/2 or HTTP/3, many at once on one connection
 	close func()
+	// ports, if set, is what goes on over another port of the device's.
+	ports func() ports
 	// settled is called once the leg is up: the connection it began on is
 	// waited for from then on as any is.
 	settled func()
@@ -452,8 +497,8 @@ type xhttpRequests struct {
 // of QUIC's. shown is the name a decoy showed on the one opened, where one did.
 func (s *XHTTP) requests(ctx context.Context) (rt *xhttpRequests, shown string, err error) {
 	if s.http3 {
-		rt, closeRT := s.roundTripperH3()
-		return &xhttpRequests{RoundTripper: rt, h2: true, close: closeRT, settled: func() {}}, "", nil
+		rt, on, closeRT := s.roundTripperH3()
+		return &xhttpRequests{RoundTripper: rt, h2: true, close: closeRT, ports: on, settled: func() {}}, "", nil
 	}
 	conn, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (*xhttpConnection, error) {
 		return s.connect(ctx, at, []string{"h2", "http/1.1"})
@@ -556,6 +601,11 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 	if rt.h2 {
 		// Over the connection that brings the session's answers too.
 		l.news = c.news
+	}
+	if rt.ports != nil {
+		if p := rt.ports(); p != nil {
+			l.ports = p
+		}
 	}
 	return l.agreedOn(agreed), shown, nil
 }

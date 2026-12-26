@@ -297,3 +297,25 @@ func TestTinyPiecesWhereverTheNameIs(t *testing.T) {
 	}
 	t.Logf("the name late in %d of 40; at most %d records", late, most)
 }
+
+// A name is cut in the middle of the label that was registered, so that its domain
+// is whole in neither piece, however long what is ahead of it is.
+func TestANameIsCutInItsDomain(t *testing.T) {
+	for name, want := range map[string]string{
+		"example.com":                          "exa|mple.com",
+		"a.b.example.com":                      "a.b.exa|mple.com",
+		"a-long-name-for-one-of-many.short.ir": "a-long-name-for-one-of-many.sh|ort.ir",
+		"www.example.co.uk":                    "www.exa|mple.co.uk",
+		"x.com":                                "x.|com",
+		"cdn.x.com":                            "cdn.x.|com",
+		"ab.example.workers.dev":               "ab.example.wor|kers.dev", // workers.dev may be what is stopped
+		"cdn.lab.test":                         "cdn.la|b.test",
+		"WWW.EXAMPLE.CO.UK":                    "WWW.EXA|MPLE.CO.UK",
+		"co.uk":                                "co|.uk",
+		"localhost":                            "loca|lhost",
+	} {
+		if at := middle(name); at <= 0 || at >= len(name) || name[:at]+"|"+name[at:] != want {
+			t.Errorf("%s is cut at %d, want %s", name, at, want)
+		}
+	}
+}
