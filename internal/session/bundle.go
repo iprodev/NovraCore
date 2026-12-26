@@ -140,11 +140,17 @@ func (b *bundle) shareOf(l *leg) (setup, share int) {
 	if c, ok := l.meter.Count(); ok && c.Passed > 0 {
 		setup = c.Passed
 	}
+	return setup, b.left(b.packets, setup)
+}
+
+// left is what is left for a connection's share where the network stops one after packets
+// and making it took setup.
+func (b *bundle) left(packets, setup int) int {
 	part := b.t.part
 	if part == 0 {
 		part = shortPart
 	}
-	return setup, short.Share(b.packets, setup, part)
+	return short.Share(packets, setup, part)
 }
 
 // add has the stream go over l too.
@@ -223,6 +229,14 @@ func (b *bundle) stopped(c *short.Conn) {
 	}
 	b.t.log.Debug("the network stopped a short connection before all of its share came", "after packets", packets, "lived", roundTime(c.Lived()))
 	b.lim.ShortStopped(packets)
+	packets, on := b.lim.Short()
+	b.mu.Lock()
+	over := on && !b.over && b.left(packets, b.setup) < short.Least
+	b.over = b.over || over
+	b.mu.Unlock()
+	if over {
+		b.lim.NoShort()
+	}
 }
 
 func (b *bundle) setupNow() int { b.mu.Lock(); defer b.mu.Unlock(); return b.setup }

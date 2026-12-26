@@ -73,6 +73,12 @@ const (
 	// found late one after another then, one each blindEvery, and once something comes
 	// again each has its time anew.
 	blindEvery = 200 * time.Millisecond
+	// And while nothing comes, no more than waryMost is under way on each: where the network
+	// stops one far sooner than its share says, there is room for the far end's word of it.
+	waryMost = 8 << 10
+	// The others there are may be stopped too then, as those are that a network lets live
+	// for so long: they are in doubt until something comes on one of them. Others are made
+	// in their stead, and once one could be, those are left (leaveDoubted, soonLate).
 	// Ready is how many connections there are to be with room at the least. For each
 	// whose room was used up within usedLately, or within twice as long as one takes to be
 	// made, there are to be moreEach more, Most at the most. One is enough while nothing
@@ -119,6 +125,7 @@ const (
 	frameAck     = 2 // what this end has (appendAck)
 	frameClose   = 3 // the stream ends
 	frameWelcome = 4 // the server's answer to a hello: status, and what follows
+	frameAckWith = 5 // frameAck, with more behind it in one piece: it counts for its bytes alone
 	frameHead    = 3
 )
 
@@ -243,9 +250,10 @@ type Stream struct {
 	busy  time.Time     // when more than a small word last went or came
 	heard time.Time     // when something last came
 	// back is when something came again after a while in which nothing did, and blind when a
-	// connection was last found late with nothing having come since.
-	back, blind time.Time
-	stats       Stats
+	// connection was last found late with nothing having come since; doubt is that, at the
+	// client's end, until something comes on one of those there were (sure).
+	back, blind, doubt time.Time
+	stats              Stats
 
 	// closing: Close was called, and what was written goes yet; saidClose, that the far
 	// end is told that this is the end.
@@ -325,6 +333,7 @@ func (s *Stream) Add(rw io.ReadWriteCloser, h Hello, meter *wire.Meter) (*Conn, 
 	at, _ := slices.BinarySearchFunc(s.conns, c.n, func(o *Conn, n uint32) int { return int(int64(o.n) - int64(n)) })
 	s.conns = slices.Insert(s.conns, at, c)
 	s.stats.Made++
+	s.leaveDoubted(now)
 	s.deal(now)
 	s.mu.Unlock()
 	go s.read(c)
@@ -351,14 +360,14 @@ func (s *Stream) Stats() Stats {
 }
 
 // Need is how many connections there are to be with room, making one taking so long, and
-// how many there are; most is how many more there may be at all.
+// how many there are, but for those in doubt; most is how many more there may be at all.
 func (s *Stream) Need(making time.Duration) (want, ready, most int) {
 	now, lately := time.Now(), max(usedLately, 2*making)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.used = slices.DeleteFunc(s.used, func(at time.Time) bool { return now.Sub(at) >= lately })
 	for _, c := range s.conns {
-		if c.usable() && 2*c.room() >= c.share {
+		if c.usable() && 2*c.room() >= c.share && s.sure(c) {
 			ready++
 		}
 	}
@@ -446,6 +455,14 @@ func (c *Conn) Lived() time.Duration {
 	return max(c.heard.Sub(c.made), 0)
 }
 
+// underWay is how much of the stream is under way on c. Under the stream's mu.
+func (c *Conn) underWay() (n uint64) {
+	for _, sp := range c.inflight {
+		n += sp.to - sp.from
+	}
+	return n
+}
+
 func (c *Conn) room() int    { return c.share - c.spent }
 func (c *Conn) usable() bool { return !c.gone && c.fullAt.IsZero() && c.lateAt.IsZero() }
 
@@ -481,14 +498,41 @@ func (s *Stream) look() {
 	}
 }
 
-// deal gives what is to go to the connections with room, the oldest first. Under mu.
-func (s *Stream) deal(now time.Time) {
+// sure reports whether c is not in doubt. Under mu.
+func (s *Stream) sure(c *Conn) bool { return c.heard.After(s.doubt) }
+
+// leaveDoubted has those be used no more that are in doubt still, now that another could be
+// made, and on which nothing is under way; the far end is told so. Under mu.
+func (s *Stream) leaveDoubted(now time.Time) {
 	for _, c := range s.conns {
-		for c.usable() {
+		if c.usable() && !s.sure(c) && len(c.inflight) == 0 {
+			c.fullAt = now
+			s.tells(c, now)
+		}
+	}
+}
+
+// deal gives what is to go to the connections with room, the oldest first, and those in
+// doubt last. Under mu.
+func (s *Stream) deal(now time.Time) {
+	if s.dealTo(now, true) {
+		s.dealTo(now, false)
+	}
+}
+
+// dealTo gives what is to go to those that are sure, or that are not, and reports whether
+// there is more. Under mu.
+func (s *Stream) dealTo(now time.Time, sure bool) bool {
+	wary := now.Sub(s.heard) >= s.lateAfter()
+	for _, c := range s.conns {
+		if s.sure(c) != sure {
+			continue
+		}
+		for c.usable() && !(wary && c.underWay() >= waryMost) {
 			room := c.room() - perFrame - frameHead - 8
 			sp, ok := s.nextPiece(uint64(min(room, pieceMost)))
 			if !ok {
-				return
+				return false
 			}
 			sp.at = now
 			if len(c.inflight) == 0 {
@@ -501,6 +545,7 @@ func (s *Stream) deal(now time.Time) {
 			c.kick()
 		}
 	}
+	return true
 }
 
 // nextPiece takes the next of what is to go, most bytes at the most: what is to go again
@@ -527,6 +572,12 @@ func (s *Stream) nextPiece(most uint64) (sp span, ok bool) {
 // lateAfter is how long what went may take to be known to have come. Under mu.
 func (s *Stream) lateAfter() time.Duration {
 	return max(lateLeast, lateTrips*s.rtt+lateMore, min(2*s.takes, lateMost))
+}
+
+// soonLate is that of one that is in doubt while there is another to go on: as soon as it
+// must have been said to have come. Under mu.
+func (s *Stream) soonLate() time.Duration {
+	return min(s.lateAfter(), 3*s.rtt/2+2*ackAfter)
 }
 
 // closes is when c, which is used up, is let go: closesAfter later, or, where there is room
@@ -563,6 +614,7 @@ func (s *Stream) write(c *Conn) {
 			if n := len(batch); len(c.queue) == 0 {
 				c.spend(n-frameHead, now)
 			} else {
+				batch[0] = frameAckWith
 				c.spent += n
 			}
 			c.sayAck, c.said = false, true
@@ -661,6 +713,9 @@ func (s *Stream) read(c *Conn) {
 		if now.Sub(s.heard) >= s.lateAfter()/2 {
 			s.back = now
 		}
+		if !s.sure(c) {
+			s.doubt = time.Time{} // it was not that those were stopped
+		}
 		c.heard, s.heard = now, now
 		ok := true
 		switch head[0] {
@@ -674,6 +729,9 @@ func (s *Stream) read(c *Conn) {
 		case frameAck:
 			ok = s.acknowledged(p, now)
 			c.spend(len(p), now)
+		case frameAckWith:
+			ok = s.acknowledged(p, now)
+			c.spent += frameHead + len(p)
 		case frameWelcome:
 			if ok = len(p) > 0; ok && p[0] != WelcomeAdded {
 				s.mu.Unlock()
@@ -878,12 +936,17 @@ func without(spans, came []span) []span {
 func (s *Stream) isLate(c *Conn, now time.Time) {
 	c.lateAt, c.lost = now, c.inflight
 	s.stats.Late++
-	s.late = append(s.late, told{n: c.n, put: c.put, until: now.Add(tellsFor)})
-	if s.untold.IsZero() {
-		s.untold = now // the far end is told of it
-	}
+	s.tells(c, now)
 	s.again(c)
 	s.changed()
+}
+
+// tells has the far end be told that c is used no more. Under mu.
+func (s *Stream) tells(c *Conn, now time.Time) {
+	s.late = append(s.late, told{n: c.n, put: c.put, until: now.Add(tellsFor)})
+	if s.untold.IsZero() {
+		s.untold = now
+	}
 }
 
 // again has what is under way on c go again on another. Under mu.
@@ -986,18 +1049,18 @@ func (s *Stream) due(now time.Time) (next time.Duration, stopped []*Conn) {
 		}
 		return d <= 0
 	}
-	after := s.lateAfter()
+	other := slices.ContainsFunc(s.conns, func(c *Conn) bool { return c.usable() && s.sure(c) })
 	for _, c := range slices.Clone(s.conns) {
 		if len(c.inflight) > 0 && c.lateAt.IsZero() {
-			since := c.inflight[0].at
-			for _, t := range []time.Time{c.progress, s.back} {
-				if t.After(since) {
-					since = t
-				}
+			since, after := later(c.inflight[0].at, c.progress), s.soonLate()
+			if s.sure(c) || !other {
+				since, after = later(since, s.back), s.lateAfter()
 			}
 			if blind := !s.heard.After(since); in(since.Add(after)) && (!blind || in(s.blind.Add(blindEvery))) {
 				if blind {
-					s.blind = now
+					if s.blind = now; s.cfg.Client {
+						s.doubt = now
+					}
 				}
 				s.isLate(c, now)
 			}
@@ -1048,12 +1111,22 @@ func (s *Stream) due(now time.Time) (next time.Duration, stopped []*Conn) {
 	return next, stopped
 }
 
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
 // forWords is the connection that what is said of the stream goes on: the oldest that has
-// room; else one just used up, which the far end lets go no sooner than this one. Under mu.
+// room, and is not in doubt; else one just used up, which the far end lets go no sooner than
+// this one. Under mu.
 func (s *Stream) forWords(now time.Time) *Conn {
-	for _, c := range s.conns {
-		if c.usable() {
-			return c
+	for _, sure := range []bool{true, false} {
+		for _, c := range s.conns {
+			if c.usable() && s.sure(c) == sure {
+				return c
+			}
 		}
 	}
 	for _, c := range s.conns {

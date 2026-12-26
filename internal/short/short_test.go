@@ -16,13 +16,15 @@ import (
 )
 
 // line is a line that carries connections: each packet takes half a round trip, and the
-// network stops each connection after so many, both ways together, without a word.
+// network stops each connection after so many, both ways together, or after so long, without
+// a word.
 type line struct {
 	rtt time.Duration
 
 	mu     sync.Mutex
-	limit  int       // packets; 0, any number
-	stands time.Time // until when nothing goes through
+	limit  int           // packets; 0, any number
+	lives  time.Duration // 0, for ever
+	stands time.Time     // until when nothing goes through
 	made   int
 	cut    int // how many were stopped
 	links  []*link
@@ -30,6 +32,7 @@ type line struct {
 
 type link struct {
 	l       *line
+	made    time.Time
 	packets int
 	stopped bool
 }
@@ -53,7 +56,7 @@ type segment struct {
 }
 
 func (l *line) conn() (a, b *end, k *link) {
-	k = &link{l: l}
+	k = &link{l: l, made: time.Now()}
 	mk := func() *end {
 		e := &end{k: k, out: make(chan segment, 1<<14)}
 		e.cond = sync.NewCond(&e.mu)
@@ -78,7 +81,7 @@ func (k *link) passes(n int) bool {
 		return false
 	}
 	k.packets += n
-	if k.l.limit > 0 && k.packets > k.l.limit {
+	if k.l.limit > 0 && k.packets > k.l.limit || k.l.lives > 0 && time.Since(k.made) > k.l.lives {
 		k.stopped = true
 		k.l.cut++
 		return false
@@ -284,7 +287,10 @@ func TestNoneIsStopped(t *testing.T) {
 			p := newPair(l, Share(packets, 0, 2.0/3))
 			took := p.carries(t, 1<<20)
 			st, other := p.a.Stats(), p.b.Stats()
-			t.Logf("after %d packets: 1 MB each way in %v over %d connections, %d at once at the most; client %+v, server %+v", limit, took, st.Made, p.most, st, other)
+			p.mu.Lock()
+			most := p.most
+			p.mu.Unlock()
+			t.Logf("after %d packets: 1 MB each way in %v over %d connections, %d at once at the most; client %+v, server %+v", limit, took, st.Made, most, st, other)
 			// Both ends may fill one at the same time, and it is stopped as it ends.
 			if l.cut > 2 || st.Late+other.Late > 0 {
 				t.Errorf("after %d packets: %d were stopped, %d and %d late", limit, l.cut, st.Late, other.Late)
@@ -309,6 +315,49 @@ func TestStoppedBeforeTheirShare(t *testing.T) {
 		if p.stopped < 3 || p.stopped > l.cut {
 			t.Errorf("told of %d stopped, of %d", p.stopped, l.cut)
 		}
+	})
+}
+
+// Where the network lets each connection live for so long and no longer, whatever it
+// carries, those that stood ready are stopped as well as the one a word went on: the word
+// does not wait for each of them to be found late in its turn.
+func TestThoseThatStoodReadyAreStoppedToo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT}
+		p := newPair(l, Share(131, 0, 2.0/3))
+		p.carries(t, 300<<10)
+		l.mu.Lock()
+		l.lives = 1200 * time.Millisecond
+		l.mu.Unlock()
+		time.Sleep(2 * time.Second)
+		go func() {
+			b := make([]byte, 64)
+			for {
+				if _, err := io.ReadFull(p.b, b); err != nil {
+					return
+				}
+				p.b.Write(b)
+			}
+		}()
+		_, ready, _ := p.a.Need(0)
+		b := make([]byte, 64)
+		var longest time.Duration
+		for i := range 20 {
+			b[0] = byte(i)
+			began := time.Now()
+			p.a.Write(b)
+			if _, err := io.ReadFull(p.a, b); err != nil || b[0] != byte(i) {
+				t.Fatal(err, b[0])
+			}
+			took := time.Since(began)
+			longest = max(longest, took)
+			time.Sleep(max(500*time.Millisecond-took, 0))
+		}
+		t.Logf("%d stood ready; a word took %v at the longest; client %+v", ready, longest, p.a.Stats())
+		if ready < 3 || longest > 2500*time.Millisecond {
+			t.Errorf("%d stood ready, and a word took %v", ready, longest)
+		}
+		p.close()
 	})
 }
 
