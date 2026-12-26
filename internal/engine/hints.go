@@ -70,6 +70,7 @@ func (e *Engine) askHints(ctx context.Context, ch *chain.Chain, peer, network st
 			e.log.Debug("the server could not be asked how its ways did", "err", err)
 			return
 		}
+		e.ownerSays(peer, hints.Learn)
 		if err := m.RememberHints(peer, hints); err != nil {
 			e.log.Debug("how the server's ways did could not be kept", "err", err)
 		}

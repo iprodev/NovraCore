@@ -55,7 +55,7 @@ func (e *Engine) stoppedAfter(network string, c config.Chain) *limits.Limits {
 	if over3 {
 		return nil
 	}
-	return e.limitsOn(network, kind)
+	return e.limitsOn(network, kind, c.Peer())
 }
 
 // overShort reports whether a way of c's on network goes over short connections, once it is

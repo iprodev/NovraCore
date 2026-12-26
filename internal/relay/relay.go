@@ -470,6 +470,10 @@ type Hints struct {
 	// first: a mobile network by its codes ("432-11"), a provider's by its
 	// number ("AS58224"), a country by its code ("IR").
 	Networks map[string][]WayDid `json:"networks,omitempty"`
+	// Learn is "off" where the server's owner has its clients learn nothing of how much a
+	// network lets a connection carry, but for those whose user set it (servers of core 0.91
+	// on).
+	Learn string `json:"learn,omitempty"`
 }
 
 // Place is a network a client is on: its country and, where known, its

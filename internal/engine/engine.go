@@ -425,6 +425,7 @@ func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Setting
 	e.ApplyCDN(s.CDN)
 	e.ApplyWARP(s.WARP)
 	e.ApplyWays(s.Ways)
+	e.ownersSaid(p.Chains)
 	if err := p.Validate(); err != nil {
 		return err
 	}

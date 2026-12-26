@@ -76,6 +76,10 @@ type File struct {
 	// client; and what a client's user set goes before it. Its DNS are the names
 	// the DNS way is asked itself under (Inbound.Direct).
 	CDN hellos.Given `json:"cdn,omitzero"`
+	// Learn is "off" for clients to learn nothing of how much a network lets a connection
+	// carry before it stops it, and to make none anew before that; "", or "auto", for them
+	// to. What the user of an app set goes before it.
+	Learn string `json:"learn,omitempty"`
 	// Panel is the NovraPanel that manages the server's users, as the
 	// panel named itself when it took the server on: the command line
 	// says so before it changes a user. Empty for none.
@@ -770,6 +774,11 @@ func (f *File) Validate() error {
 	}
 	if f.LogMax < 0 || f.LogMax > 1000 {
 		return bad("log_max_mb: %d is not from 1 to 1000", f.LogMax)
+	}
+	switch f.Learn {
+	case "", config.LearnAuto, config.LearnOff:
+	default:
+		return fmt.Errorf("learn: %q: want auto or off", f.Learn)
 	}
 	if err := f.CDN.Validate(); err != nil {
 		return bad("cdn: %v", err)

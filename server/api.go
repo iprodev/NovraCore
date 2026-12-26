@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
 )
 
@@ -518,6 +519,21 @@ func (s *Server) api(token string) http.Handler {
 		}
 		reply(w, s.CDN(), nil)
 	})
+	mux.HandleFunc("GET /api/learn", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Learn(), nil)
+	})
+	mux.HandleFunc("PUT /api/learn", func(w http.ResponseWriter, r *http.Request) {
+		var req Learn
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetLearn(req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.Learn(), nil)
+	})
 	mux.HandleFunc("GET /api/routing", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Routing(), nil)
 	})
@@ -700,6 +716,37 @@ func (s *Server) SetCDN(g hellos.Given) error {
 	}
 	_, err := s.change(func(f *File) error {
 		f.CDN = g
+		return nil
+	})
+	return err
+}
+
+// Learn is whether the server's clients learn how much a network lets a connection carry
+// before it stops it, "auto" or "off" (File.Learn).
+type Learn struct {
+	Learn string `json:"learn"`
+}
+
+// Learn is what holds now.
+func (s *Server) Learn() Learn {
+	if s.File().Learn == config.LearnOff {
+		return Learn{config.LearnOff}
+	}
+	return Learn{config.LearnAuto}
+}
+
+// SetLearn has clients go by l from now on, and writes it to the file: each is told as it
+// next connects.
+func (s *Server) SetLearn(l Learn) error {
+	switch l.Learn {
+	case config.LearnAuto:
+		l.Learn = ""
+	case config.LearnOff:
+	default:
+		return badRequest("learn: %q: want auto or off", l.Learn)
+	}
+	_, err := s.change(func(f *File) error {
+		f.Learn = l.Learn
 		return nil
 	})
 	return err

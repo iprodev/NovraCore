@@ -160,6 +160,35 @@ func TestLimitsAreLearnedByKind(t *testing.T) {
 	}
 }
 
+// Where the user set nothing it goes as each server's owner has it: with each new
+// connection, and from the start of the next run; and what the user set goes before that.
+func TestWhoSaysWhetherLimitsAreLearned(t *testing.T) {
+	a, b := novraChain(t, "tls", map[string]any{"server": "a.example.org:443", "server_key": "b25l"}), novraChain(t, "tls", map[string]any{"server": "b.example.org:443", "server_key": "dHdv"})
+	if a.Peer() == b.Peer() || a.Peer() == "" {
+		t.Fatalf("%q and %q are to be two servers", a.Peer(), b.Peer())
+	}
+	mem := &hintMemory{hints: map[string]relay.Hints{a.Peer(): {Learn: config.LearnOff}}}
+	e := New(Config{Memory: mem, Network: func() string { return "wifi 1a2b" }})
+	is := func(when string, toA, toB bool) {
+		t.Helper()
+		if gotA, gotB := e.envAlone(a).Limits() != nil, e.envAlone(b).Limits() != nil; gotA != toA || gotB != toB {
+			t.Errorf("%s: to the first it is learned: %v, to the second %v; want %v and %v", when, gotA, gotB, toA, toB)
+		}
+	}
+	is("nothing said", true, true)
+	e.ownersSaid([]config.Chain{a, b})
+	is("the first server's owner turned it off", false, true)
+	e.ApplyWays(config.WaysSettings{Learn: config.LearnAuto})
+	is("and the user on", true, true)
+	e.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
+	is("the user off", false, false)
+	e.ApplyWays(config.WaysSettings{})
+	e.ownerSays(a.Peer(), "")
+	is("the owner on again", true, true)
+	e.ownerSays(b.Peer(), config.LearnOff)
+	is("the other's off", true, false)
+}
+
 // The server is told how often a QUIC way went on over another of its ports,
 // how many the network had stopped, after how many packets each, and whether
 // it helped that the next began as a call does.

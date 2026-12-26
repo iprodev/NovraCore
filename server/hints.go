@@ -48,7 +48,7 @@ type hintsCache struct {
 
 // hintsFor answers a client's question.
 func (s *Server) hintsFor(ctx context.Context) relay.Hints {
-	h := relay.Hints{Networks: s.hintNetworks()}
+	h := relay.Hints{Networks: s.hintNetworks(), Learn: s.File().Learn}
 	if p, ok := session.PassOf(ctx); ok {
 		if from := s.book.fromOf(p); from.IsValid() {
 			h.You.Country = s.countries().Of(from)

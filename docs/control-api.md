@@ -199,8 +199,9 @@ then the browser's. It is taken by the ways built from then on.
 
 `ways.learn` is whether how much a network lets a connection carry before it stops
 it without a word is learned, by network and kind of way, so that the next goes on over
-another before that: `auto` (the default, also when unset) or `off`, taken at once
-(since core v0.90.0).
+another before that: `auto` or `off`, taken at once (since core v0.90.0). Unset it goes
+as each server's owner has it (the server's `learn`; since core v0.91.0), which is `auto`
+where they said nothing.
 
 `subscriptions` is how subscriptions' pages are fetched: `user_agent`,
 what the engine calls itself to them (`Novra` when unset; one line, at
