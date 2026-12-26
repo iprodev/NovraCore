@@ -220,10 +220,22 @@ func TestLimitsLoosen(t *testing.T) {
 	if _, w := l.now(); w != 4*time.Second {
 		t.Errorf("within the hour ports are used for %v, stopped after 8 s", w)
 	}
-	for _, want := range []time.Duration{8 * time.Second, 16 * time.Second, 0} {
+	for _, want := range []time.Duration{16 * time.Second, 0} {
 		left(l, calmMoves, now.Add(2*time.Hour))
 		if _, w := l.now(); w != want {
 			t.Errorf("for %v, want %v", w, want)
+		}
+	}
+	// One alone: not after eight, some seconds each, and then well beyond what stopped it.
+	l = NewLimits(Learned{}, nil, nil)
+	l.stopped(passing(l, 1000, now), 1000, 6*time.Second, now)
+	for _, step := range []struct {
+		ports int
+		want  time.Duration
+	}{{calmMovesOnce, 3 * time.Second}, {calmMoves - calmMovesOnce, 12 * time.Second}, {calmMoves, 0}} {
+		left(l, step.ports, now)
+		if _, w := l.now(); w != step.want {
+			t.Errorf("one was stopped after 6 s, and %d ports more were left: they are used for %v, want %v", step.ports, w, step.want)
 		}
 	}
 }
