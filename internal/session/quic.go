@@ -214,37 +214,16 @@ func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
 	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
 }
 
-// hopper is the client's end of the server's ports. Where there is one, its
-// sockets are connected to it, so that the system says at once where nothing
-// listens there, and it is left for another socket's only where the network
-// stops it.
+// hopper is the client's end of the server's ports.
 func (s *QUIC) hopper(ctx context.Context) (*udpway.Hopper, error) {
 	c := udpway.HopperConfig{Ports: s.ports, First: s.first, Meter: wire.Of(ctx)}
 	if s.limits != nil {
 		c.Limits = s.limits()
 	}
-	later := context.WithoutCancel(ctx) // sockets opened once the way is up
 	if len(s.ports) == 1 {
-		conn, err := s.names.Dial(ctx, sockmark.Dialer(), "udp", s.server.String())
-		if err != nil {
-			return nil, err
-		}
-		first, ok := conn.(*net.UDPConn)
-		if !ok {
-			conn.Close()
-			return nil, fmt.Errorf("session quic: %T is no UDP socket", conn)
-		}
-		at := first.RemoteAddr().(*net.UDPAddr).AddrPort()
-		c.Addr = at.Addr()
-		c.Open = func() (*net.UDPConn, error) {
-			if conn := first; conn != nil {
-				first = nil
-				return conn, nil
-			}
-			return sockmark.DialUDP(later, at)
-		}
-		return udpway.NewHopper(c)
+		return oneHopper(ctx, s.names, s.server, c)
 	}
+	later := context.WithoutCancel(ctx) // sockets opened once the way is up
 	ip, err := s.resolve(ctx)
 	if err != nil {
 		return nil, err
@@ -255,6 +234,32 @@ func (s *QUIC) hopper(ctx context.Context) (*udpway.Hopper, error) {
 	}
 	c.Addr, c.Every = ip, s.every
 	c.Open = func() (*net.UDPConn, error) { return sockmark.ListenUDP(later, network) }
+	return udpway.NewHopper(c)
+}
+
+// oneHopper is the client's end of a server at one port. Its sockets are connected to
+// it, so that the system says at once where nothing listens there, and one is left for
+// another only where the network stops it.
+func oneHopper(ctx context.Context, n *names.Resolver, server transport.Address, c udpway.HopperConfig) (*udpway.Hopper, error) {
+	conn, err := n.Dial(ctx, sockmark.Dialer(), "udp", server.String())
+	if err != nil {
+		return nil, err
+	}
+	first, ok := conn.(*net.UDPConn)
+	if !ok {
+		conn.Close()
+		return nil, fmt.Errorf("%T is no UDP socket", conn)
+	}
+	at := first.RemoteAddr().(*net.UDPAddr).AddrPort()
+	later := context.WithoutCancel(ctx) // sockets opened once the way is up
+	c.Addr, c.Ports = at.Addr(), []uint16{at.Port()}
+	c.Open = func() (*net.UDPConn, error) {
+		if conn := first; conn != nil {
+			first = nil
+			return conn, nil
+		}
+		return sockmark.DialUDP(later, at)
+	}
 	return udpway.NewHopper(c)
 }
 

@@ -32,6 +32,7 @@ import (
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
@@ -149,6 +150,10 @@ type XHTTP struct {
 	http3 bool
 	h3    *tls.Config
 	first string
+	// names and limits are for its sockets, where they are the device's own (direct).
+	direct bool
+	names  *names.Resolver
+	limits func() *udpway.Limits // transport.Env.H3Limits
 }
 
 func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -250,6 +255,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		helloTLS: helloTLS{way: XHTTPName, below: dialer, tls: tlsOpts, fragment: fragment, hello: form, ways: cdnWaysOf(env), straight: opts.Host == ""},
 		places:   cdnPlaces{server: server, only: true},
 		path:     strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, keys: ks, http3: opts.HTTP3, first: opts.First,
+		direct: below.Name() == carrier.DirectName, names: env.Names, limits: env.H3Limits,
 	}
 	switch {
 	case opts.Plain:
@@ -377,13 +383,11 @@ func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls
 			tlsCfg = tlsCfg.Clone()
 			tlsCfg.EncryptedClientHelloConfigList = ech
 		}
-		pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, at)
+		pc, peer, err := s.socketH3(ctx, at)
 		if err != nil {
 			return h3Connection{}, err
 		}
-		// QUIC needs an address for its peer; the socket has only the one.
-		peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
-		tr := &quic.Transport{Conn: wire.Datagrams(ctx, udpway.Greeting(peerFixed{pc, peer}, s.first))}
+		tr := &quic.Transport{Conn: wire.Datagrams(ctx, pc)}
 		conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
 		if err == nil {
 			return h3Connection{conn, []io.Closer{tr, pc}}, nil
@@ -398,6 +402,30 @@ func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls
 			return h3Connection{}, fmt.Errorf("session xhttp: QUIC: %w", err)
 		}
 	}
+}
+
+// socketH3 opens what QUIC's packets to at go through: straight over the network a
+// port of the device's, that is left for another before the network stops it, once it
+// was learned that it does (udpway.Limits); through another stage, one socket.
+func (s *XHTTP) socketH3(ctx context.Context, at transport.Address) (net.PacketConn, net.Addr, error) {
+	if s.direct {
+		c := udpway.HopperConfig{First: s.first, Meter: wire.Of(ctx)}
+		if s.limits != nil {
+			c.Limits = s.limits()
+		}
+		h, err := oneHopper(ctx, s.names, at, c)
+		if err != nil {
+			return nil, nil, err
+		}
+		return h, h.Peer(), nil
+	}
+	pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, at)
+	if err != nil {
+		return nil, nil, err
+	}
+	// QUIC needs an address for its peer; the socket has only the one.
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
+	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
 }
 
 // roundTripperH3 is one QUIC connection over UDP to the server, or the CDN,

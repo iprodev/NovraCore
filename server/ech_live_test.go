@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -302,6 +303,107 @@ func TestLiveLink(t *testing.T) {
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
 		})
+	}
+}
+
+// A way over HTTP/3 of a real server through Cloudflare (NOVRA_LINK) goes on over
+// another port of this end's, again and again, with all that is under way on it: no
+// connection is made anew, and 5 MB come down and 1 MB goes up.
+func TestLiveH3OverAnotherPort(t *testing.T) {
+	link := strings.TrimSpace(os.Getenv("NOVRA_LINK"))
+	if link == "" {
+		t.Skip("NOVRA_LINK holds no link")
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal("NOVRA_LINK holds no link that can be read") // the error may quote it
+	}
+	tried := false
+	for _, c := range p.Chains {
+		if c.Session == nil || c.Session.Type != "xhttp" {
+			continue
+		}
+		var o struct {
+			Server string `json:"server"`
+			Host   string `json:"host"`
+			Path   string `json:"path"`
+			HTTP3  bool   `json:"http3"`
+		}
+		json.Unmarshal(c.Session.Options, &o)
+		if !o.HTTP3 || o.Host == "" {
+			continue
+		}
+		tried = true
+		say := hidden([]string{strings.ToLower(o.Host), strings.ToLower(o.Path)})
+		for _, every := range []struct {
+			packets int
+			lived   time.Duration
+		}{{0, 0}, {0, 2 * time.Second}, {200, 2 * time.Second}, {60, time.Second}} {
+			t.Run(fmt.Sprintf("%s, %d packets, %v", c.Session.Form(), every.packets, every.lived), func(t *testing.T) {
+				var limits *udpway.Limits
+				if every.lived > 0 {
+					limits = udpway.NewLimits(udpway.Learned{After: every.packets, Within: every.lived, Known: 2,
+						Stops: []udpway.Stop{{At: time.Now(), Packets: max(3*every.packets, 401), Lived: 2 * every.lived, Call: true}}}, nil, nil)
+				}
+				var lost atomic.Int32
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+				defer cancel()
+				ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{H3Limits: func() *udpway.Limits { return limits }, Ways: func(n transport.WayNews) {
+					if n.Lost {
+						lost.Add(1)
+						t.Log(say("a way was lost after %v: %v", n.Lived, n.Err))
+					}
+				}}, c)
+				if err != nil {
+					t.Fatal(say("not up: %v", err))
+				}
+				defer ch.Close()
+				took := func() time.Duration {
+					d := time.Since(start).Round(time.Millisecond)
+					start = time.Now()
+					return d
+				}
+				made := took()
+				got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=5000000")
+				came := took()
+				if err != nil || len(got) < 5_000_000 {
+					t.Error(say("up in %v, then %d bytes down in %v: %v", made, len(got), came, err))
+				}
+				resp, err := clientOver(t, ch).Post("https://speed.cloudflare.com/__up", "application/octet-stream", bytes.NewReader(make([]byte, 1_000_000)))
+				if err != nil {
+					t.Error(say("1 MB up: %v", err))
+				} else {
+					resp.Body.Close()
+				}
+				went := took()
+				// And it stays, saying little.
+				for range 8 {
+					time.Sleep(time.Second)
+					if got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=1000"); err != nil || len(got) < 1000 {
+						t.Error(say("later: %d bytes, %v", len(got), err))
+					}
+				}
+				moves := 0
+				for _, st := range ch.Stages() {
+					if h, ok := st.(transport.Hearing); ok {
+						if own, ok := h.Own(); ok && own.Count.Ports != nil {
+							moves = own.Count.Ports.Moves
+						}
+					}
+				}
+				t.Logf("up in %v, 5 MB down in %v, 1 MB up in %v; %d ports left, %d ways lost", made, came, went, moves, lost.Load())
+				if every.lived > 0 && moves < 3 {
+					t.Errorf("only %d ports were left", moves)
+				}
+				if lost.Load() > 0 {
+					t.Error("the connection did not go on over another port")
+				}
+			})
+		}
+	}
+	if !tried {
+		t.Error("the link has no way over HTTP/3 through a CDN")
 	}
 }
 

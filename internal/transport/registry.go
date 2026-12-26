@@ -67,6 +67,9 @@ type Env struct {
 	// the network stops it: a way that can go on over another leaves each
 	// before.
 	PortLimits func() *udpway.Limits
+	// H3Limits is the same of a way over HTTP/3, whose server has one port: what is
+	// left for another there is the device's own.
+	H3Limits func() *udpway.Limits
 	// Trial lets one connection made on trial through at a time, of all the
 	// stages' that carry the session, and the engine's own.
 	Trial *Gate
