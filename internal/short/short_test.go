@@ -392,6 +392,27 @@ func TestStreamCloses(t *testing.T) {
 	})
 }
 
+// There may be only so many pieces ahead of the order, however small: a far end that sends
+// more breaks the protocol.
+func TestPiecesAheadAreBound(t *testing.T) {
+	s := New(Config{})
+	defer s.end(nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for i := range uint64(earlyMost) {
+		if !s.take(2*i+1, []byte{1}, now) {
+			t.Fatalf("piece %d ahead of the order was not taken", i)
+		}
+	}
+	if s.take(2*earlyMost+1, []byte{1}, now) {
+		t.Error("one more than earlyMost was taken")
+	}
+	if !s.take(0, []byte{1}, now) || s.received != 2 {
+		t.Errorf("the one due was not taken: %d bytes in order", s.received)
+	}
+}
+
 func TestHello(t *testing.T) {
 	h := Hello{ID: [IDSize]byte{1, 2, 3}, N: 7, Share: 44000, RTT: 140 * time.Millisecond}
 	back, err := ReadHello(h.Append(nil))

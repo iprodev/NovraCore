@@ -229,8 +229,6 @@ func (b *bundle) setupNow() int { b.mu.Lock(); defer b.mu.Unlock(); return b.set
 
 // keep makes connections as they are needed, until the stream is over.
 func (b *bundle) keep() {
-	retry := time.NewTimer(time.Hour)
-	defer retry.Stop()
 	for {
 		b.mu.Lock()
 		takes := b.takes
@@ -248,7 +246,7 @@ func (b *bundle) keep() {
 		b.making += max(more, 0)
 		b.mu.Unlock()
 		for range more {
-			go b.dial(retry)
+			go b.dial()
 		}
 		if room > 0 {
 			changed = nil // it is not for that that there are no more
@@ -256,7 +254,6 @@ func (b *bundle) keep() {
 		select {
 		case <-b.pokes:
 		case <-changed:
-		case <-retry.C:
 		case <-b.st.Done():
 			b.meter.Cut()
 			return
@@ -264,8 +261,8 @@ func (b *bundle) keep() {
 	}
 }
 
-// dial makes one connection more.
-func (b *bundle) dial(retry *time.Timer) {
+// dial makes one connection more, after a while where the last could not be made.
+func (b *bundle) dial() {
 	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 	defer cancel()
 	go func() {

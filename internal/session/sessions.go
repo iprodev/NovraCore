@@ -142,6 +142,9 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		ss.joinShort(ctx, sec, cfg, one, handle)
 		return
 	}
+	if one != nil {
+		err = errProtocol // of one that is made of them already
+	}
 	for tries := 0; err == nil && h.join; tries++ {
 		var name sessionName
 		copy(name.user[:], sec.user)

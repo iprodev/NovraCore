@@ -100,9 +100,11 @@ const (
 	window     = 2 << 20
 	// pieceMost is the most that goes in a frame: what came of one before its connection was
 	// stopped is of no use. rangesMost is how many ranges ahead of the order an
-	// acknowledgement tells of.
+	// acknowledgement tells of, and earlyMost how many pieces there may be ahead of it: far
+	// more than fit in the shares of connsMost connections.
 	pieceMost  = 8 << 10
 	rangesMost = 32
+	earlyMost  = 1 << 15
 	// tellsFor is for how long the far end is told, with each acknowledgement, that a
 	// connection was late.
 	tellsFor = 2 * time.Second
@@ -639,13 +641,17 @@ func (s *Stream) appendAck(b []byte, now time.Time) []byte {
 // read is c's reader.
 func (s *Stream) read(c *Conn) {
 	var head [frameHead]byte
-	buf := make([]byte, 1<<16)
+	buf := make([]byte, 8+pieceMost) // there are many connections, and none sends more in one
 	for {
 		if _, err := io.ReadFull(c.rw, head[:]); err != nil {
 			s.lose(c)
 			return
 		}
-		p := buf[:binary.BigEndian.Uint16(head[1:])]
+		n := int(binary.BigEndian.Uint16(head[1:]))
+		if n > len(buf) {
+			buf = make([]byte, n)
+		}
+		p := buf[:n]
 		if _, err := io.ReadFull(c.rw, p); err != nil {
 			s.lose(c)
 			return
@@ -731,6 +737,9 @@ func (s *Stream) take(at uint64, b []byte, now time.Time) bool {
 		})
 		if i < len(s.early) && s.early[i].at == at && len(s.early[i].b) >= len(b) {
 			return true
+		}
+		if len(s.early) >= earlyMost {
+			return false
 		}
 		s.early = slices.Insert(s.early, i, piece{at, slices.Clone(b)})
 		return true
