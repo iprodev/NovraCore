@@ -94,6 +94,9 @@ type extra struct {
 	index int
 	down  time.Time // when its way went down; zero while up
 	made  time.Time // when it was up
+	// filled is with how much it was asked to be filled, and whole, that all of it came.
+	filled uint64
+	whole  bool
 }
 
 func readyWait() time.Duration {
@@ -200,8 +203,25 @@ func (e *Engine) keepWays(s *session) {
 		chosenChain := at.profile.Chains[at.index]
 		peer := chosenChain.Peer()
 		now := time.Now()
+		// Each connection of the chosen chain's is stopped after few packets: the
+		// session goes over many of them, unless another way carries on.
+		few, short := e.goShort(network, at.profile.Chains, at.index, chosen, extras)
+		if short {
+			e.steady.mended(network, chosenChain)
+		}
+		switch {
+		case !short:
+			shortOf = nil
+		case shortOf != chosen:
+			shortOf, wholeAt = chosen, now.Add(knob(&wholeEvery))
+		case !now.Before(wholeAt):
+			wholeAt = now.Add(knob(&wholeEvery))
+			s.work.Go(func() { e.tryWhole(s, network, at.profile.Chains, chosenChain, few) })
+		}
 		if peer == "" || !shares(chosen) {
 			want = 0
+		} else if short {
+			want = max(want, 1) // one that carries on is looked for
 		}
 		// The chosen chain's further connections, once its way held a
 		// while; at once for a chain that takes the place of one that had
@@ -212,18 +232,6 @@ func (e *Engine) keepWays(s *session) {
 				setLanes(chosen, n)
 				lanesGiven = true
 			}
-		}
-		// Each connection of the chosen chain's is stopped after few packets: the
-		// session goes over many of them, unless another way carries on.
-		few, short := e.goShort(network, at.profile.Chains, at.index, chosen, extras)
-		switch {
-		case !short:
-			shortOf = nil
-		case shortOf != chosen:
-			shortOf, wholeAt = chosen, now.Add(knob(&wholeEvery))
-		case !now.Before(wholeAt):
-			wholeAt = now.Add(knob(&wholeEvery))
-			s.work.Go(func() { e.tryWhole(s, network, at.profile.Chains, chosenChain, few) })
 		}
 		// Every way of the session silent: the line may be stalling.
 		silence := silenceOf(chosen)
@@ -245,9 +253,12 @@ func (e *Engine) keepWays(s *session) {
 			case e.steady.shaky(network, at.profile.Chains[x.index], now) || e.steady.kindRests(network, at.profile.Chains[x.index], now):
 				letGo(x, "its ways do not hold on this network")
 				resting[x.index] = now.Add(steadyWindow)
-			case short && now.Sub(x.made) >= knob(&carriesWithin) && carriesOn(at.profile.Chains, []*extra{x}, few) == nil:
+			case short && carriesOn(at.profile.Chains, []*extra{x}, few) == nil && (x.filled < wholeSize(few) || now.Sub(x.made) >= knob(&carriesWithin)):
+				// One is made anew, and filled with more, or another tried.
 				letGo(x, "it is not known to carry on where connections are stopped after few packets")
-				rest(x.index, now)
+				if x.filled >= wholeSize(few) {
+					rest(x.index, now)
+				}
 			case standing(x.ch):
 				x.down = time.Time{}
 			case silence > 0:
@@ -268,6 +279,10 @@ func (e *Engine) keepWays(s *session) {
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "it carries on, and the connections of the way before are stopped after few packets"}); err == nil {
 				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 				chosenDown, lastPromote = time.Time{}, now
+				if r, ok := e.steady.stoppedShort(network, chosenChain, now); ok {
+					e.saidRested(r)
+				}
+				e.setSteadiness(SteadyMoved)
 				e.remember(at, x.index)
 			}
 			continue
@@ -460,7 +475,7 @@ func (e *Engine) keepWays(s *session) {
 		// look for a faster way (best.go).
 		if !making {
 			need := s.needWay.Swap(false) && !slices.ContainsFunc(extras, func(x *extra) bool { return standing(x.ch) })
-			if (len(extras) < want && silence == 0 && !chosenChain.OverDNS() && now.Sub(at.since) >= wait) || need {
+			if (len(extras) < want && silence == 0 && !chosenChain.OverDNS() && (short || now.Sub(at.since) >= wait)) || need {
 				if i := e.nextWay(at, ways.Kind(), extras, resting, now); i >= 0 {
 					making = true
 					go func() {
@@ -816,10 +831,11 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	}
 	quiet(ch, false)
 	e.noteTry(network, at.profile.Chains, i, did, time.Now())
+	whole := did.proof.health == healthy
 	did.proof.health = healthUnknown // what becomes of it is told later
 	e.madeWay(s, network, profiled, did)
 	inherit(ctx, ch)
-	return &extra{ch: ch, index: i, made: time.Now()}, false, nil
+	return &extra{ch: ch, index: i, made: time.Now(), filled: env.ProveSize, whole: whole}, false, nil
 }
 
 // standing reports whether a chain's own way is up, as far as its stages

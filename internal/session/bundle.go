@@ -40,6 +40,9 @@ const (
 	// each time in a row, shortRetryMost at the most.
 	shortRetry     = 250 * time.Millisecond
 	shortRetryMost = 5 * time.Second
+	// barrenMost: after so many in a row that were let go at once they are as ones that
+	// could not be made.
+	barrenMost = 6
 )
 
 // bundle is the client's end of the connections of one way.
@@ -54,8 +57,10 @@ type bundle struct {
 	mu      sync.Mutex
 	n       uint32 // the last one's number
 	making  int
+	over    bool          // no more are made: what is left for each is not worth it
 	takes   time.Duration // how long making one takes
 	failed  int           // in a row
+	barren  int           // how many in a row were let go at once (watch)
 	packets int           // after how many the network stops one, as last known
 	setup   int           // how many making the last one took
 	share   int
@@ -150,6 +155,7 @@ func (b *bundle) add(l *leg) {
 	}
 	setup, share := b.shareOf(l)
 	if share < short.Least {
+		b.over = true
 		b.mu.Unlock()
 		b.lim.NoShort()
 		l.close()
@@ -165,7 +171,26 @@ func (b *bundle) add(l *leg) {
 		c.Close()
 		return
 	}
-	b.st.Add(c, h, l.meter) // closes it where the stream is over
+	if sc, err := b.st.Add(c, h, l.meter); err == nil { // it is closed where the stream is over
+		go b.watch(sc)
+	}
+}
+
+// watch waits for c to be over: where the far end lets one after another go before anything
+// came on them, the next are made one at a time, and later and later.
+func (b *bundle) watch(c *short.Conn) {
+	<-c.Done()
+	barren := c.Barren()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch {
+	case !barren:
+		b.barren = 0
+	case b.barren < barrenMost:
+		b.barren++
+	default:
+		b.failed = max(b.failed, 1) + 1
+	}
 }
 
 // bundled is one of the connections.
@@ -216,6 +241,9 @@ func (b *bundle) keep() {
 		more := min(min(want-ready, most)-b.making, room)
 		if b.failed > 0 {
 			more = min(more, 1-b.making) // one at a time, until one is made again
+		}
+		if b.over {
+			more = 0
 		}
 		b.making += max(more, 0)
 		b.mu.Unlock()
@@ -268,7 +296,9 @@ func (b *bundle) dial(retry *time.Timer) {
 	if err != nil {
 		b.failed++
 	} else {
-		b.failed = 0
+		if b.barren < barrenMost {
+			b.failed = 0
+		}
 		if took := time.Since(began); b.takes == 0 {
 			b.takes = took
 		} else {

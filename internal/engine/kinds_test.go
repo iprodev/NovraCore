@@ -45,7 +45,7 @@ type lineWay struct {
 
 func newLineWay(t *testing.T, target string, fade time.Duration) *lineWay {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{Control: smallPackets}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

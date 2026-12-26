@@ -89,6 +89,9 @@ const (
 	// came for staleFor.
 	freshFor = 55 * time.Second
 	staleFor = 150 * time.Second
+	// One that the far end ends within barrenFor, with nothing having come on it, is no
+	// connection.
+	barrenFor = 2 * time.Second
 	// connsMost is how many connections a stream has at the most.
 	connsMost = 64
 	// unsentMost is how much is taken from the writer ahead of the connections that are
@@ -287,6 +290,7 @@ type Conn struct {
 	fullAt       time.Time
 	lateAt       time.Time // when it was found late
 	gone         bool
+	cut          bool       // the far end, or the network, ended it
 	count        wire.Count // of one that was stopped
 }
 
@@ -356,6 +360,9 @@ func (s *Stream) Need(making time.Duration) (want, ready, most int) {
 			ready++
 		}
 	}
+	if s.closing || s.closed {
+		return 0, ready, 0
+	}
 	if want = Ready; now.Sub(s.busy) >= idleAfter {
 		want = 1
 	}
@@ -400,6 +407,14 @@ func (c *Conn) Owes() (since, heard time.Time, spare bool) {
 
 // End ends c: what is under way on it goes again on another.
 func (c *Conn) End() { c.s.lose(c) }
+
+// Barren reports whether c ended soon, the far end having let it go before anything of the
+// stream's came on it.
+func (c *Conn) Barren() bool {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	return c.gone && c.cut && c.brought == 0 && time.Since(c.made) < barrenFor
+}
 
 // Done is closed once the stream goes over c no more.
 func (c *Conn) Done() <-chan struct{} { return c.done }
@@ -898,6 +913,7 @@ func (s *Stream) again(c *Conn) {
 func (s *Stream) lose(c *Conn) {
 	s.mu.Lock()
 	if !c.gone {
+		c.cut = true
 		s.drop(c)
 		s.deal(time.Now())
 	}

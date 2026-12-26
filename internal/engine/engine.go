@@ -1306,6 +1306,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		for tries := 1; notWARP != nil; tries++ {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+			// One known to be stopped after few packets has its turn after the others:
+			// none of those that carry on connected.
+			e.shortable(network, this).GoShort()
 			env, was := e.envFor(s, s.settings, this, split), before.take(i)
 			env.Prove = env.Prove && was == nil // it was seen to be stopped
 			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
@@ -1496,6 +1499,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			now, anyWay = newRound(), true
 			again, ok := e.race(ctx, s, tries, holds, nil, try)
 			anyWay = false
+			if again.Chain != nil {
+				// The others were stopped as well, where nothing comes on them still.
+				before.told(func(w *silentWay) {
+					if silentSince(s.ctx, w.ch, w.p.heard) {
+						e.limitProved(network, of(w.index), attempt{err: errChoked, proof: w.p})
+					}
+				})
+			}
 			before.letGo()
 			if !ok {
 				return stopped()

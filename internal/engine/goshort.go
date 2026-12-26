@@ -95,7 +95,6 @@ func (e *Engine) goShort(network string, chains []config.Chain, index int, chose
 	if few = lim.Few(); few == 0 || !takesShorts(chosen) || carriesOn(chains, extras, few) != nil || !lim.GoShort() {
 		return 0, false
 	}
-	e.steady.mended(network, c)
 	return few, true
 }
 
@@ -130,6 +129,19 @@ func (w *stoppedWays) take(i int) *silentWay {
 	one := w.all[i]
 	delete(w.all, i)
 	return one
+}
+
+// told tells of each that is left, now that another connection answers, and lets it go.
+func (w *stoppedWays) told(tell func(*silentWay)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, one := range w.all {
+		go func() {
+			defer one.ch.Close()
+			tell(one)
+		}()
+	}
+	w.all = nil
 }
 
 // letGo lets go of all.
@@ -167,13 +179,13 @@ func (e *Engine) shortFromNow(ctx context.Context, s *session, network string, c
 }
 
 // carriesOn is the one of extras, not over DNS, whose connection has carried more than
-// wholeTimes few packets; nil, none.
+// wholeTimes few packets, or brought as much as takes so many; nil, none.
 func carriesOn(chains []config.Chain, extras []*extra, few int) *extra {
 	for _, x := range extras {
 		if x.index >= len(chains) || chains[x.index].OverDNS() || !standing(x.ch) {
 			continue
 		}
-		if own, ok := ownOf(x.ch); ok && own.Short == nil && packetsOf(own) > wholeTimes*few {
+		if own, ok := ownOf(x.ch); ok && own.Short == nil && (x.whole && x.filled >= wholeSize(few) || packetsOf(own) > wholeTimes*few) {
 			return x
 		}
 	}
@@ -189,13 +201,13 @@ func packetsOf(own transport.OwnWay) int {
 // connections are stopped after few packets.
 func wholeSize(few int) uint64 { return uint64((wholeTimes*few + few/4) * wholeFor) }
 
-// mended forgets that ways of c's kind were lost at its address on network, and does not
-// have it rest: what they were lost for is seen to.
+// mended has c's kind not rest at its address on network, though ways of it were lost
+// there: what they were lost for is seen to.
 func (st *steady) mended(network string, c config.Chain) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if p := st.pairAtLocked(network, c); p != nil {
-		p.until, p.young, p.lastYoung, p.rests = time.Time{}, nil, time.Time{}, 0
+		p.until, p.young, p.rests = time.Time{}, nil, 0
 	}
 	ch := st.net(network).chain(c.Digest())
 	ch.inRow, ch.last = 0, time.Time{}
