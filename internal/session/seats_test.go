@@ -37,6 +37,11 @@ func (s *said) End() { s.mu.Lock(); defer s.mu.Unlock(); s.ended, s.inTime = tru
 
 func (s *said) over() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.ended }
 
+func (s *said) endedAt() time.Time { s.mu.Lock(); defer s.mu.Unlock(); return s.inTime }
+
+// set changes it, as fn does.
+func (s *said) set(fn func()) { s.mu.Lock(); defer s.mu.Unlock(); fn() }
+
 func (s *said) Ask() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,7 +113,7 @@ func TestSeats(t *testing.T) {
 		_, take, carry := setup(2)
 		a, _ := take()
 		dead := carry(a, 0)
-		dead.since = time.Now()
+		dead.set(func() { dead.since = time.Now() })
 		b, _ := take()
 		carry(b, 100*time.Millisecond)
 		time.Sleep(1100 * time.Millisecond)
@@ -153,7 +158,7 @@ func TestSeats(t *testing.T) {
 		_, take, carry := setup(4)
 		a, _ := take()
 		dead := carry(a, 0)
-		dead.since = time.Now()
+		dead.set(func() { dead.since = time.Now() })
 		b, _ := take()
 		other := carry(b, 100*time.Millisecond)
 		began := time.Now()
@@ -161,11 +166,11 @@ func TestSeats(t *testing.T) {
 			other.Ask()
 			time.Sleep(200 * time.Millisecond)
 		}
-		if at := dead.inTime.Sub(began); !dead.over() || at < seatDead || at > seatDead+2*seatLook {
+		if at := dead.endedAt().Sub(began); !dead.over() || at < seatDead || at > seatDead+2*seatLook {
 			t.Errorf("the dead one was ended after %v", at)
 		}
 		// And the phone sleeps: the last is kept.
-		other.rtt = 0
+		other.set(func() { other.rtt = 0 })
 		other.Ask()
 		time.Sleep(time.Minute)
 		if other.over() {
@@ -212,7 +217,7 @@ func TestSeats(t *testing.T) {
 			}
 			w := carry(s, 100*time.Millisecond)
 			if i%2 == 0 {
-				w.rtt = 0
+				w.set(func() { w.rtt = 0 })
 			}
 			w.Ask()
 			ways = append(ways, w)
