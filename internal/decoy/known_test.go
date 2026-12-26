@@ -104,7 +104,7 @@ func TestHowFarADecoyGoes(t *testing.T) {
 			t.Errorf("to one %d away: %d, %v", nearest, n, err)
 		}
 		// There is nothing left to go less far by.
-		w.far = 5
+		w.moves(5)
 		k = known(5)
 		for range 2 {
 			k.Arrived(at)
@@ -195,7 +195,9 @@ func newEight(trip time.Duration, far ...int) *eight {
 func (e *eight) begun() (all, most int) {
 	var at []time.Time
 	for _, w := range e.ways {
+		w.mu.Lock()
 		at = append(at, w.at...)
+		w.mu.Unlock()
 	}
 	slices.SortFunc(at, time.Time.Compare)
 	for i, from := range at {
@@ -282,9 +284,12 @@ func TestDecoysThatArriveAtOneAddress(t *testing.T) {
 	for _, before := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
 			e := newEight(100*time.Millisecond, 13, 13, 13)
-			var kept Kept
-			var k *Known
-			k = NewKnown(Kept{}, nil, func() { kept = k.Kept() })
+			var (
+				mu   sync.Mutex
+				kept Kept
+				k    *Known
+			)
+			k = NewKnown(Kept{}, nil, func() { mu.Lock(); defer mu.Unlock(); kept = k.Kept() })
 			ttl := func(k *Known, i int) (int, error) {
 				return k.ttl(t.Context(), e.ways[e.list[i]].dial, e.list[i], 0)
 			}
