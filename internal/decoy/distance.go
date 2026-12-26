@@ -122,11 +122,10 @@ func (r *rounds) round(ctx context.Context, ttls ...int) ([]fate, error) {
 }
 
 // distance counts the routers to the server, by the fewest that a connection to it
-// goes through: in steps first; and then, through each number from the last step
-// that was not enough to the first that was, those two once more, and those between
-// them twice. One that is
-// enough after all, what was sent through it before having been lost, has the step
-// below it looked at too. trip is as in rounds.
+// goes through: in steps first; and then twice through each number from the last step
+// that was not enough to the first that was, that one once more. One that is enough
+// after all, what was sent through it before having been lost, has the step below it
+// looked at too. trip is as in rounds.
 func (dial reach) distance(ctx context.Context, trip time.Duration) (int, error) {
 	r := rounds{dial: dial, trip: trip}
 	// fewest is through how few of ttls one was made, 0 if none was, and what became
@@ -156,12 +155,12 @@ func (dial reach) distance(ctx context.Context, trip time.Duration) (int, error)
 				from = s
 			}
 		}
-		// Those between the two are asked twice, as the two were: a decoy that goes too far
-		// by two arrives, and on a line that loses three packets in a hundred two next to
-		// each other are lost once in some 300 times.
+		// A decoy that goes too far by two arrives. On a line that loses three packets in a
+		// hundred two next to each other of those between are lost once in some 300 times,
+		// and so is the last step, twice: that and all between are asked twice here.
 		var ttls []int
 		for ttl := from; ttl <= upto; ttl++ {
-			if ttls = append(ttls, ttl); ttl > from && ttl < upto {
+			if ttls = append(ttls, ttl); ttl < upto {
 				ttls = append(ttls, ttl)
 			}
 		}
