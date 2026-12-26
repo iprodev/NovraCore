@@ -45,6 +45,11 @@ var (
 	lookFirst  = 10 * time.Second
 )
 
+// earlyFew: where a connection is stopped after fewer packets than that, short ones may not do
+// either, a few packets more or less being much of what is left for each. One is made again
+// over them only once the others came to nothing, those over DNS among them.
+const earlyFew = 30
+
 // wholeTimes: a connection that carried more than so many times what one was stopped after
 // is not going to be.
 const wholeTimes = 2
@@ -133,10 +138,10 @@ type shortWay struct {
 }
 
 // shortBeside makes one of the ways of the round, which came up and were stopped after few
-// packets, again, over short connections, by try, once they were looked for for lookFirst
-// and enough was seen (takeShort); and another, where that comes to nothing. The first that
-// connects ends the round, by won. It goes on until ctx is done, or one try more once the
-// others all came to nothing (last).
+// packets, again, over short connections, by try, once another was looked for for lookFirst
+// and enough was seen (takeShort); and another of them, where that comes to nothing. The
+// first that connects ends the round, by won. It goes on until ctx is done, or the others
+// all came to nothing (last), and then what is left of them had its turn.
 func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chains []config.Chain, before *stoppedWays, try chain.Try, won func()) *shortWay {
 	b := &shortWay{last: make(chan struct{}), ended: make(chan chain.Result, 1)}
 	began, more := time.Now(), make(chan struct{}, 1)
@@ -146,7 +151,7 @@ func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chai
 		default:
 		}
 	}
-	tried := map[int]bool{}
+	tried, last := map[int]bool{}, false
 	share := func(w silentWay) int {
 		lim := e.shortable(network, chains[w.index])
 		if lim == nil || tried[w.index] {
@@ -156,6 +161,9 @@ func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chai
 		if few := lim.Few(); few > 0 {
 			packets = min(packets, few)
 		}
+		if packets < earlyFew && !last {
+			return 0
+		}
 		return shortShare(w.ch, packets)
 	}
 	go func() {
@@ -163,7 +171,7 @@ func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chai
 		defer func() { b.ended <- out }()
 		first := time.NewTimer(knob(&lookFirst))
 		defer first.Stop()
-		for last := false; !last; {
+		for !last {
 			select {
 			case <-ctx.Done():
 				return

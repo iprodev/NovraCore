@@ -1019,6 +1019,11 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		}
 		d.primary = w
 	}
+	if w.short && !d.primary.short {
+		// Where there is one, the network was seen to stop each connection after few
+		// packets: the one the bytes go on would be too.
+		d.primary = w
+	}
 	d.relieve()
 	if d.lost != nil {
 		d.lost.Stop()
@@ -1498,6 +1503,10 @@ func (d *durable) best() *way {
 			if b.last {
 				b = w
 			}
+		case b.short != w.short:
+			if w.short {
+				b = w
+			}
 		case b.settled() != w.settled():
 			if w.settled() {
 				b = w
@@ -1516,7 +1525,8 @@ func (d *durable) best() *way {
 // it has answered for a while (settled), nor off DNS to one that stopped
 // again and again; and by how long that takes now, not how long it took
 // once; nor to one not heard of just now, which may have stopped since: it is
-// asked first (answersNow). Ways alike stay as they are. Under mu.
+// asked first (answersNow). Ways alike stay as they are, and so does one that is
+// made of short connections. Under mu.
 func (d *durable) reconsider(now time.Time) {
 	p := d.primary
 	if p == nil {
@@ -1539,7 +1549,7 @@ func (d *durable) reconsider(now time.Time) {
 		}
 		return
 	}
-	if p.base() == 0 {
+	if p.base() == 0 || p.short {
 		return
 	}
 	var to *way

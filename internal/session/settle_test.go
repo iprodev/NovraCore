@@ -261,3 +261,31 @@ func TestAnAnswerIsDueSinceTheFirstOfWhatWent(t *testing.T) {
 	w.lastPing = at(4.8)
 	due("it was asked since", time.Time{})
 }
+
+// A way that is made of short connections has the session's bytes as soon as it comes, and
+// before any of one connection, however soon that answers: the network was seen to stop those
+// after few packets. Not once it is passed over itself.
+func TestAWayOfShortConnectionsHasTheBytes(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	now := time.Now()
+	one := &way{name: "one", rtt: 140 * time.Millisecond, minRTT: 140 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
+	other := &way{name: "other", rtt: 100 * time.Millisecond, minRTT: 100 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
+	many := &way{name: "many", short: true, rtt: 600 * time.Millisecond, minRTT: 600 * time.Millisecond, heard: now, wake: make(chan struct{}, 1)}
+	d.ways, d.primary = []*way{one, other, many}, one
+	d.passOver(one)
+	if d.primary != many {
+		t.Fatalf("the bytes go on %q, not on the one of short connections", d.primary.name)
+	}
+	for range 5 {
+		now = now.Add(time.Second)
+		many.answers(d, now, 600*time.Millisecond)
+		other.answers(d, now, 100*time.Millisecond)
+	}
+	if d.primary != many {
+		t.Errorf("the bytes went on to %q, which answers sooner", d.primary.name)
+	}
+	d.passOver(many)
+	if d.primary != other {
+		t.Errorf("with that passed over the bytes go on %q", d.primary.name)
+	}
+}

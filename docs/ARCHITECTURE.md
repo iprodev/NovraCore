@@ -2952,10 +2952,14 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   name in pieces, as those take most of what the network lets one carry.
 - *In connecting.* Where one way after another comes up and is stopped so, of two kinds or
   forms, and one of them with no name of its own to be seen, a way that carries on is looked
-  for for ten seconds: then the session begins over short connections, and the others are
-  tried beside it. (With UDP closed, some of them come to nothing after a minute.) The next
-  time there such a way has its turn after the others that worked on that network lately and
-  one that was not tried on it, and before those that failed.
+  for for ten seconds; then the one of those stopped whose connections would carry the most
+  each is made again over short ones, beside the others, which go on: some of them come to
+  nothing after a minute only, with UDP closed. The first that connects has the session, and
+  the others are tried beside it. Not where so little would be left for each that it is not
+  worth it; and where fewer than 30 packets get through only once the others came to
+  nothing, those over DNS among them, as short ones may not do there either. The next time
+  such a way has its turn after the others that worked on that network lately and one that
+  was not tried on it, and before those that failed.
 - *How much each carries.* With P the fewest packets a connection was stopped after, and S
   those that making it took, two thirds of P less S, 650 bytes to a packet; half of P for
   XHTTP. The client says a connection's share, the stream's name and its own number as each
