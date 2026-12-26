@@ -195,6 +195,105 @@ func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
 	}
 }
 
+// While the session goes over short connections the others are begun beside it one after
+// another, a head start apart: two that hang do not keep one that carries on from it.
+func TestOnesThatHangKeepNoneFromTheSession(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was := lookFirst
+	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
+	setKnobs(func() { lookFirst = 2 * time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*lineWay{b.tls, b.ssh} {
+		w.most.Store(60 << 10)
+	}
+	b.x.off.Store(true)
+	b.p.ID = "another" // nothing is remembered of it
+	x := b.p.Chains[b.xAt]
+	for _, at := range []string{"127.0.0.2:0", "127.0.0.3:0"} { // before the one at 127.0.0.1
+		mute, err := net.Listen("tcp", at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mute.Close()
+		b.p.Chains = append(slices.Clone(b.p.Chains), through(t, x, mute.Addr().String()))
+	}
+	b.e.raceAfter = 300 * time.Millisecond
+	b.connect(t)
+	b.x.off.Store(false)
+	at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == b.e.Status().Chain })
+	if _, short := b.fewOf(at); !short {
+		t.Fatalf("connected over %s, and not over short connections", b.e.Status().Chain)
+	}
+	b.askBeside(15 * time.Second)
+	made, began := b.x.made.Load(), time.Now()
+	waitFor(t, 10*time.Second, "the session is on XHTTP", func() bool { return b.e.Status().Chain == b.xS && b.x.made.Load() > made })
+	t.Logf("on XHTTP after %v", time.Since(began).Round(100*time.Millisecond))
+}
+
+// One that failed beside the short connections is tried again now and then: once it comes up
+// it takes the session.
+func TestAWayThatComesUpLaterTakesTheSession(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was, rest := lookFirst, extraRest
+	t.Cleanup(func() { setKnobs(func() { lookFirst, extraRest = was, rest }) })
+	setKnobs(func() { lookFirst, extraRest = 2*time.Second, time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*lineWay{b.tls, b.ssh} {
+		w.most.Store(60 << 10)
+	}
+	b.p.ID = "another" // nothing is remembered of it
+	shut := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	b.p.Chains[b.xAt] = through(t, b.p.Chains[b.xAt], shut)
+	b.e.raceAfter = 300 * time.Millisecond
+	b.connect(t)
+	b.askBeside(20 * time.Second)
+	time.Sleep(4 * time.Second)
+	if at := b.e.Status().Chain; at == b.xS {
+		t.Fatalf("on %s, which nothing answers", at)
+	}
+	newLineWayAt(t, shut, b.x.target, 0)
+	began := time.Now()
+	waitFor(t, 12*time.Second, "the session is on XHTTP", func() bool { return b.e.Status().Chain == b.xS })
+	t.Logf("on XHTTP after %v", time.Since(began).Round(100*time.Millisecond))
+}
+
+// A kind whose connections were stopped too is looked at again now and then: once the
+// network stops those no more the session goes to it, though it does those of the kind in
+// use still.
+func TestAKindThatIsStoppedNoMoreTakesTheSession(t *testing.T) {
+	shortKnobs(t, 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+		w.most.Store(90 << 10)
+	}
+	b.again(t)
+	b.fetch(t, 100<<10)
+	waitFor(t, 20*time.Second, "SSH's are known to be stopped", func() bool { few, _ := b.fewOf(b.sshAt); return few > 0 })
+	if st := b.e.Status(); st.Chain != b.tlsStages {
+		t.Fatalf("on %s, not TLS", st.Chain)
+	}
+	b.ssh.most.Store(0)
+	b.askBeside(20 * time.Second)
+	began, sshStages := time.Now(), b.p.Chains[b.sshAt].Stages()
+	waitFor(t, 20*time.Second, "the session is on SSH", func() bool { return b.e.Status().Chain == sshStages })
+	t.Logf("on SSH after %v", time.Since(began).Round(100*time.Millisecond))
+	if few, _ := b.fewOf(b.tlsAt); few == 0 {
+		t.Error("that TLS's are stopped still is not known any more")
+	}
+}
+
 // Those that can go over short connections are tried after the others that worked on the
 // network lately, and one that was not tried there, and before the rest of those and the
 // ones that failed.

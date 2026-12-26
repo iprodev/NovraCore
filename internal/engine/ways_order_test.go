@@ -73,7 +73,7 @@ func TestTheReadyWayIsAnotherKind(t *testing.T) {
 	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
 	var extras []*extra
 	for _, want := range []int{3, 2, 1, 0} {
-		got := b.e.nextWay(at, config.WaysStandby, extras, nil, b.now)
+		got := b.e.nextWay(at, config.WaysStandby, extras, nil, nil, b.now)
 		if got != want {
 			t.Fatalf("with %d kept ready the next is %d, not %d", len(extras), got, want)
 		}
@@ -81,13 +81,13 @@ func TestTheReadyWayIsAnotherKind(t *testing.T) {
 			extras = append(extras, &extra{index: got})
 		}
 	}
-	if got := b.e.nextWay(at, config.WaysSplit, nil, nil, b.now); got != 0 {
+	if got := b.e.nextWay(at, config.WaysSplit, nil, nil, nil, b.now); got != 0 {
 		t.Errorf("split begins with the chosen chain, not %d", got)
 	}
 	// The chosen chain over DNS: the kinds that held here first, and it
 	// is never kept again beside itself.
 	at.index = 6
-	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, b.now); got != 0 {
+	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, nil, b.now); got != 0 {
 		t.Errorf("the chosen chain over DNS, the first kept is %d, not 0", got)
 	}
 }
@@ -112,14 +112,14 @@ func TestTheReadyWayIsAtAnotherAddress(t *testing.T) {
 	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
 	resting := map[int]time.Time{}
 	for _, want := range []int{3, 4, 2, 1, 0} {
-		if got := b.e.nextWay(at, config.WaysStandby, nil, resting, b.now); got != want {
+		if got := b.e.nextWay(at, config.WaysStandby, nil, nil, resting, b.now); got != want {
 			t.Fatalf("with %d that could not be made, the next is %d, not %d", len(resting), got, want)
 		}
 		resting[want] = b.now.Add(time.Minute)
 	}
 	// On the way through the CDN, the ready one is to the server itself.
 	at.index = 3
-	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, b.now); got != 0 {
+	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, nil, b.now); got != 0 {
 		t.Errorf("beside the way through the CDN: %d, not 0", got)
 	}
 }
@@ -249,8 +249,8 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	}
 	at := lookReply{index: 3, profile: config.Profile{Chains: b.chains}}
 	for _, i := range []int{
-		b.e.nextWay(at, config.WaysStandby, []*extra{{index: 1}, {index: 2}}, nil, b.now),
-		b.e.nextWay(lookReply{index: 1, profile: at.profile}, config.WaysStandby, []*extra{{index: 2}}, nil, b.now),
+		b.e.nextWay(at, config.WaysStandby, []*extra{{index: 1}, {index: 2}}, nil, nil, b.now),
+		b.e.nextWay(lookReply{index: 1, profile: at.profile}, config.WaysStandby, []*extra{{index: 2}}, nil, nil, b.now),
 	} {
 		if i == 0 {
 			t.Errorf("the kind that carried little lately is made beside the connection")

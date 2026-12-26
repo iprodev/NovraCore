@@ -22,9 +22,12 @@ import (
 // through: that carries almost as one that is not stopped does.
 //
 // Such ways stay behind the others, before those over DNS: a way that carries on is looked
-// for beside them, filled with more than twice as much as the network stops one after, and
-// takes the session as soon as there is one. And every wholeEvery one whole connection of
-// the chosen chain is tried: if it carries on, the network stops them no more.
+// for beside them, each filled with more than twice as much as the network stops one after,
+// and takes the session as soon as there is one. They are begun one after another, a head
+// start apart, as in connecting (keepWays); and one that came to nothing is tried again
+// later. And every wholeEvery one whole connection of the chosen chain is tried, and of each
+// other kind whose connections were stopped so: if one carries on, the network stops those
+// no more.
 
 // Where one way after another comes up in connecting and is stopped after few packets, a way
 // that carries on is looked for for lookFirst: then the session begins over short ones, and
@@ -254,31 +257,56 @@ func (st *steady) mended(network string, c config.Chain) {
 	ch.inRow, ch.last = 0, time.Time{}
 }
 
-// tryWhole tries one whole connection of chain c of chains on network, beside the session
-// that goes over short ones, each of which the network stops after few packets.
-func (e *Engine) tryWhole(s *session, network string, chains []config.Chain, c config.Chain, few int) {
+// tryWholes tries one whole connection beside the session that goes over short ones, on
+// network: of the chain in use, index of chains; and where that is stopped after few packets
+// still, one of each other kind that was found to be, one after another. It returns the
+// first that carries on, which may take the session from now on; -1, none does.
+func (e *Engine) tryWholes(s *session, network string, chains []config.Chain, index int) int {
 	if !s.wholeTried.CompareAndSwap(false, true) {
-		return // one is under way
+		return -1 // they are under way
 	}
 	defer s.wholeTried.Store(false)
-	lim := e.shortable(network, c)
+	var tried []*limits.Limits
+	for _, i := range append([]int{index}, e.orderFresh(chains, "", network, time.Now())...) {
+		c := chains[i]
+		lim := e.stoppedAfter(network, c)
+		few := lim.Few()
+		if few == 0 || c.Off || c.Peer() != chains[index].Peer() || slices.Contains(tried, lim) {
+			continue
+		}
+		tried = append(tried, lim)
+		switch {
+		case e.tryWhole(s, network, chains, c, few):
+			return i
+		case s.ctx.Err() != nil || e.netNow() != network:
+			return -1
+		}
+	}
+	return -1
+}
+
+// tryWhole tries one whole connection of chain c of chains on network, beside the session,
+// where one is known to be stopped after few packets. It reports whether it carries on.
+func (e *Engine) tryWhole(s *session, network string, chains []config.Chain, c config.Chain, few int) bool {
 	did := e.measureWhole(s.ctx, s, c, wholeSize(few))
 	if s.ctx.Err() != nil || e.netNow() != network {
-		return
+		return false
 	}
 	passed := limits.Carried{Packets: did.proof.count.Passed, Bytes: did.proof.came}.Many()
 	switch {
 	case did.proof.health == healthy, passed > wholeTimes*few:
-		lim.Opened(passed)
+		e.stoppedAfter(network, c).Opened(passed)
+		e.steady.mended(network, c)
 		e.noteLong(network, chains, c, transport.ProofMost)
 		e.noteCarried(network, chains, c, true, time.Now())
-		s.pokeWays()
+		return true
 	case errors.Is(did.err, errChoked):
 		e.log.Debug("a whole connection tried beside short ones was stopped: they are gone on with", append([]any{"chain", c.Stages()}, did.proof.attrs()...)...)
 		e.limitProved(network, c, did)
 	case did.err != nil:
 		e.log.Debug("a whole connection could not be tried beside short ones", "chain", c.Stages(), "err", did.err)
 	}
+	return false
 }
 
 // measureWhole is measureWay, the way filled with size.

@@ -134,6 +134,9 @@ func (e *Engine) keepWays(s *session) {
 		// (goshort.go), and wholeAt, when a whole one is tried beside them.
 		shortOf *chain.Chain
 		wholeAt time.Time
+		// carrying tells of a chain that was found to carry on, of a kind whose
+		// connections were stopped before.
+		carrying = make(chan int)
 	)
 	rest := func(i int, now time.Time) {
 		resting[i] = now.Add(min(knob(&extraRest)<<min(failed[i], 5), extraRestMax))
@@ -146,16 +149,20 @@ func (e *Engine) keepWays(s *session) {
 	}
 	// A way to be kept ready is made beside the loop, one at a time: where
 	// it gets no answer that takes a while, and the session may have to move
-	// meanwhile.
+	// meanwhile. One that carries on, for a session that goes over short
+	// connections, is looked for as in connecting: the next is begun beside those
+	// before once they had their head start, or one failed. making are those being
+	// made, and begun is when the last was.
 	type readied struct {
 		x   *extra
 		i   int
 		c   string
 		err error
 	}
-	ready, making := make(chan readied, 1), false
+	ready, making := make(chan readied, 1), map[int]bool{}
+	var begun time.Time
 	defer func() {
-		if making {
+		for range making {
 			if r := <-ready; r.x != nil {
 				r.x.ch.Close()
 			}
@@ -171,11 +178,15 @@ func (e *Engine) keepWays(s *session) {
 			return
 		case <-tick.C:
 		case <-s.waysPoke:
+		case i := <-carrying:
+			delete(resting, i)
+			delete(failed, i)
 		case r := <-ready:
-			making = false
+			delete(making, r.i)
 			if r.err != nil {
 				e.log.Info("another way could not carry the session; tried again later", "chain", r.c, "err", r.err)
 				rest(r.i, time.Now())
+				begun = time.Time{}
 				break
 			}
 			delete(failed, r.i)
@@ -216,12 +227,19 @@ func (e *Engine) keepWays(s *session) {
 			shortOf, wholeAt = chosen, now.Add(knob(&wholeEvery))
 		case !now.Before(wholeAt):
 			wholeAt = now.Add(knob(&wholeEvery))
-			s.work.Go(func() { e.tryWhole(s, network, at.profile.Chains, chosenChain, few) })
+			s.work.Go(func() {
+				if i := e.tryWholes(s, network, at.profile.Chains, at.index); i >= 0 {
+					select {
+					case carrying <- i:
+					case <-s.ctx.Done():
+					}
+				}
+			})
 		}
 		if peer == "" || !shares(chosen) {
 			want = 0
 		} else if short {
-			want = max(want, 1) // one that carries on is looked for
+			want = len(at.profile.Chains) // one that carries on is looked for
 		}
 		// The chosen chain's further connections, once its way held a
 		// while; at once for a chain that takes the place of one that had
@@ -473,11 +491,11 @@ func (e *Engine) keepWays(s *session) {
 		// no answer while its ways answer and none is kept.
 		// Off a way over DNS, the others are tried one at a time by the
 		// look for a faster way (best.go).
-		if !making {
-			need := s.needWay.Swap(false) && !slices.ContainsFunc(extras, func(x *extra) bool { return standing(x.ch) })
+		if len(making) == 0 || short && now.Sub(begun) >= e.raceAfter {
+			need := len(making) == 0 && s.needWay.Swap(false) && !slices.ContainsFunc(extras, func(x *extra) bool { return standing(x.ch) })
 			if (len(extras) < want && silence == 0 && !chosenChain.OverDNS() && (short || now.Sub(at.since) >= wait)) || need {
-				if i := e.nextWay(at, ways.Kind(), extras, resting, now); i >= 0 {
-					making = true
+				if i := e.nextWay(at, ways.Kind(), extras, making, resting, now); i >= 0 {
+					making[i], begun = true, now
 					go func() {
 						x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
 						ready <- readied{x, i, at.profile.Chains[i].Stages(), err}

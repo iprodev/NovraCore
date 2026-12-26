@@ -150,30 +150,32 @@ func (e *Engine) untestedFirst(network string, chains []config.Chain, ways []int
 }
 
 // nextWay is the chain to add beside the chosen one next, -1 for none, of
-// the profile's ways to the same server not over DNS, whose kind does not
-// rest and which were not lost young lately. Those of another family than
-// the chosen one's come first (familyOf): two ways over QUIC side by side
-// are stopped together, or lose their packets together, and a way kept
-// ready is to answer when the chosen one does not. Of them, those to another
-// address than the chosen one's before those to its own, through a CDN or to
-// another address of the server's; and of each, the kinds that held on the
-// network, then those that carried lately what they were filled with, then
-// those not tried at their address yet, and at last those not tried at an
-// address that rests. Then the same, of other kinds of the chosen one's
+// the profile's ways to the same server not over DNS that are not being made
+// already, whose kind does not rest and which were not lost young lately.
+// Those of another family than the chosen one's come first (familyOf): two
+// ways over QUIC side by side are stopped together, or lose their packets
+// together, and a way kept ready is to answer when the chosen one does not.
+// Of them, those to another address than the chosen one's before those to its
+// own, through a CDN or to another address of the server's; and of each, the
+// kinds that held on the network, then those that carried lately what they
+// were filled with, then those not tried at their address yet, and at last those
+// not tried at an address that rests. Then the same, of other kinds of the chosen one's
 // family; its own kind at another address; the chosen kind in another form,
 // and last the chosen chain itself again. A way of the chosen kind lost
 // young at its address is not taken, nor one of a kind that carried little
 // here lately, which comes after the ways over DNS (small.go), and one that
 // did before is taken last. Split, the chosen chain comes first, unless it
-// is over DNS.
-func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map[int]time.Time, now time.Time) int {
+// is over DNS. For a session that goes over short connections (goshort.go)
+// those that failed here are taken again too, after the others: one may have
+// come up since.
+func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, making map[int]bool, resting map[int]time.Time, now time.Time) int {
 	chains := at.profile.Chains
 	chosen := chains[at.index]
 	network := e.netNow()
 	_, short := e.overShort(network, chosen)
 	usable := func(i int) bool {
 		c := chains[i]
-		if c.Off || c.OverDNS() || c.Peer() != chosen.Peer() {
+		if c.Off || c.OverDNS() || c.Peer() != chosen.Peer() || making[i] {
 			return false
 		}
 		if t, ok := resting[i]; ok && now.Before(t) {
@@ -194,7 +196,7 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 	// chosen one's address: 0 of another, elsewhere, 1 of the same, there.
 	var held, passed, untried [2][2][]int
 	var behind [2][]int
-	var otherAddr, otherForm, little []int
+	var otherAddr, otherForm, little, failed []int
 	for _, i := range e.orderFresh(chains, "", network, now) {
 		if i == at.index || !usable(i) {
 			continue
@@ -222,6 +224,8 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 			otherAddr = append(otherAddr, i)
 		case st.kind == chosenKind && !st.youngHere:
 			otherForm = append(otherForm, i)
+		case short:
+			failed = append(failed, i)
 		}
 	}
 	var order []int
@@ -231,7 +235,7 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, resting map
 		}
 		order = append(order, behind[same]...)
 	}
-	order = slices.Concat(order, otherAddr, otherForm, little)
+	order = slices.Concat(order, otherAddr, otherForm, little, failed)
 	if mode == config.WaysSplit && !chosen.OverDNS() {
 		order = append([]int{at.index}, order...)
 	} else if !chosen.OverDNS() {
