@@ -440,7 +440,7 @@ func (k *Known) measure(ctx context.Context, dial reach, at string, trip time.Du
 		far, err := dial.distance(ctx, trip)
 		<-k.full
 		if err != nil {
-			return Road{}, cmp.Or(ctx.Err(), err)
+			return Road{}, err
 		}
 		return k.measured(at, far, lessFirst, false), nil
 	}

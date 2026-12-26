@@ -3,6 +3,7 @@
 package decoy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -66,8 +67,10 @@ type rounds struct {
 // the first alone: with one that is made late, or is lost, the server would be
 // taken to be farther than it is. It ends sooner only where nothing can change it:
 // the routers told of all that go through fewer than the first that was made. After
-// one that came to nothing the next is given twice as long.
-func (r *rounds) round(ctx context.Context, ttls ...int) []fate {
+// one that came to nothing the next is given twice as long. One that ctx ends says
+// nothing: what was not made may have been.
+func (r *rounds) round(ctx context.Context, ttls ...int) ([]fate, error) {
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	lasts := func() time.Duration { return min(max(roundLeast, 2*r.trip+roundOver)<<r.lost, roundMost) }
@@ -107,15 +110,15 @@ func (r *rounds) round(ctx context.Context, ttls ...int) []fate {
 				over.Reset(time.Until(began.Add(lasts())))
 			}
 			if first := slices.IndexFunc(out, func(f fate) bool { return f != told }); first >= 0 && out[first] == made {
-				return out
+				return out, nil
 			}
 		case <-over.C:
-			return out
-		case <-ctx.Done():
-			return out
+			return out, nil
+		case <-parent.Done():
+			return nil, parent.Err()
 		}
 	}
-	return out
+	return out, parent.Err()
 }
 
 // distance counts the routers to the server, by the fewest that a connection to it
@@ -125,9 +128,17 @@ func (r *rounds) round(ctx context.Context, ttls ...int) []fate {
 // below it looked at too. trip is as in rounds.
 func (dial reach) distance(ctx context.Context, trip time.Duration) (int, error) {
 	r := rounds{dial: dial, trip: trip}
-	fates := r.round(ctx, steps...)
-	upto := slices.Index(fates, made)
-	if upto < 0 {
+	// fewest is through how few of ttls one was made, 0 if none was, and what became
+	// of all of them.
+	fewest := func(ttls []int) (int, []fate, error) {
+		fates, err := r.round(ctx, ttls...)
+		if i := slices.Index(fates, made); i >= 0 {
+			return ttls[i], fates, err
+		}
+		return 0, fates, err
+	}
+	upto, fates, err := fewest(steps)
+	if upto == 0 && err == nil {
 		// It is farther, or all of them were lost, as together as they went.
 		var again []int
 		for i, f := range fates {
@@ -135,14 +146,9 @@ func (dial reach) distance(ctx context.Context, trip time.Duration) (int, error)
 				again = append(again, steps[i])
 			}
 		}
-		again = append(again, farthest)
-		if upto = slices.Index(r.round(ctx, again...), made); upto >= 0 {
-			upto = again[upto]
-		}
-	} else {
-		upto = steps[upto]
+		upto, _, err = fewest(append(again, farthest))
 	}
-	for upto > 0 && r.lost < roundsLost && ctx.Err() == nil {
+	for upto > 0 && err == nil && r.lost < roundsLost {
 		from := 1
 		for _, s := range steps {
 			if s < upto {
@@ -153,15 +159,16 @@ func (dial reach) distance(ctx context.Context, trip time.Duration) (int, error)
 		for ttl := from; ttl <= upto; ttl++ {
 			ttls = append(ttls, ttl)
 		}
-		switch i := slices.Index(r.round(ctx, ttls...), made); {
-		case i < 0: // once more
-		case i > 0 || from == 1:
-			return ttls[i], nil
+		var far int
+		switch far, _, err = fewest(ttls); {
+		case err != nil || far == 0: // once more, if there is time
+		case far > from || from == 1:
+			return far, nil
 		default:
 			upto = from
 		}
 	}
-	return 0, errTooFar
+	return 0, cmp.Or(err, errTooFar)
 }
 
 // asFar reports whether the server is as far away as another, that is far routers
@@ -170,6 +177,6 @@ func (dial reach) distance(ctx context.Context, trip time.Duration) (int, error)
 // the other server is, and is.
 func (dial reach) asFar(ctx context.Context, trip time.Duration, far, ttl int) bool {
 	r := rounds{dial: dial, trip: trip}
-	f := r.round(ctx, ttl, ttl, far+1)
-	return f[0] != made && f[1] != made && f[2] == made
+	f, err := r.round(ctx, ttl, ttl, far+1)
+	return err == nil && f[0] != made && f[1] != made && f[2] == made
 }

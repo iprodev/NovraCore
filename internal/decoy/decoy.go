@@ -179,7 +179,8 @@ func (c *Conn) listenLocked() {
 
 // standing is how a connection of TCP's stands, by what the system says of it.
 type standing struct {
-	trip time.Duration // a round trip, 0 if none was measured
+	stands bool          // neither end has closed it, and nothing cut it
+	trip   time.Duration // a round trip, 0 if none was measured
 	// out is how many segments went that were not acknowledged, and apart how many
 	// of these the far end said it has beyond what is missing. Both are known on every
 	// system; how many bytes were acknowledged is not, before Linux 4.1.

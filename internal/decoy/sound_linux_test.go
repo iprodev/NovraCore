@@ -49,7 +49,7 @@ func TestWhatComesBackBehindADecoy(t *testing.T) {
 		{"over a way longer than that", 700 * time.Millisecond, 500 * time.Millisecond, func(int) bool { return true }, 10 * time.Millisecond, 0},
 	} {
 		r := newRoad(t, 12, 5)
-		r.delay = tc.trip / 2
+		r.takes(tc.trip / 2)
 		var ln net.Listener
 		var err error
 		r.far.in(t, func() { ln, err = net.Listen("tcp4", farIP+":443") })
@@ -134,14 +134,53 @@ func TestWhatComesBackBehindADecoy(t *testing.T) {
 		t.Logf("%s: %v, %v after it all went", tc.name, err, took.Round(time.Millisecond))
 	}
 
+	// Cut by the filter for what it read in the decoy, it waits no longer to go on.
+	cut := newRoad(t, 12, 5)
+	cut.takes(200 * time.Millisecond)
+	var stops net.Listener
+	var err error
+	cut.far.in(t, func() { stops, err = net.Listen("tcp4", farIP+":443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stops.Close()
+	there := make(chan net.Conn, 1)
+	go func() {
+		if c, err := stops.Accept(); err == nil {
+			there <- c
+		}
+	}()
+	var broken net.Conn
+	cut.near.in(t, func() { broken, err = net.Dial("tcp4", farIP+":443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := <-there
+	cut.takes(0) // the filter is nearer
+	cut.watch(func(p packet) bool {
+		if p.up && len(p.payload) > 0 {
+			accepted.(*net.TCPConn).SetLinger(0)
+			accepted.Close()
+			return false
+		}
+		return true
+	}, nil)
+	d := decoy.Client(broken.(*net.TCPConn), func(most int) ([]byte, error) { return carrier.HelloFor("seen.example.test", most) }, 10)
+	since := time.Now()
+	if _, err := d.Write(real); !errors.Is(err, unix.ECONNRESET) && !errors.Is(err, unix.EPIPE) || time.Since(since) > 100*time.Millisecond {
+		t.Errorf("one that is cut goes on after %v: %v", time.Since(since), err)
+	}
+	if d.Close(); d.Arrived() {
+		t.Error("one that is cut is taken to have arrived")
+	}
+
 	// Closed while it waits to go on: nothing of the message goes any more, and it
 	// takes no longer; the server has the end of it.
 	r := newRoad(t, 12, 5)
-	r.delay = 200 * time.Millisecond
+	r.takes(200 * time.Millisecond)
 	var seen []at
 	ended := make(chan error, 1)
 	var ln net.Listener
-	var err error
 	r.far.in(t, func() { ln, err = net.Listen("tcp4", farIP+":443") })
 	if err != nil {
 		t.Fatal(err)

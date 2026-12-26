@@ -32,8 +32,8 @@ const (
 // system hold the beginning of real, as many bytes, in its place: what it
 // takes for lost, and sends again once the far end says that it has what comes
 // after and not this. That, the rest of real, goes a while later (aheadLeast), but
-// for one that is over by then. fake is shorter than real. The error is
-// errNothingSent where not a byte went.
+// for a connection that is over by then, closed here or cut by a filter for what it
+// read. fake is shorter than real. The error is errNothingSent where not a byte went.
 //
 // The bytes are not copied on their way to the network: pages of this
 // process's go into a pipe (vmsplice), and from there into the socket's queue
@@ -87,13 +87,24 @@ func send(c *net.TCPConn, real, fake []byte, ttl int, over <-chan struct{}) erro
 		}
 	})
 	if sent > 0 {
-		select {
-		case <-time.After(min(max(Trip(c), aheadLeast), aheadMost)):
-			copy(mem, real[:len(fake)])
-		case <-over:
-			c.SetLinger(0) // the system is to send no more of it
-			failed = errors.Join(failed, net.ErrClosed)
+		end := time.NewTimer(min(max(Trip(c), aheadLeast), aheadMost))
+		defer end.Stop()
+		look := time.NewTicker(5 * time.Millisecond)
+		defer look.Stop()
+		for waits := true; waits; {
+			select {
+			case <-end.C:
+				waits = false
+			case <-look.C:
+				s, ok := standingOf(c)
+				waits = !ok || s.stands
+			case <-over:
+				waits = false
+				c.SetLinger(0) // the system is to send no more of it
+				failed = errors.Join(failed, net.ErrClosed)
+			}
 		}
+		copy(mem, real[:len(fake)])
 	}
 	if cerr := raw.Control(func(fd uintptr) { failed = errors.Join(failed, setTTL(int(fd), v6, -1)) }); err == nil {
 		err = cerr
@@ -180,7 +191,7 @@ func standingOf(c *net.TCPConn) (s standing, ok bool) {
 	}
 	raw.Control(func(fd uintptr) {
 		if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
-			s, ok = standing{trip: time.Duration(info.Rtt) * time.Microsecond, out: int(info.Unacked), apart: int(info.Sacked)}, true
+			s, ok = standing{stands: info.State == unix.BPF_TCP_ESTABLISHED, trip: time.Duration(info.Rtt) * time.Microsecond, out: int(info.Unacked), apart: int(info.Sacked)}, true
 		}
 	})
 	return s, ok

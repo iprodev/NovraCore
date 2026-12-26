@@ -165,6 +165,13 @@ func (r *road) watch(seen func(packet) bool, came func(packet)) {
 	r.seen, r.came = seen, came
 }
 
+// takes has a packet take so long, one way.
+func (r *road) takes(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delay = d
+}
+
 func (r *road) carry(from, to *os.File, up bool) {
 	type item struct {
 		at time.Time
@@ -191,11 +198,11 @@ func (r *road) carry(from, to *os.File, up bool) {
 		}
 		p.up = up
 		r.mu.Lock()
-		seen, came := r.seen, r.came
+		seen, came, delay := r.seen, r.came, r.delay
 		r.mu.Unlock()
 		if !up {
 			if seen == nil || seen(p) {
-				q <- item{time.Now().Add(r.delay), b}
+				q <- item{time.Now().Add(delay), b}
 			}
 			continue
 		}
@@ -205,7 +212,7 @@ func (r *road) carry(from, to *os.File, up bool) {
 		if came != nil {
 			came(p)
 		}
-		q <- item{time.Now().Add(r.delay), b}
+		q <- item{time.Now().Add(delay), b}
 	}
 }
 

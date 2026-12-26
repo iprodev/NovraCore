@@ -161,3 +161,31 @@ func TestHowFarIsNotKnown(t *testing.T) {
 		}
 	})
 }
+
+// What was not waited for is not taken for what did not come: a measuring that is
+// called off, as where another address answered, says nothing, whenever that is.
+func TestAMeasuringCalledOff(t *testing.T) {
+	near, other := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("192.0.2.7")
+	for after := 10 * time.Millisecond; after < time.Second; after += 10 * time.Millisecond {
+		synctest.Test(t, func(t *testing.T) {
+			// Those that are just enough come last.
+			w := &way{far: 13, trip: 100 * time.Millisecond, late: func(ttl, _ int) time.Duration { return time.Duration(24-ttl) * 30 * time.Millisecond }}
+			k := NewKnown(Kept{}, nil, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), after)
+			defer cancel()
+			if ttl, err := k.ttl(ctx, w.dial, near, w.trip); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("called off after %v: %d, %v", after, ttl, err)
+			}
+			// Nor of one that is compared with it: that is nearer, and what shows it late.
+			k.kept.Roads[roadOf(near)] = Road{Far: 16, At: time.Now(), Less: lessFirst}
+			ctx, cancel = context.WithTimeout(t.Context(), min(after, 400*time.Millisecond))
+			defer cancel()
+			if ttl, err := k.ttl(ctx, w.dial, other, w.trip); err == nil {
+				t.Errorf("compared, and called off after %v: %d", after, ttl)
+			}
+			if len(k.kept.Roads) != 1 {
+				t.Errorf("called off after %v, it is kept: %v", after, k.kept.Roads)
+			}
+		})
+	}
+}
