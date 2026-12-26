@@ -16,4 +16,4 @@ for (net, way, client), ds in sorted(rows.items()):
         first = next(iter(d['stops']), None)
         waits = [w if w >= 0 else 60 for at, w in zip(d['sent'], d['waits']) if first is None or at > first + 3]
         longest.append(max(waits, default=0))
-    print(f"{net:8s}{way:10s}{client:13s}{len(ds):4d}  {span(share, '%.1f'):16s} {span(pages, '%.1f'):14s} {span([d['conns'] for d in ds]):10s} {span([d['stopped'] for d in ds]):12s} {span(longest, '%.1f')}   not whole {sum(d['not_whole'] for d in ds)}")
+    print(f"{net:8s}{way:10s}{client:13s}{len(ds):4d}  {span(share, '%.1f'):16s} {span(pages, '%.1f'):14s} {span([d['conns'] for d in ds]):10s} {span([d['stopped'] for d in ds]):12s} {span(longest, '%.1f')}   not whole {sum(d['not_whole'] for d in ds)}" + (f"  turned away {sum(d.get('turned', 0) for d in ds)}" if any(d.get('turned') for d in ds) or '+most' in way else ''))

@@ -88,6 +88,8 @@ type options struct {
 	cdns, cdnList, synRate, always  int
 	filled, swaps                   float64
 	beside                          int
+	most                            int
+	learn                           string
 }
 
 func main() {
@@ -169,6 +171,8 @@ func main() {
 	flag.Float64Var(&o.filled, "filled", 0, "the share of the line up that something else uses")
 	flag.IntVar(&o.beside, "beside", 0, "how many connections over TCP upload beside the client, as much as the line takes, from two seconds before it begins")
 	flag.Float64Var(&o.swaps, "swaps", 0, "how often, of 1, the filter sees two packets of one connection less than 10 ms apart the other way about")
+	flag.IntVar(&o.most, "most", 0, "how many connections a device may have over each way at once (device_connections); 0, any number")
+	flag.StringVar(&o.learn, "learn", "", "whether the client learns how much a connection carries: auto or off, as its user has it; as it is by itself, if not given")
 	flag.BoolVar(&o.rule.inOrder, "in-order", false, "the filter cuts a connection whose first packet with something in it is not the first")
 	flag.Parse()
 	moreCDNs(o.cdns)
@@ -193,6 +197,17 @@ func main() {
 			list = append(list, fmt.Sprintf("198.19.%d.3", i))
 		}
 		b, _ := json.Marshal(map[string]any{"cdn": map[string]any{"addresses": list}})
+		o.settings = string(b)
+	}
+	if o.learn != "" {
+		all := map[string]any{}
+		json.Unmarshal([]byte(o.settings), &all)
+		ways, _ := all["ways"].(map[string]any)
+		if ways == nil {
+			ways = map[string]any{}
+		}
+		ways["learn"], all["ways"] = o.learn, ways
+		b, _ := json.Marshal(all)
 		o.settings = string(b)
 	}
 	if o.rule.kind == "time" {
@@ -432,11 +447,11 @@ func run(o *options) error {
 	if o.kept != "" {
 		os.WriteFile(o.kept, b, 0o644)
 	}
+	sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
 	if o.keptServer != "" {
-		sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
 		os.WriteFile(o.keptServer, sb, 0o644)
 	}
-	report(o, u, l, b, connected, since, slept)
+	report(o, u, l, b, connected, since, slept, turnedAway(sb))
 	if len(o.resolvers) > 0 {
 		fmt.Printf("%-34s %s\n", "", o.port53.told(o.resolvers))
 	}
@@ -566,6 +581,11 @@ func startServer(o *options, sv *space) (string, error) {
 				}
 			}
 			ways = append(ways, in)
+		}
+	}
+	if o.most > 0 {
+		for _, w := range ways {
+			w.(map[string]any)["device_connections"] = o.most
 		}
 	}
 	if o.h3First != "" {
@@ -998,6 +1018,21 @@ func (u *user) afterSleep(before int, woke time.Time) string {
 	return "no answer within a minute after it woke"
 }
 
+// turnedAway is how many connections the server says it turned away, for their device had as
+// many as it may. It says so some time after the first of them (seatSays in the core; the
+// lab's servers are built with one that is short).
+func turnedAway(log []byte) (n int) {
+	for l := range strings.SplitSeq(string(log), "\n") {
+		if strings.Contains(l, "connections were turned away") {
+			if _, v, ok := strings.Cut(l, " connections="); ok {
+				k, _ := strconv.Atoi(strings.Fields(v)[0])
+				n += k
+			}
+		}
+	}
+	return n
+}
+
 // result is a run's numbers, times in seconds.
 type result struct {
 	Name      string    `json:"name"`
@@ -1013,6 +1048,7 @@ type result struct {
 	Stopped   int       `json:"stopped"`
 	Calls     int       `json:"calls"`
 	Slept     string    `json:"slept,omitempty"`
+	Turned    int       `json:"turned"` // away by the server
 	// Waits are how long each message waited for its answer, -1 for one that got
 	// none, and Sent when each went; Stops, when the filter stopped each connection
 	// it did: all from when the user was there.
@@ -1029,7 +1065,7 @@ func secondsOf(d []time.Duration) []float64 {
 	return out
 }
 
-func report(o *options, u *user, l *line, log []byte, connected time.Duration, since time.Time, slept string) {
+func report(o *options, u *user, l *line, log []byte, connected time.Duration, since time.Time, slept string, turned int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	ok := 0
@@ -1074,7 +1110,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 			}
 		}
 		b, _ := json.Marshal(result{Waits: waits, Sent: sent, Stops: o.rule.stops(since), Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(inOrder), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
-			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept})
+			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept, Turned: turned})
 		if f, err := os.OpenFile(o.results, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 			f.Write(append(b, '\n'))
 			f.Close()
@@ -1096,6 +1132,9 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 		}
 	}
 	fmt.Printf("%-34s filter: %s; log: %v\n", "", told, learned)
+	if o.most > 0 {
+		fmt.Printf("%-34s %d at the most: the server turned %d away\n", "", o.most, turned)
+	}
 	if o.beside > 0 {
 		fmt.Printf("%-34s beside, %d KB were uploaded, %.0f %% of the line\n", "", besideBytes.Load()/1000, 100*float64(besideBytes.Load())/(l.up.rate*(time.Since(l.began).Seconds())))
 	}
