@@ -40,8 +40,8 @@ ZONE=t.example
 # The destination. Its address is not one of those OpenWrt's resolver
 # refuses in answers (private, shared, documentation: rebind protection),
 # and its name is not under one it keeps to itself (.test, .local, .lan).
-# (Not in 198.18.0.0/15: what goes there is taken for a name another VPN made up.)
-ORIGIN=203.0.113.80
+# Nor is it in 198.18.0.0/15: what goes there is taken for a name another VPN made up.
+ORIGIN=192.88.99.80
 NAME=origin.novra.example
 pids=()
 
