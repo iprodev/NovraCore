@@ -588,6 +588,20 @@ func isCall(p []byte, plain bool) bool {
 	return plain || user && integrity
 }
 
+// stops are when it stopped connections, in seconds since then.
+func (r *rule) stops(since time.Time) []float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := []float64{}
+	for _, f := range r.all {
+		if !f.stoppedAt.IsZero() {
+			at = append(at, f.stoppedAt.Sub(since).Seconds())
+		}
+	}
+	slices.Sort(at)
+	return at
+}
+
 // told is what became of the connections, in short.
 func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 	r.mu.Lock()

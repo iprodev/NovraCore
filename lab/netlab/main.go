@@ -1013,6 +1013,12 @@ type result struct {
 	Stopped   int       `json:"stopped"`
 	Calls     int       `json:"calls"`
 	Slept     string    `json:"slept,omitempty"`
+	// Waits are how long each message waited for its answer, -1 for one that got
+	// none, and Sent when each went; Stops, when the filter stopped each connection
+	// it did: all from when the user was there.
+	Waits []float64 `json:"waits"`
+	Sent  []float64 `json:"sent"`
+	Stops []float64 `json:"stops"`
 }
 
 func secondsOf(d []time.Duration) []float64 {
@@ -1060,7 +1066,14 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
 	told, conns, stopped, calls := o.rule.told(since.Add(-time.Hour))
 	if o.results != "" {
-		b, _ := json.Marshal(result{Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(inOrder), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
+		waits, sent := make([]float64, len(u.sent)), make([]float64, len(u.sent))
+		for i, at := range u.sent {
+			waits[i], sent[i] = -1, at.Sub(since).Seconds()
+			if d, answered := u.took[i]; answered {
+				waits[i] = d.Seconds()
+			}
+		}
+		b, _ := json.Marshal(result{Waits: waits, Sent: sent, Stops: o.rule.stops(since), Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(inOrder), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
 			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept})
 		if f, err := os.OpenFile(o.results, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 			f.Write(append(b, '\n'))
