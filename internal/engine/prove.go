@@ -309,6 +309,12 @@ type round struct {
 	mute     map[string]bool
 	under    map[int]formTry
 	gone     []formTry
+	// few are the kinds and forms of those that came up and were stopped after few packets,
+	// and nameless, that one of them had no name of its own to be seen; looked, if set, is
+	// called as one more is noted (goshort.go).
+	few      map[string]bool
+	nameless bool
+	looked   func()
 }
 
 // formTry is a try of a way that begins in one of the forms: to what server, by
@@ -525,12 +531,16 @@ func (r *round) decoyWithin(by road, d time.Duration) bool {
 // the round is over.
 func (r *round) went(index int, ch *chain.Chain, p proof) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.over {
+		r.mu.Unlock()
 		go ch.Close()
 		return
 	}
 	r.silent = append(r.silent, silentWay{index, ch, p})
+	r.mu.Unlock()
+	if r.looked != nil {
+		r.looked()
+	}
 }
 
 // end ends the round, and returns how chain index connected, if it did, and

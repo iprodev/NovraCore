@@ -24,6 +24,7 @@ type chokingWay struct {
 	// within is how long each is carried; 0, as long as it is there.
 	within atomic.Int64
 	slow   atomic.Int64 // how long the server's first word on each takes more
+	mute   atomic.Int32 // nothing goes through each so-manieth from its start; 0, none
 	made   atomic.Int32
 
 	mu    sync.Mutex
@@ -58,12 +59,13 @@ func newChokingWay(t *testing.T, target string) *chokingWay {
 				c.Close()
 				continue
 			}
-			w.made.Add(1)
+			n, mute := w.made.Add(1), w.mute.Load()
 			w.mu.Lock()
 			w.times = append(w.times, time.Now())
 			conns = append(conns, c, s)
 			w.mu.Unlock()
 			var choked atomic.Bool
+			choked.Store(mute > 0 && n%mute == 0)
 			if d := w.within.Load(); d > 0 {
 				time.AfterFunc(time.Duration(d), func() { choked.Store(true) })
 			}

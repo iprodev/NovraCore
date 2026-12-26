@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -43,6 +44,17 @@ const (
 	// barrenMost: after so many in a row that were let go at once they are as ones that
 	// could not be made.
 	barrenMost = 6
+	// One that takes slowTimes as long to be made as they lately did, and slowLeast at the
+	// least, is waited for no longer before another is begun: it goes over a port, it may
+	// be, of one that the network stopped, and stops too. It is given up after giveUpTimes
+	// as long, and giveUpLeast at the least, or giveUpTight where there is room for few
+	// (tight); and there are dialsMost under way at the most.
+	slowTimes   = 3
+	slowLeast   = time.Second
+	giveUpTimes = 10
+	giveUpLeast = 4 * time.Second
+	giveUpTight = 2500 * time.Millisecond
+	dialsMost   = 2 * short.Most
 )
 
 // bundle is the client's end of the connections of one way.
@@ -55,8 +67,9 @@ type bundle struct {
 	pokes chan struct{}
 
 	mu      sync.Mutex
-	n       uint32 // the last one's number
-	making  int
+	n       uint32        // the last one's number
+	dials   []time.Time   // when those being made were begun, the first the longest ago
+	made    time.Time     // when the last was made
 	over    bool          // no more are made: what is left for each is not worth it
 	takes   time.Duration // how long making one takes
 	failed  int           // in a row
@@ -243,31 +256,50 @@ func (b *bundle) setupNow() int { b.mu.Lock(); defer b.mu.Unlock(); return b.set
 
 // keep makes connections as they are needed, until the stream is over.
 func (b *bundle) keep() {
+	slow := time.NewTimer(time.Hour)
+	defer slow.Stop()
 	for {
 		b.mu.Lock()
 		takes := b.takes
 		b.mu.Unlock()
 		want, ready, most := b.st.Need(takes)
 		room, changed := b.t.seats.Room(0) // of those being made it knows
+		now, soon := time.Now(), max(slowTimes*takes, slowLeast)
 		b.mu.Lock()
-		more := min(min(want-ready, most)-b.making, room)
+		making, look := 0, time.Hour
+		for _, began := range b.dials {
+			if left := soon - now.Sub(began); left > 0 {
+				making++
+				look = min(look, left)
+			}
+		}
+		more := min(min(want-ready, most)-making, room, dialsMost-len(b.dials))
 		if b.failed > 0 {
-			more = min(more, 1-b.making) // one at a time, until one is made again
+			more = min(more, 1-making) // one at a time, until one is made again
 		}
 		if b.over {
 			more = 0
 		}
-		b.making += max(more, 0)
-		b.mu.Unlock()
-		for range more {
-			go b.dial()
+		if more > 0 {
+			at := now
+			if n := b.failed; n > 0 {
+				at = now.Add(min(shortRetry<<min(n-1, 6), shortRetryMost))
+			}
+			for range more {
+				b.dials = append(b.dials, at)
+				go b.dial(at)
+			}
+			look = min(look, at.Add(soon).Sub(now))
 		}
+		b.mu.Unlock()
 		if room > 0 {
 			changed = nil // it is not for that that there are no more
 		}
+		slow.Reset(look)
 		select {
 		case <-b.pokes:
 		case <-changed:
+		case <-slow.C:
 		case <-b.st.Done():
 			b.meter.Cut()
 			return
@@ -275,9 +307,16 @@ func (b *bundle) keep() {
 	}
 }
 
-// dial makes one connection more, after a while where the last could not be made.
-func (b *bundle) dial() {
-	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+// dial makes one connection more, begun at at.
+func (b *bundle) dial(at time.Time) {
+	least := giveUpLeast
+	if tight(b.t.seats.Most()) {
+		least = giveUpTight
+	}
+	b.mu.Lock()
+	most := min(max(giveUpTimes*b.takes, least), handshakeTimeout)
+	b.mu.Unlock()
+	ctx, cancel := context.WithDeadline(context.Background(), at.Add(most))
 	defer cancel()
 	go func() {
 		select {
@@ -286,16 +325,10 @@ func (b *bundle) dial() {
 		case <-ctx.Done():
 		}
 	}()
-	b.mu.Lock()
-	if n := b.failed; n > 0 {
-		b.mu.Unlock()
-		select {
-		case <-time.After(min(shortRetry<<min(n-1, 6), shortRetryMost)):
-		case <-ctx.Done():
-		}
-		b.mu.Lock()
+	select {
+	case <-time.After(time.Until(at)):
+	case <-ctx.Done():
 	}
-	b.mu.Unlock()
 	began := time.Now()
 	l, err := b.t.connectOne(ctx, toReplace)
 	if err == nil && !l.shorts {
@@ -303,10 +336,15 @@ func (b *bundle) dial() {
 		err = errors.New("the server takes no short connections any more")
 	}
 	b.mu.Lock()
-	b.making--
+	if i := slices.Index(b.dials, at); i >= 0 {
+		b.dials = slices.Delete(b.dials, i, i+1)
+	}
 	if err != nil {
-		b.failed++
+		if b.made.Before(began) { // or it was that one alone
+			b.failed++
+		}
 	} else {
+		b.made = time.Now()
 		if b.barren < barrenMost {
 			b.failed = 0
 		}
@@ -320,8 +358,8 @@ func (b *bundle) dial() {
 	b.mu.Unlock()
 	if err == nil {
 		b.add(l)
-	} else if ctx.Err() == nil {
-		b.t.log.Debug("a short connection could not be made", "err", err, "in a row", failed)
+	} else if !errors.Is(ctx.Err(), context.Canceled) {
+		b.t.log.Debug("a short connection could not be made", "err", err, "took", roundTime(time.Since(began)), "in a row", failed)
 	}
 	b.poke()
 }

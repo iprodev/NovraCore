@@ -132,22 +132,37 @@ func alike(a, b config.Chain) bool {
 
 // shortLast puts, of tries, those a way like which was stopped soon after it was
 // taken on network after the others, the order otherwise kept: they would only
-// be found to stop again.
+// be found to stop again. Those that can go over short connections there are before the
+// others of which more than aheadOfShort are, or that failed there lately (goshort.go).
 func (e *Engine) shortLast(network string, chains []config.Chain, tries []int, now time.Time) []int {
 	short := e.shorts(network, chains, now)
 	if len(short) == 0 {
 		return tries
 	}
-	var first, last, never []int
+	// The others, in their order; of those, the ones that did not fail there lately and the
+	// ones that did.
+	var others, well, failed []int
+	var shorts, last, never []int
 	for _, i := range tries {
-		switch {
-		case !short[i]:
-			first = append(first, i)
-		case e.stoppedAfter(network, chains[i]).Few() > 0 && e.shortable(network, chains[i]) == nil:
-			never = append(never, i) // nor can it go over short connections (goshort.go)
-		default:
+		switch few := e.stoppedAfter(network, chains[i]).Few() > 0; {
+		case few && e.shortable(network, chains[i]) != nil:
+			shorts = append(shorts, i)
+		case few:
+			never = append(never, i) // nor can it go over short connections
+		case short[i]:
 			last = append(last, i)
+		default:
+			others = append(others, i)
+			if e.tally(network, chains[i], now).score(0.5) < 0.5 {
+				failed = append(failed, i)
+			} else {
+				well = append(well, i)
+			}
 		}
 	}
-	return slices.Concat(first, last, never)
+	if len(shorts) > 0 {
+		ahead := min(aheadOfShort, len(well))
+		others = slices.Concat(well[:ahead], shorts, well[ahead:], failed)
+	}
+	return slices.Concat(others, last, never)
 }

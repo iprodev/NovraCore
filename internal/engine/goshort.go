@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,8 +26,21 @@ import (
 // takes the session as soon as there is one. And every wholeEvery one whole connection of
 // the chosen chain is tried: if it carries on, the network stops them no more.
 
-// wholeEvery is how often a whole connection is tried beside short ones.
-var wholeEvery = 10 * time.Minute
+// Where one way after another comes up in connecting and is stopped after few packets, a way
+// that carries on is looked for for lookFirst: then the session begins over short ones, and
+// the others are tried beside it. Some of them would come to nothing after a minute.
+//
+// And the next time there such a way is tried before those that failed there lately, and
+// after aheadOfShort of the others at the most.
+
+// wholeEvery is how often a whole connection is tried beside short ones, and lookFirst as
+// above.
+var (
+	wholeEvery = 10 * time.Minute
+	lookFirst  = 10 * time.Second
+)
+
+const aheadOfShort = 3
 
 // wholeTimes: a connection that carried more than so many times what one was stopped after
 // is not going to be.
@@ -62,6 +76,35 @@ func (e *Engine) stoppedAfter(network string, c config.Chain) *limits.Limits {
 // in use, and after how many packets the network stops one.
 func (e *Engine) overShort(network string, c config.Chain) (few int, on bool) {
 	return e.shortable(network, c).Short()
+}
+
+// stoppedSoon notes that a way of c came up in the round and was stopped, having done p, if
+// that was after few packets.
+func (r *round) stoppedSoon(c config.Chain, p proof) {
+	kind, over3 := limitKind(c)
+	if kind == "" || over3 || (limits.Carried{Packets: p.count.Passed, Bytes: p.came}).Many() >= limits.Few {
+		return
+	}
+	shows := false
+	if roadOf(c) != none {
+		kind, shows = kind+" "+formOf(c), showsItself(c)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.few == nil {
+		r.few = map[string]bool{}
+	}
+	r.few[kind], r.nameless = true, r.nameless || !shows
+}
+
+// goesShort reports whether enough was seen in the round for the session to go over short
+// connections: ways of two kinds, or begun in two forms, came up and were stopped after few
+// packets, one of them with no name of its own to be seen, so that it is not for that; and
+// one of those that may go over such, as may says, is open yet.
+func (r *round) goesShort(may func(silentWay) bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.few) > 1 && r.nameless && slices.ContainsFunc(r.silent, may)
 }
 
 // takesShorts reports whether ch's server takes short connections.

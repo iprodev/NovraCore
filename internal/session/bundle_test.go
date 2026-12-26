@@ -88,3 +88,38 @@ func TestASessionOverShortConnections(t *testing.T) {
 		})
 	}
 }
+
+// One in five of the connections hangs as it is made, as over a port of one that the network
+// stopped: the others do not wait for those, nor does what is asked.
+func TestTheOthersDoNotWaitForOneThatHangs(t *testing.T) {
+	t.Parallel()
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	w.after.Store(70 << 10)
+	lim := limits.New(fewLearned(131, true), nil, nil)
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	w.mute.Store(5)
+	var longest time.Duration
+	asked := 0
+	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		longest = max(longest, askEcho(t, stream, 40<<10))
+		asked++
+	}
+	tn.mu.Lock()
+	own := tn.lane0().own
+	tn.mu.Unlock()
+	st := own.bundle.stats()
+	t.Logf("%d asked, the slowest answered after %v; %d connections, %+v", asked, longest.Round(time.Millisecond), w.made.Load(), st)
+	if longest > 1500*time.Millisecond {
+		t.Errorf("an answer took %v", longest)
+	}
+	if st.Stopped > 0 {
+		t.Errorf("%d are taken for stopped by the network", st.Stopped)
+	}
+}

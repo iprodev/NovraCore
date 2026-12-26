@@ -4,10 +4,16 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // fewOf is after how few packets a connection of c's kind is known to be stopped, and
@@ -142,6 +148,84 @@ func TestShortConnectionsFromTheStart(t *testing.T) {
 			t.Errorf("connected again after %v", took.Round(10*time.Millisecond))
 		}
 	}
+}
+
+// Each way that comes up is stopped after its first 60 KB, and one more hangs, which comes to
+// nothing after a minute: that is not waited for. Another is looked for for a while, and
+// then the session begins over short connections. The next time what hung is tried before
+// them again, being known for nothing else, but they do not wait for it long.
+func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was := lookFirst
+	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
+	setKnobs(func() { lookFirst = 2 * time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+		w.most.Store(60 << 10)
+	}
+	mute, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mute.Close()
+	b.p.ID = "another" // nothing is remembered of it
+	b.p.Chains = append(slices.Clone(b.p.Chains), through(t, b.p.Chains[b.tlsAt], mute.Addr().String()))
+	b.e.raceAfter = 300 * time.Millisecond
+	for n, most := range []time.Duration{10 * time.Second, 3 * time.Second} {
+		began := time.Now()
+		b.connect(t)
+		took := time.Since(began).Round(10 * time.Millisecond)
+		at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == b.e.Status().Chain })
+		_, short := b.fewOf(at)
+		t.Logf("connected over %s after %v, over short connections: %v", b.e.Status().Chain, took, short)
+		if took > most || !short {
+			t.Errorf("time %d: connected after %v, over short connections: %v", n+1, took, short)
+		}
+		if longest, answered, asked := b.slowest(3 * time.Second); answered < asked || longest > 700*time.Millisecond {
+			t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
+		}
+		if err := b.e.Disconnect(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Those that can go over short connections are tried after three of the others at the most,
+// and before those that failed on the network lately.
+func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
+	now := time.Now()
+	ssh := steadyChain(t, "ssh", "192.0.2.1:22", nil)
+	chains := []config.Chain{ssh}
+	for i := range 6 {
+		chains = append(chains, steadyChain(t, "quic", fmt.Sprintf("192.0.2.1:%d", 443+i), nil))
+	}
+	e := New(Config{Logger: slog.New(slog.DiscardHandler)})
+	tries := []int{0, 1, 2, 3, 4, 5, 6}
+	is := func(want ...int) {
+		t.Helper()
+		if got := e.shortLast("net", chains, tries, now); !slices.Equal(got, want) {
+			t.Errorf("in the order %v, not %v", got, want)
+		}
+	}
+	is(0, 1, 2, 3, 4, 5, 6)
+	e.note("net", chains[2], failedOnce, now)
+	is(0, 1, 2, 3, 4, 5, 6)
+	e.limitStopped("net", ssh, transport.WayNews{Made: now.Add(-2 * time.Second), Lived: time.Second, Received: 30 << 10, Count: wire.Count{Passed: 50}})
+	if few := e.stoppedAfter("net", ssh).Few(); few != 50 {
+		t.Fatalf("known to be stopped after %d packets, not 50", few)
+	}
+	is(1, 3, 4, 0, 5, 6, 2)
+	for _, c := range chains[1:] {
+		e.note("net", c, failedOnce, now)
+	}
+	is(0, 1, 2, 3, 4, 5, 6)
+	e.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
+	is(0, 1, 2, 3, 4, 5, 6)
 }
 
 // With what is learned turned off nothing goes over short connections; nor does a way that
