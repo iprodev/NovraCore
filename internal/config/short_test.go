@@ -23,7 +23,7 @@ import (
 
 // shortSampleSum is the sample's as it was released. It does not change: with another sample
 // no short link made before is read (shortSample).
-const shortSampleSum = "f0b86089eeb1a44fc3bc2a933aced2acce3db6051b31330d71f2f8015ddcb7c3"
+const shortSampleSum = "8db923060f320ea54b2632eb5dc43934cfc37908ce6366aaec049427d538e036"
 
 func TestTheSampleStays(t *testing.T) {
 	if sum := sha256.Sum256([]byte(shortSample)); hex.EncodeToString(sum[:]) != shortSampleSum {

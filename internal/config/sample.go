@@ -16,7 +16,7 @@ const shortSample = "" +
 	"{\"/carrier\":{\"bans\":{\"\":\"\"},\"ca\":\"\",\"cover\":{\"every_ms\":,\"names\":[\"\"]},\"fanout\":2,\"itself\":{\"addr\":\"\x06\x02:53\",\"fails\":,\"names\":[\"\"],\"over\":\"udp\",\"until\":},\"pins\":[\"\x01\x20\"],\"rate_limit\":,\"resolvers\":[\"https://\x05/dns-query\",\"tls://\"],\"timeout_ms\":,\"twins\":\"always\",\"off\",\"type\":\"dns\"}," +
 	"\"/wire\":{\"profile\":\"\",\"record\":\"aaaa\",\"type\":\"dns\",\"zone\":\"\"}," +
 	"\"banner\":\"SSH-2.0-\",\"hop_every\":,\"mode\":\"packet-up\",\"stream-up\",\"only\":true,\"protocol\":\"\"," +
-	"\"fingerprint\":\"firefox\",\"safari\",\"edge\",\"ios\",\"android\",\"randomized\"," +
+	"\"fingerprint\":\"firefox\",\"safari\",\"go\"," +
 	"\"hello\":{\"as\":\"decoy\",\"names\":[\"www.\",\".com\"],\"clean\":[\"\x05\"],\"ttl\":,\"split\":2,\"record\":5,\"forms\":[\"whole\",\"pieces\",\"sni\",\"ech\"],\"by\":{\"IR\":{\"\n" +
 	"[\"-\",\"\x06\x02 (\n" +
 	// WARP.
