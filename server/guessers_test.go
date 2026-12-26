@@ -569,6 +569,9 @@ func TestWhoIsSpared(t *testing.T) {
 	if n := len(g.by); n != 3 {
 		t.Errorf("%d addresses kept", n)
 	}
+	if a, b := placeName(netip.MustParseAddr("::ffff:203.0.113.9")), placeName(netip.MustParseAddr("2001:db8:8::1")); a != "203.0.113.9" || b != "2001:db8:8::1/64" {
+		t.Errorf("in the log: %s, %s", a, b)
+	}
 	// Old ones are forgotten.
 	clock = clock.Add(2 * time.Hour)
 	g.tidy()

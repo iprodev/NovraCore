@@ -54,24 +54,23 @@ func placeOf(a netip.Addr) netip.Prefix {
 	if !a.IsValid() {
 		return netip.Prefix{}
 	}
-	a = seenAs(a.Unmap().WithZone(""))
-	if a.Is4() {
+	if a = seenAs(a.Unmap().WithZone("")); a.Is4() {
 		return netip.PrefixFrom(a, 32)
 	}
 	p, _ := a.Prefix(64)
 	return p
 }
 
+// placeName is how the log writes it: the address itself, and that its /64 is meant.
+func placeName(a netip.Addr) string {
+	if a = seenAs(a.Unmap().WithZone("")); a.Is4() {
+		return a.String()
+	}
+	return a.String() + "/64"
+}
+
 // seenAs is another address for tests, whose connections come from the loopback.
 var seenAs = func(a netip.Addr) netip.Addr { return a }
-
-// placeName is how the log writes a place: an address alone where it is one.
-func placeName(p netip.Prefix) string {
-	if p.IsSingleIP() {
-		return p.Addr().String()
-	}
-	return p.String()
-}
 
 // clientPlaces are the addresses that clients were connected from in the last day, by any way.
 type clientPlaces struct {
@@ -203,7 +202,8 @@ func (g *guessers) spares(at netip.Prefix) bool {
 
 // turnsAway reports whether a connection from an address is to be closed as it comes.
 func (g *guessers) turnsAway(from net.Addr) bool {
-	at, now := g.placeOf(from), g.now()
+	ap, _ := addrPortOf(from)
+	at, now := placeOf(ap.Addr()), g.now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	w := g.by[at]
@@ -222,15 +222,11 @@ func (g *guessers) turnsAway(from net.Addr) bool {
 	return true
 }
 
-func (g *guessers) placeOf(from net.Addr) netip.Prefix {
-	ap, _ := addrPortOf(from)
-	return placeOf(ap.Addr())
-}
-
 // guessed notes a wrong name, password or key from an address, and closes the way to it if that
 // was one too many.
 func (g *guessers) guessed(from net.Addr) {
-	at := g.placeOf(from)
+	ap, _ := addrPortOf(from)
+	at := placeOf(ap.Addr())
 	spared := g.spares(at)
 	now := g.now()
 	g.mu.Lock()
@@ -265,7 +261,7 @@ func (g *guessers) guessed(from net.Addr) {
 	}
 	wrong := len(w.wrong)
 	w.wrong, w.until = nil, now.Add(g.long)
-	g.log.Debug("closed to an address that guesses", "from", placeName(at), "wrong", wrong, "until", w.until.UTC().Format(time.RFC3339))
+	g.log.Debug("closed to an address that guesses", "from", placeName(ap.Addr()), "wrong", wrong, "until", w.until.UTC().Format(time.RFC3339))
 }
 
 // drop forgets an address. Under mu.
