@@ -1021,7 +1021,13 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	}
 	if w.short && !d.primary.short {
 		// Where there is one, the network was seen to stop each connection after few
-		// packets: the one the bytes go on would be too.
+		// packets: the one the bytes go on would be too, and what is under way on the
+		// others may never come. It goes on this one, now.
+		for _, o := range d.ways {
+			if !o.short && !o.last {
+				d.addResend(o.spans())
+			}
+		}
 		d.primary = w
 	}
 	d.relieve()
@@ -1504,8 +1510,14 @@ func (d *durable) best() *way {
 				b = w
 			}
 		case b.short != w.short:
+			// The one of short connections, but where the other was heard of since: it
+			// may be over, and the word of that lost.
+			many, one := b, w
 			if w.short {
-				b = w
+				many, one = w, b
+			}
+			if b = many; one.heard.Sub(many.heard) >= time.Second {
+				b = one
 			}
 		case b.settled() != w.settled():
 			if w.settled() {

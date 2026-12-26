@@ -288,4 +288,14 @@ func TestAWayOfShortConnectionsHasTheBytes(t *testing.T) {
 	if d.primary != other {
 		t.Errorf("with that passed over the bytes go on %q", d.primary.name)
 	}
+
+	// Nor where another was heard of since: that it was let go may not have been heard.
+	left := &way{name: "left", short: true, rtt: 200 * time.Millisecond, minRTT: 200 * time.Millisecond, heard: now.Add(-2 * time.Second), wake: make(chan struct{}, 1)}
+	taken := &way{name: "taken", heard: now, wake: make(chan struct{}, 1)}
+	gone := &way{name: "gone", heard: now, wake: make(chan struct{}, 1)}
+	d.ways, d.primary = []*way{left, gone, taken}, gone
+	d.passOver(gone)
+	if d.primary != taken {
+		t.Errorf("the bytes go on %q, which nothing was heard of for two seconds", d.primary.name)
+	}
 }

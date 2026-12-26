@@ -1098,15 +1098,24 @@ func (s *Stream) due(now time.Time) (next time.Duration) {
 		}
 		next = min(next, ackAfter) // it may have been that there was none
 	}
-	if s.closing && !s.saidClose && (s.acked == s.written || len(s.conns) == 0) {
-		s.saidClose = true
-		if c := s.forWords(now); c != nil {
-			c.sayClose = true
-			c.kick()
-		}
-		time.AfterFunc(goodbye, func() { s.end(ErrClosed) })
+	if s.closing && (s.acked == s.written || len(s.conns) == 0) {
+		s.sayClose()
 	}
 	return next
+}
+
+// sayClose has the far end told that the stream ends, on each connection there is, as the
+// network may have stopped any; and ends it goodbye later. Under mu.
+func (s *Stream) sayClose() {
+	if s.saidClose {
+		return
+	}
+	s.saidClose = true
+	for _, c := range s.conns {
+		c.sayClose = true
+		c.kick()
+	}
+	time.AfterFunc(goodbye, func() { s.end(ErrClosed) })
 }
 
 func later(a, b time.Time) time.Time {
@@ -1227,7 +1236,11 @@ func (s *Stream) Close() error {
 	s.closing = true
 	s.cond.Broadcast()
 	s.mu.Unlock()
-	time.AfterFunc(closeWithin, func() { s.end(ErrClosed) })
+	time.AfterFunc(closeWithin, func() {
+		s.mu.Lock()
+		s.sayClose()
+		s.mu.Unlock()
+	})
 	s.look()
 	return nil
 }

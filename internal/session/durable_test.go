@@ -704,6 +704,42 @@ func instead(t *testing.T, a, b *durable) (g *gate, atA, atB *way) {
 	return g, atA, atB
 }
 
+// A way of short connections comes where the network stops each after few packets: what is
+// under way on the others then goes on it at once, though none of them was found silent yet.
+func TestAWayOfShortConnectionsTakesWhatIsUnderWay(t *testing.T) {
+	a, b := newDurable(clientDurable, nil), newDurable(serverDurable, nil)
+	defer a.Close()
+	defer b.Close()
+	first := join(t, a, b)
+	both(t, a, b, 64<<10, nil)
+	first.silent.Store(true)
+	said := []byte("said on a connection that was stopped")
+	for _, d := range []*durable{a, b} {
+		if _, err := d.Write(said); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	g := newGate()
+	ra, rb := a.hasReceived(), b.hasReceived()
+	if _, err := a.attachWay(g.a, rb, wayOptions{short: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.attachWay(g.b, ra, wayOptions{short: true}); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	for _, d := range []*durable{a, b} {
+		p := make([]byte, len(said))
+		if _, err := io.ReadFull(d, p); err != nil || !bytes.Equal(p, said) {
+			t.Fatalf("read %q, %v", p, err)
+		}
+	}
+	if took := time.Since(began); took > 300*time.Millisecond {
+		t.Errorf("what was under way came after %v", took)
+	}
+}
+
 // What an end puts on a way that was passed over, there being no other then,
 // goes again on the next, at once: not when the first is given up, which at the
 // server is over a minute later. The way that took the first's place is let go
