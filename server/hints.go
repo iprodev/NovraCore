@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/session"
 )
@@ -102,6 +103,9 @@ func hintsOf(reports []Report, recent time.Time) map[string][]relay.WayDid {
 			}
 			n.reports++
 			for _, t := range r.Tries {
+				if t.Way == InboundDNS && t.Form == config.FormDirect {
+					continue // no way of its own (Inbound.Direct)
+				}
 				id := fmt.Sprintf("%s|%s|%d", t.Way, t.Form, t.Port)
 				w := n.ways[id]
 				if w == nil {

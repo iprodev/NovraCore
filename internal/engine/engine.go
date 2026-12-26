@@ -603,6 +603,10 @@ type session struct {
 	bestPoke chan struct{}
 	// tell has the server told of what was tried (told.go): true at once.
 	tell chan bool
+	// itselfTold is, by network and chain, whether the server was told that
+	// it answers DNS queries itself there, or that it does not (itself.go);
+	// e.mu guards it.
+	itselfTold map[string]bool
 	// trial lets one connection be made on trial at a time, beside ways
 	// that went silent: by the stages, and by the engine (ways.go).
 	trial *transport.Gate

@@ -178,6 +178,9 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 	if c, ok := pc.(transport.Classifier); ok {
 		c.ClassifyWith(kcpClass)
 	}
+	if a, ok := pc.(transport.Acknowledged); ok {
+		a.AcksWith(kcpAcks)
+	}
 	ln, err := kcp.ServeConn(nil, 0, 0, pc)
 	if err != nil {
 		return err
@@ -235,6 +238,15 @@ func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handl
 		}
 		return
 	}
+	if cfg.Pace != nil {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		mtu := cfg.MTU
+		if cfg.MTUFor != nil {
+			mtu = cfg.MTUFor(conn.RemoteAddr())
+		}
+		go follow(ctx, conn, kcpSendWindow(min(mtu, kcpMaxMTU)), func() (int, int, bool) { return cfg.Pace(conn.RemoteAddr()) })
+	}
 	Run(ctx, secured, cfg, handle)
 }
 
@@ -271,7 +283,8 @@ const (
 // number when it carries one segment of data and nothing else, which KCP
 // sends again while a copy of it may still wait; of acknowledgements alone
 // when that is all it carries. A packet KCP did not write, or one of other
-// segments, is neither.
+// segments, is neither. One of several segments, or of some with
+// acknowledgements, is known by the last of them.
 func kcpClass(p []byte) transport.PacketClass {
 	var c transport.PacketClass
 	pushes, acks, others := 0, 0, 0
@@ -296,8 +309,28 @@ func kcpClass(p []byte) transport.PacketClass {
 	}
 	c.Keyed = pushes == 1 && acks == 0 && others == 0
 	c.AckOnly = acks > 0 && pushes == 0 && others == 0
-	if !c.Keyed {
+	c.Segments = pushes > 0 && others == 0
+	if !c.Segments {
 		c.Key = 0
 	}
 	return c
+}
+
+// kcpAcks reports whether p, a packet of KCP's from the far end, says that the segment key
+// (kcpClass) arrived: by itself, or as one of all those before another.
+func kcpAcks(p []byte, key uint64) bool {
+	conv, sn := uint32(key>>32), uint32(key)
+	for len(p) >= kcpOverhead {
+		n := binary.LittleEndian.Uint32(p[20:24])
+		if uint64(n) > uint64(len(p)-kcpOverhead) {
+			return false
+		}
+		if binary.LittleEndian.Uint32(p[0:4]) == conv {
+			if int32(binary.LittleEndian.Uint32(p[16:20])-sn) > 0 || p[4] == kcpAck && binary.LittleEndian.Uint32(p[12:16]) == sn {
+				return true
+			}
+		}
+		p = p[kcpOverhead+int(n):]
+	}
+	return false
 }

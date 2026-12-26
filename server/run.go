@@ -101,6 +101,8 @@ type Server struct {
 	cover *cover
 	// ech is what is known of the ECH of the names ways ask CDNs for.
 	ech *echBook
+	// machine is the machine's own public address, for links that say it.
+	machine machineAddress
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what

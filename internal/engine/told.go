@@ -305,10 +305,13 @@ func (e *Engine) keepTry(s *session, network string, c config.Chain, a attempt) 
 	if s.settings.NoReport {
 		return
 	}
-	try, ok := tryOf(c, a)
-	if !ok {
-		return
+	if try, ok := tryOf(c, a); ok {
+		e.keepTold(c, network, try)
 	}
+}
+
+// keepTold keeps try, of chain c on network, until c's server is told of it.
+func (e *Engine) keepTold(c config.Chain, network string, try relay.Try) {
 	u := &e.untold
 	u.mu.Lock()
 	defer u.mu.Unlock()

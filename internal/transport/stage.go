@@ -123,6 +123,16 @@ type Prober interface {
 	SetProber(probe func(rec uint16) ([]byte, error))
 }
 
+// Renamer is a link of DNS queries that asks the tunnel's server itself too, and there
+// under names of others' in the place of the tunnel's zone (OtherNames; none where it
+// does not). The wire above makes its queries of a size that fits every one of them,
+// gives how one is written under another name, and reads the answers to such as those
+// to its own.
+type Renamer interface {
+	OtherNames() []string
+	RenameWith(rename func(query []byte, name string) ([]byte, error))
+}
+
 // PacketSizer reports the largest packet a link can carry.
 type PacketSizer interface {
 	MaxPacketSize() int
@@ -132,17 +142,26 @@ type PacketSizer interface {
 // for a link that keeps its packets in a queue until they can go (a way
 // over DNS): Keyed, that the packet carries one segment, Key, which a later
 // packet of the same Key sends again; AckOnly, that it carries nothing but
-// acknowledgements.
+// acknowledgements; Segments, that it carries one or more segments, perhaps
+// with acknowledgements, of which Key is the last.
 type PacketClass struct {
-	Key     uint64
-	Keyed   bool
-	AckOnly bool
+	Key      uint64
+	Keyed    bool
+	AckOnly  bool
+	Segments bool
 }
 
 // Classifier is a link whose queue can be told how to know its packets, by
 // the session over it.
 type Classifier interface {
 	ClassifyWith(classify func(p []byte) PacketClass)
+}
+
+// Acknowledged is a link that drops the segments that still wait in its queue once they are
+// known to have arrived: acks says whether p, a packet from the far end, tells that of the
+// one of that Key.
+type Acknowledged interface {
+	AcksWith(acks func(p []byte, key uint64) bool)
 }
 
 // PeerAddr is the net.Addr of the fixed peer at the other end of a link.

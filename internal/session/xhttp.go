@@ -121,7 +121,8 @@ type xhttpOptions struct {
 	// listens on UDP as well, or to a CDN. Not with Plain.
 	HTTP3 bool `json:"http3"`
 	// First is what is sent before QUIC's first packet, with HTTP3, as for
-	// quic: udpway.FirstSTUN, as a call begins, or nothing if empty.
+	// quic: udpway.FirstSTUN, as a call begins, udpway.FirstDNS, a DNS query,
+	// or nothing if empty.
 	First string `json:"first,omitempty"`
 	// Hello, if given, says how the ClientHello goes, as for cdn, or, with Waits,
 	// for tls: not with HTTP3, nor Plain.
@@ -197,8 +198,8 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 	if opts.Host == "" && (len(opts.Servers) > 0 || len(opts.ECH) > 0) {
 		return nil, bad("servers and ech are for a way through a CDN (host)")
 	}
-	if opts.First != "" && (!opts.HTTP3 || opts.First != udpway.FirstSTUN) {
-		return nil, bad("first: %q is not %s, before HTTP/3 (http3)", opts.First, udpway.FirstSTUN)
+	if opts.First != "" && (!opts.HTTP3 || !udpway.ValidFirst(opts.First)) {
+		return nil, bad("first: %q is not %s or %s, before HTTP/3 (http3)", opts.First, udpway.FirstSTUN, udpway.FirstDNS)
 	}
 	fingerprint, err := carrier.ParseFingerprint(opts.Fingerprint)
 	if err != nil {

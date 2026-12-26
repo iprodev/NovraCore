@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -72,7 +73,8 @@ type File struct {
 	// used, in what order. How far a decoy goes (TTL) is to the CDN alone.
 	// It goes with a form in which a filter is not to read the name, "decoy" and
 	// those after it (Inbound.Forms). What it leaves out is what comes with the
-	// client; and what a client's user set goes before it.
+	// client; and what a client's user set goes before it. Its DNS are the names
+	// the DNS way is asked itself under (Inbound.Direct).
 	CDN hellos.Given `json:"cdn,omitzero"`
 	// Panel is the NovraPanel that manages the server's users, as the
 	// panel named itself when it took the server on: the command line
@@ -86,6 +88,9 @@ type File struct {
 	// State is the file where what each user has used is kept. Default
 	// "/var/lib/novra-server/state.json".
 	State string `json:"state,omitempty"`
+	// self is the machine's own public address, where the file says none
+	// (Server.located).
+	self netip.Addr
 	// Log is how much to log: "debug", "info" (the default), "warn" or
 	// "error".
 	Log string `json:"log,omitempty"`
@@ -188,6 +193,14 @@ type Inbound struct {
 	Resolvers []string `json:"resolvers,omitempty"`
 	Record    string   `json:"record,omitempty"`
 	Stealth   bool     `json:"stealth,omitempty"`
+	// Direct has links say the server's own address, for clients to ask it
+	// itself on port 53 too, beside the resolvers: without them where they
+	// are closed or let little through, and where a network lets a query go
+	// straight to it. It goes under names of other sites' (File.CDN's DNS),
+	// under which the server answers the tunnel's queries alone. If not given,
+	// that is so where another way in reaches the server straight too: one that
+	// is behind a CDN alone does not give its address away.
+	Direct *bool `json:"direct,omitempty"`
 	// TwinMemoryMB caps, in megabytes, what the answers kept for clients'
 	// twin queries take (a client on a lossy line sends some queries
 	// twice, through two resolvers; the second gets the first's answer):
@@ -232,6 +245,10 @@ type Inbound struct {
 	// as well, QUIC over UDP: to the server itself, which then listens
 	// on Listen's UDP port too and says so to its TCP clients (Alt-Svc),
 	// as a site that offers it does; or, through a CDN, to the CDN.
+	// HTTP3First is what goes first there, each a way of its own in links:
+	// a STUN request ("stun"), a DNS query ("dns"), or nothing but QUIC's
+	// own packets ("whole"), as for a way over QUIC (Forms); the first and
+	// the last if none are given.
 	Host string `json:"host,omitempty"`
 	// Clean, for a way through a CDN (CDN, or XHTTP with a Host), are
 	// addresses of the CDN that work where its name does not (clean IPs):
@@ -241,11 +258,12 @@ type Inbound struct {
 	// Hosts are more ways to reach the way: other addresses, or other
 	// names the CDN serves it under. Each gives its own chains in links,
 	// after the way's own.
-	Hosts []WayHost `json:"hosts,omitempty"`
-	Path  string    `json:"path,omitempty"`
-	Mode  string    `json:"mode,omitempty"`
-	Plain bool      `json:"plain,omitempty"`
-	HTTP3 bool      `json:"http3,omitempty"`
+	Hosts      []WayHost `json:"hosts,omitempty"`
+	Path       string    `json:"path,omitempty"`
+	Mode       string    `json:"mode,omitempty"`
+	Plain      bool      `json:"plain,omitempty"`
+	HTTP3      bool      `json:"http3,omitempty"`
+	HTTP3First []string  `json:"http3_first,omitempty"`
 
 	// For QUIC. Name is the name clients ask for in the handshake;
 	// Address is where they connect (port: Listen's). Ports, as "first-
@@ -325,6 +343,29 @@ func (in Inbound) overTLS() bool {
 		return !in.Plain
 	}
 	return false
+}
+
+// http3First is what goes first on the inbound's way over HTTP/3: what it names, or
+// a STUN request and nothing.
+func (in Inbound) http3First() []string {
+	if len(in.HTTP3First) > 0 {
+		return in.HTTP3First
+	}
+	return []string{config.FormSTUN, config.FormWhole}
+}
+
+// over3 are the forms links give for the inbound over HTTP/3, those that begin as
+// something else before the one that does not.
+func (in Inbound) over3() []string {
+	var forms []string
+	for _, o := range []struct{ first, form string }{
+		{config.FormSTUN, config.FormH3STUN}, {config.FormDNS, config.FormH3DNS}, {config.FormWhole, config.FormH3},
+	} {
+		if slices.Contains(in.http3First(), o.first) {
+			forms = append(forms, o.form)
+		}
+	}
+	return forms
 }
 
 // viaCDN reports whether clients reach the inbound through a CDN.
@@ -921,8 +962,8 @@ func (in Inbound) validate() error {
 			return fmt.Errorf("listen: %v", err)
 		}
 	}
-	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth || in.TwinMemoryMB != 0 || in.TwinMemoryClientMB != 0) {
-		return errors.New("zone, resolvers, record, stealth and twin_memory are for DNS")
+	if in.Type != InboundDNS && (in.Zone != "" || len(in.Resolvers) > 0 || in.Record != "" || in.Stealth || in.TwinMemoryMB != 0 || in.TwinMemoryClientMB != 0 || in.Direct != nil) {
+		return errors.New("zone, resolvers, record, stealth, direct and twin_memory are for DNS")
 	}
 	if in.TwinMemoryMB < 0 || in.TwinMemoryMB > maxTwinMemoryMB || in.TwinMemoryClientMB < 0 || in.TwinMemoryClientMB > maxTwinMemoryMB {
 		return fmt.Errorf("twin_memory_mb and twin_memory_client_mb: from 1 to %d", maxTwinMemoryMB)
@@ -936,8 +977,16 @@ func (in Inbound) validate() error {
 	if in.Type != InboundCDN && in.Type != InboundXHTTP && (in.Host != "" || in.Path != "") {
 		return errors.New("host and path are for CDN and XHTTP")
 	}
-	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain || in.HTTP3) {
-		return errors.New("mode, plain and http3 are for XHTTP")
+	if in.Type != InboundXHTTP && (in.Mode != "" || in.Plain || in.HTTP3 || len(in.HTTP3First) > 0) {
+		return errors.New("mode, plain, http3 and http3_first are for XHTTP")
+	}
+	for i, first := range in.HTTP3First {
+		if first != config.FormWhole && first != config.FormSTUN && first != config.FormDNS {
+			return fmt.Errorf("http3_first: %q is not whole, stun or dns", first)
+		}
+		if slices.Contains(in.HTTP3First[:i], first) {
+			return fmt.Errorf("http3_first: %q twice", first)
+		}
 	}
 	if in.Plain && in.HTTP3 {
 		return errors.New("http3 goes over QUIC, which has TLS; plain has none")

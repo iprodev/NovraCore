@@ -539,10 +539,11 @@ type found struct {
 
 const (
 	// maxFound is how many resolvers are kept for a chain, and
-	// maxFoundChains how many chains of a profile are kept them for on
-	// one network.
+	// maxFoundChains under how many names they are for a profile on one
+	// network: a chain's own, and those of what else is known of it, four
+	// in all for each chain over DNS.
 	maxFound       = 24
-	maxFoundChains = 16
+	maxFoundChains = 24
 )
 
 func (s *Store) readMemory() *memory {

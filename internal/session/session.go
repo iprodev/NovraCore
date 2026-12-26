@@ -265,6 +265,10 @@ type ServerConfig struct {
 	// MTUFor, if set, gives the largest packet for one client, when that
 	// differs between clients (KCP only).
 	MTUFor func(client net.Addr) int
+	// Pace, if set, says what one client took of the packets for it since it was last
+	// asked: how many, how few still waited then at the least, and whether it asks the
+	// server itself, with no resolver between (KCP only; follow).
+	Pace   func(client net.Addr) (taken, left int, itself bool)
 	Logger *slog.Logger
 	// Sessions, if set, keeps sessions that can move (noise.Ways), so
 	// that a client whose way is lost takes its session up again over

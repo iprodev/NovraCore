@@ -59,6 +59,7 @@ func TestKindsOfWay(t *testing.T) {
 		{"cdn", map[string]any{"fragment": false, "ech": map[string]any{"a.test": "AAAA"}}, "cdn·ech"},
 		{"xhttp", map[string]any{"http3": true, "ech": map[string]any{"a.test": "AAAA"}}, "xhttp·h3-ech"},
 		{"xhttp", map[string]any{"http3": true, "first": "stun"}, "xhttp·h3-stun"},
+		{"xhttp", map[string]any{"http3": true, "first": "dns"}, "xhttp·h3-dns"},
 		{"xhttp", map[string]any{"host": "a.test", "fragment": false}, "xhttp"},
 		{"xhttp", map[string]any{"host": "a.test", "hello": map[string]any{"as": "decoy"}}, "xhttp·decoy"},
 		{"cdn", map[string]any{"hello": map[string]any{"as": "oob"}}, "cdn·oob"},

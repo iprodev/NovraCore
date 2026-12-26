@@ -197,9 +197,10 @@ func uvarintLen(n int) int {
 	return l
 }
 
-// upstreamMTU is the largest single packet a client can send per query.
-func upstreamMTU(p Profile, s shape, z Zone) int {
-	capacity := s.capacity(z)
+// upstreamMTU is the largest single packet a client can send per query, under any of
+// zones.
+func upstreamMTU(p Profile, s shape, zones []Zone) int {
+	capacity := s.capacityIn(zones)
 	empty := p.UpstreamSize([][]byte{{}})
 	return min(capacity-empty-1, p.MaxPacket()) // -1: a longer length prefix
 }

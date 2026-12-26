@@ -608,7 +608,9 @@ Implemented:
   the home. A resolver at a private address that the system does not give,
   such as a server on the same network, is in the `local` service but not
   inside the country.
-- **Bans.** A service that has answered nothing for 10 s, with at least 5
+- **Bans.** A service that answered before (core v0.88.0: one that never did on
+  the network is closed there, not banned; its resolvers are set aside, and the
+  others' budgets grow), has answered nothing for 10 s, with at least 5
   queries in a row unanswered (one asked little is not judged), while another
   service answers now (answered within 3 s, or one of its round trips, and
   not on a leave) and the line is not stalled, is taken to have banned the
@@ -730,6 +732,66 @@ Implemented:
   (and those opened later) as they run, and left out of them, from the
   settings (`dns_tunnel`) and from searches the engine makes while resolvers
   of fewer than three services answer for a chain (§9.1).
+- **The tunnel's server itself** (core v0.88.0, `carrier/itself.go`). The server
+  answers on port 53 like any other; where a network lets a query go to it, no
+  resolver is needed between, with its limits and its bans, or closed. The link's
+  DNS way says where that is, and the carrier (`"itself"`: the address, the names,
+  what is known of it on this network) asks it beside the resolvers, in the same
+  session.
+  - *In the link* it stands among the record types of resolvers, as one that is
+    none of the way's: `"records": {"203.0.113.5": "txt"}`, or with names of the
+    owner's `{"https://203.0.113.5/a.example,b.example": "txt"}`. Every core from
+    v0.35 on reads that and leaves it, where an option of its own would lose them
+    the way. It is no part of the way's identity (`Chain.Digest`).
+  - *Names.* The queries go under names of other sites', by default those of
+    `hellos/initial.json` (`dns`), not under the tunnel's zone: nobody between sees
+    the zone, and an operator that takes port 53 to a resolver of its own is found
+    out, since that answers without the tunnel. A query is the same query under any
+    of them: its labels before the zone, which carry a nonce, are what the server
+    knows it by. Once the server itself answered, the queries are marked as ones that
+    may come twice, for which it keeps its answers (twins, above). Before that they
+    are not: where port 53 is closed the server would have two copies of each segment
+    wait for nothing, and the first 8 s of a download brought 30 KB/s instead of 43.
+  - *While it is not known* (from the first query on) each query goes to the
+    resolvers as ever, and to the server too, over UDP under two names; over TCP as
+    well once a second has gone by without an answer, or at once where UDP is
+    refused or another answers. Nothing waits for it, and no more than 16 are out.
+    An answer without the tunnel is waited past, as a forged one may come before
+    the genuine. After 4 s it is given up.
+  - *Once it answers* the queries go there, and to a resolver one every 2 s, then
+    every 10 s, so that these stay known. How many are out at once is found from
+    what the line brings (`carrier/window.go`), not from a budget. It doubles from
+    16 each round trip while more is answered each time and the answers do not come
+    to wait. Then it stays for some round trips, and is a quarter wider on trial: if
+    more comes, that is kept and more tried at once; if not, it is as it was, and
+    the next trial is later, after 4 round trips to 32. Where queries are lost, one
+    with fewer goes before each: if as much comes, the rest were lost for being too
+    many, as on a line that drops what is over so many a second. So neither chance
+    loss nor a phone's uneven line holds it back: a window of what came within the
+    least round trip, as was tried first, found 33 answers a second on a simulated
+    line of 80 ms, 40 ms later on average, that carries 500, and this one 430.
+    Where all the answers of two round trips wait 100 ms or more, or more is lost
+    than is usual there, it goes back to what came.
+  - *What is lost* there is asked again: the server has the answer still, if it was
+    that which was lost. A query is lost if the answer to a later one over the same
+    socket came a quarter of a round trip before (over another socket, whose way may
+    be another, a whole one), told only by answers to queries asked once: an answer
+    to one asked twice may be to the first, and taken for the second would have all
+    those asked in between asked again, and their answers the next ones, and so on
+    (seen in the laboratory: 436 of 725 queries in a quarter of a second). Where the
+    answer to one asked again comes sooner than any can, it was only late, and from
+    then on it is waited longer. With all those out lost no answer tells it: once it
+    was quiet for longer than an answer takes, one more is asked, window or not.
+  - UDP sockets are used for 64 queries each, three at a time: one for each query
+    would fill a home router's table within a minute, and what an operator allows one
+    subscriber; so each is kept for 2 s at least, however much is asked. One over which
+    four in a row were lost is left at once, for networks that stop a port after so many
+    packets.
+  - *When it falls silent* (nothing for two round trips and 0.3 s, though newer
+    queries went out) what it left unanswered goes to the resolvers at once, to
+    which the server gives the answers it had; the queries go both ways, and to it
+    over new sockets and TCP. After 3 s it is left, and asked again after 3 s, 5,
+    10, 30, and so on up to half an hour.
 - **Cover traffic** (optional). `"cover": {"every_ms": 5000, "names": [...]}`
   sends ordinary lookups (`A`, `AAAA` or `HTTPS`) of common names at random
   intervals to the resolvers in use, so that tunnel queries are not all they,
@@ -844,6 +906,24 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   took 3.4 s in the median instead of 2.4; with two, over a line that lost
   nothing and carried 20 queries a second, 200 KB sent beside a download
   took 97 s instead of 82.
+- For a client that asks the server itself (§6.2), and for half a minute after it
+  last did, the server's queue is another (core v0.88.0, `dnswire/order.go`), as its
+  session has up to 256 packets under way (§8.1):
+  - The segments wait by their numbers, each once. One that waits stays as it is
+    when KCP sends it again: its header says when it was written, by which KCP knows
+    how long the way takes. And none gets past one that does not fit what is left of
+    an answer: KCP takes a windowful for lost where a later segment is acknowledged
+    first and it has nothing new to send. On a line of 1 Mbit/s half of what went
+    was that: 44 KB/s came, and 72 without.
+  - Where the way to the server ends in the middle of a download, that windowful is
+    to go through resolvers at some fifty answers a second. What is acknowledged by
+    then no longer goes, which is most of it: it was the acknowledgements that were
+    lost with the way. And what went through a resolver and is not acknowledged once
+    four packets said of later segments that they arrived goes again at once; KCP
+    would wait for its time, which had doubled with each time that it sent the
+    segment again and that only waited in the queue. The download stood still for 0.8
+    to 0.9 s in 48 runs (140 ms, 0.2 % lost each way), and for 1.1 to 1.6 s in 24 on
+    a line of 250 ms that lost 2 % each way; before that for up to 6.4 s.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 147 bytes, so the upstream
   packet size is 138. A response carries up to 932 bytes of downstream
@@ -889,6 +969,7 @@ The server only ever answers like an authoritative server would:
 | Query                                         | Answer                      |
 |-----------------------------------------------|-----------------------------|
 | outside the zone                              | `REFUSED`                   |
+| a tunnel query under a name the server is asked itself under (§6.2) | as one in the zone |
 | inside the zone, type other than TXT, AAAA and A, or apex | `NOERROR`, no data |
 | TXT that does not decode as tunnel traffic    | `NXDOMAIN`                  |
 | AAAA or A that does not decode as tunnel traffic | `NOERROR`, no data       |
@@ -943,6 +1024,12 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   window is 64 KB of packets of the link's size (64 to 256 packets: 72 in
   TXT answers, 151 in AAAA, 256 in A), and each end receives up to 256, so
   that small packets keep as much in flight; the DNS link's queues hold 256.
+  For a client that asks the server itself (§6.2) the server's window follows the
+  line (core v0.88.0, `session/follow.go`), as 64 KB each round trip would be the
+  limit there: twice as wide where a round trip's worth was taken and a query found
+  nothing left, up to 256 packets; and where more than half of it waited all through
+  four round trips, twice the rest, down to 16. At 140 ms and 12 Mbit/s that is 650
+  to 770 KB/s for 300, and on a line that carries little, messages wait less.
   Fast retransmission stays off: resolvers with different delays reorder
   packets, and it then resends what was not lost.
 - **Forward error correction: measured, and not built** (2026-12-11).
@@ -2029,7 +2116,12 @@ engine looks for others before it gives the chain up:
   `dns_tunnel.record` says (`auto` by default, each resolver starting in the
   type learned for it on this network). A quick look first (the reach probe
   alone, 3 s, all at once, done at the first answer) says whether any of
-  them reaches the server.
+  them reaches the server. Where the chain says where its server is, that is
+  asked itself at the same time (§6.2, core v0.88.0): its answer ends the look as
+  well, and no other resolver is searched for. Over what it answered is
+  remembered for the network (`"it "` before the chain's digest), or that it did
+  not while a resolver did: then it is left alone there for 30 minutes, 2 hours,
+  and then 12 each time, unless no resolver reaches the server either.
 - If none does and `discovery.enabled` (the default), candidates are taken
   from the lists `discovery.lists` names, in that order, and graded with
   the scan's four probes, 32 at a time, 4 s each, a service at a time (the
@@ -2045,7 +2137,7 @@ engine looks for others before it gives the chain up:
   with the program and are never fetched.
 - What is found goes first in the chain, and is remembered for the
   profile, the network and the chain (by its digest; at most 24, for
-  sixteen chains), so that the next attempt there starts from it and does
+  six chains, with what else is known of each), so that the next attempt there starts from it and does
   not search. Nothing found is said once in the log; one chain is not
   searched for again on one network within ten minutes.
 - While a chain over DNS is connected, the engine looks at its resolvers
@@ -2056,7 +2148,8 @@ engine looks for others before it gives the chain up:
   looks for more, at most every two minutes, until six services answer:
   among the user's own, the chain's and the lists', none of a service that
   answers for the chain or banned it, and none it asked for the chain in
-  the last hour; what it finds is added to the chain as it runs.
+  the last hour; what it finds is added to the chain as it runs. It looks for
+  none while the chain's server answers itself.
   `engine.resolvers` (§11) lists them, how each fares, their services, the
   services banned, and which the user left out.
 - `scan.start` makes the same search on demand, with the user's own
@@ -2389,9 +2482,15 @@ and says so in every answer over TCP (`Alt-Svc: h3=":443"; ma=86400`), as
 a site that offers HTTP/3 does; through a CDN, it is the CDN that is
 reached over HTTP/3. Links give such a way more chains: `xhttp:h3`
 (`"http3": true`, no fragment, QUIC's ClientHello going whole in its own
-packets), and before it, since core v0.84.0, `xhttp:h3-stun`, the same begun as
-a call is (`"first": "stun"`: "A port that begins as a call does", §9.3), for a
-filter that stops a flow over UDP that begins as QUIC. The client takes them
+packets), and before it, for a filter that tells a flow over UDP by its first
+packets and stops one that begins as QUIC, `xhttp:h3-stun`, the same begun as a
+call is (`"first": "stun"`: "A port that begins as a call does", §9.3; core
+v0.84.0), and `xhttp:h3-dns`, begun with a DNS query (`"first": "dns"`, core
+v0.88.0), as a way over QUIC has them: ahead of the first packet of each socket,
+and again after 15 s of silence. Which of the three links have is the owner's
+choice (`"http3_first": ["stun", "dns", "whole"]`, `whole` being nothing), and
+they come in that order; with none named, STUN and nothing. A core that does not
+know one leaves that chain and goes on at once. The client takes them
 over QUIC (quic-go's HTTP/3, pins or an authority as for TLS), stream-up to the
 server itself. What becomes of them is told with the steps and the packets, as
 of the other ways.

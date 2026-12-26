@@ -39,7 +39,7 @@ func TestNameCapacity(t *testing.T) {
 	if got := fullShape.capacity(z); got != 147 {
 		t.Fatalf("capacity = %d, want 147", got)
 	}
-	if got := upstreamMTU(Native, fullShape, z); got != 138 {
+	if got := upstreamMTU(Native, fullShape, []Zone{z}); got != 138 {
 		t.Errorf("native upstream MTU = %d, want 138", got)
 	}
 }
@@ -52,7 +52,7 @@ func TestStealthShape(t *testing.T) {
 		t.Fatalf("capacity = %d, want %d", got, stealthPayload)
 	}
 	for _, p := range []Profile{Native} {
-		if got := upstreamMTU(p, stealthShape, z); got < minUpstreamPacket || got > 60 {
+		if got := upstreamMTU(p, stealthShape, []Zone{z}); got < minUpstreamPacket || got > 60 {
 			t.Errorf("%s upstream MTU = %d, want %d to 60", p.Name(), got, minUpstreamPacket)
 		}
 	}
@@ -112,7 +112,7 @@ func TestStealthShape(t *testing.T) {
 func TestClientRejectsAZoneWithoutRoomForPackets(t *testing.T) {
 	long := strings.Repeat("a", 55) + "." + strings.Repeat("b", 55) + "." + strings.Repeat("c", 55)
 	z := mustZone(t, long)
-	if got := upstreamMTU(Native, fullShape, z); got >= minUpstreamPacket {
+	if got := upstreamMTU(Native, fullShape, []Zone{z}); got >= minUpstreamPacket {
 		t.Fatalf("upstream MTU %d; the test needs a zone that leaves less than %d", got, minUpstreamPacket)
 	}
 	link, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})

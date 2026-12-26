@@ -34,6 +34,14 @@ const (
 	// pendingQueueSize bounds queries waiting for an answer.
 	pendingQueueSize = 256
 
+	// itselfLasts is for how long after its last query to the server itself a client is
+	// taken to ask it, longer than it waits between two when idle; and itselfOthers, until
+	// how many came since then through resolvers.
+	itselfLasts  = 1500 * time.Millisecond
+	itselfOthers = 3
+	// itselfOrders is for how long after it its packets still go in order (order.go).
+	itselfOrders = 30 * time.Second
+
 	// maxStreams is the most TCP connections served at once; further ones
 	// are closed as they arrive.
 	maxStreams = 256
@@ -53,6 +61,10 @@ const (
 type ServerConfig struct {
 	Zone    Zone
 	Profile Profile
+	// Others, if set, says under which names of others' the server is asked itself
+	// now, without a resolver between: a tunnel query under one is taken as one in Zone
+	// is, and any other is refused as every query is that is not in Zone.
+	Others func() []Zone
 	// ResponseDelay bounds how long a query waits for data. Zero means
 	// one second.
 	ResponseDelay time.Duration
@@ -150,6 +162,18 @@ func (s *Server) MaxPacketSizeFor(addr net.Addr) int {
 		return s.mtu[s.sessions.record(ClientID(id))]
 	}
 	return s.mtu[RecordTXT]
+}
+
+// Pace says what the client at addr took of the packets for it since this was last asked:
+// how many, and how few still waited, at the least, once a query of its was answered; and
+// whether it asks the server itself, where it is only the line that says how much it takes,
+// and not a resolver's patience.
+func (s *Server) Pace(addr net.Addr) (taken, left int, itself bool) {
+	id, ok := addr.(ClientAddr)
+	if !ok {
+		return 0, 0, false
+	}
+	return s.sessions.pace(ClientID(id), time.Now())
 }
 
 // Serve answers queries until ctx is cancelled or the DNS connection fails.
@@ -319,9 +343,13 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		return
 	}
 	prefix, inZone := splitName(q.question.Name.String(), s.cfg.Zone)
-	if !inZone {
-		answer(dnsmessage.RCodeRefused, false)
-		return
+	itself := !inZone // by the client, with no resolver between
+	if itself {
+		// Under a name of others' only the tunnel's own queries are answered.
+		if prefix = s.underOther(q); prefix == "" {
+			answer(dnsmessage.RCodeRefused, false)
+			return
+		}
 	}
 	if q.optCount == 1 && q.ednsVersion != 0 {
 		answer(rcodeBadVers, true)
@@ -369,8 +397,8 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		return
 	}
 
-	s.sessions.touch(id, rec)
-	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(q.question.Name.String())}
+	s.sessions.touch(id, rec, itself)
+	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(prefix)}
 	switch verdict, kept := s.twins.arrive(pr, time.Now()); verdict {
 	case twinJoined:
 		return // answered with its pair, which waits
@@ -388,6 +416,29 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		// Too many queries waiting: answer this one empty right away.
 		s.answer(pr, []byte{})
 	}
+}
+
+// underOther is what the name q asks about has before a name of others' that the server is
+// asked itself under, where q is one of the tunnel's queries; "" for any other.
+func (s *Server) underOther(q query) string {
+	if s.cfg.Others == nil || q.optCount == 1 && q.ednsVersion != 0 {
+		return ""
+	}
+	if _, tunnel := recordOf(q.question.Type); !tunnel {
+		return ""
+	}
+	prefix, _, ok := splitIn(q.question.Name.String(), s.cfg.Others())
+	if !ok || prefix == "" {
+		return ""
+	}
+	payload, err := decodePrefix(prefix)
+	if err != nil {
+		return ""
+	}
+	if _, _, _, err := s.cfg.Profile.ParseUpstream(payload); err != nil {
+		return ""
+	}
+	return prefix
 }
 
 // answer answers p with payload, and the copies of it that waited for it.
@@ -487,6 +538,8 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 		return []byte{}, nil
 	}
 	cq := s.sessions.queue(rec.id)
+	taken := 0
+	defer func() { s.sessions.took(cq, taken) }()
 	if rec.twin {
 		cq.out.allow(2)
 	} else {
@@ -500,14 +553,14 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 	defer timer.Stop()
 
 	for {
-		p := cq.out.takeFit(fits)
+		p := cq.out.takeFit(fits, len(payload) == 0)
 		for p == nil {
 			if len(payload) > 0 {
 				return payload, nil // only the first packet is waited for
 			}
 			select {
 			case <-cq.out.ready:
-				p = cq.out.takeFit(fits)
+				p = cq.out.takeFit(fits, true)
 			case <-timer.C:
 				return payload, nil
 			case r := <-s.pending:
@@ -518,6 +571,7 @@ func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pen
 		}
 		if size(p) <= roomiest {
 			payload = s.cfg.Profile.AppendFrame(payload, p)
+			taken++
 		}
 	}
 }
@@ -577,6 +631,8 @@ type sessionConn struct {
 	// classify is how the session over the link knows its packets, for
 	// each client's queue (packetQueue).
 	classify func([]byte) transport.PacketClass
+	// acks is what it says of the packets that come.
+	acks func(p []byte, key uint64) bool
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -594,6 +650,17 @@ type clientQueue struct {
 	lastSeen time.Time
 	// record is the type of the client's latest query.
 	record Record
+	// itself is when the client last asked the server itself, and others how many queries
+	// came through resolvers since; taken and left are what Pace says: left is -1 with no
+	// query answered since.
+	itself      time.Time
+	others      int
+	taken, left int
+}
+
+// asksItself reports whether the client asks the server itself now.
+func (q *clientQueue) asksItself(now time.Time) bool {
+	return !q.itself.IsZero() && now.Sub(q.itself) < itselfLasts && q.others < itselfOthers
 }
 
 func newSessionConn() *sessionConn {
@@ -610,20 +677,50 @@ func (c *sessionConn) queue(id ClientID) *clientQueue {
 	defer c.mu.Unlock()
 	q, ok := c.clients[id]
 	if !ok {
-		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now()}
+		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now(), left: -1}
 		q.out.classifyWith(c.classify)
 		c.clients[id] = q
 	}
 	return q
 }
 
-// touch notes that the client just sent a query asking for rec records.
-func (c *sessionConn) touch(id ClientID, rec Record) {
+// touch notes that the client just sent a query asking for rec records, and whether it
+// asked the server itself.
+func (c *sessionConn) touch(id ClientID, rec Record, itself bool) {
 	q := c.queue(id)
 	c.mu.Lock()
 	q.lastSeen = time.Now()
 	q.record = rec
+	if q.others++; itself {
+		q.itself, q.others = q.lastSeen, 0
+	}
+	inOrder, now := q.lastSeen.Sub(q.itself) < itselfOrders, q.asksItself(q.lastSeen)
 	c.mu.Unlock()
+	q.out.order(inOrder, inOrder && !now)
+}
+
+// took notes that an answer to the client of q took so many of its packets.
+func (c *sessionConn) took(q *clientQueue, taken int) {
+	left := q.out.waiting()
+	c.mu.Lock()
+	q.taken += taken
+	if q.left < 0 || left < q.left {
+		q.left = left
+	}
+	c.mu.Unlock()
+}
+
+// pace is what Server.Pace says.
+func (c *sessionConn) pace(id ClientID, now time.Time) (taken, left int, itself bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, ok := c.clients[id]
+	if !ok {
+		return 0, 0, false
+	}
+	taken, left = q.taken, max(q.left, 0)
+	q.taken, q.left = 0, -1
+	return taken, left, q.asksItself(now)
 }
 
 // record is the record type the client last asked for; TXT if it is not
@@ -648,6 +745,12 @@ func (c *sessionConn) expire(before time.Time) {
 }
 
 func (c *sessionConn) deliver(p []byte, from ClientAddr) {
+	c.mu.Lock()
+	acks, q := c.acks, c.clients[ClientID(from)]
+	c.mu.Unlock()
+	if q != nil {
+		q.out.arrived(p, acks)
+	}
 	select {
 	case c.in <- inbound{p: append([]byte(nil), p...), from: from}:
 	default:
@@ -689,6 +792,13 @@ func (c *sessionConn) ClassifyWith(classify func([]byte) transport.PacketClass) 
 	for _, q := range c.clients {
 		q.out.classifyWith(classify)
 	}
+}
+
+// AcksWith has each client's queue drop the segments that a packet of its says arrived.
+func (c *sessionConn) AcksWith(acks func(p []byte, key uint64) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.acks = acks
 }
 
 func (c *sessionConn) Close() error {

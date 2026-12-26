@@ -33,9 +33,9 @@ const (
 	FingerprintGo Fingerprint = "go"
 )
 
-// hellos are the handshakes imitated for each fingerprint; the latest of
+// handshakes are the handshakes imitated for each fingerprint; the latest of
 // each browser that the library knows.
-var hellos = map[Fingerprint]utls.ClientHelloID{
+var handshakes = map[Fingerprint]utls.ClientHelloID{
 	FingerprintChrome:  utls.HelloChrome_Auto,
 	FingerprintFirefox: utls.HelloFirefox_Auto,
 	FingerprintSafari:  utls.HelloSafari_Auto,
@@ -47,7 +47,7 @@ func ParseFingerprint(s string) (Fingerprint, error) {
 	if f == "" {
 		return FingerprintChrome, nil
 	}
-	if _, ok := hellos[f]; !ok && f != FingerprintGo {
+	if _, ok := handshakes[f]; !ok && f != FingerprintGo {
 		return "", fmt.Errorf("carrier: unknown TLS fingerprint %q (want chrome, firefox, safari or go)", s)
 	}
 	return f, nil
@@ -125,7 +125,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 	}
 
 	// The browser's handshake, with only the ALPN list changed if asked.
-	spec, err := utls.UTLSIdToSpec(hellos[fingerprint])
+	spec, err := utls.UTLSIdToSpec(handshakes[fingerprint])
 	if err != nil {
 		raw.Close()
 		return nil, "", err
@@ -213,7 +213,7 @@ func BrowserConn(raw net.Conn, cfg *utls.Config, f Fingerprint, protocols []stri
 	if err != nil {
 		return nil, err
 	}
-	id, ok := hellos[f]
+	id, ok := handshakes[f]
 	if !ok {
 		return nil, fmt.Errorf("carrier: the fingerprint %q is no browser's", f)
 	}

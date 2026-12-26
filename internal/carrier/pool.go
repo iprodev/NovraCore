@@ -507,6 +507,10 @@ type poolConfig struct {
 	services *serviceSet
 	// twins is when queries go twice (twins.go).
 	twins TwinsMode
+	// itself, if its address is set, is the tunnel's server, asked itself beside the
+	// resolvers (itself.go); itsChanged is told of what comes of it.
+	itself     ItselfConfig
+	itsChanged func(ItselfStats)
 }
 
 // pool is the link returned by DNS.OpenLink: every written message is a
@@ -560,6 +564,9 @@ type pool struct {
 	setAside  []aside
 	stalledAt time.Time
 	stallOn   bool
+
+	// its is the tunnel's server asked itself; nil where it is not.
+	its *itself
 
 	// said is what the pool says of itself in the log once a while.
 	said poolSaid
@@ -616,6 +623,11 @@ func newPool(endpoints []Endpoint, cfg poolConfig) *pool {
 		p.spawn(p.coverLoop)
 	}
 	p.twinsOn.Store(p.twinsMode != TwinsOff)
+	if cfg.itself.Addr.IsValid() && len(cfg.itself.Names) > 0 {
+		p.its = newItself(p, cfg.itself, p.log)
+		p.its.changed = cfg.itsChanged
+		p.spawn(p.its.loop)
+	}
 	p.spawn(p.serviceLoop)
 	return p
 }
@@ -797,6 +809,9 @@ func (p *pool) RoomiestRecord() uint16 {
 	p.rmu.Unlock()
 	if len(types) < 2 {
 		return 0
+	}
+	if p.its != nil && p.its.open() {
+		return uint16(types[0]) // the server itself answers in any
 	}
 	now := time.Now()
 	domestic := p.needDomestic(now)
@@ -1124,6 +1139,9 @@ func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 // budgets allow none now, it waits for one, up to paceAtMost, and then
 // drops it: a query that waits is one the wire puts more packets into,
 // where one dropped is a packet the session above has to send again.
+//
+// Where the tunnel's server itself answers, it goes there instead, once there is room for it
+// (itself.go); and to both while that is not known.
 func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 	if p.ctx.Err() != nil {
 		return 0, net.ErrClosed
@@ -1139,8 +1157,34 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		}
 	}()
 	tot := p.total()
+	went := false // to the server itself
+	var itsFree chan struct{}
+	if p.its != nil {
+		itsFree = p.its.free
+	}
 	for {
 		now := time.Now()
+		if p.its != nil {
+			enough, full := p.its.ask(msg, now, &went)
+			if enough {
+				if p.its.resolversDue(now) {
+					p.copy(msg, now)
+				}
+				return len(msg), nil
+			}
+			if full {
+				if !now.Before(deadline) {
+					return len(msg), nil // dropped, as on a full link
+				}
+				select {
+				case <-itsFree:
+				case <-time.After(deadline.Sub(now)):
+				case <-p.ctx.Done():
+					return 0, net.ErrClosed
+				}
+				continue
+			}
+		}
 		var wait time.Duration
 		ok := true
 		if tot != nil {
@@ -1174,9 +1218,57 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		}
 		select {
 		case <-time.After(max(wait, time.Millisecond)):
+		case <-itsFree: // it may have begun to answer
 		case <-p.ctx.Done():
 			return 0, net.ErrClosed
 		}
+	}
+}
+
+// copy sends msg to a resolver, if their budgets allow it now.
+func (p *pool) copy(msg []byte, now time.Time) bool {
+	tot := p.total()
+	if tot != nil && tot.wait(now, 1, false) > 0 {
+		return false
+	}
+	picked := p.pick(1, now)
+	if len(picked) == 0 {
+		return false
+	}
+	if tot != nil {
+		tot.take(now, 1)
+	}
+	return p.send(picked[0], msg, false) == nil
+}
+
+// noneAnswers reports whether no service answered within the last of time before now.
+func (p *pool) noneAnswers(now time.Time, last time.Duration) bool {
+	for _, s := range p.serviceList() {
+		s.mu.Lock()
+		at := s.lastAnswer
+		s.mu.Unlock()
+		if !at.IsZero() && now.Sub(at) < last {
+			return false
+		}
+	}
+	return true
+}
+
+// OtherNames are the names the tunnel's server is asked itself under, where it is
+// (transport.Renamer).
+func (p *pool) OtherNames() []string {
+	if p.its == nil {
+		return nil
+	}
+	return slices.Clone(p.its.names)
+}
+
+// RenameWith takes how a query is written under one of them.
+func (p *pool) RenameWith(rename func(query []byte, name string) ([]byte, error)) {
+	if p.its != nil {
+		p.its.mu.Lock()
+		p.its.rename = rename
+		p.its.mu.Unlock()
 	}
 }
 

@@ -29,17 +29,23 @@ import (
 //     an answer takes them (takeFit); of the client's queries, while both
 //     wait, every other one is the others' (take): what the user sends is
 //     not held up by what they receive;
-//   - and each of the two has its own room, in which, when it is full, the
+//   - each of the two has its own room, in which, when it is full, the
 //     oldest packet is dropped, not the newest: acknowledgements never put
-//     out data.
+//     out data;
+//   - and for a client that asks the server itself, or did a moment ago, the
+//     segments wait by their numbers (order.go).
 type packetQueue struct {
-	mu       sync.Mutex
-	acks     []queued
-	data     []queued
-	limit    int  // of data; acknowledgements have half as many
-	copies   int  // of one segment that may wait (allow)
-	acked    bool // the last packet taken by take was acknowledgements
-	classify func([]byte) transport.PacketClass
+	mu     sync.Mutex
+	acks   []queued
+	data   []queued
+	limit  int  // of data; acknowledgements have half as many
+	copies int  // of one segment that may wait (allow)
+	acked  bool // the last packet taken by take was acknowledgements
+	// inOrder, that the segments wait by their numbers; again, that one that went and was
+	// lost goes again; went, those that did (order.go).
+	inOrder, again bool
+	went           []went
+	classify       func([]byte) transport.PacketClass
 	// ready holds a token while a packet may be waiting: a taker that
 	// found none waits on it.
 	ready chan struct{}
@@ -87,6 +93,10 @@ func (q *packetQueue) push(p []byte) {
 			q.dropped++
 			q.acks = q.acks[1:]
 		}
+	case q.inOrder && c.Segments && q.there(c.Key):
+		q.replaced++
+	case q.inOrder:
+		q.insert(queued{p: p, key: c.Key, keyed: c.Segments})
 	case c.Keyed && q.replace(c.Key, p):
 	default:
 		q.data = append(q.data, queued{p: p, key: c.Key, keyed: c.Keyed})
@@ -96,8 +106,13 @@ func (q *packetQueue) push(p []byte) {
 		}
 	}
 	q.mu.Unlock()
+	poke(q.ready)
+}
+
+// poke puts a token in c, if it holds none.
+func poke(c chan struct{}) {
 	select {
-	case q.ready <- struct{}{}:
+	case c <- struct{}{}:
 	default:
 	}
 }
@@ -153,14 +168,18 @@ func (q *packetQueue) takeIf(fits func([]byte) bool) []byte {
 
 // takeFit takes the oldest packet that fits says fits, of acknowledgements
 // first, nil if none does: what does not fit stays where it is, and holds
-// up nothing behind it.
-func (q *packetQueue) takeFit(fits func([]byte) bool) []byte {
+// up nothing behind it; but where the segments wait by their numbers, if it is not the
+// first of an answer (order.go).
+func (q *packetQueue) takeFit(fits func([]byte) bool, first bool) []byte {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, from := range []*[]queued{&q.acks, &q.data} {
 		for i := range *from {
 			if fits((*from)[i].p) {
 				return q.takeAt(from, i)
+			}
+			if q.inOrder && !first {
+				break
 			}
 		}
 	}
@@ -171,6 +190,9 @@ func (q *packetQueue) takeFit(fits func([]byte) bool) []byte {
 // held.
 func (q *packetQueue) takeAt(from *[]queued, i int) []byte {
 	p := (*from)[i].p
+	if o := (*from)[i]; q.again && o.keyed {
+		q.goes(o)
+	}
 	if i == 0 {
 		(*from)[0] = queued{}
 		*from = (*from)[1:]
@@ -178,12 +200,16 @@ func (q *packetQueue) takeAt(from *[]queued, i int) []byte {
 		*from = slices.Delete(*from, i, i+1)
 	}
 	if len(q.acks)+len(q.data) > 0 {
-		select {
-		case q.ready <- struct{}{}:
-		default:
-		}
+		poke(q.ready)
 	}
 	return p
+}
+
+// waiting is how many packets wait that are more than acknowledgements.
+func (q *packetQueue) waiting() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.data)
 }
 
 // len is how many packets wait.

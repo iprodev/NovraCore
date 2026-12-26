@@ -55,7 +55,7 @@ func ClientProfile(o LinkOptions) (config.Profile, error) {
 	if len(o.Resolvers) == 0 {
 		return config.Profile{}, errors.New("server: at least one resolver is needed")
 	}
-	c, err := dnsChain(o.Exit, Inbound{Zone: o.Zone, Resolvers: o.Resolvers, Stealth: o.Stealth, Record: o.Record}, o.PublicKey, o.UserKey)
+	c, err := dnsChain(o.Exit, Inbound{Zone: o.Zone, Resolvers: o.Resolvers, Stealth: o.Stealth, Record: o.Record}, "", o.PublicKey, o.UserKey)
 	if err != nil {
 		return config.Profile{}, err
 	}
@@ -113,8 +113,9 @@ func keyOptions(o map[string]any, public, user []byte) error {
 	return nil
 }
 
-// dnsChain is the chain of a DNS way in.
-func dnsChain(exit string, in Inbound, public, user []byte) (config.Chain, error) {
+// dnsChain is the chain of a DNS way in; itself is where the server is asked itself
+// (File.itselfKey), "" for nowhere.
+func dnsChain(exit string, in Inbound, itself string, public, user []byte) (config.Chain, error) {
 	zone, err := dnswire.ParseZone(in.Zone)
 	if err != nil {
 		return config.Chain{}, err
@@ -161,7 +162,11 @@ func dnsChain(exit string, in Inbound, public, user []byte) (config.Chain, error
 	if err != nil {
 		return config.Chain{}, err
 	}
-	carrierStage, err := stage(map[string]any{"type": carrier.DNSName, "resolvers": resolvers})
+	co := map[string]any{"type": carrier.DNSName, "resolvers": resolvers}
+	if itself != "" {
+		co["records"] = map[string]string{itself: "txt"}
+	}
+	carrierStage, err := stage(co)
 	if err != nil {
 		return config.Chain{}, err
 	}
@@ -405,11 +410,14 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 		so["fragment"] = true
 	case config.FormSNI:
 		so["fragment"] = tinyPieces
-	case config.FormH3, config.FormH3STUN:
+	case config.FormH3, config.FormH3STUN, config.FormH3DNS:
 		// QUIC's ClientHello goes whole, in QUIC's own packets.
 		so["http3"] = true
-		if form == config.FormH3STUN {
+		switch form {
+		case config.FormH3STUN:
 			so["first"] = config.FormSTUN
+		case config.FormH3DNS:
+			so["first"] = config.FormDNS
 		}
 		delete(so, "fragment")
 	case config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
@@ -474,7 +482,7 @@ func withGiven(chains []config.Chain, given hellos.Given) error {
 	if err := json.Unmarshal(s.Options, &so); err != nil {
 		return err
 	}
-	so["hello"] = hellos.Option{As: s.Form(), Given: given}
+	so["hello"] = hellos.Option{As: s.Form(), Given: given.Clients()}
 	st, err := stage(so)
 	if err != nil {
 		return err
@@ -608,8 +616,7 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]b
 }
 
 // wayChains are the chains of way in i, as in reaches it: one for each of
-// its forms, and through each of its relays. One over HTTP/3 that begins as a
-// call does goes before one that does not.
+// its forms, and through each of its relays.
 func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []byte, ech map[string][]byte, u *User) ([]config.Chain, error) {
 	var c config.Chain
 	var err error
@@ -641,7 +648,7 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 	case InboundQUIC:
 		c, err = quicChain(exit, in, pin, public, userKey)
 	case InboundDNS:
-		c, err = dnsChain(exit, in, public, userKey)
+		c, err = dnsChain(exit, in, f.itselfKey(in), public, userKey)
 	}
 	if err != nil {
 		return nil, err
@@ -669,7 +676,7 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 		chains = append(chains, fc)
 	}
 	if in.Type == InboundXHTTP && in.HTTP3 {
-		over3 := []string{config.FormH3STUN, config.FormH3}
+		over3 := in.over3()
 		if slices.Contains(forms, config.FormECH) {
 			over3 = slices.Insert(over3, 0, config.FormH3ECH)
 			if len(in.Forms) == 1 {
@@ -734,7 +741,7 @@ func (s *Server) userProfile(name string) (config.Profile, error) {
 	if !f.hasWays() {
 		return config.Profile{}, errNoWays
 	}
-	return UserProfile(f, s.public, s.pins(f), s.ech.configs(), &u)
+	return UserProfile(s.located(f), s.public, s.pins(f), s.ech.configs(), &u)
 }
 
 // errNoWays is why a server with no way in on gives no links.
@@ -752,7 +759,7 @@ func (s *Server) KeylessLink() (string, error) {
 	if !f.hasWays() {
 		return "", errNoWays
 	}
-	p, err := UserProfile(f, s.public, s.pins(f), s.ech.configs(), nil)
+	p, err := UserProfile(s.located(f), s.public, s.pins(f), s.ech.configs(), nil)
 	if err != nil {
 		return "", err
 	}

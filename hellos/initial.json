@@ -3,5 +3,6 @@
   "ttl": 0,
   "split": 2,
   "record": 5,
+  "dns": ["googleapis.com", "cloudfront.net", "akamaiedge.net", "icloud.com"],
   "forms": ["whole", "decoy", "oob", "split", "disorder", "records", "ech", "pieces", "sni"]
 }

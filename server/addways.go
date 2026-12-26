@@ -499,6 +499,9 @@ type WayView struct {
 	Mode        string   `json:"mode,omitempty"`
 	Plain       bool     `json:"plain,omitempty"`
 	HTTP3       bool     `json:"http3,omitempty"`
+	// HTTP3First is what goes first over HTTP/3, for an XHTTP way over TLS, also
+	// while it does not go over that: what holds if nothing was named.
+	HTTP3First []string `json:"http3_first,omitempty"`
 	// Cert is what the way's certificate is, where it has one.
 	Cert        *WayCert `json:"cert,omitempty"`
 	Decoy       string   `json:"decoy,omitempty"`
@@ -507,10 +510,13 @@ type WayView struct {
 	Resolvers   []string `json:"resolvers,omitempty"`
 	Record      string   `json:"record,omitempty"`
 	Stealth     bool     `json:"stealth,omitempty"`
-	Ports       string   `json:"ports,omitempty"`
-	Obfs        bool     `json:"obfs,omitempty"`
-	SSHUser     string   `json:"ssh_user,omitempty"`
-	Banner      string   `json:"banner,omitempty"`
+	// Direct is whether links have clients ask the server itself on a DNS
+	// way, and where.
+	Direct  *WayDirect `json:"direct,omitempty"`
+	Ports   string     `json:"ports,omitempty"`
+	Obfs    bool       `json:"obfs,omitempty"`
+	SSHUser string     `json:"ssh_user,omitempty"`
+	Banner  string     `json:"banner,omitempty"`
 	// Peers and Secret are a TURN way's: where it may relay to besides
 	// this machine, and what its users' credentials are made with (for
 	// another server's WebRTC way to name it). Relays are a WebRTC way's.
@@ -523,6 +529,14 @@ type WayView struct {
 	// server is not running.
 	State string `json:"state,omitempty"`
 	Error string `json:"error,omitempty"`
+}
+
+// WayDirect is how it stands with asking the server itself on its DNS way.
+type WayDirect struct {
+	On bool `json:"on"`
+	// Address is where it is asked, on port 53: "" where no address of the
+	// machine's is known, and links cannot say one.
+	Address string `json:"address,omitempty"`
 }
 
 // reach is where clients reach a way, as people read it.
@@ -559,12 +573,21 @@ func (s *Server) wayView(f *File, i int) WayView {
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
 		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
 	switch in.Type {
+	case InboundXHTTP:
+		if !in.Plain {
+			v.HTTP3First = in.http3First()
+		}
 	case InboundSSH:
 		v.SSHUser = in.User
 	case InboundTURN:
 		v.Peers, v.Secret = in.Peers, in.Secret
 	case InboundWebRTC:
 		v.Relays = in.Relays
+	case InboundDNS:
+		v.Direct = &WayDirect{On: f.asksItself(in)}
+		if at := s.located(f).itselfAt(in); v.Direct.On && at.IsValid() {
+			v.Direct.Address = at.String()
+		}
 	}
 	if in.viaCDN() {
 		names := []string{in.Host}
@@ -687,14 +710,19 @@ type ChangeWayRequest struct {
 	Resolvers   *[]string `json:"resolvers,omitempty"`
 	Record      *string   `json:"record,omitempty"`
 	Stealth     *bool     `json:"stealth,omitempty"`
-	Ports       *string   `json:"ports,omitempty"`
+	// Direct has links say where clients ask the server itself on a DNS way,
+	// or not (Inbound.Direct).
+	Direct *bool   `json:"direct,omitempty"`
+	Ports  *string `json:"ports,omitempty"`
 	// Obfs true scrambles a QUIC way's packets (with a new password if
 	// it had none), false stops it.
 	Obfs *bool `json:"obfs,omitempty"`
-	// HTTP3 has an XHTTP way over TLS offer HTTP/3 as well, or not.
-	HTTP3   *bool   `json:"http3,omitempty"`
-	SSHUser *string `json:"ssh_user,omitempty"`
-	Banner  *string `json:"banner,omitempty"`
+	// HTTP3 has an XHTTP way over TLS offer HTTP/3 as well, or not; HTTP3First
+	// replaces what goes first there (none: the usual).
+	HTTP3      *bool     `json:"http3,omitempty"`
+	HTTP3First *[]string `json:"http3_first,omitempty"`
+	SSHUser    *string   `json:"ssh_user,omitempty"`
+	Banner     *string   `json:"banner,omitempty"`
 	// Peers are where a TURN way may relay to besides this machine;
 	// Relays, the relays a WebRTC way is reached through (all of them).
 	Peers  *[]string `json:"peers,omitempty"`
@@ -738,6 +766,7 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	set(&in.Banner, req.Banner)
 	list(&in.ServerNames, req.ServerNames)
 	list(&in.Forms, req.Forms)
+	list(&in.HTTP3First, req.HTTP3First)
 	list(&in.Resolvers, req.Resolvers)
 	list(&in.Peers, req.Peers)
 	list(&in.Clean, req.Clean)
@@ -773,6 +802,10 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	}
 	if req.Stealth != nil {
 		in.Stealth = *req.Stealth
+	}
+	if req.Direct != nil {
+		direct := *req.Direct
+		in.Direct = &direct
 	}
 	if req.HTTP3 != nil {
 		in.HTTP3 = *req.HTTP3

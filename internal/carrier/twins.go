@@ -221,5 +221,6 @@ func (p *pool) pickTwin(first *resolver, t dnsmessage.Type, asked dnsmessage.Typ
 }
 
 // Twins reports whether the link sends twin queries now
-// (transport.Twinner): the wire marks its queries while it does.
-func (p *pool) Twins() bool { return p.twinsOn.Load() }
+// (transport.Twinner): the wire marks its queries while it does. So it does while the
+// tunnel's server is asked itself beside the resolvers, or is, and may fall silent.
+func (p *pool) Twins() bool { return p.twinsOn.Load() || p.its != nil && p.its.twins() }
