@@ -1434,7 +1434,8 @@ bytes:
   no more, of which none is used, in two rounds: through 4, 8, 12, 16, 20 and 24 at
   once (where none is made, through those again, that were not told of, and 30); then
   through each number from the last that was not enough to the first that was, both once
-  more, and the step below too where that one turns out to be enough. Each round is
+  more and those between them twice, and the step below too where that one turns out to be
+  enough. Each round is
   waited out, half a second or two round trips and 100 ms, 2.5 s at the most: before
   core v0.90.0 32 connections were begun at once and the first few made were enough,
   so that one lost, or late behind an upload, had the CDN farther than it is, and the
