@@ -5,6 +5,7 @@ package engine
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -33,6 +34,8 @@ type learnedLimits struct {
 	// ports are of what goes over QUIC, and conns of what goes over TCP, by the kind.
 	ports map[string]*learnedBy[*udpway.Limits, udpway.Learned]
 	conns map[string]*learnedBy[*limits.Limits, limits.Learned]
+	// seats count the connections there are over each way of a server (seatsOf).
+	seats map[string]*transport.Seats
 }
 
 // portsName is what is learned of the ports of QUIC's ways is kept under between runs:
@@ -123,8 +126,35 @@ func (e *Engine) limitsOn(network, kind string) *limits.Limits {
 	return by.here(e, network)
 }
 
-// learns gives env what is learned of ways like c's.
+// seatsOf counts the connections over c's way of its server, which may let the device have
+// only so many at once: with all that go over it, however they begin.
+func (e *Engine) seatsOf(c config.Chain) *transport.Seats {
+	way, _, port, ok := wayOf(c)
+	if !ok || c.Peer() == "" {
+		return nil
+	}
+	var o struct {
+		Host string `json:"host"`
+	}
+	json.Unmarshal(c.Session.Options, &o)
+	key := fmt.Sprintf("%s %s:%d %s", c.Peer(), way, port, o.Host)
+	p := &e.limits
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.seats[key]
+	if s == nil {
+		if p.seats == nil {
+			p.seats = map[string]*transport.Seats{}
+		}
+		s = &transport.Seats{}
+		p.seats[key] = s
+	}
+	return s
+}
+
+// learns gives env what is learned of ways like c's, and the count of their connections.
 func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
+	env.Seats = e.seatsOf(c)
 	env.PortLimits = func() *udpway.Limits { return e.portsOn(e.networkNow(), "") }
 	switch kind, over3 := limitKind(c); {
 	case over3:

@@ -54,16 +54,17 @@ type bundle struct {
 	mu      sync.Mutex
 	n       uint32 // the last one's number
 	making  int
-	failed  int // in a row
-	packets int // after how many the network stops one, as last known
-	setup   int // how many making the last one took
+	takes   time.Duration // how long making one takes
+	failed  int           // in a row
+	packets int           // after how many the network stops one, as last known
+	setup   int           // how many making the last one took
 	share   int
 }
 
 // connect makes a way's connection to the server: one, or, where it was learned that the
 // network stops each after few packets and nothing else carries, many short ones.
-func (t *tunnel) connect(ctx context.Context) (*leg, error) {
-	l, err := t.connectOne(ctx)
+func (t *tunnel) connect(ctx context.Context, what place) (*leg, error) {
+	l, err := t.connectOne(ctx, what)
 	if err != nil {
 		return nil, err
 	}
@@ -109,12 +110,16 @@ func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
 		return l
 	}
 	rand.Read(b.id[:])
-	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: tookOf(l), Changed: b.poke, Stopped: b.stopped})
+	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: tookOf(l), Changed: b.poke, Stopped: b.stopped, Most: t.seats.Allow, Tight: func() bool { return tight(t.seats.Most()) }})
 	b.add(l)
 	go b.keep()
 	return &leg{conn: b.st, raw: bundledRaw{l.raw, b.st}, close: b.close, resume: true, leaves: l.leaves, fills: l.fills, shorts: true,
 		short: b, rtt: tookOf(l), meter: b.meter, news: b.st.Heard, shown: l.shown}
 }
+
+// tight reports whether most connections, which the server lets a device have over the way,
+// are so few that short ones are to be let go as soon as they are done.
+func tight(most int) bool { return most > 0 && most < 2*short.Most }
 
 // tookOf is how long a word takes to the server and back over l, as its handshake did.
 func tookOf(l *leg) time.Duration {
@@ -202,9 +207,13 @@ func (b *bundle) keep() {
 	retry := time.NewTimer(time.Hour)
 	defer retry.Stop()
 	for {
-		want, ready, most := b.st.Need()
 		b.mu.Lock()
-		more := min(want-ready, most) - b.making
+		takes := b.takes
+		b.mu.Unlock()
+		want, ready, most := b.st.Need(takes)
+		room, changed := b.t.seats.Room(0) // of those being made it knows
+		b.mu.Lock()
+		more := min(min(want-ready, most)-b.making, room)
 		if b.failed > 0 {
 			more = min(more, 1-b.making) // one at a time, until one is made again
 		}
@@ -213,8 +222,12 @@ func (b *bundle) keep() {
 		for range more {
 			go b.dial(retry)
 		}
+		if room > 0 {
+			changed = nil // it is not for that that there are no more
+		}
 		select {
 		case <-b.pokes:
+		case <-changed:
 		case <-retry.C:
 		case <-b.st.Done():
 			b.meter.Cut()
@@ -244,7 +257,8 @@ func (b *bundle) dial(retry *time.Timer) {
 		b.mu.Lock()
 	}
 	b.mu.Unlock()
-	l, err := b.t.connectOne(ctx)
+	began := time.Now()
+	l, err := b.t.connectOne(ctx, toReplace)
 	if err == nil && !l.shorts {
 		l.close()
 		err = errors.New("the server takes no short connections any more")
@@ -255,6 +269,11 @@ func (b *bundle) dial(retry *time.Timer) {
 		b.failed++
 	} else {
 		b.failed = 0
+		if took := time.Since(began); b.takes == 0 {
+			b.takes = took
+		} else {
+			b.takes = (3*b.takes + took) / 4
+		}
 	}
 	failed := b.failed
 	b.mu.Unlock()
@@ -342,7 +361,7 @@ func (ss *Sessions) joinShort(ctx context.Context, sec *Secured, cfg ServerConfi
 	ss.mu.Lock()
 	st, first := ss.shorts[name], false
 	if st == nil && h.N == 1 {
-		st, first = short.New(short.Config{Log: cfg.logger(), RTT: h.RTT}), true
+		st, first = short.New(short.Config{Log: cfg.logger(), RTT: h.RTT, Tight: func() bool { return tight(cfg.deviceConns()) }}), true
 		ss.shorts[name] = st
 	}
 	ss.mu.Unlock()
@@ -350,12 +369,12 @@ func (ss *Sessions) joinShort(ctx context.Context, sec *Secured, cfg ServerConfi
 	sec.conn.Cork(corkFor)
 	if st == nil {
 		// Of a way that is over here: the client begins another.
-		sec.conn.Write(short.AppendWelcome(nil, short.WelcomeGone))
+		sec.conn.Write(short.AppendWelcome(nil, short.WelcomeGone, 0))
 		time.Sleep(2 * corkFor)
 		sec.Close()
 		return
 	}
-	sec.conn.Write(short.AppendWelcome(nil, short.WelcomeAdded))
+	sec.conn.Write(short.AppendWelcome(nil, short.WelcomeAdded, sec.mostSaid(cfg)))
 	c, err := st.Add(sec.conn, h, nil)
 	if err != nil {
 		sec.release()
@@ -364,12 +383,17 @@ func (ss *Sessions) joinShort(ctx context.Context, sec *Secured, cfg ServerConfi
 		}
 		return
 	}
+	sec.seat.carries(c)
 	if !first {
 		// The way runs under the first one's pass.
 		sec.release()
 		<-c.Done()
 		return
 	}
+	go func() {
+		<-c.Done()
+		sec.seat.leave() // the way goes on over the others
+	}()
 	way := &Secured{conn: streamed{st}, pass: sec.pass, user: sec.user, resume: true, leaves: sec.leaves, fills: sec.fills, way: sec.way, short: true}
 	sec.pass = nil
 	defer ss.forgetShort(name)

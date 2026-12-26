@@ -293,6 +293,20 @@ type ServerConfig struct {
 	// Name is the way in as the log names it, as "reality:8443"; Way if
 	// not set.
 	Name string
+	// DeviceConns, if set, says how many connections a device may have over the way at
+	// once (seats.go), two at the least; 0, any number. It is asked as each is made.
+	DeviceConns func() int
+}
+
+// deviceConns is how many connections a device may have over the way; 0, any number.
+func (cfg *ServerConfig) deviceConns() int {
+	if cfg.DeviceConns == nil {
+		return 0
+	}
+	if n := cfg.DeviceConns(); n > 0 {
+		return max(n, 2)
+	}
+	return 0
 }
 
 // DefaultMostStreams is how many streams a session may have open at once
@@ -357,7 +371,10 @@ type Secured struct {
 	// short: it is the many connections a way is made of, not one.
 	short bool
 	way   Way
-	done  sync.Once
+	// dev is the device it is of, and seat, its place among that's connections.
+	dev  deviceKey
+	seat *seat
+	done sync.Once
 }
 
 // secured is what a session runs over: a connection (*noise.Conn), or many that are one.
@@ -402,7 +419,9 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secured, error) {
 	way := Way{Kind: cfg.Way, From: from}
 	var pass *Pass
+	name := ""
 	admit := func(user, device []byte) (noise.Refusal, bool) {
+		name = hex.EncodeToString(device)
 		if cfg.Gate == nil {
 			return noise.Admitted, true
 		}
@@ -433,7 +452,7 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 	}
 	conn.Cork(corkFor)
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, way: way}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, way: way, dev: deviceOf(user, name, from)}, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

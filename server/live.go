@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -53,6 +54,8 @@ type ways struct {
 
 	mu sync.Mutex
 	by map[string]*running // by wayKey
+	// most is how many connections a device may have over each way that has such a bound.
+	most atomic.Pointer[map[string]int]
 }
 
 // wayKey is a way in as it is written: two ways are the same way when
@@ -61,6 +64,7 @@ func wayKey(in Inbound) string {
 	in.Direct = nil                   // followed as the way runs (Server.itselfZones)
 	in.HTTP3First = nil               // for the links alone
 	in.BlockAfter, in.BlockFor = 0, 0 // followed too (Server.followGuessers)
+	in.DeviceConnections = 0          // and this (ways.apply)
 	b, _ := json.Marshal(in)
 	return string(b)
 }
@@ -75,12 +79,14 @@ func (w *ways) apply(f *File) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.s.followGuessers(f)
-	want := map[string]bool{}
+	want, most := map[string]bool{}, map[string]int{}
 	for _, in := range f.Inbounds {
 		if !in.Disabled {
 			want[wayKey(in)] = true
+			most[wayKey(in)] = in.DeviceConnections
 		}
 	}
+	w.most.Store(&most)
 	for k, r := range w.by {
 		if !want[k] {
 			w.stop(r)
@@ -132,6 +138,8 @@ func (w *ways) start(in Inbound) *running {
 	cfg.Way = in.Type
 	cfg.Name = wayName(in)
 	cfg.OverDNS = in.Type == InboundDNS
+	key := wayKey(in)
+	cfg.DeviceConns = func() int { return (*w.most.Load())[key] }
 	serve, closers, err := w.s.open(ctx, in, cfg)
 	if err != nil {
 		cancel()

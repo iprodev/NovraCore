@@ -156,6 +156,12 @@ const (
 	CertACME = "acme" // from Let's Encrypt, for the inbound's name
 )
 
+// How many connections over a way a device may be bound to (Inbound.DeviceConnections).
+const (
+	leastDeviceConnections = 2
+	mostDeviceConnections  = 1000
+)
+
 // Inbound is one way in.
 type Inbound struct {
 	Type string `json:"type"`
@@ -304,6 +310,13 @@ type Inbound struct {
 	BlockAfter int      `json:"block_after,omitempty"`
 	BlockFor   int      `json:"block_for,omitempty"`
 	Peers      []string `json:"peers,omitempty"`
+
+	// DeviceConnections is how many connections a device may have over the way at once, all
+	// of its sessions' together, from 2 up; any number if not given. An app holds two of
+	// them where nothing is wrong. Where the network stops each after a few packets it goes
+	// over many short ones, which fewer than 8 at once make slow: 16 and more leave them
+	// as they are.
+	DeviceConnections int `json:"device_connections,omitempty"`
 
 	// Relays, for WebRTC, are TURN relays it can be reached through:
 	// links give a way through each beside the way straight to it.
@@ -1020,6 +1033,14 @@ func (in Inbound) validate() error {
 	}
 	if in.BlockFor < 0 || in.BlockFor > int(mostBlockFor/time.Second) {
 		return fmt.Errorf("block_for: 1 to %d seconds", int(mostBlockFor/time.Second))
+	}
+	if in.DeviceConnections != 0 {
+		switch {
+		case in.Type == InboundTURN:
+			return errors.New("device_connections is not for TURN")
+		case in.DeviceConnections < leastDeviceConnections || in.DeviceConnections > mostDeviceConnections:
+			return fmt.Errorf("device_connections: %d to %d, or 0 for any number", leastDeviceConnections, mostDeviceConnections)
+		}
 	}
 	if in.Type != InboundQUIC && in.Type != InboundTURN && in.Ports != "" {
 		return errors.New("ports are for QUIC and TURN")

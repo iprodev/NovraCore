@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -92,6 +93,9 @@ type tunnel struct {
 	noShorts atomic.Bool
 	whole    bool
 	beside   atomic.Bool
+	seats    *transport.Seats // transport.Env.Seats
+	// waitedFor, under mu, are those that judge waits for, the first the longest.
+	waitedFor []*waited
 	// quiet: the engine is leaving the stage, which makes its ways again
 	// no more (Quiet).
 	quiet atomic.Bool
@@ -157,7 +161,7 @@ const MaxLanes = 4
 func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
 	t.dial, t.keep, t.key, t.split, t.renew, t.log, t.ways = dial, env.Keep, ks.id(), env.Split, env.Renew, log, env.Ways
 	t.heldAfter, t.prove, t.proveSize, t.trial, t.limits = env.HeldAfter, env.Prove, env.ProveSize, env.Trial, env.Limits
-	t.whole = env.Whole
+	t.whole, t.seats = env.Whole, env.Seats
 	t.beside.Store(env.Beside)
 	t.wantLanes.Store(int32(min(max(env.Lanes, 1), MaxLanes)))
 	t.lanes = []*lane{newLane(0)}
@@ -174,14 +178,74 @@ const (
 	politeMost = 200 * time.Millisecond
 )
 
+// place is what a connection is made for, where the server lets the device have only so
+// many (transport.Seats).
+type place int
+
+const (
+	// toBegin: nothing goes without it, and where there is no room the server says so.
+	toBegin place = iota
+	// toReplace: it comes in another's place, and has the room that is left for such.
+	toReplace
+	// toAdd: it is one more, beside which there is to be room for another's replacement.
+	toAdd
+)
+
+// errNoRoom: the server lets the device have no more connections over the way.
+var errNoRoom = errors.New("session: the server lets the device have no more connections over this way")
+
+// take counts the connection about to be made.
+func (t *tunnel) take(ctx context.Context, what place) error {
+	switch what {
+	case toBegin:
+		t.seats.Take()
+		return nil
+	case toAdd:
+		if !t.seats.TryTake(1) {
+			return errNoRoom
+		}
+		return nil
+	}
+	for {
+		_, changed := t.seats.Room(0)
+		if t.seats.TryTake(0) {
+			return nil
+		}
+		// One that is only waited for, in case it answers yet (judge), gives its place.
+		t.giveUpOne()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return errNoRoom
+		}
+	}
+}
+
+// waited is a connection in whose place another was taken, waited for in case it answers yet
+// (judge); up has it given up.
+type waited struct{ up chan struct{} }
+
+// giveUpOne has the one waited for longest be given up.
+func (t *tunnel) giveUpOne() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.waitedFor) > 0 {
+		close(t.waitedFor[0].up)
+		t.waitedFor = t.waitedFor[1:]
+	}
+}
+
 // connectOne makes a connection to the server, its packets counted. It
 // returns soon after ctx is done, whatever the dial waits for, and what it
 // returns is closed without waiting for what is under way on it.
-func (t *tunnel) connectOne(ctx context.Context) (*leg, error) {
+func (t *tunnel) connectOne(ctx context.Context, what place) (*leg, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
+	}
+	if err := t.take(ctx, what); err != nil {
+		return nil, err
 	}
 	m := &wire.Meter{}
 	type dialled struct {
@@ -192,7 +256,9 @@ func (t *tunnel) connectOne(ctx context.Context) (*leg, error) {
 	go func() {
 		l, err := t.dial(wire.With(ctx, m))
 		if l != nil {
-			l.meter, l.close = m, soonClosed(l.close, m)
+			l.meter, l.close = m, soonClosed(l.close, m, t.seats.Leave)
+		} else {
+			t.seats.Leave()
 		}
 		done <- dialled{l, err}
 	}()
@@ -217,8 +283,9 @@ func (t *tunnel) connectOne(ctx context.Context) (*leg, error) {
 
 // soonClosed closes a connection with polite, as its kind is closed, and then
 // what it runs over, m's sockets: those too where polite takes longer than
-// politeMost, which it is not waited for beyond. It is done once.
-func soonClosed(polite func(), m *wire.Meter) func() {
+// politeMost, which it is not waited for beyond; and then says so with over. It is
+// done once.
+func soonClosed(polite func(), m *wire.Meter, over func()) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -229,6 +296,7 @@ func soonClosed(polite func(), m *wire.Meter) func() {
 			case <-time.After(politeMost):
 			}
 			m.Cut()
+			over()
 		})
 	}
 }
@@ -246,6 +314,7 @@ func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
 		o.short, o.bundle, o.rtt, o.limits = true, l.short, l.rtt, nil
 		return o
 	}
+	o.onMost = t.seats.Allow
 	if ln.n == 0 && t.prove && t.proved.CompareAndSwap(false, true) {
 		o.ask = transport.ProofSize
 		if l.more {
@@ -297,7 +366,7 @@ func (t *tunnel) tell(n transport.WayNews) {
 // tellLeft tells the engine that own, which reached addr, is let go while it
 // answers, or as far as is known, if it was not told of it as one that held.
 func (t *tunnel) tellLeft(cs *clientSession, own *way, addr netip.Addr, lane int) {
-	if cs == nil || cs.d == nil || own == nil || !cs.d.carries(own) || own.told.Swap(true) {
+	if cs == nil || cs.d == nil || own == nil || !cs.d.carries(own) || own.told.Swap(true) && own.bundle == nil {
 		return
 	}
 	lived, carried, got, count := cs.d.state(own)
@@ -600,7 +669,11 @@ func (t *tunnel) session(ctx context.Context, ln *lane) (*clientSession, error) 
 		}
 		go dead.close() // the new one does not wait for it
 	}
-	l, err := t.connect(ctx)
+	what := toBegin
+	if ln.n > 0 || t.beside.Load() {
+		what = toAdd
+	}
+	l, err := t.connect(ctx, what)
 	if err != nil {
 		return nil, err
 	}
@@ -733,6 +806,9 @@ func (t *tunnel) startLanesLocked() {
 	if own := t.lane0().own; own != nil && own.short {
 		return // one of many connections is enough
 	}
+	if room, _ := t.seats.Room(1); room == 0 {
+		return // the server lets the device have no more
+	}
 	if cs := t.lane0().cs; cs == nil || cs.dead() {
 		return
 	}
@@ -766,7 +842,9 @@ func (t *tunnel) startLanesLocked() {
 			}()
 			_, err := t.session(ctx, ln)
 			if err != nil && !errors.Is(err, net.ErrClosed) {
-				t.log.Info("a connection to the server could not be opened; tried again later", "connection", connectionOf(ln.n, t.lanesWanted()), "again in", laneRetry, "err", err)
+				if !errors.Is(err, errNoRoom) {
+					t.log.Info("a connection to the server could not be opened; tried again later", "connection", connectionOf(ln.n, t.lanesWanted()), "again in", laneRetry, "err", err)
+				}
 				// Tried again by the next stream, after a while.
 				time.AfterFunc(laneRetry, func() {
 					t.mu.Lock()
@@ -867,23 +945,25 @@ func (t *tunnel) joinAs(ln *lane, cs *clientSession, l *leg, instead bool) (*way
 	instead = instead || !cs.d.answered()
 	l.raw.SetDeadline(time.Now().Add(handshakeTimeout))
 	err := writeHello(l.conn, hello{join: true, split: t.split, instead: instead && l.fills, id: cs.id, received: cs.d.hasReceived()})
-	var status byte
-	var peer uint64
+	var answer welcome
 	if err == nil {
-		status, peer, err = readWelcome(l.conn)
+		answer, err = readWelcome(l.conn)
 	}
 	l.raw.SetDeadline(time.Time{})
 	if err != nil {
 		l.close()
 		return nil, err
 	}
-	if status != welcomeJoined {
+	if answer.status != welcomeJoined {
 		// The leg stays open: the server waits for a new hello on it.
 		return nil, errGone
 	}
+	if l.short == nil { // each of short ones was told by itself
+		t.seats.Allow(answer.most)
+	}
 	o := t.optionsOf(ln, cs, l)
 	o.instead = instead
-	return cs.d.attachWay(legConn{l}, peer, o)
+	return cs.d.attachWay(legConn{l}, answer.received, o)
 }
 
 // lost is what the tunnel does when its own way in a lane's cs, which
@@ -962,7 +1042,7 @@ func (t *tunnel) restore(ln *lane, cs *clientSession) {
 			case <-dialled:
 			}
 		}()
-		l, err := t.connect(ctx)
+		l, err := t.connect(ctx, toBegin)
 		close(dialled)
 		cancel()
 		if err == nil && !l.resume {
@@ -1206,7 +1286,7 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 		case <-ctx.Done():
 		}
 	}()
-	l, err := t.connect(ctx)
+	l, err := t.connect(ctx, toReplace)
 	if err != nil {
 		return false, err
 	}
@@ -1341,7 +1421,7 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 			}
 		}
 	}()
-	l, err := t.connect(ctx)
+	l, err := t.connect(ctx, toReplace)
 	if answers.Load() {
 		if err == nil {
 			l.close()
@@ -1413,8 +1493,20 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 		cs.d.leave(old)
 		return
 	}
+	it := &waited{up: make(chan struct{})}
+	t.mu.Lock()
+	t.waitedFor = append(t.waitedFor, it)
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.waitedFor = slices.DeleteFunc(t.waitedFor, func(o *waited) bool { return o == it })
+	}()
 	wait := min(max(time.Since(began)+clientDurable.chokeAfter, time.Second), judgeMost)
-	for end := time.Now().Add(wait); time.Now().Before(end); {
+	upTo := time.NewTimer(wait)
+	defer upTo.Stop()
+	over := false
+	for !over {
 		if cs.d.heardSince(old, began) {
 			t.log.Info("the connection before answers too: the line had stalled; nothing is counted", "connection", connectionOf(ln.n, t.lanesWanted()))
 			t.tellLeft(cs, old, addr, ln.n)
@@ -1423,6 +1515,10 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 		}
 		select {
 		case <-time.After(50 * time.Millisecond):
+		case <-upTo.C:
+			over = true
+		case <-it.up:
+			over = true
 		case <-t.done:
 			cs.d.leave(old)
 			return
@@ -1548,7 +1644,7 @@ func (t *tunnel) replaceWay(ln *lane, cs *clientSession, old *way) error {
 		case <-ctx.Done():
 		}
 	}()
-	l, err := t.connect(ctx)
+	l, err := t.connect(ctx, toReplace)
 	if err != nil {
 		return err
 	}

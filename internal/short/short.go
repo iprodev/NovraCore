@@ -74,12 +74,16 @@ const (
 	// again each has its time anew.
 	blindEvery = 200 * time.Millisecond
 	// Ready is how many connections there are to be with room at the least. For each
-	// whose room was used up within usedLately there are to be moreEach more, Most at the
-	// most.
+	// whose room was used up within usedLately, or within twice as long as one takes to be
+	// made, there are to be moreEach more, Most at the most. One is enough while nothing
+	// but small words, of less than busyFrom bytes, went or came for idleAfter: the others
+	// are let go in their time, and the device's radio sleeps.
 	Ready      = 3
 	Most       = 12
 	moreEach   = 2
 	usedLately = 1200 * time.Millisecond
+	busyFrom   = 512
+	idleAfter  = 30 * time.Second
 	// A connection that nothing goes on is as good as new for freshFor; the client's end
 	// lets one go then that nothing went on yet, and the server's one on which nothing
 	// came for staleFor.
@@ -172,6 +176,11 @@ type Config struct {
 	// Stopped, if set, is told of a connection that the network stopped before all of its
 	// share came through.
 	Stopped func(c *Conn)
+	// Most, if set, is told how many connections the server says the device may have, 0 for
+	// any number, as each is welcomed; and Tight, if set, says whether there is room for so
+	// few that one is let go as soon as nothing more is due on it.
+	Most  func(n int)
+	Tight func() bool
 }
 
 // Stats are what a stream did.
@@ -225,7 +234,8 @@ type Stream struct {
 	late  []told
 	rtt   time.Duration
 	takes time.Duration // how long a piece lately took to be acknowledged, smoothed
-	used  []time.Time   // when connections were used up, within usedLately
+	used  []time.Time   // when connections were used up lately
+	busy  time.Time     // when more than a small word last went or came
 	heard time.Time     // when something last came
 	// back is when something came again after a while in which nothing did, and blind when a
 	// connection was last found late with nothing having come since.
@@ -285,7 +295,8 @@ func New(cfg Config) *Stream {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
-	s := &Stream{cfg: cfg, rtt: cfg.RTT, wake: make(chan struct{}, 1), done: make(chan struct{}), heard: time.Now()}
+	now := time.Now()
+	s := &Stream{cfg: cfg, rtt: cfg.RTT, wake: make(chan struct{}, 1), done: make(chan struct{}), heard: now, busy: now}
 	s.cond = sync.NewCond(&s.mu)
 	go s.tend()
 	return s
@@ -333,19 +344,33 @@ func (s *Stream) Stats() Stats {
 	return s.stats
 }
 
-// Need is how many connections there are to be with room, and how many there are; most is
-// how many more there may be at all.
-func (s *Stream) Need() (want, ready, most int) {
-	now := time.Now()
+// Need is how many connections there are to be with room, making one taking so long, and
+// how many there are; most is how many more there may be at all.
+func (s *Stream) Need(making time.Duration) (want, ready, most int) {
+	now, lately := time.Now(), max(usedLately, 2*making)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.used = slices.DeleteFunc(s.used, func(at time.Time) bool { return now.Sub(at) >= usedLately })
+	s.used = slices.DeleteFunc(s.used, func(at time.Time) bool { return now.Sub(at) >= lately })
 	for _, c := range s.conns {
 		if c.usable() && 2*c.room() >= c.share {
 			ready++
 		}
 	}
-	return min(Ready+moreEach*len(s.used), Most), ready, connsMost - len(s.conns)
+	if want = Ready; now.Sub(s.busy) >= idleAfter {
+		want = 1
+	}
+	return min(want+moreEach*len(s.used), Most), ready, connsMost - len(s.conns)
+}
+
+// moves notes that a piece of n bytes goes or came. Under mu.
+func (s *Stream) moves(n int, now time.Time) {
+	if n < busyFrom {
+		return
+	}
+	idle := now.Sub(s.busy) >= idleAfter
+	if s.busy = now; idle {
+		s.changed()
+	}
 }
 
 // Room is how much may go on the connections there are now.
@@ -359,6 +384,22 @@ func (s *Stream) Room() (n int) {
 	}
 	return n
 }
+
+// Owes is since when an answer is due on c and nothing came on it, zero where none is; and
+// spare, that nothing more is to go or come on it. Heard is when something last came.
+func (c *Conn) Owes() (since, heard time.Time, spare bool) {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if len(c.inflight) > 0 {
+		if since = c.inflight[0].at; c.heard.After(since) {
+			since = c.heard
+		}
+	}
+	return since, c.heard, c.gone || len(c.inflight) == 0 && !c.usable()
+}
+
+// End ends c: what is under way on it goes again on another.
+func (c *Conn) End() { c.s.lose(c) }
 
 // Done is closed once the stream goes over c no more.
 func (c *Conn) Done() <-chan struct{} { return c.done }
@@ -436,6 +477,7 @@ func (s *Stream) deal(now time.Time) {
 			if len(c.inflight) == 0 {
 				c.progress = now
 			}
+			s.moves(int(sp.to-sp.from), now)
 			c.queue, c.inflight = append(c.queue, sp), append(c.inflight, sp)
 			c.put += uint32(sp.to - sp.from)
 			c.spend(8+int(sp.to-sp.from), now)
@@ -469,6 +511,20 @@ func (s *Stream) nextPiece(most uint64) (sp span, ok bool) {
 func (s *Stream) lateAfter() time.Duration {
 	return max(lateLeast, lateTrips*s.rtt+lateMore, min(2*s.takes, lateMost))
 }
+
+// closes is when c, which is used up, is let go: closesAfter later, or, where there is room
+// for few, as soon as what the far end put on it last must have come. Under mu.
+func (s *Stream) closes(c *Conn) time.Time {
+	at := c.fullAt.Add(closesAfter)
+	if s.tight() {
+		if soon := c.went.Add(3*s.rtt/2 + 2*ackAfter); soon.Before(at) {
+			return soon
+		}
+	}
+	return at
+}
+
+func (s *Stream) tight() bool { return s.cfg.Tight != nil && s.cfg.Tight() }
 
 // write is c's writer.
 func (s *Stream) write(c *Conn) {
@@ -590,6 +646,7 @@ func (s *Stream) read(c *Conn) {
 		case frameData:
 			if ok = len(p) > 8; ok {
 				c.brought += uint32(len(p) - 8)
+				s.moves(len(p)-8, now)
 				ok = s.take(binary.BigEndian.Uint64(p), p[8:], now)
 			}
 			c.spend(len(p), now)
@@ -601,6 +658,13 @@ func (s *Stream) read(c *Conn) {
 				s.mu.Unlock()
 				s.end(errors.New("short: the server does not have the stream any more"))
 				return
+			}
+			if ok && s.cfg.Most != nil {
+				most := 0
+				if len(p) >= 3 {
+					most = int(binary.BigEndian.Uint16(p[1:]))
+				}
+				go s.cfg.Most(most)
 			}
 		case frameClose:
 			s.peerEnd = true
@@ -623,8 +687,14 @@ const (
 	WelcomeGone  = 1 // there is no such stream any more
 )
 
-// AppendWelcome appends the server's answer to a hello.
-func AppendWelcome(b []byte, status byte) []byte { return append(b, frameWelcome, 0, 1, status) }
+// AppendWelcome appends the server's answer to a hello; most is how many connections the
+// device may have over the way at once, 0 for any number.
+func AppendWelcome(b []byte, status byte, most int) []byte {
+	if most == 0 {
+		return append(b, frameWelcome, 0, 1, status)
+	}
+	return binary.BigEndian.AppendUint16(append(b, frameWelcome, 0, 3, status), uint16(min(most, 1<<16-1)))
+}
 
 // take puts bytes at their place. Under mu.
 func (s *Stream) take(at uint64, b []byte, now time.Time) bool {
@@ -921,7 +991,7 @@ func (s *Stream) due(now time.Time) (next time.Duration, stopped []*Conn) {
 				s.drop(c)
 			}
 		case !c.fullAt.IsZero():
-			if in(c.fullAt.Add(closesAfter)) && len(c.inflight) == 0 {
+			if in(s.closes(c)) && len(c.inflight) == 0 {
 				s.drop(c)
 			}
 		case s.cfg.Client && c.spent == 0:
@@ -962,7 +1032,7 @@ func (s *Stream) forWords(now time.Time) *Conn {
 		}
 	}
 	for _, c := range s.conns {
-		if c.lateAt.IsZero() && c.room() >= -ackBeyond && now.Sub(c.fullAt) < closesAfter/2 {
+		if c.lateAt.IsZero() && c.room() >= -ackBeyond && now.Sub(c.fullAt) < s.closes(c).Sub(c.fullAt)/2 {
 			return c
 		}
 	}

@@ -290,6 +290,10 @@ type Try struct {
 	// Limit is what the client learned there of how much the network lets a connection
 	// of the way's kind carry, where it stopped one lately. Clients from 0.90 on.
 	Limit *Limit `json:"limit,omitempty"`
+	// Short is how it fared as a way of many short connections, where the network stops
+	// each of the kind's after a few packets: one row is of all of them. Clients from 0.91
+	// on.
+	Short *Short `json:"short,omitempty"`
 	// Names are those shown in the place of the server's own on the connections
 	// this one took, by a way behind a decoy, in the order they were tried, and
 	// how each fared: the last is that of the connection it is about, where one
@@ -317,6 +321,19 @@ type Limit struct {
 	MS      int `json:"ms,omitempty"`
 	Renewed int `json:"renewed,omitempty"`
 	Stopped int `json:"stopped,omitempty"`
+}
+
+// Short is how a way fared that went over short connections: how many there were, on how
+// many something did not come in time, and how many of those the network had stopped; and
+// of the last, how many bytes it was to carry, Share, after how many packets the network
+// stops one, Packets, and how many making one took, Setup.
+type Short struct {
+	Conns   int `json:"conns"`
+	Late    int `json:"late,omitempty"`
+	Stopped int `json:"stopped,omitempty"`
+	Share   int `json:"share,omitempty"`
+	Packets int `json:"packets,omitempty"`
+	Setup   int `json:"setup,omitempty"`
 }
 
 // NameTry is a name that was shown on a connection, and how it fared there.

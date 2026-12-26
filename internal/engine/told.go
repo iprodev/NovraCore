@@ -66,6 +66,8 @@ type attempt struct {
 	shown  string // the name its decoy showed (transport.Shows), where known
 	// names are those shown before that, on connections that came to nothing.
 	names []relay.NameTry
+	// short is transport.WayNews.Short.
+	short *transport.ShortWay
 }
 
 // KeptMemory keeps what the engine gives it between runs, by a name of the
@@ -154,6 +156,9 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 		try.Why = why(a.err)
 		return try, true
 	}
+	if s := a.short; s != nil {
+		try.Short = &relay.Short{Conns: s.Made, Late: s.Late, Stopped: s.Stopped, Share: s.Share, Packets: s.Packets, Setup: s.Setup}
+	}
 	try.LivedMS = int(a.proof.lived.Milliseconds())
 	if c := a.proof.count; c != (wire.Count{}) {
 		try.Packets = []int{c.PacketsUp, c.PacketsDown}
@@ -225,12 +230,17 @@ func (e *Engine) madeWay(s *session, network string, c config.Chain, a attempt) 
 // lived and what went over it. Of one of which nothing is known, only that
 // it connected, if it was not told so.
 func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.WayNews) {
-	a := attempt{proof: proof{lived: n.Lived, count: n.Count}, shown: n.Shown}
+	a := attempt{proof: proof{lived: n.Lived, count: n.Count}, shown: n.Shown, short: n.Short}
+	if n.Short != nil && n.Held {
+		// One row is told of it, once it is over: what it says is of all its connections.
+		e.shortSoFar(network, c, n)
+		return
+	}
 	switch {
 	case n.Choked, n.Lost && n.Counted && (n.Lived < transport.YoungFor || n.Received < transport.ProofSize):
 		// Silent while another answered; or cut soon.
 		a.err, a.proof.health = errChoked, choked
-	case n.Lost && n.Told, !n.Lost && !n.Held && !n.Left:
+	case n.Lost && n.Told && n.Short == nil, !n.Lost && !n.Held && !n.Left:
 		return // told so; or made just now
 	case n.Received >= transport.ProofSize && (!n.Lost || n.Counted):
 		a.proof.health = healthy
@@ -250,7 +260,7 @@ func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.
 		u.told[d] = wayTold{n.Made, stopped}
 	}
 	m, made := u.made[d]
-	if made = made && n.Lane == 0 && !n.Told; made {
+	if made = made && n.Lane == 0 && (!n.Told || n.Short != nil); made {
 		delete(u.made, d)
 		a.took, a.phases, a.names = m.a.took, m.a.phases, m.a.names
 	}
@@ -262,6 +272,25 @@ func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.
 	s.tellSoon(made && n.Held)
 }
 
+// shortSoFar keeps how a way of c's that goes over short connections fares, for its server
+// to be told of it all the same where the application is gone before the way is.
+func (e *Engine) shortSoFar(network string, c config.Chain, n transport.WayNews) {
+	u := &e.untold
+	u.mu.Lock()
+	if u.made == nil {
+		u.made = map[string]madeWay{}
+	}
+	m, ok := u.made[c.Digest()]
+	if !ok {
+		m = madeWay{network: network, chain: c}
+	}
+	m.at = time.Now()
+	m.a.proof, m.a.shown, m.a.short = proof{health: healthy, lived: n.Lived, count: n.Count}, n.Shown, n.Short
+	u.made[c.Digest()] = m
+	u.mu.Unlock()
+	e.saveTries()
+}
+
 // fateOfChosen has the server told, the session s about to end, what became
 // of the way in use, if it was not yet: that it was let go while it answered.
 func (e *Engine) fateOfChosen(s *session) {
@@ -270,7 +299,7 @@ func (e *Engine) fateOfChosen(s *session) {
 	}
 	if own, ok := ownOf(s.chain); ok && own.Silent == 0 {
 		e.fateOf(s, s.network, s.held().Chains[s.index], transport.WayNews{
-			Left: true, Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count, Shown: own.Shown,
+			Left: true, Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Received: own.Received, Count: own.Count, Shown: own.Shown, Short: own.Short,
 		})
 	}
 }

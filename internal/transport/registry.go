@@ -78,6 +78,9 @@ type Env struct {
 	// one connection, and not many short ones (limits.Limits.Short), until the chain is the
 	// one in use (InUse). Whole: it never is made of short ones.
 	Beside, Whole bool
+	// Seats counts the device's connections over this way of the server's, where that lets
+	// it have only so many.
+	Seats *Seats
 	// Trial lets one connection made on trial through at a time, of all the
 	// stages' that carry the session, and the engine's own.
 	Trial *Gate

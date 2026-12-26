@@ -192,7 +192,7 @@ func newPair(l *line, share int) *pair {
 			case <-p.a.Done():
 				return
 			}
-			want, ready, most := p.a.Need()
+			want, ready, most := p.a.Need(0)
 			p.mu.Lock()
 			p.most = max(p.most, connsMost-most)
 			more := min(want-ready, most) - p.making

@@ -425,9 +425,10 @@ type way struct {
 	ports   ports
 	movedAt time.Time
 	shown   string // wayOptions'
-	// short and bundle are wayOptions'.
+	// short, bundle and onMost are wayOptions'.
 	short  bool
 	bundle *bundle
+	onMost func(int)
 	// last is a way over DNS: it answers soon, its queries being small,
 	// and carries little, and so it carries the session's bytes only
 	// while no other way answers, however soon it answers.
@@ -918,6 +919,9 @@ type wayOptions struct {
 	// limits, if not nil, is what was learned of how much a connection like the way's
 	// carries before the network stops it.
 	limits *limits.Limits
+	// onMost, if not nil, is told how many connections the server lets the device have
+	// over the way, 0 for any number, as a new session begins on it.
+	onMost func(int)
 	// short: the way is made of many short connections, bundle being the client's end of
 	// them; rtt, how long a word takes on it there and back, where that is known.
 	short  bool
@@ -954,7 +958,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, shown: o.shown, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -1881,7 +1885,12 @@ func (d *durable) readLoop(w *way) {
 			}
 		case frameWelcome:
 			// A new session's answer, which comes before its bytes.
-			ok = len(p) == welcomeSize && p[0] == welcomeNew
+			var a welcome
+			if a, ok = welcomeOf(p); ok {
+				if ok = a.status == welcomeNew; ok && w.onMost != nil {
+					go w.onMost(a.most)
+				}
+			}
 		case frameLeave:
 			if ok = w.leaves && len(p) == 16 && d.ackFrom(binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), now); !ok || w.gone {
 				break
@@ -2057,6 +2066,45 @@ func (d *durable) askOthers(w *way, now time.Time) {
 		o.pingNow = true
 		o.kick()
 	}
+}
+
+// owes is since when an answer is due on w and nothing came on it, zero where none is; when
+// something last came, or was last known to have; and whether w is over (seated).
+func (d *durable) owes(w *way) (since, heard time.Time, spare bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if heard = w.lastWord(); w.arrived.After(heard) {
+		heard = w.arrived // said on another
+	}
+	if w.gone {
+		return time.Time{}, heard, true
+	}
+	if !w.pingAt.IsZero() {
+		since = w.askedAt
+	}
+	for _, s := range w.inflight {
+		if !s.came {
+			if since.IsZero() || s.at.Before(since) {
+				since = s.at
+			}
+			break
+		}
+	}
+	if !since.IsZero() && heard.After(since) {
+		since = heard
+	}
+	return since, heard, false
+}
+
+// ask pings w now, and says how long its answer may take.
+func (d *durable) ask(w *way) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !w.gone && w.pingAt.IsZero() {
+		w.pingNow = true
+		w.kick()
+	}
+	return seatOwes + 2*w.rtt
 }
 
 // silence is how long every way of the session has owed an answer and had
@@ -2576,21 +2624,46 @@ func readFirst(r io.Reader) (h hello, short []byte, err error) {
 	return h, nil, nil
 }
 
-func writeWelcome(w io.Writer, status byte, received uint64) error {
-	var p [welcomeSize]byte
-	p[0] = status
-	binary.BigEndian.PutUint64(p[1:], received)
-	return writeFrame(w, frameWelcome, p[:])
+// welcome is the server's answer to a hello.
+type welcome struct {
+	status   byte
+	received uint64
+	// most is how many connections the device may have over the way at once, 0 for any
+	// number: said to a client that knows of it, where there is such a bound.
+	most int
 }
 
-func readWelcome(r io.Reader) (status byte, received uint64, err error) {
+func writeWelcome(w io.Writer, a welcome) error {
+	p := make([]byte, welcomeSize, welcomeSize+2)
+	p[0] = a.status
+	binary.BigEndian.PutUint64(p[1:], a.received)
+	if a.most > 0 {
+		p = binary.BigEndian.AppendUint16(p, uint16(min(a.most, 1<<16-1)))
+	}
+	return writeFrame(w, frameWelcome, p)
+}
+
+func readWelcome(r io.Reader) (welcome, error) {
 	buf := make([]byte, maxFrame)
 	typ, p, err := readFrame(r, buf)
 	if err != nil {
-		return 0, 0, err
+		return welcome{}, err
 	}
-	if typ != frameWelcome || len(p) != welcomeSize || p[0] > welcomeGone {
-		return 0, 0, errProtocol
+	a, ok := welcomeOf(p)
+	if typ != frameWelcome || !ok {
+		return welcome{}, errProtocol
 	}
-	return p[0], binary.BigEndian.Uint64(p[1:]), nil
+	return a, nil
+}
+
+// welcomeOf reads what a welcome says.
+func welcomeOf(p []byte) (a welcome, ok bool) {
+	if len(p) != welcomeSize && len(p) != welcomeSize+2 || p[0] > welcomeGone {
+		return welcome{}, false
+	}
+	a = welcome{status: p[0], received: binary.BigEndian.Uint64(p[1:])}
+	if len(p) > welcomeSize {
+		a.most = int(binary.BigEndian.Uint16(p[welcomeSize:]))
+	}
+	return a, true
 }
