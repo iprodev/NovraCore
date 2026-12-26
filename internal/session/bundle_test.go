@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -86,6 +87,62 @@ func TestASessionOverShortConnections(t *testing.T) {
 				t.Errorf("%d connections more, with one enough", n)
 			}
 		})
+	}
+}
+
+// Going over short connections is worth it while the least share can be had, with some of the
+// packets that the parts leave to spare: those of a CDN that take 19 to be made in two pieces
+// go on where the network stops each after 40. Where short ones are stopped too, all that is
+// to spare is needed.
+func TestWhenShortConnectionsAreWorthIt(t *testing.T) {
+	const kb = 1 << 10
+	learned := func(packets int, too bool) *limits.Limits {
+		l := limits.New(fewLearned(packets+10, true), nil, nil)
+		if !too {
+			l = limits.New(fewLearned(packets, true), nil, nil)
+		}
+		for range 4 {
+			if too {
+				l.ShortOver(packets, true)
+			}
+		}
+		return l
+	}
+	for _, tc := range []struct {
+		packets, setup int
+		part           float64
+		too            bool // short ones are stopped as well
+		share          int  // 0: not worth it
+	}{
+		{131, 17, 0, false, 70 * short.Packet},
+		{50, 19, 0, false, 14 * short.Packet},
+		{40, 19, 0, false, 5 * kb},
+		{40, 19, 0, true, 0},
+		{45, 19, 0, true, 11 * short.Packet},
+		{35, 19, 0, false, 0},
+		{24, 7, 0, false, 9 * short.Packet},
+		{131, 20, xhttpPart, false, 45 * short.Packet},
+		{53, 21, xhttpPart, false, 5 * kb},
+		{53, 21, xhttpPart, true, 0},
+	} {
+		l := learned(tc.packets, tc.too)
+		if few, _ := l.Short(); few != tc.packets {
+			t.Fatalf("stopped after %d packets, not %d", few, tc.packets)
+		}
+		tn := &tunnel{part: tc.part, limits: func() *limits.Limits { return l }}
+		// What it took is taken for one or a few packets more than it takes at the least.
+		setup := tc.setup
+		for setupLeast(setup) < tc.setup {
+			setup++
+		}
+		tn.packets.Store(int64(setup))
+		if got := tn.ShortShare(tc.packets); got != tc.share {
+			t.Errorf("%+v: a share of %d", tc, got)
+		}
+		b := &bundle{t: tn, lim: l, setups: slices.Repeat([]int{tc.setup}, setupsKept)}
+		if got := b.worthLocked(tc.packets); got != (tc.share > 0) {
+			t.Errorf("%+v: worth it: %v", tc, got)
+		}
 	}
 }
 

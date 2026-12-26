@@ -415,6 +415,17 @@ func (l *Limits) ShortOver(packets int, stopped bool) {
 	l.keepLocked()
 }
 
+// ShortStopped reports whether short connections were found to be stopped as well, after
+// fewer packets than was known of others.
+func (l *Limits) ShortStopped() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.fewer > 0
+}
+
 // latelyFewLocked is after how few packets the network stops a connection, by the short ones
 // there were lately; 0 where they do not tell. Under l.mu.
 func (l *Limits) latelyFewLocked() int {

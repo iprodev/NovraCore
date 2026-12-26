@@ -281,6 +281,9 @@ func TestShortConnectionsStoppedSooner(t *testing.T) {
 		if got := few(l); got != tc.want {
 			t.Errorf("%s: after %d packets, not %d", tc.name, got, tc.want)
 		}
+		if got := l.ShortStopped(); got != (tc.want < 53) {
+			t.Errorf("%s: short ones are stopped as well: %v", tc.name, got)
+		}
 		if got := few(New(l.Learned(), nil, nil)); got != tc.want {
 			t.Errorf("%s: after %d packets, not %d, when it is known from before", tc.name, got, tc.want)
 		}

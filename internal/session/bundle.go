@@ -3,6 +3,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -34,6 +35,9 @@ const (
 	shortPart = 2.0 / 3
 	// xhttpPart is that of XHTTP's, of whose packets more go beside what it carries.
 	xhttpPart = 1.0 / 2
+	// shortSpare: the parts leave packets to spare, and so many times as much is used before
+	// going over short connections is given up as not worth it (worth).
+	shortSpare = 9.0 / 8
 	// shortSetup is how many packets making a connection takes, where the system does not
 	// say.
 	shortSetup = 20
@@ -131,18 +135,18 @@ func (t *tunnel) TakesShorts() bool { return !t.noShorts.Load() }
 // stops one after packets, by how many making its connection took; 0, that so little is not
 // worth it, or that the server takes none.
 func (t *tunnel) ShortShare(packets int) int {
-	share := t.left(packets, setupLeast(int(t.packets.Load())))
-	if t.noShorts.Load() || share < short.Least {
+	setup := setupLeast(int(t.packets.Load()))
+	if t.noShorts.Load() || !t.worth(t.learned(), packets, setup) {
 		return 0
 	}
-	return share
+	return max(t.left(packets, setup), short.Least)
 }
 
 // ofShort is the way's connection whose first short one is l; l itself, where what is left
 // for each is not worth it.
 func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
 	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets}
-	if t.left(packets, setupLeast(setupOf(l))) < short.Least {
+	if !t.worth(lim, packets, setupLeast(setupOf(l))) {
 		lim.NoShort()
 		return l
 	}
@@ -181,7 +185,7 @@ func (b *bundle) worthLocked(packets int) bool {
 	if len(b.setups) < setupsKept {
 		setup = setupLeast(setup)
 	}
-	b.over = b.over || b.t.left(packets, setup) < short.Least
+	b.over = b.over || !b.t.worth(b.lim, packets, setup)
 	return !b.over
 }
 
@@ -191,11 +195,18 @@ func setupLeast(setup int) int { return setup - min(setup/setupPart, setupMore) 
 // left is what is left for a connection's share where the network stops one after packets
 // and making it took setup.
 func (t *tunnel) left(packets, setup int) int {
-	part := t.part
-	if part == 0 {
-		part = shortPart
+	return short.Share(packets, setup, cmp.Or(t.part, shortPart))
+}
+
+// worth reports whether going over short connections is worth it there: whether a share of
+// short.Least can be had, with some of what is to spare. Where short ones are found to be
+// stopped too nothing is to spare: the network goes by something else, it may be.
+func (t *tunnel) worth(lim *limits.Limits, packets, setup int) bool {
+	part := cmp.Or(t.part, shortPart)
+	if !lim.ShortStopped() {
+		part *= shortSpare
 	}
-	return short.Share(packets, setup, part)
+	return short.Share(packets, setup, part) >= short.Least
 }
 
 // add has the stream go over l too.
