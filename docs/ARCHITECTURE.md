@@ -3250,10 +3250,40 @@ one for the settings, one for the engine's memory (§9.3). Everything in it
 is for its owner alone, and each file is replaced in one step.
 
 **Share links:** `novra://` followed by base64url (no padding) of the
-DEFLATE-compressed profile JSON. The same payload is used for QR codes.
-Secrets in links are limited to what a client needs: the server's public
-key, never its private one, and the user's own private key, which makes the
-link the user's secret.
+DEFLATE-compressed profile JSON. Secrets in links are limited to what a client
+needs: the server's public key, never its private one, and the user's own
+private key, which makes the link the user's secret. A server gives one link a
+user (`Server.UserLink`), and so does a panel for each of a customer's servers.
+
+**Short links** (`internal/config/short.go`, core v0.89.0) hold the same profile
+packed closer, for what a person copies and for a QR code: 603 characters where
+the link of a server of the project's own, with 25 ways, has 1,492. Opened, the
+profile is the same to the letter, so a way keeps its digest and the engine sees
+no difference. After `novra://`, in base64url, there are:
+
+- the number of the packing, 6 for this one. No DEFLATE stream begins with a byte
+  whose second and third bits are both set, so an older link is never taken for a
+  short one; the numbers of later packings are to be 14, 22, 30 and so on, and a
+  version that does not know one says that a newer one is needed;
+- a DEFLATE stream (RFC 1951) of a text close to the profile's JSON, with a fixed
+  sample of such a text for its dictionary (`internal/config/sample.go`), which has
+  the name of every option, way and form, and no address, name or secret;
+- the bytes of the keys, pins, secrets, paths and IPv4 addresses, which the text has
+  only the places of: as text they take a third to twice as much, and do not compress;
+- the CRC-32 of all that, so that a link that lost a character on its way is an error
+  and not another profile.
+
+In the text the server's key, the user's and the server's address are there once,
+each way once, and each other form of it as what differs from an earlier one; the
+exit `relay` and the carrier `direct` are not mentioned. What the sample does not
+know is written as it is. A profile unpacked is at most 64 KB, as with any link, at
+every step of its unpacking. The sample is part of the packing: it does not change
+once released, and a test holds its digest and links that were made with it.
+
+Only what a person copies or scans is short: `profiles.link` (the app's copy and QR
+code), `novra-server user show`, and the panel's. A subscription's page, a page's link
+(below), the server's management API and what a server gives a client that is
+connected to it keep to the older packing, which every version reads.
 
 A subscription's page is fetched through the tunnel while there is one. With
 none, as the first time there never is, it is asked for as the ways through a CDN
