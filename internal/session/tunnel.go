@@ -1103,6 +1103,9 @@ var renewCheck = 10 * time.Second
 // (noise.Leave): its ways are not renewed.
 var errNoRenewal = errors.New("session: the server is of an older version and cannot let a way go; ways are not renewed")
 
+// errOther says that the connection to be made anew was left for another meanwhile.
+var errOther = errors.New("session: another connection took its place")
+
 // renewForLocked starts renewing the lane's way in cs, where asked to and
 // the server, by l, can let a way go. Under t.mu.
 func (t *tunnel) renewForLocked(ln *lane, cs *clientSession, l *leg) {
@@ -1189,7 +1192,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 				look.Reset(not.Sub(now))
 				continue
 			}
-			if _, err := t.renewWay(ln, cs, own, renewal{stale: true, instead: short}); err != nil {
+			if _, err := t.renewWay(ln, cs, own, renewal{stale: true, instead: short}); err != nil && !errors.Is(err, errOther) {
 				failures++
 				not = now.Add(min(anewRetry<<min(failures-1, 7), time.Minute))
 				look.Reset(not.Sub(now))
@@ -1223,6 +1226,10 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 			continue
 		}
 		silent, err := t.renewWay(ln, cs, own, renewal{stale: stale})
+		if errors.Is(err, errOther) {
+			look.Reset(0)
+			continue
+		}
 		if err == nil {
 			t.log.Info("the way's connection was made anew", "after", lived.Round(100*time.Millisecond), "carried", carried, "connection", connectionOf(ln.n, t.lanesWanted()), "before the network stops it", learned && !silent)
 			if learned && !silent {
@@ -1274,7 +1281,7 @@ func (t *tunnel) goesShort(own *way, lim *limits.Limits) (short, changes bool) {
 // or it was idle for longer than the network lets one live, or will be soon, as how says,
 // the new one comes in its place: what went on it, either way, goes again at once. silent
 // says that something was owed on one that was not idle: whether the network stopped it is
-// told as of any (judge).
+// told as of any (judge). errOther: another took the old one's place before it.
 func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (silent bool, err error) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
@@ -1306,7 +1313,7 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 	if ln.cs != cs || t.closed || ln.own != old {
 		t.mu.Unlock()
 		cs.d.retire(own)
-		return false, nil
+		return false, errOther
 	}
 	oldAddr := ln.addr
 	ln.own, ln.addr = own, addrOf(l)
