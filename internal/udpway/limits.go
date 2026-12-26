@@ -40,10 +40,15 @@ const (
 	withinMost  = 30 * time.Second
 	// After calmMoves ports left with none stopped they are left after twice
 	// as much; where one alone was ever stopped, which may have been chance,
-	// after calmMovesOnce. Once more than offAfter would be let through,
-	// nothing is counted any more.
+	// after calmMovesOnce, but not where that was by time: there a port is left
+	// every few seconds, and a stopped one is found out after as long as many
+	// more of them take. And one is used for timeGrows times as long then, not
+	// twice, which is just as long as it was: where it is time that stops them,
+	// it stops that one, and it is known at once. Once more than offAfter would
+	// be let through, nothing is counted any more.
 	calmMoves     = 64
 	calmMovesOnce = 8
+	timeGrows     = 4
 	offAfter      = 256
 	// A connection that leaves more ports than this within a second is on a
 	// network that lets so much through that it counts nothing: they are
@@ -311,10 +316,10 @@ func (l *Limits) left(now time.Time, fast bool) {
 	switch {
 	case fast && l.after.Load() > 0:
 		l.growLocked(now, false)
-	case l.known == 1 && l.calm >= calmMovesOnce:
+	case l.known == 1 && l.calm >= calmMovesOnce && l.after.Load() > 0:
 		l.growLocked(now, false)
 	case l.calm >= calmMoves:
-		l.growLocked(now, true)
+		l.growLocked(now, l.known > 1 || l.after.Load() > 0)
 	}
 }
 
@@ -332,8 +337,13 @@ func (l *Limits) growLocked(now time.Time, held bool) {
 	if after > offAfter {
 		after = 0
 	}
-	if within *= 2; held && shortest > 0 {
-		within = max(min(within, shortest/2), withinLeast)
+	switch {
+	case held && shortest > 0:
+		within = max(min(2*within, shortest/2), withinLeast)
+	case was == 0:
+		within *= timeGrows
+	default:
+		within *= 2
 	}
 	if within >= withinMost {
 		within = 0
