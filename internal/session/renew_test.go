@@ -261,6 +261,75 @@ func TestDurableSplitWayFallsSilent(t *testing.T) {
 	}
 }
 
+func TestAhead(t *testing.T) {
+	const s, ms = time.Second, time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		soon         time.Duration
+		much         uint64
+		makes, lived time.Duration
+		carried      uint64
+		wantSoon     time.Duration
+		wantMuch     uint64
+	}{
+		{"nothing learned", 0, 0, s, 3 * s, 5000, 0, 0},
+		{"made at once", 3 * s, 6000, 0, s, 1000, 3 * s, 6000},
+		{"by what goes meanwhile", 3 * s, 6000, 500 * ms, 2 * s, 4000, 2500 * ms, 5000},
+		{"by no more than half", 3 * s, 6000, 9 * s, 2 * s, 4000, 1500 * ms, 3000},
+		{"just made", 3 * s, 6000, 500 * ms, 0, 0, 2500 * ms, 6000},
+		{"by time alone", 3 * s, 0, s, 2 * s, 4000, 2 * s, 0},
+	} {
+		if soon, much := ahead(tc.soon, tc.much, tc.makes, tc.lived, tc.carried); soon != tc.wantSoon || much != tc.wantMuch {
+			t.Errorf("%s: %v, %d; want %v, %d", tc.name, soon, much, tc.wantSoon, tc.wantMuch)
+		}
+	}
+}
+
+// A connection that takes long to be made is begun as much sooner: the new one is there
+// when the one before has lived, and carried, half of what the network lets one, and not
+// so long after that it is stopped meanwhile.
+func TestConnectionsThatTakeLongAreBegunSooner(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	w.within.Store(int64(3 * time.Second))
+	lim := limits.New(limits.Learned{After: 1500 * time.Millisecond, Bytes: 1 << 40, Known: 2, Stops: []limits.Stop{{At: time.Now(), Carried: limits.Carried{Bytes: 1 << 41, Lived: 3 * time.Second}}}}, nil, nil)
+	var stopped atomic.Int32
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }, Ways: func(n transport.WayNews) {
+		if n.Lost && n.Choked {
+			stopped.Add(1)
+		}
+	}}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	w.slow.Store(int64(700 * time.Millisecond))
+	tn.makes.Store(int64(700 * time.Millisecond))
+	var ages []time.Duration
+	made, at := w.made.Load(), time.Now()
+	for end := time.Now().Add(9 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		askEcho(t, stream, 1000)
+		if n := w.made.Load(); n != made {
+			made, ages, at = n, append(ages, time.Since(at).Round(10*time.Millisecond)), time.Now()
+		}
+	}
+	t.Logf("%d connections, one begun after %v", made, ages)
+	if stopped.Load() > 0 {
+		t.Errorf("%d were stopped", stopped.Load())
+	}
+	// Begun 0.8 s after the one before was made, which was 0.7 s after that was begun.
+	for i, a := range ages {
+		if i > 0 && (a < 1300*time.Millisecond || a > 1900*time.Millisecond) {
+			t.Errorf("one was begun %v after the one before", a)
+		}
+	}
+	if len(ages) < 4 {
+		t.Errorf("only %d were made", len(ages))
+	}
+}
+
 // Where the network stops each connection after some seconds, and one was, the next is
 // made anew before, and so on: no more are stopped, and what is asked all the while is
 // answered as soon as ever. With nothing learned, or it turned off, each is stopped.

@@ -85,6 +85,7 @@ type tunnel struct {
 	proveSize uint64                  // transport.Env.ProveSize
 	trial     *transport.Gate         // transport.Env.Trial
 	limits    func() *limits.Limits   // transport.Env.Limits
+	makes     atomic.Int64            // how long making the last connection took
 	// quiet: the engine is leaving the stage, which makes its ways again
 	// no more (Quiet).
 	quiet atomic.Bool
@@ -172,10 +173,12 @@ func (t *tunnel) connect(ctx context.Context) (*leg, error) {
 		err error
 	}
 	done := make(chan dialled, 1)
+	began := time.Now()
 	go func() {
 		l, err := t.dial(wire.With(ctx, m))
 		if l != nil {
 			l.meter, l.close = m, soonClosed(l.close, m)
+			t.makes.Store(int64(time.Since(began)))
 		}
 		done <- dialled{l, err}
 	}()
@@ -1016,6 +1019,22 @@ func pick[T ~int64 | ~uint64](r [2]T) T {
 // stops the one there is it is tried again: twice as long after each more.
 const anewRetry = 500 * time.Millisecond
 
+// ahead is when making a connection anew is to begin so that it takes the place of the one
+// there is after soon, or once that has carried much, 0 for not by either: sooner by as long
+// as making one takes, and by as much as goes meanwhile where as much goes as did since the one
+// there is was made, lived ago, which has carried so much; but by no more than half.
+func ahead(soon time.Duration, much uint64, makes, lived time.Duration, carried uint64) (time.Duration, uint64) {
+	soon -= min(makes, soon/2)
+	if lived > 0 {
+		much -= min(uint64(float64(carried)*makes.Seconds()/lived.Seconds()), much/2)
+	}
+	return soon, much
+}
+
+// aheadStep: ahead is looked at again each time a connection has carried half of what is
+// left until it is due, and no less than this.
+const aheadStep = 4 << 10
+
 // renewing makes the lane's way anew when it is due, by tunnel.renew, or sooner,
 // where it was learned that the network would stop it otherwise (tunnel.learned),
 // until cs ends or is no longer the lane's. By what was learned one on which nothing
@@ -1066,7 +1085,8 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 			age, carry = pick(t.renew.After), pick(t.renew.Bytes)
 		}
 		lived, carried, used := cs.d.wayUse(own)
-		soon, much, _ := lim.Renew()
+		half, most, _ := lim.Renew()
+		soon, much := ahead(half, most, time.Duration(t.makes.Load()), lived, carried)
 		now := time.Now()
 		old, idle := soon > 0 && lived >= soon, now.Sub(used) >= soon
 		learned := (old && !idle || much > 0 && carried >= much) && !now.Before(not)
@@ -1075,11 +1095,16 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 				next := every
 				if !old {
 					next = min(next, soon-lived)
+				} else if lived < half {
+					next = min(next, half-lived) // to see that it is stale
 				}
 				if left := not.Sub(now); left > 0 {
 					next = min(next, left)
 				} else {
-					stale = stale || old
+					stale = stale || old && lived >= half
+					if much > 0 {
+						much = carried + max((much-carried)/2, aheadStep)
+					}
 					cs.d.tell(own, much, old, used)
 				}
 				look.Reset(next)
