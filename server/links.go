@@ -776,30 +776,13 @@ func PageLink(page, name string, links []string) (string, error) {
 	return config.EncodePageLink(page, name, links)
 }
 
-// JoinLinks makes one link of several: the ways of each, in the order the
-// links are given, under one name, its ID made from it. For a user who
-// has the same key on several servers (a panel's customer): one link
-// reaches every server, and the client chooses among all their ways.
-func JoinLinks(name string, links ...string) (string, error) {
-	if len(links) == 0 {
-		return "", errors.New("server: no links to join")
+// ShortLink is link, of either packing, packed closer, for what a person copies and for a QR
+// code (config.EncodeShortLink): clients read it from core v0.89 on. What a client fetches by
+// itself keeps to the packing they all read.
+func ShortLink(link string) (string, error) {
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		return "", fmt.Errorf("server: %w", err)
 	}
-	var all config.Profile
-	for i, l := range links {
-		p, err := config.DecodeLink(l)
-		if err != nil {
-			return "", fmt.Errorf("server: link %d: %w", i+1, err)
-		}
-		if i == 0 {
-			all = p
-			all.Chains = nil
-		}
-		all.Chains = append(all.Chains, p.Chains...)
-	}
-	all.Name = name
-	all.ID = profileID(name)
-	if err := all.Validate(); err != nil {
-		return "", err
-	}
-	return config.EncodeLink(all)
+	return config.EncodeShortLink(p)
 }

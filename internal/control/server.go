@@ -488,7 +488,8 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err != nil {
 			return nil, err
 		}
-		link, err := config.EncodeLink(profile)
+		// For a person to copy, or as a QR code: packed closer.
+		link, err := config.EncodeShortLink(profile)
 		if err != nil {
 			return nil, err
 		}
