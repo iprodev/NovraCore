@@ -30,8 +30,10 @@ import (
 // no more.
 
 // Where one way after another comes up in connecting and is stopped after few packets, a way
-// that carries on is looked for for lookFirst: then the session begins over short ones, and
-// the others are tried beside it. Some of them would come to nothing after a minute.
+// that carries on is looked for for lookFirst; then one of those that were stopped is made
+// again over short ones, beside the others, which go on (shortBeside). Some of them would
+// come to nothing after a minute. The first that connects has the session, and the others are
+// tried beside it.
 //
 // And the next time there such a way is tried before those that failed there lately, and
 // those not tried there but for one (shortLast).
@@ -98,14 +100,110 @@ func (r *round) stoppedSoon(c config.Chain, p proof) {
 	r.few[kind], r.nameless = true, r.nameless || !shows
 }
 
-// goesShort reports whether enough was seen in the round for the session to go over short
-// connections: ways of two kinds, or begun in two forms, came up and were stopped after few
-// packets, one of them with no name of its own to be seen, so that it is not for that; and
-// one of those that may go over such, as may says, is open yet.
-func (r *round) goesShort(may func(silentWay) bool) bool {
+// takeShort takes the one of the round's ways that came up and were stopped whose short
+// connections would carry the most each, as share says, 0 for one that is not to go over
+// such; where enough was seen for that: ways of two kinds, or begun in two forms, were
+// stopped so, after few packets, one of them with no name of its own to be seen, so that it
+// is not for that.
+func (r *round) takeShort(share func(silentWay) int) (w silentWay, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.few) > 1 && r.nameless && slices.ContainsFunc(r.silent, may)
+	if len(r.few) < 2 || !r.nameless {
+		return w, false
+	}
+	best, most := -1, 0
+	for k, w := range r.silent {
+		if n := share(w); n > most {
+			best, most = k, n
+		}
+	}
+	if best < 0 {
+		return w, false
+	}
+	w = r.silent[best]
+	r.silent = slices.Delete(r.silent, best, best+1)
+	return w, true
+}
+
+// shortWay is a way of a round that goes over short connections, beside the others of it:
+// ended says what came of it, once, a chain or nil.
+type shortWay struct {
+	last  chan struct{}
+	ended chan chain.Result
+}
+
+// shortBeside makes one of the ways of the round, which came up and were stopped after few
+// packets, again, over short connections, by try, once they were looked for for lookFirst
+// and enough was seen (takeShort); and another, where that comes to nothing. The first that
+// connects ends the round, by won. It goes on until ctx is done, or one try more once the
+// others all came to nothing (last).
+func (e *Engine) shortBeside(ctx context.Context, r *round, network string, chains []config.Chain, before *stoppedWays, try chain.Try, won func()) *shortWay {
+	b := &shortWay{last: make(chan struct{}), ended: make(chan chain.Result, 1)}
+	began, more := time.Now(), make(chan struct{}, 1)
+	r.oneMore = func() {
+		select {
+		case more <- struct{}{}:
+		default:
+		}
+	}
+	tried := map[int]bool{}
+	share := func(w silentWay) int {
+		lim := e.shortable(network, chains[w.index])
+		if lim == nil || tried[w.index] {
+			return 0
+		}
+		packets := limits.Carried{Packets: w.p.count.Passed, Bytes: w.p.came}.Many()
+		if few := lim.Few(); few > 0 {
+			packets = min(packets, few)
+		}
+		return shortShare(w.ch, packets)
+	}
+	go func() {
+		out := chain.Result{Index: -1}
+		defer func() { b.ended <- out }()
+		first := time.NewTimer(knob(&lookFirst))
+		defer first.Stop()
+		for last := false; !last; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-first.C:
+			case <-more:
+				if time.Since(began) < knob(&lookFirst) {
+					continue
+				}
+			case <-b.last:
+				last = true
+			}
+			for ctx.Err() == nil {
+				w, ok := r.takeShort(share)
+				if !ok {
+					break
+				}
+				tried[w.index] = true
+				e.log.Info("the ways that connected were stopped after few packets, one after another: one is made again over short connections, beside the others",
+					"chain", chains[w.index].Stages(), "after", time.Since(began).Round(100*time.Millisecond).String())
+				before.keep([]silentWay{w}, func(int) bool { return true })
+				if ch, err := try(ctx, w.index); err == nil && ch != nil {
+					out.Chain, out.Index = ch, w.index
+					won()
+					return
+				}
+			}
+		}
+	}()
+	return b
+}
+
+// shortShare is how much each short connection of ch's way would carry where the network
+// stops one after packets; 0, that its server takes none, or that it is not worth it.
+func shortShare(ch *chain.Chain, packets int) int {
+	for _, st := range ch.Stages() {
+		if s, ok := st.(interface{ ShortShare(packets int) int }); ok {
+			return s.ShortShare(packets)
+		}
+	}
+	return 0
 }
 
 // takesShorts reports whether ch's server takes short connections.

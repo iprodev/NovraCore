@@ -496,6 +496,9 @@ func (e *Engine) keepWays(s *session) {
 			if (len(extras) < want && silence == 0 && !chosenChain.OverDNS() && (short || now.Sub(at.since) >= wait)) || need {
 				if i := e.nextWay(at, ways.Kind(), extras, making, resting, now); i >= 0 {
 					making[i], begun = true, now
+					if short {
+						time.AfterFunc(e.raceAfter, s.pokeWays) // the next's turn
+					}
 					go func() {
 						x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
 						ready <- readied{x, i, at.profile.Chains[i].Stages(), err}

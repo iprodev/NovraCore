@@ -10,6 +10,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // orderBench is an engine on a network, with what it saw of a profile's
@@ -277,5 +278,44 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	b.e.wayNews(&session{}, b.chains[0])(transport.WayNews{Lost: true, Counted: true, Carried: 90 << 10, Received: 20 << 10, Addr: b.ip})
 	if little, _ := b.e.carriesLittle(b.net, b.chains, b.chains[0], time.Now()); !little {
 		t.Errorf("a way lost after 20 KiB does not make its kind one that carries little")
+	}
+}
+
+// Beside a session that goes over short connections one that carries on is looked for: of
+// the ways that are not known to be stopped so, one of another family than those being made
+// first; and those that failed here, which are not tried again beside another session, last.
+func TestTheOthersBesideShortConnections(t *testing.T) {
+	b := newOrderBench(t,
+		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org", "fragment": nil, "hello": map[string]any{"as": "whole"}}), // 0 chosen
+		steadyChain(t, "scrambled", "203.0.113.30:9443", nil),                       // 1 failed here
+		steadyChain(t, "quic", "203.0.113.30:443", nil),                             // 2 not tried
+		steadyChain(t, "quic", "203.0.113.30:443", map[string]any{"first": "stun"}), // 3 not tried
+		steadyChain(t, "reality", "203.0.113.30:8443", nil),                         // 4 stopped as the chosen one is
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),                               // 5 not tried
+	)
+	b.e.note(b.net, b.chains[1], failedOnce, b.now)
+	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
+	inTurn := func() (order []int) {
+		making := map[int]bool{}
+		for range b.chains {
+			i := b.e.nextWay(at, config.WaysStandby, nil, making, nil, b.now)
+			if i < 0 {
+				break
+			}
+			order, making[i] = append(order, i), true
+		}
+		return order
+	}
+	if got, want := inTurn(), []int{2, 5, 4, 3, 0}; !slices.Equal(got, want) {
+		t.Errorf("beside one connection the others are made in the order %v, not %v", got, want)
+	}
+	for _, i := range []int{0, 4} {
+		b.e.limitStopped(b.net, b.chains[i], transport.WayNews{Made: b.now.Add(-2 * time.Second), Lived: time.Second, Received: 30 << 10, Count: wire.Count{Passed: 50}})
+	}
+	if !b.e.shortable(b.net, b.chains[0]).GoShort() {
+		t.Fatal("the chosen way does not go over short connections")
+	}
+	if got, want := inTurn(), []int{2, 5, 3, 1}; !slices.Equal(got, want) {
+		t.Errorf("beside short connections the others are made in the order %v, not %v", got, want)
 	}
 }

@@ -167,7 +167,7 @@ func (e *Engine) untestedFirst(network string, chains []config.Chain, ways []int
 // did before is taken last. Split, the chosen chain comes first, unless it
 // is over DNS. For a session that goes over short connections (goshort.go)
 // those that failed here are taken again too, after the others: one may have
-// come up since.
+// come up since; and beside those being made one of another family first.
 func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, making map[int]bool, resting map[int]time.Time, now time.Time) int {
 	chains := at.profile.Chains
 	chosen := chains[at.index]
@@ -235,13 +235,28 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, making map[
 		}
 		order = append(order, behind[same]...)
 	}
-	order = slices.Concat(order, otherAddr, otherForm, little, failed)
+	order = slices.Concat(order, otherAddr, otherForm, little)
 	if mode == config.WaysSplit && !chosen.OverDNS() {
 		order = append([]int{at.index}, order...)
 	} else if !chosen.OverDNS() {
 		order = append(order, at.index)
 	}
-	for _, i := range order {
+	if len(making) > 0 {
+		under := map[string]bool{}
+		for i := range making {
+			under[familyOf(chains[i])] = true
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			switch a, b := under[familyOf(chains[a])], under[familyOf(chains[b])]; {
+			case a == b:
+				return 0
+			case b:
+				return -1
+			}
+			return 1
+		})
+	}
+	for _, i := range append(order, failed...) {
 		if usable(i) {
 			return i
 		}

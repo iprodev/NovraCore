@@ -2983,10 +2983,14 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   did not. (Some are stopped by chance: over a port that one had before which was stopped,
   or went far, a few in a hundred and fewer.) Where a share comes out below 5 KB the network
   counts something else, time perhaps: it is left for an hour, and ways go as they did.
-- *A way that carries on* is looked for at once, beside: each other kind is filled with more
-  than twice P, and one that brings it takes the session. Every ten minutes one whole
-  connection of the kind in use is tried so too: where it carries on nothing is short any
-  more, and what was learned is forgotten.
+- *A way that carries on* is looked for at once, beside, as in connecting: the others are
+  begun one after another, three seconds apart or as one fails, each with its whole minute,
+  and one of another family than those under way first. Each is filled with more than twice
+  P, and the first that brings it takes the session. One that failed is tried again after 30
+  seconds, and twice as long each time, ten minutes at the most. Every ten minutes one whole
+  connection of the kind in use is tried so too, and then one of each other kind that was
+  stopped after few packets: of one that carries on what was learned is forgotten, and the
+  session goes to it, or over one connection again.
 - *With others.* A server says that it takes such connections as it greets each (a flag of
   the handshake's); to one that does not, and from a client that does not know of it,
   nothing changes. Devices and traffic are counted as of one connection, for the way runs

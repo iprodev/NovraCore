@@ -1460,38 +1460,41 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		of := func(i int) config.Chain { return s.held().Chains[i] }
 		inTurn := func(i int) bool { return remembered != "" && of(i).Digest() == remembered || slices.Contains(well, i) }
-		// Where the session is to go over short connections the round is over before the
-		// others have all come to something (lookFirst).
-		mayShort := func(w silentWay) bool { return e.shortable(network, of(w.index)) != nil && takesShorts(w.ch) }
+		// Where they are stopped after few packets, one after another, one is made again
+		// over short connections meanwhile.
 		rctx, enough := context.WithCancel(ctx)
-		began, this := time.Now(), now
-		this.looked = func() {
-			if time.Since(began) >= knob(&lookFirst) && this.goesShort(mayShort) {
-				enough()
-			}
-		}
-		looks := time.AfterFunc(knob(&lookFirst), this.looked)
+		short := e.shortBeside(rctx, now, network, s.held().Chains, &before, try, enough)
 		r, ok := e.race(rctx, s, first, holds, e.turns(network, now, of, first, inTurn), try)
-		looks.Stop()
-		short := rctx.Err() != nil && ctx.Err() == nil
-		enough()
-		if short {
-			for _, f := range failedNow.take() {
-				r.Failures = append(r.Failures, chain.Failure{Index: f.index, Err: f.err})
-			}
-		} else if !ok {
-			return stopped()
-		}
 		decided.Store(r.Chain != nil)
-		if r.Chain == nil && !short && len(later) > 0 {
+		if ok && r.Chain == nil && len(later) > 0 {
 			e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
-			again, ok := e.race(ctx, s, later, holds, e.turns(network, now, of, later, inTurn), try)
-			if !ok {
-				return stopped()
-			}
+			var again chain.Result
+			again, ok = e.race(rctx, s, later, holds, e.turns(network, now, of, later, inTurn), try)
 			decided.Store(again.Chain != nil)
 			again.Failures = append(r.Failures, again.Failures...)
 			r = again
+		}
+		overShort := false
+		if r.Chain == nil && ctx.Err() == nil {
+			close(short.last)
+			if w := <-short.ended; w.Chain != nil {
+				for _, f := range failedNow.take() {
+					r.Failures = append(r.Failures, chain.Failure{Index: f.index, Err: f.err})
+				}
+				r.Chain, r.Index, ok, overShort = w.Chain, w.Index, true, true
+				decided.Store(true)
+			}
+		} else {
+			enough()
+			s.work.Go(func() {
+				if w := <-short.ended; w.Chain != nil {
+					e.shut(w.Chain)
+				}
+			})
+		}
+		enough()
+		if !ok {
+			return stopped()
 		}
 		failed := make([]failureOf, 0, len(r.Failures))
 		for _, f := range r.Failures {
@@ -1507,7 +1510,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		failedNow.take()
 		e.noteRace(network, s.held().Chains, -1, failed, time.Now())
 		won, silent := now.end(r.Index)
-		if r.Chain != nil {
+		if r.Chain != nil && !overShort {
 			e.noteTry(network, s.held().Chains, r.Index, won, time.Now())
 		}
 		if r.Chain == nil {
@@ -1520,21 +1523,12 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// and no other did: the one that carried the most is taken all
 			// the same. Made again each time it is stopped, it carries a
 			// little.
-			slices.SortStableFunc(silent, func(a, b silentWay) int {
-				if a, b := mayShort(a), mayShort(b); short && a != b {
-					return map[bool]int{true: -1, false: 1}[a]
-				}
-				return cmp.Compare(b.p.came, a.p.came)
-			})
+			slices.SortStableFunc(silent, func(a, b silentWay) int { return cmp.Compare(b.p.came, a.p.came) })
 			tries := make([]int, len(silent))
 			for k, w := range silent {
 				tries[k] = w.index
 			}
-			if short {
-				e.log.Info("the ways that connected were stopped after few packets, one after another: one is taken over short connections, and the others are tried beside it", "ways", len(tries), "after", time.Since(began).Round(100*time.Millisecond).String())
-			} else {
-				e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
-			}
+			e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
 			now, anyWay = newRound(), true
 			again, ok := e.race(ctx, s, tries, holds, nil, try)
 			anyWay = false

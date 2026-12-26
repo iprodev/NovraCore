@@ -81,12 +81,16 @@ func TestASessionGoesOverShortConnections(t *testing.T) {
 	for _, w := range ways {
 		w.most.Store(0)
 	}
-	waitFor(t, 15*time.Second, "one connection is enough again", func() bool { few, short := b.fewOf(b.tlsAt); return !short && few == 0 })
+	// On the same way, or on the first of the others that was looked at.
+	waitFor(t, 25*time.Second, "one connection is enough again", func() bool {
+		few, short := b.fewOf(slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == b.e.Status().Chain }))
+		return !short && few == 0
+	})
 	time.Sleep(time.Second)
-	before := b.tls.made.Load()
+	before := b.made()
 	b.fetch(t, 300<<10)
 	time.Sleep(time.Second)
-	if n := b.tls.made.Load() - before; n > 2 {
+	if n := b.made() - before; n > 3 {
 		t.Errorf("%d connections more, with one enough", n)
 	}
 }
@@ -192,6 +196,37 @@ func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
 		if err := b.e.Disconnect(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Where the network stops each connection after so few packets that short ones are not worth
+// it, none is taken for that: the others go on, and a way over DNS, tried last, has the
+// session.
+func TestWhereShortConnectionsAreNotWorthItTheOthersGoOn(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was := lookFirst
+	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
+	setKnobs(func() { lookFirst = time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, true)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+		w.most.Store(16 << 10)
+	}
+	b.p.ID = "another" // nothing is remembered of it
+	b.e.raceAfter = 1500 * time.Millisecond
+	began := time.Now()
+	b.connect(t)
+	at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == b.e.Status().Chain })
+	t.Logf("connected over %s after %v", b.e.Status().Chain, time.Since(began).Round(100*time.Millisecond))
+	if at != b.dnsAt {
+		t.Fatalf("connected over %s, and not over DNS", b.e.Status().Chain)
+	}
+	if longest, answered, asked := b.slowest(5 * time.Second); answered < asked {
+		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
 	}
 }
 

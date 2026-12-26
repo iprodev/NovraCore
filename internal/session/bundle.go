@@ -45,9 +45,10 @@ const (
 	// could not be made.
 	barrenMost = 6
 	// Whether what is left for one's share is worth it goes by the fewest packets that
-	// making one of the last setupsKept took: one may have taken a few more by chance, up to
-	// setupMore of them while there were not so many yet.
+	// making one of the last setupsKept took: one may have taken a few more by chance, one in
+	// setupPart, and up to setupMore, while there were not so many yet (setupLeast).
 	setupsKept = 8
+	setupPart  = 6
 	setupMore  = 3
 	// One that takes slowTimes as long to be made as they lately did, and slowLeast at the
 	// least, is waited for no longer before another is begun: it goes over a port, it may
@@ -94,6 +95,7 @@ func (t *tunnel) connect(ctx context.Context, what place) (*leg, error) {
 	}
 	// (Of a server of before, till it is brought up to date.)
 	t.noShorts.Store(!l.shorts)
+	t.packets.Store(int64(setupOf(l)))
 	lim := t.learned()
 	if packets, on := t.overShort(lim); on {
 		return t.ofShort(l, lim, packets), nil
@@ -125,11 +127,22 @@ func (t *tunnel) InUse() {
 // TakesShorts reports whether the server takes short connections, as far as is known.
 func (t *tunnel) TakesShorts() bool { return !t.noShorts.Load() }
 
+// ShortShare is how much each short connection of the way would carry where the network
+// stops one after packets, by how many making its connection took; 0, that so little is not
+// worth it, or that the server takes none.
+func (t *tunnel) ShortShare(packets int) int {
+	share := t.left(packets, setupLeast(int(t.packets.Load())))
+	if t.noShorts.Load() || share < short.Least {
+		return 0
+	}
+	return share
+}
+
 // ofShort is the way's connection whose first short one is l; l itself, where what is left
 // for each is not worth it.
 func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
 	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets}
-	if b.left(packets, setupOf(l)-setupMore) < short.Least {
+	if t.left(packets, setupLeast(setupOf(l))) < short.Least {
 		lim.NoShort()
 		return l
 	}
@@ -166,16 +179,19 @@ func setupOf(l *leg) int {
 func (b *bundle) worthLocked(packets int) bool {
 	setup := slices.Min(b.setups)
 	if len(b.setups) < setupsKept {
-		setup -= setupMore
+		setup = setupLeast(setup)
 	}
-	b.over = b.over || b.left(packets, setup) < short.Least
+	b.over = b.over || b.t.left(packets, setup) < short.Least
 	return !b.over
 }
 
+// setupLeast is how many packets making a connection may take where one took setup.
+func setupLeast(setup int) int { return setup - min(setup/setupPart, setupMore) }
+
 // left is what is left for a connection's share where the network stops one after packets
 // and making it took setup.
-func (b *bundle) left(packets, setup int) int {
-	part := b.t.part
+func (t *tunnel) left(packets, setup int) int {
+	part := t.part
 	if part == 0 {
 		part = shortPart
 	}
@@ -198,7 +214,7 @@ func (b *bundle) add(l *leg) {
 		return
 	}
 	b.n++
-	b.share = max(b.left(b.packets, b.setup), short.Least)
+	b.share = max(b.t.left(b.packets, b.setup), short.Least)
 	h := short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: tookOf(l)}
 	b.mu.Unlock()
 	b.meter.Adopt(l.meter)

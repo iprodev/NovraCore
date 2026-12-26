@@ -87,6 +87,7 @@ type tunnel struct {
 	trial     *transport.Gate         // transport.Env.Trial
 	limits    func() *limits.Limits   // transport.Env.Limits
 	makes     atomic.Int64            // how long making the last connection took
+	packets   atomic.Int64            // and how many packets it took, as far as is known
 	// part is how much of what the network lets a connection carry a short one's share is,
 	// where that is not shortPart; noShorts, that the server takes none. whole is
 	// transport.Env.Whole, and beside Env.Beside until the chain is in use.
