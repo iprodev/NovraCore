@@ -2898,7 +2898,9 @@ one. `settings.ways.learn` set to `off` learns nothing, of QUIC's ports either.
   it always was after half an hour or a gigabyte, at half the shortest time and half the
   fewest bytes of the last day. It is made before the old one is let go, and nothing
   waits; and it is there by then, for its making begins sooner by as long as the last took
-  (nine round trips, for SSH) and by as much as goes meanwhile, though by no more than half. For fewer than 400 packets that is no help, the server sending as many at once,
+  (nine round trips, for SSH) and by as much as goes meanwhile, though by no more than half.
+  Not so while it is tried whether the network stops them still (below): there the one is to
+  be stopped well before another is made for it, or nobody knows. For fewer than 400 packets that is no help, the server sending as many at once,
   and nothing changes.
 - *Idle.* A connection on which nothing of the session's went for so long is left as it
   is, stopped or not: a device in a pocket makes none. What goes on it next has another

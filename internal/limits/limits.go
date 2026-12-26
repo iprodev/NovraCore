@@ -221,6 +221,19 @@ func (l *Limits) Renew() (after time.Duration, bytes uint64, changed <-chan stru
 	return l.after, l.bytes, l.changed
 }
 
+// Trying reports whether a connection now goes on for longer than half of what the least
+// carried that was stopped (growLocked), to see whether the network stops it still. Where
+// it does it is to be so before another is made in its place, or nobody knows.
+func (l *Limits) Trying() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	least := l.leastLocked(time.Now(), learnedFor)
+	return least.Lived > 0 && l.after > max(least.Lived/2, 1)
+}
+
 // Stopped learns from a connection, made at made, that the network stopped, and not the
 // line, having carried so much; nothing had gone or come on it for idle when what was not
 // answered went. It reports whether anything is learned of it: not where it was stopped by
