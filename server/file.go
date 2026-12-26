@@ -294,10 +294,16 @@ type Inbound struct {
 	// besides this machine's own: those of other servers whose WebRTC
 	// ways name it. Address is where clients reach it (UDP and TCP; port:
 	// Listen's).
-	User   string   `json:"user,omitempty"`
-	Secret string   `json:"secret,omitempty"`
-	Banner string   `json:"banner,omitempty"`
-	Peers  []string `json:"peers,omitempty"`
+	User   string `json:"user,omitempty"`
+	Secret string `json:"secret,omitempty"`
+	Banner string `json:"banner,omitempty"`
+	// For SSH: the way is closed for BlockFor seconds (an hour, 3600, if not given) to an address
+	// that gave BlockAfter wrong names, passwords or keys within an hour (3 if not given; -1 for
+	// never), but not to one a client was connected from in the last day, by any way
+	// (guessers.go).
+	BlockAfter int      `json:"block_after,omitempty"`
+	BlockFor   int      `json:"block_for,omitempty"`
+	Peers      []string `json:"peers,omitempty"`
 
 	// Relays, for WebRTC, are TURN relays it can be reached through:
 	// links give a way through each beside the way straight to it.
@@ -1005,6 +1011,15 @@ func (in Inbound) validate() error {
 	}
 	if in.Type != InboundSSH && in.Banner != "" {
 		return errors.New("banner is for SSH")
+	}
+	if in.Type != InboundSSH && (in.BlockAfter != 0 || in.BlockFor != 0) {
+		return errors.New("block_after and block_for are for SSH")
+	}
+	if in.BlockAfter < -1 || in.BlockAfter > mostBlockAfter {
+		return fmt.Errorf("block_after: 1 to %d wrong passwords, or -1 for never", mostBlockAfter)
+	}
+	if in.BlockFor < 0 || in.BlockFor > int(mostBlockFor/time.Second) {
+		return fmt.Errorf("block_for: 1 to %d seconds", int(mostBlockFor/time.Second))
 	}
 	if in.Type != InboundQUIC && in.Type != InboundTURN && in.Ports != "" {
 		return errors.New("ports are for QUIC and TURN")

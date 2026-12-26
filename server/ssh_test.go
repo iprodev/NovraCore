@@ -71,12 +71,13 @@ func TestSSH(t *testing.T) {
 	if strings.TrimSpace(greeting) != "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" {
 		t.Errorf("the server's greeting: %q", greeting)
 	}
-	// A wrong password, as an SSH client would try it, is turned down.
+	// A wrong password, as an SSH client would try it, is turned down, after a second.
+	began := time.Now()
 	_, err = ssh.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &ssh.ClientConfig{
 		User: "ops", Auth: []ssh.AuthMethod{ssh.Password("guess")}, HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 10 * time.Second,
 	})
-	if err == nil || !strings.Contains(err.Error(), "unable to authenticate") {
-		t.Errorf("a wrong password: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "unable to authenticate") || time.Since(began) < time.Second {
+		t.Errorf("a wrong password: %v after %v", err, time.Since(began))
 	}
 	// Another host key in the link: the client does not go on.
 	wrong := withOptions(t, last, func(o map[string]any) { o["host_key"] = strings.Repeat("ab", 32) })

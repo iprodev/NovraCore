@@ -517,6 +517,8 @@ type WayView struct {
 	Obfs    bool       `json:"obfs,omitempty"`
 	SSHUser string     `json:"ssh_user,omitempty"`
 	Banner  string     `json:"banner,omitempty"`
+	// Blocking is how an SSH way stands with those who guess its password.
+	Blocking *WayBlocking `json:"blocking,omitempty"`
 	// Peers and Secret are a TURN way's: where it may relay to besides
 	// this machine, and what its users' credentials are made with (for
 	// another server's WebRTC way to name it). Relays are a WebRTC way's.
@@ -579,6 +581,11 @@ func (s *Server) wayView(f *File, i int) WayView {
 		}
 	case InboundSSH:
 		v.SSHUser = in.User
+		blocking := in.blocking()
+		if g := s.guessersOf(in); g != nil {
+			blocking = g.view(in)
+		}
+		v.Blocking = &blocking
 	case InboundTURN:
 		v.Peers, v.Secret = in.Peers, in.Secret
 	case InboundWebRTC:
@@ -723,6 +730,9 @@ type ChangeWayRequest struct {
 	HTTP3First *[]string `json:"http3_first,omitempty"`
 	SSHUser    *string   `json:"ssh_user,omitempty"`
 	Banner     *string   `json:"banner,omitempty"`
+	// BlockAfter and BlockFor are an SSH way's (Inbound.BlockAfter); 0 for the usual.
+	BlockAfter *int `json:"block_after,omitempty"`
+	BlockFor   *int `json:"block_for,omitempty"`
 	// Peers are where a TURN way may relay to besides this machine;
 	// Relays, the relays a WebRTC way is reached through (all of them).
 	Peers  *[]string `json:"peers,omitempty"`
@@ -802,6 +812,12 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	}
 	if req.Stealth != nil {
 		in.Stealth = *req.Stealth
+	}
+	if req.BlockAfter != nil {
+		in.BlockAfter = *req.BlockAfter
+	}
+	if req.BlockFor != nil {
+		in.BlockFor = *req.BlockFor
 	}
 	if req.Direct != nil {
 		direct := *req.Direct

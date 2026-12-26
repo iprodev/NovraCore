@@ -1735,6 +1735,24 @@ for none), a date their access ends (none for never), and can be turned off.
   and they are refused with reason 5, which the app shows as
   `device_blocked`. When each user was last online (`last_online`) is kept
   in the state file.
+- **Guessers on an SSH way** (`server/guessers.go`, core v0.89.0). Programs that
+  guess SSH passwords come by every such port: at one of our servers 1,274
+  connections in five hours from 99 addresses, more than half of all its log, and
+  no measurable load. Three wrong names, passwords or keys from an address within an
+  hour close the way to it for an hour (`block_after`, `block_for`, -1 for never):
+  a new connection from there is closed as it is accepted, before the banner,
+  and nothing is written. What is open is not cut, and nothing limits how many
+  connections there are. A connection that breaks off before a password is no
+  guess: that is what a filter does to clients. An IPv6 address stands for its
+  /64; 65,536 addresses are kept at most, in memory alone. The way is never closed
+  to an address a client was connected from within the last day, by any way (behind
+  one address of an operator's there are clients and guessers alike), nor to a
+  private one or the machine's own, as a relay may stand before the way. The log
+  (debug) has a line for each address closed out and one an hour with the numbers,
+  not one a guess; `GET /api/inbounds` says how many connections were turned away
+  in the last day and to how many addresses the way is closed (`blocking`). Of
+  those five hours it would have turned away 82 % of the connections; Fail2ban's
+  usual settings 61 %, and OpenSSH's own (`PerSourcePenalties`) none.
 - **Hosts.** A way may be reached at more addresses than its own: each of
   its `hosts` gives another address, a CDN's name for a CDN way (any name
   the CDN serves the server's under; the server reads only the path), or

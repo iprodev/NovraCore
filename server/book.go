@@ -38,6 +38,8 @@ type book struct {
 	// onUsedUp, if set, is told when a user's sessions are ended because
 	// their quota is used up.
 	onUsedUp func(name string)
+	// clients are the addresses they come from.
+	clients clientPlaces
 }
 
 // account is one user's, or the keyless clients', part of the book.
@@ -121,7 +123,7 @@ func newBook(now func() time.Time) *book {
 	if now == nil {
 		now = time.Now
 	}
-	return &book{now: now, byKey: map[[noise.KeySize]byte]*account{}, byName: map[string]*account{}, gone: map[string]counts{}}
+	return &book{now: now, clients: clientPlaces{now: now}, byKey: map[[noise.KeySize]byte]*account{}, byName: map[string]*account{}, gone: map[string]counts{}}
 }
 
 // set makes the book's users those of f, keeping what each has used, and
@@ -276,7 +278,9 @@ func (b *book) gate(user []byte, hello session.Hello) (*session.Pass, noise.Refu
 			defer b.mu.Unlock()
 			at := &wayAt{Way: w, since: b.now()}
 			l.ways[at] = struct{}{}
+			gone := b.clients.came(w.From)
 			return func() {
+				gone()
 				b.mu.Lock()
 				defer b.mu.Unlock()
 				delete(l.ways, at)

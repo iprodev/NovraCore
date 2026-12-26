@@ -25,6 +25,9 @@ import (
 // made the first time it is wanted.
 const SSHHostKeyFile = "ssh_host_ed25519_key"
 
+// beforeNo is how long a wrong password waits for its answer, as sshd has it wait.
+var beforeNo = time.Second
+
 // sshHostKey reads the SSH host key from dir, or makes it.
 func sshHostKey(dir string) (ssh.Signer, error) {
 	path := filepath.Join(dir, SSHHostKeyFile)
@@ -56,39 +59,49 @@ func sshHostKey(dir string) (ssh.Signer, error) {
 // with the inbound's name and password may open one channel, in which the
 // session's own handshake checks who the user is.
 type sshInbound struct {
-	config  *ssh.ServerConfig
-	session session.ServerConfig
-	handle  func(context.Context, net.Conn)
-	log     *slog.Logger
+	banner       string
+	user, secret []byte
+	key          ssh.Signer
+	guessers     *guessers
+	session      session.ServerConfig
+	handle       func(context.Context, net.Conn)
+	log          *slog.Logger
 }
 
-func newSSHInbound(in Inbound, key ssh.Signer, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) *sshInbound {
+func newSSHInbound(in Inbound, key ssh.Signer, guessers *guessers, cfg session.ServerConfig, handle func(context.Context, net.Conn), log *slog.Logger) *sshInbound {
 	banner := in.Banner
 	if banner == "" {
 		banner = session.SSHServerBanner
 	}
-	user, secret := []byte(in.User), []byte(in.Secret)
+	return &sshInbound{banner: banner, user: []byte(in.User), secret: []byte(in.Secret), key: key, guessers: guessers, session: cfg, handle: handle, log: log}
+}
+
+// config is what one connection is served by; wrong is called for every name, password or key
+// that is not the way's.
+func (x *sshInbound) config(wrong func()) *ssh.ServerConfig {
 	conf := &ssh.ServerConfig{
 		Config:        session.SSHAlgorithms(),
-		ServerVersion: banner,
+		ServerVersion: x.banner,
 		MaxAuthTries:  3,
 		// Keys are asked about and turned down, as an OpenSSH that also
 		// takes passwords does.
 		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+			wrong()
 			return nil, errors.New("no")
 		},
 		PasswordCallback: func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
-			nameOK := subtle.ConstantTimeCompare([]byte(meta.User()), user) == 1
-			passOK := subtle.ConstantTimeCompare(password, secret) == 1
+			nameOK := subtle.ConstantTimeCompare([]byte(meta.User()), x.user) == 1
+			passOK := subtle.ConstantTimeCompare(password, x.secret) == 1
 			if nameOK && passOK {
 				return nil, nil
 			}
-			time.Sleep(time.Second) // as sshd waits before it says no
+			wrong()
+			time.Sleep(beforeNo)
 			return nil, errors.New("permission denied")
 		},
 	}
-	conf.AddHostKey(key)
-	return &sshInbound{config: conf, session: cfg, handle: handle, log: log}
+	conf.AddHostKey(x.key)
+	return conf
 }
 
 func (x *sshInbound) serve(ctx context.Context, ln net.Listener) error {
@@ -107,6 +120,10 @@ func (x *sshInbound) serve(ctx context.Context, ln net.Listener) error {
 			}
 			return err
 		}
+		if x.guessers.turnsAway(conn.RemoteAddr()) {
+			conn.Close() // with nothing said
+			continue
+		}
 		go x.conn(ctx, conn)
 	}
 }
@@ -116,9 +133,17 @@ func (x *sshInbound) conn(ctx context.Context, raw net.Conn) {
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	defer stop()
 	raw.SetDeadline(time.Now().Add(30 * time.Second))
-	conn, chans, reqs, err := ssh.NewServerConn(raw, x.config)
+	guessed := false
+	conn, chans, reqs, err := ssh.NewServerConn(raw, x.config(func() {
+		guessed = true
+		x.guessers.guessed(raw.RemoteAddr())
+	}))
 	if err != nil {
-		x.log.Debug("not signed in", "from", raw.RemoteAddr().String(), "err", err)
+		// Wrong passwords are counted (guessers). One that broke off before any is what a filter
+		// does to a client.
+		if !guessed {
+			x.log.Debug("not signed in", "from", raw.RemoteAddr().String(), "err", err)
+		}
 		return
 	}
 	defer conn.Close()
