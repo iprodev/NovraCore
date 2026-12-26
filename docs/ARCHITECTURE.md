@@ -2973,7 +2973,12 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   at once, and all is as it was without short connections from then on.
 - *How much each carries.* With P the fewest packets a connection was stopped after, and S
   those that making it took, two thirds of P less S, 650 bytes to a packet; half of P for
-  XHTTP. The client says a connection's share, the stream's name and its own number as each
+  XHTTP. That leaves packets to spare: where it comes to less than 8 KB an eighth more of P
+  is used, up to that, as long as none of the short ones is found to be stopped as well. (A
+  connection to a CDN takes 17 packets to be made, 19 in two pieces: where the network stops
+  each after 40, two thirds would leave 4.9 KB, less than is worth it, though over one whole
+  connection after another two thirds of what is asked is answered in 3 s and not all.) The
+  client says a connection's share, the stream's name and its own number as each
   begins (a frame of the session's, sealed as all of it is), and both ends put no more on
   it. Each piece of the stream goes with its place in it, on the oldest connection with room;
   what does not fit goes on those after it at the same time. What comes is acknowledged a
@@ -2997,12 +3002,7 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   second least of those that were, unless more than three others went farther for each that
   did not. (Some are stopped by chance: over a port that one had before which was stopped,
   or went far, a few in a hundred and fewer.) Where a share comes out below 5 KB the network
-  counts something else, time perhaps: it is left for an hour, and ways go as they did. The
-  two thirds and the half leave packets to spare: as long as none of the short ones is found
-  to be stopped as well, an eighth more is used before that, for a share of 5 KB. (A
-  connection to a CDN takes 17 packets to be made, 19 in two pieces: where the network stops
-  each after 40, two thirds would leave 4.9 KB, and going over one connection each time 65 %
-  of what is asked answered in 3 s and not 100.)
+  counts something else, time perhaps: it is left for an hour, and ways go as they did.
 - *A way that carries on* is looked for at once, beside, as in connecting: the others are
   begun one after another, three seconds apart or as one fails, each with its whole minute,
   and one of another family than those under way first. Each is filled with more than twice
