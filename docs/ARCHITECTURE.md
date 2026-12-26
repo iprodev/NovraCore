@@ -2660,7 +2660,8 @@ not all stop a connection after as much: the kind is then on trial until
 a connection of it has brought 1 MiB over five minutes; one that goes
 silent, or is given up, before is back behind DNS, and is waited for
 twice as long as the time before: one hour, two, four, eight at most,
-counted anew once the last fall back is a day old. What the connections
+counted anew once the last fall back is a day old. (From core v0.91.0 on a
+kind that is of use over short connections is not left behind: below.) What the connections
 brought is kept between runs with the tallies (`Tally.Small`, `Big`,
 `Proven`, `Tries`), for 24 hours; the latest decides. A connection not
 over DNS whose check fails while its ways answer, having brought less
@@ -2949,17 +2950,27 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   the others, but before those over DNS, and goes over short connections from its first on;
   it is so for every way over TCP: tls, reality, ssh, scrambled TCP, a CDN and XHTTP. Each
   is made in the form that got through, a decoy's pause and all; not in pieces, nor with its
-  name in pieces, as those take most of what the network lets one carry.
+  name in pieces, REALITY's too, as those take most of what the network lets one carry.
 - *In connecting.* Where one way after another comes up and is stopped so, of two kinds or
   forms, and one of them with no name of its own to be seen, a way that carries on is looked
   for for ten seconds; then the one of those stopped whose connections would carry the most
   each is made again over short ones, beside the others, which go on: some of them come to
-  nothing after a minute only, with UDP closed. The first that connects has the session, and
+  nothing after a minute only, with UDP closed. As it may hang the next of them is begun
+  after three seconds, or as it fails. The first that connects has the session, and
   the others are tried beside it. Not where so little would be left for each that it is not
   worth it; and where fewer than 30 packets get through only once the others came to
   nothing, those over DNS among them, as short ones may not do there either. The next time
   such a way has its turn after the others that worked on that network lately and one that
   was not tried on it, and before those that failed.
+- *Ahead of DNS.* Each connection of such a kind brings little, so where a way over DNS
+  carried on the network too it would come after those (*Kinds that carry little*, above).
+  Not where 30 packets or more get through and its server takes short ones: one way of each
+  kind that brought little is tried ahead of those over DNS then, the rest of its forms after
+  them, and the session leaves DNS for it as for any other. Whether a server takes short
+  connections each handshake says, over whatever way, and it is kept between runs. A server
+  that never said, as after the client was brought up to date, is asked so: the first of
+  these ways that comes up is let go again where it says no, those over DNS have their turn
+  at once, and all is as it was without short connections from then on.
 - *How much each carries.* With P the fewest packets a connection was stopped after, and S
   those that making it took, two thirds of P less S, 650 bytes to a packet; half of P for
   XHTTP. The client says a connection's share, the stream's name and its own number as each
