@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,6 +41,18 @@ type helloTLS struct {
 	ways     func() transport.CDNWays
 	straight bool // to the server itself, and not to a CDN
 	logger   *slog.Logger
+
+	told sync.Map // the names of decoys that the log said an answer came behind (says)
+}
+
+// says is how loud the log says that a connection made behind a decoy with name was
+// answered: once for each name of the way's, and the others for who looks closely. A way
+// that goes over short connections makes several a second.
+func (s *helloTLS) says(name string) slog.Level {
+	if _, told := s.told.LoadOrStore(name, nil); told {
+		return slog.LevelDebug
+	}
+	return slog.LevelInfo
 }
 
 // far is what the way makes TLS with, for what is said of it.
@@ -302,7 +315,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		if ways.TTL == 0 {
 			ways.Known.Answered(to, true)
 		}
-		s.logger.Info("a decoy went ahead to "+s.far()+", and it answered", "name", redact.Shown(name), "routers", ttl)
+		s.logger.Log(ctx, s.says(name), "a decoy went ahead to "+s.far()+", and it answered", "name", redact.Shown(name), "routers", ttl)
 		return shownConn{made, name}, agreed, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, "", err // no connection was made, or it is not wanted any more
