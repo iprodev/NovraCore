@@ -261,7 +261,7 @@ func (g *guessers) guessed(from net.Addr) {
 	}
 	wrong := len(w.wrong)
 	w.wrong, w.until = nil, now.Add(g.long)
-	g.log.Debug("closed to an address that guesses", "from", placeName(ap.Addr()), "wrong", wrong, "until", w.until.UTC().Format(time.RFC3339))
+	g.log.Debug("closed to an address that guesses", "from", placeName(ap.Addr()), "wrong", wrong, "until", w.until.Local().Format(time.RFC3339))
 }
 
 // drop forgets an address. Under mu.
