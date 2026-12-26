@@ -21,8 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // Fragment says how a ClientHello is cut.
@@ -176,8 +179,8 @@ func header(typ byte, version []byte, n int) []byte {
 
 // NameAt returns where in a ClientHello message the server name's
 // extension begins, where the first piece ends so that the name is cut in
-// two, and where the name ends; 0, 0 and 0 if it has none that can be
-// found.
+// two, in the middle of its domain, and where the name ends; 0, 0 and 0 if it
+// has none that can be found.
 func NameAt(m []byte) (ext, cut, end int) {
 	// handshake type(1) length(3) version(2) random(32)
 	p := 4 + 2 + 32
@@ -209,11 +212,35 @@ func NameAt(m []byte) (ext, cut, end int) {
 			if nameLen < 2 || name+nameLen > len(m) {
 				return 0, 0, 0
 			}
-			return p, name + nameLen/2, name + nameLen
+			return p, name + middle(string(m[name:name+nameLen])), name + nameLen
 		}
 		p += 4 + n
 	}
 	return 0, 0, 0
+}
+
+// middle is where in name it is cut so that its domain is in neither piece: in the
+// middle of the label that was registered, which in a.b.example.com is example. A
+// filter may look for the domain alone, and the middle of the whole name leaves it
+// in one piece where what is ahead of it is longer. A site that names of others are
+// under, as workers.dev, is a domain too: what is stopped may be all of it. Two of its
+// letters are ahead of the cut at the least: one alone may stand there again, as the
+// last byte of the header of the record that follows.
+func middle(name string) int {
+	suffix, managed := publicsuffix.PublicSuffix(strings.ToLower(name))
+	for !managed {
+		_, after, more := strings.Cut(suffix, ".")
+		if !more {
+			break
+		}
+		suffix, managed = publicsuffix.PublicSuffix(after)
+	}
+	before := len(name) - len(suffix) - 1
+	if before <= 0 {
+		return len(name) / 2 // no domain's
+	}
+	label := strings.LastIndexByte(name[:before], '.') + 1
+	return label + max((before-label)/2, 2)
 }
 
 // between returns a random number from lo to hi, both included.

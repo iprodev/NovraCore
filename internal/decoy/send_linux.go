@@ -17,19 +17,28 @@ import (
 // supported: Linux and Android alone send pages that may be written to after.
 const supported = true
 
-// leavesWithin bounds the wait for the decoy to leave the machine.
-const leavesWithin = 200 * time.Millisecond
+const (
+	// leavesWithin bounds the wait for the decoy to leave the machine.
+	leavesWithin = 200 * time.Millisecond
+	// The rest goes a round trip after the decoy, aheadLeast at the least and
+	// aheadMost at the most: some filters see what comes right behind a packet
+	// before it. The system does not send what it has no word of again as soon: that
+	// is a round trip and 200 ms at the least.
+	aheadLeast = 30 * time.Millisecond
+	aheadMost  = 500 * time.Millisecond
+)
 
 // send sends fake on c, to go no farther than ttl routers, and then has the
 // system hold the beginning of real, as many bytes, in its place: what it
 // takes for lost, and sends again once the far end says that it has what comes
-// after and not this. That, the rest of real, goes at once. fake is shorter
-// than real. The error is errNothingSent where not a byte went.
+// after and not this. That, the rest of real, goes a while later (aheadLeast), but
+// for one that is over by then. fake is shorter than real. The error is
+// errNothingSent where not a byte went.
 //
 // The bytes are not copied on their way to the network: pages of this
 // process's go into a pipe (vmsplice), and from there into the socket's queue
 // (splice), which holds them until they are acknowledged.
-func send(c *net.TCPConn, real, fake []byte, ttl int) error {
+func send(c *net.TCPConn, real, fake []byte, ttl int, over <-chan struct{}) error {
 	nothing := func(what string, err error) error { return fmt.Errorf("%w: %s: %w", errNothingSent, what, err) }
 	raw, err := c.SyscallConn()
 	if err != nil {
@@ -54,10 +63,11 @@ func send(c *net.TCPConn, real, fake []byte, ttl int) error {
 		return nothing("vmsplice", errors.Join(err, fmt.Errorf("%d bytes of %d", n, len(fake))))
 	}
 	var sent int
+	var v6 bool
 	var failed error
 	err = raw.Control(func(fd uintptr) {
 		s := int(fd)
-		v6 := isV6(s)
+		v6 = isV6(s)
 		if failed = setTTL(s, v6, ttl); failed != nil {
 			return
 		}
@@ -74,12 +84,20 @@ func send(c *net.TCPConn, real, fake []byte, ttl int) error {
 		}
 		if sent > 0 {
 			waitLeft(s)
-			copy(mem, real[:len(fake)])
-		}
-		if err := setTTL(s, v6, -1); err != nil {
-			failed = errors.Join(failed, err)
 		}
 	})
+	if sent > 0 {
+		select {
+		case <-time.After(min(max(Trip(c), aheadLeast), aheadMost)):
+			copy(mem, real[:len(fake)])
+		case <-over:
+			c.SetLinger(0) // the system is to send no more of it
+			failed = errors.Join(failed, net.ErrClosed)
+		}
+	}
+	if cerr := raw.Control(func(fd uintptr) { failed = errors.Join(failed, setTTL(int(fd), v6, -1)) }); err == nil {
+		err = cerr
+	}
 	switch {
 	case err != nil && sent == 0:
 		return nothing("socket", err)
@@ -153,6 +171,19 @@ func again(c *net.TCPConn) (n int, all, ok bool) {
 		}
 	})
 	return n, all, ok
+}
+
+func standingOf(c *net.TCPConn) (s standing, ok bool) {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return s, false
+	}
+	raw.Control(func(fd uintptr) {
+		if info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+			s, ok = standing{trip: time.Duration(info.Rtt) * time.Microsecond, out: int(info.Unacked), apart: int(info.Sacked)}, true
+		}
+	})
+	return s, ok
 }
 
 // ttlControl sets the TTL of a socket about to be connected.

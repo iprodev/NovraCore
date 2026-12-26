@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -123,5 +124,55 @@ func TestTheTwoPiecesOfAClientHello(t *testing.T) {
 		if _, err := c.Write(none); err != nil || c.AsItIs() == nil {
 			t.Errorf("with no name: %v, as it is %v", err, c.AsItIs())
 		}
+	}
+}
+
+// What a decoy stands for ends where a record does, and the name is cut in its
+// domain, whichever side of that it is on: a filter that looks for the domain in
+// each packet, or in each record, finds it in none, the server has the message that
+// was meant, and the packet behind the decoy begins with a record's header.
+func TestRecut(t *testing.T) {
+	const fake = 517
+	records := func(b []byte) (msg []byte, ends []int) {
+		at := 0
+		for at < len(b) {
+			n := int(binary.BigEndian.Uint16(b[at+3:]))
+			if b[at] != recordHandshake || b[at+1] != 3 || at+recordHeader+n > len(b) {
+				t.Fatalf("no record at %d", at)
+			}
+			msg = append(msg, b[at+recordHeader:at+recordHeader+n]...)
+			at += recordHeader + n
+			ends = append(ends, at)
+		}
+		return msg, ends
+	}
+	const name, domain = "a-long-one-ahead-of-it.hidden.test", "hidden.test"
+	for before := 0; before < 1400; before++ {
+		hello := aHello(name, before, 1400)
+		at := bytes.Index(hello, []byte(domain)) + 3 // in the middle of hidden
+		out, err := recut(hello, fake)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, ends := records(out)
+		if !bytes.Equal(msg, hello[recordHeader:]) || !slices.Contains(ends, fake) {
+			t.Fatalf("%d ahead of the name: records end at %d, the message as it was: %v", before, ends, bytes.Equal(msg, hello[recordHeader:]))
+		}
+		// There is no room for the header of one more record right ahead of the end.
+		tight := at >= fake-recordHeader && at < fake
+		for _, seen := range [][]byte{out[:fake], out[fake:]} {
+			if bytes.Contains(seen, []byte(domain)) && !tight {
+				t.Fatalf("%d ahead of the name, cut at %d: a packet has its domain", before, ends)
+			}
+		}
+		if len(ends) != 3 && !tight && at != fake {
+			t.Fatalf("%d ahead of the name: %d records", before, len(ends))
+		}
+	}
+	if out, err := recut(aHello("", 10, 1400), fake); err != nil || len(out) != len(aHello("", 10, 1400))+recordHeader {
+		t.Errorf("with no name: %d bytes, %v", len(out), err)
+	}
+	if _, err := recut(aHello(name, 10, 10), fake); err == nil {
+		t.Error("a decoy is longer than what it stands for, and that is well")
 	}
 }

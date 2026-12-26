@@ -279,7 +279,7 @@ func TestSend(t *testing.T) {
 			t.Fatalf("%s: %v", tc.network, err)
 		}
 		began := time.Now()
-		if err := decoy.Send(c.(*net.TCPConn), real, fake, 10); err != nil {
+		if err := decoy.Send(c.(*net.TCPConn), real, fake, 10, nil); err != nil {
 			t.Fatalf("%s: %v", tc.network, err)
 		}
 		went := time.Since(began)
@@ -380,7 +380,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			}()
 		}
 	}()
-	n, err := decoy.DistanceWith(context.Background(), func(ctx context.Context, ttl int) (c net.Conn, err error) {
+	n, err := decoy.DistanceWith(context.Background(), 40*time.Millisecond, func(ctx context.Context, ttl int) (c net.Conn, err error) {
 		r.near.in(t, func() {
 			c, err = (&net.Dialer{Control: decoy.TTLControl(ttl, nil)}).DialContext(ctx, "tcp4", farIP+":443")
 		})
