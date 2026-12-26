@@ -216,6 +216,10 @@ func (st *steady) mended(network string, c config.Chain) {
 // tryWhole tries one whole connection of chain c of chains on network, beside the session
 // that goes over short ones, each of which the network stops after few packets.
 func (e *Engine) tryWhole(s *session, network string, chains []config.Chain, c config.Chain, few int) {
+	if !s.wholeTried.CompareAndSwap(false, true) {
+		return // one is under way
+	}
+	defer s.wholeTried.Store(false)
 	lim := e.shortable(network, c)
 	did := e.measureWhole(s.ctx, s, c, wholeSize(few))
 	if s.ctx.Err() != nil || e.netNow() != network {

@@ -594,6 +594,8 @@ type session struct {
 	// carriedBig is that the chain in use has carried smallCarried since
 	// it was taken (small.go).
 	carriedBig atomic.Bool
+	// wholeTried: a whole connection is being tried beside short ones (goshort.go).
+	wholeTried atomic.Bool
 	// kindOn is the kind of way the session is on, since kindFrom
 	// (monitorFor); zero kindFrom: a new connection.
 	kindOn   string
