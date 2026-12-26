@@ -96,6 +96,7 @@ type Limits struct {
 
 	log  *slog.Logger
 	keep func()
+	many bool // ManyTell
 
 	mu     sync.Mutex
 	stops  []Stop
@@ -167,6 +168,15 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 			l.judged, l.proved = kept.Judged, kept.Proved
 		}
 	}
+	return l
+}
+
+// ManyTell has a port that let stopMost packets through before it was stopped tell at once
+// after how long the next are to be left. What stops one for how it began does so after its
+// first packets: that the next begin as calls do would be no help, and cost one more stopped.
+// It is for before a way has l; it returns l.
+func (l *Limits) ManyTell() *Limits {
+	l.many = true
 	return l
 }
 
@@ -417,7 +427,7 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 	stop := Stop{At: now, Packets: packets, Lived: lived, Call: f.call}
 	l.stops = slices.DeleteFunc(l.stops, func(s Stop) bool { return now.Sub(s.At) >= stopsFor })
 	l.stops = append(l.stops, stop)
-	if !f.call && l.calling() == callsUnknown {
+	if !f.call && l.calling() == callsUnknown && !(l.many && packets >= stopMost && lived >= livedLeast) {
 		l.plain.Store(int32(packets))
 		l.judgeLocked(callsGo, now)
 	}

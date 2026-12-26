@@ -2919,7 +2919,9 @@ one. `settings.ways.learn` set to `off` learns nothing, of QUIC's ports either.
   QUIC does over the server's (`udpway.Hopper` with the server's one port), also behind a
   CDN: Cloudflare keeps a connection that moves so every two or three seconds, and gives
   up one that does several times a second (`server/ech_live_test.go`, December 2026). So
-  a port is used for two seconds at the least, unless nothing comes on it any more.
+  a port is used for two seconds at the least, unless nothing comes on it any more. One
+  stopped only after 400 packets or more was not stopped for how it began: after how long
+  the next are left is known from it, and they do not begin as calls do first.
 - *Told.* A report has what was learned with each way that connected (`limit`: `packets`,
   `kb` and `ms`, the least of each; `renewed`, how many were made anew before that, and
   `stopped`, how many were stopped all the same, since it was last told).
