@@ -138,7 +138,13 @@ func (e *Engine) portsOn(network, kind, peer string) *udpway.Limits {
 	p.mu.Lock()
 	by := p.ports[kind]
 	if by == nil {
-		by = &learnedBy[*udpway.Limits, udpway.Learned]{name: portsName, begin: func(kept udpway.Learned, keep func()) *udpway.Limits { return udpway.NewLimits(kept, e.log, keep) }}
+		by = &learnedBy[*udpway.Limits, udpway.Learned]{name: portsName, begin: func(kept udpway.Learned, keep func()) *udpway.Limits {
+			l := udpway.NewLimits(kept, e.log, keep)
+			if kind != "" {
+				l.ManyTell() // HTTP/3's; QUIC's own ways do as they did
+			}
+			return l
+		}}
 		if kind != "" {
 			by.name += "-" + kind
 		}
