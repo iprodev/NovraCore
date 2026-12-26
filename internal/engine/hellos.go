@@ -59,6 +59,11 @@ type helloNets struct {
 	// of; user is what the user set (ApplyCDN).
 	servers map[string]helloServer
 	user    hellos.Settings
+
+	// writing is held while what was learned goes to the memory, which is done beside
+	// what learned it; over, the engine ended, and it went there for the last time.
+	writing sync.Mutex
+	over    bool
 }
 
 // helloServer is what a server gives for how its ways begin, and whether the user
@@ -120,6 +125,11 @@ func (e *Engine) keepHellos() {
 	}
 	all := map[string]decoy.Kept{}
 	h := &e.hellos
+	h.writing.Lock()
+	defer h.writing.Unlock()
+	if h.over {
+		return
+	}
 	h.mu.Lock()
 	for network, k := range h.kept {
 		all[network] = k
@@ -140,6 +150,16 @@ func (e *Engine) keepHellos() {
 	if err != nil {
 		e.log.Debug("which names get through on the network could not be kept", "err", err)
 	}
+}
+
+// endHellos writes what was learned a last time, as the engine ends: none of it is written
+// after that, by what is still ending beside.
+func (e *Engine) endHellos() {
+	e.keepHellos()
+	h := &e.hellos
+	h.writing.Lock()
+	defer h.writing.Unlock()
+	h.over = true
 }
 
 // ApplyCDN takes what the user set of the ways through a CDN: the addresses

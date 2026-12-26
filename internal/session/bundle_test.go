@@ -90,6 +90,47 @@ func TestASessionOverShortConnections(t *testing.T) {
 	}
 }
 
+// Where the short ones are stopped as well the session goes over one connection again. The
+// server hears that they are done with on none of them, and what is asked over the one is
+// answered at once all the same.
+func TestOneConnectionInThePlaceOfShortOnesThatWereStopped(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	lim := limits.New(fewLearned(131, true), nil, nil)
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	for range 10 {
+		askEcho(t, stream, 40<<10)
+		time.Sleep(20 * time.Millisecond)
+	}
+	overShort := func() bool {
+		tn.mu.Lock()
+		defer tn.mu.Unlock()
+		own := tn.lane0().own
+		return own == nil || own.bundle != nil
+	}
+	if !overShort() {
+		t.Fatal("the way is not made of short connections")
+	}
+	w.stopAll()
+	lim.NoShort()
+	for end := time.Now().Add(5 * time.Second); overShort(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("it goes over short connections still")
+		}
+	}
+	if took := askEcho(t, stream, 40<<10); took > time.Second {
+		t.Errorf("the first answer over one connection took %v", took)
+	} else {
+		t.Logf("the first answer over one connection took %v", took)
+	}
+}
+
 // A share is what the parts leave, and where that is little some of the packets they leave to
 // spare are used too: a way through a CDN whose connections take 19 to be made, in two pieces,
 // goes on so where the network stops each after 40. Where short ones are stopped too, all that

@@ -646,8 +646,9 @@ type session struct {
 // and returns. It is called once.
 func (e *Engine) Run(ctx context.Context) {
 	defer close(e.stopped)
-	// What the ways did lately outlives the run.
+	// What the ways did lately outlives the run, and what was learned of the names.
 	defer e.keepFresh()
+	defer e.endHellos()
 	defer e.tellTheRest()
 	e.recallFalse()
 	var (

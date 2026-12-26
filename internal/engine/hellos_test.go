@@ -20,6 +20,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/decoy"
@@ -883,4 +884,27 @@ func TestWhoseTurnItIs(t *testing.T) {
 	is("each was cut as it began", now, now, now, now, behind, now, behind)
 	r.begins(over2, chains[over2], phase.New())
 	is("and the last was begun", now, now, now, now, behind, now, now)
+}
+
+// What is learned of the names is in the memory once the engine ended, and nothing of it is
+// written after: what learned it may end later.
+func TestTheNamesAreKeptForTheLastTimeAsTheEngineEnds(t *testing.T) {
+	m := &keptMemory{}
+	e := New(Config{Registry: builtin.Registry(), Memory: m, Network: func() string { return "wifi" }})
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan struct{})
+	go func() { e.Run(ctx); close(ended) }()
+	known := e.knownOn("wifi")
+	known.Failed("a.example.test")
+	stop()
+	<-ended
+	last := string(m.Kept(hellosName))
+	if !strings.Contains(last, "a.example.test") {
+		t.Errorf("kept as it ended: %s", last)
+	}
+	known.Failed("b.example.test")
+	e.keepHellos()
+	if got := string(m.Kept(hellosName)); got != last {
+		t.Errorf("written after it ended: %s", got)
+	}
 }

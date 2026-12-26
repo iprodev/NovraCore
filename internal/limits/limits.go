@@ -426,6 +426,17 @@ func (l *Limits) ShortStopped() bool {
 	return l.fewer > 0
 }
 
+// NoShorts reports whether short connections were found to be stopped as well, however
+// little each carries, and are left for a while (NoShort).
+func (l *Limits) NoShorts() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return time.Now().Before(l.noShort)
+}
+
 // latelyFewLocked is after how few packets the network stops a connection, by the short ones
 // there were lately; 0 where they do not tell. Under l.mu.
 func (l *Limits) latelyFewLocked() int {

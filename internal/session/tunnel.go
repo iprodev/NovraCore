@@ -1212,7 +1212,10 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 				look.Reset(not.Sub(now))
 				continue
 			}
-			if _, err := t.renewWay(ln, cs, own, renewal{stale: true, instead: short}); err != nil && !errors.Is(err, errOther) {
+			// Where the short ones were stopped as well, however little each carries, the far
+			// end may hear of it on none of them, and would keep what is due on those: the
+			// one comes in their place.
+			if _, err := t.renewWay(ln, cs, own, renewal{stale: true, instead: short || lim.NoShorts()}); err != nil && !errors.Is(err, errOther) {
 				failures++
 				not = now.Add(min(anewRetry<<min(failures-1, 7), time.Minute))
 				look.Reset(not.Sub(now))

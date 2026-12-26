@@ -208,9 +208,10 @@ func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
 // session.
 func TestWhereShortConnectionsAreNotWorthItTheOthersGoOn(t *testing.T) {
 	shortKnobs(t, time.Hour)
-	was := lookFirst
-	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
-	setKnobs(func() { lookFirst = time.Second })
+	was, few := lookFirst, earlyFew
+	t.Cleanup(func() { setKnobs(func() { lookFirst, earlyFew = was, few }) })
+	// How many packets 16 KB are depends on how busy the machine is: they are few either way.
+	setKnobs(func() { lookFirst, earlyFew = time.Second, 200 })
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	b := newKindsBench(t, ctx, 0, true)

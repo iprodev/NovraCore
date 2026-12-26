@@ -45,7 +45,7 @@ import (
 var knobs sync.RWMutex
 
 // knob is the setting at d.
-func knob(d *time.Duration) time.Duration {
+func knob[T any](d *T) T {
 	knobs.RLock()
 	defer knobs.RUnlock()
 	return *d

@@ -50,7 +50,7 @@ var (
 // earlyFew: where a connection is stopped after fewer packets than that, short ones may not do
 // either, a few packets more or less being much of what is left for each. One is made again
 // over them only once the others came to nothing, those over DNS among them.
-const earlyFew = 30
+var earlyFew = 30
 
 // wholeTimes: a connection that carried more than so many times what one was stopped after
 // is not going to be.
@@ -192,7 +192,7 @@ func (e *Engine) goesWell(network string, c config.Chain) bool {
 	}
 	lim := e.shortable(network, c)
 	_, on := lim.Short()
-	return on || lim.Few() >= earlyFew
+	return on || lim.Few() >= knob(&earlyFew)
 }
 
 // takenShort has the ways of c's go over short connections on network from now on, where they
@@ -293,7 +293,7 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 		if few := lim.Few(); few > 0 {
 			packets = min(packets, few)
 		}
-		if packets < earlyFew && !last {
+		if packets < knob(&earlyFew) && !last {
 			return 0
 		}
 		return shortShare(w.ch, packets)
