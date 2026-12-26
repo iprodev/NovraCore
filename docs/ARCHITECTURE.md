@@ -2898,8 +2898,17 @@ one. `settings.ways.learn` set to `off` learns nothing, of QUIC's ports either.
   fewest bytes of the last day. It is made before the old one is let go, and nothing
   waits. For fewer than 400 packets that is no help, the server sending as many at once,
   and nothing changes.
+- *Idle.* A connection on which nothing of the session's went for so long is left as it
+  is, stopped or not: a device in a pocket makes none. What goes on it next has another
+  made at once, in its place where nothing was heard of it meanwhile, so that both ends
+  send again there what the old one had. Of one that nothing had gone or come on for 3 s
+  when it was found stopped nothing is learned: neither when it was stopped is known, nor
+  that it was not for being idle.
 - *By chance.* Where another connection of the kind carried more than twice as much, by
-  all three, within the hour, nothing is learned of one that was stopped.
+  all three, within the hour, nothing is learned of one that was stopped. Where two are
+  stopped so while others are made anew in time, within 64 of those, the network goes by
+  no certain amount, and making them anew is no help: it is left, and nothing is learned
+  there for a day.
 - *Off again by itself.* After 64 connections made anew and none stopped the next goes on
   for four times as long, though for an hour after the last was stopped not beyond half of
   the least; after eight where one alone was ever stopped. Beyond 20 minutes nothing is
