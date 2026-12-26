@@ -3452,7 +3452,7 @@ Novra is three repositories, each with its own versions and releases:
 | [`Novra`](https://github.com/iprodev/Novra) | the apps: Android now | the APKs |
 
 The other two are built on this one, as a Go module at a version they name.
-They can use three of its packages, and only those:
+They can use these of its packages, and only those:
 
 - `server` is the server side of a tunnel: its configuration, running it,
   its keys, and the link its clients need. `novra-server` is this package
@@ -3460,6 +3460,9 @@ They can use three of its packages, and only those:
   each change to one is tested against the other.
 - `cli` reads command lines the way Novra's programs do and says what is
   wrong with one.
+- `sharelink`, `check`, `hellos` and `certs` are for a panel, which is not a
+  server itself: a link packed closer and what it holds, trying each way of a
+  link, how the ways over TLS begin, and certificates.
 - `mobile` is the engine as an app has it. What it answers is written down
   in `mobile/testdata/api.json`, which a test here keeps true and an app's
   own tests read.
@@ -3473,6 +3476,7 @@ cmd/
   novrad/           engine service
 server/             the server side of a tunnel, for novra-server (public)
 cli/                reading command lines and saying what is wrong with one (public)
+sharelink/          a link packed closer, and what it holds (public)
 mobile/             the engine as an app has it: the control API and a host, through gomobile (public)
 internal/
   transport/        Address, capabilities, stage interfaces, registry, Join

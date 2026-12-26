@@ -775,23 +775,3 @@ func PageLink(page, name string, links []string) (string, error) {
 	}
 	return config.EncodePageLink(page, name, links)
 }
-
-// ShortLink is link, of either packing, packed closer, for what a person copies and for a QR
-// code (config.EncodeShortLink): clients read it from core v0.89 on. What a client fetches by
-// itself keeps to the packing they all read.
-func ShortLink(link string) (string, error) {
-	p, err := config.DecodeLink(link)
-	if err != nil {
-		return "", fmt.Errorf("server: %w", err)
-	}
-	return config.EncodeShortLink(p)
-}
-
-// LinkProfile is the profile that link holds, of either packing, as JSON.
-func LinkProfile(link string) ([]byte, error) {
-	p, err := config.DecodeLink(link)
-	if err != nil {
-		return nil, fmt.Errorf("server: %w", err)
-	}
-	return json.Marshal(p)
-}

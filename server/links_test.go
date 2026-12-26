@@ -13,6 +13,7 @@ import (
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/sharelink"
 )
 
 // linkFiles are servers with every kind of way in, in every form, as the links of their users
@@ -95,7 +96,7 @@ func TestShortLinks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		short, err := ShortLink(link)
+		short, err := sharelink.Short(link)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,22 +112,22 @@ func TestShortLinks(t *testing.T) {
 		if len(short) >= len(link)*3/4 {
 			t.Errorf("%s: %d characters, short %d", name, len(link), len(short))
 		}
-		if again, err := ShortLink(short); err != nil || again != short {
+		if again, err := sharelink.Short(short); err != nil || again != short {
 			t.Errorf("%s: shortened again: %v, %v", name, again == short, err)
 		}
 	}
 	p := linkProfile(t, linkFiles()["one way"])
 	link, _ := config.EncodeLink(p)
-	short, _ := ShortLink(link)
+	short, _ := sharelink.Short(link)
 	for _, l := range []string{link, short} {
-		if got, err := LinkProfile(l); err != nil || !strings.Contains(string(got), p.ID) {
+		if got, err := sharelink.Profile(l); err != nil || !strings.Contains(string(got), p.ID) {
 			t.Errorf("the profile in a link: %s, %v", got, err)
 		}
 	}
-	if _, err := ShortLink("novra://nonsense"); err == nil {
+	if _, err := sharelink.Short("novra://nonsense"); err == nil {
 		t.Error("a link that is none")
 	}
-	if _, err := LinkProfile("novra://nonsense"); err == nil {
+	if _, err := sharelink.Profile("novra://nonsense"); err == nil {
 		t.Error("a link that is none")
 	}
 }
@@ -138,7 +139,7 @@ func TestAShortLinkConnects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	short, err := ShortLink(link)
+	short, err := sharelink.Short(link)
 	if err != nil {
 		t.Fatal(err)
 	}
