@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -137,9 +138,18 @@ func startServer(t *testing.T, mutate func(f *File)) *testServer {
 
 func runServer(t *testing.T, path string) *testServer {
 	t.Helper()
-	s, err := Open(path, nil)
+	return runServerWith(t, path, nil, nil)
+}
+
+// runServerWith is runServer with a log, and with the server as prepare makes it before it runs.
+func runServerWith(t *testing.T, path string, log *slog.Logger, prepare func(*Server)) *testServer {
+	t.Helper()
+	s, err := Open(path, log)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if prepare != nil {
+		prepare(s)
 	}
 	// No test asks the internet for the names it makes up.
 	s.ech.look = func(context.Context, string) ([]byte, error) { return nil, errors.New("not looked up in tests") }

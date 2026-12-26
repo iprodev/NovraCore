@@ -149,9 +149,9 @@ func DecodePageLink(link string) (PageLink, error) {
 	return l, nil
 }
 
-// DecodeLink parses and validates a share link. Surrounding whitespace is
-// ignored and the scheme is matched case-insensitively. Of a PageLink it
-// gives the first profile.
+// DecodeLink parses and validates a share link, a short one too. Surrounding
+// whitespace is ignored and the scheme is matched case-insensitively. Of a
+// PageLink it gives the first profile.
 func DecodeLink(link string) (Profile, error) {
 	l, err := DecodePageLink(link)
 	if err != nil {
@@ -160,20 +160,36 @@ func DecodeLink(link string) (Profile, error) {
 	return l.Profiles[0], nil
 }
 
+// errTooLarge is why a profile that is too large is not read.
+var errTooLarge = fmt.Errorf("profile larger than %d bytes", MaxLinkProfileSize)
+
+// inflate gives the JSON of the profile in what a link of EncodeLink holds.
+func inflate(compressed []byte) ([]byte, error) {
+	r := flate.NewReader(bytes.NewReader(compressed))
+	defer r.Close()
+	raw, err := io.ReadAll(io.LimitReader(r, MaxLinkProfileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxLinkProfileSize {
+		return nil, errTooLarge
+	}
+	return raw, nil
+}
+
 func decodePayload(payload string) (Profile, error) {
 	compressed, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
 		return Profile{}, fmt.Errorf("%w: %v", ErrBadLink, err)
 	}
 
-	r := flate.NewReader(bytes.NewReader(compressed))
-	defer r.Close()
-	raw, err := io.ReadAll(io.LimitReader(r, MaxLinkProfileSize+1))
+	unpack := inflate
+	if isShort(compressed) {
+		unpack = unpackShort
+	}
+	raw, err := unpack(compressed)
 	if err != nil {
 		return Profile{}, fmt.Errorf("%w: %v", ErrBadLink, err)
-	}
-	if len(raw) > MaxLinkProfileSize {
-		return Profile{}, fmt.Errorf("%w: profile larger than %d bytes", ErrBadLink, MaxLinkProfileSize)
 	}
 
 	var p Profile

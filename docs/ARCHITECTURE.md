@@ -1735,6 +1735,24 @@ for none), a date their access ends (none for never), and can be turned off.
   and they are refused with reason 5, which the app shows as
   `device_blocked`. When each user was last online (`last_online`) is kept
   in the state file.
+- **Guessers on an SSH way** (`server/guessers.go`, core v0.89.0). Programs that
+  guess SSH passwords come by every such port: at one of our servers 1,274
+  connections in five hours from 99 addresses, more than half of all its log, and
+  no measurable load. Three wrong names, passwords or keys from an address within an
+  hour close the way to it for an hour (`block_after`, `block_for`, -1 for never):
+  a new connection from there is closed as it is accepted, before the banner,
+  and nothing is written. What is open is not cut, and nothing limits how many
+  connections there are. A connection that breaks off before a password is no
+  guess: that is what a filter does to clients. An IPv6 address stands for its
+  /64; 65,536 addresses are kept at most, in memory alone. The way is never closed
+  to an address a client was connected from within the last day, by any way (behind
+  one address of an operator's there are clients and guessers alike), nor to a
+  private one or the machine's own, as a relay may stand before the way. The log
+  (debug) has a line for each address closed out and one an hour with the numbers,
+  not one a guess; `GET /api/inbounds` says how many connections were turned away
+  in the last day and to how many addresses the way is closed (`blocking`). Of
+  those five hours it would have turned away 82 % of the connections; Fail2ban's
+  usual settings 61 %, and OpenSSH's own (`PerSourcePenalties`) none.
 - **Hosts.** A way may be reached at more addresses than its own: each of
   its `hosts` gives another address, a CDN's name for a CDN way (any name
   the CDN serves the server's under; the server reads only the path), or
@@ -3250,10 +3268,40 @@ one for the settings, one for the engine's memory (§9.3). Everything in it
 is for its owner alone, and each file is replaced in one step.
 
 **Share links:** `novra://` followed by base64url (no padding) of the
-DEFLATE-compressed profile JSON. The same payload is used for QR codes.
-Secrets in links are limited to what a client needs: the server's public
-key, never its private one, and the user's own private key, which makes the
-link the user's secret.
+DEFLATE-compressed profile JSON. Secrets in links are limited to what a client
+needs: the server's public key, never its private one, and the user's own
+private key, which makes the link the user's secret. A server gives one link a
+user (`Server.UserLink`), and so does a panel for each of a customer's servers.
+
+**Short links** (`internal/config/short.go`, core v0.89.0) hold the same profile
+packed closer, for what a person copies and for a QR code: 603 characters where
+the link of a server of the project's own, with 25 ways, has 1,492. Opened, the
+profile is the same to the letter, so a way keeps its digest and the engine sees
+no difference. After `novra://`, in base64url, there are:
+
+- the number of the packing, 6 for this one. No DEFLATE stream begins with a byte
+  whose second and third bits are both set, so an older link is never taken for a
+  short one; the numbers of later packings are to be 14, 22, 30 and so on, and a
+  version that does not know one says that a newer one is needed;
+- a DEFLATE stream (RFC 1951) of a text close to the profile's JSON, with a fixed
+  sample of such a text for its dictionary (`internal/config/sample.go`), which has
+  the name of every option, way and form, and no address, name or secret;
+- the bytes of the keys, pins, secrets, paths and IPv4 addresses, which the text has
+  only the places of: as text they take a third to twice as much, and do not compress;
+- the CRC-32 of all that, so that a link that lost a character on its way is an error
+  and not another profile.
+
+In the text the server's key, the user's and the server's address are there once,
+each way once, and each other form of it as what differs from an earlier one; the
+exit `relay` and the carrier `direct` are not mentioned. What the sample does not
+know is written as it is. A profile unpacked is at most 64 KB, as with any link, at
+every step of its unpacking. The sample is part of the packing: it does not change
+once released, and a test holds its digest and links that were made with it.
+
+Only what a person copies or scans is short: `profiles.link` (the app's copy and QR
+code), `novra-server user show`, and the panel's. A subscription's page, a page's link
+(below), the server's management API and what a server gives a client that is
+connected to it keep to the older packing, which every version reads.
 
 A subscription's page is fetched through the tunnel while there is one. With
 none, as the first time there never is, it is asked for as the ways through a CDN
@@ -3404,7 +3452,7 @@ Novra is three repositories, each with its own versions and releases:
 | [`Novra`](https://github.com/iprodev/Novra) | the apps: Android now | the APKs |
 
 The other two are built on this one, as a Go module at a version they name.
-They can use three of its packages, and only those:
+They can use these of its packages, and only those:
 
 - `server` is the server side of a tunnel: its configuration, running it,
   its keys, and the link its clients need. `novra-server` is this package
@@ -3412,6 +3460,9 @@ They can use three of its packages, and only those:
   each change to one is tested against the other.
 - `cli` reads command lines the way Novra's programs do and says what is
   wrong with one.
+- `sharelink`, `check`, `hellos` and `certs` are for a panel, which is not a
+  server itself: a link packed closer and what it holds, trying each way of a
+  link, how the ways over TLS begin, and certificates.
 - `mobile` is the engine as an app has it. What it answers is written down
   in `mobile/testdata/api.json`, which a test here keeps true and an app's
   own tests read.
@@ -3425,6 +3476,7 @@ cmd/
   novrad/           engine service
 server/             the server side of a tunnel, for novra-server (public)
 cli/                reading command lines and saying what is wrong with one (public)
+sharelink/          a link packed closer, and what it holds (public)
 mobile/             the engine as an app has it: the control API and a host, through gomobile (public)
 internal/
   transport/        Address, capabilities, stage interfaces, registry, Join

@@ -509,6 +509,9 @@ func TestWARPRegisterAndLink(t *testing.T) {
 	if err := call(MethodProfilesLink, IDParams{ID: "warp"}, &link); err != nil {
 		t.Fatal(err)
 	}
+	if short, _ := config.EncodeShortLink(first); link.Link != short {
+		t.Errorf("the link is not the short one: %d characters, not %d", len(link.Link), len(short))
+	}
 	back, err := config.DecodeLink(link.Link)
 	if err != nil || back.ID != "warp" || len(back.Chains) != 3 {
 		t.Fatalf("the link does not hold the profile: %+v, %v", Summary(back), err)

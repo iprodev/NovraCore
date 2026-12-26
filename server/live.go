@@ -58,8 +58,9 @@ type ways struct {
 // wayKey is a way in as it is written: two ways are the same way when
 // nothing of them differs.
 func wayKey(in Inbound) string {
-	in.Direct = nil     // followed as the way runs (Server.itselfZones)
-	in.HTTP3First = nil // for the links alone
+	in.Direct = nil                   // followed as the way runs (Server.itselfZones)
+	in.HTTP3First = nil               // for the links alone
+	in.BlockAfter, in.BlockFor = 0, 0 // followed too (Server.followGuessers)
 	b, _ := json.Marshal(in)
 	return string(b)
 }
@@ -73,6 +74,7 @@ const stopWait = 5 * time.Second
 func (w *ways) apply(f *File) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.s.followGuessers(f)
 	want := map[string]bool{}
 	for _, in := range f.Inbounds {
 		if !in.Disabled {
@@ -285,7 +287,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if err != nil {
 			return nil, nil, err
 		}
-		x := newSSHInbound(in, key, cfg, s.handle, s.log.With("component", "ssh"))
+		x := newSSHInbound(in, key, s.guessersOf(in), cfg, s.handle, s.log.With("component", "ssh"))
 		s.log.Info("serving SSH", "listen", ln.Addr().String(), "host key", ssh.FingerprintSHA256(key.PublicKey()), "congestion", ccName(cc))
 		return func() error { return x.serve(ctx, ln) }, []io.Closer{ln}, nil
 	case InboundScrambled:

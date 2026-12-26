@@ -56,6 +56,9 @@ type Server struct {
 	certs   map[string]*certificate
 	sshKey  ssh.Signer
 	rtcCert *tls.Certificate
+	// guess are those who guess the passwords of the SSH ways, by where each way listens.
+	guessMu sync.Mutex
+	guess   map[string]*guessers
 
 	// editing is held while the file is changed or read again, so that
 	// one change is made on the other and none is lost.
@@ -460,6 +463,7 @@ func (s *Server) Run(ctx context.Context) error {
 				return nil
 			case <-t.C:
 				s.book.expire()
+				s.tidyGuessers()
 				if err := s.book.save(state); err != nil {
 					s.log.Warn("what users have used could not be written", "file", state, "err", err)
 				}

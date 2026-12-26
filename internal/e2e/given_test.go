@@ -173,8 +173,14 @@ func listed(p config.Profile) string {
 // A client connected with an older link takes up the server's ways as they
 // are now, over the connection it has: what the user turned off stays off,
 // the order is theirs, and another server's ways are not touched, though
-// they changed too.
+// they changed too. So it does with one link of two servers, as panels
+// before v0.46 gave, whether it came as it was or as a short one.
 func TestTheServersWaysAreTakenUp(t *testing.T) {
+	t.Run("a link", func(t *testing.T) { waysAreTakenUp(t, config.EncodeLink) })
+	t.Run("a short link", func(t *testing.T) { waysAreTakenUp(t, config.EncodeShortLink) })
+}
+
+func waysAreTakenUp(t *testing.T, encode func(config.Profile) (string, error)) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) }))
@@ -211,6 +217,13 @@ func TestTheServersWaysAreTakenUp(t *testing.T) {
 		theirs.Chains[i].Off = true
 	}
 	p.Chains = append(append(append([]config.Chain{}, tls...), theirs.Chains...), quics...)
+	link, err := encode(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err = config.DecodeLink(link); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.PutProfile(p, false); err != nil {
 		t.Fatal(err)
 	}
