@@ -178,6 +178,10 @@ type Status struct {
 	// made in its place, or the line waited for. A client is not to say
 	// that it is connected meanwhile.
 	Stalled bool `json:"stalled,omitempty"`
+	// LearnOff: the owner of the server connected to has it that how much a network lets a
+	// connection carry is not learned, where the user set nothing of it
+	// (config.WaysSettings.Learn). A client's switch for it is off then.
+	LearnOff bool `json:"learn_off,omitempty"`
 	// Refusal, when the engine failed because the server turned the
 	// user away on every way, says why: "expired", "used_up",
 	// "disabled", "too_many_devices" or "device_blocked". The engine does
@@ -905,8 +909,12 @@ func (e *Engine) Run(ctx context.Context) {
 				if e.out.overDNS() {
 					s.pokeBest()
 				}
+				off := false
+				if ev.index >= 0 && ev.index < len(s.held().Chains) {
+					off = e.ownerHasOff(s.held().Chains[ev.index].Peer())
+				}
 				apply(EventValidated, func(st *Status) {
-					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
+					st.Chain, st.Error, st.Network, st.LearnOff = ev.chain.String(), "", ev.net, off
 				})
 				attrs := []any{"profile", s.held().Name, "chain", ev.chain.String()}
 				if now := e.Status(); now.SOCKS5 != "" {
@@ -1009,7 +1017,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s = nil
 				apply(EventStopped, func(st *Status) {
 					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.HTTP, st.TUN, st.Network = "", "", "", "", "", "", "", ""
-					st.Refusal, st.Account, st.Steadiness = "", nil, ""
+					st.Refusal, st.Account, st.Steadiness, st.LearnOff = "", nil, "", false
 				})
 				for _, w := range waiting {
 					w <- nil

@@ -55,9 +55,16 @@ func (e *Engine) learnsTo(peer string) bool {
 	if said := p.said.Load(); said != nil && *said != "" {
 		return *said != config.LearnOff
 	}
+	return !e.ownerHasOff(peer)
+}
+
+// ownerHasOff reports whether the owner of the server peer turned that off for those who set
+// nothing.
+func (e *Engine) ownerHasOff(peer string) bool {
+	p := &e.limits
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.off[peer]
+	return p.off[peer]
 }
 
 // ownerSays takes what the owner of the server peer set (relay.Hints.Learn).

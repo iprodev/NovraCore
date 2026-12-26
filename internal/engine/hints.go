@@ -71,6 +71,16 @@ func (e *Engine) askHints(ctx context.Context, ch *chain.Chain, peer, network st
 			return
 		}
 		e.ownerSays(peer, hints.Learn)
+		e.mu.Lock()
+		off := e.ownerHasOff(peer)
+		changed := e.status.State == StateConnected && e.status.LearnOff != off
+		if changed {
+			e.status.LearnOff = off
+		}
+		e.mu.Unlock()
+		if changed {
+			e.publishStatus()
+		}
 		if err := m.RememberHints(peer, hints); err != nil {
 			e.log.Debug("how the server's ways did could not be kept", "err", err)
 		}

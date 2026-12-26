@@ -131,6 +131,10 @@ nothing is known amiss.
 something was asked through it: another is being made in its place, or the
 line waited for. A client is not to say that it is connected meanwhile.
 
+`learn_off` says that the owner of the server connected to has it that how much
+a network lets a connection carry is not learned (`settings.ways.learn`), where
+the user set nothing of it: a client's switch for it is off then.
+
 `extra` lists the other chains that carry the session beside `chain`, in
 the form of `chain`: with a Novra server, the engine keeps more of its ways
 up beside the one it chose (`settings.ways`), which take over at once in
