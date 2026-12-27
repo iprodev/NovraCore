@@ -28,28 +28,36 @@ func NewRouting(exit Exit) *Routing {
 }
 
 // blockLocal puts the rule that blocks what is not on the internet, the list "private" (the
-// machine itself, the networks around it, and the names that are known there alone), next
-// to the one about BitTorrent where that is first, or first, unless there is one about all
-// of it already, whatever that says; and reports whether it did. A rule that sends some of
-// it somewhere, such as an office's names to the proxy there, stays before it.
+// machine itself, the networks around it, and the names that are known there alone), where
+// PlaceLocal says, unless there is one about all of it; and reports whether it did.
 //
 // The relay reaches none of those addresses itself in any case (relay.Policy). The rule is
 // where that is seen, and it holds for names a proxy would be asked for too.
 func (r *Routing) blockLocal() bool {
-	at := 0
-	if len(r.Rules) > 0 && aboutTorrents(r.Rules[0]) {
+	at, lacks := PlaceLocal(r.Rules)
+	if lacks {
+		r.Rules = slices.Insert(slices.Clone(r.Rules), at, RoutingRule{List: []string{router.ListPrivate}, Outbound: OutboundBlock})
+	}
+	return lacks
+}
+
+// PlaceLocal returns where among rules one that blocks the list "private" goes: next to the
+// one about BitTorrent where that is first, else first. A rule that sends some of it
+// somewhere, such as an office's names to the proxy there, stays before it. lacks is false
+// where there is one about all of it already, whatever that says.
+func PlaceLocal(rules []RoutingRule) (at int, lacks bool) {
+	if len(rules) > 0 && aboutTorrents(rules[0]) {
 		at = 1
 	}
-	for i, rule := range r.Rules {
+	for i, rule := range rules {
 		switch all, some := rule.Local(); {
 		case all:
-			return false
+			return 0, false
 		case some && rule.Outbound != OutboundBlock:
 			at = i + 1
 		}
 	}
-	r.Rules = slices.Insert(slices.Clone(r.Rules), at, RoutingRule{List: []string{router.ListPrivate}, Outbound: OutboundBlock})
-	return true
+	return at, true
 }
 
 // giveRules gives a server that runs for the first time with one of the rules above that
