@@ -58,7 +58,7 @@ func TestWaysThatFadeAgainAndAgain(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Run(sctx) }()
 	defer func() { stop(); <-done }()
-	time.Sleep(100 * time.Millisecond)
+	serving(t, s)
 	link, err := s.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)

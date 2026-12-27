@@ -24,6 +24,7 @@ import (
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/udpsrc"
 )
 
 // Modes for streams.
@@ -97,7 +98,7 @@ func Run(ctx context.Context, cfg Config) error {
 		conn.Close()
 		return err
 	}
-	return Serve(ctx, cfg, conn, ln)
+	return Serve(ctx, cfg, udpsrc.New(conn.(*net.UDPConn)), ln)
 }
 
 // Serve serves on an already open DNS socket and, unless ln is nil, on a

@@ -311,7 +311,7 @@ func TestAServerThatHadNoRuleForTorrents(t *testing.T) {
 		ts := runServer(t, as(t, "", func(f map[string]any) {
 			f["exit"] = map[string]any{"mode": ModePipe, "upstream": "127.0.0.1:1"}
 		}))
-		if r := ts.Routing(); !r.plain() {
+		if r := ts.Routing(); !r.Plain() {
 			t.Errorf("%+v", r)
 		}
 	})

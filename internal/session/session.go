@@ -230,8 +230,10 @@ type Pass struct {
 // Way is a connection that carries a session: the kind of way in, and
 // where the client is.
 type Way struct {
-	// Kind is the server's name for the way in ("tls", "quic", …).
+	// Kind is the server's name for the way in ("tls", "quic", …), and Port the
+	// port it is on.
 	Kind string
+	Port int
 	// From is the client's address, "" where it is not known (a DNS
 	// way's client is behind resolvers).
 	From string
@@ -280,9 +282,10 @@ type ServerConfig struct {
 	// that a client whose way is lost takes its session up again over
 	// another; one for every way the server has. Nil: none can move.
 	Sessions *Sessions
-	// Way is the name of the way in this configuration serves, for the
-	// gate and the pass.
-	Way string
+	// Way is the name of the way in this configuration serves, and Port its
+	// port, for the gate and the pass.
+	Way  string
+	Port int
 	// OverDNS says that the way is over DNS: a session it carries with
 	// other ways sends its bytes on it only while none of those answers.
 	OverDNS bool
@@ -418,7 +421,7 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 // HandshakeFrom is Handshake for a client at the address from, where rw
 // does not say it ("" where it is not known).
 func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secured, error) {
-	way := Way{Kind: cfg.Way, From: from}
+	way := Way{Kind: cfg.Way, Port: cfg.Port, From: from}
 	var pass *Pass
 	name := ""
 	admit := func(user, device []byte) (noise.Refusal, bool) {
