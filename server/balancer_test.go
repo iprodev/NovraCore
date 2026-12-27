@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // poolOf are SOCKS5 outbounds with these tags; one whose tag begins with "http" is an HTTP
@@ -210,5 +213,41 @@ func TestWhereABalancerFallsBack(t *testing.T) {
 				t.Errorf("%s: %q, want one of %q", name, to.tag, c.want)
 			}
 		}
+	}
+}
+
+// A connection to a proxy that does not answer goes through another at once, and not to one
+// that cannot take it: the server's own network is not dialed here.
+func TestAnotherProxyTakesTheConnection(t *testing.T) {
+	good := newProxy(t)
+	page, _ := aPage(t)
+	dst, err := transport.ParseAddress(strings.TrimSuffix(strings.TrimPrefix(page, "http://"), "/generate_204"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Routing{Default: "b", Outbounds: []Outbound{poolOf("w-dead")[0], good.as("w-good")},
+		Balancers: []Balancer{{Tag: "b", Selector: []string{"w", "direct"}}}}
+	for range 40 {
+		rt, err := newRoutes(r, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 { // the dead one is chosen by the first, or by the next
+			out, err := rt.Decide(t.Context(), "tcp", dst, relay.Seen{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out == nil {
+				continue // the server itself
+			}
+			conn, err := out.DialStream(t.Context(), dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+		}
+	}
+	if good.asked.Load() == 0 {
+		t.Error("the good one took nothing")
 	}
 }

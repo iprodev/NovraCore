@@ -452,15 +452,16 @@ func (d *destined) DialPacket(ctx context.Context, dst transport.Address) (net.C
 }
 
 // dial dials through the outbound. Where that does not answer and a balancer chose it, the
-// balancer chooses another, twice at most: it leaves alone those that did not answer.
+// balancer chooses another proxy, twice at most: it leaves alone those that did not answer.
 func (d *destined) dial(ctx context.Context, through func(p *pool) (net.Conn, error)) (net.Conn, error) {
+	noProxy := func(tag string) bool { return d.r.outbounds[tag] == nil || d.r.rests(tag) }
 	for tries := 0; ; tries++ {
 		p := d.r.outbounds[d.tag]
 		conn, err := through(p)
 		if err == nil || d.by == nil || tries == 2 || ctx.Err() != nil || !p.rests() {
 			return conn, err
 		}
-		next := d.by.pick(d.network, d.r.seen, d.r.rests)
+		next := d.by.pick(d.network, d.r.seen, noProxy)
 		if next == d.tag || d.r.outbounds[next] == nil {
 			return nil, err
 		}
