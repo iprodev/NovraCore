@@ -3424,6 +3424,25 @@ network, or by a user in their own app.
   in the server's hints.
 - WARP has none of this: its own beginnings are the app's (`warp.Noise`).
 
+Measured with the project's own ways, through a filter that lets a flow over UDP go on only
+where its first packet is of one kind (27 December 2026; `lab/netlab -rule begins`):
+
+| | connected in |
+|---|---|
+| QUIC, QUIC over many ports, HTTP/3 through a CDN and straight, with that kind written | 0.9 to 1.2 s |
+| the same with STUN, a DNS query or nothing first, or another text | not at all |
+| four beginnings, the fourth of them the right one: the first time | 6.9 to 7.2 s |
+| and the second time, that one first | 0.9 to 1.35 s |
+| v0.95.0, every way of a real server, on a network where all is well (50 runs) | 1.36 s, at the median |
+| the same with nothing written, and with four texts that are of no use | 1.36 s, 1.37 s |
+| v0.95.0 where only TCP is let through, nothing written, four of no use | 1.36 s, 1.36 s, 1.36 s |
+
+Where nothing gets through but DNS, what goes first on each way and the order of the ways are
+those of v0.95.0. Through Cloudflare itself (`ech.yml`) a way over HTTP/3 behind each of three
+texts was up in 0.4 to 0.8 s, and carried 5 MB down in 2.8 to 4.0 s and 1 MB up in 2.1 to 2.9 s,
+as with STUN, a DNS query or nothing first. The links of the project's two servers have 640 and
+622 characters, with some 18 more.
+
 **A session that stood still with its ways answering** (mended, core v0.82.0).
 Of two ways passed over one after the other, one could be left the one to carry
 the session's bytes while the other alone answered: neither carried any, until
