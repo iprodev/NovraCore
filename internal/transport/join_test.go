@@ -4,6 +4,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -74,7 +75,7 @@ func TestJoinKeepsTheAnswerWhenTheAskingSideFinishesFirst(t *testing.T) {
 	serverSide, serverApp := tcpPair(t)
 
 	done := make(chan error, 1)
-	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute, 0) }()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute, 0, nil) }()
 
 	if _, err := clientApp.Write([]byte("request")); err != nil {
 		t.Fatal(err)
@@ -111,7 +112,7 @@ func TestJoinGivesUpOnAnAnswerThatWentSilent(t *testing.T) {
 	const quiet = 300 * time.Millisecond
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet, 0) }()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet, 0, nil) }()
 
 	clientApp.Write([]byte("request"))
 	clientApp.(*net.TCPConn).CloseWrite()
@@ -148,7 +149,7 @@ func TestJoinEndsAStreamWhenItsAnswerIsComplete(t *testing.T) {
 	serverSide, serverApp := tcpPair(t)
 
 	done := make(chan error, 1)
-	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute, 0) }()
+	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute, 0, nil) }()
 
 	serverApp.Write([]byte("response"))
 	serverApp.(*net.TCPConn).CloseWrite()
@@ -257,5 +258,61 @@ func TestJoinIdle(t *testing.T) {
 		if used {
 			<-done
 		}
+	}
+}
+
+// What the asking side sends first is shown before it goes on, for as long as it is
+// asked for, and nothing after; what is refused does not go on, and both sides are
+// told that the connection failed.
+func TestJoinLooking(t *testing.T) {
+	clientApp, clientSide := tcpPair(t)
+	serverSide, serverApp := tcpPair(t)
+	var seen []string
+	done := make(chan error, 1)
+	go func() {
+		done <- JoinLooking(context.Background(), clientSide, serverSide, time.Minute, func(p []byte) (bool, error) {
+			seen = append(seen, string(p))
+			return len(seen) < 2, nil
+		})
+	}()
+	buf := make([]byte, 16)
+	for _, part := range []string{"one", "two", "three"} {
+		clientApp.Write([]byte(part))
+		serverApp.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if n, err := serverApp.Read(buf); err != nil || string(buf[:n]) != part {
+			t.Fatalf("%q came as %q, %v", part, buf[:n], err)
+		}
+	}
+	serverApp.Write([]byte("answer"))
+	clientApp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := clientApp.Read(buf); err != nil || string(buf[:n]) != "answer" {
+		t.Fatalf("the answer came as %q, %v", buf[:n], err)
+	}
+	clientApp.Close()
+	serverApp.Close()
+	if err := <-done; err != nil {
+		t.Errorf("JoinLooking: %v", err)
+	}
+	if len(seen) != 2 || seen[0] != "one" || seen[1] != "two" {
+		t.Errorf("shown: %q", seen)
+	}
+
+	clientApp, clientSide = tcpPair(t)
+	serverSide, serverApp = tcpPair(t)
+	no := errors.New("no")
+	go func() {
+		done <- JoinLooking(context.Background(), clientSide, serverSide, 0, func(p []byte) (bool, error) { return false, no })
+	}()
+	clientApp.Write([]byte("refused"))
+	serverApp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := serverApp.Read(buf); n != 0 || err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("the far side got %q, %v; want a reset", buf[:n], err)
+	}
+	clientApp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := clientApp.Read(buf); err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("the asking side was told %v, want a reset", err)
+	}
+	if err := <-done; !errors.Is(err, no) {
+		t.Errorf("JoinLooking: %v", err)
 	}
 }

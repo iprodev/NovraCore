@@ -137,8 +137,9 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWr
 
 // relayPackets carries datagrams between the stream and the UDP socket
 // until either fails, ctx is cancelled, or nothing has passed for
-// packetIdleTimeout. It closes both.
-func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn) {
+// packetIdleTimeout. It closes both. look, if not nil, is shown the first
+// datagrams that go out (Guard.First).
+func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn, look func(p []byte) (more bool, err error)) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 		stream.Close()
@@ -157,6 +158,15 @@ func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn) {
 			if err != nil {
 				return
 			}
+			if look != nil {
+				more, err := look(buf[:n])
+				if err != nil {
+					return
+				}
+				if !more {
+					look = nil
+				}
+			}
 			conn.SetReadDeadline(time.Now().Add(packetIdleTimeout))
 			conn.Write(buf[:n]) // an unreachable destination is no reason to stop
 		}
@@ -170,6 +180,9 @@ func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn) {
 		if err != nil {
 			if errors.Is(err, syscall.ECONNREFUSED) {
 				continue // nothing listening there right now; that may change
+			}
+			if errors.Is(err, syscall.EMSGSIZE) {
+				continue // a router on the way had no room for one that went out
 			}
 			break
 		}

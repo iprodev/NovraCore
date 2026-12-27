@@ -295,6 +295,7 @@ func (s *Server) reloadRouting() error {
 	s.mu.Lock()
 	s.exit = exit
 	s.mu.Unlock()
+	s.readTrackers()
 	return nil
 }
 

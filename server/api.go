@@ -258,6 +258,18 @@ func (s *Server) api(token string) http.Handler {
 		}
 		reply(w, map[string]any{"level": levelName(s.logs.Level()), "max_mb": s.logs.FileMax() >> 20}, nil)
 	})
+	mux.HandleFunc("GET /api/udp-fragmentation", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.UDPFragmentation(), nil)
+	})
+	mux.HandleFunc("PUT /api/udp-fragmentation", func(w http.ResponseWriter, r *http.Request) {
+		var req UDPFragmentation
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		err := s.SetUDPFragmentation(req)
+		reply(w, s.UDPFragmentation(), err)
+	})
 	mux.HandleFunc("GET /api/limits", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.File().Limits, nil)
 	})
@@ -672,26 +684,34 @@ func (s *Server) apiLink(w http.ResponseWriter, r *http.Request) {
 // changes a server's users where the server is not running.
 
 // Routing is the server's routing; one with no rules and no outbounds,
-// where everything is reached directly, if it has none.
+// where everything is reached directly, if it has none. Whether torrents are
+// blocked is said in it in either case.
 func (s *Server) Routing() Routing {
+	var out Routing
 	if r := s.File().Routing; r != nil {
-		return *r
+		out = *r
 	}
-	return Routing{}
+	if out.Torrents == "" {
+		out.Torrents = TorrentsBlock
+	}
+	return out
 }
 
 // SetRouting takes r as the server's routing, writes it to the file and
 // takes it into use; an empty routing removes it.
 func (s *Server) SetRouting(r Routing) error {
+	if r.Torrents == TorrentsBlock {
+		r.Torrents = "" // as it is where nothing is said
+	}
 	var next *Routing
-	if len(r.Rules) > 0 || len(r.Outbounds) > 0 || len(r.Lists) > 0 || (r.Default != "" && r.Default != OutboundDirect) || r.DomainStrategy != "" {
+	if !r.plain() || r.Torrents != "" {
 		next = &r
 	}
 	if err := next.Validate(); err != nil {
 		return badRequest("%v", err)
 	}
 	if next != nil {
-		if _, err := newRoutes(next, s.dir); err != nil { // its lists can be read
+		if _, err := newRoutes(next, s.dir, nil); err != nil { // its lists can be read
 			return badRequest("%v", err)
 		}
 	}

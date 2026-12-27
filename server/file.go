@@ -103,6 +103,11 @@ type File struct {
 	LogMax int `json:"log_max_mb,omitempty"`
 	// Limits bound what one device holds of the server.
 	Limits Limits `json:"limits,omitzero"`
+	// UDPFragmentation is "never" for no UDP datagram to leave the server in
+	// fragments, its clients' or its ways' own: one that is larger than the line
+	// takes is then not sent at all. "", or "allow", leaves it to the system, which
+	// sends it in fragments.
+	UDPFragmentation string `json:"udp_fragmentation,omitempty"`
 	// ISPList is where the list of networks and their providers is
 	// downloaded from, that tells the provider of a client's network in
 	// its reports: IPtoASN's if empty; "off", none.
@@ -782,6 +787,11 @@ func (f *File) Validate() error {
 	}
 	if err := f.CDN.Validate(); err != nil {
 		return bad("cdn: %v", err)
+	}
+	switch f.UDPFragmentation {
+	case "", UDPFragmentsAllow, UDPFragmentsNever:
+	default:
+		return bad("udp_fragmentation: want %s or %s", UDPFragmentsAllow, UDPFragmentsNever)
 	}
 	if l := f.Limits.Streams; l < -1 || l > 0 && l < 16 || l > 65535 {
 		return bad("limits: streams: %d is not -1 or from 16 to 65535", l)
