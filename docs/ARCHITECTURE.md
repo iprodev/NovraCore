@@ -3003,6 +3003,8 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   did not. (Some are stopped by chance: over a port that one had before which was stopped,
   or went far, a few in a hundred and fewer.) Where a share comes out below 5 KB the network
   counts something else, time perhaps: it is left for an hour, and ways go as they did.
+  One connection comes in the place of the short ones then, at both ends at once: these may
+  all be stopped, and the far end hear on none of them that they are done with.
 - *A way that carries on* is looked for at once, beside, as in connecting: the others are
   begun one after another, three seconds apart or as one fails, each with its whole minute,
   and one of another family than those under way first. Each is filled with more than twice
@@ -3011,6 +3013,11 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   connection of the kind in use is tried so too, and then one of each other kind that was
   stopped after few packets: of one that carries on what was learned is forgotten, and the
   session goes to it, or over one connection again.
+- *Another address.* How much a connection carries is learned of a kind of way, wherever it
+  goes, and a network may stop those to one address of a server's and not those to another.
+  So a kind that is known to be stopped is still given one whole connection beside the short
+  ones to an address where none of it was stopped, nor came to nothing: where that carries on
+  it has the session, over one connection, and what was learned of the kind is forgotten.
 - *Beside others.* Where a session has such a way and ways of one connection each, in
   connecting perhaps, its bytes go on that one, and so does at once what was under way on the
   others: the network was seen to stop those. And an end that is done with it says so on each

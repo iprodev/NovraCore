@@ -195,9 +195,13 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, making map[
 		}
 		if e.stoppedAfter(network, c).Few() > 0 {
 			// One that carries on is wanted, and each of this one's connections is known to
-			// be stopped: beside short ones, as the chosen one's are; and where it brought
-			// little, for a while (small.go).
-			if _, lately := e.broughtLittle(network, chains, c, now); short || lately {
+			// be stopped: beside short ones, as the chosen one's are, unless it goes to
+			// another address, where none is known to be; and where it brought little, for a
+			// while (small.go).
+			if _, lately := e.broughtLittle(network, chains, c, now); lately {
+				return false
+			}
+			if short && (kindOf(c) == kindOf(chosen) && e.steady.key(c) == e.steady.key(chosen) || e.stoppedHere(network, chains, c, now)) {
 				return false
 			}
 		}

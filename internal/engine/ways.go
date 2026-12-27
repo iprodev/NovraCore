@@ -294,6 +294,7 @@ func (e *Engine) keepWays(s *session) {
 
 		// One that carries on takes the session from short connections.
 		if x := carriesOn(at.profile.Chains, extras, few); short && x != nil && now.Sub(lastPromote) >= promoteAfter {
+			e.carriedOn(network, at.profile.Chains[x.index], x)
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "it carries on, and the connections of the way before are stopped after few packets"}); err == nil {
 				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 				chosenDown, lastPromote = time.Time{}, now

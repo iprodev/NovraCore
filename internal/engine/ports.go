@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
@@ -259,7 +260,10 @@ func (e *Engine) limitStopped(network string, c config.Chain, n transport.WayNew
 	if over3 || n.Short != nil {
 		return // of its ports it is learned as they are left; and of short connections by each
 	}
-	e.limitsOn(network, kind, c.Peer()).Stopped(n.Made, n.Idle, limits.Carried{Packets: n.Count.Passed, Bytes: cmp.Or(n.Carried, n.Count.BytesUp+n.Count.BytesDown, n.Received), Lived: n.Lived})
+	did := limits.Carried{Packets: n.Count.Passed, Bytes: cmp.Or(n.Carried, n.Count.BytesUp+n.Count.BytesDown, n.Received), Lived: n.Lived}
+	if e.limitsOn(network, kind, c.Peer()).Stopped(n.Made, n.Idle, did) && did.Many() < limits.Few {
+		e.steady.noteFew(network, c, time.Now())
+	}
 }
 
 // movingOf reports whether ch's own way, silent, is being tried on others of

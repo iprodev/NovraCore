@@ -48,6 +48,16 @@ func shortKnobs(t *testing.T, whole time.Duration) {
 	setKnobs(func() { wholeEvery, carriesWithin, bestFirst, bestLook = whole, 4*time.Second, time.Hour, time.Hour })
 }
 
+// on is which of the profile's ways the session is on; -1, none.
+func (b *kindsBench) on() int {
+	ch, over := b.e.out.active(), b.e.Status().Chain
+	if ch == nil {
+		return -1
+	}
+	own, _ := ownOf(ch)
+	return slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == over && c.Server() == own.Addr.String() })
+}
+
 // Every connection of every way is stopped after 90 KB: more than a way is filled with, so
 // that one is taken. Once it is stopped the session goes over short ones, and nothing waits
 // for any that is; the others are found to be stopped as soon, and it stays. And once the
@@ -118,6 +128,43 @@ func TestAWayThatCarriesOnTakesTheSession(t *testing.T) {
 	})
 	if _, answered, asked := b.slowest(3 * time.Second); answered < asked {
 		t.Errorf("%d of %d asked were answered", answered, asked)
+	}
+}
+
+// A network may stop the connections to one address of the server's and not those to another:
+// the same kind of way to that one is given a whole connection beside the short ones, though
+// its kind is known to be stopped, and has the session, over the one.
+func TestAnotherAddressOfAKindThatIsStopped(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+		w.most.Store(90 << 10)
+	}
+	open := newLineWayAt(t, "127.0.0.2:0", b.tls.target, 0)
+	b.p.Chains = append(slices.Clone(b.p.Chains), through(t, b.p.Chains[b.tlsAt], open.addr()))
+	b.p.ID = "another" // nothing is remembered of it
+	at := len(b.p.Chains) - 1
+	b.e.raceAfter = 300 * time.Millisecond
+	b.connect(t)
+	began := time.Now()
+	b.askBeside(25 * time.Second)
+	waitFor(t, 20*time.Second, "the session is on the way to the other address", func() bool { return b.on() == at })
+	t.Logf("on it after %v", time.Since(began).Round(100*time.Millisecond))
+	time.Sleep(3 * time.Second)
+	if few, short := b.fewOf(at); b.on() != at || short {
+		t.Errorf("on way %d, over short connections %v, one stopped after %d packets", b.on(), short, few)
+	}
+	before := open.made.Load()
+	if _, answered, asked := b.slowest(3 * time.Second); answered < asked {
+		t.Errorf("%d of %d asked were answered", answered, asked)
+	}
+	if n := open.made.Load() - before; n > 2 {
+		t.Errorf("%d connections more, with one enough", n)
 	}
 }
 

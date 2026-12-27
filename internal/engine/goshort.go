@@ -52,6 +52,10 @@ var (
 // over them only once the others came to nothing, those over DNS among them.
 var earlyFew = 30
 
+// fewFor is for how long it is known at which address connections were stopped after few
+// packets (stoppedHere): as long as it is after how many.
+const fewFor = 24 * time.Hour
+
 // wholeTimes: a connection that carried more than so many times what one was stopped after
 // is not going to be.
 const wholeTimes = 2
@@ -208,6 +212,24 @@ func (e *Engine) stoppedAfter(network string, c config.Chain) *limits.Limits {
 		return nil
 	}
 	return e.limitsOn(network, kind, c.Peer())
+}
+
+// stoppedHere reports whether ways of c's kind, whose connections are stopped after few packets
+// on network, are known to be at c's address too. How much one carries is learned of the kind,
+// and a network may let those to another address of the server's through whole: one where none
+// was tried yet, or none came to nothing, is worth a whole connection.
+func (e *Engine) stoppedHere(network string, chains []config.Chain, c config.Chain, now time.Time) bool {
+	if e.steady.fewHere(network, c, now) {
+		return true
+	}
+	key, kind := e.steady.key(c), kindOf(c)
+	return slices.ContainsFunc(chains, func(o config.Chain) bool {
+		if o.OverDNS() || kindOf(o) != kind || e.steady.key(o) != key {
+			return false
+		}
+		t := e.tally(network, o, now)
+		return t.Failed+t.Young >= triedTally || t.wasShort(now)
+	})
 }
 
 // overShort reports whether a way of c's on network goes over short connections, once it is
@@ -482,6 +504,17 @@ func (e *Engine) shortFromNow(ctx context.Context, s *session, network string, c
 	e.keepTry(s, network, c, attempt{err: errChoked, proof: was.p, shown: shownOf(was.ch)})
 	e.steady.mended(network, c)
 	return true
+}
+
+// carriedOn notes that a way of c's kind, x, carries on on network, and is about to have the
+// session: where connections of the kind were known to be stopped, to another address, that is
+// forgotten, or it would go over short ones.
+func (e *Engine) carriedOn(network string, c config.Chain, x *extra) {
+	lim := e.stoppedAfter(network, c)
+	few := lim.Few()
+	if own, ok := ownOf(x.ch); ok && few > 0 {
+		lim.Opened(max(packetsOf(own), wholeTimes*few))
+	}
 }
 
 // carriesOn is the one of extras, not over DNS, whose connection has carried more than

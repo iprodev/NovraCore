@@ -103,8 +103,10 @@ type pairAt struct {
 	held  time.Time   // when one last held
 	// lastYoung is when one was last lost young.
 	lastYoung time.Time
-	until     time.Time // resting until
-	rests     int       // how often it rested
+	// few is when a connection of it was last stopped after few packets (goshort.go).
+	few   time.Time
+	until time.Time // resting until
+	rests int       // how often it rested
 	// triedResting is when it was tried while it rested: once a rest.
 	triedResting time.Time
 	// carried is what the last of them lost young had brought.
@@ -542,6 +544,24 @@ func (st *steady) youngHere(network string, c config.Chain) bool {
 	defer st.mu.Unlock()
 	p := st.pairAtLocked(network, c)
 	return p != nil && !p.lastYoung.IsZero() && p.held.Before(p.lastYoung)
+}
+
+// noteFew notes that a connection of c's kind to c's address was stopped after few packets on
+// network, now.
+func (st *steady) noteFew(network string, c config.Chain, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if k := st.pairOf(c); k != "" {
+		st.net(network).pair(k).few = now
+	}
+}
+
+// fewHere reports whether one was within fewFor.
+func (st *steady) fewHere(network string, c config.Chain, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && !p.few.IsZero() && now.Sub(p.few) < fewFor
 }
 
 // restsFor reports whether c is not to be tried on network but once the
