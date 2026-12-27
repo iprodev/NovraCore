@@ -110,8 +110,8 @@ type Server struct {
 	ech *echBook
 	// machine is the machine's own public address, for links that say it.
 	machine machineAddress
-	// torrents refuses BitTorrent, where the routing does not allow it; trackers
-	// are the names of its public trackers.
+	// torrents recognizes BitTorrent, for the rules that block it; trackers are the
+	// names of its public trackers.
 	torrents *torrents.Guard
 	trackers atomic.Pointer[router.Names]
 	// udp are the UDP sockets that are open, and whether they send fragments
@@ -190,6 +190,7 @@ func (s *Server) PublicKey() []byte { return s.public }
 
 func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 	policy := Policy{Ports: f.Exit.AllowPorts, AllowPrivate: f.Exit.AllowPrivate}
+	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor, keep: s.udp.Keep}
 	var rt relay.Router
 	if !f.Routing.plain() {
 		r, err := newRoutes(f.Routing, s.dir, s.udp.Keep)
@@ -198,10 +199,9 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		}
 		r.ways, r.who = &s.quicWays, s.whoFor
 		rt = r
-	}
-	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor, keep: s.udp.Keep}
-	if f.Routing.BlocksTorrents() {
-		hooks.guard = s.torrents
+		if f.Routing.blocksTorrents() {
+			hooks.guard = s.torrents.By(r.blocksTorrents)
+		}
 	}
 	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, hooks, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
 }
@@ -333,6 +333,7 @@ func (s *Server) change(edit func(f *File) error) (*File, error) {
 // apiRetryEvery. The ways in change as the file does.
 func (s *Server) Run(ctx context.Context) error {
 	hostdns.Install()
+	s.ruleForTorrents()
 	f := s.File()
 	s.since = s.now()
 	go s.readTrackers()

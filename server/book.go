@@ -40,6 +40,8 @@ type book struct {
 	onUsedUp func(name string)
 	// clients are the addresses they come from.
 	clients clientPlaces
+	// torrentsRule is state.TorrentsRule.
+	torrentsRule bool
 }
 
 // account is one user's, or the keyless clients', part of the book.
@@ -546,6 +548,22 @@ type state struct {
 	Users map[string]counts `json:"users"`
 	// Last is when each user was last connected.
 	Last map[string]time.Time `json:"last,omitempty"`
+	// TorrentsRule is whether the routing was given the rule that blocks BitTorrent,
+	// or had one, once (Server.ruleForTorrents).
+	TorrentsRule bool `json:"torrents_rule,omitempty"`
+}
+
+// firstRule reports whether the server had no rule for BitTorrent before, and keeps
+// that it has from now on.
+func (b *book) firstRule() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.torrentsRule {
+		return false
+	}
+	b.torrentsRule = true
+	b.changed.Store(true)
+	return true
 }
 
 // lastOnline is when one of the user's devices was last connected: now,
@@ -581,6 +599,7 @@ func (b *book) load(path string) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.torrentsRule = st.TorrentsRule
 	for name, c := range st.Users {
 		if a := b.byName[name]; a != nil {
 			a.up.Store(c.Up)
@@ -604,7 +623,7 @@ func (b *book) save(path string) error {
 		return nil
 	}
 	b.mu.Lock()
-	st := state{Saved: b.now().UTC(), Users: make(map[string]counts, len(b.byName)), Last: map[string]time.Time{}}
+	st := state{Saved: b.now().UTC(), Users: make(map[string]counts, len(b.byName)), Last: map[string]time.Time{}, TorrentsRule: b.torrentsRule}
 	for name, a := range b.byName {
 		if up, down := a.up.Load(), a.down.Load(); up != 0 || down != 0 {
 			st.Users[name] = counts{up, down}

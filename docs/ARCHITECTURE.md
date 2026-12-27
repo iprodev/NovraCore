@@ -1831,8 +1831,8 @@ for none), a date their access ends (none for never), and can be turned off.
   the state every 5 minutes, and read back when the server starts.
 - **The route tester.** `POST /api/routing/test` says where a destination
   goes by the server's routing, or by one not saved yet: the outbound, the
-  rule that sent it there (or `default`; `torrents` for a public tracker's name
-  while torrents are blocked), and the addresses looked up.
+  rule that sent it there (or `default`), and the addresses looked up. A public
+  tracker's name is BitTorrent to a rule that blocks that.
 - **Names over QUIC** (`router.ReadFirstDatagrams`, `internal/quicinitial`, core
   v0.94.0). A client behind a tunnel device asks for addresses, so where a rule is for
   a name the server reads it from what the application sends first: from TLS and HTTP
@@ -1858,15 +1858,24 @@ for none), a date their access ends (none for never), and can be turned off.
     to, or went to within the last five minutes (`router.Ways`: 1,024 of a device,
     65,536 of all). If some went one way and some another it is refused, and the
     browser stays on the port it had; if none is known, the address decides.
-- **Torrents** (`internal/torrents`, `server/torrents.go`, core v0.92.0) go nowhere
-  unless the routing says `"torrents": "allow"`, on every server, with a routing or
-  without: a provider that is told of what a user shared turns the machine off. It
-  is `block` for a routing written by a panel that does not know of it, and a rule
-  for the protocol `bittorrent` that sends it somewhere comes before it. A rule
-  alone does not do: BitTorrent is spoken over UDP too, most of its connections
-  are encrypted from the first byte, and what a client asks and whom it finds is
-  what gives it away. So each stream's first bytes, and the first four datagrams of
-  each flow, are looked at as they go by, and nothing waits for it:
+- **Torrents** (`internal/torrents`, `server/torrents.go`, core v0.92.0). The
+  routing of every server begins with a rule that blocks BitTorrent,
+  `{"protocol": ["bittorrent"], "outbound": "block"}`: a provider that is told of what
+  a user shared turns the machine off. It is a rule as any other. It can be moved,
+  be for some addresses or ports alone, send BitTorrent through a proxy, or be taken
+  away, and the first rule that fits decides. A server that comes from an older
+  version is given it as it starts, before its other rules, once (`torrents_rule` in
+  its state file): not if it has a rule about BitTorrent, and not if its operator had
+  allowed torrents by the key that core v0.92 and v0.93 had for it in place of a rule
+  (`"torrents": "allow"` in the routing; `block` is still read, as the rule).
+
+  Where a rule sends what an application speaks somewhere, a connection is held until
+  its first bytes are read. For one that blocks BitTorrent nothing is held, and the
+  first bytes alone would not do: BitTorrent is spoken over UDP too, most of its
+  connections are encrypted from the first byte, and what a client asks and whom it
+  finds is what gives it away. So each stream's first bytes, and the first four
+  datagrams of each flow, are looked at as they go by, and what is BitTorrent's is
+  asked of the rules as such:
   - what ends a stream or a flow: a peer's handshake, a request to a tracker over
     HTTP (`info_hash`) or UDP, a message of the DHT, the first packet of uTP, and
     the name of a public tracker (v2fly's `category-public-tracker`, from the

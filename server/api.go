@@ -683,28 +683,20 @@ func (s *Server) apiLink(w http.ResponseWriter, r *http.Request) {
 // What follows is what the API does, for the API and for a program that
 // changes a server's users where the server is not running.
 
-// Routing is the server's routing; one with no rules and no outbounds,
-// where everything is reached directly, if it has none. Whether torrents are
-// blocked is said in it in either case.
+// Routing is the server's routing; one with no rules and no outbounds, where
+// everything is reached directly, if it has none.
 func (s *Server) Routing() Routing {
-	var out Routing
 	if r := s.File().Routing; r != nil {
-		out = *r
+		return *r
 	}
-	if out.Torrents == "" {
-		out.Torrents = TorrentsBlock
-	}
-	return out
+	return Routing{}
 }
 
 // SetRouting takes r as the server's routing, writes it to the file and
 // takes it into use; an empty routing removes it.
 func (s *Server) SetRouting(r Routing) error {
-	if r.Torrents == TorrentsBlock {
-		r.Torrents = "" // as it is where nothing is said
-	}
 	var next *Routing
-	if !r.plain() || r.Torrents != "" {
+	if !r.plain() {
 		next = &r
 	}
 	if err := next.Validate(); err != nil {
