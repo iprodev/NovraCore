@@ -11,12 +11,17 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/quicinitial"
+	"github.com/iprodev/novracore/internal/quicinitial/initialtest"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -25,18 +30,23 @@ import (
 // ones that refuse, and what was asked for is remembered.
 type world struct {
 	names   bool
+	speaks  bool // a rule for what is spoken, and none for a name
 	mu      sync.Mutex
 	streams []string // "dst name"
 	packets []string
 	refused map[string]bool
 	nowhere map[string]bool // datagrams to it go nowhere
+	blocked map[string]bool // names whose datagrams are refused
+	quiet   bool            // and nothing said of it
 	silent  bool            // no datagram is sent back
 	last    *echoSocket
 }
 
 func (w *world) RefusesPacket(dst transport.Address) bool { return w.nowhere[dst.String()] }
 
-func (w *world) Sniffs() bool { return w.names }
+func (w *world) Sniffs() bool { return w.names || w.speaks }
+
+func (w *world) Names() bool { return w.names }
 
 func (w *world) NameOnly(transport.Address) bool { return false }
 
@@ -66,11 +76,21 @@ func (w *world) DialStream(_ context.Context, dst transport.Address, seen Seen) 
 
 func (w *world) DialPacket(_ context.Context, dst transport.Address, seen Seen) (net.PacketConn, error) {
 	w.mu.Lock()
-	w.packets = append(w.packets, dst.String()+spoke(seen))
-	refused := w.refused[dst.String()]
+	asked := dst.String()
+	if seen.Name != "" {
+		asked += " " + seen.Name
+	}
+	if seen.GoesOn {
+		asked += " goes on"
+	}
+	w.packets = append(w.packets, asked+spoke(seen))
+	refused, blocked := w.refused[dst.String()], w.blocked[seen.Name]
 	w.mu.Unlock()
 	if refused {
 		return nil, errors.New("no datagrams")
+	}
+	if blocked {
+		return nil, &Refused{Err: errors.New("blocked"), Quiet: w.quiet}
 	}
 	socket := &echoSocket{back: make(chan []byte, 16), done: make(chan struct{}), silent: w.silent}
 	w.mu.Lock()
@@ -514,7 +534,7 @@ func TestDatagramsSniffed(t *testing.T) {
 	quic[0] = 0xc3
 	binary.BigEndian.PutUint32(quic[1:], 1)
 	quic[5] = 8
-	for dst, first := range map[string][]byte{"198.51.100.7:443": quic, "198.51.100.8:3478": []byte("stun")} {
+	for dst, first := range map[string][]byte{"198.51.100.7:443": quic, "198.51.100.8:3478": {0, 1, 0, 0}} {
 		conn, err := apps.DialContext(ctx, "udp", dst)
 		if err != nil {
 			t.Fatal(err)
@@ -533,6 +553,197 @@ func TestDatagramsSniffed(t *testing.T) {
 	slices.Sort(packets)
 	if !slices.Equal(packets, []string{"198.51.100.7:443 (quic)", "198.51.100.8:3478"}) {
 		t.Errorf("flows asked for: %q", packets)
+	}
+}
+
+// hello returns the datagrams a browser begins a QUIC connection to name with: its
+// ClientHello in two, cut in the middle of the name, its end first, and data after it that
+// nobody on the way can read.
+func hello(name string) [][]byte {
+	h := initialtest.Hello(name, true)
+	at := bytes.Index(h, []byte(name)) + len(name)/2
+	c := &initialtest.Client{Version: quicinitial.Version1, DCID: []byte{1, 2, 3, 4, 5, 6, 7, 8}}
+	return [][]byte{c.Initial(1250, initialtest.Crypto(at, h[at:at+700])), c.Initial(1250, initialtest.Crypto(at+700, h[at+700:]), initialtest.Crypto(0, h[:at])), c.ZeroRTT(1200)}
+}
+
+// The name a QUIC client wants is read from as many of its first datagrams as have it, and
+// all go on in their order. What gives none is waited for no longer than said, what is no
+// QUIC not at all, and without a rule for a name nothing is.
+func TestDatagramsByName(t *testing.T) {
+	two := hello("www.example.com")
+	goesOn := append([]byte{0x55}, make([]byte, 1199)...)
+	for what, tc := range map[string]struct {
+		w     *world
+		sent  [][]byte
+		asked string
+		waits bool
+	}{
+		"QUIC":                      {&world{names: true}, two, "198.51.100.7:443 www.example.com (quic)", false},
+		"half of its name":          {&world{names: true}, two[:1], "198.51.100.7:443 (quic)", true},
+		"no rule for a name":        {&world{speaks: true}, two, "198.51.100.7:443 (quic)", false},
+		"a connection that goes on": {&world{names: true}, [][]byte{goesOn, goesOn}, "198.51.100.7:443 goes on", false},
+		"a game":                    {&world{names: true}, [][]byte{{0xff, 1}, {0xff, 2}, {0xff, 3}}, "198.51.100.7:443", false},
+	} {
+		apps := started(t, tc.w, nil)
+		conn, err := apps.DialContext(context.Background(), "udp", "198.51.100.7:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		for _, d := range tc.sent {
+			conn.Write(d)
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 2000)
+		for i, d := range tc.sent {
+			if n, err := conn.Read(buf); err != nil || !bytes.Equal(buf[:n], append([]byte("re:"), d...)) {
+				t.Fatalf("%s: the %dth did not go on in its turn: %v", what, i, err)
+			}
+			if i == 0 {
+				if took := time.Since(began); tc.waits != (took > sniffTime*9/10) || took > sniffTime*3/2 {
+					t.Errorf("%s: the first went on after %v", what, took)
+				}
+			}
+		}
+		conn.Close()
+		if _, packets := tc.w.asked(); !slices.Equal(packets, []string{tc.asked}) {
+			t.Errorf("%s: asked for %q, want %q", what, packets, tc.asked)
+		}
+	}
+}
+
+// A flow of QUIC to a name that is refused stays refused for a while, and its application is
+// told with every datagram, the first one too: it goes on to TCP at once, and no later
+// datagram gets through for want of the name. Then it may begin anew; another flow to the
+// same address is not touched.
+func TestARefusedNameOverQUIC(t *testing.T) {
+	w := &world{names: true, blocked: map[string]bool{"blocked.example.com": true}}
+	apps, err := testpeer.NewApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := Start(apps.Device(), w, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	in.refuseFor = 700 * time.Millisecond
+	open := func(dst string) net.Conn {
+		t.Helper()
+		conn, err := apps.DialContext(context.Background(), "udp", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	told := func(what string, conn net.Conn) {
+		t.Helper()
+		// Word of it does not wake who is reading: it is there for the next read.
+		began := time.Now()
+		for {
+			conn.SetReadDeadline(time.Now().Add(5 * time.Millisecond))
+			n, err := conn.Read(make([]byte, 2000))
+			if err != nil && strings.Contains(err.Error(), "refused") {
+				return
+			}
+			if err == nil || time.Since(began) > time.Second {
+				t.Errorf("%s: %d bytes, %v after %v; want to be told that it is refused", what, n, err, time.Since(began))
+				return
+			}
+		}
+	}
+	for _, dst := range []string{"198.51.100.7:443", "[2001:db8::7]:443"} {
+		w.mu.Lock()
+		w.packets = nil
+		w.mu.Unlock()
+		sent := hello("blocked.example.com")
+		conn := open(dst)
+		conn.Write(sent[0])
+		conn.Write(sent[1])
+		told(dst+", at first", conn)
+		refusedAt := time.Now()
+		for i := range 5 { // what it sends again: a part of the name alone
+			conn.Write(sent[i%3])
+			told(dst+", again", conn)
+		}
+		other := open(dst)
+		other.Write([]byte{0xff, 1})
+		other.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if n, err := other.Read(make([]byte, 100)); err != nil || n != 5 {
+			t.Errorf("%s: another flow: %d bytes, %v", dst, n, err)
+		}
+		if _, packets := w.asked(); !slices.Equal(packets, []string{dst + " blocked.example.com (quic)", dst}) {
+			t.Errorf("%s: asked for %q", dst, packets)
+		}
+		time.Sleep(time.Until(refusedAt.Add(800 * time.Millisecond)))
+		conn.Write([]byte{0xff, 2})
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if n, err := conn.Read(make([]byte, 100)); err != nil || n != 5 {
+			t.Errorf("%s: after a while: %d bytes, %v", dst, n, err)
+		}
+	}
+}
+
+// One that is refused quietly hears nothing, whatever it sends, and may begin anew after
+// a while.
+func TestAFlowRefusedQuietly(t *testing.T) {
+	w := &world{names: true, blocked: map[string]bool{"blocked.example.com": true}, quiet: true}
+	apps, err := testpeer.NewApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := Start(apps.Device(), w, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	in.refuseFor = 500 * time.Millisecond
+	conn, err := apps.DialContext(context.Background(), "udp", "198.51.100.7:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for i, d := range append(hello("blocked.example.com"), []byte{0xff, 1}, []byte{0xff, 2}) {
+		conn.Write(d)
+		conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if n, err := conn.Read(make([]byte, 2000)); !isTimeout(err) {
+			t.Errorf("after %d datagrams: %d bytes, %v; want to hear nothing", i+1, n, err)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	conn.Write([]byte{0xff, 3})
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := conn.Read(make([]byte, 100)); err != nil || n != 5 {
+		t.Errorf("after a while: %d bytes, %v", n, err)
+	}
+	if _, packets := w.asked(); !slices.Equal(packets, []string{"198.51.100.7:443 blocked.example.com (quic)", "198.51.100.7:443"}) {
+		t.Errorf("asked for %q", packets)
+	}
+}
+
+// How many flows are refused has a bound, and those that are over make room.
+func TestRefusedFlowsHaveABound(t *testing.T) {
+	in := &Ingress{refuseFor: 50 * time.Millisecond}
+	flow := func(i int) netstack.Flow {
+		return netstack.Flow{Src: netip.AddrPortFrom(netip.MustParseAddr("10.9.0.2"), uint16(i)), Dst: netip.MustParseAddrPort("198.51.100.7:443")}
+	}
+	for i := range maxFlows + 100 {
+		in.refuse(flow(i))
+	}
+	if n := len(in.refusedUntil); n != maxFlows {
+		t.Errorf("%d are refused, want %d at most", n, maxFlows)
+	}
+	if in.isRefused(flow(0)) || !in.isRefused(flow(maxFlows+99)) {
+		t.Error("the first does not make room for the last")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if in.isRefused(flow(1)) {
+		t.Error("one is refused for longer than said")
+	}
+	in.refuse(flow(maxFlows + 200))
+	if n := len(in.refusedUntil); !in.isRefused(flow(maxFlows+200)) || n != 1 {
+		t.Errorf("%d are refused, want the last alone", n)
 	}
 }
 

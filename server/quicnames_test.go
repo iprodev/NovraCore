@@ -3,18 +3,9 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
-	"io"
-	"math/big"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,102 +14,38 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
+	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// quicSite is a site over QUIC that sends body on every stream, and keeps the port each
-// packet came from.
-type quicSite struct {
-	net.PacketConn
-	addr *net.UDPAddr
-	body []byte
+// quicSite is a site over QUIC, reached through the tunnel.
+type quicSite struct{ *testpeer.QUICSite }
 
-	mu    sync.Mutex
-	ports map[int]int
-}
-
-func (s *quicSite) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, from, err := s.PacketConn.ReadFrom(p)
-	if err == nil {
-		s.mu.Lock()
-		s.ports[from.(*net.UDPAddr).Port]++
-		s.mu.Unlock()
+func newQUICSite(t *testing.T, size int) quicSite {
+	t.Helper()
+	s, err := testpeer.NewQUICSite(net.IPv4(127, 0, 0, 1), size)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return n, from, err
+	t.Cleanup(s.Close)
+	return quicSite{s}
 }
 
 // came returns how many ports packets came from since the last time: those of the
 // proxy's sockets, and others.
-func (s *quicSite) came(proxy *countingPackets) (proxied, direct int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for port := range s.ports {
+func (s quicSite) came(proxy *countingPackets) (proxied, direct int) {
+	for _, port := range s.Ports() {
 		if proxy.has(port) {
 			proxied++
 		} else {
 			direct++
 		}
 	}
-	clear(s.ports)
 	return proxied, direct
 }
 
-func newQUICSite(t *testing.T, size int) *quicSite {
-	t.Helper()
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"*.test"}, NotAfter: time.Now().Add(time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &quicSite{PacketConn: pc, addr: pc.LocalAddr().(*net.UDPAddr), body: make([]byte, size), ports: map[int]int{}}
-	rand.Read(s.body)
-	ln, err := quic.Listen(s, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, NextProtos: []string{"h3"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close(); pc.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept(context.Background())
-			if err != nil {
-				return
-			}
-			go func() {
-				for {
-					st, err := conn.AcceptStream(context.Background())
-					if err != nil {
-						return
-					}
-					go func() { st.Write(s.body); st.Close() }()
-				}
-			}()
-		}
-	}()
-	return s
-}
-
-// appPort is a UDP port of an application behind the tunnel: a flow to one address.
-type appPort struct {
-	net.PacketConn
-	own, to *net.UDPAddr
-}
-
-func (p appPort) ReadFrom(b []byte) (int, net.Addr, error) {
-	n, _, err := p.PacketConn.ReadFrom(b)
-	return n, p.to, err
-}
-func (p appPort) LocalAddr() net.Addr { return p.own }
-
-// appPorts is how many were opened.
-var appPorts int
-
 // open opens a port to the site through the tunnel.
-func (s *quicSite) open(t *testing.T, ch *chain.Chain) appPort {
+func (s quicSite) open(t *testing.T, ch *chain.Chain) net.PacketConn {
 	t.Helper()
 	pd, ok := ch.PacketDialer()
 	if !ok {
@@ -126,76 +53,36 @@ func (s *quicSite) open(t *testing.T, ch *chain.Chain) appPort {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pc, err := pd.DialPacket(ctx, transport.AddressFromAddrPort(s.addr.AddrPort()))
+	pc, err := pd.DialPacket(ctx, transport.AddressFromAddrPort(s.Addr.AddrPort()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pc.Close() })
-	appPorts++
-	return appPort{pc, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: appPorts}, s.addr}
+	return pc
 }
 
 // connect is a browser's connection to the site under a name.
-func (s *quicSite) connect(t *testing.T, ch *chain.Chain, name string, within time.Duration) (*quic.Conn, error) {
+func (s quicSite) connect(t *testing.T, ch *chain.Chain, name string, within time.Duration) (*quic.Conn, error) {
 	t.Helper()
-	p := s.open(t, ch)
-	tr := &quic.Transport{Conn: p}
-	t.Cleanup(func() { tr.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), within)
-	defer cancel()
-	return tr.Dial(ctx, s.addr, &tls.Config{ServerName: name, InsecureSkipVerify: true, NextProtos: []string{"h3"}},
-		&quic.Config{HandshakeIdleTimeout: within, KeepAlivePeriod: time.Second})
+	return s.Connect(s.open(t, ch), name, within)
 }
 
 // load loads the site's body over a connection; at half of it, half is called.
-func (s *quicSite) load(t *testing.T, conn *quic.Conn, half func()) {
+func (s quicSite) load(t *testing.T, conn *quic.Conn, half func()) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
+	if err := s.Load(conn, half); err != nil {
 		t.Errorf("load: %v", err)
-		return
-	}
-	st.SetDeadline(time.Now().Add(30 * time.Second))
-	st.Write([]byte("go"))
-	st.Close()
-	got := make([]byte, len(s.body))
-	if _, err := io.ReadFull(st, got[:len(got)/2]); err != nil {
-		t.Errorf("load, the first half: %v", err)
-		return
-	}
-	if half != nil {
-		half()
-	}
-	if _, err := io.ReadFull(st, got[len(got)/2:]); err != nil || !bytes.Equal(got, s.body) {
-		t.Errorf("load, the second half: %v", err)
 	}
 }
 
 // goOn has a connection go on from another port, and returns whether that was answered.
-func (s *quicSite) goOn(t *testing.T, ch *chain.Chain, conn *quic.Conn, within time.Duration) bool {
+func (s quicSite) goOn(t *testing.T, ch *chain.Chain, conn *quic.Conn, within time.Duration) bool {
 	t.Helper()
-	tr := &quic.Transport{Conn: s.open(t, ch)}
-	t.Cleanup(func() { tr.Close() })
-	path, err := conn.AddPath(tr)
-	if err != nil {
+	err := s.GoOn(conn, s.open(t, ch), within)
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("another path: %v", err)
-		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), within)
-	defer cancel()
-	if err := path.Probe(ctx); err != nil {
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("another path: %v", err)
-		}
-		return false
-	}
-	if err := path.Switch(); err != nil {
-		t.Errorf("another path: %v", err)
-		return false
-	}
-	return true
+	return err == nil
 }
 
 // A site opened over QUIC goes where the rules for its name send it, though the client asks

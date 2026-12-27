@@ -256,6 +256,9 @@ type Engine struct {
 	// falses is what was found of the addresses applications were given
 	// on the local network, by network (falseaddr.go).
 	falses falsehoods
+	// quicWays are where the QUIC connections of applications went lately. They
+	// outlive a session, as those connections do (route.go).
+	quicWays router.Ways[quicWay]
 	// limits is what the networks were seen to let a connection carry before
 	// they stop it, by the kind of way (ports.go).
 	limits learnedLimits
