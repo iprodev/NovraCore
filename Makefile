@@ -83,6 +83,7 @@ fuzz:
 	$(GO) test -run '^$$' -fuzz FuzzName -fuzztime $(FUZZTIME) ./internal/router
 	$(GO) test -run '^$$' -fuzz FuzzParseList -fuzztime $(FUZZTIME) ./internal/router
 	$(GO) test -run '^$$' -fuzz FuzzExchange -fuzztime $(FUZZTIME) ./internal/tundns
+	$(GO) test -run '^$$' -fuzz FuzzWritePackets -fuzztime $(FUZZTIME) ./internal/netstack
 
 cross:
 	@set -e; for t in $(TARGETS); do \

@@ -67,11 +67,10 @@ type Stack struct {
 	heard atomic.Int64  // when the last did, in nanoseconds since the epoch
 }
 
-// newStack makes gVisor's stack and the link its one interface will sit
-// on, with TCP told how to behave. A host delivers what it sends to its
-// own addresses to itself; a gateway, to which every address is its own,
-// must not.
-func newStack(mtu int, host bool) (*stack.Stack, *channel.Endpoint, error) {
+// newStack makes gVisor's stack, with TCP told how to behave. A host delivers
+// what it sends to its own addresses to itself; a gateway, to which every
+// address is its own, must not.
+func newStack(host bool) (*stack.Stack, error) {
 	inner := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
@@ -81,7 +80,7 @@ func newStack(mtu int, host bool) (*stack.Stack, *channel.Endpoint, error) {
 	// Selective acknowledgements are off unless asked for.
 	sack := tcpip.TCPSACKEnabled(true)
 	if err := inner.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {
-		return nil, nil, fmt.Errorf("netstack: enabling SACK: %v", err)
+		return nil, fmt.Errorf("netstack: enabling SACK: %v", err)
 	}
 	// RACK loss detection is on unless turned off, and this stack's does
 	// badly on the loss a tunnel produces, where a short queue drops a
@@ -97,10 +96,10 @@ func newStack(mtu int, host bool) (*stack.Stack, *channel.Endpoint, error) {
 	// lost and has not been seen to fail.
 	recovery := tcpip.TCPRecovery(0)
 	if err := inner.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
-		return nil, nil, fmt.Errorf("netstack: turning RACK off: %v", err)
+		return nil, fmt.Errorf("netstack: turning RACK off: %v", err)
 	}
 
-	return inner, channel.New(queue, uint32(mtu), ""), nil
+	return inner, nil
 }
 
 // New returns a stack with the addresses given on its interface, a route to
@@ -108,11 +107,11 @@ func newStack(mtu int, host bool) (*stack.Stack, *channel.Endpoint, error) {
 // are reached through the stack like everything else. The largest packet it
 // sends is of mtu bytes.
 func New(addresses, resolvers []netip.Addr, mtu int) (*Stack, error) {
-	inner, link, err := newStack(mtu, true)
+	inner, err := newStack(true)
 	if err != nil {
 		return nil, err
 	}
-	s := &Stack{stack: inner, link: link, mtu: mtu}
+	s := &Stack{stack: inner, link: channel.New(queue, uint32(mtu), ""), mtu: mtu}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
 	if err := s.stack.CreateNIC(nic, s.link); err != nil {

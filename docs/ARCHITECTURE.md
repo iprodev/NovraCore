@@ -213,6 +213,39 @@ stages up, validates the chain, builds it bottom-up and warms it.
   answers to the engine's own packets, is made loose while the device is up.
   Close puts everything back, and a run that was killed is cleaned up after
   by the next. `novra settings set tun.enabled true`.
+
+  *Packets to and from the device* (implemented). The device's MTU is 1500,
+  and it is to stay that: it is what applications see. The engine carries a
+  datagram of any size whole, inside its connection to the server, so with an
+  MTU of 8500 an application that looks for the largest datagram that gets
+  through (RFC 8899) finds 8472 bytes, and the server has to send each of them
+  on in six fragments. With 1500 it finds 1472, and nobody has to cut
+  anything. Between the client and the server it makes no difference: what
+  goes there is packets of the way's own, none of them a fragment.
+
+  TCP alone goes to applications in packets over the MTU, up to eleven
+  segments in one, where the device takes them (`netstack.LargeOutlet`): the
+  kernel behind it puts their data together in any case, and a packet costs it
+  and the engine about the same whatever is in it. Android's descriptor takes
+  them, and is given up to 16000 bytes: with what the kernel puts around it
+  that is one piece of memory of 16 KB, as the packets of VPN apps with an MTU
+  of 8500 or 9000 need too, while the pieces of 64 and 128 KB for larger ones
+  are not always there, and the write fails (ENOBUFS). The first large packet
+  goes alone, and all of them once it was acknowledged. One that the device
+  refuses goes out cut into segments, as all of them do to a device that takes
+  none, and for a minute no other is tried; and after three that were lost, or
+  once the kernel said of one that it was too big to be handed on (a phone that
+  lets other devices through its tunnel), there are no more.
+
+  What the stack sends is written to the device on the goroutine that sends it,
+  with no queue between them. Of what applications send, all the packets that
+  are waiting are taken at once, and the data of one connection, packet after
+  packet, goes to the stack as one.
+
+  A connection holds up to 256 KB each way, which is enough for gigabits a
+  second within a machine and keeps an upload from looking finished long before
+  it is; and neither a connection nor a flow of datagrams has a buffer of its own
+  while nothing comes on it.
 - **SOCKS5** with `CONNECT` and `UDP ASSOCIATE` (implemented), and
   **HTTP CONNECT** (planned), for per-app use and for sharing over the LAN.
   With `UDP ASSOCIATE` every destination a client sends to gets a flow of its
@@ -3504,7 +3537,8 @@ in a second versioned schema (`config.Settings`):
 `socks5.listen` may be `"off"`; an address other devices can reach needs
 `username` and `password`. `routing` is described in §5.3; empty, everything
 goes through the tunnel. `tun` is the tunnel device (§5.1, §5.2), with a
-`name` (`novra0`) and an `mtu` (1500) that can be set. `discovery` is the
+`name` (`novra0`) and an `mtu` that can be set, and is better left at 1500
+(§5.1 says why). `discovery` is the
 search for resolvers when a chain's own do not reach its server (§9.1).
 `experimental` holds what is being tried out, each off unless set, and is
 written only when something in it is: `masque_connections` (§8.4, several
