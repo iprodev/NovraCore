@@ -407,7 +407,8 @@ type RouteTest struct {
 type RouteResult struct {
 	// Outbound is "direct", "block", or the tag of a proxy.
 	Outbound string `json:"outbound"`
-	// Why names what decided: "rule 2", "default".
+	// Why names what decided: "rule 2", "default"; "torrents" where it is a
+	// public tracker's name and torrents are blocked.
 	Why string `json:"why"`
 	// Rule is the number of the rule that decided, from 1; 0 for none.
 	Rule int `json:"rule,omitempty"`
@@ -446,11 +447,14 @@ func (s *Server) TestRoute(ctx context.Context, req RouteTest) (RouteResult, err
 		own := s.Routing()
 		routing = &own
 	}
-	if routing == nil || (len(routing.Rules) == 0 && routing.Default == "") {
-		return RouteResult{Outbound: OutboundDirect, Why: "no routing"}, nil
-	}
 	if err := routing.Validate(); err != nil {
 		return RouteResult{}, badRequest("%v", err)
+	}
+	if routing.BlocksTorrents() && s.isTracker(dst.Host()) {
+		return RouteResult{Outbound: OutboundBlock, Why: "torrents"}, nil
+	}
+	if len(routing.Rules) == 0 && routing.Default == "" {
+		return RouteResult{Outbound: OutboundDirect, Why: "no routing"}, nil
 	}
 	rt, err := newRoutes(routing, s.dir, nil)
 	if err != nil {

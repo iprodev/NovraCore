@@ -17,9 +17,9 @@ const (
 	TorrentsAllow = "allow"
 )
 
-// blocksTorrents reports whether BitTorrent goes nowhere: unless the routing
-// allows it, or a rule of its own sends it somewhere.
-func (r *Routing) blocksTorrents() bool {
+// BlocksTorrents reports whether BitTorrent goes nowhere: unless the routing
+// allows it, or a rule of its own sends it somewhere. So it is without a routing.
+func (r *Routing) BlocksTorrents() bool {
 	if r == nil {
 		return true
 	}

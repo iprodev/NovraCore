@@ -196,7 +196,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		rt = r
 	}
 	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor, keep: s.udp.Keep}
-	if f.Routing.blocksTorrents() {
+	if f.Routing.BlocksTorrents() {
 		hooks.guard = s.torrents
 	}
 	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, hooks, f.Limits.idle(), f.Exit.PlainNames, s.log), nil

@@ -34,7 +34,7 @@ func TestWhetherTorrentsAreBlocked(t *testing.T) {
 		"a rule for all else":     {&Routing{Rules: []router.Rule{{Port: []string{"1-65535"}, Outbound: OutboundDirect}}}, true},
 		"a rule for another kind": {&Routing{Rules: []router.Rule{{Protocol: []string{"quic"}, Outbound: OutboundDirect}}}, true},
 	} {
-		if got := c.r.blocksTorrents(); got != c.want {
+		if got := c.r.BlocksTorrents(); got != c.want {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}
 	}
@@ -198,5 +198,21 @@ func TestTheNamesOfTrackers(t *testing.T) {
 	}
 	if !ts.isTracker("retracker.local") {
 		t.Error("a public tracker is not known")
+	}
+	// The route tester says so, whichever routing it is asked by.
+	for _, c := range []struct {
+		dest string
+		r    *Routing
+		want RouteResult
+	}{
+		{"https://Retracker.local/announce", nil, RouteResult{Outbound: OutboundBlock, Why: "torrents"}},
+		{"retracker.local", &Routing{Default: OutboundDirect}, RouteResult{Outbound: OutboundBlock, Why: "torrents"}},
+		{"retracker.local", &Routing{Torrents: TorrentsAllow}, RouteResult{Outbound: OutboundDirect, Why: "no routing"}},
+		{"www.example.com", nil, RouteResult{Outbound: OutboundDirect, Why: "no routing"}},
+	} {
+		var got RouteResult
+		if _, err := ts.call("POST", "/api/routing/test", RouteTest{Destination: c.dest, Routing: c.r}, &got); err != nil || got.Outbound != c.want.Outbound || got.Why != c.want.Why {
+			t.Errorf("%s by %+v: %+v, %v; want %+v", c.dest, c.r, got, err, c.want)
+		}
 	}
 }
