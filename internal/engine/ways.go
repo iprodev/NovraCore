@@ -820,6 +820,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	c := e.resolversFor(bctx, s, i, network)
 	env := e.envFor(s, at.settings, profiled, split)
 	env.Beside = !taken || !e.takenShort(network, profiled)
+	fresh := !env.Beside && e.freshShort(network, profiled)
 	if few, on := e.overShort(network, at.profile.Chains[at.index]); on {
 		// One that carries on is looked for, to take the session.
 		env.ProveSize = max(env.ProveSize, wholeSize(few))
@@ -847,6 +848,9 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	case ctx.Err() != nil:
 		ch.Close()
 		return nil, false, ctx.Err()
+	case fresh && !e.shortsDo(network, profiled, ch, did.proof):
+		ch.Close()
+		return nil, false, errShortsToo
 	case did.proof.health == choked:
 		if counted && e.surelyChoked(ctx, s, ch, did.proof) {
 			e.noteShort(network, profiled, did.proof.came, did.proof.lived, time.Now())

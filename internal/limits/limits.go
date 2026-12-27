@@ -149,6 +149,9 @@ type Limits struct {
 	fewer   int
 	noShort time.Time
 	lately  []shortOne
+	// shortDid is that short connections were seen to carry (ShortDid), in this run or, the
+	// session having gone over them, in the last.
+	shortDid bool
 	// live are the connections there are, and passed how much each of those carried
 	// that ended within passedFor.
 	live   map[*Conn]struct{}
@@ -182,6 +185,7 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 		l.known = max(kept.Known, 1)
 		l.after, l.bytes, l.loose = min(max(kept.After, 0), offAfter), kept.Bytes, kept.Loose
 		l.short, l.fewer, l.noShort = kept.Short, max(kept.Fewer, 0), kept.NoShort
+		l.shortDid = l.short
 	}
 	return l
 }
@@ -393,6 +397,27 @@ func (l *Limits) Short() (packets int, on bool) {
 	return packets, packets > 0
 }
 
+// ShortNew reports whether the session is to go over short connections that were not seen to
+// carry yet; ShortDid notes that they were.
+func (l *Limits) ShortNew() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.short && !l.shortDid
+}
+
+// ShortDid is said with ShortNew.
+func (l *Limits) ShortDid() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.shortDid = l.short
+}
+
 // ShortOver notes that a short connection is over, on which so many packets went and came;
 // stopped, that the network had stopped it there, before all that was put on it came.
 func (l *Limits) ShortOver(packets int, stopped bool) {
@@ -466,7 +491,7 @@ func (l *Limits) latelyFewLocked() int {
 func (l *Limits) NoShort() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.noShort, l.fewer, l.lately = time.Now().Add(shortRest), 0, nil
+	l.noShort, l.fewer, l.lately, l.shortDid = time.Now().Add(shortRest), 0, nil, false
 	if l.short {
 		l.short = false
 		l.log.Info("short connections are stopped as well, however little each carries: the network goes by something else, and the session goes over a connection as before", "for", shortRest.String())

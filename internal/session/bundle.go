@@ -39,6 +39,8 @@ const (
 	// times as much is used, shortSpare, up to that (left).
 	shortSpare = 9.0 / 8
 	shortGood  = 8 << 10
+	// shortFits is with how much left in all the least share is taken (left).
+	shortFits = short.Least * 6 / 5
 	// shortSetup is how many packets making a connection takes, where the system does not
 	// say.
 	shortSetup = 20
@@ -195,14 +197,19 @@ func setupLeast(setup int) int { return setup - min(setup/setupPart, setupMore) 
 
 // left is what is left for a connection's share where the network stops one after packets
 // and making it took setup. Where short ones are found to be stopped too nothing is to
-// spare: the network goes by something else, it may be.
+// spare: the network goes by something else, it may be. But as much as is worth a connection
+// is taken where that fits, though it leaves less unused than otherwise: one connection
+// carries next to nothing there.
 func (t *tunnel) left(lim *limits.Limits, packets, setup int) int {
 	part := cmp.Or(t.part, shortPart)
 	share := short.Share(packets, setup, part)
-	if share >= shortGood || lim.ShortStopped() {
-		return share
+	if share < shortGood && !lim.ShortStopped() {
+		share = max(share, min(short.Share(packets, setup, part*shortSpare), shortGood))
 	}
-	return max(share, min(short.Share(packets, setup, part*shortSpare), shortGood))
+	if share < short.Least && short.Share(packets, setup, 1) >= shortFits {
+		return short.Least
+	}
+	return share
 }
 
 // add has the stream go over l too.

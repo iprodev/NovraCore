@@ -171,6 +171,10 @@ type Mover interface {
 // its first packets, ten or a few dozen, has stopped it by then.
 const ProofSize = 64 << 10
 
+// ShortProofSize is as much for a way over short connections, the first there: more than one
+// or two of them carry, so that it is seen whether the network lets them do.
+const ShortProofSize = 24 << 10
+
 // ProofMost is the most a way is filled with: where one that brought ProofSize
 // was stopped soon after, those made next on the network are to bring more
 // before they are taken (Env.ProveSize).

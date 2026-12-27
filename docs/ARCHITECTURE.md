@@ -2959,14 +2959,18 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   each is made again over short ones, beside the others, which go on: some of them come to
   nothing after a minute only, with UDP closed. As it may hang the next of them is begun
   after three seconds, or as it fails. The first that connects has the session, and
-  the others are tried beside it. Not where so little would be left for each that it is not
-  worth it; and where fewer than 30 packets get through only once the others came to
+  the others are tried beside it. The first of a kind has to show that short connections
+  carry there: it is filled with 24 KB, which takes several of them, and is not taken where
+  that takes longer than three seconds; the kind goes over none for an hour then. So it is
+  wherever one is about to have the session, and not again once they were seen to carry. Not
+  where so little would be left for each that it is not
+  worth it; and where fewer than 36 packets get through only once the others came to
   nothing, those over DNS among them, as short ones may not do there either. The next time
   such a way has its turn after the others that worked on that network lately and one that
   was not tried on it, and before those that failed.
 - *Ahead of DNS.* Each connection of such a kind brings little, so where a way over DNS
   carried on the network too it would come after those (*Kinds that carry little*, above).
-  Not where 30 packets or more get through and its server takes short ones: one way of each
+  Not where 36 packets or more get through and its server takes short ones: one way of each
   kind that brought little is tried ahead of those over DNS then, the rest of its forms after
   them, and the session leaves DNS for it as for any other. Whether a server takes short
   connections each handshake says, over whatever way, and it is kept between runs. A server
@@ -2976,10 +2980,12 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
 - *How much each carries.* With P the fewest packets a connection was stopped after, and S
   those that making it took, two thirds of P less S, 650 bytes to a packet; half of P for
   XHTTP. That leaves packets to spare: where it comes to less than 8 KB an eighth more of P
-  is used, up to that, as long as none of the short ones is found to be stopped as well. (A
-  connection to a CDN takes 17 packets to be made, 19 in two pieces: where the network stops
-  each after 40, two thirds would leave 4.9 KB, less than is worth it, though over one whole
-  connection after another two thirds of what is asked is answered in 3 s and not all.) The
+  is used, up to that, as long as none of the short ones is found to be stopped as well. And
+  where either leaves less than 5 KB, the least that is worth a connection, 5 KB are used
+  while P less S is 6 KB or more. (A connection to a CDN takes 17 packets to be made, 19 in
+  two pieces. Where the network stops each after 28 to 34, December 2026: over shares of 5 KB
+  all that was asked was answered in 3 s; over one whole connection after another, which the
+  session went back to before, 0 to 38 % of it.) The
   client says a connection's share, the stream's name and its own number as each
   begins (a frame of the session's, sealed as all of it is), and both ends put no more on
   it. Each piece of the stream goes with its place in it, on the oldest connection with room;
@@ -3003,8 +3009,8 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   twenty-four, and whether it was stopped before its share was used up: P comes down to the
   second least of those that were, unless more than three others went farther for each that
   did not. (Some are stopped by chance: over a port that one had before which was stopped,
-  or went far, a few in a hundred and fewer.) Where a share comes out below 5 KB the network
-  counts something else, time perhaps: it is left for an hour, and ways go as they did.
+  or went far, a few in a hundred and fewer.) Where even the least share does not fit the
+  network counts something else, time perhaps: it is left for an hour, and ways go as they did.
   One connection comes in the place of the short ones then, at both ends at once: these may
   all be stopped, and the far end hear on none of them that they are done with.
 - *A way that carries on* is looked for at once, beside, as in connecting: the others are

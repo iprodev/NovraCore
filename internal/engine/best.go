@@ -382,12 +382,17 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	c := e.resolversFor(ctx, s, i, network)
 	env := e.envFor(s, at.settings, at.profile.Chains[i], at.settings.Ways.Kind() == config.WaysSplit)
 	env.Beside = !e.takenShort(network, at.profile.Chains[i])
+	fresh := e.freshShort(network, at.profile.Chains[i])
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
 	}
 	e.noteTakes(at.profile.Chains[i], ch)
-	if _, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil); err != nil {
+	did, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil)
+	if fresh && ctx.Err() == nil && !e.shortsDo(network, at.profile.Chains[i], ch, did) {
+		err = errShortsToo
+	}
+	if err != nil {
 		ch.Close()
 		return nil, err
 	}

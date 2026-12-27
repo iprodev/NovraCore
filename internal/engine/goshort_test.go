@@ -3,12 +3,14 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,6 +282,121 @@ func TestWhereShortConnectionsAreNotWorthItTheOthersGoOn(t *testing.T) {
 	if longest, answered, asked := b.slowest(5 * time.Second); answered < asked {
 		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
 	}
+}
+
+// The first way over short connections has to show that they carry before it is taken: where
+// the network stops those as they are made, though it let so much more through of one before,
+// the others go on, and a way over DNS, tried last, has the session.
+func TestShortConnectionsThatBringTooLittleAreNotTaken(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was := lookFirst
+	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
+	setKnobs(func() { lookFirst = time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, true)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	all := []*lineWay{b.tls, b.x, b.ssh}
+	for _, w := range all {
+		w.most.Store(60 << 10)
+	}
+	b.p.ID = "another" // nothing is remembered of it
+	// DNS answers only once short ones had their turn.
+	answers := b.gateDNS(t)
+	b.e.raceAfter = 1500 * time.Millisecond
+	tried := make(chan bool, 1)
+	go func() {
+		for ; ctx.Err() == nil; time.Sleep(time.Millisecond) {
+			for _, at := range []int{b.tlsAt, b.xAt, b.sshAt} {
+				if _, short := b.fewOf(at); short {
+					for _, w := range all {
+						w.most.Store(8 << 10)
+					}
+					tried <- true
+					time.Sleep(1500 * time.Millisecond)
+					answers.Store(true)
+					return
+				}
+			}
+		}
+	}()
+	began := time.Now()
+	b.connect(t)
+	at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == b.e.Status().Chain })
+	t.Logf("connected over %s after %v", b.e.Status().Chain, time.Since(began).Round(100*time.Millisecond))
+	select {
+	case <-tried:
+	default:
+		t.Fatal("no way was tried over short connections")
+	}
+	if at != b.dnsAt {
+		t.Fatalf("connected over %s, and not over DNS", b.e.Status().Chain)
+	}
+	if longest, answered, asked := b.slowest(5 * time.Second); answered < asked {
+		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
+	}
+}
+
+// gateDNS puts a relay before the resolver of the way over DNS, which lets nothing through
+// until what it returns is true.
+func (b *kindsBench) gateDNS(t *testing.T) *atomic.Bool {
+	t.Helper()
+	resolver := b.settings.DNSTunnel.Resolvers[0]
+	ln, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	open := &atomic.Bool{}
+	go func() {
+		to := map[string]net.Conn{}
+		buf := make([]byte, 64<<10)
+		for {
+			n, from, err := ln.ReadFrom(buf)
+			if err != nil {
+				for _, c := range to {
+					c.Close()
+				}
+				return
+			}
+			c := to[from.String()]
+			if c == nil {
+				if c, err = net.Dial("udp", resolver); err != nil {
+					continue
+				}
+				to[from.String()] = c
+				go func() {
+					buf := make([]byte, 64<<10)
+					for {
+						n, err := c.Read(buf)
+						if err != nil {
+							return
+						}
+						if open.Load() {
+							ln.WriteTo(buf[:n], from)
+						}
+					}
+				}()
+			}
+			if open.Load() {
+				c.Write(buf[:n])
+			}
+		}
+	}()
+	raw, err := json.Marshal(b.p.Chains[b.dnsAt])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c config.Chain
+	if err := json.Unmarshal(bytes.ReplaceAll(raw, []byte(resolver), []byte(ln.LocalAddr().String())), &c); err != nil {
+		t.Fatal(err)
+	}
+	b.p.Chains = slices.Clone(b.p.Chains)
+	b.p.Chains[b.dnsAt] = c
+	b.settings.DNSTunnel.Resolvers = []string{ln.LocalAddr().String()}
+	return open
 }
 
 // While the session goes over short connections the others are begun beside it one after

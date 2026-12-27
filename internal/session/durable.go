@@ -969,7 +969,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
-	if w.fills && w.pads && !w.last {
+	if w.fills && (w.pads || w.short) && !w.last {
 		w.ask = o.ask
 	}
 	// Split between its ways, the session needs each way's round trip
@@ -1896,7 +1896,7 @@ func (d *durable) readLoop(w *way) {
 			d.peerEnd = true
 			d.cond.Broadcast()
 		case framePad:
-			if ok = w.pads; w.askedFor > 0 {
+			if ok = w.pads || w.short && w.askedFor > 0; w.askedFor > 0 {
 				d.brought(w, now) // the rest of what was asked for is due
 			}
 		case frameFill:

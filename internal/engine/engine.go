@@ -1323,8 +1323,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// One known to be stopped after few packets has its turn after the others:
 			// none of those that carry on connected.
 			e.takenShort(network, this)
-			env, was := e.envFor(s, s.settings, this, split), before.take(i)
-			env.Prove = env.Prove && was == nil // it was seen to be stopped
+			env, was, fresh := e.envFor(s, s.settings, this, split), before.take(i), e.freshShort(network, this)
+			env.Prove = env.Prove && (was == nil || fresh) // it was seen to be stopped
 			// Of use over short connections alone it is not taken without: it comes up as
 			// soon as any, and would be found to carry little again.
 			little, _ := e.broughtLittle(network, s.held().Chains, this, time.Now())
@@ -1355,7 +1355,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if tries == 1 {
 				now.came(i)
 			}
-			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets, doubt)
+			most := knob(&provesRace)
+			if fresh {
+				most = knob(&provesShort)
+			}
+			did, err = e.probeAndProveIn(ctx, ch, s.settings.Health.Targets, most, doubt)
+			if fresh && ctx.Err() == nil && !e.shortsDo(network, this, ch, did) {
+				e.shut(ch)
+				return nil, errShortsToo
+			}
 			if errors.Is(err, errChoked) {
 				now.silentAfter(i, this, true)
 				now.stoppedSoon(this, did)
@@ -1525,7 +1533,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if f.Index == r.Index || slices.ContainsFunc(failed, func(o failureOf) bool { return o.index == f.Index }) {
 				continue // it had another turn
 			}
-			if errors.Is(f.Err, errNoShorts) {
+			if errors.Is(f.Err, errNoShorts) || errors.Is(f.Err, errShortsToo) {
 				continue // it came up, and was not wanted
 			}
 			failed = append(failed, failureOf{f.Index, f.Err})

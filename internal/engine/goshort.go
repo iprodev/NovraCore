@@ -47,10 +47,11 @@ var (
 	lookFirst  = 10 * time.Second
 )
 
-// earlyFew: where a connection is stopped after fewer packets than that, short ones may not do
-// either, a few packets more or less being much of what is left for each. One is made again
-// over them only once the others came to nothing, those over DNS among them.
-var earlyFew = 30
+// earlyFew: where a connection is stopped after fewer packets than that, by what this end
+// counts, short ones may not do either: making each takes most of them, and the count may be
+// a few off, up to eight where the network stopped one after 22 to 28. One is made again over
+// them only once the others came to nothing, those over DNS among them.
+var earlyFew = 36
 
 // fewFor is for how long it is known at which address connections were stopped after few
 // packets (stoppedHere): as long as it is after how many.
@@ -111,6 +112,35 @@ const (
 
 // errNoShorts is why a way that is of use over short connections alone was not taken.
 var errNoShorts = errors.New("the server takes no short connections, and the network stops each of this way's after few packets")
+
+// errShortsToo is why a way that came up over short connections was not taken.
+var errShortsToo = errors.New("over short connections the way brought too little in time")
+
+// freshShort reports whether a way of c's that is made now goes over short connections on
+// network, and none was seen to carry there yet: what it is filled with is to say (shortsDo).
+func (e *Engine) freshShort(network string, c config.Chain) bool {
+	return e.shortable(network, c).ShortNew()
+}
+
+// shortsDo reports whether ch, a way of c's and the first on network over short connections,
+// is of use, did saying how it was filled: all of it came in time. Making each connection
+// takes much of what the network lets one carry; where that is little, or it goes by something
+// else, most are stopped before their share is done, and another way does more, one over DNS
+// too. There are none for a while then (limits.Limits.NoShort).
+func (e *Engine) shortsDo(network string, c config.Chain, ch *chain.Chain, did proof) bool {
+	if !takesShorts(ch) {
+		return true // it is one connection, seen to as any
+	}
+	lim := e.shortable(network, c)
+	if did.health == healthy && !lim.NoShorts() {
+		e.log.Debug("over short connections the way carries", "chain", c.Stages(), "filled KB", did.came>>10, "lived", did.lived.Round(100*time.Millisecond).String())
+		lim.ShortDid()
+		return true
+	}
+	e.log.Info("over short connections the way brought too little in time: it is not taken", "chain", c.Stages(), "filled KB", did.came>>10, "lived", did.lived.Round(100*time.Millisecond).String())
+	lim.NoShort()
+	return false
+}
 
 // loadLocked reads what the last run kept, the first time. Under t.mu.
 func (t *takenShorts) loadLocked(e *Engine) {

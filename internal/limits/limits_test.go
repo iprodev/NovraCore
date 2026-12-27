@@ -298,3 +298,28 @@ func TestShortConnectionsStoppedSooner(t *testing.T) {
 		}
 	}
 }
+
+// The first way over short connections has to show that they carry; what a run knew of that
+// the next knows, until they are given up.
+func TestWhetherShortConnectionsWereSeenToCarry(t *testing.T) {
+	l := New(Learned{Known: 1, Stops: []Stop{{At: time.Now(), Carried: Carried{Packets: 53, Lived: time.Second}}}}, nil, nil)
+	if l.ShortNew() {
+		t.Error("new before the session goes over them")
+	}
+	if !l.GoShort() || !l.ShortNew() {
+		t.Error("not new though none was seen to carry")
+	}
+	if l.ShortDid(); l.ShortNew() {
+		t.Error("new though they were seen to carry")
+	}
+	if New(l.Learned(), nil, nil).ShortNew() {
+		t.Error("new in the next run")
+	}
+	if l.NoShort(); l.ShortNew() || New(l.Learned(), nil, nil).ShortNew() {
+		t.Error("new though there are to be none")
+	}
+	var none *Limits
+	if none.ShortDid(); none.ShortNew() {
+		t.Error("new where nothing is learned")
+	}
+}

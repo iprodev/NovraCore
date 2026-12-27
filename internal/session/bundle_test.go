@@ -168,12 +168,14 @@ func TestTheShareOfAShortConnection(t *testing.T) {
 		{45, 19, 0, false, shortGood},
 		{45, 19, 0, true, 11 * short.Packet},
 		{40, 19, 0, false, 11 * short.Packet},
-		{40, 19, 0, true, 0},
-		{35, 19, 0, false, 0},
+		{40, 19, 0, true, short.Least}, // it fits
+		{35, 19, 0, false, short.Least},
+		{29, 19, 0, true, short.Least},
+		{28, 19, 0, true, 0},
 		{24, 7, 0, false, 11 * short.Packet},
 		{131, 20, xhttpPart, false, 45 * short.Packet},
 		{53, 21, xhttpPart, false, 8 * short.Packet},
-		{53, 21, xhttpPart, true, 0},
+		{53, 21, xhttpPart, true, short.Least},
 	} {
 		l := learned(tc.packets, tc.too)
 		if few, _ := l.Short(); few != tc.packets {

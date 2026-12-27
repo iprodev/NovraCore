@@ -47,6 +47,9 @@ var (
 	provesMost   = 10 * time.Second
 	provesRace   = 5 * time.Second
 	provesMove   = 3 * time.Second
+	// provesShort is how soon short connections have to bring what the first way over them is
+	// filled with (shortsDo).
+	provesShort = 3 * time.Second
 	// settleMost is the longest a way that went silent is waited for to
 	// answer once another connection does: a line that stalled lets a new
 	// one through first, and what was under way on an old one some seconds
@@ -173,6 +176,11 @@ func silentMost(p transport.Proof) time.Duration {
 // Both are asked at once. Where the way is choked the error is errChoked.
 // On an error ch's stages are left quiet. doubt is prove's.
 func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string, doubt func()) (proof, error) {
+	return e.probeAndProveIn(ctx, ch, targets, knob(&provesRace), doubt)
+}
+
+// probeAndProveIn is probeAndProve, what the way is filled with waited for most at the longest.
+func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets []string, most time.Duration, doubt func()) (proof, error) {
 	quiet(ch, true)
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -184,7 +192,7 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 			cancel()
 		}
 	}()
-	p := prove(pctx, ch, knob(&provesRace), doubt)
+	p := prove(pctx, ch, most, doubt)
 	if p.health == choked {
 		cancel()
 		<-probed
