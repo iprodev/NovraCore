@@ -86,8 +86,8 @@ func Link(ctx context.Context, link string, o Options) ([]Way, error) {
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, o.Parallel)
 	for i, c := range p.Chains {
-		if c.Off {
-			continue
+		if c.Off || c.BeginsWithOwn() {
+			continue // what is written for a network is for that network, and is not here
 		}
 		w := describe(i, c)
 		if o.Skip != nil && o.Skip(i, w.Kind) {

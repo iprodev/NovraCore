@@ -178,6 +178,10 @@ const (
 	// first packet has few of its bits set, or many, where what is random
 	// has half (the session's option "first").
 	FormUneven = "uneven"
+	// FormOwn is the form of a way over QUIC whose first packets are those written for
+	// the network the device is on (package firsts), which a link says nothing of: where
+	// none were, it is no way.
+	FormOwn = "own"
 )
 
 // FormPlain is the form of a session that speaks plain HTTP, without TLS
@@ -187,11 +191,13 @@ const FormPlain = "plain"
 
 // FormH3 is the form of a session over HTTP/3 ("http3": true): QUIC over
 // UDP, whose ClientHello goes in QUIC's own packets. FormH3STUN is the same,
-// begun as a call is, with STUN ("first"), and FormH3DNS with a DNS query.
+// begun as a call is, with STUN ("first"), FormH3DNS with a DNS query, and FormH3Own with
+// what was written for the network, as FormOwn.
 const (
 	FormH3     = "h3"
 	FormH3STUN = "h3-stun"
 	FormH3DNS  = "h3-dns"
+	FormH3Own  = "h3-own"
 )
 
 // FormECH is the form of a session through a CDN whose name goes encrypted
@@ -227,8 +233,8 @@ const FormDirect = "direct"
 // Form is the form the stage sends its TLS ClientHello in, where its
 // options say: FormWhole for "fragment": false, FormSNI for pieces over
 // the name alone, FormPieces for other pieces; FormPlain where it has no
-// TLS at all, FormH3 where it goes over HTTP/3, FormH3STUN and FormH3DNS where STUN
-// or a DNS query goes ahead of that, FormECH and FormH3ECH where its name goes encrypted, FormDecoy,
+// TLS at all, FormH3 where it goes over HTTP/3, FormH3STUN, FormH3DNS and FormH3Own where
+// STUN, a DNS query or what was written for the network goes ahead of that, FormECH and FormH3ECH where its name goes encrypted, FormDecoy,
 // FormOOB, FormSplit, FormDisorder and FormRecords where a filter is not to read
 // its name ("hello"), FormRelay where it goes through relays; "" where they say
 // nothing.
@@ -252,6 +258,8 @@ func (s Stage) Form() string {
 		return FormH3STUN
 	case o.HTTP3 && o.First == FormDNS:
 		return FormH3DNS
+	case o.HTTP3 && o.First == FormOwn:
+		return FormH3Own
 	}
 	if o.First != "" {
 		return o.First
@@ -289,6 +297,16 @@ func (s Stage) Form() string {
 		return FormSNI
 	}
 	return FormPieces
+}
+
+// BeginsWithOwn reports whether the way begins with what was written for the network
+// (FormOwn, FormH3Own).
+func (c Chain) BeginsWithOwn() bool {
+	if c.Session == nil {
+		return false
+	}
+	f := c.Session.Form()
+	return f == FormOwn || f == FormH3Own
 }
 
 // withoutKeys is the stage without what is given anew while the way stays

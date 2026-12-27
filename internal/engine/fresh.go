@@ -67,6 +67,9 @@ type Tally struct {
 	Short   time.Time `json:"short,omitzero"`
 	Brought uint64    `json:"brought,omitempty"`
 	ToCDN   bool      `json:"to_cdn,omitempty"`
+	// Texts is what was written for the network, of a way that begins with that
+	// (textsOn): what it did with something else says nothing.
+	Texts string `json:"texts,omitempty"`
 	// lastYoung is when the last way was lost young.
 	lastYoung time.Time
 }
@@ -187,6 +190,7 @@ func (e *Engine) note(network string, c config.Chain, what freshOutcome, now tim
 
 // noteWith is note, with also, if set, run on the tally.
 func (e *Engine) noteWith(network string, c config.Chain, what freshOutcome, now time.Time, also func(*Tally)) {
+	texts := e.textsOn(network, c)
 	f := &e.freshTallies
 	f.mu.Lock()
 	nets := e.freshLocked()
@@ -206,6 +210,9 @@ func (e *Engine) noteWith(network string, c config.Chain, what freshOutcome, now
 		}
 		t = &Tally{}
 		chains[d] = t
+	}
+	if t.Texts != texts {
+		*t = Tally{Texts: texts}
 	}
 	*t = t.faded(now)
 	t.At = now
@@ -313,10 +320,11 @@ func oldestChain(chains map[string]*Tally) string {
 
 // tally returns chain c's counts on network as they stand now.
 func (e *Engine) tally(network string, c config.Chain, now time.Time) Tally {
+	texts := e.textsOn(network, c)
 	f := &e.freshTallies
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if t := e.freshLocked()[network][c.Digest()]; t != nil {
+	if t := e.freshLocked()[network][c.Digest()]; t != nil && t.Texts == texts {
 		return t.faded(now)
 	}
 	return Tally{}

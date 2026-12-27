@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/router"
@@ -227,6 +228,10 @@ type WaysSettings struct {
 	// before that; LearnOff, never; "", as each server's owner says, which is LearnAuto
 	// where they say nothing.
 	Learn string `json:"learn,omitempty"`
+	// Firsts are packets of the user's own to go ahead of the ways over UDP that begin with
+	// what is written for the network (FormOwn, FormH3Own), on every network, in the place
+	// of what a server's owner wrote.
+	Firsts []firsts.Beginning `json:"firsts,omitempty"`
 }
 
 // What WaysSettings.Learn may be, "" aside.
@@ -583,6 +588,9 @@ func (s *Settings) Validate() error {
 	case "", LearnAuto, LearnOff:
 	default:
 		return bad("ways.learn: %q: want auto or off", s.Ways.Learn)
+	}
+	if err := firsts.Check(s.Ways.Firsts); err != nil {
+		return bad("ways.firsts: %v", err)
 	}
 	switch s.Ways.Check {
 	case "", CheckOff:

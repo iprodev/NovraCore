@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
@@ -80,6 +81,13 @@ type File struct {
 	// carry before it stops it, and to make none anew before that; "", or "auto", for them
 	// to. What the user of an app set goes before it.
 	Learn string `json:"learn,omitempty"`
+	// Firsts is what clients send ahead of the ways over UDP, QUIC's and those over
+	// HTTP/3, that are to begin so (each has one in links, "own"): packets written as text,
+	// in the language of Xray and AmneziaWG (package firsts), for all networks and for a
+	// mobile network, a provider or a country alone. A client is told it after it
+	// connected, and tries such a way where something was written for the network it is on.
+	// What its user wrote goes before it.
+	Firsts *firsts.Given `json:"firsts,omitempty"`
 	// Panel is the NovraPanel that manages the server's users, as the
 	// panel named itself when it took the server on: the command line
 	// says so before it changes a user. Empty for none.
@@ -787,6 +795,9 @@ func (f *File) Validate() error {
 	}
 	if err := f.CDN.Validate(); err != nil {
 		return bad("cdn: %v", err)
+	}
+	if err := f.Firsts.Validate(); err != nil {
+		return bad("firsts: %v", err)
 	}
 	switch f.UDPFragmentation {
 	case "", UDPFragmentsAllow, UDPFragmentsNever:

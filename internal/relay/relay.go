@@ -47,14 +47,18 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
+	"regexp"
 	"slices"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -258,8 +262,9 @@ type Try struct {
 	// "dns"; "quic-obfs" is a QUIC way with its packets scrambled. Form is
 	// its form as a profile has it, where the way says: how a TLS
 	// ClientHello was sent ("whole", "pieces", "decoy", "oob", …), that it
-	// went over HTTP/3 ("h3", "h3-stun", "h3-dns"), or what went first ("stun",
-	// "dns"; "uneven", scrambled TCP's second form).
+	// went over HTTP/3 ("h3", "h3-stun", "h3-dns", "h3-own"), or what went first ("stun",
+	// "dns"; "own", what was written for the network; "uneven", scrambled TCP's second
+	// form).
 	Way  string `json:"way"`
 	Form string `json:"form,omitempty"`
 	// Port is the port it was reached on.
@@ -298,8 +303,11 @@ type Try struct {
 	// Names are those shown in the place of the server's own on the connections
 	// this one took, by a way behind a decoy, in the order they were tried, and
 	// how each fared: the last is that of the connection it is about, where one
-	// was made. Clients from 0.84 on.
+	// was made. Clients from 0.84 on. Of a way that begins with what was written for the
+	// network ("own", "h3-own") they are what that is called, and Texts tells which list
+	// of them the client had (firsts.Digest): nothing says what is in them.
 	Names []NameTry `json:"names,omitempty"`
+	Texts string    `json:"texts,omitempty"`
 	// Why is why it did not, in a word: "timeout", "refused", "reset",
 	// "tls", "dns", "no_traffic", "account", "ech_rejected", "given_up"
 	// (the user called connecting off, having waited) or "other".
@@ -354,7 +362,17 @@ const (
 	// NameSilent: no answer came. That may be the network, or that the server's
 	// own first message did not get there.
 	NameSilent = "silent"
+	// NameAnswered, of what was written for the network: the connection behind it was
+	// answered, and it is not known that it carried so much, nor that it was stopped.
+	NameAnswered = "answered"
 )
+
+// ofOwn reports whether t is a try of a way that begins with what was written for the
+// network.
+func (t *Try) ofOwn() bool { return t.Form == config.FormOwn || t.Form == config.FormH3Own }
+
+// textsDigest is Try.Texts.
+var textsDigest = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
 // What became of a way that connected (Try.Fate).
 const (
@@ -440,12 +458,21 @@ func readReport(r io.Reader) (Report, error) {
 		if l := t.Limit; l != nil {
 			*l = Limit{max(l.Packets, 0), max(l.KB, 0), max(l.MS, 0), max(l.Renewed, 0), max(l.Stopped, 0)}
 		}
-		t.Names = slices.DeleteFunc(t.Names, func(n NameTry) bool { return hellos.CheckName(n.Name) != nil })
+		own := t.ofOwn()
+		if !own || !textsDigest.MatchString(t.Texts) {
+			t.Texts = ""
+		}
+		t.Names = slices.DeleteFunc(t.Names, func(n NameTry) bool {
+			if own {
+				return !firsts.CheckName(n.Name)
+			}
+			return hellos.CheckName(n.Name) != nil
+		})
 		if len(t.Names) > MostNames {
 			t.Names = t.Names[len(t.Names)-MostNames:]
 		}
 		for k := range t.Names {
-			if f := t.Names[k].Fate; f != NameThrough && f != NameStopped && f != NameSilent {
+			if f := t.Names[k].Fate; f != NameThrough && f != NameStopped && f != NameSilent && !(own && f == NameAnswered) {
 				t.Names[k].Fate = ""
 			}
 		}
@@ -475,6 +502,10 @@ type Hints struct {
 	// network lets a connection carry, but for those whose user set it (servers of core 0.91
 	// on).
 	Learn string `json:"learn,omitempty"`
+	// Firsts is what the owner wrote to go ahead of the ways over UDP that begin so, by
+	// network (servers of core 0.98 on). It is told here and not with the ways, for it is
+	// longer than they are, and a link has to be short.
+	Firsts *firsts.Given `json:"firsts,omitempty"`
 }
 
 // Place is a network a client is on: its country and, where known, its
@@ -531,6 +562,10 @@ func AskHints(stream io.ReadWriter) (Hints, error) {
 
 func writeHints(w io.Writer, h Hints) error {
 	b, err := json.Marshal(h)
+	for err == nil && len(b) > maxHints && len(h.Networks) > 0 {
+		h.Networks = withoutLeast(h.Networks)
+		b, err = json.Marshal(h)
+	}
 	if err != nil {
 		return err
 	}
@@ -539,6 +574,25 @@ func writeHints(w io.Writer, h Hints) error {
 	}
 	_, err = w.Write(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
 	return err
+}
+
+// withoutLeast is networks without the quarter of them, one at the least, that the fewest
+// tries came from: where all is more than a client is told, the rest of it is told.
+func withoutLeast(networks map[string][]WayDid) map[string][]WayDid {
+	tries := func(k string) (n int) {
+		for _, d := range networks[k] {
+			n += d.OK + d.Failed
+		}
+		return n
+	}
+	keys := slices.SortedFunc(maps.Keys(networks), func(a, b string) int {
+		return cmp.Or(cmp.Compare(tries(b), tries(a)), cmp.Compare(a, b))
+	})
+	out := map[string][]WayDid{}
+	for _, k := range keys[:min(len(keys)*3/4, len(keys)-1)] {
+		out[k] = networks[k]
+	}
+	return out
 }
 
 // maxTag bounds the tag of a client's ways, and maxLink a link.

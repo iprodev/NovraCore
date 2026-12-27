@@ -323,22 +323,26 @@ func scrambledChain(exit string, in Inbound, public, user []byte) (config.Chain,
 	return directChain(exit, map[string]any{"type": session.ScrambledName, "server": addr.String(), "secret": in.Secret}, public, user)
 }
 
-// scrambledLater puts the chains over scrambled TCP behind the others that
-// are not over DNS: an experiment, it is not what is tried first where
-// nothing is known.
-func scrambledLater(chains []config.Chain) []config.Chain {
-	var out, scrambled []config.Chain
+// scrambled reports whether c goes over scrambled TCP: an experiment, it is not what is
+// tried first where nothing is known (later).
+func scrambled(c config.Chain) bool {
+	return c.Session != nil && c.Session.Type == session.ScrambledName
+}
+
+// later puts the chains that these are behind the others that are not over DNS.
+func later(chains []config.Chain, these func(config.Chain) bool) []config.Chain {
+	var out, behind []config.Chain
 	at := 0 // after the last that is not over DNS
 	for _, c := range chains {
-		if c.Session != nil && c.Session.Type == session.ScrambledName {
-			scrambled = append(scrambled, c)
+		if these(c) {
+			behind = append(behind, c)
 			continue
 		}
 		if out = append(out, c); !c.OverDNS() {
 			at = len(out)
 		}
 	}
-	return slices.Insert(out, at, scrambled...)
+	return slices.Insert(out, at, behind...)
 }
 
 // webrtcChain is the chain of a WebRTC way in, its DTLS certificate's
@@ -393,7 +397,7 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 		// What goes first: before QUIC, nothing for whole; of a scrambled
 		// way, the first packet, random as the rest for whole.
 		delete(so, "first")
-		if form == config.FormSTUN || form == config.FormDNS || form == config.FormUneven {
+		if form == config.FormSTUN || form == config.FormDNS || form == config.FormUneven || form == config.FormOwn {
 			so["first"] = form
 		}
 		st, err := stage(so)
@@ -410,7 +414,7 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 		so["fragment"] = true
 	case config.FormSNI:
 		so["fragment"] = tinyPieces
-	case config.FormH3, config.FormH3STUN, config.FormH3DNS:
+	case config.FormH3, config.FormH3STUN, config.FormH3DNS, config.FormH3Own:
 		// QUIC's ClientHello goes whole, in QUIC's own packets.
 		so["http3"] = true
 		switch form {
@@ -418,6 +422,8 @@ func withForm(c config.Chain, form string, ech map[string]string) (config.Chain,
 			so["first"] = config.FormSTUN
 		case config.FormH3DNS:
 			so["first"] = config.FormDNS
+		case config.FormH3Own:
+			so["first"] = config.FormOwn
 		}
 		delete(so, "fragment")
 	case config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
@@ -602,7 +608,10 @@ func UserProfile(f *File, public []byte, pins map[int][]byte, ech map[string][]b
 			chains = append(chains, cs...)
 		}
 	}
-	chains = scrambledLater(chains)
+	chains = later(chains, scrambled)
+	// What was written for a network may have been for another month, and a form that is
+	// not answered holds up those behind it: after all but DNS, until it is known to do.
+	chains = later(chains, config.Chain.BeginsWithOwn)
 	if err := withGiven(chains, f.CDN); err != nil {
 		return config.Profile{}, err
 	}
@@ -629,6 +638,13 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 		// Encrypted alone was asked for, and the CDN does not take the
 		// name so: it does not go in the clear instead.
 		return nil, nil
+	}
+	if in.Type == InboundQUIC {
+		// And in the one that begins with what is written for the network a client is on.
+		if len(forms) == 0 {
+			forms = []string{config.FormWhole}
+		}
+		forms = append(slices.Clone(forms), config.FormOwn)
 	}
 	switch in.Type {
 	case InboundTLS:
@@ -682,6 +698,9 @@ func wayChains(f *File, i int, in Inbound, exit string, pin, public, userKey []b
 			if len(in.Forms) == 1 {
 				over3 = over3[:1] // encrypted, or not at all
 			}
+		}
+		if over3[0] != config.FormH3ECH || len(over3) > 1 {
+			over3 = append(over3, config.FormH3Own) // as for QUIC
 		}
 		for _, form := range over3 {
 			fc, err := withForm(c, form, echFor)

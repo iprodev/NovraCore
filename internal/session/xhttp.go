@@ -4,6 +4,7 @@ package session
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -123,7 +124,7 @@ type xhttpOptions struct {
 	HTTP3 bool `json:"http3"`
 	// First is what is sent before QUIC's first packet, with HTTP3, as for
 	// quic: udpway.FirstSTUN, as a call begins, udpway.FirstDNS, a DNS query,
-	// or nothing if empty.
+	// udpway.FirstOwn, what was written for the network, or nothing if empty.
 	First string `json:"first,omitempty"`
 	// Hello, if given, says how the ClientHello goes, as for cdn, or, with Waits,
 	// for tls: not with HTTP3, nor Plain.
@@ -154,6 +155,7 @@ type XHTTP struct {
 	direct bool
 	names  *names.Resolver
 	limits func() *udpway.Limits // transport.Env.H3Limits
+	firsts func() transport.Firsts
 }
 
 func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
@@ -204,7 +206,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		return nil, bad("servers and ech are for a way through a CDN (host)")
 	}
 	if opts.First != "" && (!opts.HTTP3 || !udpway.ValidFirst(opts.First)) {
-		return nil, bad("first: %q is not %s or %s, before HTTP/3 (http3)", opts.First, udpway.FirstSTUN, udpway.FirstDNS)
+		return nil, bad("first: %q is not %s, %s or %s, before HTTP/3 (http3)", opts.First, udpway.FirstSTUN, udpway.FirstDNS, udpway.FirstOwn)
 	}
 	fingerprint, err := carrier.ParseFingerprint(opts.Fingerprint)
 	if err != nil {
@@ -255,7 +257,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		helloTLS: helloTLS{way: XHTTPName, below: dialer, tls: tlsOpts, fragment: fragment, hello: form, ways: cdnWaysOf(env), straight: opts.Host == ""},
 		places:   cdnPlaces{server: server, only: true},
 		path:     strings.TrimSuffix(opts.Path, "/"), mode: opts.Mode, keys: ks, http3: opts.HTTP3, first: opts.First,
-		direct: below.Name() == carrier.DirectName, names: env.Names, limits: env.H3Limits,
+		direct: below.Name() == carrier.DirectName, names: env.Names, limits: env.H3Limits, firsts: env.Firsts,
 	}
 	switch {
 	case opts.Plain:
@@ -381,25 +383,28 @@ type h3Connection struct {
 	under []io.Closer
 	// ports is what goes on over another port of the device's; nil where it cannot.
 	ports ports
+	// first is the name of what went ahead, where that was written for the network.
+	first string
 }
 
 // connectH3 makes one QUIC connection to the server or the CDN at at. Where
 // the server refuses the ECH configuration it was asked with and gives
-// another, it is asked once more, with that.
-func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls.Config, qcfg *quic.Config) (h3Connection, error) {
+// another, it is asked once more, with that. b is what goes first, where that was
+// written for the network.
+func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls.Config, qcfg *quic.Config, b beginning) (h3Connection, error) {
 	for tried := false; ; tried = true {
 		if ech := s.tls.ECHFor(s.host); ech != nil {
 			tlsCfg = tlsCfg.Clone()
 			tlsCfg.EncryptedClientHelloConfigList = ech
 		}
-		pc, peer, err := s.socketH3(ctx, at)
+		pc, peer, err := s.socketH3(ctx, at, b)
 		if err != nil {
 			return h3Connection{}, err
 		}
-		tr := &quic.Transport{Conn: wire.Datagrams(ctx, pc)}
+		tr := &quic.Transport{Conn: answers(wire.Datagrams(ctx, pc), b)}
 		conn, err := tr.DialEarly(ctx, peer, tlsCfg, qcfg)
 		if err == nil {
-			c := h3Connection{conn: conn, under: []io.Closer{tr, pc}}
+			c := h3Connection{conn: conn, under: []io.Closer{tr, pc}, first: b.name}
 			if h, ok := pc.(*udpway.Hopper); ok {
 				c.ports = quicPorts{h, conn}
 			}
@@ -420,9 +425,10 @@ func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls
 // socketH3 opens what QUIC's packets to at go through: straight over the network a
 // port of the device's, that is left for another before the network stops it, once it
 // was learned that it does (udpway.Limits); through another stage, one socket.
-func (s *XHTTP) socketH3(ctx context.Context, at transport.Address) (net.PacketConn, net.Addr, error) {
+func (s *XHTTP) socketH3(ctx context.Context, at transport.Address, b beginning) (net.PacketConn, net.Addr, error) {
 	if s.direct {
-		c := udpway.HopperConfig{First: s.first, Meter: wire.Of(ctx), Least: h3PortLeast}
+		c := udpway.HopperConfig{Meter: wire.Of(ctx), Least: h3PortLeast}
+		goesFirst(&c, s.first, b)
 		if s.limits != nil {
 			c.Limits = s.limits()
 		}
@@ -438,22 +444,29 @@ func (s *XHTTP) socketH3(ctx context.Context, at transport.Address) (net.PacketC
 	}
 	// QUIC needs an address for its peer; the socket has only the one.
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(at.Port())}
-	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
+	return greeting(peerFixed{pc, peer}, s.first, b), peer, nil
 }
 
 // roundTripperH3 is one QUIC connection over UDP to the server, or the CDN,
 // for the leg's requests. on is what it goes on over another port with, once it is
-// made.
-func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() ports, closeRT func()) {
+// made, and the name of what went ahead of it, where that was written for the network.
+func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() (ports, string), closeRT func()) {
 	var mu sync.Mutex
 	var opened []io.Closer
 	var last ports
+	var first string
 	t := &http3.Transport{
 		TLSClientConfig: s.h3,
 		QUICConfig:      quicConfig(false),
 		Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
 			c, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (h3Connection, error) {
-				return s.connectH3(ctx, at, tlsCfg, qcfg)
+				connect := func(ctx context.Context, b beginning) (h3Connection, error) {
+					return s.connectH3(ctx, at, tlsCfg, qcfg, b)
+				}
+				if s.first == udpway.FirstOwn {
+					return behindEach(ctx, s.firsts, connect)
+				}
+				return connect(ctx, beginning{})
 			}, func(c h3Connection) {
 				c.conn.CloseWithError(0, "")
 				for _, u := range c.under {
@@ -464,13 +477,13 @@ func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() ports, closeRT
 				return nil, err
 			}
 			mu.Lock()
-			opened, last = append(opened, c.under...), c.ports
+			opened, last, first = append(opened, c.under...), c.ports, c.first
 			mu.Unlock()
 			phase.Mark(ctx, phase.Handshake)
 			return c.conn, nil
 		},
 	}
-	on = func() ports { mu.Lock(); defer mu.Unlock(); return last }
+	on = func() (ports, string) { mu.Lock(); defer mu.Unlock(); return last, first }
 	return t, on, func() {
 		t.Close()
 		mu.Lock()
@@ -487,8 +500,9 @@ type xhttpRequests struct {
 	h2    bool     // over HTTP/2 or HTTP/3, many at once on one connection
 	under net.Conn // the connection of HTTP/2
 	close func()
-	// ports, if set, is what goes on over another port of the device's.
-	ports func() ports
+	// ports, if set, is what goes on over another port of the device's, and the name of
+	// what went ahead, where that was written for the network.
+	ports func() (on ports, first string)
 	// settled is called once the leg is up: the connection it began on is
 	// waited for from then on as any is.
 	settled func()
@@ -605,9 +619,11 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 		l.news = c.news
 	}
 	if rt.ports != nil {
-		if p := rt.ports(); p != nil {
-			l.ports = p
+		on, first := rt.ports()
+		if on != nil {
+			l.ports = on
 		}
+		l.shown = cmp.Or(l.shown, first)
 	}
 	return l.agreedOn(agreed), shown, nil
 }
