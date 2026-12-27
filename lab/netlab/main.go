@@ -152,7 +152,7 @@ func main() {
 	flag.StringVar(&spare, "spare", "", "the server's own ways over TCP, by their kinds, with commas, that the filter leaves alone: ssh, reality, scrambled or tls")
 	flag.DurationVar(&o.spareAt, "spare-at", 0, "from when, after the user is there, with -spare; from the beginning, if not given")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
-	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected; with -idle, what each end takes, and how often it wakes")
+	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time each end took once connected; with -idle, what each end takes, and how often it wakes")
 	flag.IntVar(&o.subs, "subs", 0, "in place of connecting, a subscription's page behind the CDN is fetched so often, each time by a client that knows nothing yet")
 	flag.StringVar(&o.dns, "dns", "true", "with -subs, what the network answers for the page's name: true, false or none")
 	flag.StringVar(&o.cdnRanges, "cdn-ranges", "", "with -subs, the CDN's addresses, prefixes with commas")
@@ -444,7 +444,7 @@ func run(o *options) error {
 			slept = u.afterSleep(before, woke)
 		})
 	}
-	before := cpuOf(c.Process.Pid)
+	before, serverBefore := cpuOf(c.Process.Pid), cpuOf(o.ran.Process.Pid)
 	if o.cpu && o.idle {
 		// Once what comes with connecting is over, and before the last ten
 		// seconds' messages.
@@ -467,7 +467,7 @@ func run(o *options) error {
 	}
 	u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
 	if o.cpu {
-		fmt.Printf("%-34s processor: the client %.2f s in %.1f s\n", o.name, cpuOf(c.Process.Pid)-before, time.Since(since).Seconds())
+		fmt.Printf("%-34s processor: the client %.2f s, the server %.2f s in %.1f s\n", o.name, cpuOf(c.Process.Pid)-before, cpuOf(o.ran.Process.Pid)-serverBefore, time.Since(since).Seconds())
 	}
 	b, _ := os.ReadFile(log)
 	stopClient()

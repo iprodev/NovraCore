@@ -117,6 +117,11 @@ func (s *space) start(log string, env []string, name string, args ...string) (*e
 	c := exec.Command(name, args...)
 	c.Stdout, c.Stderr = f, f
 	c.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
+	for _, v := range os.Environ() { // what a build that is tried goes by
+		if strings.HasPrefix(v, "NOVRA_") || strings.HasPrefix(v, "QUIC_") {
+			c.Env = append(c.Env, v)
+		}
+	}
 	// It ends with this program: with the thread that started it, that is,
 	// which is therefore kept.
 	c.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}

@@ -78,3 +78,9 @@ with what is written. `begins.sh` runs what core v0.98.0 was measured by; `begin
 
 On a machine whose `net.ipv4.tcp_allowed_congestion_control` has no `cubic` netlab says that
 the operation is not permitted: write `reno bbr cubic` there first.
+
+`-cpu` says how much of the processor's time each end took, and what begins with `NOVRA_` or
+`QUIC_` in the environment reaches the programs: what a build that is only tried goes by.
+`bbr.py TIMES` in a folder with such builds (`bin/netlab`, `bin/client-now`, `client-bbr`,
+`server-now`, `server-bbr`; branch `quic-bbr`) measures the way over QUIC as it is, by BBR, and
+scrambled TCP beside them on twelve lines; `bbrtable.py` gives the medians.
