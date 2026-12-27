@@ -648,6 +648,8 @@ type Server struct {
 	// Route, if set, decides where each destination is reached from:
 	// the server's own network, a proxy, or nowhere.
 	Route Router
+	// Guard, if set, refuses some of what goes through, by what it is.
+	Guard Guard
 	// Idle, if set, ends a connection that nothing went over, either way,
 	// for that long (transport.JoinIdle).
 	Idle time.Duration
@@ -671,6 +673,7 @@ type Router interface {
 	// Sniffs reports whether a connection is decided by what its
 	// application sends first — the name it wants, what it speaks — for
 	// a destination known by its address (byName false) or by its name.
+	// A flow of datagrams, which says no name, is as one known by its name.
 	Sniffs(byName bool) bool
 	// Decide says how dst, over network ("tcp" or "udp"), is reached: by
 	// the server itself (a nil Outbound) or through an Outbound; an
@@ -683,6 +686,20 @@ type Router interface {
 type Outbound interface {
 	DialStream(ctx context.Context, dst transport.Address) (net.Conn, error)
 	DialPacket(ctx context.Context, dst transport.Address) (net.Conn, error)
+}
+
+// A Guard looks at what goes through a relay, and refuses some of it. A
+// destination is reached as without it, and nothing waits for it: what an
+// application sends first is looked at as it goes by.
+type Guard interface {
+	// Reach returns an error for a destination, over network ("tcp" or
+	// "udp"), that is refused before anything is sent to it.
+	Reach(ctx context.Context, network string, dst transport.Address) error
+	// First returns what is shown the bytes an application sends first to
+	// dst, a piece at a time (over UDP, a datagram), each before it goes
+	// on: more reports that the next is wanted too, and an error has the
+	// connection broken off, that piece not sent.
+	First(ctx context.Context, network string, dst transport.Address) func(p []byte) (more bool, err error)
 }
 
 // sniffWait is how long an application has to say whom it wants, where
@@ -779,8 +796,25 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		}
 		return
 	}
+	network := "tcp"
 	if command == CmdPacket {
-		conn, err := s.routePacket(ctx, dst)
+		network = "udp"
+	}
+	var look func(p []byte) (more bool, err error)
+	if s.Guard != nil {
+		if err := s.Guard.Reach(ctx, network, dst); err != nil {
+			WriteReply(stream, transport.DialNotAllowed)
+			log.Debug("relay failed", "dst", dst, "err", err)
+			return
+		}
+		look = s.Guard.First(ctx, network, dst)
+	}
+	if command == CmdPacket {
+		if s.Route != nil && s.Route.Sniffs(true) && s.permits(dst) {
+			s.sniffedPackets(ctx, stream, dst, look, log)
+			return
+		}
+		conn, err := s.routePacket(ctx, dst, "")
 		if werr := WriteReply(stream, transport.CodeOf(err)); werr != nil || conn == nil {
 			if conn != nil {
 				conn.Close()
@@ -788,11 +822,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 			logFailed(log, dst, err, werr)
 			return
 		}
-		relayPackets(ctx, stream, conn)
+		relayPackets(ctx, stream, conn, look)
 		return
 	}
-	if ip, isIP := dst.IP(); s.Route != nil && s.Route.Sniffs(!isIP) && s.Policy.AllowsPort(dst.Port()) && (!isIP || s.Policy.AllowsIP(ip)) {
-		s.sniffed(ctx, stream, command, dst, log)
+	if _, isIP := dst.IP(); s.Route != nil && s.Route.Sniffs(!isIP) && s.permits(dst) {
+		s.sniffed(ctx, stream, command, dst, look, log)
 		return
 	}
 	conn, err := s.routeStream(ctx, dst, "", "")
@@ -804,10 +838,17 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	if command == CmdFramed {
-		transport.JoinIdle(ctx, NewFramedConn(stream), conn, s.Idle)
+		transport.JoinLooking(ctx, NewFramedConn(stream), conn, s.Idle, look)
 		return
 	}
-	transport.JoinIdle(ctx, stream, conn, s.Idle)
+	transport.JoinLooking(ctx, stream, conn, s.Idle, look)
+}
+
+// permits reports whether the policy permits dst, as far as is known before a
+// name is looked up.
+func (s *Server) permits(dst transport.Address) bool {
+	ip, isIP := dst.IP()
+	return s.Policy.AllowsPort(dst.Port()) && (!isIP || s.Policy.AllowsIP(ip))
 }
 
 // logFailed says why a destination was not reached (err), or, where it
@@ -824,7 +865,7 @@ func logFailed(log *slog.Logger, dst transport.Address, err, told error) {
 // application sends first: it is told the destination is reached, what it
 // sends is read, and only then is the destination reached, or the
 // connection broken off.
-func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst transport.Address, log *slog.Logger) {
+func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst transport.Address, look func(p []byte) (more bool, err error), log *slog.Logger) {
 	if err := WriteReply(stream, transport.DialOK); err != nil {
 		return
 	}
@@ -833,7 +874,17 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 		app = NewFramedConn(stream)
 	}
 	first, name := router.ReadFirst(app, sniffWait)
-	conn, err := s.routeStream(ctx, dst, name, router.Protocol(first))
+	var conn net.Conn
+	var err error
+	if look != nil && len(first) > 0 {
+		var more bool
+		if more, err = look(first); !more {
+			look = nil
+		}
+	}
+	if err == nil {
+		conn, err = s.routeStream(ctx, dst, name, router.Protocol(first))
+	}
 	if err != nil {
 		log.Debug("relay failed", "dst", dst, "name", name, "err", err)
 		if f, ok := app.(*FramedConn); ok {
@@ -850,7 +901,42 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 			return
 		}
 	}
-	transport.JoinIdle(ctx, app, conn, s.Idle)
+	transport.JoinLooking(ctx, app, conn, s.Idle, look)
+}
+
+// sniffedPackets serves a flow of datagrams whose destination is decided by what
+// its application speaks: it is told the destination is reached, its first
+// datagram is read, and only then is the destination reached, or the flow ended.
+func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transport.Address, look func(p []byte) (more bool, err error), log *slog.Logger) {
+	defer stream.Close()
+	if err := WriteReply(stream, transport.DialOK); err != nil {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() { stream.Close() })
+	defer stop()
+	buf := make([]byte, MaxDatagram)
+	stream.SetReadDeadline(time.Now().Add(packetIdleTimeout))
+	n, err := readDatagram(stream, buf)
+	stream.SetReadDeadline(time.Time{})
+	if err != nil {
+		return
+	}
+	var conn net.Conn
+	if look != nil {
+		var more bool
+		if more, err = look(buf[:n]); !more {
+			look = nil
+		}
+	}
+	if err == nil {
+		conn, err = s.routePacket(ctx, dst, router.DatagramProtocol(buf[:n]))
+	}
+	if err != nil {
+		log.Debug("relay failed", "dst", dst, "err", err)
+		return
+	}
+	conn.Write(buf[:n]) // an unreachable destination is no reason to stop
+	relayPackets(ctx, stream, conn, look)
 }
 
 // routeStream reaches dst for a connection, where the router says.
@@ -874,15 +960,16 @@ func (s *Server) routeStream(ctx context.Context, dst transport.Address, name, p
 	return out.DialStream(ctx, dst)
 }
 
-// routePacket opens a flow of datagrams to dst, where the router says.
-func (s *Server) routePacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
+// routePacket opens a flow of datagrams to dst, where the router says; protocol is
+// what its application speaks, where that was read.
+func (s *Server) routePacket(ctx context.Context, dst transport.Address, protocol string) (net.Conn, error) {
 	if s.Route == nil {
 		return s.dialPacket(ctx, dst)
 	}
 	if !s.Policy.AllowsPort(dst.Port()) {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed}
 	}
-	out, err := s.Route.Decide(ctx, "udp", dst, "", "")
+	out, err := s.Route.Decide(ctx, "udp", dst, "", protocol)
 	if err != nil {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: err}
 	}

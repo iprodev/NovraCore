@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -24,7 +25,9 @@ import (
 	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
+	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/torrents"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -106,6 +109,10 @@ type Server struct {
 	ech *echBook
 	// machine is the machine's own public address, for links that say it.
 	machine machineAddress
+	// torrents refuses BitTorrent, where the routing does not allow it; trackers
+	// are the names of its public trackers.
+	torrents *torrents.Guard
+	trackers atomic.Pointer[router.Names]
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
@@ -146,6 +153,7 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("state: %w", err)
 	}
 	s.certs = map[string]*certificate{}
+	s.torrents = torrents.New(s.whoFor, s.isTracker, s.log.With("component", "relay"))
 	s.file, s.started = f, f
 	s.isps.first = ispsFirst
 	if err := s.reports.load(s.reportsPath()); err != nil {
@@ -172,14 +180,18 @@ func (s *Server) PublicKey() []byte { return s.public }
 func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 	policy := Policy{Ports: f.Exit.AllowPorts, AllowPrivate: f.Exit.AllowPrivate}
 	var rt relay.Router
-	if f.Routing != nil {
+	if !f.Routing.plain() {
 		r, err := newRoutes(f.Routing, s.dir)
 		if err != nil {
 			return nil, err
 		}
 		rt = r
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor}, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
+	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor}
+	if f.Routing.blocksTorrents() {
+		hooks.guard = s.torrents
+	}
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, hooks, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
@@ -307,6 +319,7 @@ func (s *Server) Run(ctx context.Context) error {
 	hostdns.Install()
 	f := s.File()
 	s.since = s.now()
+	go s.readTrackers()
 	// One keeper of sessions for every way in: a client whose way is
 	// lost takes its session up again over any of them.
 	cfg := session.ServerConfig{PrivateKey: s.key, Gate: s.book.gate, Logger: s.log.With("component", "session"), Sessions: session.NewSessions(), MostStreams: func() int { return s.File().Limits.Streams }}

@@ -635,6 +635,25 @@ func (r *rule) fitsAddr(addr netip.Addr) bool {
 	return false
 }
 
+// Names is a set of names, as a list of sites holds them.
+type Names struct{ d domains }
+
+// NewNames makes a set of a list's entries.
+func NewNames(list []geo.Domain) (*Names, error) {
+	n := &Names{}
+	for _, e := range list {
+		if err := n.d.add(e); err != nil {
+			return nil, err
+		}
+	}
+	return n, nil
+}
+
+// Has reports whether name is in the set.
+func (n *Names) Has(name string) bool {
+	return n.d.has(strings.TrimSuffix(strings.ToLower(name), "."))
+}
+
 // domains is a set of names as Xray's rules hold them.
 type domains struct {
 	full    map[string]struct{}

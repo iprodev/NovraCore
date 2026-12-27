@@ -44,6 +44,19 @@ type Routing struct {
 	Lists map[string]string `json:"lists,omitempty"`
 	// Outbounds are the proxies rules may send destinations to.
 	Outbounds []Outbound `json:"outbounds,omitempty"`
+	// Torrents is "allow" for BitTorrent to go where the rules say, as all
+	// else does. It goes nowhere if that is "block" or not given, whatever the
+	// rules say, but where one of them is for it (protocol "bittorrent") and
+	// sends it somewhere: a machine's provider that is told of a user's
+	// torrents turns off the server.
+	Torrents string `json:"torrents,omitempty"`
+}
+
+// plain reports whether r has nothing that says where a destination goes: all
+// are reached directly.
+func (r *Routing) plain() bool {
+	return r == nil || len(r.Rules) == 0 && len(r.Outbounds) == 0 && len(r.Lists) == 0 &&
+		(r.Default == "" || r.Default == OutboundDirect) && r.DomainStrategy == ""
 }
 
 // RoutingRule is a rule of a routing: what it fits (domain, domain_suffix,
@@ -98,6 +111,9 @@ func (r *Routing) Validate() error {
 }
 
 func (r *Routing) check() error {
+	if r.Torrents != "" && r.Torrents != TorrentsBlock && r.Torrents != TorrentsAllow {
+		return fmt.Errorf("routing: torrents: want %s or %s", TorrentsBlock, TorrentsAllow)
+	}
 	if len(r.Outbounds) > maxOutbounds {
 		return fmt.Errorf("routing: outbounds: at most %d", maxOutbounds)
 	}

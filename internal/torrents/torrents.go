@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package torrents keeps BitTorrent from going through a server.
+//
+// What an application sends first says what it speaks: a peer's handshake, a
+// request to a tracker, a message of the DHT, the opening of a uTP connection
+// (router.Torrent, router.DatagramProtocol). It is looked at as it goes by. A
+// destination is reached as without this, nothing waits, and a connection that is
+// something else is not touched; one that is BitTorrent's is broken off before
+// any of it reached the far side.
+//
+// A torrent client that is broken off tries the same peer another way: over uTP,
+// over TCP, and with a handshake that is encrypted (MSE) and looks like nothing.
+// So an address and port that BitTorrent was spoken to is not reached at all for
+// the same device, over TCP or UDP, for a while: whatever is there is a peer. And
+// where a client learns of no peers it has nobody to try: trackers and the DHT
+// are what it asks, and the public trackers that are asked over HTTPS are known by
+// name.
+//
+// What gets through is a client that begins with the encrypted handshake, to a
+// peer it heard of from a tracker over HTTPS that is not known.
+package torrents
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/iprodev/novracore/internal/logsum"
+	"github.com/iprodev/novracore/internal/router"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+const (
+	// peersFor is how long an address that BitTorrent was spoken to is not reached.
+	peersFor = 30 * time.Minute
+	// most is how many such addresses are kept of one device, and mostDevices of how
+	// many devices.
+	most        = 4096
+	mostDevices = 1024
+	// datagrams is how many of a flow's first datagrams are looked at.
+	datagrams = 4
+	// said is how often a line of the log says that a user's torrents are refused.
+	said = 10 * time.Minute
+)
+
+// ErrRefused is why a connection of BitTorrent's was refused or broken off.
+var ErrRefused = errors.New("torrents are blocked on this server")
+
+// A Guard refuses BitTorrent.
+type Guard struct {
+	// Who names the user and the device a stream is of, "" for one that is not known.
+	who func(ctx context.Context) (user, device string)
+	// tracker reports whether a name is a public tracker's; nil for none known.
+	tracker func(name string) bool
+	log     *logsum.Folder
+	now     func() time.Time
+
+	mu    sync.Mutex
+	peers map[string]map[netip.AddrPort]time.Time // by device; until when
+}
+
+// New returns a Guard. who names the user and the device a stream is of; tracker
+// reports whether a name is a public tracker's.
+func New(who func(ctx context.Context) (user, device string), tracker func(name string) bool, log *slog.Logger) *Guard {
+	return &Guard{
+		who: who, tracker: tracker, now: time.Now, peers: map[string]map[netip.AddrPort]time.Time{},
+		log: logsum.New(log, slog.LevelInfo, "torrents were refused", said),
+	}
+}
+
+// Reach returns ErrRefused for a destination that is known to be BitTorrent's
+// before anything is sent to it: a public tracker's name, or an address the same
+// device spoke BitTorrent to a short while ago.
+func (g *Guard) Reach(ctx context.Context, network string, dst transport.Address) error {
+	at, isPeer := peerOf(dst)
+	if !isPeer {
+		if g.tracker != nil && g.tracker(dst.Host()) {
+			return g.refuse(ctx, "a tracker, by its name")
+		}
+		return nil
+	}
+	_, key := g.of(ctx)
+	g.mu.Lock()
+	until, known := g.peers[key][at]
+	if known && !g.now().Before(until) {
+		delete(g.peers[key], at)
+		known = false
+	}
+	if known {
+		g.peers[key][at] = g.now().Add(peersFor)
+	}
+	g.mu.Unlock()
+	if !known {
+		return nil
+	}
+	return g.refuse(ctx, "a peer, once more")
+}
+
+// First returns what is shown the bytes an application sends first to dst, as they
+// go by, and returns ErrRefused for those of BitTorrent. more reports that it wants
+// to be shown the next as well. Over UDP it is shown a datagram at a time.
+func (g *Guard) First(ctx context.Context, network string, dst transport.Address) func(p []byte) (more bool, err error) {
+	if network == "udp" {
+		seen := 0
+		return func(d []byte) (bool, error) {
+			seen++
+			switch router.DatagramProtocol(d) {
+			case "bittorrent":
+				g.remember(ctx, dst)
+				return false, g.refuse(ctx, "a peer, a tracker or the DHT, over UDP")
+			case "quic":
+				return false, nil
+			}
+			return seen < datagrams, nil
+		}
+	}
+	var kept []byte
+	return func(p []byte) (bool, error) {
+		first := p
+		if len(kept) > 0 {
+			kept = append(kept, p...)
+			first = kept
+		}
+		is, more := router.Torrent(first)
+		switch {
+		case is && first[0] == 'G':
+			return false, g.refuse(ctx, "a tracker, over HTTP")
+		case is:
+			g.remember(ctx, dst)
+			return false, g.refuse(ctx, "a peer, over TCP")
+		}
+		if g.tracker != nil && len(first) > 0 && first[0] == 22 {
+			name, cut := router.Name(first)
+			if name != "" && g.tracker(name) {
+				return false, g.refuse(ctx, "a tracker, over HTTPS")
+			}
+			more = cut
+		}
+		if more && len(kept) == 0 {
+			kept = append(kept, p...) // p is the caller's, and used again
+		}
+		return more, nil
+	}
+}
+
+// refuse says in the log that a torrent was refused, and returns ErrRefused.
+func (g *Guard) refuse(ctx context.Context, what string) error {
+	user, _ := g.of(ctx)
+	g.log.Add(user, "user", user, "what", what)
+	return ErrRefused
+}
+
+// remember keeps that dst was spoken BitTorrent to by the device ctx is of.
+func (g *Guard) remember(ctx context.Context, dst transport.Address) {
+	at, ok := peerOf(dst)
+	if !ok {
+		return
+	}
+	_, key := g.of(ctx)
+	now := g.now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.peers[key]
+	if m == nil {
+		if len(g.peers) >= mostDevices {
+			g.forget(now)
+		}
+		if len(g.peers) >= mostDevices {
+			return
+		}
+		m = map[netip.AddrPort]time.Time{}
+		g.peers[key] = m
+	}
+	if _, known := m[at]; !known && len(m) >= most {
+		for a, until := range m {
+			if !now.Before(until) {
+				delete(m, a)
+			}
+		}
+		if len(m) >= most {
+			for a := range m { // any of them makes room
+				delete(m, a)
+				break
+			}
+		}
+	}
+	m[at] = now.Add(peersFor)
+}
+
+// forget drops what is over. Called with g.mu held.
+func (g *Guard) forget(now time.Time) {
+	for key, m := range g.peers {
+		for a, until := range m {
+			if !now.Before(until) {
+				delete(m, a)
+			}
+		}
+		if len(m) == 0 {
+			delete(g.peers, key)
+		}
+	}
+}
+
+// of returns the user ctx is of, and what their device is kept under.
+func (g *Guard) of(ctx context.Context) (user, key string) {
+	if g.who == nil {
+		return "", ""
+	}
+	user, device := g.who(ctx)
+	return user, user + "\x00" + device
+}
+
+// peerOf is dst as an address and a port, false where it is a name.
+func peerOf(dst transport.Address) (netip.AddrPort, bool) {
+	ip, ok := dst.IP()
+	return netip.AddrPortFrom(ip.Unmap(), dst.Port()), ok
+}
