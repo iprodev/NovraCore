@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,7 +62,10 @@ func (d *countingStreams) DialStream(ctx context.Context, dst transport.Address)
 	return (&net.Dialer{}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", dst.Port()))
 }
 
-type countingPackets struct{ asked atomic.Int64 }
+type countingPackets struct {
+	asked atomic.Int64
+	ports sync.Map // of its own sockets
+}
 
 func (d *countingPackets) DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error) {
 	d.asked.Add(1)
@@ -69,7 +73,14 @@ func (d *countingPackets) DialPacket(ctx context.Context, dst transport.Address)
 	if err != nil {
 		return nil, err
 	}
+	d.ports.Store(conn.LocalAddr().(*net.UDPAddr).Port, true)
 	return connectedUDP{conn}, nil
+}
+
+// has reports whether port is of a socket of its own.
+func (d *countingPackets) has(port int) bool {
+	_, ok := d.ports.Load(port)
+	return ok
 }
 
 type connectedUDP struct{ *net.UDPConn }

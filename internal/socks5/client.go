@@ -24,6 +24,9 @@ type Client struct {
 	Password string
 	// Dial makes the connection to the proxy; a plain TCP dialer if nil.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Keep, if set, is told of each UDP socket opened towards the proxy's relay
+	// before anything is sent over it; an error has it not used.
+	Keep func(*net.UDPConn) error
 }
 
 func (c *Client) dial(ctx context.Context) (net.Conn, error) {
@@ -179,6 +182,11 @@ func (c *Client) DialPacket(ctx context.Context, dst transport.Address) (net.Con
 		}
 	}
 	udp, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(relay.Unmap(), bound.Port())))
+	if err == nil && c.Keep != nil {
+		if err = c.Keep(udp); err != nil {
+			udp.Close()
+		}
+	}
 	if err != nil {
 		control.Close()
 		return nil, err

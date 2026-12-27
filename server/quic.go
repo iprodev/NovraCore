@@ -28,8 +28,8 @@ type quicInbound struct {
 }
 
 // listenQUIC opens a QUIC inbound's sockets: its port, and the ports it
-// hops over.
-func listenQUIC(ctx context.Context, in Inbound) (*udpway.Sockets, error) {
+// hops over. keep is told of each (udpfrag.Sockets).
+func listenQUIC(ctx context.Context, in Inbound, keep func(*net.UDPConn) error) (*udpway.Sockets, error) {
 	host, portText, err := net.SplitHostPort(in.listen())
 	if err != nil {
 		return nil, err
@@ -48,6 +48,14 @@ func listenQUIC(ctx context.Context, in Inbound) (*udpway.Sockets, error) {
 	conns, err := udpway.Listen(ctx, host, ports)
 	if err != nil {
 		return nil, err
+	}
+	for _, c := range conns {
+		if err := keep(c); err != nil {
+			for _, c := range conns {
+				c.Close()
+			}
+			return nil, err
+		}
 	}
 	return udpway.NewSockets(conns), nil
 }

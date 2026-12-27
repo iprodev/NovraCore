@@ -650,6 +650,10 @@ type Server struct {
 	Route Router
 	// Guard, if set, refuses some of what goes through, by what it is.
 	Guard Guard
+	// Keep, if set, is told of each UDP socket opened towards a destination
+	// before anything is sent over it (udpfrag.Sockets); an error has it not
+	// used.
+	Keep func(*net.UDPConn) error
 	// Idle, if set, ends a connection that nothing went over, either way,
 	// for that long (transport.JoinIdle).
 	Idle time.Duration
@@ -996,6 +1000,12 @@ func (s *Server) dialPacket(ctx context.Context, dst transport.Address) (net.Con
 	conn, err := d.DialContext(ctx, "udp", netip.AddrPortFrom(candidates[0], dst.Port()).String())
 	if err != nil {
 		return nil, err
+	}
+	if c, ok := conn.(*net.UDPConn); ok && s.Keep != nil {
+		if err := s.Keep(c); err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	return conn, nil
 }

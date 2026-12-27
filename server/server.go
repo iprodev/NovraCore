@@ -137,6 +137,7 @@ type exitHooks struct {
 	hints   func(context.Context) relay.Hints
 	ways    func(context.Context, []byte) (string, error)
 	guard   relay.Guard // nil for none
+	keep    func(*net.UDPConn) error
 }
 
 // exitHandler returns what is done with each stream.
@@ -145,7 +146,7 @@ func exitHandler(mode, upstream string, policy Policy, route relay.Router, hooks
 		p := &relay.Pipe{Upstream: upstream, Logger: log.With("component", "pipe")}
 		return p.Handle
 	}
-	r := &relay.Server{Policy: policy, Route: route, Account: hooks.account, Report: hooks.report, Hints: hooks.hints, Ways: hooks.ways, Guard: hooks.guard, Idle: idle, Logger: log.With("component", "relay")}
+	r := &relay.Server{Policy: policy, Route: route, Account: hooks.account, Report: hooks.report, Hints: hooks.hints, Ways: hooks.ways, Guard: hooks.guard, Keep: hooks.keep, Idle: idle, Logger: log.With("component", "relay")}
 	if !plainNames {
 		r.NamesOverHTTPS = relay.PublicNamesOverHTTPS
 	}

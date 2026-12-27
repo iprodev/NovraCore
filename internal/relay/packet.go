@@ -141,6 +141,9 @@ func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn, look func
 			if errors.Is(err, syscall.ECONNREFUSED) {
 				continue // nothing listening there right now; that may change
 			}
+			if errors.Is(err, syscall.EMSGSIZE) {
+				continue // a router on the way had no room for one that went out
+			}
 			break
 		}
 		if err := writeDatagram(stream, buf[:n]); err != nil {

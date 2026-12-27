@@ -214,7 +214,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 	switch in.Type {
 	case InboundDNS:
 		zone, _ := dnswire.ParseZone(in.Zone)
-		conn, err := net.ListenPacket("udp", in.listen())
+		conn, err := s.listenUDP(ctx, in.listen())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -273,7 +273,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		closers := []io.Closer{ln}
 		if in.servesH3() && x.tls != nil {
 			// HTTP/3 on the same port, over UDP.
-			pc, err := net.ListenPacket("udp", in.listen())
+			pc, err := s.listenUDP(ctx, in.listen())
 			if err != nil {
 				ln.Close()
 				return nil, nil, fmt.Errorf("HTTP/3: %w", err)
@@ -311,7 +311,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		if err != nil {
 			return nil, nil, fmt.Errorf("the WebRTC certificate: %w", err)
 		}
-		pc, err := net.ListenPacket("udp", in.listen())
+		pc, err := s.listenUDP(ctx, in.listen())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -320,7 +320,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		s.log.Info("serving WebRTC", "listen", pc.LocalAddr().String(), "fingerprint", rtc.Fingerprint(rc.Certificate[0]))
 		return func() error { return w.serve(ctx, pc) }, []io.Closer{pc}, nil
 	case InboundTURN:
-		pc, err := net.ListenPacket("udp", in.listen())
+		pc, err := s.listenUDP(ctx, in.listen())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -329,7 +329,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 			pc.Close()
 			return nil, nil, err
 		}
-		t, err := newTURNInbound(in, s.File(), pc, ln, &s.relayed, s.log.With("component", "turn"))
+		t, err := newTURNInbound(in, s.File(), pc, ln, &s.relayed, s.udp.Keep, s.log.With("component", "turn"))
 		if err != nil {
 			pc.Close()
 			ln.Close()
@@ -341,7 +341,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 			return nil
 		}, []io.Closer{t.server}, nil
 	case InboundQUIC:
-		socks, err := listenQUIC(ctx, in)
+		socks, err := listenQUIC(ctx, in, s.udp.Keep)
 		if err != nil {
 			return nil, nil, err
 		}

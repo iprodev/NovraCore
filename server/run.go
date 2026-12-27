@@ -29,6 +29,7 @@ import (
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/torrents"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/udpfrag"
 )
 
 // saveEvery is how often what users have used is written to the state
@@ -113,6 +114,9 @@ type Server struct {
 	// are the names of its public trackers.
 	torrents *torrents.Guard
 	trackers atomic.Pointer[router.Names]
+	// udp are the UDP sockets that are open, and whether they send fragments
+	// (File.UDPFragmentation).
+	udp *udpfrag.Sockets
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
@@ -153,6 +157,10 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("state: %w", err)
 	}
 	s.certs = map[string]*certificate{}
+	s.udp = &udpfrag.Sockets{}
+	if err := s.udp.Never(f.UDPFragmentation == UDPFragmentsNever); err != nil {
+		return nil, fmt.Errorf("udp_fragmentation: %w", err)
+	}
 	s.torrents = torrents.New(s.whoFor, s.isTracker, s.log.With("component", "relay"))
 	s.file, s.started = f, f
 	s.isps.first = ispsFirst
@@ -181,13 +189,13 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 	policy := Policy{Ports: f.Exit.AllowPorts, AllowPrivate: f.Exit.AllowPrivate}
 	var rt relay.Router
 	if !f.Routing.plain() {
-		r, err := newRoutes(f.Routing, s.dir)
+		r, err := newRoutes(f.Routing, s.dir, s.udp.Keep)
 		if err != nil {
 			return nil, err
 		}
 		rt = r
 	}
-	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor}
+	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor, keep: s.udp.Keep}
 	if f.Routing.blocksTorrents() {
 		hooks.guard = s.torrents
 	}
@@ -247,7 +255,11 @@ func (s *Server) apply(f *File) error {
 	if err != nil {
 		return err
 	}
+	if err := s.udp.Never(f.UDPFragmentation == UDPFragmentsNever); err != nil {
+		return fmt.Errorf("udp_fragmentation: %w", err)
+	}
 	if err := s.book.set(f.Users, f.Keyless); err != nil {
+		s.udp.Never(s.File().UDPFragmentation == UDPFragmentsNever)
 		return err
 	}
 	s.mu.Lock()
