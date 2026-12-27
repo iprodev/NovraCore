@@ -92,9 +92,16 @@ func (e *Engine) checkOthers(s *session) int {
 		seen[k] = true
 		ways = append(ways, i)
 	}
-	// Those least known of lately first.
+	// Those least known of lately first; and of several that nothing is known of, one that
+	// begins with what was written for this network, whose writer waits to hear of it.
+	own := func(i int) int {
+		if at.profile.Chains[i].BeginsWithOwn() {
+			return 0
+		}
+		return 1
+	}
 	slices.SortStableFunc(ways, func(a, b int) int {
-		return cmp.Compare(e.tally(network, at.profile.Chains[a], now).weight(), e.tally(network, at.profile.Chains[b], now).weight())
+		return cmp.Or(cmp.Compare(e.tally(network, at.profile.Chains[a], now).weight(), e.tally(network, at.profile.Chains[b], now).weight()), cmp.Compare(own(a), own(b)))
 	})
 	ways = ways[:min(len(ways), checkMost)]
 	for k, i := range ways {

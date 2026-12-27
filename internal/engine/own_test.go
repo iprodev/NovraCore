@@ -5,16 +5,25 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/iprodev/novracore/firsts"
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/server"
 )
 
 // ownMemory keeps hints, tallies, and what the engine keeps by name.
@@ -249,5 +258,139 @@ func TestPortsOfItsOwnAreLearnedApart(t *testing.T) {
 	}
 	if k := kindOf(chains[2]); k != "quic·own" || kindOf(chains[3]) != "xhttp·h3-own" || familyOf(chains[3]) != "quic" || familyOf(chains[2]) != "quic" {
 		t.Errorf("the kinds: %s, %s of %s", k, kindOf(chains[3]), familyOf(chains[3]))
+	}
+}
+
+// What the owner writes reaches a client with its next connection, is tried by itself ahead of
+// what else nothing is known of, and the server hears how it did, by its name.
+func TestWhatIsWrittenIsTriedByItself(t *testing.T) {
+	first, every, tell := checkFirst, checkEvery, tellEvery
+	t.Cleanup(func() {
+		checkFirst, checkEvery = first, every
+		setKnobs(func() { tellEvery = tell })
+	})
+	setKnobs(func() { tellEvery = 200 * time.Millisecond })
+	checkFirst, checkEvery = time.Second, [2]time.Duration{time.Hour, 2 * time.Hour}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	priv, _, _ := server.GenerateKey()
+	if err := os.WriteFile(filepath.Join(dir, "server.key"), []byte(server.FormatKey(priv)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	at := func(port int) string { return fmt.Sprintf("127.0.0.1:%d", port) }
+	tlsAt, quicAt, webAt, shh := at(freePort(t)), at(freePort(t)), at(freePort(t)), at(freePort(t))
+	hemn, _ := server.NewUser("hemn")
+	f := &server.File{Exit: server.Exit{AllowPrivate: true}, Users: []server.User{hemn}, State: "state.json", Inbounds: []server.Inbound{
+		{Type: server.InboundTLS, Listen: tlsAt, Address: tlsAt, Name: "novra.test", Forms: []string{config.FormWhole}},
+		{Type: server.InboundSSH, Listen: shh, Address: shh, User: "ops", Secret: "a-long-enough-secret"},
+		{Type: server.InboundXHTTP, Listen: webAt, Address: webAt, Name: "web.novra.test", Path: "/a-secret-path", HTTP3: true, HTTP3First: []string{config.FormWhole}, Forms: []string{config.FormWhole}},
+		{Type: server.InboundQUIC, Listen: quicAt, Address: quicAt, Name: "quic.novra.test"},
+	}}
+	path := filepath.Join(dir, "config.json")
+	if err := f.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(sctx) }()
+	defer func() { stop(); <-done }()
+	serving(t, srv)
+	link, err := srv.UserLink("hemn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen = "127.0.0.1:0"
+	settings.Health.Targets = []string{echo.Addr().String()}
+	settings.Discovery.Enabled = false
+	settings.Ways = config.WaysSettings{Mode: config.WaysOne}
+	memory := newOwnMemory()
+	// connected is what the server is told of the ways that are not the one in use, after a
+	// connection that lasts till it was told of two; and whether a user interface was told
+	// that the profile is not what it was.
+	connected := func() (tried []relay.Try, told bool) {
+		t.Helper()
+		since := time.Now()
+		e := New(Config{Registry: builtin.Registry(), Network: func() string { return "wifi:home" }, Memory: memory})
+		sub := e.Subscribe()
+		defer sub.Cancel()
+		ectx, stopEngine := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() { e.Run(ectx); close(stopped) }()
+		defer func() { stopEngine(); <-stopped }()
+		var changed atomic.Bool
+		go func() {
+			for u := range sub.C {
+				if u.Profile == p.ID {
+					changed.Store(true)
+				}
+			}
+		}()
+		if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		awaitThat(t, 20*time.Second, "the server was not told of two other ways", func() bool {
+			tried = nil
+			for _, r := range srv.Reports(0, since) {
+				for _, try := range r.Tries {
+					if try.Way != "tls" {
+						tried = append(tried, try)
+					}
+				}
+			}
+			return len(tried) >= 2
+		})
+		return tried, changed.Load()
+	}
+	tried, told := connected()
+	for _, try := range tried {
+		if try.Way == "quic" || strings.HasPrefix(try.Form, "h3") {
+			t.Errorf("with nothing written %s %s was tried first", try.Way, try.Form)
+		}
+	}
+	if told || len((&Engine{cfg: Config{Memory: memory}}).Unwritten(p.Chains)) != 2 {
+		t.Error("with nothing written there are ways that begin so")
+	}
+
+	given := firsts.Given{All: written("as dns")}
+	if err := srv.SetFirsts(given); err != nil {
+		t.Fatal(err)
+	}
+	// The hints come with this connection, and the check after it.
+	if tried, told = connected(); !told {
+		t.Error("nobody was told that the profile has other ways now")
+	}
+	forms := map[string]bool{}
+	for _, try := range tried {
+		forms[try.Way+" "+try.Form] = try.OK && try.Texts == firsts.Digest(given.All) && len(try.Names) == 1 && try.Names[0].Name == "as dns" && try.Names[0].Fate != relay.NameSilent
+	}
+	if !forms["quic own"] || !forms["xhttp h3-own"] {
+		t.Errorf("what was written was not tried, or not told of: %+v", tried)
+	}
+	if ways := (&Engine{cfg: Config{Memory: memory}}).Unwritten(p.Chains); len(ways) != 0 {
+		t.Errorf("ways that begin so are said to have nothing: %v", ways)
 	}
 }
