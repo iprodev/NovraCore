@@ -97,6 +97,7 @@ type Limits struct {
 	log  *slog.Logger
 	keep func()
 	many bool // ManyTell
+	own  bool // OwnFirst
 
 	mu     sync.Mutex
 	stops  []Stop
@@ -177,6 +178,15 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 // It is for before a way has l; it returns l.
 func (l *Limits) ManyTell() *Limits {
 	l.many = true
+	return l
+}
+
+// OwnFirst has l be of ports that begin with what was written for the network (FirstOwn).
+// None begins as a call does, whatever is stopped: they are counted from the first that is.
+// It is for before a way has l; it returns l.
+func (l *Limits) OwnFirst() *Limits {
+	l.own = true
+	l.calls.Store(int32(callsUseless))
 	return l
 }
 
@@ -417,7 +427,7 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 			return false
 		}
 	}
-	if !f.call && l.calling() == callsUseless && now.Sub(l.judged) >= learnedFor {
+	if !f.call && l.calling() == callsUseless && !l.own && now.Sub(l.judged) >= learnedFor {
 		// They are tried once more, and nothing counted meanwhile.
 		l.calls.Store(int32(callsUnknown))
 		l.after.Store(0)

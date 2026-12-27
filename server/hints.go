@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/session"
@@ -48,7 +49,8 @@ type hintsCache struct {
 
 // hintsFor answers a client's question.
 func (s *Server) hintsFor(ctx context.Context) relay.Hints {
-	h := relay.Hints{Networks: s.hintNetworks(), Learn: s.File().Learn}
+	f := s.File()
+	h := relay.Hints{Networks: s.hintNetworks(), Learn: f.Learn, Firsts: f.Firsts}
 	if p, ok := session.PassOf(ctx); ok {
 		if from := s.book.fromOf(p); from.IsValid() {
 			h.You.Country = s.countries().Of(from)
@@ -67,14 +69,22 @@ func (s *Server) hintNetworks() map[string][]relay.WayDid {
 	if s.hints.networks != nil && now.Sub(s.hints.at) < hintsEvery {
 		return s.hints.networks
 	}
-	s.hints.networks = hintsOf(s.reports.recent(now.Add(-hintsOver)), now.Add(-hintsRecent))
+	s.hints.networks = hintsOf(s.reports.recent(now.Add(-hintsOver)), now.Add(-hintsRecent), s.File().Firsts)
 	s.hints.at = now
 	return s.hints.networks
 }
 
+// renew has what the reports say worked out anew when it is asked for next.
+func (h *hintsCache) renew() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.networks = nil
+}
+
 // hintsOf works out how each way did on each network the reports came
-// from, and how it did since recent.
-func hintsOf(reports []Report, recent time.Time) map[string][]relay.WayDid {
+// from, and how it did since recent. given is what is written to go ahead of the ways
+// that begin so: a try counts where it was of what is written for its network now.
+func hintsOf(reports []Report, recent time.Time, given *firsts.Given) map[string][]relay.WayDid {
 	type tally struct {
 		did   relay.WayDid
 		times []int
@@ -95,6 +105,7 @@ func hintsOf(reports []Report, recent time.Time) map[string][]relay.WayDid {
 		if r.Country != "" {
 			keys = append(keys, r.Country)
 		}
+		texts := firsts.Digest(firsts.On(nil, given, keys))
 		for _, k := range keys {
 			n := networks[k]
 			if n == nil {
@@ -105,6 +116,9 @@ func hintsOf(reports []Report, recent time.Time) map[string][]relay.WayDid {
 			for _, t := range r.Tries {
 				if t.Way == InboundDNS && t.Form == config.FormDirect {
 					continue // no way of its own (Inbound.Direct)
+				}
+				if t.Texts != texts && (t.Form == config.FormOwn || t.Form == config.FormH3Own) {
+					continue // of what was written before, or by the client's user
 				}
 				id := fmt.Sprintf("%s|%s|%d", t.Way, t.Form, t.Port)
 				w := n.ways[id]

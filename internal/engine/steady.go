@@ -137,8 +137,8 @@ type addrAt struct {
 
 // kindOf is the kind of way c is: its session stage's type, and where its
 // form is another protocol on the wire, the form too: QUIC that begins as
-// STUN or as DNS, scrambled TCP that begins unevenly, XHTTP over HTTP/3, begun as
-// STUN, as DNS or not, or without TLS, WebRTC through relays; or where a filter is not to
+// STUN, as DNS or with what was written for the network, scrambled TCP that begins
+// unevenly, XHTTP over HTTP/3, begun as one of those or not, or without TLS, WebRTC through relays; or where a filter is not to
 // read the server's name in it: encrypted, behind a decoy, with an urgent byte in
 // it, or in two pieces (hellos.Hides). The other forms of TLS (whole, in pieces, the
 // name in pieces) are one kind.
@@ -147,7 +147,7 @@ func kindOf(c config.Chain) string {
 		return c.Stages()
 	}
 	switch f := c.Session.Form(); f {
-	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormH3STUN, config.FormH3DNS, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH,
+	case config.FormSTUN, config.FormDNS, config.FormUneven, config.FormH3, config.FormH3STUN, config.FormH3DNS, config.FormOwn, config.FormH3Own, config.FormPlain, config.FormRelay, config.FormECH, config.FormH3ECH,
 		config.FormDecoy, config.FormOOB, config.FormSplit, config.FormDisorder, config.FormRecords:
 		return c.Session.Type + "·" + f
 	}
@@ -167,7 +167,7 @@ func familyOf(c config.Chain) string {
 		return "quic"
 	case "xhttp":
 		switch c.Session.Form() {
-		case config.FormH3, config.FormH3STUN, config.FormH3DNS, config.FormH3ECH:
+		case config.FormH3, config.FormH3STUN, config.FormH3DNS, config.FormH3Own, config.FormH3ECH:
 			return "quic"
 		}
 		return "tls"
@@ -243,6 +243,16 @@ func (st *steady) pairOf(c config.Chain) string {
 		return ""
 	}
 	return k + " " + kindOf(c)
+}
+
+// forget has nothing be known of how c, and its kind at its address, fared on network.
+func (st *steady) forget(network string, c config.Chain) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if ns := st.nets[network]; ns != nil {
+		delete(ns.chains, c.Digest())
+		delete(ns.pairs, st.pairOf(c))
+	}
 }
 
 // rested is what news of a way made of a kind at an address.

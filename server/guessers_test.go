@@ -280,7 +280,7 @@ func TestTheWayIsOpenToAClientsAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := config.DecodeLink(link)
-	overSSH, overQUIC := 0, len(p.Chains)-1
+	overSSH, overQUIC := 0, len(p.Chains)-2 // the last begins with what is written for a network
 	if a, b := p.Chains[overSSH].Session.Type, p.Chains[overQUIC].Session.Type; a != "ssh" || b != "quic" {
 		t.Fatalf("the ways: %s, %s", a, b)
 	}

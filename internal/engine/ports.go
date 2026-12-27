@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,7 +48,10 @@ type learnedLimits struct {
 const portsName = "ports"
 
 // ApplyWays takes what the user set of the ways that holds at once, connected or not.
-func (e *Engine) ApplyWays(w config.WaysSettings) { e.limits.said.Store(&w.Learn) }
+func (e *Engine) ApplyWays(w config.WaysSettings) {
+	e.limits.said.Store(&w.Learn)
+	e.applyFirsts(w.Firsts)
+}
 
 // learnsTo reports whether how much a network lets a connection carry is learned of the ways
 // to the server peer: as the user set it, or, where they set nothing, its owner.
@@ -122,9 +126,28 @@ func limitKind(c config.Chain) (kind string, over3 bool) {
 		if !toCDN(c) {
 			kind += "-straight"
 		}
+		if c.BeginsWithOwn() {
+			kind += ownPorts
+		}
 		return kind, o.HTTP3
 	}
 	return "", false
+}
+
+// ownPorts is, at the end of a kind, that its ways begin with what was written for the
+// network (own.go): what a port of theirs lets through is another matter than of those
+// that begin as calls do, or as nothing.
+const ownPorts = "-own"
+
+// quicKind is limitKind of a way over QUIC; false of another.
+func quicKind(c config.Chain) (kind string, ok bool) {
+	if c.Session == nil || c.Session.Type != nsession.QUICName || c.Carrier.Type != carrier.DirectName {
+		return "", false
+	}
+	if c.BeginsWithOwn() {
+		return "quic" + ownPorts, true
+	}
+	return "", true
 }
 
 // toCDN reports whether c goes through a CDN, over TCP or QUIC.
@@ -148,8 +171,11 @@ func (e *Engine) portsOn(network, kind, peer string) *udpway.Limits {
 	if by == nil {
 		by = &learnedBy[*udpway.Limits, udpway.Learned]{name: portsName, begin: func(kept udpway.Learned, keep func()) *udpway.Limits {
 			l := udpway.NewLimits(kept, e.log, keep)
-			if kind != "" {
+			if strings.HasPrefix(kind, "h3") {
 				l.ManyTell() // HTTP/3's; QUIC's own ways do as they did
+			}
+			if strings.HasSuffix(kind, ownPorts) {
+				l.OwnFirst()
 			}
 			return l
 		}}
@@ -217,7 +243,9 @@ func (e *Engine) seatsOf(c config.Chain) *transport.Seats {
 func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 	env.Seats = e.seatsOf(c)
 	peer := c.Peer()
-	env.PortLimits = func() *udpway.Limits { return e.portsOn(e.networkNow(), "", peer) }
+	ports, _ := quicKind(c)
+	env.PortLimits = func() *udpway.Limits { return e.portsOn(e.networkNow(), ports, peer) }
+	env.Firsts = e.firstsOf(c)
 	switch kind, over3 := limitKind(c); {
 	case over3:
 		env.H3Limits = func() *udpway.Limits { return e.portsOn(e.networkNow(), kind, peer) }
@@ -232,8 +260,8 @@ func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 // ports being how one of them went on over others; nil where nothing was.
 func (e *Engine) limitTold(network string, c config.Chain, ports *wire.Ports) *relay.Limit {
 	kind, over3 := limitKind(c)
-	if c.Session != nil && c.Session.Type == nsession.QUICName && c.Carrier.Type == carrier.DirectName {
-		kind, over3 = "", true
+	if ports, ok := quicKind(c); ok {
+		kind, over3 = ports, true
 	}
 	if over3 {
 		packets, lived := e.portsOn(network, kind, c.Peer()).Least()

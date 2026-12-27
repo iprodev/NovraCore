@@ -309,6 +309,8 @@ func newStuckBench(t *testing.T, ctx context.Context, only ...string) *stuckBenc
 		t.Cleanup(func() { e.CloseClientConnections(); e.Close() })
 		return strings.TrimPrefix(e.URL, "https://"), string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: e.Certificate().Raw}))
 	}
+	// The one that begins with what is written for the network is none here.
+	p.Chains = slices.DeleteFunc(p.Chains, config.Chain.BeginsWithOwn)
 	if len(p.Chains) != 7 {
 		t.Fatalf("%d ways", len(p.Chains))
 	}

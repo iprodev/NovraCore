@@ -36,8 +36,9 @@ type Hopper struct {
 	meter  *wire.Meter
 	peer   *net.UDPAddr
 	// first is what the way sends first of itself to each port (FirstPackets),
-	// where nothing was learned.
+	// where nothing was learned; own makes it where that is FirstOwn.
 	first string
+	own   func() [][]byte
 
 	// on is where packets go now.
 	on atomic.Pointer[flow]
@@ -92,8 +93,10 @@ type HopperConfig struct {
 	Open func() (*net.UDPConn, error)
 	// First is what is sent to each port before the first packet to it, a
 	// port being a flow of its own to a filter, and again after firstAgain of
-	// silence (FirstPackets), unless Limits knows better.
+	// silence (FirstPackets), unless Limits knows better. FirstOwn, which Own makes, goes
+	// whatever Limits knows: it was written for the network.
 	First string
+	Own   func() [][]byte
 	// Limits is what was learned on the network; nil, nothing.
 	Limits *Limits
 	// Meter, if not nil, is told of the ports left and stopped.
@@ -166,8 +169,11 @@ func NewHopper(c HopperConfig) (*Hopper, error) {
 	if len(c.Ports) == 0 {
 		return nil, errors.New("udpway: no ports to hop over")
 	}
+	if (c.First == FirstOwn) != (c.Own != nil) {
+		return nil, errors.New("udpway: packets of its own go first, and what makes them is not given")
+	}
 	ip := c.Addr.Unmap()
-	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First,
+	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First, own: c.Own,
 		peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, c.Ports[0])),
 		in:   make(chan []byte, 512), done: make(chan struct{}), deadline: deadline.New()}
 	s, err := h.socket()
@@ -260,11 +266,11 @@ func (h *Hopper) due(f *flow, now time.Time) bool {
 	if began == 0 || now.UnixNano()-began < int64(h.least) {
 		return false
 	}
-	calls, every := h.limits.calling() == callsGo, h.every
+	calls, every := h.own == nil && h.limits.calling() == callsGo, h.every
 	switch {
 	case calls && !f.call && f.after != leftMute:
 		return true // it began before that was known
-	case f.call && firstDue(f.sent, now.UnixNano()):
+	case (f.call || h.own != nil) && firstDue(f.sent, now.UnixNano()):
 		// A filter has forgotten it, and may have taken what the server sent
 		// since for the beginning of something else.
 		return true
@@ -293,6 +299,8 @@ func (h *Hopper) firstLocked(f *flow, now time.Time) [][]byte {
 	}
 	first := h.limits.first(h.first)
 	switch known := h.limits.calling(); {
+	case h.own != nil:
+		first = FirstOwn
 	case f.after == leftMute:
 		// Whether the one before was not answered because it began as a call
 		// does, one that does not will tell.
@@ -308,6 +316,9 @@ func (h *Hopper) firstLocked(f *flow, now time.Time) [][]byte {
 		f.tells.Store(f.call)
 		f.began.Store(wall)
 		h.limits.began(f, now)
+	}
+	if first == FirstOwn {
+		return h.own()
 	}
 	return FirstPackets(first)
 }

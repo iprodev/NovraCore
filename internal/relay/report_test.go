@@ -4,12 +4,14 @@ package relay
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -108,6 +110,76 @@ func TestTheNamesOfATry(t *testing.T) {
 	}
 	if got = tell(r); len(got.Tries) == 0 || len(got.Tries) == maxTries || got.Tries[len(got.Tries)-1].Port != maxTries {
 		t.Errorf("of a report too long: %d tries", len(got.Tries))
+	}
+}
+
+// Of a way that begins with what was written for the network, what that is called and how
+// it fared are told, and which list of it the client had: of no other way.
+func TestWhatIsToldOfPacketsOfItsOwn(t *testing.T) {
+	var got Report
+	a, b := net.Pipe()
+	s := &Server{Report: func(_ context.Context, r Report) bool { got = r; return true }}
+	done := make(chan struct{})
+	go func() { defer close(done); s.Handle(context.Background(), b); b.Close() }()
+	a.SetDeadline(time.Now().Add(5 * time.Second))
+	texts := firsts.Digest([]firsts.Beginning{{Name: "a", Packets: []string{"<n>"}}})
+	names := []NameTry{{"یاندکس ۲", NameSilent}, {"as-dns", NameAnswered}}
+	if err := SendReport(a, Report{Tries: []Try{
+		{Way: "xhttp", Form: "h3-own", Port: 443, OK: true, Names: names, Texts: texts},
+		{Way: "quic", Form: "own", Why: "timeout", Names: append([]NameTry{{"two\nlines", NameSilent}, {"<b>", NameSilent}}, names...), Texts: "<b 0d0a>"},
+		{Way: "cdn", Form: "decoy", Why: "timeout", Names: []NameTry{{"as-dns", NameSilent}, {"a.example.test", NameAnswered}}, Texts: texts},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	<-done
+	want := []Try{
+		{Way: "xhttp", Form: "h3-own", Port: 443, OK: true, Names: names, Texts: texts},
+		{Way: "quic", Form: "own", Why: "timeout", Names: names},
+		{Way: "cdn", Form: "decoy", Why: "timeout", Names: []NameTry{{"a.example.test", ""}}},
+	}
+	if !reflect.DeepEqual(got.Tries, want) {
+		t.Errorf("came as %+v, want %+v", got.Tries, want)
+	}
+}
+
+// What a server gives to go first is told with how its ways did; where all that is more
+// than a client is told, it is the networks the fewest tries came from that are left out.
+func TestHintsWithPacketsOfItsOwn(t *testing.T) {
+	ask := func(h Hints) (Hints, error) {
+		t.Helper()
+		a, b := net.Pipe()
+		s := &Server{Hints: func(context.Context) Hints { return h }}
+		go func() { s.Handle(context.Background(), b); b.Close() }()
+		defer a.Close()
+		a.SetDeadline(time.Now().Add(5 * time.Second))
+		return AskHints(a)
+	}
+	long := "<b " + strings.Repeat("ab", firsts.MostBytes) + ">"
+	given := &firsts.Given{All: []firsts.Beginning{{Name: "a", Packets: []string{long, long, long}}}, By: map[string][]firsts.Beginning{"432-11": {{Name: "b", Packets: []string{long, long}}}}}
+	if err := given.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := Hints{You: Place{Country: "IR"}, Firsts: given, Networks: map[string][]WayDid{"IR": {{Way: "tls", Form: "whole", Port: 443, OK: 3}}}}
+	if got, err := ask(h); err != nil || !reflect.DeepEqual(got, h) {
+		t.Errorf("%+v, %v", got, err)
+	}
+	for n := range 64 {
+		var ways []WayDid
+		for k := range 12 {
+			ways = append(ways, WayDid{Way: "xhttp", Form: "disorder", Port: 40000 + k, OK: 100 * n, Failed: 1000, MS: 10000, RecentOK: 1000, RecentFailed: 1000})
+		}
+		h.Networks[fmt.Sprintf("AS%d", 4200000000+n)] = ways
+	}
+	got, err := ask(h)
+	if err != nil || !reflect.DeepEqual(got.Firsts, given) || got.You != h.You {
+		t.Fatalf("with many networks: %v, %+v", err, got.You)
+	}
+	if n := len(got.Networks); n < 32 || n >= len(h.Networks) {
+		t.Errorf("%d networks of %d are told", n, len(h.Networks))
+	}
+	if _, told := got.Networks["AS4200000063"]; !told || got.Networks["IR"] != nil || got.Networks["AS4200000000"] != nil {
+		t.Error("those with the most tries are not the ones told")
 	}
 }
 

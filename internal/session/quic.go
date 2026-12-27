@@ -70,8 +70,9 @@ type quicOptions struct {
 	Obfs string `json:"obfs"`
 	// First is what is sent to each of the server's ports before QUIC's
 	// first packet there, for a filter that tells a flow by its first
-	// packets to take it for another kind: udpway.FirstSTUN or
-	// udpway.FirstDNS; nothing if empty.
+	// packets to take it for another kind: udpway.FirstSTUN,
+	// udpway.FirstDNS, or udpway.FirstOwn, what was written for the network the
+	// device is on (transport.Env.Firsts); nothing if empty.
 	First     string `json:"first"`
 	ServerKey string `json:"server_key"`
 	UserKey   string `json:"user_key"`
@@ -82,6 +83,7 @@ type QUIC struct {
 	tunnel
 	names     *names.Resolver
 	limits    func() *udpway.Limits // transport.Env.PortLimits
+	firsts    func() transport.Firsts
 	below     transport.Stage
 	server    transport.Address
 	ports     []uint16
@@ -119,7 +121,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 		}
 	}
 	if !udpway.ValidFirst(opts.First) {
-		return nil, fmt.Errorf("%w: session quic: first: %q is not %s or %s", transport.ErrBadOptions, opts.First, udpway.FirstSTUN, udpway.FirstDNS)
+		return nil, fmt.Errorf("%w: session quic: first: %q is not %s, %s or %s", transport.ErrBadOptions, opts.First, udpway.FirstSTUN, udpway.FirstDNS, udpway.FirstOwn)
 	}
 	every := hopEvery
 	if opts.HopEvery > 0 {
@@ -169,7 +171,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &QUIC{names: env.Names, limits: env.PortLimits,
+	s := &QUIC{names: env.Names, limits: env.PortLimits, firsts: env.Firsts,
 		below: below, server: server, ports: ports, every: every, first: opts.First, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
@@ -196,10 +198,10 @@ func (s *QUIC) Capabilities() transport.Capability { return transport.CapTunnel 
 
 // socket opens what QUIC's packets go through: straight over the network,
 // the server's ports, one after another; through another stage, a socket to
-// the one port.
-func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
+// the one port. b is what goes first, where that was written for the network.
+func (s *QUIC) socket(ctx context.Context, b beginning) (net.PacketConn, net.Addr, error) {
 	if s.below.Name() == carrier.DirectName {
-		h, err := s.hopper(ctx)
+		h, err := s.hopper(ctx, b)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -211,12 +213,13 @@ func (s *QUIC) socket(ctx context.Context) (net.PacketConn, net.Addr, error) {
 	}
 	// QUIC needs an address for its peer; the socket has only the one.
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
-	return udpway.Greeting(peerFixed{pc, peer}, s.first), peer, nil
+	return greeting(peerFixed{pc, peer}, s.first, b), peer, nil
 }
 
 // hopper is the client's end of the server's ports.
-func (s *QUIC) hopper(ctx context.Context) (*udpway.Hopper, error) {
-	c := udpway.HopperConfig{Ports: s.ports, First: s.first, Meter: wire.Of(ctx)}
+func (s *QUIC) hopper(ctx context.Context, b beginning) (*udpway.Hopper, error) {
+	c := udpway.HopperConfig{Ports: s.ports, Meter: wire.Of(ctx)}
+	goesFirst(&c, s.first, b)
 	if s.limits != nil {
 		c.Limits = s.limits()
 	}
@@ -309,7 +312,16 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	pc, peer, err := s.socket(ctx)
+	if s.first == udpway.FirstOwn {
+		return behindEach(ctx, s.firsts, s.dialBehind)
+	}
+	return s.dialBehind(ctx, beginning{})
+}
+
+// dialBehind makes a connection, b ahead of it where that was written for the network, and
+// opens the session's own on it.
+func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
+	pc, peer, err := s.socket(ctx, b)
 	if err != nil {
 		return nil, err
 	}
@@ -318,6 +330,7 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	if s.obfs != "" {
 		pc = udpway.Scramble(pc, s.obfs)
 	}
+	pc = answers(pc, b)
 	tr := &quic.Transport{Conn: pc}
 	conn, err := tr.Dial(ctx, peer, s.tls, quicConfig(s.obfs != ""))
 	if err != nil {
@@ -354,7 +367,7 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		closeAll()
 		return nil, handshakeError(ctx, err)
 	}
-	l := &leg{conn: secure, raw: sc, close: func() {
+	l := &leg{conn: secure, raw: sc, shown: b.name, close: func() {
 		sc.Close()
 		closeAll()
 	}}

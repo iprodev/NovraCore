@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -14,10 +15,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +31,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
@@ -176,10 +180,7 @@ func TestLiveLink(t *testing.T) {
 	if err != nil {
 		t.Fatal("NOVRA_LINK holds no link that can be read") // the error may quote it
 	}
-	down, up := "https://speed.cloudflare.com/__down?bytes=5000000", "https://speed.cloudflare.com/__up"
-	if at := os.Getenv("NOVRA_LINK_FROM"); at != "" {
-		down, up = at, at
-	}
+	from := givesAndTakes(t)
 	type options struct {
 		Server string            `json:"server"`
 		Host   string            `json:"host"`
@@ -242,6 +243,7 @@ func TestLiveLink(t *testing.T) {
 		case config.FormH3:
 			with[config.FormH3STUN] = map[string]any{"first": config.FormSTUN}
 			with[config.FormH3DNS] = map[string]any{"first": config.FormDNS}
+			with[config.FormH3Own] = map[string]any{"first": config.FormOwn}
 		}
 		for form, more := range with {
 			if !given[way(c, o)+form] {
@@ -268,7 +270,7 @@ func TestLiveLink(t *testing.T) {
 			names = append(names, strings.ToLower(o.Path))
 		}
 		say := hidden(names)
-		t.Run(c.Session.Type+" "+form, func(t *testing.T) {
+		carries := func(t *testing.T, env transport.Env) {
 			start := time.Now()
 			log, saidOf := decoysSaid()
 			defer func() {
@@ -278,7 +280,8 @@ func TestLiveLink(t *testing.T) {
 			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
-			ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{Logger: log}, c)
+			env.Logger = log
+			ch, err := chain.Build(ctx, builtin.Registry(), env, c)
 			if err != nil {
 				t.Fatal(say("not up: %v", err))
 			}
@@ -289,12 +292,12 @@ func TestLiveLink(t *testing.T) {
 				return d
 			}
 			made := took()
-			got, err := fetch(t, ch, down)
+			got, err := fetch(t, ch, from)
 			if err != nil || len(got) < 5_000_000 {
 				t.Fatal(say("up in %v, then %d bytes down: %v", made, len(got), err))
 			}
 			came := took()
-			resp, err := clientOver(t, ch).Post(up, "application/octet-stream", bytes.NewReader(make([]byte, 1_000_000)))
+			resp, err := clientOver(t, ch).Post(from, "application/octet-stream", bytes.NewReader(make([]byte, 1_000_000)))
 			if err != nil {
 				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %v", made, came, err))
 			}
@@ -303,7 +306,28 @@ func TestLiveLink(t *testing.T) {
 				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %s", made, came, resp.Status))
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
-		})
+		}
+		if !c.BeginsWithOwn() {
+			t.Run(c.Session.Type+" "+form, func(t *testing.T) { carries(t, transport.Env{}) })
+			continue
+		}
+		// Packets as an owner writes them for a network: those of others' guides, and as many as
+		// there may be.
+		for _, b := range []firsts.Beginning{
+			{Name: "as Xray", Packets: []string{"<b 0d0a0d0a><t><r 24>"}},
+			{Name: "as AmneziaWG", Packets: []string{"<r 2><b 0x8580000100010000000004796162730679616e6465780272750000010001c00c000100010000026d000457fa27d1>"}},
+			{Name: "three packets", Packets: []string{"<c><rc 5-20><rd 3>", "<n><r 1000-1200>", "<r 1250>"}},
+		} {
+			t.Run(c.Session.Type+" "+form+", "+b.Name, func(t *testing.T) {
+				made := false
+				carries(t, transport.Env{Firsts: func() transport.Firsts {
+					return transport.Firsts{List: firsts.Read([]firsts.Beginning{b}), Fared: func(_ string, how transport.FirstFared) { made = made || how == transport.FirstMade }}
+				}})
+				if !made {
+					t.Error("it is not said that the connection was made behind them")
+				}
+			})
+		}
 	}
 }
 
@@ -319,7 +343,7 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 	if err != nil {
 		t.Fatal("NOVRA_LINK holds no link that can be read") // the error may quote it
 	}
-	tried := false
+	from, tried := givesAndTakes(t), false
 	for _, c := range p.Chains {
 		if c.Session == nil || c.Session.Type != "xhttp" {
 			continue
@@ -370,7 +394,7 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 				big.Go(func() {
 					for range 4 {
 						began := time.Now()
-						got, err := fetch(t, ch, "https://speed.cloudflare.com/__down?bytes=5000000")
+						got, err := fetch(t, ch, from)
 						t.Log(say("%d bytes down in %v: %v", len(got), time.Since(began).Round(time.Millisecond), err))
 						time.Sleep(every.lasts / 5)
 					}
@@ -432,6 +456,77 @@ func decoysSaid() (*slog.Logger, func() []string) {
 
 var quickTunnel = regexp.MustCompile(`https://([a-z0-9-]+\.trycloudflare\.com)`)
 
+// throughQuickTunnel is the name of a quick tunnel that program, cloudflared, makes to
+// port here, for as long as the test goes on.
+func throughQuickTunnel(t *testing.T, program string, port int) string {
+	t.Helper()
+	cmd := exec.Command(program, "tunnel", "--no-autoupdate", "--url", fmt.Sprintf("http://127.0.0.1:%d", port))
+	out, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	found, up := make(chan string, 1), make(chan struct{}, 8)
+	go func() {
+		for s := bufio.NewScanner(out); s.Scan(); {
+			if m := quickTunnel.FindStringSubmatch(s.Text()); m != nil {
+				select {
+				case found <- m[1]:
+				default:
+				}
+			}
+			if strings.Contains(s.Text(), "Registered tunnel connection") {
+				select {
+				case up <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	var host string
+	select {
+	case host = <-found:
+	case <-time.After(time.Minute):
+		t.Fatal("cloudflared gave no name")
+	}
+	select {
+	case <-up:
+	case <-time.After(time.Minute):
+		t.Fatal("cloudflared did not connect")
+	}
+	time.Sleep(10 * time.Second) // the name spreads
+	return host
+}
+
+// givesAndTakes is an address that gives 5 MB and takes what is sent to it, for what the
+// ways of a real server carry: this machine's own, behind a quick tunnel of cloudflared's
+// (NOVRA_CLOUDFLARED, the program), or NOVRA_LINK_FROM.
+func givesAndTakes(t *testing.T) string {
+	t.Helper()
+	if at := os.Getenv("NOVRA_LINK_FROM"); at != "" {
+		return at
+	}
+	program := os.Getenv("NOVRA_CLOUDFLARED")
+	if program == "" {
+		t.Skip("NOVRA_CLOUDFLARED names no program, and NOVRA_LINK_FROM no address")
+	}
+	payload := make([]byte, 5_000_000)
+	rand.Read(payload)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			io.Copy(io.Discard, r.Body)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Write(payload)
+	}))
+	t.Cleanup(s.Close)
+	return "https://" + throughQuickTunnel(t, program, s.Listener.Addr().(*net.TCPAddr).Port)
+}
+
 // A way itself through Cloudflare, with the name encrypted: a server here,
 // its CDN way behind a quick tunnel of cloudflared's (NOVRA_CLOUDFLARED,
 // the program), and what it carries. Not XHTTP: a quick tunnel holds back
@@ -441,54 +536,11 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 	if program == "" {
 		t.Skip("NOVRA_CLOUDFLARED names no program")
 	}
-	tunnel := func(port int) string {
-		t.Helper()
-		cmd := exec.Command(program, "tunnel", "--no-autoupdate", "--url", fmt.Sprintf("http://127.0.0.1:%d", port))
-		out, err := cmd.StderrPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-		found := make(chan string, 1)
-		up := make(chan struct{}, 8)
-		go func() {
-			for s := bufio.NewScanner(out); s.Scan(); {
-				if m := quickTunnel.FindStringSubmatch(s.Text()); m != nil {
-					select {
-					case found <- m[1]:
-					default:
-					}
-				}
-				if strings.Contains(s.Text(), "Registered tunnel connection") {
-					select {
-					case up <- struct{}{}:
-					default:
-					}
-				}
-			}
-		}()
-		var host string
-		select {
-		case host = <-found:
-		case <-time.After(time.Minute):
-			t.Fatal("cloudflared gave no name")
-		}
-		select {
-		case <-up:
-		case <-time.After(time.Minute):
-			t.Fatal("cloudflared did not connect")
-		}
-		return host
-	}
 	port := freePort(t, false)
-	host := tunnel(port)
+	host := throughQuickTunnel(t, program, port)
 	ts := startServer(t, func(f *File) {
 		f.Inbounds = append(f.Inbounds, Inbound{Type: InboundCDN, Listen: fmt.Sprintf("127.0.0.1:%d", port), Host: host, Path: "/a-secret-path"})
 	})
-	time.Sleep(10 * time.Second) // the name spreads
 	// Quick tunnels' names have no ECH in their records; Cloudflare's keys
 	// are the same for all it serves, and it takes theirs encrypted too.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

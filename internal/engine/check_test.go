@@ -79,7 +79,7 @@ func TestCheckTheOtherWays(t *testing.T) {
 	stage.Options, _ = json.Marshal(opts)
 	dead := p.Chains[0]
 	dead.Session = &stage
-	p.Chains = append(p.Chains, dead)
+	p.Chains = append(p.Chains, dead) // the last, after one that begins with what is written for the network
 
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -127,7 +127,7 @@ func TestCheckTheOtherWays(t *testing.T) {
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		now := time.Now()
-		q, d := e.tally("wifi:home", p.Chains[1], now), e.tally("wifi:home", p.Chains[2], now)
+		q, d := e.tally("wifi:home", p.Chains[1], now), e.tally("wifi:home", dead, now)
 		if q.OK >= 1 && d.Failed >= 1 {
 			t.Logf("quic %+v, the dead way %+v", q, d)
 			break

@@ -225,7 +225,7 @@ func TestWaysWithTheNameEncrypted(t *testing.T) {
 	ts, ws, x := cdnServer(t, "ech1.novra.test", nil)
 	names, _ := waysOf(t, ts)
 	plain := "cdn:whole, cdn:decoy, cdn:oob, cdn:split, cdn:disorder, cdn:records, cdn:pieces, cdn:sni, " +
-		"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3"
+		"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3, xhttp:h3-own"
 	if got := strings.Join(names, ", "); got != plain {
 		t.Fatalf("with no configuration known, the ways: %s", got)
 	}
@@ -236,7 +236,7 @@ func TestWaysWithTheNameEncrypted(t *testing.T) {
 	}
 	names, by := waysOf(t, ts)
 	if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:split, cdn:disorder, cdn:records, cdn:ech, cdn:pieces, cdn:sni, "+
-		"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:ech, xhttp:pieces, xhttp:sni, xhttp:h3-ech, xhttp:h3-stun, xhttp:h3" {
+		"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:ech, xhttp:pieces, xhttp:sni, xhttp:h3-ech, xhttp:h3-stun, xhttp:h3, xhttp:h3-own" {
 		t.Fatalf("with the configurations, the ways: %s", got)
 	}
 	var ways []WayView

@@ -262,6 +262,8 @@ type Engine struct {
 	// limits is what the networks were seen to let a connection carry before
 	// they stop it, by the kind of way (ports.go).
 	limits learnedLimits
+	// own is what ways begin with that begin with what is written for the network.
+	own ownFirsts
 	// takenShorts is which servers take short connections (goshort.go).
 	takenShorts takenShorts
 	// onNetwork is the network last seen, for a while (networkNow).

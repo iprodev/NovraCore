@@ -161,7 +161,7 @@ func TestTheWaysOfPhaseTwo(t *testing.T) {
 		"relay > reality:whole > direct", "relay > reality:pieces > direct", "relay > reality:sni > direct",
 		"relay > cdn:whole > direct", "relay > cdn:decoy > direct", "relay > cdn:oob > direct",
 		"relay > cdn:split > direct", "relay > cdn:disorder > direct", "relay > cdn:records > direct", "relay > cdn:pieces > direct", "relay > cdn:sni > direct",
-		"relay > quic > direct",
+		"relay > quic > direct", "relay > quic:own > direct",
 	}
 	if strings.Join(ways, ", ") != strings.Join(want, ", ") {
 		t.Fatalf("the ways of the link: %q", ways)
@@ -366,8 +366,8 @@ func TestQUICFirstPackets(t *testing.T) {
 				dest, body := payloadServer(t, 64<<10)
 				link, _ := ts.UserLink("alice")
 				p, _ := config.DecodeLink(link)
-				if len(p.Chains) != 3 {
-					t.Fatalf("%d chains", len(p.Chains))
+				if len(p.Chains) != 4 || p.Chains[3].Session.Form() != config.FormOwn {
+					t.Fatalf("%d chains, the last %s", len(p.Chains), p.Chains[len(p.Chains)-1].Stages())
 				}
 				for i, want := range []string{"", config.FormSTUN, config.FormDNS} {
 					if got := p.Chains[i].Session.Form(); got != want {
@@ -387,7 +387,7 @@ func TestQUICFirstPackets(t *testing.T) {
 		}
 	}
 	alice, _ := NewUser("alice")
-	for forms, ok := range map[string]bool{"whole stun dns": true, "stun": true, "pieces": false, "sni": false, "stun stun": false} {
+	for forms, ok := range map[string]bool{"whole stun dns": true, "stun": true, "pieces": false, "sni": false, "own": false, "stun stun": false} {
 		in := Inbound{Type: InboundQUIC, Address: "203.0.113.7", Forms: strings.Fields(forms)}
 		if err := (&File{Inbounds: []Inbound{in}, Users: []User{alice}}).Validate(); (err == nil) != ok {
 			t.Errorf("forms %q: %v", forms, err)

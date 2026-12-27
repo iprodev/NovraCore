@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/noise"
@@ -535,6 +536,21 @@ func (s *Server) api(token string) http.Handler {
 		}
 		reply(w, s.CDN(), nil)
 	})
+	mux.HandleFunc("GET /api/firsts", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Firsts(), nil)
+	})
+	mux.HandleFunc("PUT /api/firsts", func(w http.ResponseWriter, r *http.Request) {
+		var req firsts.Given
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := s.SetFirsts(req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		reply(w, s.Firsts(), nil)
+	})
 	mux.HandleFunc("GET /api/learn", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Learn(), nil)
 	})
@@ -734,6 +750,32 @@ func (s *Server) SetCDN(g hellos.Given) error {
 		f.CDN = g
 		return nil
 	})
+	return err
+}
+
+// Firsts is what clients send ahead of the ways over UDP that are to begin so.
+func (s *Server) Firsts() firsts.Given {
+	if g := s.File().Firsts; g != nil {
+		return *g
+	}
+	return firsts.Given{}
+}
+
+// SetFirsts has clients send what g says from now on, and writes it to the file: each is
+// told as it next connects, or asks.
+func (s *Server) SetFirsts(g firsts.Given) error {
+	if err := g.Validate(); err != nil {
+		return badRequest("%v", err)
+	}
+	_, err := s.change(func(f *File) error {
+		if f.Firsts = &g; g.Empty() {
+			f.Firsts = nil
+		}
+		return nil
+	})
+	if err == nil {
+		s.hints.renew() // what was tried with other texts counts no more
+	}
 	return err
 }
 

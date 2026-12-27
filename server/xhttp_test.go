@@ -356,10 +356,18 @@ func TestXHTTPOverHTTP3(t *testing.T) {
 			t.Fatal(err)
 		}
 		p, _ := config.DecodeLink(link)
+		own := 0
 		for _, c := range p.Chains {
-			if strings.HasPrefix(c.Stages(), "relay > xhttp:h3") {
+			switch {
+			case !strings.HasPrefix(c.Stages(), "relay > xhttp:h3"):
+			case c.BeginsWithOwn():
+				own++ // whatever is chosen (TestWaysBehindWhatIsWrittenForTheNetwork)
+			default:
 				over3, forms = append(over3, c), append(forms, c.Session.Form())
 			}
+		}
+		if own != 1 {
+			t.Errorf("%d ways begin with what is written for a network", own)
 		}
 		return over3, forms
 	}
@@ -384,7 +392,7 @@ func TestXHTTPOverHTTP3(t *testing.T) {
 			t.Errorf("with %v first the link has %v", c.first, forms)
 		}
 	}
-	for _, bad := range [][]string{{"quic"}, {"dns", "dns"}} {
+	for _, bad := range [][]string{{"quic"}, {"own"}, {"dns", "dns"}} {
 		if _, err := ts.ChangeWay(n, ChangeWayRequest{HTTP3First: &bad}); err == nil {
 			t.Errorf("%v was taken", bad)
 		}

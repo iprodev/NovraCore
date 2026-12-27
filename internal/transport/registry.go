@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/names"
@@ -71,6 +72,9 @@ type Env struct {
 	// H3Limits is the same of a way over HTTP/3, whose server has one port: what is
 	// left for another there is the device's own.
 	H3Limits func() *udpway.Limits
+	// Firsts, if set, are the packets written for that network to go ahead of a way over
+	// UDP that is to begin with them (udpway.FirstOwn).
+	Firsts func() Firsts
 	// Limits, if set, is what was learned there of how much a connection over TCP of a
 	// way of this kind carries before the network stops it: it is made anew before.
 	Limits func() *limits.Limits
@@ -106,6 +110,32 @@ type Env struct {
 	// that reach their server straight over WebRTC use it, so that every
 	// packet is the browser's.
 	RTC func(ctx context.Context, answer, servers string) (net.Conn, error)
+}
+
+// Firsts are the beginnings written for a network, in the order they are to be tried, and
+// who is told of each how it fared.
+type Firsts struct {
+	List  []firsts.Ready
+	Fared func(name string, how FirstFared)
+}
+
+// FirstFared is how a beginning written for the network fared.
+type FirstFared int
+
+const (
+	// FirstSilent: no answer came to the connection behind it, in the time it had.
+	FirstSilent FirstFared = iota
+	// FirstAnswered: one came, but the connection was not made.
+	FirstAnswered
+	// FirstMade: the connection was made.
+	FirstMade
+)
+
+// Tell tells whoever is to be told.
+func (f Firsts) Tell(name string, how FirstFared) {
+	if f.Fared != nil {
+		f.Fared(name, how)
+	}
 }
 
 // CDNWays is how ways through a CDN reach it on a network, and how they and those

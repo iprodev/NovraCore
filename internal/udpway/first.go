@@ -23,12 +23,15 @@ const (
 	FirstSTUN = "stun"
 	// FirstDNS: a DNS query, as a resolver sends.
 	FirstDNS = "dns"
+	// FirstOwn: packets that were written for the network, as text (package firsts). A
+	// link says no more than this of them.
+	FirstOwn = "own"
 )
 
 // ValidFirst reports whether first names what can be sent first ("" for
 // nothing).
 func ValidFirst(first string) bool {
-	return first == "" || first == FirstSTUN || first == FirstDNS
+	return first == "" || first == FirstSTUN || first == FirstDNS || first == FirstOwn
 }
 
 // firstAgain is how long nothing goes on a flow before what goes first goes
@@ -37,9 +40,9 @@ func ValidFirst(first string) bool {
 const firstAgain = 15 * time.Second
 
 // FirstPackets are the packets sent first for kind: new each time, as the
-// real ones are; none for "" or a kind not known. The server takes them
-// for packets it cannot read, and lets them go unanswered, as it does
-// whatever it cannot read.
+// real ones are; none for "", a kind not known, or FirstOwn, whose way has them made
+// itself. The server takes them for packets it cannot read, and lets them go
+// unanswered, as it does whatever it cannot read.
 func FirstPackets(kind string) [][]byte {
 	switch kind {
 	case FirstSTUN:
@@ -87,13 +90,18 @@ func Greeting(pc net.PacketConn, kind string) net.PacketConn {
 	if kind == "" {
 		return pc
 	}
-	return &greeting{PacketConn: pc, kind: kind}
+	return GreetingWith(pc, func() [][]byte { return FirstPackets(kind) })
+}
+
+// GreetingWith is Greeting with the packets that first makes, anew each time.
+func GreetingWith(pc net.PacketConn, first func() [][]byte) net.PacketConn {
+	return &greeting{PacketConn: pc, first: first}
 }
 
 type greeting struct {
 	net.PacketConn
-	kind string
-	mu   sync.Mutex
+	first func() [][]byte
+	mu    sync.Mutex
 	// sent is when a packet last went; 0, none has. It is read by
 	// the clock on the wall, which goes on while a phone sleeps.
 	sent int64
@@ -107,7 +115,7 @@ func (g *greeting) WriteTo(p []byte, addr net.Addr) (int, error) {
 	g.mu.Lock()
 	now := time.Now().UnixNano()
 	if firstDue(g.sent, now) {
-		for _, b := range FirstPackets(g.kind) {
+		for _, b := range g.first() {
 			g.PacketConn.WriteTo(b, addr)
 		}
 	}

@@ -388,7 +388,9 @@ func (e *Engine) cdnWays(c config.Chain) func() transport.CDNWays {
 
 // helloPlaces is, of each of chains that begins in one of these forms, by its index,
 // the place of its form among those used on network: -1 for one in a form that is
-// not, or that this system cannot send, or behind a decoy where none gets through.
+// not, or that this system cannot send, or behind a decoy where none gets through;
+// and for one over UDP that begins with what is written for the network, where nothing is
+// (own.go).
 // sorts are those whose places are the order they are tried in: not where the user
 // put the profile's ways in an order of their own, unless the forms' is theirs too.
 func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[int]int, sorts map[int]bool) {
@@ -405,6 +407,13 @@ func (e *Engine) helloPlaces(network string, chains []config.Chain) (places map[
 	}
 	peers := map[to]holds{}
 	for i, c := range chains {
+		if e.noneWritten(network, c) {
+			if places == nil {
+				places, sorts = map[int]int{}, map[int]bool{}
+			}
+			places[i] = -1
+			continue
+		}
 		by := roadOf(c)
 		if by == none {
 			continue

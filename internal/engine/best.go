@@ -433,6 +433,9 @@ func (e *Engine) measureWith(ctx context.Context, s *session, c config.Chain, en
 	quiet(ch, true)
 	steps.Mark(phase.Up)
 	did := attempt{took: time.Since(start), phases: steps.Milliseconds()}
+	if c.BeginsWithOwn() {
+		did.shown = shownOf(ch) // which of what was written for the network it was made behind
+	}
 	did.proof = prove(ctx, ch, knob(&provesMost), nil)
 	if did.proof.health == choked {
 		if e.surelyChoked(ctx, s, ch, did.proof) && !e.helloStopped(e.netNow(), c, shownOf(ch)) {
