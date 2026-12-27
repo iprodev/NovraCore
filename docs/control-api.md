@@ -42,7 +42,7 @@ an engine for the methods that only need the store.
 |---|---|---|
 | `engine.status` | none | the status, below, and `version` |
 | `engine.connect` | `profile` (ID), `keep_trying` (optional), `way` (optional: the index of the profile's way tried first, alone for a while, in the place of the one remembered; code -32602 for none that is on) | `{}` once the request is taken; how it went is told by the status and to subscribers. Asked while connected, connecting or reconnecting, it is a switch (`switch` in the table of states): the session up gives way, and the engine connects the profile asked for. The tunnel device stays, so that nothing goes around the tunnel meanwhile, unless `tun.close_on_switch` is set or the device asked for is another (name, MTU); the proxies listen anew |
-| `engine.disconnect` | none | `{}` when the engine is idle; no error if it was idle already |
+| `engine.disconnect` | `by` (optional: who asked an app for it, for the log to say: `app`, its button; `notification`; `tile`, the quick settings'; or `phone`, which took the VPN away; code -32602 for anything else) | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |
 | `events.subscribe` | none | the status at that moment; from then on the connection also receives notifications |
 | `profiles.list` | none | an array of `{id, name, chains, off, subscription, servers}`; `chains` are the stage names of each chain, top down, with no options and so no keys; `off`, left out when there are none, lists the chains turned off by their place in `chains`; `subscription`, for a profile that came from a page, is `{url, fetched, up, down, total, expires, title, name, customer, hours, every_h}`: where it is fetched from, when it last was, what the page said of the account (bytes up and down, the quota, 0 for none, and the end), the name the page gives its profiles (`Profile-Title`) and the user's for them (`name`, to show in its place), whose account it is (`Novra-Customer`, plain or `base64:`), where its users are helped (`support`, the page's `Support-Url`: an https, http or tg address, or a mailto) and what the page has to tell them (`announce`, its `Announce`, plain or `base64:`, lines kept, at most 500 letters), how often the user asked it to be fetched again (`hours`: left out for as the page asks, -1 for never by itself) and how often the page asks (`every_h`); `servers`, the servers its ways reach (hosts without ports, a CDN's name, the zone of a way over DNS), each once, in order, left out for none (WARP) |
@@ -131,6 +131,10 @@ nothing is known amiss.
 something was asked through it: another is being made in its place, or the
 line waited for. A client is not to say that it is connected meanwhile.
 
+`learn_off` says that the owner of the server connected to has it that how much
+a network lets a connection carry is not learned (`settings.ways.learn`), where
+the user set nothing of it: a client's switch for it is off then.
+
 `extra` lists the other chains that carry the session beside `chain`, in
 the form of `chain`: with a Novra server, the engine keeps more of its ways
 up beside the one it chose (`settings.ways`), which take over at once in
@@ -199,8 +203,9 @@ then the browser's. It is taken by the ways built from then on.
 
 `ways.learn` is whether how much a network lets a connection carry before it stops
 it without a word is learned, by network and kind of way, so that the next goes on over
-another before that: `auto` (the default, also when unset) or `off`, taken at once
-(since core v0.90.0).
+another before that: `auto` or `off`, taken at once (since core v0.90.0). Unset it goes
+as each server's owner has it (the server's `learn`; since core v0.91.0), which is `auto`
+where they said nothing.
 
 `subscriptions` is how subscriptions' pages are fetched: `user_agent`,
 what the engine calls itself to them (`Novra` when unset; one line, at

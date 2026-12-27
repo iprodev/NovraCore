@@ -151,7 +151,8 @@ func TestPoolSetsDeadResolversAsideAndPrefersFastOnes(t *testing.T) {
 	slow := newFakeResolver(t, 120*time.Millisecond)
 	dead := newFakeResolver(t, 0)
 	dead.silent.Store(true)
-	p := testPool([]Endpoint{fast.addr(), slow.addr(), dead.addr()}, 1)
+	// Without twins, which ask the slow one as often as the fast one until they know of no loss.
+	p := testPoolTwins([]Endpoint{fast.addr(), slow.addr(), dead.addr()}, 1, TwinsOff)
 	defer p.Close()
 
 	for i := 0; i < 80; i++ {

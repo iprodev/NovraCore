@@ -45,7 +45,7 @@ import (
 var knobs sync.RWMutex
 
 // knob is the setting at d.
-func knob(d *time.Duration) time.Duration {
+func knob[T any](d *T) T {
 	knobs.RLock()
 	defer knobs.RUnlock()
 	return *d
@@ -313,7 +313,7 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 		return false
 	}
 	if same {
-		x, err := e.addWay(s, at, i, s.settings.Ways.Kind() == config.WaysSplit)
+		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, buildTimeout, knob(&provesMost))
 		switch {
 		case err == nil:
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err != nil {
@@ -381,11 +381,18 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	defer cancel()
 	c := e.resolversFor(ctx, s, i, network)
 	env := e.envFor(s, at.settings, at.profile.Chains[i], at.settings.Ways.Kind() == config.WaysSplit)
+	env.Beside = !e.takenShort(network, at.profile.Chains[i])
+	fresh := e.freshShort(network, at.profile.Chains[i])
 	ch, err := chain.Build(ctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil); err != nil {
+	e.noteTakes(at.profile.Chains[i], ch)
+	did, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil)
+	if fresh && ctx.Err() == nil && !e.shortsDo(network, at.profile.Chains[i], ch, did, false) {
+		err = errShortsToo
+	}
+	if err != nil {
 		ch.Close()
 		return nil, err
 	}
@@ -409,14 +416,20 @@ func fasterBy(took, own time.Duration) bool {
 // silent is choked only where the way in use answered meanwhile
 // (surelyChoked); else nothing is known of it.
 func (e *Engine) measureWay(ctx context.Context, s *session, c config.Chain) attempt {
+	return e.measureWith(ctx, s, c, e.envAlone(c))
+}
+
+// measureWith is measureWay, the chain built with env.
+func (e *Engine) measureWith(ctx context.Context, s *session, c config.Chain, env transport.Env) attempt {
 	bctx, cancel := context.WithTimeout(ctx, bestBuild)
 	defer cancel()
 	start, steps := time.Now(), phase.New()
-	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, e.envAlone(c), c)
+	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, env, c)
 	if err != nil {
 		return attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	}
 	defer ch.Close()
+	e.noteTakes(c, ch)
 	quiet(ch, true)
 	steps.Mark(phase.Up)
 	did := attempt{took: time.Since(start), phases: steps.Milliseconds()}

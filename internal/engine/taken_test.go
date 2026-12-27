@@ -19,9 +19,10 @@ import (
 
 // heardStage is a stage that says of its session's way what the test has it say.
 type heardStage struct {
-	mu   sync.Mutex
-	own  transport.OwnWay
-	gone bool
+	mu     sync.Mutex
+	own    transport.OwnWay
+	gone   bool
+	filled bool // its way is (transport.Prover)
 }
 
 func (h *heardStage) Name() string                       { return "heard" }
@@ -55,6 +56,12 @@ func (h *heardStage) Standing() bool {
 }
 
 func (h *heardStage) Taken() uint64 { own, _ := h.Own(); return own.Taken }
+
+func (h *heardStage) Proof() (transport.Proof, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return transport.Proof{}, h.filled
+}
 
 // heardChain is a chain of such a stage.
 func heardChain(t *testing.T) (*chain.Chain, *heardStage) {
@@ -94,6 +101,30 @@ func TestAWayThatTakesAnUploadIsTaken(t *testing.T) {
 	probed <- errStuck
 	if err := probedOrTaken(ch, probed); !errors.Is(err, errStuck) {
 		t.Errorf("a probe that failed: %v", err)
+	}
+}
+
+// A way that is filled and goes silent before what was asked over it is answered is one
+// that was stopped, and is not waited for until that is given up; of one that is not
+// filled, as those over DNS are not, it may be that it is slow.
+func TestAWayThatGoesSilentMeanwhileIsStopped(t *testing.T) {
+	setKnobs(func() { provesSilent = 300 * time.Millisecond })
+	t.Cleanup(func() { setKnobs(func() { provesSilent = 2500 * time.Millisecond }) })
+	ch, h := heardChain(t)
+	silent := func() { h.say(transport.OwnWay{Silent: 400 * time.Millisecond}, false) }
+	time.AfterFunc(100*time.Millisecond, silent)
+	probed := make(chan error, 1)
+	time.AfterFunc(500*time.Millisecond, func() { probed <- errStuck })
+	if err := probedOrTaken(ch, probed); !errors.Is(err, errStuck) {
+		t.Errorf("one that is not filled: %v", err)
+	}
+	h.say(transport.OwnWay{Silent: 100 * time.Millisecond}, false)
+	h.mu.Lock()
+	h.filled = true
+	h.mu.Unlock()
+	time.AfterFunc(100*time.Millisecond, silent)
+	if err := probedOrTaken(ch, make(chan error)); !errors.Is(err, errChoked) {
+		t.Errorf("one that is filled: %v", err)
 	}
 }
 

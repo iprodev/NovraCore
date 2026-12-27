@@ -519,6 +519,9 @@ type WayView struct {
 	Banner  string     `json:"banner,omitempty"`
 	// Blocking is how an SSH way stands with those who guess its password.
 	Blocking *WayBlocking `json:"blocking,omitempty"`
+	// DeviceConnections is how many connections a device may have over the way at once; 0,
+	// any number.
+	DeviceConnections int `json:"device_connections,omitempty"`
 	// Peers and Secret are a TURN way's: where it may relay to besides
 	// this machine, and what its users' credentials are made with (for
 	// another server's WebRTC way to name it). Relays are a WebRTC way's.
@@ -573,7 +576,7 @@ func (s *Server) wayView(f *File, i int) WayView {
 		Name: in.Name, Zone: in.Zone, Host: in.Host, Clean: in.Clean, Hosts: in.Hosts, Spares: in.Spares, Watch: in.Watch, Target: in.Target, Disabled: in.Disabled,
 		Address: in.Address, ServerNames: in.ServerNames, Path: in.Path, Mode: in.Mode, Plain: in.Plain, HTTP3: in.HTTP3, Decoy: in.Decoy,
 		Fingerprint: in.Fingerprint, Forms: in.Forms, Resolvers: in.Resolvers, Record: in.Record,
-		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner}
+		Stealth: in.Stealth, Ports: in.Ports, Obfs: in.Obfs != "", Banner: in.Banner, DeviceConnections: in.DeviceConnections}
 	switch in.Type {
 	case InboundXHTTP:
 		if !in.Plain {
@@ -733,6 +736,9 @@ type ChangeWayRequest struct {
 	// BlockAfter and BlockFor are an SSH way's (Inbound.BlockAfter); 0 for the usual.
 	BlockAfter *int `json:"block_after,omitempty"`
 	BlockFor   *int `json:"block_for,omitempty"`
+	// DeviceConnections is how many connections a device may have over the way at once; 0
+	// for any number.
+	DeviceConnections *int `json:"device_connections,omitempty"`
 	// Peers are where a TURN way may relay to besides this machine;
 	// Relays, the relays a WebRTC way is reached through (all of them).
 	Peers  *[]string `json:"peers,omitempty"`
@@ -818,6 +824,9 @@ func (req ChangeWayRequest) edit(in *Inbound) {
 	}
 	if req.BlockFor != nil {
 		in.BlockFor = *req.BlockFor
+	}
+	if req.DeviceConnections != nil {
+		in.DeviceConnections = *req.DeviceConnections
 	}
 	if req.Direct != nil {
 		direct := *req.Direct

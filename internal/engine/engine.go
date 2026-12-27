@@ -178,6 +178,10 @@ type Status struct {
 	// made in its place, or the line waited for. A client is not to say
 	// that it is connected meanwhile.
 	Stalled bool `json:"stalled,omitempty"`
+	// LearnOff: the owner of the server connected to has it that how much a network lets a
+	// connection carry is not learned, where the user set nothing of it
+	// (config.WaysSettings.Learn). A client's switch for it is off then.
+	LearnOff bool `json:"learn_off,omitempty"`
 	// Refusal, when the engine failed because the server turned the
 	// user away on every way, says why: "expired", "used_up",
 	// "disabled", "too_many_devices" or "device_blocked". The engine does
@@ -255,6 +259,8 @@ type Engine struct {
 	// limits is what the networks were seen to let a connection carry before
 	// they stop it, by the kind of way (ports.go).
 	limits learnedLimits
+	// takenShorts is which servers take short connections (goshort.go).
+	takenShorts takenShorts
 	// onNetwork is the network last seen, for a while (networkNow).
 	onNetwork networkSeen
 	// forcedAt is when the session last had to leave a way (its way
@@ -425,6 +431,7 @@ func (e *Engine) Connect(ctx context.Context, p config.Profile, s config.Setting
 	e.ApplyCDN(s.CDN)
 	e.ApplyWARP(s.WARP)
 	e.ApplyWays(s.Ways)
+	e.ownersSaid(p.Chains)
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -594,6 +601,8 @@ type session struct {
 	// carriedBig is that the chain in use has carried smallCarried since
 	// it was taken (small.go).
 	carriedBig atomic.Bool
+	// wholeTried: a whole connection is being tried beside short ones (goshort.go).
+	wholeTried atomic.Bool
 	// kindOn is the kind of way the session is on, since kindFrom
 	// (monitorFor); zero kindFrom: a new connection.
 	kindOn   string
@@ -637,8 +646,9 @@ type session struct {
 // and returns. It is called once.
 func (e *Engine) Run(ctx context.Context) {
 	defer close(e.stopped)
-	// What the ways did lately outlives the run.
+	// What the ways did lately outlives the run, and what was learned of the names.
 	defer e.keepFresh()
+	defer e.endHellos()
 	defer e.tellTheRest()
 	e.recallFalse()
 	var (
@@ -826,6 +836,7 @@ func (e *Engine) Run(ctx context.Context) {
 					e.steady.didWell(s.network, s.held().Chains[s.index], how)
 				}
 				old := e.out.set(sw.chain)
+				inUse(sw.chain)
 				s.chain, s.since, s.warp, s.movedBefore = sw.chain, time.Now(), sw.warp, e.out.moved()
 				if sw.why != "" {
 					s.index = sw.to
@@ -901,8 +912,12 @@ func (e *Engine) Run(ctx context.Context) {
 				if e.out.overDNS() {
 					s.pokeBest()
 				}
+				off := false
+				if ev.index >= 0 && ev.index < len(s.held().Chains) {
+					off = e.ownerHasOff(s.held().Chains[ev.index].Peer())
+				}
 				apply(EventValidated, func(st *Status) {
-					st.Chain, st.Error, st.Network = ev.chain.String(), "", ev.net
+					st.Chain, st.Error, st.Network, st.LearnOff = ev.chain.String(), "", ev.net, off
 				})
 				attrs := []any{"profile", s.held().Name, "chain", ev.chain.String()}
 				if now := e.Status(); now.SOCKS5 != "" {
@@ -1005,7 +1020,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s = nil
 				apply(EventStopped, func(st *Status) {
 					st.Profile, st.Name, st.Chain, st.Error, st.SOCKS5, st.HTTP, st.TUN, st.Network = "", "", "", "", "", "", "", ""
-					st.Refusal, st.Account, st.Steadiness = "", nil, ""
+					st.Refusal, st.Account, st.Steadiness, st.LearnOff = "", nil, "", false
 				})
 				for _, w := range waiting {
 					w <- nil
@@ -1257,6 +1272,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	// The round being made; and whether a way that is stopped after its
 	// first packets is taken all the same (anyWay).
 	now, anyWay := newRound(), false
+	// Those of the round before that were stopped so, open yet, where the way may go over
+	// short connections (goshort.go).
+	var before stoppedWays
+	defer before.letGo()
 	stopped := func() event {
 		_, silent := now.end(-1)
 		for _, w := range silent {
@@ -1301,23 +1320,54 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		for tries := 1; notWARP != nil; tries++ {
 			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
-			ch, err = chain.Build(bctx, e.cfg.Registry, e.envFor(s, s.settings, this, split), c)
+			// One known to be stopped after few packets has its turn after the others:
+			// none of those that carry on connected.
+			e.takenShort(network, this)
+			env, was, fresh := e.envFor(s, s.settings, this, split), before.take(i), e.freshShort(network, this)
+			env.Prove = env.Prove && (was == nil || fresh) // it was seen to be stopped
+			// Of use over short connections alone it is not taken without: it comes up as
+			// soon as any, and would be found to carry little again.
+			little, _ := e.broughtLittle(network, s.held().Chains, this, time.Now())
+			little = little && e.goesWell(network, this)
+			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
 			cancel()
 			if err == nil {
 				steps.Mark(phase.Up)
 				e.noteDNS(s, i, c, ch, network)
+				if !e.noteTakes(this, ch) && little {
+					e.log.Info("the server takes no short connections: the ways that brought little wait for those over DNS", "chain", i)
+					was.letGo()
+					e.shut(ch)
+					return nil, errNoShorts
+				}
 			}
 			took = time.Since(start)
 			if err != nil {
+				was.letGo()
 				break
+			}
+			if was != nil && e.shortFromNow(ctx, s, network, this, ch, was) {
+				e.shut(ch)
+				ch = nil
+				continue
 			}
 			now.answers(i)
 			if tries == 1 {
 				now.came(i)
 			}
-			did, err = e.probeAndProve(ctx, ch, s.settings.Health.Targets, doubt)
+			most := knob(&provesRace)
+			if fresh {
+				most = knob(&provesShort)
+			}
+			did, err = e.probeAndProveIn(ctx, ch, s.settings.Health.Targets, most, doubt)
+			if fresh && ctx.Err() == nil && !e.shortsDo(network, this, ch, did, anyWay) {
+				e.shut(ch)
+				now.broughtLittle(i)
+				return nil, errShortsToo
+			}
 			if errors.Is(err, errChoked) {
 				now.silentAfter(i, this, true)
+				now.stoppedSoon(this, did)
 			}
 			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
 				break
@@ -1432,25 +1482,60 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		}
 		of := func(i int) config.Chain { return s.held().Chains[i] }
 		inTurn := func(i int) bool { return remembered != "" && of(i).Digest() == remembered || slices.Contains(well, i) }
-		r, ok := e.race(ctx, s, first, holds, e.turns(network, now, of, first, inTurn), try)
-		if !ok {
-			return stopped()
+		// Where they are stopped after few packets, one after another, one is made again
+		// over short connections meanwhile.
+		rctx, enough := context.WithCancel(ctx)
+		short := e.shortBeside(rctx, s, now, network, s.held().Chains, &before, try, enough)
+		little := func(i int) bool {
+			little, _ := e.carriesLittle(network, s.held().Chains, of(i), time.Now())
+			return little
 		}
+		known := map[int]bool{}
+		for _, i := range first {
+			known[i] = little(i)
+		}
+		turn := but(e.turns(network, now, of, first, inTurn), func(i int) bool {
+			return known[i] || !little(i) // it is since the round began (errNoShorts)
+		})
+		r, ok := e.race(rctx, s, first, holds, turn, try)
 		decided.Store(r.Chain != nil)
-		if r.Chain == nil && len(later) > 0 {
+		if ok && r.Chain == nil && len(later) > 0 {
 			e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
-			again, ok := e.race(ctx, s, later, holds, e.turns(network, now, of, later, inTurn), try)
-			if !ok {
-				return stopped()
-			}
+			var again chain.Result
+			again, ok = e.race(rctx, s, later, holds, e.turns(network, now, of, later, inTurn), try)
 			decided.Store(again.Chain != nil)
 			again.Failures = append(r.Failures, again.Failures...)
 			r = again
+		}
+		overShort := false
+		if r.Chain == nil && ctx.Err() == nil {
+			close(short.last)
+			if w := <-short.ended; w.Chain != nil {
+				for _, f := range failedNow.take() {
+					r.Failures = append(r.Failures, chain.Failure{Index: f.index, Err: f.err})
+				}
+				r.Chain, r.Index, ok, overShort = w.Chain, w.Index, true, true
+				decided.Store(true)
+			}
+		} else {
+			enough()
+			s.work.Go(func() {
+				if w := <-short.ended; w.Chain != nil {
+					e.shut(w.Chain)
+				}
+			})
+		}
+		enough()
+		if !ok {
+			return stopped()
 		}
 		failed := make([]failureOf, 0, len(r.Failures))
 		for _, f := range r.Failures {
 			if f.Index == r.Index || slices.ContainsFunc(failed, func(o failureOf) bool { return o.index == f.Index }) {
 				continue // it had another turn
+			}
+			if errors.Is(f.Err, errNoShorts) || errors.Is(f.Err, errShortsToo) {
+				continue // it came up, and was not wanted
 			}
 			failed = append(failed, failureOf{f.Index, f.Err})
 			if r.Chain != nil {
@@ -1461,24 +1546,43 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		failedNow.take()
 		e.noteRace(network, s.held().Chains, -1, failed, time.Now())
 		won, silent := now.end(r.Index)
-		if r.Chain != nil {
+		overLittle := now.littles()
+		if r.Chain != nil && !overShort {
 			e.noteTry(network, s.held().Chains, r.Index, won, time.Now())
 		}
-		e.settle(s.ctx, s, network, now, silent)
-		if r.Chain == nil && len(silent) > 0 {
-			// Every way that came up was stopped after its first packets,
-			// and no other did: the one that carried the most is taken all
-			// the same. Made again each time it is stopped, it carries a
-			// little.
+		if r.Chain == nil {
+			before.keep(silent, func(i int) bool { return e.shortable(network, of(i)) != nil })
+		} else {
+			e.settle(s.ctx, s, network, now, silent)
+		}
+		if r.Chain == nil && len(silent)+len(overLittle) > 0 {
+			// Every way that came up was stopped after its first packets, or
+			// brought too little over short connections, and no other did:
+			// the one that carried the most is taken all the same. Made again
+			// each time it is stopped, it carries a little.
 			slices.SortStableFunc(silent, func(a, b silentWay) int { return cmp.Compare(b.p.came, a.p.came) })
 			tries := make([]int, len(silent))
 			for k, w := range silent {
 				tries[k] = w.index
 			}
+			for _, i := range overLittle {
+				if !slices.Contains(tries, i) {
+					tries = append(tries, i)
+				}
+			}
 			e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
 			now, anyWay = newRound(), true
 			again, ok := e.race(ctx, s, tries, holds, nil, try)
 			anyWay = false
+			if again.Chain != nil {
+				// The others were stopped as well, where nothing comes on them still.
+				before.told(func(w *silentWay) {
+					if silentSince(s.ctx, w.ch, w.p.heard) {
+						e.limitProved(network, of(w.index), attempt{err: errChoked, proof: w.p})
+					}
+				})
+			}
+			before.letGo()
 			if !ok {
 				return stopped()
 			}
@@ -1781,7 +1885,12 @@ func (e *Engine) monitorFor(s *session) {
 			s.kindOn, s.kindFrom = kind, time.Now()
 		}
 		from := s.kindFrom
-		notes.little = func() bool { return e.littleSince(network, chains, c, from) }
+		notes.little = func() bool {
+			if _, short := e.overShort(network, c); short {
+				return false // each of its connections is to bring little (goshort.go)
+			}
+			return e.littleSince(network, chains, c, from)
+		}
 		// Only a session that can go on over another way, or a new
 		// connection, is left so soon: the streams of any other chain end
 		// with it, and it says nothing of whether its way answers.

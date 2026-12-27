@@ -10,6 +10,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // orderBench is an engine on a network, with what it saw of a profile's
@@ -73,7 +74,7 @@ func TestTheReadyWayIsAnotherKind(t *testing.T) {
 	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
 	var extras []*extra
 	for _, want := range []int{3, 2, 1, 0} {
-		got := b.e.nextWay(at, config.WaysStandby, extras, nil, b.now)
+		got := b.e.nextWay(at, config.WaysStandby, extras, nil, nil, b.now)
 		if got != want {
 			t.Fatalf("with %d kept ready the next is %d, not %d", len(extras), got, want)
 		}
@@ -81,13 +82,13 @@ func TestTheReadyWayIsAnotherKind(t *testing.T) {
 			extras = append(extras, &extra{index: got})
 		}
 	}
-	if got := b.e.nextWay(at, config.WaysSplit, nil, nil, b.now); got != 0 {
+	if got := b.e.nextWay(at, config.WaysSplit, nil, nil, nil, b.now); got != 0 {
 		t.Errorf("split begins with the chosen chain, not %d", got)
 	}
 	// The chosen chain over DNS: the kinds that held here first, and it
 	// is never kept again beside itself.
 	at.index = 6
-	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, b.now); got != 0 {
+	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, nil, b.now); got != 0 {
 		t.Errorf("the chosen chain over DNS, the first kept is %d, not 0", got)
 	}
 }
@@ -112,14 +113,14 @@ func TestTheReadyWayIsAtAnotherAddress(t *testing.T) {
 	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
 	resting := map[int]time.Time{}
 	for _, want := range []int{3, 4, 2, 1, 0} {
-		if got := b.e.nextWay(at, config.WaysStandby, nil, resting, b.now); got != want {
+		if got := b.e.nextWay(at, config.WaysStandby, nil, nil, resting, b.now); got != want {
 			t.Fatalf("with %d that could not be made, the next is %d, not %d", len(resting), got, want)
 		}
 		resting[want] = b.now.Add(time.Minute)
 	}
 	// On the way through the CDN, the ready one is to the server itself.
 	at.index = 3
-	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, b.now); got != 0 {
+	if got := b.e.nextWay(at, config.WaysStandby, nil, nil, nil, b.now); got != 0 {
 		t.Errorf("beside the way through the CDN: %d, not 0", got)
 	}
 }
@@ -249,8 +250,8 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	}
 	at := lookReply{index: 3, profile: config.Profile{Chains: b.chains}}
 	for _, i := range []int{
-		b.e.nextWay(at, config.WaysStandby, []*extra{{index: 1}, {index: 2}}, nil, b.now),
-		b.e.nextWay(lookReply{index: 1, profile: at.profile}, config.WaysStandby, []*extra{{index: 2}}, nil, b.now),
+		b.e.nextWay(at, config.WaysStandby, []*extra{{index: 1}, {index: 2}}, nil, nil, b.now),
+		b.e.nextWay(lookReply{index: 1, profile: at.profile}, config.WaysStandby, []*extra{{index: 2}}, nil, nil, b.now),
 	} {
 		if i == 0 {
 			t.Errorf("the kind that carried little lately is made beside the connection")
@@ -277,5 +278,99 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	b.e.wayNews(&session{}, b.chains[0])(transport.WayNews{Lost: true, Counted: true, Carried: 90 << 10, Received: 20 << 10, Addr: b.ip})
 	if little, _ := b.e.carriesLittle(b.net, b.chains, b.chains[0], time.Now()); !little {
 		t.Errorf("a way lost after 20 KiB does not make its kind one that carries little")
+	}
+}
+
+// Beside a session that goes over short connections one that carries on is looked for: of
+// the ways that are not known to be stopped so, one of another family than those being made
+// first; and those that failed here, which are not tried again beside another session, last.
+func TestTheOthersBesideShortConnections(t *testing.T) {
+	b := newOrderBench(t,
+		steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org", "fragment": nil, "hello": map[string]any{"as": "whole"}}), // 0 chosen
+		steadyChain(t, "scrambled", "203.0.113.30:9443", nil),                       // 1 failed here
+		steadyChain(t, "quic", "203.0.113.30:443", nil),                             // 2 not tried
+		steadyChain(t, "quic", "203.0.113.30:443", map[string]any{"first": "stun"}), // 3 not tried
+		steadyChain(t, "reality", "203.0.113.30:8443", nil),                         // 4 stopped as the chosen one is
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),                               // 5 not tried
+	)
+	b.e.note(b.net, b.chains[1], failedOnce, b.now)
+	at := lookReply{index: 0, profile: config.Profile{Chains: b.chains}}
+	inTurn := func() (order []int) {
+		making := map[int]bool{}
+		for range b.chains {
+			i := b.e.nextWay(at, config.WaysStandby, nil, making, nil, b.now)
+			if i < 0 {
+				break
+			}
+			order, making[i] = append(order, i), true
+		}
+		return order
+	}
+	if got, want := inTurn(), []int{2, 5, 4, 3, 0}; !slices.Equal(got, want) {
+		t.Errorf("beside one connection the others are made in the order %v, not %v", got, want)
+	}
+	for _, i := range []int{0, 4} {
+		b.e.limitStopped(b.net, b.chains[i], transport.WayNews{Made: b.now.Add(-2 * time.Second), Lived: time.Second, Received: 30 << 10, Count: wire.Count{Passed: 50}})
+	}
+	if !b.e.shortable(b.net, b.chains[0]).GoShort() {
+		t.Fatal("the chosen way does not go over short connections")
+	}
+	if got, want := inTurn(), []int{2, 5, 3, 1}; !slices.Equal(got, want) {
+		t.Errorf("beside short connections the others are made in the order %v, not %v", got, want)
+	}
+	// Where the server takes none, the session goes over a connection as before.
+	b.e.saidTakes(b.chains[0].Peer(), false)
+	if got, want := inTurn(), []int{2, 5, 4, 3, 0}; !slices.Equal(got, want) {
+		t.Errorf("with a server that takes no short connections the others are made in the order %v, not %v", got, want)
+	}
+}
+
+// Of the kinds that brought little where a way over DNS carried, those known to be stopped
+// after few packets are of use over short connections: one of each is tried ahead of the ways
+// over DNS, where the server takes such or never said; not where each carries too little for
+// that, nor in pieces, as none goes over such then.
+func TestThoseThatGoOverShortConnectionsComeBeforeDNS(t *testing.T) {
+	cdn := func(form string) config.Chain {
+		return steadyChain(t, "cdn", "cdn.example.org:443", map[string]any{"host": "cdn.example.org", "fragment": nil, "hello": map[string]any{"as": form}})
+	}
+	reality := func(fragment any) config.Chain {
+		return steadyChain(t, "reality", "203.0.113.30:8443", map[string]any{"fragment": fragment})
+	}
+	chains := []config.Chain{
+		cdn("whole"),   // 0
+		cdn("split"),   // 1
+		reality(true),  // 2 in pieces
+		reality(false), // 3 whole
+		reality(map[string]any{"name_only": true, "size": 1}),                    // 4 its name in pieces
+		steadyChain(t, "tls", "203.0.113.30:443", nil),                           // 5 carries on, as far as is known
+		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}), // 6 over DNS
+	}
+	tries := []int{0, 1, 2, 3, 4, 5, 6}
+	for _, one := range []struct {
+		what         string
+		packets      int
+		says, takes  bool
+		first, later []int
+	}{
+		{"a server that never said", 50, false, false, []int{0, 3, 5, 6}, []int{1, 2, 4}},
+		{"one that takes short connections", 50, true, true, []int{0, 3, 5, 6}, []int{1, 2, 4}},
+		{"one that takes none", 50, true, false, []int{5, 6}, []int{0, 1, 2, 3, 4}},
+		{"each stopped after too few packets", 20, true, true, []int{5, 6}, []int{0, 1, 2, 3, 4}},
+	} {
+		b := newOrderBench(t, chains...)
+		b.e.noteCarried(b.net, chains, chains[6], true, b.now.Add(-3*time.Minute))
+		for _, c := range chains[:5] {
+			b.e.noteCarried(b.net, chains, c, false, b.now.Add(-2*time.Minute))
+		}
+		for _, i := range []int{0, 3} {
+			b.e.limitStopped(b.net, chains[i], transport.WayNews{Made: b.now.Add(-2 * time.Second), Lived: time.Second, Received: uint64(one.packets) * 600, Count: wire.Count{Passed: one.packets}})
+		}
+		if one.says {
+			b.e.saidTakes(chains[0].Peer(), one.takes)
+		}
+		first, later := b.e.split(b.net, chains, tries, b.now)
+		if !slices.Equal(first, one.first) || !slices.Equal(later, one.later) {
+			t.Errorf("%s: first %v, later %v; want %v, %v", one.what, first, later, one.first, one.later)
+		}
 	}
 }

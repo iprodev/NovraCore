@@ -14,6 +14,7 @@ package wire
 import (
 	"context"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -70,6 +71,38 @@ type Meter struct {
 	// noted from then on is.
 	open []io.Closer
 	cut  bool
+	// parts are the Meters of what is counted here too (Adopt), and past what those
+	// counted that are no more, with pastTaken of Taken.
+	parts     map[*Meter]struct{}
+	past      Count
+	pastTaken uint64
+}
+
+// Adopt has m count what part does too, until Leave: many connections are one way's.
+func (m *Meter) Adopt(part *Meter) {
+	m.mu.Lock()
+	if m.parts == nil {
+		m.parts = map[*Meter]struct{}{}
+	}
+	m.parts[part] = struct{}{}
+	cut := m.cut
+	m.mu.Unlock()
+	if cut {
+		part.Cut()
+	}
+}
+
+// Leave has m keep what part counted so far, and count no more of it: its connections are
+// about to be closed.
+func (m *Meter) Leave(part *Meter) {
+	c, _ := part.Count()
+	taken := part.Taken()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.parts[part]; ok {
+		delete(m.parts, part)
+		m.past, m.pastTaken = m.past.and(c), m.pastTaken+taken
+	}
 }
 
 // socket notes one of the way's sockets, to be closed by Cut.
@@ -92,11 +125,14 @@ func (m *Meter) Cut() {
 		return
 	}
 	m.mu.Lock()
-	open := m.open
+	open, parts := m.open, slices.Collect(maps.Keys(m.parts))
 	m.open, m.cut = nil, true
 	m.mu.Unlock()
 	for _, c := range open {
 		c.Close()
+	}
+	for _, p := range parts {
+		p.Cut()
 	}
 }
 
@@ -233,7 +269,21 @@ func (m *Meter) Taken() uint64 {
 	for _, raw := range m.tcp {
 		n += taken(raw)
 	}
-	return n
+	for p := range m.parts {
+		n += p.Taken()
+	}
+	return n + m.pastTaken
+}
+
+// Owes reports whether the far end has not yet taken something that went on the
+// connections over TCP noted; false where the system does not tell.
+func (m *Meter) Owes() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.ContainsFunc(m.tcp, owes)
 }
 
 // Count is what the connections noted, and still open, have sent and had: ok
@@ -255,6 +305,14 @@ func (m *Meter) Count() (c Count, ok bool) {
 		if one, has := connection(raw); has {
 			c, ok = c.and(one), true
 		}
+	}
+	for p := range m.parts {
+		if one, has := p.Count(); has {
+			c, ok = c.and(one), true
+		}
+	}
+	if m.past != (Count{}) {
+		c, ok = c.and(m.past), true
 	}
 	return c, ok
 }

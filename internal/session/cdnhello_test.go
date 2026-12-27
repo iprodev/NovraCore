@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"testing"
 
@@ -60,5 +61,20 @@ func TestAWayStoppedBehindANameIsMadeBehindAnother(t *testing.T) {
 				t.Errorf("told of as stopped: %v", stoppedAt)
 			}
 		})
+	}
+}
+
+// That a decoy got an answer is in the ordinary log once for each name, however many
+// connections a way makes behind it; over short ones they are several a second.
+func TestTheLogSaysOnceForEachNameThatADecoyWasAnswered(t *testing.T) {
+	s := &helloTLS{}
+	for i, name := range []string{"a.example.test", "a.example.test", "b.example.test", "a.example.test", "b.example.test"} {
+		want := slog.LevelDebug
+		if i == 0 || i == 2 {
+			want = slog.LevelInfo
+		}
+		if got := s.says(name); got != want {
+			t.Errorf("connection %d, behind %s: %v, want %v", i+1, name, got, want)
+		}
 	}
 }

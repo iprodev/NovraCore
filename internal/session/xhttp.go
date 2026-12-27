@@ -306,6 +306,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s.logger = logger.With("component", XHTTPName)
+	s.tunnel.part = xhttpPart
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
 }
@@ -483,7 +484,8 @@ func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() ports, closeRT
 // xhttpRequests are how one leg's requests go.
 type xhttpRequests struct {
 	http.RoundTripper
-	h2    bool // over HTTP/2 or HTTP/3, many at once on one connection
+	h2    bool     // over HTTP/2 or HTTP/3, many at once on one connection
+	under net.Conn // the connection of HTTP/2
 	close func()
 	// ports, if set, is what goes on over another port of the device's.
 	ports func() ports
@@ -516,7 +518,7 @@ func (s *XHTTP) requests(ctx context.Context) (rt *xhttpRequests, shown string, 
 			begun.Close()
 			return nil, shown, fmt.Errorf("session xhttp: HTTP/2: %w", err)
 		}
-		return &xhttpRequests{RoundTripper: cc, h2: true, close: func() { cc.Close() }, settled: settled}, shown, nil
+		return &xhttpRequests{RoundTripper: cc, h2: true, under: begun, close: func() { cc.Close() }, settled: settled}, shown, nil
 	}
 	var first sync.Once
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -597,7 +599,7 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 		return nil, shown, handshakeError(ctx, err)
 	}
 	rt.settled()
-	l = &leg{conn: secure, raw: c.conn, shown: shown, close: func() { c.close() }}
+	l = &leg{conn: secure, raw: c.conn, under: rt.under, shown: shown, close: func() { c.close() }}
 	if rt.h2 {
 		// Over the connection that brings the session's answers too.
 		l.news = c.news

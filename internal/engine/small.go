@@ -115,11 +115,21 @@ func (e *Engine) dnsCarried(network string, chains []config.Chain, now time.Time
 }
 
 // carriesLittle reports whether c's kind comes after the ways over DNS on
-// network: a way over DNS carried there, and of the chains of c's kind the
+// network, as it brought little there (broughtLittle), and is of no use over
+// short connections either (goshort.go): of those each is to bring little.
+func (e *Engine) carriesLittle(network string, chains []config.Chain, c config.Chain, now time.Time) (little, lately bool) {
+	if e.goesWell(network, c) {
+		return false, false
+	}
+	return e.broughtLittle(network, chains, c, now)
+}
+
+// broughtLittle reports whether c's kind brought little on network: a way
+// over DNS carried there, and of the chains of c's kind the
 // last that was given up, or lost, carrying little was so later than any
 // carried enough or took the session after a proof, within smallFor;
 // lately is that it was so within its retryAfter.
-func (e *Engine) carriesLittle(network string, chains []config.Chain, c config.Chain, now time.Time) (little, lately bool) {
+func (e *Engine) broughtLittle(network string, chains []config.Chain, c config.Chain, now time.Time) (little, lately bool) {
 	if c.OverDNS() || !e.dnsCarried(network, chains, now) {
 		return false, false
 	}

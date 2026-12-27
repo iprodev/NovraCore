@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,10 +25,14 @@ import (
 	"github.com/iprodev/novracore/server"
 )
 
+// portsGiven are the ports loopbackPort gave: one given once is not given again, or two
+// ways of a server might be on the same.
+var portsGiven sync.Map
+
 // loopbackPort finds a port free on the loopback for both TCP and UDP.
 func loopbackPort(t *testing.T) int {
 	t.Helper()
-	for range 20 {
+	for range 40 {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -35,8 +40,11 @@ func loopbackPort(t *testing.T) int {
 		port := ln.Addr().(*net.TCPAddr).Port
 		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
 		ln.Close()
-		if err == nil {
-			pc.Close()
+		if err != nil {
+			continue
+		}
+		pc.Close()
+		if _, given := portsGiven.LoadOrStore(port, true); !given {
 			return port
 		}
 	}

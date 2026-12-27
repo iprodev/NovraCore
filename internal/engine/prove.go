@@ -47,6 +47,9 @@ var (
 	provesMost   = 10 * time.Second
 	provesRace   = 5 * time.Second
 	provesMove   = 3 * time.Second
+	// provesShort is how soon short connections have to bring what the first way over them is
+	// filled with (shortsDo).
+	provesShort = 3 * time.Second
 	// settleMost is the longest a way that went silent is waited for to
 	// answer once another connection does: a line that stalled lets a new
 	// one through first, and what was under way on an old one some seconds
@@ -173,6 +176,11 @@ func silentMost(p transport.Proof) time.Duration {
 // Both are asked at once. Where the way is choked the error is errChoked.
 // On an error ch's stages are left quiet. doubt is prove's.
 func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []string, doubt func()) (proof, error) {
+	return e.probeAndProveIn(ctx, ch, targets, knob(&provesRace), doubt)
+}
+
+// probeAndProveIn is probeAndProve, what the way is filled with waited for most at the longest.
+func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets []string, most time.Duration, doubt func()) (proof, error) {
 	quiet(ch, true)
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -184,13 +192,26 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 			cancel()
 		}
 	}()
-	p := prove(pctx, ch, knob(&provesRace), doubt)
+	p := prove(pctx, ch, most, doubt)
 	if p.health == choked {
 		cancel()
 		<-probed
 		return p, errChoked
 	}
-	if err := probedOrTaken(ch, probed); err != nil {
+	// Silent after all, before what was asked was answered, or since.
+	wentSilent := func() (proof, error) {
+		if now, ok := provesOf(ch); ok {
+			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+		}
+		p.health = choked
+		return p, errChoked
+	}
+	switch err := probedOrTaken(ch, probed); {
+	case errors.Is(err, errChoked):
+		cancel()
+		<-probed
+		return wentSilent()
+	case err != nil:
 		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}
 	itself := answersItself(ctx, ch)
@@ -198,11 +219,7 @@ func (e *Engine) probeAndProve(ctx context.Context, ch *chain.Chain, targets []s
 	case ctx.Err() != nil:
 		return p, ctx.Err()
 	case !itself:
-		if now, ok := provesOf(ch); ok {
-			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
-		}
-		p.health = choked
-		return p, errChoked
+		return wentSilent()
 	}
 	quiet(ch, false)
 	return p, nil
@@ -235,7 +252,9 @@ func answersItself(ctx context.Context, ch *chain.Chain) bool {
 }
 
 // probedOrTaken waits for what the probe of ch comes to, or for its server to
-// have taken enough over its way.
+// have taken enough over its way; or for the way, one that is filled, to go
+// silent, which it may do later than it was looked at for that (prove), having
+// carried others' bytes: errChoked.
 func probedOrTaken(ch *chain.Chain, probed <-chan error) error {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -244,8 +263,13 @@ func probedOrTaken(ch *chain.Chain, probed <-chan error) error {
 		case err := <-probed:
 			return err
 		case <-tick.C:
-			if own, ok := ownOf(ch); ok && own.Taken >= provesTaken {
+			own, ok := ownOf(ch)
+			switch p, filled := provesOf(ch); {
+			case !ok:
+			case own.Taken >= provesTaken:
 				return nil
+			case filled && own.Silent >= silentMost(p) && !movingOf(ch):
+				return errChoked
 			}
 		}
 	}
@@ -309,6 +333,14 @@ type round struct {
 	mute     map[string]bool
 	under    map[int]formTry
 	gone     []formTry
+	// few are the kinds and forms of those that came up and were stopped after few packets,
+	// and nameless, that one of them had no name of its own to be seen; oneMore, if set, is
+	// called as one more is noted (goshort.go).
+	few      map[string]bool
+	nameless bool
+	oneMore  func()
+	// little are the chains that came up over short connections and brought too little (errShortsToo).
+	little []int
 }
 
 // formTry is a try of a way that begins in one of the forms: to what server, by
@@ -525,12 +557,16 @@ func (r *round) decoyWithin(by road, d time.Duration) bool {
 // the round is over.
 func (r *round) went(index int, ch *chain.Chain, p proof) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.over {
+		r.mu.Unlock()
 		go ch.Close()
 		return
 	}
 	r.silent = append(r.silent, silentWay{index, ch, p})
+	r.mu.Unlock()
+	if r.oneMore != nil {
+		r.oneMore()
+	}
 }
 
 // end ends the round, and returns how chain index connected, if it did, and
@@ -541,6 +577,20 @@ func (r *round) end(index int) (attempt, []silentWay) {
 	silent := r.silent
 	r.over, r.silent = true, nil
 	return r.tries[index], silent
+}
+
+// broughtLittle notes that chain i came up over short connections, and brought too little;
+// littles are those that did.
+func (r *round) broughtLittle(i int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.little = append(r.little, i)
+}
+
+func (r *round) littles() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.little)
 }
 
 // besides reports whether another chain than index answered later than a

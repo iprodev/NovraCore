@@ -383,3 +383,66 @@ func TestWritesInOnePiece(t *testing.T) {
 		t.Fatalf("got %q after %v", b, time.Since(began))
 	}
 }
+
+// stopped passes on only the first of what is written to it once most is set, and drops the
+// rest without a word, as a network that stops a connection after so much.
+type stopped struct {
+	io.ReadWriteCloser
+	mu   sync.Mutex
+	most int // -1: all of it
+}
+
+func (s *stopped) after(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.most = n
+}
+
+func (s *stopped) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	n := len(p)
+	if s.most >= 0 {
+		n = min(n, s.most)
+		s.most -= n
+	}
+	s.mu.Unlock()
+	if n > 0 {
+		if _, err := s.ReadWriteCloser.Write(p[:n]); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+// The first thing said goes in one piece with the next, but can be read though the network
+// stops the next on its way: a client knows of a welcome that much came with, and does not
+// wait for all of it.
+func TestTheFirstOfAPieceIsReadByItself(t *testing.T) {
+	priv, pub, _ := GenerateKey()
+	a, b := net.Pipe()
+	below := &stopped{ReadWriteCloser: a, most: -1}
+	srv := make(chan *Conn, 1)
+	go func() {
+		c, _, err := Accept(b, priv, everyone)
+		if err != nil {
+			t.Error(err)
+		}
+		srv <- c
+	}()
+	cli, err := Client(below, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := <-srv
+	below.after(4 << 10)
+	cli.Cork(time.Second)
+	go func() {
+		cli.Write([]byte("welcome"))
+		cli.Write(make([]byte, 15<<10))
+	}()
+	b.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 7)
+	if _, err := io.ReadFull(s, got); err != nil || string(got) != "welcome" {
+		t.Errorf("read %q, %v", got, err)
+	}
+}

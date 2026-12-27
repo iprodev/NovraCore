@@ -3,17 +3,25 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/wire"
+	"github.com/iprodev/novracore/server"
 )
 
 // What a network lets the server's ports through is known by network, to all
@@ -160,6 +168,35 @@ func TestLimitsAreLearnedByKind(t *testing.T) {
 	}
 }
 
+// Where the user set nothing it goes as each server's owner has it: with each new
+// connection, and from the start of the next run; and what the user set goes before that.
+func TestWhoSaysWhetherLimitsAreLearned(t *testing.T) {
+	a, b := novraChain(t, "tls", map[string]any{"server": "a.example.org:443", "server_key": "b25l"}), novraChain(t, "tls", map[string]any{"server": "b.example.org:443", "server_key": "dHdv"})
+	if a.Peer() == b.Peer() || a.Peer() == "" {
+		t.Fatalf("%q and %q are to be two servers", a.Peer(), b.Peer())
+	}
+	mem := &hintMemory{hints: map[string]relay.Hints{a.Peer(): {Learn: config.LearnOff}}}
+	e := New(Config{Memory: mem, Network: func() string { return "wifi 1a2b" }})
+	is := func(when string, toA, toB bool) {
+		t.Helper()
+		if gotA, gotB := e.envAlone(a).Limits() != nil, e.envAlone(b).Limits() != nil; gotA != toA || gotB != toB {
+			t.Errorf("%s: to the first it is learned: %v, to the second %v; want %v and %v", when, gotA, gotB, toA, toB)
+		}
+	}
+	is("nothing said", true, true)
+	e.ownersSaid([]config.Chain{a, b})
+	is("the first server's owner turned it off", false, true)
+	e.ApplyWays(config.WaysSettings{Learn: config.LearnAuto})
+	is("and the user on", true, true)
+	e.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
+	is("the user off", false, false)
+	e.ApplyWays(config.WaysSettings{})
+	e.ownerSays(a.Peer(), "")
+	is("the owner on again", true, true)
+	e.ownerSays(b.Peer(), config.LearnOff)
+	is("the other's off", true, false)
+}
+
 // The server is told how often a QUIC way went on over another of its ports,
 // how many the network had stopped, after how many packets each, and whether
 // it helped that the next began as a call does.
@@ -185,4 +222,91 @@ func TestPortsAreTold(t *testing.T) {
 	if try, _ := tryOf(c, attempt{proof: proof{health: healthy, count: count}}); try.Moves != 0 || try.StopsAt != nil {
 		t.Errorf("of a way that kept its port: %+v", try)
 	}
+}
+
+// Where the owner of the server turned it off, the engine says so once it is connected, for
+// a client's switch to show it; and no more once they turn it on again.
+func TestTheOwnersWordIsInTheStatus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	priv, _, _ := server.GenerateKey()
+	if err := os.WriteFile(filepath.Join(dir, "server.key"), []byte(server.FormatKey(priv)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hemn, _ := server.NewUser("hemn")
+	at, api := fmt.Sprintf("127.0.0.1:%d", freePort(t)), fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	f := &server.File{
+		Exit:     server.Exit{AllowPrivate: true},
+		Inbounds: []server.Inbound{{Type: server.InboundScrambled, Listen: at, Address: at, Secret: "ffeeddccbbaa99887766554433221100"}},
+		Users:    []server.User{hemn},
+		State:    "state.json",
+		Learn:    config.LearnOff,
+		API:      &server.API{Listen: api, Token: server.NewToken()},
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := f.WriteFile(path); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(sctx) }()
+	t.Cleanup(func() { stop(); <-done })
+	waitFor(t, 10*time.Second, "the server listens", func() bool {
+		conn, err := net.Dial("tcp", at)
+		if err == nil {
+			conn.Close()
+		}
+		return err == nil
+	})
+	link, err := srv.UserLink("hemn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := &hintMemory{hints: map[string]relay.Hints{}, places: map[string]relay.Place{}}
+	connected := func() (*Engine, func()) {
+		e := New(Config{Registry: builtin.Registry(), Logger: testLog(t), Memory: mem, Network: func() string { return "wifi 1a2b" }})
+		ectx, stop := context.WithCancel(ctx)
+		over := make(chan struct{})
+		go func() { e.Run(ectx); close(over) }()
+		settings := config.DefaultSettings()
+		settings.SOCKS5.Listen = "127.0.0.1:0"
+		settings.Health.Targets, settings.Discovery.Enabled = nil, false
+		if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		awaitThat(t, 20*time.Second, "not connected", func() bool { return e.Status().State == StateConnected })
+		return e, func() { stop(); <-over }
+	}
+	e, end := connected()
+	awaitThat(t, 20*time.Second, "that the owner turned it off is not said", func() bool { return e.Status().LearnOff })
+	if err := e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.Status().LearnOff {
+		t.Error("it is said still with nothing connected")
+	}
+	end()
+
+	req, _ := http.NewRequest(http.MethodPut, "http://"+api+"/api/learn", strings.NewReader(`{"learn":"auto"}`))
+	req.Header.Set("Authorization", "Bearer "+f.API.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Body.Close(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/learn: %s", resp.Status)
+	}
+	// Known from the last time until the server is asked again.
+	e, end = connected()
+	defer end()
+	awaitThat(t, 20*time.Second, "it is said to be off, though the owner turned it on", func() bool { return !e.Status().LearnOff })
 }

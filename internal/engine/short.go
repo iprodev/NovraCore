@@ -20,6 +20,10 @@ import (
 // one like it brought more than any way is filled with.
 const shortFor = 24 * time.Hour
 
+// didLately is how much a way did on a network, once and some hours ago at the least, that is
+// known to work there (Tally.OK and Held).
+const didLately = 0.25
+
 // noteShort notes that a way of c, which had brought so much, was stopped by
 // network lived after it was made, if that was soon after it was taken, and
 // reports whether it was.
@@ -90,7 +94,9 @@ func (t *Tally) wasShort(now time.Time) bool {
 }
 
 // shorts are those of chains a way like which was stopped soon after it was
-// taken, on network, lately: of another profile too, where both go to a CDN.
+// taken, on network, lately: of another profile too, where both go to a CDN; and those
+// of whose kind each connection is known to be stopped after few packets, where their
+// server takes short ones.
 func (e *Engine) shorts(network string, chains []config.Chain, now time.Time) map[int]bool {
 	f := &e.freshTallies
 	f.mu.Lock()
@@ -106,12 +112,9 @@ func (e *Engine) shorts(network string, chains []config.Chain, now time.Time) ma
 		}
 	}
 	f.mu.Unlock()
-	if !toCDN && len(stopped) == 0 {
-		return nil
-	}
 	out := map[int]bool{}
 	for i, c := range chains {
-		if toCDN && throughCDN(c) || slices.ContainsFunc(stopped, func(s config.Chain) bool { return alike(s, c) }) {
+		if toCDN && throughCDN(c) || slices.ContainsFunc(stopped, func(s config.Chain) bool { return alike(s, c) }) || e.stoppedAfter(network, c).Few() > 0 && !e.saidNoShorts(c.Peer()) {
 			out[i] = true
 		}
 	}
@@ -134,19 +137,42 @@ func alike(a, b config.Chain) bool {
 
 // shortLast puts, of tries, those a way like which was stopped soon after it was
 // taken on network after the others, the order otherwise kept: they would only
-// be found to stop again.
+// be found to stop again. Those that can go over short connections there are before the
+// ones of the others that failed there lately, and those not tried there but for the first:
+// another is looked for beside a session that goes so (goshort.go).
 func (e *Engine) shortLast(network string, chains []config.Chain, tries []int, now time.Time) []int {
 	short := e.shorts(network, chains, now)
 	if len(short) == 0 {
 		return tries
 	}
-	var first, last []int
+	// The others; and of those, where some can go over short connections, the ones that are
+	// to be ahead of these, and behind them.
+	var others, ahead, behind, failed []int
+	var shorts, last, never []int
+	untried := false
 	for _, i := range tries {
-		if short[i] {
+		switch c := chains[i]; {
+		case e.mayGoShort(network, c):
+			shorts = append(shorts, i)
+		case e.stoppedAfter(network, c).Few() > 0 && !e.saidNoShorts(c.Peer()):
+			never = append(never, i) // nor can it go over short connections
+		case short[i]:
 			last = append(last, i)
-		} else {
-			first = append(first, i)
+		default:
+			others = append(others, i)
+			switch t := e.tally(network, chains[i], now); {
+			case t.score(0.5) < 0.5:
+				failed = append(failed, i)
+			case t.OK+t.Held >= didLately || !untried:
+				untried = untried || t.OK+t.Held < didLately
+				ahead = append(ahead, i)
+			default:
+				behind = append(behind, i)
+			}
 		}
 	}
-	return append(first, last...)
+	if len(shorts) > 0 {
+		others = slices.Concat(ahead, shorts, behind, failed)
+	}
+	return slices.Concat(others, last, never)
 }

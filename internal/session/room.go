@@ -60,6 +60,8 @@ func (d *durable) ahead() (n, turn int, ok bool) {
 		return 0, 0, false
 	case p != nil && p.last:
 		return dnsAhead, dnsTurn, true
+	case p != nil && p.short:
+		return shortAhead, slowTurn, true
 	case d.cfg.queued <= 0:
 		return 0, 0, false
 	case p == nil:

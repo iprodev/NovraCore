@@ -35,7 +35,8 @@ func (b *kindsBench) connectedOver(t *testing.T) (first string, took time.Durati
 // A network stops every connection over TLS after 80 KB: more than a way is
 // filled with before it is taken. The first time there one is taken, and left
 // for another way within 10 s; and after that, for another profile too, the
-// engine says it is connected only over a way that goes on.
+// engine says it is connected only over a way that goes on. (Where what a connection
+// carries is not learned: goshort_test.go has what is done where it is.)
 func TestAWayStoppedSoonAfterItWasTaken(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -43,6 +44,9 @@ func TestAWayStoppedSoonAfterItWasTaken(t *testing.T) {
 	if err := b.e.Disconnect(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// (What is learned of the kind has it tried after the others, on every profile.)
+	b.settings.Ways.Learn = config.LearnOff
+	b.e.ApplyWays(b.settings.Ways)
 	b.tls.most.Store(80 << 10)
 	began := time.Now()
 	first, took, then := b.connectedOver(t)

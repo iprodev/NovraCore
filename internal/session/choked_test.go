@@ -24,11 +24,22 @@ type chokingWay struct {
 	// within is how long each is carried; 0, as long as it is there.
 	within atomic.Int64
 	slow   atomic.Int64 // how long the server's first word on each takes more
+	mute   atomic.Int32 // nothing goes through each so-manieth from its start; 0, none
 	made   atomic.Int32
 
 	mu    sync.Mutex
-	times []time.Time   // when each connection was made
-	stall chan struct{} // closed when the stall ends
+	times []time.Time    // when each connection was made
+	stops []*atomic.Bool // that nothing goes through each any more
+	stall chan struct{}  // closed when the stall ends
+}
+
+// stopAll has nothing go through the connections there are any more. The next go on.
+func (w *chokingWay) stopAll() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, stop := range w.stops {
+		stop.Store(true)
+	}
 }
 
 func newChokingWay(t *testing.T, target string) *chokingWay {
@@ -58,12 +69,14 @@ func newChokingWay(t *testing.T, target string) *chokingWay {
 				c.Close()
 				continue
 			}
-			w.made.Add(1)
+			n, mute := w.made.Add(1), w.mute.Load()
+			var choked atomic.Bool
+			choked.Store(mute > 0 && n%mute == 0)
 			w.mu.Lock()
 			w.times = append(w.times, time.Now())
+			w.stops = append(w.stops, &choked)
 			conns = append(conns, c, s)
 			w.mu.Unlock()
-			var choked atomic.Bool
 			if d := w.within.Load(); d > 0 {
 				time.AfterFunc(time.Duration(d), func() { choked.Store(true) })
 			}

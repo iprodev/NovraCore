@@ -181,6 +181,9 @@ func (f *flow) room(d time.Duration, most int, now time.Time) int {
 
 // roomOn is how many bytes w may have under way. Under mu.
 func (d *durable) roomOn(w *way, now time.Time) int {
+	if w.short {
+		return shortWindow
+	}
 	if d.cfg.queued <= 0 || w.last {
 		return d.cfg.wayWindow
 	}

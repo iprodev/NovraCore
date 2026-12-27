@@ -130,6 +130,25 @@ type OwnWay struct {
 	Count wire.Count
 	// Shown is the name a decoy showed on it (Shows).
 	Shown string
+	// Short is WayNews.Short.
+	Short *ShortWay
+}
+
+// ShortWay is how a way fares that is made of many short connections, where the network
+// stops each after a few packets (package short).
+type ShortWay struct {
+	// Made is how many there were; Late, on how many something did not come in time, and
+	// Stopped, how many of those the network had stopped.
+	Made, Late, Stopped int
+	// Packets is after how many packets the network stops one, as far as is known; Setup,
+	// how many making one takes; and Share, how many bytes each is to carry.
+	Packets, Setup, Share int
+}
+
+// User is implemented by stages that are told when their chain becomes the one in use
+// (Env.Beside).
+type User interface {
+	InUse()
 }
 
 // Taker is implemented by stages that carry a session: Taken is how many of its
@@ -151,6 +170,10 @@ type Mover interface {
 // be taken for one that carries: a network that stops a connection after
 // its first packets, ten or a few dozen, has stopped it by then.
 const ProofSize = 64 << 10
+
+// ShortProofSize is as much for a way over short connections, the first there: more than one
+// or two of them carry, so that it is seen whether the network lets them do.
+const ShortProofSize = 24 << 10
 
 // ProofMost is the most a way is filled with: where one that brought ProofSize
 // was stopped soon after, those made next on the network are to bring more

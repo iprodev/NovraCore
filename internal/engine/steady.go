@@ -103,8 +103,10 @@ type pairAt struct {
 	held  time.Time   // when one last held
 	// lastYoung is when one was last lost young.
 	lastYoung time.Time
-	until     time.Time // resting until
-	rests     int       // how often it rested
+	// few is when a connection of it was last stopped after few packets (goshort.go).
+	few   time.Time
+	until time.Time // resting until
+	rests int       // how often it rested
 	// triedResting is when it was tried while it rested: once a rest.
 	triedResting time.Time
 	// carried is what the last of them lost young had brought.
@@ -544,6 +546,24 @@ func (st *steady) youngHere(network string, c config.Chain) bool {
 	return p != nil && !p.lastYoung.IsZero() && p.held.Before(p.lastYoung)
 }
 
+// noteFew notes that a connection of c's kind to c's address was stopped after few packets on
+// network, now.
+func (st *steady) noteFew(network string, c config.Chain, now time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if k := st.pairOf(c); k != "" {
+		st.net(network).pair(k).few = now
+	}
+}
+
+// fewHere reports whether one was within fewFor.
+func (st *steady) fewHere(network string, c config.Chain, now time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.pairAtLocked(network, c)
+	return p != nil && !p.few.IsZero() && now.Sub(p.few) < fewFor
+}
+
 // restsFor reports whether c is not to be tried on network but once the
 // others failed: its kind rests at its address, or its address rests and
 // its kind did not hold on the network.
@@ -636,10 +656,13 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 	now := time.Now()
 	if n.Lost && n.Choked {
 		e.limitStopped(network, c, n)
+		if e.shortable(network, c).Few() > 0 {
+			defer s.pokeWays() // it may have to go over short connections
+		}
 	}
 	e.fateOf(s, network, c, n)
-	short := n.Lost && n.Counted && e.noteShort(network, c, n.Received, n.Lived, now)
-	if n.Lost || n.Held {
+	short := n.Short == nil && n.Lost && n.Counted && e.noteShort(network, c, n.Received, n.Lived, now)
+	if n.Short == nil && (n.Lost || n.Held) {
 		e.noteLong(network, s.held().Chains, c, n.Received)
 	}
 	if n.Left || n.Held && n.Received < transport.ProofSize {
@@ -670,7 +693,7 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 func (e *Engine) wayStopped(s *session, network string, c config.Chain, own transport.OwnWay) {
 	e.newsOf(s, network, c, transport.WayNews{
 		Lost: true, Counted: true, Choked: true, Err: errChoked,
-		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Carried: own.Carried, Received: own.Received, Count: own.Count, Shown: own.Shown, Idle: own.Idle,
+		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Carried: own.Carried, Received: own.Received, Count: own.Count, Shown: own.Shown, Idle: own.Idle, Short: own.Short,
 	})
 }
 

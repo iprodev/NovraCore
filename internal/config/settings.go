@@ -222,9 +222,10 @@ type WaysSettings struct {
 	// what the engine knows of the ways here is fresh when the one in use
 	// is lost (not in a battery or data saver); "off", never.
 	Check string `json:"check,omitempty"`
-	// Learn: LearnAuto, or "" for that, how much a network lets a connection carry
-	// before it stops it without a word is learned, by network and kind of way, and each
-	// goes on over another before that; LearnOff, never.
+	// Learn: LearnAuto, how much a network lets a connection carry before it stops it
+	// without a word is learned, by network and kind of way, and each goes on over another
+	// before that; LearnOff, never; "", as each server's owner says, which is LearnAuto
+	// where they say nothing.
 	Learn string `json:"learn,omitempty"`
 }
 
@@ -233,9 +234,6 @@ const (
 	LearnAuto = "auto"
 	LearnOff  = "off"
 )
-
-// Learns reports whether how much a network lets a connection carry is learned.
-func (w WaysSettings) Learns() bool { return w.Learn != LearnOff }
 
 // CheckOff is WaysSettings.Check for no checks of the other ways.
 const CheckOff = "off"

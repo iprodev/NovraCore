@@ -12,6 +12,7 @@ import (
 	"github.com/xtaci/smux"
 
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/short"
 )
 
 // maxSessionsPerUser is how many sessions that can move a user may have at
@@ -26,6 +27,10 @@ type Sessions struct {
 	mu     sync.Mutex
 	byName map[sessionName]*serverSession
 	byUser map[[noise.KeySize]byte][]*serverSession
+	// shorts are the ways that are made of short connections, by user and name.
+	shorts map[sessionName]*short.Stream
+	// seats are the places of each device's connections, where a way has only so many.
+	seats seats
 }
 
 type sessionName struct {
@@ -43,7 +48,7 @@ type serverSession struct {
 
 // NewSessions returns an empty keeper of sessions.
 func NewSessions() *Sessions {
-	return &Sessions{byName: map[sessionName]*serverSession{}, byUser: map[[noise.KeySize]byte][]*serverSession{}}
+	return &Sessions{byName: map[sessionName]*serverSession{}, byUser: map[[noise.KeySize]byte][]*serverSession{}, shorts: map[sessionName]*short.Stream{}}
 }
 
 // Len is how many sessions there are.
@@ -120,8 +125,26 @@ func (ss *Sessions) dropLocked(s *serverSession) {
 // session, or takes one up again, and returns when the connection ends.
 func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, handle func(context.Context, net.Conn)) {
 	log := cfg.logger()
-	late := time.AfterFunc(handshakeTimeout, func() { sec.conn.Close() })
-	h, err := readHello(sec.conn)
+	conn := sec.conn
+	if !sec.short {
+		s, ok := ss.seats.take(ctx, sec.dev, cfg.name(), cfg.deviceConns, log)
+		if !ok {
+			sec.Close()
+			return
+		}
+		defer s.leave()
+		sec.seat = s
+	}
+	late := time.AfterFunc(handshakeTimeout, func() { conn.Close() })
+	h, one, err := readFirst(sec.conn)
+	if one != nil && !sec.short {
+		late.Stop()
+		ss.joinShort(ctx, sec, cfg, one, handle)
+		return
+	}
+	if one != nil {
+		err = errProtocol // of one that is made of them already
+	}
 	for tries := 0; err == nil && h.join; tries++ {
 		var name sessionName
 		copy(name.user[:], sec.user)
@@ -134,14 +157,14 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 				err = errProtocol
 				break
 			}
-			if err = writeWelcome(sec.conn, welcomeGone, 0); err == nil {
+			if err = writeWelcome(sec.conn, welcome{status: welcomeGone}); err == nil {
 				h, err = readHello(sec.conn)
 			}
 			continue
 		}
 		// The welcome goes with the first answers, in one piece.
 		sec.conn.Cork(corkFor)
-		if err = writeWelcome(sec.conn, welcomeJoined, s.d.hasReceived()); err != nil {
+		if err = writeWelcome(sec.conn, welcome{welcomeJoined, s.d.hasReceived(), sec.mostSaid(cfg)}); err != nil {
 			break
 		}
 		late.Stop()
@@ -149,13 +172,14 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		// let go, so that the user has one session and not two.
 		sec.release()
 		s.d.setSplit(h.split)
-		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, instead: h.instead, name: cfg.name(), from: sec.way.From})
+		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, short: sec.short, instead: h.instead, name: cfg.name(), from: sec.way.From})
 		if aerr != nil {
 			// This way is turned away; the session goes on over the
 			// ways it has.
 			log.Info("a way could not carry the session", w0(cfg, sec, "err", aerr)...)
 			return
 		}
+		sec.seat.carries(waySeated{s.d, w})
 		log.Debug("a way carries the session too", w.said()...)
 		detach := attach(s.pass, sec.way)
 		<-w.done
@@ -178,7 +202,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	s := &serverSession{name: name, d: newDurable(serverDurable, log), pass: pass}
 	s.d.split = h.split
 	sec.conn.Cork(corkFor)
-	if err := writeWelcome(sec.conn, welcomeNew, 0); err != nil {
+	if err := writeWelcome(sec.conn, welcome{status: welcomeNew, most: sec.mostSaid(cfg)}); err != nil {
 		late.Stop()
 		sec.Close()
 		if pass != nil && pass.Done != nil {
@@ -189,13 +213,14 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	late.Stop()
 	s.d.onClosed = func() { ss.remove(s) }
 	ss.add(s)
-	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, name: cfg.name(), from: sec.way.From})
+	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, short: sec.short, name: cfg.name(), from: sec.way.From})
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
 		}
 		return
 	}
+	sec.seat.carries(waySeated{s.d, w})
 	log.Debug("a session begins", w.said()...)
 	detach := attach(pass, sec.way)
 	// What the session carries is counted once, as its streams send and
@@ -219,6 +244,15 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	detach()
 }
 
+// mostSaid is what the client is told of how many connections its device may have over the
+// way: nothing, of a client from before.
+func (s *Secured) mostSaid(cfg ServerConfig) int {
+	if !s.shorts {
+		return 0
+	}
+	return cfg.deviceConns()
+}
+
 // w0 is what the log says of a way that is not one yet.
 func w0(cfg ServerConfig, sec *Secured, attrs ...any) []any {
 	return (&way{name: cfg.name(), from: sec.way.From}).said(attrs...)
@@ -226,7 +260,7 @@ func w0(cfg ServerConfig, sec *Secured, attrs ...any) []any {
 
 // cutBy is a way's connection, refused once pass is cut; nothing on it is
 // counted.
-func cutBy(conn *noise.Conn, pass *Pass) io.ReadWriteCloser {
+func cutBy(conn io.ReadWriteCloser, pass *Pass) io.ReadWriteCloser {
 	if pass == nil || pass.Cut == nil {
 		return conn
 	}

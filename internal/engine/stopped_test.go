@@ -138,8 +138,9 @@ func serveWays(t *testing.T, ctx context.Context, front func(at string) string, 
 
 // loaded is an engine connected with the profile, on a network of which
 // nothing is known, over a way not over DNS, with a download all along; got
-// is how many bytes that brought.
-func loaded(t *testing.T, ctx context.Context, p config.Profile) (e *Engine, got *atomic.Int64) {
+// is how many bytes that brought. It learns (config.LearnAuto) or not of what
+// the network lets a connection carry.
+func loaded(t *testing.T, ctx context.Context, p config.Profile, learn string) (e *Engine, got *atomic.Int64) {
 	t.Helper()
 	echo := serveTCP(t, func(c net.Conn) { io.Copy(c, c) })
 	source := serveTCP(t, func(c net.Conn) {
@@ -166,6 +167,7 @@ func loaded(t *testing.T, ctx context.Context, p config.Profile) (e *Engine, got
 	settings.SOCKS5.Listen = "127.0.0.1:0"
 	settings.Health.Targets = []string{echo}
 	settings.Discovery.Enabled = false
+	settings.Ways.Learn = learn
 	if err := e.Connect(ctx, p, settings, ConnectOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -204,12 +206,28 @@ func loaded(t *testing.T, ctx context.Context, p config.Profile) (e *Engine, got
 	return e, got
 }
 
+// burstingWays is a profile whose one direct kind of way that connects is stopped
+// each time its connection carried burst bytes, for 25 s; no other kind comes up at
+// all, and DNS works. made is how many connections of it were made.
+func burstingWays(t *testing.T, ctx context.Context, burst *atomic.Int64) (p config.Profile, made *atomic.Int64) {
+	t.Helper()
+	xAt := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	at, made := burstWay(t, xAt, burst, 25*time.Second)
+	return serveWays(t, ctx, nil,
+		server.Inbound{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), Name: "t.novra.test", Forms: []string{config.FormWhole}},
+		server.Inbound{Type: server.InboundXHTTP, Listen: xAt, Address: at, Name: "x.novra.test", Path: "/k3v9q2m7x1", Forms: []string{config.FormWhole}},
+		server.Inbound{Type: server.InboundSSH, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), User: "ops", Secret: "a-long-enough-secret"},
+	), made
+}
+
 // A network that stops each connection of the one direct kind of way that
 // connects after 200 KB, for 25 s, lets no other kind through at all, and
 // lets DNS through; and of which nothing is known. Each is made again as it
 // is stopped, and the download goes on over that kind, faster than over DNS.
 // Then it stops each after 20 KB: the session is on DNS within a minute, and
-// stays there: the kind that connects is not taken again to leave it.
+// stays there: the kind that connects is not taken again to leave it. (With
+// nothing learned of what a connection carries; else it may go on over short
+// ones: TestAStoppedKindGoesOnOneWayOrAnother.)
 func TestAStoppedKindLeavesTheSessionToDNS(t *testing.T) {
 	first, off, most, look := bestFirst, bestOffDNS, bestDNSMax, bestLook
 	t.Cleanup(func() {
@@ -221,17 +239,11 @@ func TestAStoppedKindLeavesTheSessionToDNS(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	xAt := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	var burst atomic.Int64
 	burst.Store(200 << 10)
-	at, made := burstWay(t, xAt, &burst, 25*time.Second)
-	p := serveWays(t, ctx, nil,
-		server.Inbound{Type: server.InboundTLS, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), Name: "t.novra.test", Forms: []string{config.FormWhole}},
-		server.Inbound{Type: server.InboundXHTTP, Listen: xAt, Address: at, Name: "x.novra.test", Path: "/k3v9q2m7x1", Forms: []string{config.FormWhole}},
-		server.Inbound{Type: server.InboundSSH, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), User: "ops", Secret: "a-long-enough-secret"},
-	)
+	p, made := burstingWays(t, ctx, &burst)
 
-	e, got := loaded(t, ctx, p)
+	e, got := loaded(t, ctx, p, config.LearnOff)
 	onDNS := func() bool { st := e.Status(); return st.State == StateConnected && strings.Contains(st.Chain, "dns") }
 	was := got.Load()
 	for end := time.Now().Add(40 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
@@ -262,6 +274,29 @@ func TestAStoppedKindLeavesTheSessionToDNS(t *testing.T) {
 	}
 	if n := (got.Load() - was) >> 10; n < 100 {
 		t.Errorf("%d KiB came in 45 s on DNS", n)
+	}
+}
+
+// The same with what is learned of it, on such a network: once each connection
+// is stopped after 20 KB the download goes on, over short connections or over DNS.
+func TestAStoppedKindGoesOnOneWayOrAnother(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	var burst atomic.Int64
+	burst.Store(200 << 10)
+	p, made := burstingWays(t, ctx, &burst)
+	e, got := loaded(t, ctx, p, config.LearnAuto)
+	time.Sleep(15 * time.Second)
+	t.Logf("%d KiB came in 15 s, over %d connections", got.Load()>>10, made.Load())
+	burst.Store(20 << 10)
+	time.Sleep(45 * time.Second) // within a minute, as with nothing learned
+	was := got.Load()
+	time.Sleep(15 * time.Second)
+	n := (got.Load() - was) >> 10
+	st := e.Status()
+	t.Logf("over %s, %d KiB came in 15 s then", st.Chain, n)
+	if n < 30 {
+		t.Errorf("%s, %s: %d KiB came in 15 s, 45 s after each connection began to carry little", st.StateName, st.Chain, n)
 	}
 }
 
@@ -350,7 +385,7 @@ func TestAStalledLineDoesNotSendTheSessionToDNS(t *testing.T) {
 		server.Inbound{Type: server.InboundXHTTP, Listen: at, Address: way, Name: "x.novra.test", Path: "/k3v9q2m7x1", Forms: []string{config.FormWhole}},
 		server.Inbound{Type: server.InboundSSH, Listen: fmt.Sprintf("127.0.0.1:%d", freePort(t)), Address: deadWay(t), User: "ops", Secret: "a-long-enough-secret"},
 	)
-	e, _ := loaded(t, ctx, p)
+	e, _ := loaded(t, ctx, p, config.LearnAuto)
 	time.Sleep(3 * time.Second)
 	line.Store(true)
 	tcp.Store(true)
