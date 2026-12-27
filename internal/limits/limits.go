@@ -53,12 +53,15 @@ const (
 	// session goes over short ones, each let go before (package short; GoShort). How far the
 	// last shortKept went is kept, and whether they were stopped there all the same: the
 	// next to fewest of those counts, but where more than shortFarther of the others went
-	// farther for each that did not. (One that goes over a port of one that was stopped, or
-	// that went far, is stopped sooner than it would be: a few in a thousand are.) Where
+	// farther for each that did not, or as far less a shortNear-th and were not stopped. (One
+	// that goes over a port of one that was stopped, or that went far, is stopped sooner than
+	// it would be: a few in a hundred are. XHTTP's are all let go at half of what the network
+	// lets through, so that none goes farther than those.) Where
 	// what is left for one is not worth it the network goes by something else, by time
 	// perhaps: none are tried again for shortRest.
 	shortKept    = 24
 	shortFarther = 3
+	shortNear    = 7
 	shortRest    = time.Hour
 	// stopsKept is how many of the connections stopped are kept, and packetTakes how
 	// many bytes a packet stands for where packets are not counted, both ways
@@ -475,7 +478,7 @@ func (l *Limits) latelyFewLocked() int {
 	for k := 1; k < len(stops); k++ {
 		farther := 0
 		for _, o := range l.lately {
-			if o.packets > stops[k] {
+			if o.packets > stops[k] || !o.stopped && o.packets >= stops[k]-stops[k]/shortNear {
 				farther++
 			}
 		}

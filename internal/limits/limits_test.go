@@ -273,6 +273,8 @@ func TestShortConnectionsStoppedSooner(t *testing.T) {
 		{"and two by chance beside", []int{30, 32, -41, 33, -9, 31, 35, 30, 32, -40, 33, 31, 30, -14}, 40},
 		{"far sooner, each of them", []int{30, 32, 31, -21, -23, -22, -20}, 21},
 		{"by time: what each carried until then", []int{97, 95, 10, 10, -11, 10, -10, 10, -11}, 11},
+		{"by chance as they were done, each let go long before", []int{50, 49, 51, 48, -52, 50, 47, 49, 51, 50, 48, 46, 50, -51, 49, 50}, 53},
+		{"as they were done, one in three", []int{50, -49, 51, 48, -52, 50, -47, 49, 51, -50, 48, 46, -50, 51, 49, 50}, 49},
 	} {
 		l := stops(53)
 		for _, n := range tc.over {
