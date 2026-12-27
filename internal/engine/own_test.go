@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 // ownMemory keeps hints, tallies, and what the engine keeps by name.
 type ownMemory struct {
 	hintMemory
+	mu    sync.Mutex
 	fresh json.RawMessage
 	kept  map[string]json.RawMessage
 }
@@ -37,10 +39,53 @@ func newOwnMemory() *ownMemory {
 	return &ownMemory{hintMemory: hintMemory{hints: map[string]relay.Hints{}, places: map[string]relay.Place{}}, kept: map[string]json.RawMessage{}}
 }
 
-func (m *ownMemory) RememberFresh(raw json.RawMessage) error     { m.fresh = raw; return nil }
-func (m *ownMemory) RecallFresh() json.RawMessage                { return m.fresh }
-func (m *ownMemory) Keep(name string, raw json.RawMessage) error { m.kept[name] = raw; return nil }
-func (m *ownMemory) Kept(name string) json.RawMessage            { return m.kept[name] }
+// locked runs do with the memory held: an engine that runs reads and writes it from many sides.
+func (m *ownMemory) locked(do func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	do()
+}
+
+func (m *ownMemory) RememberFresh(raw json.RawMessage) error {
+	m.locked(func() { m.fresh = raw })
+	return nil
+}
+
+func (m *ownMemory) RecallFresh() (raw json.RawMessage) {
+	m.locked(func() { raw = m.fresh })
+	return raw
+}
+
+func (m *ownMemory) Keep(name string, raw json.RawMessage) error {
+	m.locked(func() { m.kept[name] = raw })
+	return nil
+}
+
+func (m *ownMemory) Kept(name string) (raw json.RawMessage) {
+	m.locked(func() { raw = m.kept[name] })
+	return raw
+}
+
+func (m *ownMemory) RememberHints(peer string, h relay.Hints) (err error) {
+	m.locked(func() { err = m.hintMemory.RememberHints(peer, h) })
+	return err
+}
+
+func (m *ownMemory) RecallHints(peer string) (h relay.Hints, ok bool) {
+	m.locked(func() { h, ok = m.hintMemory.RecallHints(peer) })
+	return h, ok
+}
+
+func (m *ownMemory) RememberPlace(network string, p relay.Place) (err error) {
+	m.locked(func() { err = m.hintMemory.RememberPlace(network, p) })
+	return err
+}
+
+func (m *ownMemory) RecallPlace(network string) (p relay.Place, ok bool) {
+	m.locked(func() { p, ok = m.hintMemory.RecallPlace(network) })
+	return p, ok
+}
+
 func (m *ownMemory) engine(user ...firsts.Beginning) (e *Engine) {
 	e = &Engine{cfg: Config{Memory: m}, log: slog.New(slog.DiscardHandler)}
 	e.ApplyWays(config.WaysSettings{Firsts: user})

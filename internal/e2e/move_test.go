@@ -169,7 +169,8 @@ func newMoveBench(t *testing.T, ctx context.Context, ways config.WaysSettings) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Chains) != 2 || p.Chains[0].Stages() != "relay > tls:whole > direct" || p.Chains[1].Stages() != "relay > quic > direct" {
+	// Nothing is written for this network, and so the last way is none: it is never beside.
+	if len(p.Chains) != 3 || p.Chains[0].Stages() != "relay > tls:whole > direct" || p.Chains[1].Stages() != "relay > quic > direct" || p.Chains[2].Stages() != "relay > quic:own > direct" {
 		t.Fatalf("the link's ways: %v", p.Chains)
 	}
 	// The TLS way goes through what the censor will shut.
