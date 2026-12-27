@@ -66,6 +66,9 @@ type Dialer interface {
 	// by the name it wants, or by what it speaks. Where it could, that
 	// is looked at before the destination is reached.
 	Sniffs() bool
+	// Names reports whether the name alone could, which a flow of datagrams
+	// may take several to give.
+	Names() bool
 	// NameOnly reports whether dst is an address that is no one's, which an
 	// application was given for a site: that can be reached by its name alone,
 	// which is looked for whatever Sniffs says.
@@ -76,19 +79,32 @@ type Dialer interface {
 	// RefusesPacket says whether datagrams to dst go nowhere, as is known
 	// without opening anything: the application is told so at once.
 	RefusesPacket(dst transport.Address) bool
-	// DialPacket opens a datagram socket towards dst.
+	// DialPacket opens a datagram socket towards dst. An error that is a
+	// *Refused has the flow refused for a while, and the application told so.
 	DialPacket(ctx context.Context, dst transport.Address, seen Seen) (net.PacketConn, error)
 }
+
+// Refused is the error of DialPacket for a flow that is to go nowhere, though its
+// next datagram alone may not show why: QUIC's, which gives the name it wants in
+// the first few and no more.
+type Refused struct{ Err error }
+
+func (r *Refused) Error() string { return r.Err.Error() }
+func (r *Refused) Unwrap() error { return r.Err }
 
 // Seen is what was learned of a connection from what the application sent
 // first.
 type Seen struct {
-	// Name is the name it wants, as its TLS ClientHello or HTTP request
-	// gives it; empty for a flow of datagrams.
+	// Name is the name it wants, as its TLS ClientHello, over TCP or QUIC,
+	// or its HTTP request gives it.
 	Name string
 	// Protocol is what it speaks: "tls", "http", "quic", "bittorrent",
 	// or "" for none of these.
 	Protocol string
+	// GoesOn says that a flow of datagrams begins with one that can be of a
+	// QUIC connection which began in another flow, and gives no name
+	// (router.GoesOnWithQUIC).
+	GoesOn bool
 }
 
 // A Resolver answers DNS queries. It returns nil for what gets no answer.
@@ -109,6 +125,9 @@ const (
 	dnsIdle  = 30 * time.Second
 	// dnsTime is how long one query may take.
 	dnsTime = 12 * time.Second
+	// refusedFor is how long a flow of datagrams that was refused stays so
+	// (Refused): as long as a browser may send its first ones again.
+	refusedFor = 30 * time.Second
 	// maxFlows is how many flows of datagrams there may be at once.
 	maxFlows = 2048
 	// maxDatagram is the largest datagram carried.
@@ -169,6 +188,13 @@ type Ingress struct {
 	once   sync.Once
 	flows  atomic.Int32
 	idle   time.Duration // flowIdle, but in tests
+
+	// refused are the flows of datagrams that go nowhere for now, and until
+	// when.
+	refusedMu sync.Mutex
+	refused   map[netstack.Flow]time.Time
+	sweptAt   time.Time     // when those that are over were forgotten last
+	refuseFor time.Duration // refusedFor, but in tests
 }
 
 // Start begins carrying what arrives on dev. A nil resolver leaves DNS
@@ -177,7 +203,7 @@ func Start(dev Device, dial Dialer, resolver Resolver, log *slog.Logger) (*Ingre
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log, idle: flowIdle,
+	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log, idle: flowIdle, refuseFor: refusedFor,
 		unreached: logsum.New(log, slog.LevelDebug, "a destination was not reached", logEvery)}
 	in.ctx, in.cancel = context.WithCancel(context.Background())
 	gateway, err := netstack.NewGateway(dev.MTU(), dev, in, log)
@@ -337,13 +363,46 @@ func (in *Ingress) dnsStream(conn net.Conn) {
 }
 
 // Refuses implements netstack.Handler: datagrams to the device's own
-// networks, and those the dialer knows to go nowhere, but for the names
-// asked of the resolver, wherever they were sent.
+// networks, those the dialer knows to go nowhere, and those of a flow that was
+// refused a short while ago, but for the names asked of the resolver, wherever
+// they were sent.
 func (in *Ingress) Refuses(flow netstack.Flow) bool {
 	if in.resolver != nil && flow.Dst.Port() == 53 {
 		return false
 	}
-	return own(flow.Dst.Addr()) || in.dial.RefusesPacket(transport.AddressFromAddrPort(flow.Dst))
+	return own(flow.Dst.Addr()) || in.dial.RefusesPacket(transport.AddressFromAddrPort(flow.Dst)) || in.isRefused(flow)
+}
+
+// refuse has a flow refused for a while.
+func (in *Ingress) refuse(flow netstack.Flow) {
+	now := time.Now()
+	in.refusedMu.Lock()
+	defer in.refusedMu.Unlock()
+	if now.Sub(in.sweptAt) > in.refuseFor {
+		in.sweptAt = now
+		for f, until := range in.refused {
+			if !now.Before(until) {
+				delete(in.refused, f)
+			}
+		}
+	}
+	if in.refused == nil {
+		in.refused = map[netstack.Flow]time.Time{}
+	}
+	if len(in.refused) < maxFlows {
+		in.refused[flow] = now.Add(in.refuseFor)
+	}
+}
+
+func (in *Ingress) isRefused(flow netstack.Flow) bool {
+	in.refusedMu.Lock()
+	defer in.refusedMu.Unlock()
+	until, ok := in.refused[flow]
+	if ok && !time.Now().Before(until) {
+		delete(in.refused, flow)
+		ok = false
+	}
+	return ok
 }
 
 // Datagrams implements netstack.Handler: the first datagram of a flow.
@@ -360,32 +419,48 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 		return
 	}
 	dst := transport.AddressFromAddrPort(flow.Dst)
-	var first []byte
+	var first [][]byte
 	var seen Seen
 	if in.dial.Sniffs() {
-		// The flow began with a datagram, which is there to be read.
-		buf := datagramBuffers.Get().(*[]byte)
-		conn.SetReadDeadline(time.Now().Add(sniffTime))
-		n, err := conn.Read(*buf)
-		if err == nil {
-			first = append([]byte{}, (*buf)[:n]...)
-		}
-		datagramBuffers.Put(buf)
-		if err != nil {
+		// The flow began with a datagram, which is there to be read; the
+		// name a QUIC client wants may take more.
+		first, seen.Name, seen.Protocol, _ = router.ReadFirstDatagrams(in.dial.Names(), sniffTime, func(until time.Time) ([]byte, error) {
+			if until.IsZero() {
+				until = time.Now().Add(sniffTime)
+			}
+			conn.SetReadDeadline(until)
+			buf := datagramBuffers.Get().(*[]byte)
+			defer datagramBuffers.Put(buf)
+			n, err := conn.Read(*buf)
+			if err != nil {
+				return nil, err
+			}
+			return append([]byte{}, (*buf)[:n]...), nil
+		})
+		if len(first) == 0 {
 			return
 		}
-		seen.Protocol = router.DatagramProtocol(first)
+		seen.GoesOn = router.GoesOnWithQUIC(first[0])
 	}
 	ctx, cancel := context.WithTimeout(in.ctx, dialTime)
 	upstream, err := in.dial.DialPacket(ctx, dst, seen)
 	cancel()
 	if err != nil {
-		in.unreached.Add("udp "+dst.String(), "network", "udp", "dst", dst.String(), "err", err)
+		key := "udp " + dst.String()
+		if seen.Name != "" {
+			key = "udp " + net.JoinHostPort(seen.Name, strconv.Itoa(int(flow.Dst.Port())))
+		}
+		in.unreached.Add(key, "network", "udp", "dst", dst.String(), "name", seen.Name, "err", err)
+		if refused := new(Refused); errors.As(err, &refused) && len(first) > 0 {
+			in.refuse(flow)
+			conn.Close()
+			in.gateway.Again(flow, first[0])
+		}
 		return
 	}
 	defer upstream.Close()
-	if first != nil {
-		if _, err := upstream.WriteTo(first, nil); err != nil {
+	for _, d := range first {
+		if _, err := upstream.WriteTo(d, nil); err != nil {
 			return
 		}
 	}

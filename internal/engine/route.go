@@ -46,6 +46,17 @@ type routed struct {
 	network func() string
 	// keepFalse, if set, keeps the false addresses between runs.
 	keepFalse func()
+
+	// ways are where the QUIC connections of applications go, for those that go
+	// on in another flow (dialPacket).
+	ways *router.Ways[quicWay]
+}
+
+// quicWay is where a QUIC connection goes: directly, or through the chain of a
+// profile, "" for the connected one.
+type quicWay struct {
+	action   router.Action
+	outbound string
 }
 
 // routeCounters count what did not go through the tunnel.
@@ -74,7 +85,7 @@ func (r *routed) DialStream(ctx context.Context, dst transport.Address) (net.Con
 
 // DialPacket opens a datagram socket to dst the way the rules say.
 func (r *routed) DialPacket(ctx context.Context, dst transport.Address) (net.PacketConn, error) {
-	return r.dialPacket(ctx, router.Query{Network: "udp", Dst: dst})
+	return r.dialPacket(ctx, router.Query{Network: "udp", Dst: dst}, false)
 }
 
 // tunnelFor returns the chain a decision sends a destination through: the
@@ -123,17 +134,64 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 	return out.DialStream(ctx, q.Dst)
 }
 
-func (r *routed) dialPacket(ctx context.Context, q router.Query) (net.PacketConn, error) {
+// errWhichWay is what a QUIC connection gets that goes on in another flow, to where
+// some go one way and some another.
+var errWhichWay = errors.New("a QUIC connection goes on, and which way it went is not known")
+
+// dialPacket opens a datagram socket for q. goesOn says that its flow begins in the
+// middle of a QUIC connection, as far as can be told (ingress.Seen): that one goes the
+// way the connections to the same address and port take, or took a short while ago,
+// and stays on the port it had where some went one way and some another.
+//
+// A flow of QUIC that the rules refuse, or send to another profile that cannot be
+// reached, is refused for a while (ingress.Refused): its application's next datagram
+// would begin it anew, without the whole name perhaps, and that would go by its
+// address.
+func (r *routed) dialPacket(ctx context.Context, q router.Query, goesOn bool) (net.PacketConn, error) {
 	if r.falsePacket(q.Dst) {
 		return nil, errFalseAddress
 	}
-	d := r.decide(ctx, q)
+	ip, isAddr := q.Dst.IP()
+	at := netip.AddrPortFrom(ip.Unmap(), q.Dst.Port())
+	quic := isAddr && q.Protocol == "quic" && r.ways != nil
+	var d router.Decision
+	if goesOn && isAddr && r.ways != nil {
+		switch way, different := r.ways.Of("", at); different {
+		case 0:
+			d = r.decide(ctx, q)
+		case 1:
+			quic, d = true, router.Decision{Action: way.action, Outbound: way.outbound, Why: "the connection's former flow"}
+			r.log.Debug("routed", "network", q.Network, "dst", q.Dst.String(), "action", string(d.Action), "outbound", d.Outbound, "by", d.Why)
+		default:
+			return nil, &ingress.Refused{Err: errWhichWay}
+		}
+	} else {
+		d = r.decide(ctx, q)
+	}
+	conn, err := r.openPacket(ctx, q.Dst, d)
+	if !quic {
+		return conn, err
+	}
+	if d.Outbound == r.connected {
+		d.Outbound = ""
+	}
+	if err != nil {
+		if d.Action == router.Block || d.Outbound != "" {
+			err = &ingress.Refused{Err: err}
+		}
+		return nil, err
+	}
+	return &quicFlow{conn, r.ways.Took("", at, quicWay{d.Action, d.Outbound})}, nil
+}
+
+// openPacket opens a datagram socket to dst as was decided.
+func (r *routed) openPacket(ctx context.Context, dst transport.Address, d router.Decision) (net.PacketConn, error) {
 	switch d.Action {
 	case router.Block:
 		r.c.blocked.Add(1)
 		return nil, errBlocked
 	case router.Direct:
-		conn, err := r.direct.DialPacket(ctx, q.Dst)
+		conn, err := r.direct.DialPacket(ctx, dst)
 		if err != nil {
 			return nil, err
 		}
@@ -144,8 +202,22 @@ func (r *routed) dialPacket(ctx context.Context, q router.Query) (net.PacketConn
 	if err != nil {
 		return nil, err
 	}
-	return out.DialPacket(ctx, q.Dst)
+	return out.DialPacket(ctx, dst)
 }
+
+// quicFlow is the socket of a flow of QUIC, and tells when it is over.
+type quicFlow struct {
+	net.PacketConn
+	over func()
+}
+
+func (f *quicFlow) Close() error {
+	f.over()
+	return f.PacketConn.Close()
+}
+
+// WaitDatagram implements transport.DatagramWaiter.
+func (f *quicFlow) WaitDatagram() error { return transport.WaitDatagram(f.PacketConn) }
 
 // tunDialer is the routed dialer as a tunnel device's ingress asks for it:
 // with what the application was seen to want and to speak, where the rules
@@ -168,6 +240,9 @@ func (t tunDialer) v6(dst transport.Address) bool {
 // Sniffs reports whether any rule fits destinations by name or by
 // protocol.
 func (t tunDialer) Sniffs() bool { return t.router.Sniffs() }
+
+// Names reports whether any rule fits destinations by name.
+func (t tunDialer) Names() bool { return t.router.Names() }
 
 // NameOnly reports whether dst is an address that VPNs make up for sites.
 func (t tunDialer) NameOnly(dst transport.Address) bool { return madeUp(dst) }
@@ -192,5 +267,5 @@ func (t tunDialer) DialPacket(ctx context.Context, dst transport.Address, seen i
 	if t.v6(dst) {
 		return nil, errNoIPv6
 	}
-	return t.dialPacket(ctx, router.Query{Network: "udp", Dst: dst, Protocol: seen.Protocol})
+	return t.dialPacket(ctx, router.Query{Network: "udp", Dst: dst, Name: seen.Name, Protocol: seen.Protocol}, seen.GoesOn)
 }

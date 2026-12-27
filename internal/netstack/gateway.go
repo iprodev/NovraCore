@@ -16,6 +16,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -192,6 +193,36 @@ func (g *Gateway) WritePacket(p []byte) {
 		g.link.large.tooBig(p)
 	}
 	g.inject(p[0]>>4 == 4, buffer.MakeWithData(p))
+}
+
+// Again hands the gateway a datagram of flow once more, as the application sent it.
+// Where the flow's socket was closed, and its handler now refuses the flow, the
+// application hears of it at once (Handler.Refuses), not when it sends the next.
+func (g *Gateway) Again(flow Flow, payload []byte) {
+	src, dst := flow.Src.Addr(), flow.Dst.Addr()
+	ip := header.IPv4MinimumSize
+	if dst.Is6() {
+		ip = header.IPv6MinimumSize
+	}
+	size := header.UDPMinimumSize + len(payload)
+	if ip+size > 65535 || src.Is4() != dst.Is4() || g.ctx.Err() != nil {
+		return
+	}
+	p := make([]byte, ip+size)
+	from, to := tcpip.AddrFromSlice(src.AsSlice()), tcpip.AddrFromSlice(dst.AsSlice())
+	if dst.Is4() {
+		h := header.IPv4(p)
+		h.Encode(&header.IPv4Fields{TotalLength: uint16(len(p)), TTL: 64, Protocol: uint8(udp.ProtocolNumber), SrcAddr: from, DstAddr: to})
+		h.SetChecksum(^h.CalculateChecksum())
+	} else {
+		header.IPv6(p).Encode(&header.IPv6Fields{PayloadLength: uint16(size), TransportProtocol: udp.ProtocolNumber, HopLimit: 64, SrcAddr: from, DstAddr: to})
+	}
+	copy(p[ip+header.UDPMinimumSize:], payload)
+	h := header.UDP(p[ip:])
+	h.Encode(&header.UDPFields{SrcPort: flow.Src.Port(), DstPort: flow.Dst.Port(), Length: uint16(size)})
+	sum := header.PseudoHeaderChecksum(udp.ProtocolNumber, from, to, uint16(size))
+	h.SetChecksum(^h.CalculateChecksum(checksum.Checksum(payload, sum)))
+	g.inject(dst.Is4(), buffer.MakeWithData(p))
 }
 
 // inject hands the stack an IP packet.

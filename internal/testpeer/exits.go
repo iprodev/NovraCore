@@ -44,6 +44,9 @@ type Exits struct {
 	holding map[string]int // by the exits that are open
 	clashes []string
 	forward map[string]string
+
+	forwardPackets map[string]string // the same, for datagrams
+	ports          map[int]string    // the exit a datagram socket of the forward is of, by its port
 }
 
 // NewExits returns a set of exits that all work.
@@ -69,6 +72,25 @@ func (x *Exits) Forward(dst, addr string) {
 		x.forward = map[string]string{}
 	}
 	x.forward[dst] = addr
+}
+
+// ForwardPackets has the datagrams to dst (a host and port) through the exits that carry
+// any reach the UDP address addr, a server of the test's.
+func (x *Exits) ForwardPackets(dst, addr string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.forwardPackets == nil {
+		x.forwardPackets, x.ports = map[string]string{}, map[int]string{}
+	}
+	x.forwardPackets[dst] = addr
+}
+
+// PacketsFrom returns the name of the exit whose datagrams come from a port of this
+// machine, if they are forwarded, or "".
+func (x *Exits) PacketsFrom(port int) string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.ports[port]
 }
 
 // Break makes the exit of a name impossible to build, or mends it.
@@ -176,8 +198,9 @@ func (x *Exits) Datagrams() []string {
 }
 
 // Spec returns the exit to register. It runs on any carrier that carries
-// streams. Its options are name, packets for whether it carries datagrams
-// (to resolvers, on port 53, alone), and holds for the names it holds.
+// streams. Its options are name, packets for whether it carries datagrams (to
+// resolvers, on port 53, and where they are forwarded, alone), and holds for the
+// names it holds.
 func (x *Exits) Spec() transport.Spec {
 	return transport.Spec{
 		Kind: transport.KindExit, Name: "fake",
@@ -357,14 +380,33 @@ func (f *fakeExit) DialPacket(_ context.Context, dst transport.Address) (net.Pac
 	if !f.packets {
 		return nil, errors.New("the stand-in exit carries no datagrams")
 	}
-	if dst.Port() != 53 {
+	f.exits.mu.Lock()
+	defer f.exits.mu.Unlock()
+	addr, forwarded := f.exits.forwardPackets[dst.String()]
+	if dst.Port() != 53 && !forwarded {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: errors.New("the stand-in exits carry datagrams to resolvers alone")}
 	}
-	f.exits.mu.Lock()
 	f.exits.packets = append(f.exits.packets, dst.String())
-	f.exits.mu.Unlock()
-	return newResolverPackets(), nil
+	if !forwarded {
+		return newResolverPackets(), nil
+	}
+	conn, err := net.Dial("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	f.exits.ports[conn.LocalAddr().(*net.UDPAddr).Port] = f.name
+	return forwardedPackets{conn}, nil
 }
+
+// forwardedPackets is a datagram socket to a server of the test's.
+type forwardedPackets struct{ net.Conn }
+
+func (c forwardedPackets) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := c.Read(b)
+	return n, c.RemoteAddr(), err
+}
+
+func (c forwardedPackets) WriteTo(b []byte, _ net.Addr) (int, error) { return c.Write(b) }
 
 // resolverPackets is a datagram socket to a resolver that answers as
 // answerDNS does, a packet for each query.
