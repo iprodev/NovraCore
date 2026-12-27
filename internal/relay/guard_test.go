@@ -54,7 +54,7 @@ func (r *byProtocol) Decide(_ context.Context, network string, _ transport.Addre
 	}
 	return nil, nil
 }
-func (r *byProtocol) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func(), error) {
+func (r *byProtocol) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func() func(), error) {
 	protocol := ""
 	if begins {
 		protocol = "quic"

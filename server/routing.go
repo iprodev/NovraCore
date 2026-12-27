@@ -249,7 +249,7 @@ func (r *routes) Decide(ctx context.Context, network string, dst transport.Addre
 	return r.outbound(tag)
 }
 
-func (r *routes) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (relay.Outbound, func(), error) {
+func (r *routes) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (relay.Outbound, func() func(), error) {
 	ip, _ := dst.IP()
 	at := netip.AddrPortFrom(ip.Unmap(), dst.Port())
 	device := ""
@@ -278,7 +278,7 @@ func (r *routes) DecideQUIC(ctx context.Context, dst transport.Address, name str
 	if err != nil {
 		return nil, nil, err
 	}
-	return out, r.ways.Took(device, at, tag), nil
+	return out, func() func() { return r.ways.Took(device, at, tag) }, nil
 }
 
 // where returns the tag of the outbound the rules send q to, or an error where they

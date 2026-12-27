@@ -690,10 +690,10 @@ type Router interface {
 	// DecideQUIC is Decide for a flow of datagrams of a QUIC connection to an
 	// address. begins says that the connection begins with it; name is the
 	// name it gave, where one was read. A flow that goes on with a connection
-	// gives no name, and goes the way that those to the same address took
-	// which were decided a short while ago. over, if not nil, is called when
-	// the flow is over.
-	DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (out Outbound, over func(), err error)
+	// gives no name, and goes the way that those to the same address took a
+	// short while ago. opened, if not nil, is called once the flow is open,
+	// and what it returns when it is over.
+	DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (out Outbound, opened func() (over func()), err error)
 }
 
 // An Outbound reaches destinations for a relay, as a proxy does.
@@ -974,19 +974,16 @@ func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transp
 			look = nil
 		}
 	}
-	var over func()
+	var opened func() (over func())
 	begins := protocol == "quic"
 	quic := isIP && (begins || router.GoesOnWithQUIC(first[0]))
 	conn, err := s.routePacket(ctx, dst, func() (out Outbound, err error) {
 		if !quic {
 			return s.Route.Decide(ctx, "udp", dst, "", protocol)
 		}
-		out, over, err = s.Route.DecideQUIC(ctx, dst, name, begins)
+		out, opened, err = s.Route.DecideQUIC(ctx, dst, name, begins)
 		return out, err
 	})
-	if over != nil {
-		defer over()
-	}
 	if err != nil {
 		log.Debug("relay failed", "dst", dst, "name", name, "err", err)
 		if quic {
@@ -994,6 +991,9 @@ func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transp
 			io.Copy(io.Discard, stream)
 		}
 		return
+	}
+	if opened != nil {
+		defer opened()()
 	}
 	for _, d := range first {
 		conn.Write(d) // an unreachable destination is no reason to stop

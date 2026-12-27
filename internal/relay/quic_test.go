@@ -28,9 +28,9 @@ type byName struct {
 	blocks           func(name string) bool
 	refused          error
 
-	mu    sync.Mutex
-	asked []string
-	open  int
+	mu           sync.Mutex
+	asked        []string
+	open, opened int
 }
 
 func (r *byName) Names() bool     { return r.names }
@@ -53,7 +53,7 @@ func (r *byName) Decide(_ context.Context, network string, _ transport.Address, 
 	return nil, nil
 }
 
-func (r *byName) DecideQUIC(_ context.Context, _ transport.Address, name string, begins bool) (Outbound, func(), error) {
+func (r *byName) DecideQUIC(_ context.Context, _ transport.Address, name string, begins bool) (Outbound, func() func(), error) {
 	r.say("quic %q %v", name, begins)
 	switch {
 	case begins && r.blocks != nil && r.blocks(name):
@@ -61,10 +61,12 @@ func (r *byName) DecideQUIC(_ context.Context, _ transport.Address, name string,
 	case !begins && r.refused != nil:
 		return nil, nil, r.refused
 	}
-	r.mu.Lock()
-	r.open++
-	r.mu.Unlock()
-	return nil, func() { r.mu.Lock(); r.open--; r.mu.Unlock() }, nil
+	return nil, func() func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.open, r.opened = r.open+1, r.opened+1
+		return func() { r.mu.Lock(); r.open--; r.mu.Unlock() }
+	}, nil
 }
 
 // flows is a relay with that router before a destination that keeps what it gets, and
@@ -311,14 +313,16 @@ func TestAQUICFlowWhoseProxyFails(t *testing.T) {
 	if got, _ := f.datagrams(); len(got) != 0 {
 		t.Errorf("%d datagrams got through", len(got))
 	}
-	eventually(t, "the way of a flow that failed is over", func() bool { f.r.mu.Lock(); defer f.r.mu.Unlock(); return f.r.open == 0 })
+	if f.r.opened != 0 {
+		t.Error("the way of a flow that never was open is told as one")
+	}
 }
 
 type failingRouter struct{ *byName }
 
-func (r failingRouter) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func(), error) {
-	_, over, _ := r.byName.DecideQUIC(ctx, dst, name, begins)
-	return failing{}, over, nil
+func (r failingRouter) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func() func(), error) {
+	_, opened, _ := r.byName.DecideQUIC(ctx, dst, name, begins)
+	return failing{}, opened, nil
 }
 
 type failing struct{}
