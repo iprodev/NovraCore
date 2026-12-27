@@ -155,11 +155,25 @@ var methods = [][]byte{
 
 // httpName reads the Host header of an HTTP/1 request.
 func httpName(b []byte) (string, bool) {
-	isRequest, could := httpRequest(b)
-	if !isRequest {
-		return "", could
+	isRequest := false
+	for _, method := range methods {
+		if bytes.HasPrefix(b, method) {
+			isRequest = true
+			break
+		}
+		if len(b) < len(method) && bytes.HasPrefix(method, b) {
+			return "", true // the beginning of a method so far
+		}
 	}
-	lines, complete := httpHead(b)
+	if !isRequest {
+		return "", false
+	}
+	head, _, complete := bytes.Cut(b, []byte("\r\n\r\n"))
+	lines := bytes.Split(head, []byte("\r\n"))
+	if !complete {
+		// The last line may be cut short.
+		lines = lines[:len(lines)-1]
+	}
 	for _, line := range lines[min(1, len(lines)):] {
 		key, value, ok := bytes.Cut(line, []byte(":"))
 		if ok && strings.EqualFold(string(bytes.TrimSpace(key)), "host") {
@@ -167,60 +181,6 @@ func httpName(b []byte) (string, bool) {
 		}
 	}
 	return "", !complete && len(b) < SniffLimit
-}
-
-// httpRequest reports whether b begins an HTTP/1 request; could reports that it may,
-// as far as there is of it.
-func httpRequest(b []byte) (is, could bool) {
-	for _, method := range methods {
-		if bytes.HasPrefix(b, method) {
-			return true, true
-		}
-		if len(b) < len(method) && bytes.HasPrefix(method, b) {
-			return false, true // the beginning of a method so far
-		}
-	}
-	return false, false
-}
-
-// httpHead returns the lines of an HTTP/1 request's head, as far as they are there, and
-// whether that is all of it.
-func httpHead(b []byte) (lines [][]byte, complete bool) {
-	head, _, complete := bytes.Cut(b, []byte("\r\n\r\n"))
-	lines = bytes.Split(head, []byte("\r\n"))
-	if !complete {
-		// The last line may be cut short.
-		lines = lines[:len(lines)-1]
-	}
-	return lines, complete
-}
-
-// Attrs returns what the HTTP/1 request that first begins with says, for the rules that
-// ask (Rule.Attrs): its headers, by their names in lower case, and the ":method" and
-// ":path" of its first line. It is nil for what is no request.
-func Attrs(first []byte) map[string]string {
-	if is, _ := httpRequest(first); !is {
-		return nil
-	}
-	lines, _ := httpHead(first)
-	if len(lines) == 0 {
-		return nil
-	}
-	method, rest, _ := bytes.Cut(lines[0], []byte(" "))
-	path, _, _ := bytes.Cut(rest, []byte(" "))
-	said := map[string]string{":method": string(method), ":path": string(path)}
-	for _, line := range lines[1:] {
-		key, value, ok := bytes.Cut(line, []byte(":"))
-		if !ok {
-			continue
-		}
-		name, text := strings.ToLower(string(bytes.TrimSpace(key))), string(bytes.TrimSpace(value))
-		if before, twice := said[name]; twice {
-			text = before + ", " + text
-		}
-		said[name] = text
-	}
-	return said
 }
 
 // hostName brings what an application named into the form names are
@@ -368,9 +328,8 @@ func opensUTP(d []byte) bool {
 
 // ReadFirst reads what an application sends first, until the name it wants is
 // found, no name can be in it, or the application has sent nothing more
-// for wait. It returns what was read, which has to be sent on. With head it goes on
-// to the end of an HTTP request's head, for Attrs.
-func ReadFirst(conn net.Conn, wait time.Duration, head bool) (first []byte, name string) {
+// for wait. It returns what was read, which has to be sent on.
+func ReadFirst(conn net.Conn, wait time.Duration) (first []byte, name string) {
 	buf := make([]byte, 0, 2048)
 	deadline := time.Now().Add(wait)
 	defer conn.SetReadDeadline(time.Time{})
@@ -383,18 +342,12 @@ func ReadFirst(conn net.Conn, wait time.Duration, head bool) (first []byte, name
 		buf = buf[:len(buf)+n]
 		if n > 0 {
 			var more bool
-			if name, more = Name(buf); !more && !(head && headGoesOn(buf)) {
+			if name, more = Name(buf); !more {
 				return buf, name
 			}
 		}
 		if err != nil || len(buf) >= SniffLimit+16384 {
-			return buf, name
+			return buf, ""
 		}
 	}
-}
-
-// headGoesOn reports whether b is an HTTP request whose head is not whole yet.
-func headGoesOn(b []byte) bool {
-	is, _ := httpRequest(b)
-	return is && len(b) < SniffLimit && !bytes.Contains(b, []byte("\r\n\r\n"))
 }

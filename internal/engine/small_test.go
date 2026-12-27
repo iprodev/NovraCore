@@ -173,7 +173,7 @@ func newLittleBench(t *testing.T, ctx context.Context, after int64, learn string
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	t.Cleanup(func() { stop(); <-done })
-	serving(t, srv)
+	time.Sleep(100 * time.Millisecond)
 	link, err := srv.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)
@@ -549,7 +549,7 @@ func TestALineStallIsNotCountedAgainstAKind(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	defer func() { stop(); <-done }()
-	serving(t, srv)
+	time.Sleep(100 * time.Millisecond)
 	link, err := srv.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)

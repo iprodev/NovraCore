@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -138,8 +137,7 @@ func (s *Server) Geo() GeoView {
 	}
 	files := geo.Files{Dir: s.dir}
 	s.geo.mu.Lock()
-	errs := map[string]string{}
-	maps.Copy(errs, s.geo.errs)
+	errs := maps(s.geo.errs)
 	updated := s.geo.updated
 	s.geo.mu.Unlock()
 	v := GeoView{Lists: lists, Updated: updated}
@@ -166,6 +164,14 @@ func (s *Server) Geo() GeoView {
 		v.Next = updated.Add(every)
 	}
 	return v
+}
+
+func maps(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // SetGeo takes lists as the server's, writes them to the file, and
@@ -281,8 +287,7 @@ func (s *Server) UpdateGeo(ctx context.Context) GeoView {
 
 // reloadRouting has the relay read the routing's lists again.
 func (s *Server) reloadRouting() error {
-	f := s.File()
-	exit, rt, err := s.exitFor(f)
+	exit, err := s.exitFor(s.File())
 	if err != nil {
 		s.log.Warn("the routing could not read the lists; it goes on with those it had", "err", err)
 		return err
@@ -290,7 +295,6 @@ func (s *Server) reloadRouting() error {
 	s.mu.Lock()
 	s.exit = exit
 	s.mu.Unlock()
-	s.route(rt, f)
 	s.readTrackers()
 	return nil
 }

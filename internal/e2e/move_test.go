@@ -159,7 +159,7 @@ func newMoveBench(t *testing.T, ctx context.Context, ways config.WaysSettings) *
 			t.Errorf("the server: %v", err)
 		}
 	})
-	serving(t, s)
+	time.Sleep(100 * time.Millisecond)
 
 	link, err := s.UserLink("hemn")
 	if err != nil {

@@ -226,9 +226,8 @@ func FromXray(raw []byte, profiles map[string]string) (Config, []string, error) 
 			warnf("rule %d is left out: none of its destinations could be read", n)
 			continue
 		}
-		r.DomainAndIP = len(r.Domain) > 0 && len(r.IP) > 0
-		if len(x.RuleTag) <= maxRuleTag {
-			r.RuleTag = x.RuleTag
+		if len(r.Domain) > 0 && len(r.IP) > 0 {
+			warnf("rule %d names both names and addresses: Xray asks for both, Novra fits either", n)
 		}
 		if len(r.Domain)+len(r.IP)+len(r.Port)+len(r.Protocol) == 0 && r.Network == "" {
 			// A rule that fits everything ends the rules.

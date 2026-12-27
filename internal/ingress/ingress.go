@@ -311,7 +311,7 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 	if err != nil {
 		return
 	}
-	first, name := router.ReadFirst(conn, sniffTime, false)
+	first, name := router.ReadFirst(conn, sniffTime)
 	seen := Seen{Name: name, Protocol: router.Protocol(first)}
 	upstream, err := in.dial.DialStream(ctx, dst, seen)
 	if err != nil {

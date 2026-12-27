@@ -132,7 +132,7 @@ func TestTheBestWay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	defer func() { stop(); <-done }()
-	serving(t, srv)
+	time.Sleep(100 * time.Millisecond)
 
 	link, err := srv.UserLink("hemn")
 	if err != nil {

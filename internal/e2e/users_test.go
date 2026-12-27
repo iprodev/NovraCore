@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,21 +50,6 @@ func loopbackPort(t *testing.T) int {
 	}
 	t.Fatal("no free port")
 	return 0
-}
-
-// serving waits until the server's ways in are served: what it does beside, as it starts, reading
-// lists above all, takes a busy machine now less than 100 ms and now more.
-func serving(t *testing.T, s *server.Server) {
-	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		ways := s.Ways()
-		if !slices.ContainsFunc(ways, func(w server.WayView) bool { return w.State != "serving" && w.State != "off" }) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the server's ways: %+v", ways)
-		}
-	}
 }
 
 // startUsersServer runs a server from a configuration file, with a TLS and
@@ -108,7 +92,7 @@ func startUsersServer(t *testing.T, ctx context.Context, users ...server.User) *
 			t.Errorf("the server: %v", err)
 		}
 	})
-	serving(t, s)
+	time.Sleep(100 * time.Millisecond) // listening by then
 	return s
 }
 

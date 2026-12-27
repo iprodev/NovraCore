@@ -21,7 +21,6 @@ import (
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/session"
-	"github.com/iprodev/novracore/internal/udpsrc"
 )
 
 // The ways in run each on its own: one that is added, changed or taken
@@ -136,7 +135,7 @@ func (w *ways) start(in Inbound) *running {
 	ctx, cancel := context.WithCancel(w.ctx)
 	r := &running{in: in, cancel: cancel, done: make(chan struct{})}
 	cfg := w.cfg
-	cfg.Way, cfg.Port = in.Type, in.port()
+	cfg.Way = in.Type
 	cfg.Name = wayName(in)
 	cfg.OverDNS = in.Type == InboundDNS
 	key := wayKey(in)
@@ -227,7 +226,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		s.log.Info("serving DNS", "zone", zone.String(), "listen", conn.LocalAddr().String())
 		all, client := in.twinMemory()
 		return func() error {
-			return serveDNS(ctx, zone, s.itselfZones(in), udpsrc.New(conn), ln, all, client, cfg, s.handle, s.log)
+			return serveDNS(ctx, zone, s.itselfZones(in), conn, ln, all, client, cfg, s.handle, s.log)
 		}, []io.Closer{conn, ln}, nil
 	case InboundTLS:
 		ln, cc, err := listenTCP(in.listen(), s.log)
@@ -319,7 +318,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		behind := func(from net.Addr) (netip.AddrPort, bool) { return s.relayed.behind(from, isLocal) }
 		w := newWebRTCInbound(in, rc, cfg, s.handle, behind, s.log.With("component", "webrtc"))
 		s.log.Info("serving WebRTC", "listen", pc.LocalAddr().String(), "fingerprint", rtc.Fingerprint(rc.Certificate[0]))
-		return func() error { return w.serve(ctx, udpsrc.New(pc)) }, []io.Closer{pc}, nil
+		return func() error { return w.serve(ctx, pc) }, []io.Closer{pc}, nil
 	case InboundTURN:
 		pc, err := s.listenUDP(ctx, in.listen())
 		if err != nil {
@@ -330,7 +329,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 			pc.Close()
 			return nil, nil, err
 		}
-		t, err := newTURNInbound(in, s.File(), udpsrc.Remembering(udpsrc.New(pc)), ln, &s.relayed, s.udp.Keep, s.log.With("component", "turn"))
+		t, err := newTURNInbound(in, s.File(), pc, ln, &s.relayed, s.udp.Keep, s.log.With("component", "turn"))
 		if err != nil {
 			pc.Close()
 			ln.Close()

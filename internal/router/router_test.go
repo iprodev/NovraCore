@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -122,18 +121,10 @@ func TestRules(t *testing.T) {
 		// A name is compared with names, an address with addresses.
 		{"tcp", "EXAMPLE.com:80", Decision{Action: Tunnel, Why: "rule 2"}},
 	} {
-		if got := r.Route(c.network, addr(t, c.dst)); got != numbered(c.want) {
+		if got := r.Route(c.network, addr(t, c.dst)); got != c.want {
 			t.Errorf("%s %s: %+v, want %+v", c.network, c.dst, got, c.want)
 		}
 	}
-}
-
-// numbered is a decision with the number of the rule that Why names.
-func numbered(d Decision) Decision {
-	if n, ok := strings.CutPrefix(d.Why, "rule "); ok {
-		d.Rule, _ = strconv.Atoi(n)
-	}
-	return d
 }
 
 // quoted returns s as a JSON string.
@@ -167,7 +158,7 @@ func TestRouteNamed(t *testing.T) {
 		// A destination that is a name already keeps it.
 		{"example.com:443", "example.ir", Decision{Action: Tunnel, Why: "default"}},
 	} {
-		if got := r.RouteNamed("tcp", addr(t, c.dst), c.name); got != numbered(c.want) {
+		if got := r.RouteNamed("tcp", addr(t, c.dst), c.name); got != c.want {
 			t.Errorf("%s named %q: %+v, want %+v", c.dst, c.name, got, c.want)
 		}
 	}

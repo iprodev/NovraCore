@@ -283,9 +283,7 @@ func stuckWays(t *testing.T) (map[string]config.Chain, map[string]*still) {
 // A connection that takes nothing more, whatever kind of way it is, an upload
 // waiting on it: the chain is closed within a second, and its sockets are.
 // Closing one must not wait for what is stuck on it, or an attempt to connect
-// over it never ends, and nothing is tried after it. A few of them still take a
-// little, as a relay's system does of what is sent again: those are given two
-// seconds to take the goodbye.
+// over it never ends, and nothing is tried after it.
 func TestAStuckWayIsClosedAtOnce(t *testing.T) {
 	chains, nets := stuckWays(t)
 	names := make([]string, 0, len(chains))
@@ -298,12 +296,6 @@ func TestAStuckWayIsClosedAtOnce(t *testing.T) {
 	}
 	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) }))
 	t.Cleanup(func() { sink.CloseClientConnections(); sink.Close() })
-	var later atomic.Int32
-	t.Cleanup(func() {
-		if n := later.Load(); n > 4 {
-			t.Errorf("%d of %d kinds of way took more than a second", n, len(names))
-		}
-	})
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -369,10 +361,7 @@ func TestAStuckWayIsClosedAtOnce(t *testing.T) {
 			}
 			sockets := time.Since(began)
 			t.Logf("after %d KB: closed in %v, its sockets in %v", sent.Load()>>10, took.Round(time.Millisecond), sockets.Round(time.Millisecond))
-			if sockets > time.Second {
-				later.Add(1)
-			}
-			if sockets > 2500*time.Millisecond {
+			if took > time.Second || sockets > time.Second {
 				t.Errorf("closed in %v, its sockets in %v; open still: %q", took.Round(time.Millisecond), sockets.Round(time.Millisecond), open)
 			}
 		})

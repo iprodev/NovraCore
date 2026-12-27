@@ -24,9 +24,6 @@ type Client struct {
 	Password string
 	// Dial makes the connection to the proxy; a plain TCP dialer if nil.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// Within, if set, is how long the proxy has to take the connection and let the
-	// client in.
-	Within time.Duration
 	// Keep, if set, is told of each UDP socket opened towards the proxy's relay
 	// before anything is sent over it; an error has it not used.
 	Keep func(*net.UDPConn) error
@@ -38,37 +35,6 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		dial = (&net.Dialer{Timeout: 15 * time.Second}).DialContext
 	}
 	return dial(ctx, "tcp", c.Server)
-}
-
-// An UnreachedError is of a proxy that was not reached, or did not let the client in. What
-// was wanted through it has no part in that, as it may have in every other error.
-type UnreachedError struct{ Err error }
-
-func (e *UnreachedError) Error() string { return e.Err.Error() }
-func (e *UnreachedError) Unwrap() error { return e.Err }
-
-// open connects to the proxy, and signs in; what fails is an UnreachedError.
-func (c *Client) open(ctx context.Context) (net.Conn, error) {
-	if c.Within > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.Within)
-		defer cancel()
-	}
-	conn, err := c.dial(ctx)
-	if err != nil {
-		return nil, &UnreachedError{err}
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		conn.SetDeadline(dl)
-	}
-	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	defer stop()
-	if err := c.greet(conn); err != nil {
-		conn.Close()
-		return nil, &UnreachedError{err}
-	}
-	conn.SetDeadline(time.Time{})
-	return conn, nil
 }
 
 // greet chooses how the client signs in, and signs in.
@@ -160,7 +126,7 @@ func request(rw io.ReadWriter, cmd byte, dst []byte) (netip.AddrPort, error) {
 
 // DialStream reaches dst through the proxy.
 func (c *Client) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	conn, err := c.open(ctx)
+	conn, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +135,10 @@ func (c *Client) DialStream(ctx context.Context, dst transport.Address) (net.Con
 	}
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
 	defer stop()
+	if err := c.greet(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	if _, err := request(conn, cmdConnect, transport.AppendAddress(nil, dst)); err != nil {
 		conn.Close()
 		return nil, err
@@ -180,7 +150,7 @@ func (c *Client) DialStream(ctx context.Context, dst transport.Address) (net.Con
 // DialPacket opens a flow of datagrams to dst through the proxy (UDP
 // ASSOCIATE): what is written goes to dst, what is read came from it.
 func (c *Client) DialPacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	control, err := c.open(ctx)
+	control, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +159,10 @@ func (c *Client) DialPacket(ctx context.Context, dst transport.Address) (net.Con
 	}
 	stop := context.AfterFunc(ctx, func() { control.SetDeadline(time.Now()) })
 	defer stop()
+	if err := c.greet(control); err != nil {
+		control.Close()
+		return nil, err
+	}
 	// The client's own address is not known here: all zeros, as RFC
 	// 1928 allows.
 	bound, err := request(control, cmdAssociate, []byte{transport.AddrTypeIPv4, 0, 0, 0, 0, 0, 0})

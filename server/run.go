@@ -4,7 +4,6 @@ package server
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -24,7 +23,6 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/geo"
 	"github.com/iprodev/novracore/internal/hostdns"
-	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/router"
@@ -119,16 +117,9 @@ type Server struct {
 	// udp are the UDP sockets that are open, and whether they send fragments
 	// (File.UDPFragmentation).
 	udp *udpfrag.Sockets
-	// routes are the routing as the relay goes by it, nil where all is reached directly.
-	routes atomic.Pointer[routes]
 	// quicWays are the outbounds QUIC connections go to. They outlive a change of the
-	// file, as the connections do; and so does what observatory, which tries the
-	// outbounds, knows of them, and what webhooks told of late.
-	quicWays    router.Ways[string]
-	observatory *observatory
-	webhooks    *webhooks
-	// fitted folds the lines on the rules that have a name.
-	fitted *logsum.Folder
+	// file, as the connections do.
+	quicWays router.Ways[string]
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
@@ -179,15 +170,9 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	if err := s.reports.load(s.reportsPath()); err != nil {
 		s.log.Warn("the reports kept could not be read", "err", err)
 	}
-	routing := s.log.With("component", "routing")
-	s.observatory, s.webhooks = newObservatory(routing, s.now), newWebhooks(routing, s.now)
-	s.fitted = logsum.New(routing, slog.LevelInfo, "a rule of the routing fitted", ruleSaid)
-	exit, rt, err := s.exitFor(f)
-	if err != nil {
+	if s.exit, err = s.exitFor(f); err != nil {
 		return nil, err
 	}
-	s.exit = exit
-	s.route(rt, f)
 	s.cover = newCover(s.log.With("component", "cover"), s.now)
 	s.cover.set(f.Cover)
 	return s, nil
@@ -203,50 +188,22 @@ func (s *Server) File() *File {
 // PublicKey is the server's public key.
 func (s *Server) PublicKey() []byte { return s.public }
 
-// exitFor returns what serves streams as f says, and the routing it goes by, nil where all
-// is reached directly.
-func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), *routes, error) {
+func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 	policy := Policy{Ports: f.Exit.AllowPorts, AllowPrivate: f.Exit.AllowPrivate}
 	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor, keep: s.udp.Keep}
 	var rt relay.Router
-	var r *routes
-	if !f.Routing.Plain() {
-		var err error
-		if r, err = newRoutes(f.Routing, s.dir, s.udp.Keep); err != nil {
-			return nil, nil, err
+	if !f.Routing.plain() {
+		r, err := newRoutes(f.Routing, s.dir, s.udp.Keep)
+		if err != nil {
+			return nil, err
 		}
-		r.ways, r.who, r.seen, r.told = &s.quicWays, s.askerFor, s.observatory.sight, s.ruleFitted
+		r.ways, r.who = &s.quicWays, s.whoFor
 		rt = r
 		if f.Routing.blocksTorrents() {
 			hooks.guard = s.torrents.By(r.blocksTorrents)
 		}
 	}
-	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, hooks, f.Limits.idle(), f.Exit.PlainNames, s.log), r, nil
-}
-
-// route takes the routing of f, made ready, into use.
-func (s *Server) route(r *routes, f *File) {
-	s.routes.Store(r)
-	var tried *plan
-	if f.Routing != nil {
-		tried, _ = planOf(f.Routing) // which the routing was checked for
-	}
-	s.observatory.follow(tried)
-}
-
-// ruleSaid is how often a line of the log says that a rule with a name fits.
-const ruleSaid = 10 * time.Minute
-
-// ruleFitted is told of each connection that a rule with a name or a webhook decides
-// (routes.told).
-func (s *Server) ruleFitted(ctx context.Context, rule *RoutingRule, q router.Query, outbound string) {
-	who := s.askerFor(ctx)
-	if rule.RuleTag != "" {
-		s.fitted.Add(rule.RuleTag, "rule", rule.RuleTag, "outbound", outbound, "user", who.user)
-	}
-	if rule.Webhook != nil {
-		s.webhooks.fire(rule.Webhook, cmp.Or(who.user, who.device), eventOf(who, q, outbound, s.now()))
-	}
+	return exitHandler(f.Exit.Mode, f.Exit.Upstream, policy, rt, hooks, f.Limits.idle(), f.Exit.PlainNames, s.log), nil
 }
 
 func (s *Server) accountFor(ctx context.Context) (relay.Account, bool) {
@@ -298,7 +255,7 @@ func (s *Server) Reload() error {
 
 // apply makes f the server's configuration.
 func (s *Server) apply(f *File) error {
-	exit, rt, err := s.exitFor(f)
+	exit, err := s.exitFor(f)
 	if err != nil {
 		return err
 	}
@@ -321,7 +278,6 @@ func (s *Server) apply(f *File) error {
 	started := s.started
 	live := s.live
 	s.mu.Unlock()
-	s.route(rt, f)
 	if s.cover != nil {
 		s.cover.set(f.Cover)
 	}
@@ -387,7 +343,6 @@ func (s *Server) Run(ctx context.Context) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s.observatory.run(ctx)
 	type closer interface{ Close() error }
 	var opened []closer
 	fail := func(err error) error {

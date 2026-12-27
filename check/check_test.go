@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -63,7 +62,7 @@ func TestLink(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Run(sctx) }()
 	defer func() { stop(); <-done }()
-	serving(t, s)
+	time.Sleep(100 * time.Millisecond)
 
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -141,18 +140,3 @@ var (
 	jsonUnmarshal = json.Unmarshal
 	jsonMarshal   = json.Marshal
 )
-
-// serving waits until the server's ways in are served: what it does beside, as it starts, reading
-// lists above all, takes a busy machine now less than 100 ms and now more.
-func serving(t *testing.T, s *server.Server) {
-	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		ways := s.Ways()
-		if !slices.ContainsFunc(ways, func(w server.WayView) bool { return w.State != "serving" && w.State != "off" }) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the server's ways: %+v", ways)
-		}
-	}
-}

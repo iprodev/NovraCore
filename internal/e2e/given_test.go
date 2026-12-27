@@ -67,7 +67,7 @@ func startFileServer(t *testing.T, ctx context.Context, user server.User) *fileS
 			t.Errorf("the server: %v", err)
 		}
 	})
-	serving(t, s)
+	time.Sleep(100 * time.Millisecond) // listening by then
 	return f
 }
 

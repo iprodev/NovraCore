@@ -45,18 +45,18 @@ func (s *Server) SetUDPFragmentation(u UDPFragmentation) error {
 }
 
 // listenUDP opens a UDP socket for a way in, which goes by whether datagrams may be
-// sent in fragments. Whatever answers on it has to do so from the address it was asked at:
-// QUIC's library sees to that, all else goes by udpsrc.
-func (s *Server) listenUDP(ctx context.Context, address string) (*net.UDPConn, error) {
+// sent in fragments.
+func (s *Server) listenUDP(ctx context.Context, address string) (net.PacketConn, error) {
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(ctx, "udp", address)
 	if err != nil {
 		return nil, err
 	}
-	c := pc.(*net.UDPConn)
-	if err := s.udp.Keep(c); err != nil {
-		c.Close()
-		return nil, err
+	if c, ok := pc.(*net.UDPConn); ok {
+		if err := s.udp.Keep(c); err != nil {
+			pc.Close()
+			return nil, err
+		}
 	}
-	return c, nil
+	return pc, nil
 }

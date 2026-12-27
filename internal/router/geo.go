@@ -81,10 +81,6 @@ func (n *needs) domain(entry string) error {
 		if value == "" {
 			return errors.New("keyword: is empty")
 		}
-	case "dotless":
-		if value == "" || strings.Contains(value, ".") {
-			return fmt.Errorf("dotless:%s: text with no dot in it", value)
-		}
 	case "regexp":
 		if _, err := regexp.Compile(value); err != nil {
 			return fmt.Errorf("regexp:%s: %w", value, err)
@@ -102,14 +98,13 @@ func (n *needs) domain(entry string) error {
 		}
 		addTag(n.extSite, file, tag)
 	default:
-		return fmt.Errorf("%q: %s: is not one of full:, domain:, keyword:, regexp:, dotless:, geosite: and ext:", entry, kind)
+		return fmt.Errorf("%q: %s: is not one of full:, domain:, keyword:, regexp:, geosite: and ext:", entry, kind)
 	}
 	return nil
 }
 
 // ip checks an entry of a rule's addresses and notes the lists it names.
 func (n *needs) ip(entry string) error {
-	entry = strings.TrimPrefix(entry, "!")
 	kind, value, prefixed := strings.Cut(entry, ":")
 	switch {
 	case prefixed && kind == "geoip":
@@ -295,9 +290,6 @@ func (got *loaded) addDomain(r *rule, entry string) error {
 	case "keyword":
 		r.names.keyword = append(r.names.keyword, strings.ToLower(value))
 		return nil
-	case "dotless":
-		r.names.dotless = append(r.names.dotless, strings.ToLower(value))
-		return nil
 	case "regexp":
 		return r.names.add(geo.Domain{Type: geo.Regex, Value: value})
 	case "geosite":
@@ -327,16 +319,13 @@ func addPrefixes(l *List, prefixes []netip.Prefix) {
 	}
 }
 
-// addIP puts an entry of a rule's addresses into them.
-func (got *loaded) addIP(r *addresses, entry string) error {
-	entry, not := strings.CutPrefix(entry, "!")
+func (got *loaded) addIP(r *rule, entry string) error {
 	kind, value, prefixed := strings.Cut(entry, ":")
 	var list geo.IPList
+	not := false
 	switch {
 	case prefixed && kind == "geoip":
-		if in, inverse := strings.CutPrefix(value, "!"); inverse {
-			value, not = in, !not
-		}
+		value, not = strings.CutPrefix(value, "!")
 		tag, _, _ := splitTag(value)
 		if tag == ListPrivate {
 			l, err := builtinPrivate()
@@ -357,7 +346,8 @@ func (got *loaded) addIP(r *addresses, entry string) error {
 		list = got.extIPs[file][tag]
 	default:
 		p, _ := parsePrefix(entry)
-		list = geo.IPList{Prefixes: []netip.Prefix{p}}
+		addPrefixes(r.addrs, []netip.Prefix{p})
+		return nil
 	}
 	if list.Reverse {
 		not = !not

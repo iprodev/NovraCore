@@ -677,18 +677,16 @@ type Server struct {
 // A Router decides where a relay's destinations are reached from.
 type Router interface {
 	// Names reports whether destinations known by their address are decided by
-	// the name an application wants there too, Protocols whether any are
-	// by what it speaks, and Attrs whether any on that port are by what an HTTP
-	// request says. What the application sends first says all that, and is read
-	// for it only then.
+	// the name an application wants there too, and Protocols whether any are
+	// by what it speaks. What the application sends first says both, and is
+	// read for it only then.
 	Names() bool
 	Protocols() bool
-	Attrs(port uint16) bool
 	// Decide says how dst, over network ("tcp" or "udp"), is reached: by
 	// the server itself (a nil Outbound) or through an Outbound; an
-	// error refuses it. seen is what the application's first bytes said, where
-	// they were read.
-	Decide(ctx context.Context, network string, dst transport.Address, seen Seen) (Outbound, error)
+	// error refuses it. name and protocol are what the application's
+	// first bytes said, where they were read.
+	Decide(ctx context.Context, network string, dst transport.Address, name, protocol string) (Outbound, error)
 	// DecideQUIC is Decide for a flow of datagrams that begins a QUIC
 	// connection to an address; name is the one it gave, where one was read.
 	// opened, if not nil, is called once the flow is open, and what it returns
@@ -700,13 +698,6 @@ type Router interface {
 	// went. known is false where there were none of late, and the flow is
 	// decided as any other.
 	ContinueQUIC(ctx context.Context, dst transport.Address) (out Outbound, opened func() (over func()), known bool, err error)
-}
-
-// Seen is what an application's first bytes said: the name it wants, what it speaks (as
-// router.Protocol has it), and what its HTTP request says (router.Attrs).
-type Seen struct {
-	Name, Protocol string
-	Attrs          map[string]string
 }
 
 // An Outbound reaches destinations for a relay, as a proxy does.
@@ -844,11 +835,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		look = s.Guard.First(ctx, network, dst)
 	}
 	if command == CmdPacket {
-		if s.sniffs("udp", dst) {
+		if s.sniffs(dst) {
 			s.sniffedPackets(ctx, stream, dst, look, log)
 			return
 		}
-		conn, err := s.routePacket(ctx, dst, func() (Outbound, error) { return s.Route.Decide(ctx, "udp", dst, Seen{}) })
+		conn, err := s.routePacket(ctx, dst, func() (Outbound, error) { return s.Route.Decide(ctx, "udp", dst, "", "") })
 		if werr := WriteReply(stream, transport.CodeOf(err)); werr != nil || conn == nil {
 			if conn != nil {
 				conn.Close()
@@ -859,11 +850,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		relayPackets(ctx, stream, &datagrams{r: stream}, conn, look)
 		return
 	}
-	if s.sniffs("tcp", dst) {
+	if s.sniffs(dst) {
 		s.sniffed(ctx, stream, command, dst, look, log)
 		return
 	}
-	conn, err := s.routeStream(ctx, dst, Seen{})
+	conn, err := s.routeStream(ctx, dst, "", "")
 	if werr := WriteReply(stream, transport.CodeOf(err)); werr != nil || conn == nil {
 		if conn != nil {
 			conn.Close()
@@ -878,14 +869,14 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 	transport.JoinLooking(ctx, stream, conn, s.Idle, look)
 }
 
-// sniffs reports whether what an application sends first to dst, over network, is read
-// before it is decided where that is reached from.
-func (s *Server) sniffs(network string, dst transport.Address) bool {
+// sniffs reports whether what an application sends first to dst is read before it is
+// decided where that is reached from.
+func (s *Server) sniffs(dst transport.Address) bool {
 	if s.Route == nil {
 		return false
 	}
 	_, isIP := dst.IP()
-	return (s.Route.Protocols() || isIP && s.Route.Names() || network == "tcp" && s.Route.Attrs(dst.Port())) && s.permits(dst)
+	return (s.Route.Protocols() || isIP && s.Route.Names()) && s.permits(dst)
 }
 
 // permits reports whether the policy permits dst, as far as is known before a
@@ -917,12 +908,7 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 	if command == CmdFramed {
 		app = NewFramedConn(stream)
 	}
-	head := s.Route.Attrs(dst.Port())
-	first, name := router.ReadFirst(app, sniffWait, head)
-	seen := Seen{Name: name, Protocol: router.Protocol(first)}
-	if head {
-		seen.Attrs = router.Attrs(first)
-	}
+	first, name := router.ReadFirst(app, sniffWait)
 	var conn net.Conn
 	var err error
 	if look != nil && len(first) > 0 {
@@ -932,7 +918,7 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 		}
 	}
 	if err == nil {
-		conn, err = s.routeStream(ctx, dst, seen)
+		conn, err = s.routeStream(ctx, dst, name, router.Protocol(first))
 	}
 	if err != nil {
 		log.Debug("relay failed", "dst", dst, "name", name, "err", err)
@@ -1004,7 +990,7 @@ func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transp
 				return out, err
 			}
 		}
-		return s.Route.Decide(ctx, "udp", dst, Seen{Protocol: protocol})
+		return s.Route.Decide(ctx, "udp", dst, "", protocol)
 	})
 	if err != nil {
 		log.Debug("relay failed", "dst", dst, "name", name, "err", err)
@@ -1024,14 +1010,14 @@ func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transp
 }
 
 // routeStream reaches dst for a connection, where the router says.
-func (s *Server) routeStream(ctx context.Context, dst transport.Address, seen Seen) (net.Conn, error) {
+func (s *Server) routeStream(ctx context.Context, dst transport.Address, name, protocol string) (net.Conn, error) {
 	if s.Route == nil {
 		return s.dial(ctx, dst)
 	}
 	if !s.Policy.AllowsPort(dst.Port()) {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed}
 	}
-	out, err := s.Route.Decide(ctx, "tcp", dst, seen)
+	out, err := s.Route.Decide(ctx, "tcp", dst, name, protocol)
 	if err != nil {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: err}
 	}

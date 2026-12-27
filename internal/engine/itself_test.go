@@ -99,7 +99,7 @@ func newItsBench(t *testing.T) *itsBench {
 	done := make(chan error, 1)
 	go func() { done <- b.srv.Run(sctx) }()
 	t.Cleanup(func() { stop(); <-done })
-	serving(t, b.srv)
+	time.Sleep(100 * time.Millisecond)
 	link, err := b.srv.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)
