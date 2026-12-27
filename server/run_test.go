@@ -679,6 +679,13 @@ func TestAnAPIWhoseAddressIsTaken(t *testing.T) {
 
 	dest, body := payloadServer(t, 64<<10)
 	link, _ := s.UserLink("alice")
+	for range 100 { // no API says when the way is there
+		if c, err := net.Dial("tcp", f.Inbounds[0].Listen); err == nil {
+			c.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	ch, err := connect(t, link, 0)
 	if err != nil {
 		t.Fatalf("the TLS way with the API's address taken: %v", err)

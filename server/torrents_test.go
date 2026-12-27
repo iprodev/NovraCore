@@ -7,52 +7,89 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-func TestWhetherTorrentsAreBlocked(t *testing.T) {
-	bt := func(outbound string) []router.Rule {
-		return []router.Rule{{Protocol: []string{"bittorrent"}, Outbound: outbound}}
-	}
-	for name, c := range map[string]struct {
-		r    *Routing
-		want bool
-	}{
-		"no routing":              {nil, true},
-		"one that says nothing":   {&Routing{Default: OutboundDirect}, true},
-		"blocked":                 {&Routing{Torrents: TorrentsBlock}, true},
-		"allowed":                 {&Routing{Torrents: TorrentsAllow}, false},
-		"a rule sends it on":      {&Routing{Rules: bt(OutboundDirect)}, false},
-		"a rule through a proxy":  {&Routing{Rules: bt("warp")}, false},
-		"a rule blocks it":        {&Routing{Rules: bt(OutboundBlock)}, true},
-		"a rule for all else":     {&Routing{Rules: []router.Rule{{Port: []string{"1-65535"}, Outbound: OutboundDirect}}}, true},
-		"a rule for another kind": {&Routing{Rules: []router.Rule{{Protocol: []string{"quic"}, Outbound: OutboundDirect}}}, true},
+// aboutTorrents is a rule for BitTorrent.
+func aboutTorrents(outbound string) RoutingRule {
+	return RoutingRule{Protocol: []string{"bittorrent"}, Outbound: outbound}
+}
+
+// The rule that blocks BitTorrent is put first, and only where there is none about it. A
+// routing that a server of core v0.92 or v0.93 gave, which said it apart, is read so too,
+// and it is not said apart again.
+func TestTheRuleForTorrents(t *testing.T) {
+	ads := RoutingRule{Domain: []string{"geosite:category-ads-all"}, Outbound: OutboundBlock}
+	quic := RoutingRule{Protocol: []string{"quic"}, Outbound: OutboundBlock}
+	some := aboutTorrents(OutboundBlock)
+	some.Port = []string{"6881-6889"}
+	block := aboutTorrents(OutboundBlock)
+	for name, c := range map[string]struct{ rules, want []RoutingRule }{
+		"no rule":                {nil, []RoutingRule{block}},
+		"others":                 {[]RoutingRule{ads, quic}, []RoutingRule{block, ads, quic}},
+		"one, after another":     {[]RoutingRule{ads, block}, []RoutingRule{ads, block}},
+		"one for some ports":     {[]RoutingRule{some}, []RoutingRule{some}},
+		"one that sends it on":   {[]RoutingRule{aboutTorrents(OutboundDirect)}, []RoutingRule{aboutTorrents(OutboundDirect)}},
+		"one through some proxy": {[]RoutingRule{aboutTorrents("pool")}, []RoutingRule{aboutTorrents("pool")}},
 	} {
-		if got := c.r.BlocksTorrents(); got != c.want {
-			t.Errorf("%s: %v, want %v", name, got, c.want)
+		r := Routing{Rules: c.rules}
+		if r.blockTorrents(); !reflect.DeepEqual(r.Rules, c.want) {
+			t.Errorf("%s: %+v, want %+v", name, r.Rules, c.want)
+		}
+		given, _ := json.Marshal(map[string]any{"rules": c.rules, "torrents": "block"})
+		var read Routing
+		if err := json.Unmarshal(given, &read); err != nil || !reflect.DeepEqual(read.Rules, c.want) {
+			t.Errorf("%s, said apart: %+v, %v; want %+v", name, read.Rules, err, c.want)
+		}
+		if again, _ := json.Marshal(read); strings.Contains(string(again), "torrents") {
+			t.Errorf("%s: written as %s", name, again)
 		}
 	}
-	if err := (&Routing{Torrents: "some"}).Validate(); err == nil || !strings.Contains(err.Error(), "torrents") {
-		t.Errorf("a word of no meaning: %v", err)
+	var r Routing
+	if err := json.Unmarshal([]byte(`{"default": "direct", "torrents": "allow"}`), &r); err != nil || len(r.Rules) != 0 || !r.torrentsAllowed {
+		t.Errorf("allowed, said apart: %+v, %v", r, err)
 	}
-	for _, r := range []Routing{{Torrents: TorrentsBlock}, {Torrents: TorrentsAllow}} {
-		if err := r.Validate(); err != nil {
-			t.Error(err)
+	for _, bad := range []string{`{"torrents": "some"}`, `{"torrent": "block"}`} {
+		if err := json.Unmarshal([]byte(bad), &r); err == nil {
+			t.Errorf("%s was read", bad)
+		}
+	}
+
+	// What a rule for BitTorrent makes the server do.
+	pool := []Outbound{{Tag: "pool", Type: OutboundSOCKS5, Servers: []string{"127.0.0.1:1"}}}
+	for name, c := range map[string]struct {
+		rules        []RoutingRule
+		looks, waits bool
+	}{
+		"none":                      {nil, false, false},
+		"blocked":                   {[]RoutingRule{block}, true, false},
+		"blocked, and QUIC":         {[]RoutingRule{block, quic}, true, true},
+		"blocked by a rule of both": {[]RoutingRule{{Protocol: []string{"bittorrent", "quic"}, Outbound: OutboundBlock}}, true, true},
+		"sent through a proxy":      {[]RoutingRule{aboutTorrents("pool")}, false, true},
+		"some of it blocked":        {[]RoutingRule{some, aboutTorrents("pool")}, true, true},
+	} {
+		r := &Routing{Rules: c.rules, Outbounds: pool}
+		rt, err := newRoutes(r, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.blocksTorrents() != c.looks || rt.Protocols() != c.waits {
+			t.Errorf("%s: looked for %v, waited for %v; want %v and %v", name, r.blocksTorrents(), rt.Protocols(), c.looks, c.waits)
 		}
 	}
 }
 
-// A server's torrents are blocked with nothing said in its file, over TCP and over UDP,
-// and what is something else goes through; the API says so, allows them and blocks them
-// again while the server runs, and an older panel, which says nothing of them, changes
-// nothing in that.
-func TestTorrentsAreBlockedUnlessAllowed(t *testing.T) {
+// BitTorrent goes nowhere from a server with nothing said in its file, over TCP and over
+// UDP, by a rule that is in its routing as any other: it can be taken away, or be for a part
+// alone, and the rules before it go before it. What is something else goes through.
+func TestTorrentsAreBlockedByARule(t *testing.T) {
 	ts := startServer(t, nil)
 	link, err := ts.UserLink("alice")
 	if err != nil {
@@ -154,34 +191,130 @@ func TestTorrentsAreBlockedUnlessAllowed(t *testing.T) {
 		return r
 	}
 
+	put := func(rules ...RoutingRule) {
+		t.Helper()
+		if _, err := ts.call("PUT", "/api/routing", Routing{Rules: rules}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := say().Rules; !reflect.DeepEqual(got, rules) {
+			t.Errorf("the API says %+v, want %+v", got, rules)
+		}
+	}
+	block := aboutTorrents(OutboundBlock)
+
 	check("with nothing said", false)
-	if r := say(); r.Torrents != TorrentsBlock {
-		t.Errorf("the API says %q", r.Torrents)
+	if r := say(); !reflect.DeepEqual(r, *NewRouting()) || !reflect.DeepEqual(r.Rules, []RoutingRule{block}) {
+		t.Errorf("the API says %+v", r)
 	}
-	if _, err := ts.call("PUT", "/api/routing", Routing{Torrents: TorrentsAllow}, nil); err != nil {
-		t.Fatal(err)
+	if f, err := ReadFile(ts.path); err != nil || f.Routing == nil || !reflect.DeepEqual(f.Routing.Rules, []RoutingRule{block}) {
+		t.Errorf("the file: %+v, %v", f.Routing, err)
 	}
-	check("allowed", true)
-	if r := say(); r.Torrents != TorrentsAllow {
-		t.Errorf("the API says %q", r.Torrents)
+	put()
+	check("the rule taken away", true)
+	put(RoutingRule{Port: []string{"25"}, Outbound: OutboundBlock}, block)
+	check("the rule after another", false)
+	put(RoutingRule{IP: []string{"127.0.0.0/8"}, Outbound: OutboundDirect}, block)
+	check("after one that the destination fits", true)
+	put(RoutingRule{Protocol: []string{"bittorrent"}, IP: []string{"203.0.113.0/24"}, Outbound: OutboundBlock})
+	check("the rule for other addresses alone", true)
+	put(RoutingRule{Protocol: []string{"tls"}, Outbound: OutboundBlock}, block)
+	check("with a rule for another protocol", false)
+	put(aboutTorrents(OutboundDirect))
+	check("a rule that lets it through", true)
+
+	// Taken away, it stays so when the server is started again.
+	put()
+	ts.stop()
+	ts = runServer(t, ts.path)
+	if r := say(); len(r.Rules) != 0 {
+		t.Errorf("started again: %+v", r)
 	}
-	if f, err := ReadFile(ts.path); err != nil || f.Routing == nil || f.Routing.Torrents != TorrentsAllow {
-		t.Errorf("the file: %v, %+v", err, f.Routing)
+}
+
+// A server that is brought to this version is given the rule once, first in its routing,
+// and all else in it stays; but for one whose operator had allowed torrents, and one that
+// passes on what it cannot read.
+func TestAServerThatHadNoRuleForTorrents(t *testing.T) {
+	block, ads := aboutTorrents(OutboundBlock), RoutingRule{Domain: []string{"full:ads.example.test"}, Outbound: OutboundBlock}
+	pool := []Outbound{{Tag: "pool", Type: OutboundSOCKS5, Servers: []string{"127.0.0.1:1"}}}
+	toPool := RoutingRule{DomainSuffix: []string{"example.test"}, Outbound: "pool"}
+	// as is what an older server had in its file.
+	as := func(t *testing.T, routing string, edit func(f map[string]any)) string {
+		t.Helper()
+		ts := startServer(t, nil)
+		ts.stop()
+		if err := os.Remove(filepath.Join(filepath.Dir(ts.path), "state.json")); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(ts.path)
+		var f map[string]any
+		if err := json.Unmarshal(data, &f); err != nil {
+			t.Fatal(err)
+		}
+		delete(f, "routing")
+		if routing != "" {
+			f["routing"] = json.RawMessage(routing)
+		}
+		if edit != nil {
+			edit(f)
+		}
+		data, _ = json.Marshal(f)
+		if err := os.WriteFile(ts.path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return ts.path
 	}
-	// As a panel of before writes a routing: what it does not know is not in it.
-	if _, err := ts.call("PUT", "/api/routing", json.RawMessage(`{"rules":[{"port":["25"],"outbound":"block"}]}`), nil); err != nil {
-		t.Fatal(err)
+	for name, c := range map[string]struct {
+		routing string
+		want    *Routing
+	}{
+		"no routing":            {"", &Routing{Rules: []RoutingRule{block}}},
+		"rules of its own":      {`{"rules":[{"domain":["full:ads.example.test"],"outbound":"block"},{"domain_suffix":["example.test"],"outbound":"pool"}],"outbounds":[{"tag":"pool","type":"socks5","servers":["127.0.0.1:1"]}],"domain_strategy":"as_is"}`, &Routing{Rules: []RoutingRule{block, ads, toPool}, Outbounds: pool, DomainStrategy: "as_is"}},
+		"a rule for it already": {`{"rules":[{"protocol":["bittorrent"],"outbound":"direct"}]}`, &Routing{Rules: []RoutingRule{aboutTorrents(OutboundDirect)}}},
+		"blocked, said apart":   {`{"torrents":"block"}`, &Routing{Rules: []RoutingRule{block}}},
+		"allowed":               {`{"torrents":"allow","rules":[{"domain":["full:ads.example.test"],"outbound":"block"}]}`, &Routing{Rules: []RoutingRule{ads}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := as(t, c.routing, nil)
+			for range 2 { // the second start finds the file as the first left it
+				ts := runServer(t, path)
+				var r Routing
+				if _, err := ts.call("GET", "/api/routing", nil, &r); err != nil || !reflect.DeepEqual(r, *c.want) {
+					t.Errorf("%+v, %v; want %+v", r, err, *c.want)
+				}
+				ts.stop()
+				f, err := ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.Routing.torrentsAllowed = false
+				if !reflect.DeepEqual(f.Routing, c.want) {
+					t.Errorf("the file: %+v, want %+v", f.Routing, c.want)
+				}
+			}
+		})
 	}
-	check("once a panel of before wrote the routing", false)
-	if _, err := ts.call("PUT", "/api/routing", Routing{Torrents: TorrentsBlock}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if f, err := ReadFile(ts.path); err != nil || f.Routing != nil {
-		t.Errorf("what is so by itself is in the file: %v, %+v", err, f.Routing)
-	}
-	if code, err := ts.call("PUT", "/api/routing", Routing{Torrents: "sometimes"}, nil); code != http.StatusBadRequest {
-		t.Errorf("a word of no meaning: %d, %v", code, err)
-	}
+	t.Run("a file that cannot be written", func(t *testing.T) {
+		path := as(t, "", nil)
+		for _, at := range []string{filepath.Join(filepath.Dir(path), "gone", "config.json"), path} {
+			ts := runServerWith(t, path, nil, func(s *Server) { s.path = at })
+			if r := ts.Routing(); !reflect.DeepEqual(r.Rules, []RoutingRule{block}) {
+				t.Errorf("%s: %+v", at, r)
+			}
+			ts.stop()
+		}
+		if f, err := ReadFile(path); err != nil || f.Routing == nil {
+			t.Errorf("once it can be: %v, %+v", err, f)
+		}
+	})
+	t.Run("a pipe", func(t *testing.T) {
+		ts := runServer(t, as(t, "", func(f map[string]any) {
+			f["exit"] = map[string]any{"mode": ModePipe, "upstream": "127.0.0.1:1"}
+		}))
+		if r := ts.Routing(); !r.plain() {
+			t.Errorf("%+v", r)
+		}
+	})
 }
 
 // The public trackers' names come with Novra, and are read from a server's own list of
@@ -199,19 +332,20 @@ func TestTheNamesOfTrackers(t *testing.T) {
 	if !ts.isTracker("retracker.local") {
 		t.Error("a public tracker is not known")
 	}
-	// The route tester says so, whichever routing it is asked by.
+	// The route tester says so, by the rule that blocks them.
 	for _, c := range []struct {
 		dest string
 		r    *Routing
 		want RouteResult
 	}{
-		{"https://Retracker.local/announce", nil, RouteResult{Outbound: OutboundBlock, Why: "torrents"}},
-		{"retracker.local", &Routing{Default: OutboundDirect}, RouteResult{Outbound: OutboundBlock, Why: "torrents"}},
-		{"retracker.local", &Routing{Torrents: TorrentsAllow}, RouteResult{Outbound: OutboundDirect, Why: "no routing"}},
-		{"www.example.com", nil, RouteResult{Outbound: OutboundDirect, Why: "no routing"}},
+		{"https://Retracker.local/announce", nil, RouteResult{Outbound: OutboundBlock, Why: "rule 1", Rule: 1}},
+		{"retracker.local", &Routing{Rules: []RoutingRule{{Domain: []string{"full:retracker.local"}, Outbound: OutboundDirect}, aboutTorrents(OutboundBlock)}}, RouteResult{Outbound: OutboundDirect, Why: "rule 1", Rule: 1}},
+		{"retracker.local", &Routing{Rules: []RoutingRule{aboutTorrents(OutboundDirect)}, Default: OutboundBlock}, RouteResult{Outbound: OutboundBlock, Why: "default"}},
+		{"retracker.local", &Routing{}, RouteResult{Outbound: OutboundDirect, Why: "no routing"}},
+		{"www.example.com", nil, RouteResult{Outbound: OutboundDirect, Why: "default"}},
 	} {
 		var got RouteResult
-		if _, err := ts.call("POST", "/api/routing/test", RouteTest{Destination: c.dest, Routing: c.r}, &got); err != nil || got.Outbound != c.want.Outbound || got.Why != c.want.Why {
+		if _, err := ts.call("POST", "/api/routing/test", RouteTest{Destination: c.dest, Routing: c.r}, &got); err != nil || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s by %+v: %+v, %v; want %+v", c.dest, c.r, got, err, c.want)
 		}
 	}

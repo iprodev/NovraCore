@@ -5,38 +5,81 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/iprodev/novracore/internal/geo"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
-// What Routing.Torrents may be.
-const (
-	TorrentsBlock = "block"
-	TorrentsAllow = "allow"
-)
+// torrentsProtocol is BitTorrent as a rule's protocol names it.
+const torrentsProtocol = "bittorrent"
 
-// BlocksTorrents reports whether BitTorrent goes nowhere: unless the routing
-// allows it, or a rule of its own sends it somewhere. So it is without a routing.
-func (r *Routing) BlocksTorrents() bool {
-	if r == nil {
-		return true
-	}
-	if r.Torrents == TorrentsAllow {
+// NewRouting returns the routing of a new server: BitTorrent goes nowhere, by a rule
+// as any other, and all else is reached directly. A machine's provider that is told of
+// a user's torrents turns the server off.
+func NewRouting() *Routing {
+	r := &Routing{}
+	r.blockTorrents()
+	return r
+}
+
+// blockTorrents puts the rule that blocks BitTorrent first, unless there is one about
+// it already, whatever it says; and reports whether it did.
+func (r *Routing) blockTorrents() bool {
+	about := func(rule RoutingRule) bool { return slices.Contains(rule.Protocol, torrentsProtocol) }
+	if slices.ContainsFunc(r.Rules, about) {
 		return false
 	}
-	for _, rule := range r.Rules {
-		if rule.Outbound == OutboundBlock {
-			continue
-		}
-		for _, p := range rule.Protocol {
-			if p == "bittorrent" {
-				return false
-			}
-		}
-	}
+	r.Rules = slices.Insert(slices.Clone(r.Rules), 0, RoutingRule{Protocol: []string{torrentsProtocol}, Outbound: OutboundBlock})
 	return true
+}
+
+// blocksTorrents reports whether a rule has BitTorrent go nowhere: to some destinations
+// at least, where it says which, or comes after others.
+func (r *Routing) blocksTorrents() bool {
+	return slices.ContainsFunc(r.Rules, func(rule RoutingRule) bool {
+		return rule.Outbound == OutboundBlock && slices.Contains(rule.Protocol, torrentsProtocol)
+	})
+}
+
+// blocksTorrents says whether the rules refuse BitTorrent to a destination
+// (torrents.Blocks): the first that fits it decides, as for all else.
+func (r *routes) blocksTorrents(ctx context.Context, network string, dst transport.Address, name string) bool {
+	return r.router.Decide(ctx, router.Query{Network: network, Dst: dst, Name: name, Protocol: torrentsProtocol}).Action == router.Block
+}
+
+// ruleForTorrents gives a server that runs for the first time with a rule for
+// BitTorrent that rule: on those before it was blocked with no rule that said so (core
+// v0.92 and v0.93), or nothing was known of it. It is done once. From then on the
+// routing is as its operator has it, and one who takes the rule away is without it.
+func (s *Server) ruleForTorrents() {
+	s.editing.Lock()
+	defer s.editing.Unlock()
+	next := *s.File() // but for its routing
+	if next.Exit.Mode == ModePipe || s.book.hadTorrentsRule() {
+		return
+	}
+	routing := Routing{}
+	if next.Routing != nil {
+		routing = *next.Routing
+	}
+	if !routing.torrentsAllowed && routing.blockTorrents() {
+		next.Routing = &routing
+		unwritten := next.WriteFile(s.path)
+		if err := s.apply(&next); err != nil {
+			s.log.Warn("the routing could not be given the rule that blocks BitTorrent", "err", err)
+			return
+		}
+		if unwritten != nil { // it is given again when the server is started again
+			s.log.Warn("the rule that blocks BitTorrent could not be written to the file", "err", unwritten)
+			return
+		}
+		s.log.Info("the routing blocks BitTorrent by a rule now, which can be changed as any other")
+	}
+	s.book.keepTorrentsRule()
+	s.book.save(next.statePath(s.dir)) // if it fails it is tried again soon, and said
 }
 
 // whoFor names the user and the device a stream is of, for what is kept of each

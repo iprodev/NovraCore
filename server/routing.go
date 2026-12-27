@@ -4,13 +4,16 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,12 +47,36 @@ type Routing struct {
 	Lists map[string]string `json:"lists,omitempty"`
 	// Outbounds are the proxies rules may send destinations to.
 	Outbounds []Outbound `json:"outbounds,omitempty"`
-	// Torrents is "allow" for BitTorrent to go where the rules say, as all
-	// else does. It goes nowhere if that is "block" or not given, whatever the
-	// rules say, but where one of them is for it (protocol "bittorrent") and
-	// sends it somewhere: a machine's provider that is told of a user's
-	// torrents turns off the server.
-	Torrents string `json:"torrents,omitempty"`
+
+	// torrentsAllowed says that it was read with "torrents": "allow".
+	torrentsAllowed bool
+}
+
+// UnmarshalJSON reads a routing. Servers of core v0.92 and v0.93 said of BitTorrent
+// apart from the rules whether it is blocked ("torrents": "block" or "allow"); where it
+// is, a rule says so now.
+func (r *Routing) UnmarshalJSON(b []byte) error {
+	type fields Routing
+	var read struct {
+		fields
+		Torrents string `json:"torrents"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&read); err != nil {
+		return err
+	}
+	*r = Routing(read.fields)
+	switch read.Torrents {
+	case "":
+	case OutboundBlock:
+		r.blockTorrents()
+	case "allow":
+		r.torrentsAllowed = true
+	default:
+		return errors.New("torrents: want block or allow")
+	}
+	return nil
 }
 
 // plain reports whether r has nothing that says where a destination goes: all
@@ -111,9 +138,6 @@ func (r *Routing) Validate() error {
 }
 
 func (r *Routing) check() error {
-	if r.Torrents != "" && r.Torrents != TorrentsBlock && r.Torrents != TorrentsAllow {
-		return fmt.Errorf("routing: torrents: want %s or %s", TorrentsBlock, TorrentsAllow)
-	}
 	if len(r.Outbounds) > maxOutbounds {
 		return fmt.Errorf("routing: outbounds: at most %d", maxOutbounds)
 	}
@@ -197,6 +221,9 @@ func (r *Routing) config() (router.Config, error) {
 type routes struct {
 	router    *router.Router
 	outbounds map[string]*pool
+	// protocols says that what an application speaks has to be known before its
+	// destination is reached (waitsFor).
+	protocols bool
 	// fallback is the outbound of what no rule fits, if a proxy.
 	fallback string
 	// ways are the outbounds the QUIC connections of each device go to, by their
@@ -227,11 +254,21 @@ func newRoutes(r *Routing, dir string, keep func(*net.UDPConn) error) (*routes, 
 	for _, o := range r.Outbounds {
 		out.outbounds[o.Tag] = newPool(o, keep)
 	}
+	out.protocols = slices.ContainsFunc(r.Rules, waitsFor)
 	return out, nil
 }
 
+// waitsFor reports whether a destination is reached only once it is known whether its
+// application speaks what rule is for. BitTorrent that goes nowhere is broken off as it
+// is recognized, before any of it was sent on (torrents.Guard): nothing waits for that.
+func waitsFor(rule RoutingRule) bool {
+	return slices.ContainsFunc(rule.Protocol, func(p string) bool {
+		return p != torrentsProtocol || rule.Outbound != OutboundBlock
+	})
+}
+
 func (r *routes) Names() bool     { return r.router.Names() }
-func (r *routes) Protocols() bool { return r.router.Protocols() }
+func (r *routes) Protocols() bool { return r.protocols }
 
 var (
 	// errBlocked is a destination the routing refuses.
@@ -469,8 +506,7 @@ type RouteTest struct {
 type RouteResult struct {
 	// Outbound is "direct", "block", or the tag of a proxy.
 	Outbound string `json:"outbound"`
-	// Why names what decided: "rule 2", "default"; "torrents" where it is a
-	// public tracker's name and torrents are blocked.
+	// Why names what decided: "rule 2", "default".
 	Why string `json:"why"`
 	// Rule is the number of the rule that decided, from 1; 0 for none.
 	Rule int `json:"rule,omitempty"`
@@ -512,9 +548,6 @@ func (s *Server) TestRoute(ctx context.Context, req RouteTest) (RouteResult, err
 	if err := routing.Validate(); err != nil {
 		return RouteResult{}, badRequest("%v", err)
 	}
-	if routing.BlocksTorrents() && s.isTracker(dst.Host()) {
-		return RouteResult{Outbound: OutboundBlock, Why: "torrents"}, nil
-	}
 	if len(routing.Rules) == 0 && routing.Default == "" {
 		return RouteResult{Outbound: OutboundDirect, Why: "no routing"}, nil
 	}
@@ -531,6 +564,11 @@ func (s *Server) TestRoute(ctx context.Context, req RouteTest) (RouteResult, err
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	d := r.Decide(ctx, router.Query{Network: network, Dst: dst})
+	if s.isTracker(dst.Host()) { // which is BitTorrent, to a rule that blocks that
+		if t := r.Decide(ctx, router.Query{Network: network, Dst: dst, Protocol: torrentsProtocol}); t.Action == router.Block {
+			d = t
+		}
+	}
 	res := RouteResult{Why: d.Why}
 	switch d.Action {
 	case router.Block:
