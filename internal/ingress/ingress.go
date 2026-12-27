@@ -168,6 +168,7 @@ type Ingress struct {
 	cancel context.CancelFunc
 	once   sync.Once
 	flows  atomic.Int32
+	idle   time.Duration // flowIdle, but in tests
 }
 
 // Start begins carrying what arrives on dev. A nil resolver leaves DNS
@@ -176,7 +177,7 @@ func Start(dev Device, dial Dialer, resolver Resolver, log *slog.Logger) (*Ingre
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log,
+	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log, idle: flowIdle,
 		unreached: logsum.New(log, slog.LevelDebug, "a destination was not reached", logEvery)}
 	in.ctx, in.cancel = context.WithCancel(context.Background())
 	gateway, err := netstack.NewGateway(dev.MTU(), dev, in, log)
@@ -404,20 +405,20 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 	go func() {
 		defer close(done)
 		defer conn.Close()
-		upstream.SetReadDeadline(time.Now().Add(flowIdle))
+		upstream.SetReadDeadline(time.Now().Add(in.idle))
 		for {
 			err := answer(conn, upstream, &used)
 			if err == nil {
 				continue
 			}
-			left := flowIdle - time.Since(last())
+			left := in.idle - time.Since(last())
 			if !isTimeout(err) || left <= 0 {
 				return
 			}
 			upstream.SetReadDeadline(time.Now().Add(left))
 		}
 	}()
-	conn.ReadEach(flowIdle, last, &datagramBuffers, func(p []byte) error {
+	conn.ReadEach(in.idle, last, &datagramBuffers, func(p []byte) error {
 		used.Store(time.Now().UnixNano())
 		_, err := upstream.WriteTo(p, nil)
 		return err
