@@ -112,6 +112,8 @@ const (
 	// gives up after 15 seconds in all.
 	connectTime       = 15 * time.Second
 	connectTimeOfMany = 4 * time.Second
+	// udpRefused is how long a proxy that refused to carry UDP is not chosen for it.
+	udpRefused = 10 * time.Minute
 )
 
 // Validate checks the routing without reading the files it names.
@@ -402,7 +404,14 @@ func (r *routes) to(tag, network string) *destined {
 	if b == nil {
 		return &destined{r: r, network: network, tag: tag}
 	}
-	if picked := b.pick(network, r.seen, r.rests); picked != "" {
+	of := r.known()
+	if network == "udp" && len(b.among(network, of)) == 0 && len(b.among("tcp", of)) > 0 {
+		// None of those that will do carries UDP: it is refused, and the application goes
+		// on over TCP, which one of them takes. Were it sent elsewhere, a site would see
+		// the one address over HTTP/3 and the other without.
+		return &destined{r: r, network: network, tag: OutboundBlock}
+	}
+	if picked := b.pick(network, of); picked != "" {
 		return &destined{r: r, network: network, tag: picked, by: b}
 	}
 	// None of its outbounds will do. As in Xray, its fallback takes the connection, or
@@ -410,7 +419,7 @@ func (r *routes) to(tag, network string) *destined {
 	next := cmp.Or(b.FallbackTag, r.byDefault)
 	other := r.balancers[next]
 	if other != nil && other != b {
-		if picked := other.pick(network, r.seen, r.rests); picked != "" {
+		if picked := other.pick(network, of); picked != "" {
 			return &destined{r: r, network: network, tag: picked, by: other}
 		}
 		next = other.FallbackTag
@@ -421,11 +430,13 @@ func (r *routes) to(tag, network string) *destined {
 	return &destined{r: r, network: network, tag: next}
 }
 
-// rests reports whether none of an outbound's servers answered when it was asked last, a
-// short while ago.
-func (r *routes) rests(tag string) bool {
-	p := r.outbounds[tag]
-	return p != nil && p.rests()
+// known returns what is known of the outbounds, for a balancer.
+func (r *routes) known() known {
+	return known{
+		seen:  r.seen,
+		rests: func(tag string) bool { p := r.outbounds[tag]; return p != nil && p.rests() },
+		noUDP: func(tag string) bool { p := r.outbounds[tag]; return p != nil && p.refusesUDP() },
+	}
 }
 
 // destined is where one connection goes: an outbound, by its tag, and the balancer that
@@ -459,17 +470,18 @@ func (d *destined) DialPacket(ctx context.Context, dst transport.Address) (net.C
 // dial dials through the outbound. Where that does not answer and a balancer chose it, the
 // balancer chooses another proxy, twice at most: it leaves alone those that did not answer.
 func (d *destined) dial(ctx context.Context, through func(p *pool, within time.Duration) (net.Conn, error)) (net.Conn, error) {
-	noProxy := func(tag string) bool { return d.r.outbounds[tag] == nil || d.r.rests(tag) }
+	others := d.r.known()
+	others.rests = func(tag string) bool { return d.r.outbounds[tag] == nil || d.r.outbounds[tag].rests() }
 	for tries := 0; ; tries++ {
 		p, within := d.r.outbounds[d.tag], connectTime
 		if d.by != nil && len(d.by.tags) > 1 && tries < 2 {
 			within = connectTimeOfMany
 		}
 		conn, err := through(p, within)
-		if err == nil || d.by == nil || tries == 2 || ctx.Err() != nil || !p.rests() {
+		if err == nil || d.by == nil || tries == 2 || ctx.Err() != nil || !p.rests() && !(d.network == "udp" && p.refusesUDP()) {
 			return conn, err
 		}
-		next := d.by.pick(d.network, d.r.seen, noProxy)
+		next := d.by.pick(d.network, others)
 		if next == d.tag || d.r.outbounds[next] == nil {
 			return nil, err
 		}
@@ -486,6 +498,7 @@ type pool struct {
 	next   atomic.Uint64
 	mu     sync.Mutex
 	failed map[string]time.Time
+	noUDP  time.Time // when it refused to carry UDP
 }
 
 func newPool(o Outbound, keep func(*net.UDPConn) error) *pool {
@@ -519,6 +532,13 @@ func (p *pool) order() []string {
 		}
 	}
 	return append(good, resting...)
+}
+
+// refusesUDP reports whether it refused to carry UDP lately.
+func (p *pool) refusesUDP() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.noUDP.IsZero() && time.Since(p.noUDP) < udpRefused
 }
 
 // rests reports whether none of its servers answered when it was asked last, a short
@@ -585,6 +605,12 @@ func (p *pool) dialPacket(ctx context.Context, dst transport.Address, within tim
 			return conn, nil
 		}
 		last = err
+		var de *transport.DialError
+		if errors.As(err, &de) { // of UDP as a whole: it was not told where to yet
+			p.mu.Lock()
+			p.noUDP = time.Now()
+			p.mu.Unlock()
+		}
 		if ctx.Err() != nil {
 			break
 		}

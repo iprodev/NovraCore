@@ -37,10 +37,11 @@ func (d *slowStreams) DialStream(ctx context.Context, dst transport.Address) (ne
 // off, and start on again at the same address.
 type aProxy struct {
 	slowStreams
-	packets countingPackets
-	addr    string
-	stop    func()
-	start   func()
+	packets   countingPackets
+	noPackets atomic.Bool // it refuses to carry UDP
+	addr      string
+	stop      func()
+	start     func()
 }
 
 func newProxy(t *testing.T) *aProxy {
@@ -55,7 +56,7 @@ func newProxy(t *testing.T) *aProxy {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
-			(&socks5.Server{Dialer: p, PacketDialer: &p.packets}).Serve(ctx, ln)
+			(&socks5.Server{Dialer: p, PacketDialer: &p.packets, Datagrams: func() bool { return !p.noPackets.Load() }}).Serve(ctx, ln)
 			close(done)
 		}()
 		p.stop = sync.OnceFunc(func() { cancel(); <-done })

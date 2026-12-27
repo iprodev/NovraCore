@@ -540,7 +540,7 @@ func (s *Server) Observatory() ObservatoryView {
 		if ready == nil {
 			continue
 		}
-		now := BalancerView{Tag: b.Tag, Outbounds: ready.tags, Now: ready.among("tcp", rt.seen, rt.rests)}
+		now := BalancerView{Tag: b.Tag, Outbounds: ready.tags, Now: ready.among("tcp", rt.known())}
 		if len(now.Now) == 0 {
 			now.Now = []string{}
 			now.Fallback = rt.to(b.Tag, "tcp").tag

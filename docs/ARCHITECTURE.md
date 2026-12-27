@@ -1892,10 +1892,14 @@ for none), a date their access ends (none for never), and can be turned off.
   starts, and until one was, a balancer that goes by them takes any and not the
   default; one that is dead is left out by `random` and `round_robin` with no fallback
   set as well; and a proxy that does not answer a connection is left alone for 30 s, as
-  one of several in an outbound always was, that connection going on through another.
-  HTTP proxies are left out for UDP. A flow of QUIC that goes on from another port goes
-  to the outbound that was chosen for it. A change of the file, as a user added, does
-  not begin anew what is seen of outbounds, nor what webhooks were told.
+  one of several in an outbound always was, that connection going on through another
+  proxy (after 4 s where the first says nothing at all). For UDP, HTTP proxies are left
+  out, and for ten minutes a SOCKS5 proxy that refused to carry it; where none that will
+  do carries it the flow is refused, and the application goes on over TCP through one of
+  them: sent past them, a site would see one address over HTTP/3 and another without. A
+  flow of QUIC that goes on from another port goes to the outbound that was chosen for
+  it. A change of the file, as a user added, does not begin anew what is seen of
+  outbounds, nor what webhooks were told.
 - **The route tester.** `POST /api/routing/test` says where a destination
   goes by the server's routing, or by one not saved yet, for a user, an address
   and a way in where they are given: the outbound, the balancer that chose it, the

@@ -208,14 +208,20 @@ func (r *Routing) selected(beginnings []string) []string {
 	return tags
 }
 
-// among returns the outbounds one of which takes the next connection over a network, by
-// what is known of each: seen, by an observatory (nil for one it does not try, or did not
-// yet), and rests, whether it did not answer a connection a short while ago. It returns
-// none where none will do.
-func (b *balancer) among(network string, seen func(tag string) *sight, rests func(tag string) bool) []string {
-	tags := b.tags
-	if network == "udp" && len(b.udp) > 0 {
-		tags = b.udp
+// known is what is known of each outbound: seen, by an observatory (nil for one it does not
+// try, or did not yet); rests, whether it did not answer a connection a short while ago;
+// and noUDP, whether it refused to carry UDP.
+type known struct {
+	seen         func(tag string) *sight
+	rests, noUDP func(tag string) bool
+}
+
+// among returns the outbounds one of which takes the next connection over a network, none
+// where none will do.
+func (b *balancer) among(network string, of known) []string {
+	seen, rests, tags := of.seen, of.rests, b.tags
+	if network == "udp" {
+		tags = slices.DeleteFunc(slices.Clone(b.udp), of.noUDP)
 	}
 	var alive, unknown, up []string // up: all but the dead, in their order
 	for _, tag := range tags {
@@ -249,11 +255,11 @@ func (b *balancer) among(network string, seen func(tag string) *sight, rests fun
 // pick returns the outbound that takes the next connection, "" where none will do. Without
 // a fallback one is tried in any case, unless an observatory chooses and has seen them all
 // to be dead: that is what Xray does.
-func (b *balancer) pick(network string, seen func(tag string) *sight, rests func(tag string) bool) string {
-	switch tags := b.among(network, seen, rests); {
+func (b *balancer) pick(network string, of known) string {
+	switch tags := b.among(network, of); {
 	case len(tags) == 0:
 		watched := b.Strategy.Type == StrategyLeastPing || b.Strategy.Type == StrategyLeastLoad
-		if b.FallbackTag != "" || watched && slices.ContainsFunc(b.tags, func(tag string) bool { return seen(tag) != nil }) {
+		if b.FallbackTag != "" || watched && slices.ContainsFunc(b.tags, func(tag string) bool { return of.seen(tag) != nil }) {
 			return ""
 		}
 		return b.any()

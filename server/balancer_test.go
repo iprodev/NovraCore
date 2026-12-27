@@ -96,7 +96,7 @@ func TestWhatABalancerTakes(t *testing.T) {
 		tags    string
 		network string
 		seen    map[string]*sight
-		rests   string
+		rests   string // of UDP too: "x/udp" refuses to carry it
 		want    string
 	}{
 		"any, and nothing seen":                {Strategy{}, "a b c", "tcp", nil, "", "a b c"},
@@ -104,7 +104,10 @@ func TestWhatABalancerTakes(t *testing.T) {
 		"any but one that did not answer":      {Strategy{Type: StrategyRoundRobin}, "a b c", "tcp", nil, "b", "a c"},
 		"none is left":                         {Strategy{}, "a b", "tcp", map[string]*sight{"a": dead}, "b", ""},
 		"UDP over what carries it":             {Strategy{}, "a http1 b", "udp", nil, "", "a b"},
-		"UDP, and nothing carries it":          {Strategy{}, "http1 http2", "udp", nil, "", "http1 http2"},
+		"UDP, and nothing carries it":          {Strategy{}, "http1 http2", "udp", nil, "", ""},
+		"UDP, and one refused it":              {Strategy{}, "a b c", "udp", nil, "b/udp", "a c"},
+		"TCP, of one that refused UDP":         {Strategy{}, "a b c", "tcp", nil, "b/udp", "a b c"},
+		"the soonest that carries UDP":         {Strategy{Type: StrategyLeastPing}, "a b c", "udp", map[string]*sight{"b": sightOf(20), "c": sightOf(10)}, "c/udp", "b"},
 		"the soonest":                          {Strategy{Type: StrategyLeastPing}, "a b c d e", "tcp", map[string]*sight{"b": sightOf(20), "c": sightOf(10), "d": dead}, "", "c"},
 		"the soonest that answers now":         {Strategy{Type: StrategyLeastPing}, "a b c", "tcp", map[string]*sight{"b": sightOf(20), "c": sightOf(10)}, "c", "b"},
 		"the soonest, though it did not":       {Strategy{Type: StrategyLeastPing}, "a b c", "tcp", map[string]*sight{"c": sightOf(10)}, "c", "c"},
@@ -135,15 +138,18 @@ func TestWhatABalancerTakes(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		seen := func(tag string) *sight { return c.seen[tag] }
-		rests := func(tag string) bool { return slices.Contains(strings.Fields(c.rests), tag) }
-		got := b.among(c.network, seen, rests)
+		of := known{
+			seen:  func(tag string) *sight { return c.seen[tag] },
+			rests: func(tag string) bool { return slices.Contains(strings.Fields(c.rests), tag) },
+			noUDP: func(tag string) bool { return slices.Contains(strings.Fields(c.rests), tag+"/udp") },
+		}
+		got := b.among(c.network, of)
 		if !slices.Equal(got, strings.Fields(c.want)) {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 		for range 20 {
 			// Without a fallback something is tried, but where all are seen to be dead.
-			one := b.pick(c.network, seen, rests)
+			one := b.pick(c.network, of)
 			if len(got) > 0 && !slices.Contains(got, one) || len(got) == 0 && c.s.Type != StrategyLeastPing && c.s.Type != StrategyLeastLoad && one == "" {
 				t.Errorf("%s: picked %q of %q", name, one, got)
 			}
@@ -154,15 +160,15 @@ func TestWhatABalancerTakes(t *testing.T) {
 // In turn is in turn, and random is not always the same.
 func TestInTurnAndAtRandom(t *testing.T) {
 	r := &Routing{Outbounds: poolOf("a", "b", "c")}
-	nothing := func(string) *sight { return nil }
-	awake := func(string) bool { return false }
+	no := func(string) bool { return false }
+	nothing := known{seen: func(string) *sight { return nil }, rests: no, noUDP: no}
 	b, err := newBalancer(Balancer{Tag: "it", Selector: []string{"a", "b", "c"}, Strategy: Strategy{Type: StrategyRoundRobin}}, r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	for range 7 {
-		got = append(got, b.pick("tcp", nothing, awake))
+		got = append(got, b.pick("tcp", nothing))
 	}
 	if strings.Join(got, "") != "abcabca" {
 		t.Errorf("in turn: %q", got)
@@ -170,7 +176,7 @@ func TestInTurnAndAtRandom(t *testing.T) {
 	b, _ = newBalancer(Balancer{Tag: "it", Selector: []string{"a", "b", "c"}}, r)
 	count := map[string]int{}
 	for range 3000 {
-		count[b.pick("tcp", nothing, awake)]++
+		count[b.pick("tcp", nothing)]++
 	}
 	for _, tag := range []string{"a", "b", "c"} {
 		if count[tag] < 850 || count[tag] > 1150 {
@@ -284,5 +290,54 @@ func TestASilentProxyIsNotWaitedFor(t *testing.T) {
 		if len(waited) > len(want) || !slices.Equal(waited, want[:len(waited)]) || len(waited) < min(len(want), 2) {
 			t.Errorf("%s: it waited %v, want %v", tag, waited, want)
 		}
+	}
+}
+
+// UDP goes where a balancer's TCP goes, or nowhere: never past the proxies because they do not
+// carry it.
+func TestUDPDoesNotGoPastTheProxies(t *testing.T) {
+	dst, err := transport.ParseAddress("192.0.2.7:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refuses, carries := newProxy(t), newProxy(t)
+	refuses.noPackets.Store(true)
+	r := &Routing{Outbounds: append(poolOf("http1"), refuses.as("w1"), carries.as("w2")), Balancers: []Balancer{
+		{Tag: "http", Selector: []string{"http"}, FallbackTag: "direct"},
+		{Tag: "one", Selector: []string{"w1", "http"}, FallbackTag: "direct"},
+		{Tag: "both", Selector: []string{"w"}, FallbackTag: "direct"},
+	}}
+	if err := r.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newRoutes(r, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if to := rt.to("http", "udp"); to.tag != OutboundBlock {
+		t.Errorf("UDP to HTTP proxies goes to %q", to.tag)
+	}
+	if to := rt.to("http", "tcp"); to.tag != "http1" {
+		t.Errorf("TCP to HTTP proxies goes to %q", to.tag)
+	}
+	// That one refuses UDP is learned by asking it.
+	if to := rt.to("one", "udp"); to.tag != "w1" {
+		t.Errorf("UDP goes to %q before it was refused", to.tag)
+	} else if _, err := to.DialPacket(t.Context(), dst); err == nil {
+		t.Error("a proxy that refuses UDP carried it")
+	}
+	if to := rt.to("one", "udp"); to.tag != OutboundBlock {
+		t.Errorf("UDP that was refused goes to %q", to.tag)
+	}
+	if to := rt.to("one", "tcp"); to.tag != "w1" && to.tag != "http1" {
+		t.Errorf("TCP goes to %q then", to.tag)
+	}
+	for range 20 {
+		to := rt.to("both", "udp")
+		conn, err := to.DialPacket(t.Context(), dst)
+		if err != nil || to.tag != "w2" {
+			t.Fatalf("UDP goes to %q, %v; the other carries it", to.tag, err)
+		}
+		conn.Close()
 	}
 }
