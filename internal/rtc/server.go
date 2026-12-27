@@ -16,6 +16,8 @@ import (
 	"github.com/pion/dtls/v3"
 	"github.com/pion/logging"
 	"github.com/pion/sctp"
+
+	"github.com/iprodev/novracore/internal/udpsrc"
 )
 
 const (
@@ -56,7 +58,10 @@ type Server struct {
 }
 
 type peer struct {
-	addr  net.Addr
+	addr net.Addr
+	// back is how addr is answered: from the address of this machine it sent to last
+	// (udpsrc.Addr).
+	back  atomic.Pointer[net.Addr]
 	q     *queueConn
 	heard atomic.Int64 // when last heard from, in Unix nanoseconds
 }
@@ -90,7 +95,7 @@ func (s *Server) Serve(ctx context.Context, pc net.PacketConn) error {
 		}
 		p, key, now := buf[:n], from.String(), time.Now()
 		if IsSTUN(p) {
-			resp, ok := s.Credentials.Answer(p, from)
+			resp, ok := s.Credentials.Answer(p, udpsrc.Peer(from))
 			if !ok {
 				continue
 			}
@@ -109,9 +114,10 @@ func (s *Server) Serve(ctx context.Context, pc net.PacketConn) error {
 		// that passed a check.
 		if pr == nil && isDTLS(p) && p[0] == 22 && len(peers) < most {
 			if at, ok := checked[key]; ok && now.Sub(at) < checkedFor {
-				addr := from
-				pr = &peer{addr: addr, q: newQueueConn(func(b []byte) (int, error) { return pc.WriteTo(b, addr) }, addr)}
-				peers[key] = pr
+				one := &peer{addr: udpsrc.Peer(from)}
+				one.back.Store(&from)
+				one.q = newQueueConn(func(b []byte) (int, error) { return pc.WriteTo(b, *one.back.Load()) }, one.addr)
+				pr, peers[key] = one, one
 				go func() {
 					s.run(ctx, pr, pc.LocalAddr(), logger)
 					mu.Lock()
@@ -133,6 +139,7 @@ func (s *Server) Serve(ctx context.Context, pc net.PacketConn) error {
 		mu.Unlock()
 		if pr != nil {
 			pr.heard.Store(now.UnixNano())
+			pr.back.Store(&from)
 			pr.q.put(p)
 		}
 	}

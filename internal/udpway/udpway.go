@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/chacha20"
+
+	"github.com/iprodev/novracore/internal/udpsrc"
 )
 
 // nonceSize is what scrambling adds to each packet.
@@ -107,19 +109,18 @@ func setWriteBuffer(pc net.PacketConn, n int) error {
 }
 
 // Sockets is the server's end of a range of ports: many sockets, read as
-// one. What is sent to a client goes out of the socket it last sent to, so
-// that a NAT in front of it lets the answer in.
+// one. What is sent to a client goes out of the socket it last sent to, and
+// from the address of this machine it sent to, so that a NAT in front of it
+// lets the answer in.
 type Sockets struct {
-	conns []*net.UDPConn
+	conns []*udpsrc.Conn
 	in    chan packet
 	done  chan struct{}
 	once  sync.Once
 	errMu sync.Mutex
 	err   error
 
-	mu   sync.Mutex
-	last map[netip.AddrPort]int // the socket each client last sent to
-	seen map[netip.AddrPort]time.Time
+	last udpsrc.Lately[sentTo] // of each client
 
 	// deadline is closed when the read deadline passes; a new one is made
 	// for each deadline set.
@@ -131,26 +132,31 @@ type Sockets struct {
 type packet struct {
 	b    []byte
 	from netip.AddrPort
-	via  int
+	to   sentTo
 }
 
-// lastKept bounds how long the socket a client last sent to is kept.
-const lastKept = 10 * time.Minute
+// sentTo is where a client sent to: the socket, and the address.
+type sentTo struct {
+	socket int
+	at     netip.Addr
+}
 
 // NewSockets reads conns as one.
 func NewSockets(conns []*net.UDPConn) *Sockets {
-	s := &Sockets{conns: conns, in: make(chan packet, 1024), done: make(chan struct{}),
-		last: map[netip.AddrPort]int{}, seen: map[netip.AddrPort]time.Time{}}
-	for i, c := range conns {
+	s := &Sockets{in: make(chan packet, 1024), done: make(chan struct{})}
+	for _, c := range conns {
+		s.conns = append(s.conns, udpsrc.New(c))
+	}
+	for i, c := range s.conns {
 		go s.read(i, c)
 	}
 	return s
 }
 
-func (s *Sockets) read(i int, c *net.UDPConn) {
+func (s *Sockets) read(i int, c *udpsrc.Conn) {
 	for {
 		buf := make([]byte, 2048)
-		n, from, err := c.ReadFromUDPAddrPort(buf)
+		n, from, at, err := c.ReadPacket(buf)
 		if err != nil {
 			s.errMu.Lock()
 			if s.err == nil {
@@ -161,7 +167,7 @@ func (s *Sockets) read(i int, c *net.UDPConn) {
 			return
 		}
 		select {
-		case s.in <- packet{b: buf[:n], from: from, via: i}:
+		case s.in <- packet{b: buf[:n], from: from, to: sentTo{i, at}}:
 		case <-s.done:
 			return
 		}
@@ -176,19 +182,7 @@ func (s *Sockets) ReadFrom(p []byte) (int, net.Addr, error) {
 	case <-deadline:
 		return 0, nil, os.ErrDeadlineExceeded
 	case pk := <-s.in:
-		now := time.Now()
-		s.mu.Lock()
-		s.last[pk.from] = pk.via
-		s.seen[pk.from] = now
-		if len(s.seen) > 4096 {
-			for a, t := range s.seen {
-				if now.Sub(t) > lastKept {
-					delete(s.seen, a)
-					delete(s.last, a)
-				}
-			}
-		}
-		s.mu.Unlock()
+		s.last.Put(pk.from, pk.to, time.Now())
 		return copy(p, pk.b), net.UDPAddrFromAddrPort(pk.from), nil
 	case <-s.done:
 		s.errMu.Lock()
@@ -207,10 +201,8 @@ func (s *Sockets) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, errors.New("udpway: not a UDP address")
 	}
 	to := ua.AddrPort()
-	s.mu.Lock()
-	i := s.last[to]
-	s.mu.Unlock()
-	return s.conns[i].WriteToUDPAddrPort(p, to)
+	last := s.last.Get(to)
+	return s.conns[last.socket].WritePacket(p, to, last.at)
 }
 
 func (s *Sockets) Close() error {

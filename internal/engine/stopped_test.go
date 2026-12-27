@@ -124,7 +124,7 @@ func serveWays(t *testing.T, ctx context.Context, front func(at string) string, 
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	t.Cleanup(func() { stop(); <-done })
-	time.Sleep(100 * time.Millisecond)
+	serving(t, srv)
 	link, err := srv.UserLink("a")
 	if err != nil {
 		t.Fatal(err)

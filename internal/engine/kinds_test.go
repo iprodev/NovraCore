@@ -198,7 +198,7 @@ func newKindsBench(t *testing.T, ctx context.Context, tlsFade time.Duration, wit
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	t.Cleanup(func() { stop(); <-done })
-	time.Sleep(100 * time.Millisecond)
+	serving(t, srv)
 	link, err := srv.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)
@@ -361,6 +361,21 @@ func testLog(t *testing.T) *slog.Logger {
 		return nil
 	}
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+// serving waits until the server's ways in are served: what it does beside, as it starts, reading
+// lists above all, takes a busy machine now less than 100 ms and now more.
+func serving(t *testing.T, s *server.Server) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		ways := s.Ways()
+		if !slices.ContainsFunc(ways, func(w server.WayView) bool { return w.State != "serving" && w.State != "off" }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server's ways: %+v", ways)
+		}
+	}
 }
 
 // waitFor waits for cond, or fails saying what.
