@@ -1107,13 +1107,19 @@ func (d *durable) lastWordSince(t time.Time) bool {
 }
 
 // passOver has the session's other ways carry its bytes, what w had under
-// way too, until w answers again. Under mu.
+// way too, until w answers again: it is asked now, where it was not. (The one that
+// took its place may be let go again, and one of short connections is asked seldom:
+// for as long the next way to come had the session.) Under mu.
 func (d *durable) passOver(w *way) {
 	if w.stalls > 0 && w.heard.Sub(w.upSince) >= stallForgotten {
 		w.stalls = 0
 	}
 	w.stalled = true
 	w.stalls++
+	if w.pingAt.IsZero() && !w.leaving {
+		w.pingNow = true
+		w.kick()
+	}
 	d.addResend(w.spans())
 	if d.primary == w {
 		d.primary = d.best()

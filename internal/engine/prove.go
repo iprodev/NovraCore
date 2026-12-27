@@ -339,6 +339,8 @@ type round struct {
 	few      map[string]bool
 	nameless bool
 	oneMore  func()
+	// little are the chains that came up over short connections and brought too little (errShortsToo).
+	little []int
 }
 
 // formTry is a try of a way that begins in one of the forms: to what server, by
@@ -575,6 +577,20 @@ func (r *round) end(index int) (attempt, []silentWay) {
 	silent := r.silent
 	r.over, r.silent = true, nil
 	return r.tries[index], silent
+}
+
+// broughtLittle notes that chain i came up over short connections, and brought too little;
+// littles are those that did.
+func (r *round) broughtLittle(i int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.little = append(r.little, i)
+}
+
+func (r *round) littles() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.little)
 }
 
 // besides reports whether another chain than index answered later than a

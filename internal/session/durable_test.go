@@ -740,6 +740,40 @@ func TestAWayOfShortConnectionsTakesWhatIsUnderWay(t *testing.T) {
 	}
 }
 
+// Two ways of short connections came one after the other, the second in the place of the
+// first, and was let go again: the first has the session, and keeps it as a whole
+// connection joins it that the network stops at once.
+func TestAWayThatWasPassedOverIsAsked(t *testing.T) {
+	a, b := newDurable(clientDurable, nil), newDurable(serverDurable, nil)
+	defer a.Close()
+	defer b.Close()
+	add := func(o wayOptions) (g *gate, atA *way) {
+		g = newGate()
+		ra, rb := a.hasReceived(), b.hasReceived()
+		atA, err := a.attachWay(g.a, rb, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.attachWay(g.b, ra, o); err != nil {
+			t.Fatal(err)
+		}
+		return g, atA
+	}
+	add(wayOptions{short: true, leaves: true})
+	both(t, a, b, 64<<10, nil)
+	_, second := add(wayOptions{short: true, leaves: true, instead: true})
+	a.retire(second)
+	both(t, a, b, 64<<10, nil)
+	time.Sleep(200 * time.Millisecond)
+	whole, _ := add(wayOptions{leaves: true})
+	whole.silent.Store(true)
+	began := time.Now()
+	both(t, a, b, 64<<10, nil)
+	if took := time.Since(began); took > 500*time.Millisecond {
+		t.Errorf("what was asked was answered only after %v", took)
+	}
+}
+
 // What an end puts on a way that was passed over, there being no other then,
 // goes again on the next, at once: not when the first is given up, which at the
 // server is over a minute later. The way that took the first's place is let go

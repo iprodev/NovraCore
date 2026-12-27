@@ -848,7 +848,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	case ctx.Err() != nil:
 		ch.Close()
 		return nil, false, ctx.Err()
-	case fresh && !e.shortsDo(network, profiled, ch, did.proof):
+	case fresh && !e.shortsDo(network, profiled, ch, did.proof, false):
 		ch.Close()
 		return nil, false, errShortsToo
 	case did.proof.health == choked:

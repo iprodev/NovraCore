@@ -129,18 +129,25 @@ func (e *Engine) freshShort(network string, c config.Chain) bool {
 }
 
 // shortsDo reports whether ch, a way of c's and the first on network over short connections,
-// is of use, did saying how it was filled: all of it came in time. Making each connection
-// takes much of what the network lets one carry; where that is little, or it goes by something
-// else, most are stopped before their share is done, and another way does more, one over DNS
-// too. There are none for a while then (limits.Limits.NoShort).
-func (e *Engine) shortsDo(network string, c config.Chain, ch *chain.Chain, did proof) bool {
+// is of use, did saying how it was filled: all of it came in time, over short ones or over
+// one, where there was nothing left for each of those. Making a connection takes much of
+// what the network lets one carry; where that is little, or it goes by something else, most
+// are stopped before their share is done, and another way does more, one over DNS too. They
+// are left for a while then (limits.Limits.NoShort), but where the way is to be taken
+// whatever it brings, nothing else having connected (anyWay).
+func (e *Engine) shortsDo(network string, c config.Chain, ch *chain.Chain, did proof, anyWay bool) bool {
 	if !takesShorts(ch) {
 		return true // it is one connection, seen to as any
 	}
 	lim := e.shortable(network, c)
-	if did.health == healthy && !lim.NoShorts() {
-		e.log.Debug("over short connections the way carries", "chain", c.Stages(), "filled KB", did.came>>10, "lived", did.lived.Round(100*time.Millisecond).String())
-		lim.ShortDid()
+	if did.health == healthy {
+		if !lim.NoShorts() {
+			e.log.Debug("over short connections the way carries", "chain", c.Stages(), "filled KB", did.came>>10, "lived", did.lived.Round(100*time.Millisecond).String())
+			lim.ShortDid()
+		}
+		return true
+	}
+	if anyWay {
 		return true
 	}
 	e.log.Info("over short connections the way brought too little in time: it is not taken", "chain", c.Stages(), "filled KB", did.came>>10, "lived", did.lived.Round(100*time.Millisecond).String())

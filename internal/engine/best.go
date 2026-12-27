@@ -389,7 +389,7 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	}
 	e.noteTakes(at.profile.Chains[i], ch)
 	did, err := e.probeAndProve(ctx, ch, at.settings.Health.Targets, nil)
-	if fresh && ctx.Err() == nil && !e.shortsDo(network, at.profile.Chains[i], ch, did) {
+	if fresh && ctx.Err() == nil && !e.shortsDo(network, at.profile.Chains[i], ch, did, false) {
 		err = errShortsToo
 	}
 	if err != nil {

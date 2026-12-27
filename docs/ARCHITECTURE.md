@@ -2962,7 +2962,8 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   the others are tried beside it. The first of a kind has to show that short connections
   carry there: it is filled with 24 KB, which takes several of them, and is not taken where
   that takes longer than three seconds; the kind goes over none for an hour then. So it is
-  wherever one is about to have the session, and not again once they were seen to carry. One
+  wherever one is about to have the session, and not again once they were seen to carry; and
+  where nothing else connects one is taken whatever it brings, as a whole connection is. One
   each of whose connections would carry no more than the least that is worth it, XHTTP's in
   most cases, has its turn ten seconds after the others: a CDN's or another that is stopped
   a little later does better. Not where so little would be left for each that it is not

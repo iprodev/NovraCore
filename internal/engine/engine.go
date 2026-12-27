@@ -1360,8 +1360,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				most = knob(&provesShort)
 			}
 			did, err = e.probeAndProveIn(ctx, ch, s.settings.Health.Targets, most, doubt)
-			if fresh && ctx.Err() == nil && !e.shortsDo(network, this, ch, did) {
+			if fresh && ctx.Err() == nil && !e.shortsDo(network, this, ch, did, anyWay) {
 				e.shut(ch)
+				now.broughtLittle(i)
 				return nil, errShortsToo
 			}
 			if errors.Is(err, errChoked) {
@@ -1545,6 +1546,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		failedNow.take()
 		e.noteRace(network, s.held().Chains, -1, failed, time.Now())
 		won, silent := now.end(r.Index)
+		overLittle := now.littles()
 		if r.Chain != nil && !overShort {
 			e.noteTry(network, s.held().Chains, r.Index, won, time.Now())
 		}
@@ -1553,15 +1555,20 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		} else {
 			e.settle(s.ctx, s, network, now, silent)
 		}
-		if r.Chain == nil && len(silent) > 0 {
-			// Every way that came up was stopped after its first packets,
-			// and no other did: the one that carried the most is taken all
-			// the same. Made again each time it is stopped, it carries a
-			// little.
+		if r.Chain == nil && len(silent)+len(overLittle) > 0 {
+			// Every way that came up was stopped after its first packets, or
+			// brought too little over short connections, and no other did:
+			// the one that carried the most is taken all the same. Made again
+			// each time it is stopped, it carries a little.
 			slices.SortStableFunc(silent, func(a, b silentWay) int { return cmp.Compare(b.p.came, a.p.came) })
 			tries := make([]int, len(silent))
 			for k, w := range silent {
 				tries[k] = w.index
+			}
+			for _, i := range overLittle {
+				if !slices.Contains(tries, i) {
+					tries = append(tries, i)
+				}
 			}
 			e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
 			now, anyWay = newRound(), true

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/limits"
 	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
@@ -337,6 +338,65 @@ func TestShortConnectionsThatBringTooLittleAreNotTaken(t *testing.T) {
 	if longest, answered, asked := b.slowest(5 * time.Second); answered < asked {
 		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
 	}
+}
+
+// The first way over short connections is taken where what it was filled with came in time,
+// over one connection too, nothing being left for each of the short ones; and, whatever it
+// brought, where nothing else connected.
+func TestWhichWayOverShortConnectionsIsTaken(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	c, ch := b.p.Chains[b.tlsAt], b.e.out.active()
+	if !takesShorts(ch) {
+		t.Fatal("the server takes no short connections")
+	}
+	all, some := proof{asked: true, health: healthy, came: transport.ShortProofSize}, proof{asked: true, came: 4 << 10}
+	for n, tc := range []struct {
+		name             string
+		did              proof
+		none, any        bool // there are to be no short ones by then; nothing else connected
+		takes, new, left bool // what comes of it: taken, still to be seen, short ones left for a while
+	}{
+		{"all came", all, false, false, true, false, false},
+		{"all came, over one", all, true, false, true, false, true},
+		{"some came", some, false, false, false, false, true},
+		{"none known of", proof{}, true, false, false, false, true},
+		{"some came, and nothing else connected", some, false, true, true, true, false},
+	} {
+		network := fmt.Sprint("network ", n)
+		lim := b.e.stoppedAfter(network, c)
+		lim.Stopped(time.Now().Add(-time.Second), 0, limits.Carried{Packets: 50, Bytes: 30 << 10, Lived: time.Second})
+		if !lim.GoShort() || !b.e.freshShort(network, c) {
+			t.Fatalf("%s: the session is not to go over short connections", tc.name)
+		}
+		if tc.none {
+			lim.NoShort()
+		}
+		if got := b.e.shortsDo(network, c, ch, tc.did, tc.any); got != tc.takes || lim.ShortNew() != tc.new || lim.NoShorts() != tc.left {
+			t.Errorf("%s: taken %v, still to be seen %v, left for a while %v", tc.name, got, lim.ShortNew(), lim.NoShorts())
+		}
+	}
+}
+
+// Where nothing else connects a way is taken all the same, though short connections, by which
+// it was tried first, bring as little as one does.
+func TestAWayIsTakenWhereNothingElseConnects(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c := b.p.Chains[b.tlsAt]
+	b.p.Chains = []config.Chain{c}
+	b.p.ID = "another" // nothing is remembered of it, but that its connections are stopped
+	b.e.stoppedAfter("test", c).Stopped(time.Now().Add(-time.Second), 0, limits.Carried{Packets: 50, Bytes: 30 << 10, Lived: time.Second})
+	b.tls.most.Store(10 << 10)
+	began := time.Now()
+	b.connect(t)
+	t.Logf("connected after %v", time.Since(began).Round(100*time.Millisecond))
 }
 
 // gateDNS puts a relay before the resolver of the way over DNS, which lets nothing through
