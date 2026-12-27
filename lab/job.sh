@@ -1,6 +1,6 @@
 #!/bin/bash
 # job.sh "SCENARIO VERSION RUN": one run of the table.
-L=/home/claude/lab
+L=${LAB:-.}
 read s v r <<< "$1"
 declare -A S=(
  [open]="-rule="

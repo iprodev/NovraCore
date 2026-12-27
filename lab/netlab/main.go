@@ -59,7 +59,7 @@ type options struct {
 	lasts                           time.Duration
 	rule                            rule
 	stands                          string
-	openAt                          time.Duration
+	openAt, spareAt, darkFor        time.Duration
 	sleep                           string
 	idle                            bool
 	ran                             *exec.Cmd // the server
@@ -94,11 +94,11 @@ type options struct {
 
 func main() {
 	var o options
-	var count, till, names, resets, dark, bytesTo string
+	var count, till, names, resets, dark, spare, bytesTo string
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
-	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three; or every, one of each kind in all its forms, or every-cdn-first; or real, in the order the project's own servers have them; or real-tls and tls-real, with a way over TLS after them or before, and real-web and web-real, with one over XHTTP straight to the server")
+	flag.StringVar(&o.way, "way", "quic", "quic, or plain-quic: not scrambled; or cdn, or xhttp, through the CDN too, or both, cdn and quic; or all, those three; or every, one of each kind in all its forms, or every-cdn-first; or real, in the order the project's own servers have them; or real-tls and tls-real, with a way over TLS after them or before, and real-web and web-real, with one over XHTTP straight to the server; real3 in the place of real: REALITY in its three forms, and real3r, that ahead of the others")
 	flag.StringVar(&o.h3First, "h3-first", "", "what goes first over HTTP/3, as the server's file has it: of stun, dns, whole, with commas; as it has it, if not given")
 	flag.BoolVar(&o.over3, "over3", false, "with -way xhttp: over HTTP/3 alone")
 	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
@@ -145,6 +145,9 @@ func main() {
 	flag.BoolVar(&o.rule.both, "both", false, "with -rule bytes: what it takes to the CDN counts too")
 	flag.StringVar(&o.rule.of, "of", "", "with -rule count: what is counted: everything if not given, or tcp, or cdn-tcp, TCP to the CDN, or server-tcp, to the server itself")
 	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server, all of it but port 53 (-shut); udp, all of it but DNS")
+	flag.DurationVar(&o.darkFor, "dark-for", 0, "till when, after the user is there, with -dark; to the end, if not given")
+	flag.StringVar(&spare, "spare", "", "the server's own ways over TCP, by their kinds, with commas, that the filter leaves alone: ssh, reality, scrambled or tls")
+	flag.DurationVar(&o.spareAt, "spare-at", 0, "from when, after the user is there, with -spare; from the beginning, if not given")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
 	flag.BoolVar(&o.cpu, "cpu", false, "say how much of the processor's time the client took once connected; with -idle, what each end takes, and how often it wakes")
 	flag.IntVar(&o.subs, "subs", 0, "in place of connecting, a subscription's page behind the CDN is fetched so often, each time by a client that knows nothing yet")
@@ -152,6 +155,7 @@ func main() {
 	flag.StringVar(&o.cdnRanges, "cdn-ranges", "", "with -subs, the CDN's addresses, prefixes with commas")
 	flag.StringVar(&count, "count", "40-56", "how many packets it lets through, both ways together")
 	flag.StringVar(&till, "till", "1.6s-2.6s", "for how long, with -rule time")
+	flag.IntVar(&ports, "client-ports", 0, "how many ports the client's system has to connect from; 0: as many as usual")
 	flag.DurationVar(&o.rule.forget, "forget", 0, "after how long without a packet it forgets a connection")
 	flag.BoolVar(&o.rule.any, "any", false, "a packet to the client keeps it from forgetting too")
 	flag.StringVar(&o.rule.inbound, "inbound", "pass", "what a packet to the client does on a connection the filter has forgotten: pass, drop, or begin one that is no call")
@@ -190,6 +194,17 @@ func main() {
 	o.rule.allowed, o.rule.resets, o.rule.own, o.rule.dark = split(names), split(resets), map[string]string{serverAddr: "lab.test", webAddr: "web.lab.test"}, split(dark)
 	for _, a := range cdns {
 		o.rule.own[a] = cdnName
+	}
+	for _, k := range split(spare) {
+		listen := inboundOf(k)["listen"].(string)
+		port, err := strconv.ParseUint(listen[strings.LastIndex(listen, ":")+1:], 10, 16)
+		if err != nil {
+			fatal(err)
+		}
+		o.rule.spared = append(o.rule.spared, uint16(port))
+	}
+	if never := time.Now().Add(24 * time.Hour); o.spareAt > 0 {
+		o.rule.spareFrom = never // till the user is there
 	}
 	if o.cdns > 1 && o.settings == "" {
 		list := slices.Clone(cdns)
@@ -368,6 +383,14 @@ func run(o *options) error {
 		fmt.Printf("%s: the client began at %.3f, and carried at %.3f\n", o.name, float64(began.UnixMicro())/1e6, float64(began.Add(connected).UnixMicro())/1e6)
 	}
 	since := time.Now()
+	o.rule.mu.Lock()
+	if o.spareAt > 0 {
+		o.rule.spareFrom = since.Add(o.spareAt)
+	}
+	if o.darkFor > 0 {
+		o.rule.darkTill = since.Add(o.darkFor)
+	}
+	o.rule.mu.Unlock()
 	if o.openAt > 0 {
 		time.AfterFunc(o.openAt, func() { l.open.Store(true) })
 	}

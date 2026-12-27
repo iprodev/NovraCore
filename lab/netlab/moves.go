@@ -28,6 +28,7 @@ import (
 var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "h3-dns", "h3", "quic", "webrtc", "reality", "scrambled", "ssh", "tls", "web", "web-h3-stun", "web-h3-dns", "web-h3", "dns", "true-dns"}
 
 func oneOfEach(way string) bool {
+	way = strings.Replace(strings.Replace(way, "real3r", "real3", 1), "real3", "real", 1)
 	return way == "every" || way == "every-cdn-first" || way == "twenty" || slices.Contains([]string{"real", "real-dns", "real-true-dns", "real-tls", "tls-real", "real-web", "web-real"}, way)
 }
 
@@ -38,6 +39,26 @@ func oneOfEach(way string) bool {
 // What goes through the CDN comes to a port of its own for a WebSocket and for
 // requests.
 func everyWay(way string) (out []any) {
+	// real3: REALITY as a server has it that was set up without a word on its forms; and
+	// real3r: ahead of the others.
+	formsOfReality := []string{"whole"}
+	if strings.Contains(way, "real3r") {
+		way = strings.Replace(way, "real3r", "real3", 1)
+		defer func() {
+			slices.SortStableFunc(out, func(a, b any) int {
+				first := func(x any) int {
+					if x.(map[string]any)["type"] == "reality" {
+						return 0
+					}
+					return 1
+				}
+				return first(a) - first(b)
+			})
+		}()
+	}
+	if strings.Contains(way, "real3") {
+		way, formsOfReality = strings.Replace(way, "real3", "real", 1), []string{"whole", "pieces", "sni"}
+	}
 	kinds := []string{"quic", "reality", "tls", "scrambled", "webrtc", "ssh", "xhttp", "cdn"}
 	switch way {
 	case "every-cdn-first":
@@ -61,7 +82,7 @@ func everyWay(way string) (out []any) {
 			case "quic":
 				in["forms"], in["ports"] = []string{"whole", "stun", "dns"}, "20000-20099"
 			case "reality":
-				in["forms"] = []string{"whole"}
+				in["forms"] = formsOfReality
 			}
 		}
 		if k == "xhttp" {

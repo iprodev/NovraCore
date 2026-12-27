@@ -324,8 +324,13 @@ type rule struct {
 	// to the server itself, "server-tcp".
 	of string
 	// dark is what is never answered: "cdn-tcp", "cdn-udp", "server", or "udp", all
-	// of it but DNS.
-	dark []string
+	// of it but DNS; till darkTill, where that is set.
+	dark     []string
+	darkTill time.Time
+	// spared are the server's own ports over TCP that nothing of this is for, from
+	// spareFrom on, where that is set.
+	spared    []uint16
+	spareFrom time.Time
 	// forget is after how long without a packet of the client's (or, any, of
 	// either) a connection is one not seen before.
 	forget time.Duration
@@ -372,6 +377,7 @@ type flowSeen struct {
 	white, cut             bool
 	hello                  stream
 	began0                 bool // the first packet with something in it was read
+	again                  int  // how many connections were made over the port after the first
 	noTLS                  bool // and is none of TLS to a filter that goes by it
 }
 
@@ -428,7 +434,17 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		call = proto == 17 && up && isQuery(b[h+8:])
 	}
 	toCDN := isCDN(k.server.Addr().String())
-	if len(r.dark) > 0 && !open {
+	r.mu.Lock()
+	dark := len(r.dark) > 0 && !open && (r.darkTill.IsZero() || now.Before(r.darkTill))
+	spared := proto == 6 && slices.Contains(r.spared, k.server.Port()) && k.server.Addr().String() == serverAddr && !now.Before(r.spareFrom)
+	if f := r.flows[k]; f != nil && !f.stoppedAt.IsZero() {
+		spared = false // what was stopped before stays so
+	}
+	r.mu.Unlock()
+	if spared {
+		return nil, nil, true
+	}
+	if dark {
 		what := "server"
 		switch {
 		case toCDN && proto == 6:
@@ -479,6 +495,9 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	if s, ok := segmentOf(b, h); ok && proto == 6 && up && dst.Port() == 443 {
 		if s.flags&2 != 0 {
 			f.hello, f.began0, f.noTLS = stream{isn: s.seq, reads: r.reads, names: r.resets}, false, false
+			if f.down > 0 {
+				f.again++
+			}
 		}
 		if len(s.payload) > 0 && !f.hello.done && !f.noTLS {
 			if !f.began0 {
@@ -619,6 +638,15 @@ func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 		}
 	}
 	s = fmt.Sprintf("%d connections, %d stopped, %d let through whole, %d requests", n, stopped, white, r.calls)
+	again, both := 0, 0
+	for _, f := range r.all {
+		if again += f.again; f.again > 0 && !f.stoppedAt.IsZero() {
+			both++
+		}
+	}
+	if again > 0 {
+		s += fmt.Sprintf(", %d over a port used before, %d of those ports stopped", again, both)
+	}
 	if len(r.seen.read) > 0 {
 		s += fmt.Sprintf("; names read %v, %d cut, %d decoys arrived", r.seen.read, r.seen.resets, r.seen.arrived)
 	}

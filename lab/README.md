@@ -45,3 +45,21 @@ most systems, and phones; `-capture` keeps what comes to the filter, for `tcpdum
 `forms.sh`, `onlyform.sh` and `subs.sh` run what the forms in two pieces were measured
 by; `sent.py` reads a capture of connections to port 443 on Linux, Windows or macOS,
 and prints how far each packet was to go and which bytes it had, and no address.
+
+`-client-ports` gives the client's system so few ports to connect from: the filter knows a
+connection by its ports, and never forgets one (`-forget`), so that one made over a port
+that another had is stopped as if it went on. With hundreds of connections in a minute that
+is some of them. `-spare` lets the server's port of one kind of way alone, from `-spare-at`
+on; `-dark-for` ends what `-dark` closes after a while.
+
+`limits.sh` runs one way after another on the networks a plan of December 2026 names;
+`first.sh` a client that knows nothing yet with every way on, and `first.py` says when it
+connected, over what, and where it went; `again-kept.sh` has it connect again with what it
+kept. `mkmem.sh` makes what a client keeps on a network, `aged.py` has it be older, and
+`oldmem.sh`, `kept.sh` and `oldsrv.sh` go on from there; `dnsfew.sh` has only a way over DNS
+carry; `ports.sh` uses `-client-ports`. They run in the folder that has `bin/`, with the
+programs as `client-NAME` and `server-NAME`, `src/`, this branch, and `logs/`; `LAB` names
+another.
+
+On a machine whose `net.ipv4.tcp_allowed_congestion_control` has no `cubic` netlab says that
+the operation is not permitted: write `reno bbr cubic` there first.

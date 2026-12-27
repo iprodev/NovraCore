@@ -1,7 +1,7 @@
 #!/bin/bash
 # batch.sh CLIENT TAG RUNS [scenario...]: the scenarios with a client, three at a time.
 client=$1 tag=$2 runs=$3; shift 3
-L=/home/claude/lab
+L=${LAB:-.}
 declare -A S=(
  [open]="-rule ''"
  [c40]="-rule count -count 40-56"

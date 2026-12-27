@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"github.com/vishvananda/netlink"
@@ -38,6 +39,10 @@ func (s *space) in(fn func() error) error {
 // most systems do, and phones, is "cubic".
 var control string
 
+// ports is how many ports the client's system has to connect from, 0 for as many as it
+// usually has: with few it soon uses one again that a connection had before.
+var ports int
+
 func newSpace(gateway string, addrs ...string) (*space, error) {
 	s := &space{}
 	done := make(chan error, 1)
@@ -53,6 +58,11 @@ func newSpace(gateway string, addrs ...string) (*space, error) {
 			}
 			if control != "" {
 				if err := os.WriteFile("/proc/sys/net/ipv4/tcp_congestion_control", []byte(control), 0o644); err != nil {
+					return err
+				}
+			}
+			if ports > 0 && strings.HasPrefix(gateway, "192.0.2.") {
+				if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte(fmt.Sprintf("32768 %d", 32767+ports)), 0o644); err != nil {
 					return err
 				}
 			}

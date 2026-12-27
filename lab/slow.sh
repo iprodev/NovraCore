@@ -11,7 +11,7 @@
 #   only     of seven ways the one over HTTP/3 begun as a call works alone, and
 #            every connection is stopped each 50 s; with DARK, nothing gets
 #            through at all for so long then, and each 110 s
-L=${L:-/home/claude/lab}
+L=${L:-${LAB:-.}}
 client=$L/bin/$1 server=$L/bin/$2 tag=$3 runs=$4; shift 4
 seven=ssh,reality,quic,webrtc,scrambled,xhttp,h3-stun
 base="-rtt 140ms -loss 0 -down 8"
