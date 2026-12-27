@@ -870,8 +870,9 @@ Spreading load here, below the session, replaces multipath QUIC.
 All profiles share the same skeleton:
 
 - **Upstream** (client → server): data is encoded into the QNAME under the
-  tunnel zone, e.g. `<data>.t.example.com`. Encoding is RFC 4648 base32,
-  lowercase, without padding.
+  tunnel zone, e.g. `<data>.t.example.com`: a mark, one of `0`, `1`, `8` and `9`
+  drawn at random, then five bits a character, as base32 has them, in the
+  alphabet `0123456789abcdefghjkmnpqrstvwxyz`, lowercase, without padding.
 - **Downstream** (server → client): data is carried in the answer section of
   the response to that query.
 - Every response must answer a query, so the client sends **polls** (queries
@@ -895,8 +896,8 @@ less like a tunnel:
 
 | Names         | Bytes per query | Longest name under `t.example.com` | Labels                    | Upstream packet |
 |---------------|-----------------|------------------------------------|---------------------------|-----------------|
-| full          | 147             | 253                                | 63 characters             | 138             |
-| stealth       | 64              | 127                                | 10 to 30, new for each    | 55              |
+| full          | 146             | 252                                | 63 characters             | 137             |
+| stealth       | 64              | 128                                | 10 to 30, new for each    | 55              |
 
 Fixed 63-character labels and names of the full length are what rules against
 DNS tunnels look for first. The price is upstream capacity: downloads are
@@ -904,9 +905,27 @@ hardly affected, uploads are several times slower. The server needs no setting
 and no update. More resolvers accept the shorter names, and the scanner probes
 with the longest name of the shape in use (§9.1).
 
+**The letters of names** (core v0.97.0). Names were RFC 4648 base32 before, a-z and 2-7
+alone, and a filter in Iran stops DNS over UDP by that: forty queries over one socket had
+11 to 31 answers from four resolvers abroad, and then none came over that socket any more;
+the same queries with `0`, `1`, `8` and `9` among their letters had all of them, 100 of 100
+too. Labels of random lengths did not help, so stealth names were not enough. Queries to
+a resolver over UDP go from a socket each, which this rule does not reach; those to the
+server itself do not (§6.2). The alphabet has all ten digits, and the mark before the
+data has one of those four in every name, the shortest too: a query with nothing in it is
+13 characters. It takes a byte from what a query carries at most. The server skips it, and
+knows the copies of one query by their names, so it is drawn once, as the name is made, and
+stays in every copy (`Rename`). A name without it, such as an older client's, is no
+tunnel's name to the server, and the other way about: client and server are updated
+together. `TestNamesAreNotBase32` has the filter's rule as a laboratory of others' found it:
+a name is taken for base32 where it has a label of 16 characters or more, and all such
+labels are a-z and 2-7 alone. In the full shape none is; in the stealth shape, where the
+label with the mark may be shorter, 3 in 1,000 are, and a socket is stopped by more than
+16 of its last 32.
+
 ### 7.2 `native` framing
 
-Upstream payload before base32 encoding:
+Upstream payload before it is written into a name:
 
 ```
  0        1                                   5                 7
@@ -978,8 +997,8 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
     to 0.9 s in 48 runs (140 ms, 0.2 % lost each way), and for 1.1 to 1.6 s in 24 on
     a line of 250 ms that lost 2 % each way; before that for up to 6.4 s.
 - Labels are 63 characters, or irregular with stealth names (§7.1).
-- With a zone like `t.example.com` a query carries 147 bytes, so the upstream
-  packet size is 138. A response carries up to 932 bytes of downstream
+- With a zone like `t.example.com` a query carries 146 bytes, so the upstream
+  packet size is 137. A response carries up to 932 bytes of downstream
   packets.
 
 **Record types.** The client chooses the type of record its answers come in by

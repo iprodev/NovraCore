@@ -63,10 +63,22 @@ func shapeFor(stealth bool) shape {
 	return fullShape
 }
 
-// base32Encoding is RFC 4648 base32 without padding. Names are written in
-// lower case and decoded case-insensitively, because resolvers may change
-// the case of query names.
-var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
+// Data in names is written five bits a character, as in base32, but not in its
+// alphabet: a network was seen to stop DNS over UDP by the letters of the names that are
+// asked for, once most of a socket's are a-z and 2-7 alone (docs/ARCHITECTURE.md, 7.1). This one
+// has every digit, and is without the letters that are taken for some. It is written in lower
+// case and read in any, because resolvers may change the case of query names.
+const nameAlphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+
+var nameEncoding = base32.NewEncoding(nameAlphabet).WithPadding(base32.NoPadding)
+
+// marks are the digits that base32 does not have. A name's data begins with one, drawn at
+// random, which says nothing: by it a short name, too, is seen not to be base32, whatever
+// its data is. A name without one is none of the tunnel's.
+const marks = "0189"
+
+// mark returns one of them.
+func mark() byte { return marks[rand.IntN(len(marks))] }
 
 // ErrBadZone is returned by ParseZone.
 var ErrBadZone = errors.New("dnswire: invalid zone")
@@ -114,7 +126,7 @@ func validLabel(l string) bool {
 // get in this shape, without the trailing dot: that is with every label as
 // short as the shape allows.
 func (s shape) nameLen(n int, z Zone) int {
-	chars := base32Encoding.EncodedLen(n)
+	chars := 1 + nameEncoding.EncodedLen(n) // the mark, and the data
 	labels := (chars + s.minLabel - 1) / s.minLabel
 	return chars + labels + len(z.name) // one dot after each data label
 }
@@ -141,12 +153,14 @@ func (s shape) capacity(z Zone) int {
 // errNameTooLong is returned when a payload does not fit in a query name.
 var errNameTooLong = errors.New("dnswire: payload does not fit in a query name")
 
-// encode returns the fully qualified query name carrying payload.
+// encode returns the fully qualified query name carrying payload. No two names of the same
+// payload need be alike: a query that is asked again, or under another zone (Rename), keeps the
+// name it has, by which the server knows the copies of one.
 func (s shape) encode(payload []byte, z Zone) (dnsmessage.Name, error) {
 	if len(payload) > s.capacity(z) {
 		return dnsmessage.Name{}, errNameTooLong
 	}
-	enc := strings.ToLower(base32Encoding.EncodeToString(payload))
+	enc := string(mark()) + nameEncoding.EncodeToString(payload)
 	var b strings.Builder
 	b.Grow(s.nameLen(len(payload), z) + 1)
 	for len(enc) > 0 {
@@ -247,8 +261,25 @@ func (z Zone) wire() []byte {
 	return append(b, 0)
 }
 
+// errNoMark is returned for a name that is none of the tunnel's by its first character.
+var errNoMark = errors.New("dnswire: a name without its mark")
+
 // decodePrefix decodes the data labels of a query name.
 func decodePrefix(prefix string) ([]byte, error) {
-	enc := strings.ToUpper(strings.ReplaceAll(prefix, ".", ""))
-	return base32Encoding.DecodeString(enc)
+	enc := strings.ToLower(strings.ReplaceAll(prefix, ".", ""))
+	if enc == "" || !strings.Contains(marks, enc[:1]) {
+		return nil, errNoMark
+	}
+	return nameEncoding.DecodeString(enc[1:])
+}
+
+// RandomLabel returns a label of n characters, one at least, that looks as the beginning of
+// a tunnel's name does, and carries nothing.
+func RandomLabel(n int) string {
+	b := make([]byte, n)
+	b[0] = mark()
+	for i := 1; i < n; i++ {
+		b[i] = nameAlphabet[rand.IntN(len(nameAlphabet))]
+	}
+	return string(b)
 }

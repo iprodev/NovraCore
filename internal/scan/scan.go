@@ -22,7 +22,6 @@ package scan
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base32"
 	"errors"
 	"fmt"
 	"strings"
@@ -162,7 +161,7 @@ func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 	}
 
 	// 1. Reach the tunnel server.
-	q, err := addressQuery(randomLabel(8) + "." + opts.Zone.String() + ".")
+	q, err := addressQuery(dnswire.RandomLabel(8) + "." + opts.Zone.String() + ".")
 	if err != nil {
 		res.Err = err
 		return res
@@ -224,7 +223,7 @@ func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 	}
 
 	// 4. Hijacking, for information.
-	q, err = addressQuery(randomLabel(12) + ".invalid.")
+	q, err = addressQuery(dnswire.RandomLabel(12) + ".invalid.")
 	if err == nil {
 		resp, _, err = exchange(q)
 		res.Hijacks = err == nil && answers(resp) > 0
@@ -258,15 +257,6 @@ func addressQuery(name string) ([]byte, error) {
 		return nil, err
 	}
 	return b.Finish()
-}
-
-var labelEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-// randomLabel returns a random lowercase label of n characters.
-func randomLabel(n int) string {
-	b := make([]byte, n)
-	rand.Read(b)
-	return strings.ToLower(labelEncoding.EncodeToString(b))[:n]
 }
 
 func rcode(resp []byte) dnsmessage.RCode {
