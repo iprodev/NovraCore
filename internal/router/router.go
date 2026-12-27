@@ -448,12 +448,42 @@ func (c Config) compile(o *Options) (*Router, error) {
 			rule.from.ready()
 		}
 		rule.both = rule.both && !rule.names.empty() && rule.hasAddrs()
-		r.names = r.names || !rule.names.empty()
+		r.names = r.names || !rule.names.empty() && !(c.Server && rule.names.local())
 		r.sniff = r.sniff || len(rule.protocols) > 0
 		r.addrs = r.addrs || rule.hasAddrs()
 		r.asker = r.asker || rule.users != nil || rule.from != nil || len(rule.inbounds) > 0
 	}
 	return r, nil
+}
+
+// Local reports whether the rule names the addresses of the list "private", what is not on
+// the internet at all, and whether it names some of that list, addresses or names, if not
+// all of them.
+func (in Rule) Local() (all, some bool) {
+	private, err := builtinPrivate()
+	if err != nil {
+		return false, false
+	}
+	all = slices.Contains(in.List, ListPrivate) || slices.ContainsFunc(in.IP, func(entry string) bool {
+		return strings.EqualFold(entry, "geoip:"+ListPrivate)
+	})
+	some = all || slices.ContainsFunc(in.IP, func(entry string) bool {
+		p, ok := parsePrefix(entry)
+		return ok && private.hasRun(span{p.Addr(), lastOf(p)})
+	}) || slices.ContainsFunc(slices.Concat(in.Domain, in.DomainSuffix), func(entry string) bool {
+		kind, name, prefixed := strings.Cut(entry, ":")
+		switch {
+		case !prefixed:
+			name = entry
+		case kind == "geosite":
+			return strings.EqualFold(name, ListPrivate)
+		case kind != "full" && kind != "domain":
+			return false
+		}
+		name, err := cleanName(name)
+		return err == nil && private.HasName(name)
+	})
+	return all, some
 }
 
 // check reads a rule's form, and notes the lists it names.
@@ -689,7 +719,8 @@ func cleanListName(name string) (string, error) {
 
 // Names reports whether any rule fits destinations by name. An ingress
 // that is given addresses only can find the name in what the application
-// sends first, and need not look when no rule asks.
+// sends first, and need not look when no rule asks. On a server, names of the list
+// "private" alone are not looked for: what is at an address on the internet has none.
 func (r *Router) Names() bool { return r != nil && r.names }
 
 // Sniffs reports whether an ingress given addresses only should read what
@@ -861,6 +892,22 @@ type domains struct {
 
 func (d *domains) empty() bool {
 	return d == nil || len(d.full)+len(d.suffix)+len(d.keyword)+len(d.dotless)+len(d.regex) == 0
+}
+
+// local reports whether there are names of the list "private" alone.
+func (d *domains) local() bool {
+	private, err := builtinPrivate()
+	if err != nil || len(d.keyword)+len(d.dotless)+len(d.regex) > 0 {
+		return false
+	}
+	for _, names := range []map[string]struct{}{d.full, d.suffix} {
+		for name := range names {
+			if !private.HasName(name) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (d *domains) addFull(name string) {

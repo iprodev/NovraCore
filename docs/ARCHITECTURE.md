@@ -1207,7 +1207,9 @@ carries it (command 3, §8.1).
 - **relay**: the server reads the relay request and opens the TCP connection.
   By default only public addresses are allowed (no loopback, private,
   link-local or shared address space, so clients cannot reach the server's own
-  network); any port is allowed unless `-allow-ports` lists some.
+  network); any port is allowed unless `-allow-ports` lists some. With
+  `allow_private` those are allowed as well, where no rule of the routing blocks them
+  (§8.5, "What is not on the internet").
 - **pipe**: every stream is forwarded, untouched, to one fixed upstream
   address. Point it at a SOCKS5 proxy for clients with the `socks5` exit, or at a
   Cloudflare MASQUE edge to make the server a dumb pipe that carries only TLS
@@ -1983,6 +1985,19 @@ for none), a date their access ends (none for never), and can be turned off.
   Tried with libtorrent, Transmission and aria2 and a file of 48 MB, which is there
   in 2 to 15 seconds otherwise: with every way of finding peers but that one,
   nothing of it arrives.
+- **What is not on the internet** (`server/ready.go`, core v0.97.0). Next to that
+  rule is one that blocks the list `private`, `{"list": ["private"], "outbound":
+  "block"}`: the server's own machine, the networks around it, and the names
+  `localhost`, `local` and `home.arpa`. The relay itself reaches none of those
+  addresses in any case (§8.3). The rule says so where the operator looks, and holds
+  for the names too, which a proxy would be asked for, and one on the same machine
+  could reach. It is a rule as any other. A server that comes from an older version is
+  given it as it starts, once (`local_rule` in its state file), after the one about
+  BitTorrent: not if it has a rule about all of the list or of `geoip:private`, and not
+  while its exit has `allow_private`. A rule that sends some of it somewhere, as
+  `office.local` to the proxy there, stays before it. No application is waited for on
+  account of it: a name of that list is not looked for in what is sent to an address on
+  the internet.
 - **Fragments of UDP** (`internal/udpfrag`, core v0.92.0). A datagram larger than
   the line takes (1,472 bytes over IPv4 on most) is sent in fragments by the system.
   Some providers take fragments of UDP for an attack, or drop them. With

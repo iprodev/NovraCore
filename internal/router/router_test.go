@@ -189,6 +189,12 @@ func TestNames(t *testing.T) {
 		{Config{Rules: []Rule{{DomainSuffix: []string{"example.com"}, Action: Block}}}, true},
 		{Config{Rules: []Rule{{List: []string{ListPrivate}, Action: Direct}}}, true},
 		{Config{Direct: []string{ListIran}}, true},
+		// Nothing at an address on the internet is known by a local name.
+		{Config{Server: true, Rules: []Rule{{List: []string{ListPrivate}, Action: Block}}}, false},
+		{Config{Server: true, Rules: []Rule{{Domain: []string{"localhost", "domain:nas.local"}, DomainSuffix: []string{"home.arpa"}, Action: Block}}}, false},
+		{Config{Server: true, Rules: []Rule{{List: []string{ListPrivate}, DomainSuffix: []string{"example.com"}, Action: Block}}}, true},
+		{Config{Server: true, Rules: []Rule{{List: []string{ListPrivate}, Action: Block}, {Domain: []string{"keyword:local"}, Action: Block}}}, true},
+		{Config{Server: true, Rules: []Rule{{Domain: []string{"dotless:nas"}, Action: Block}}}, true},
 	} {
 		r, err := New(c.cfg)
 		if err != nil {
@@ -196,6 +202,32 @@ func TestNames(t *testing.T) {
 		}
 		if r.Names() != c.want {
 			t.Errorf("%+v: Names() = %v", c.cfg, r.Names())
+		}
+	}
+}
+
+// A rule that names the whole of what is not on the internet, or some of it.
+func TestLocal(t *testing.T) {
+	for _, c := range []struct {
+		rule      Rule
+		all, some bool
+	}{
+		{Rule{List: []string{"ir", ListPrivate}}, true, true},
+		{Rule{IP: []string{"203.0.113.0/24", "geoip:private"}, Port: []string{"25"}}, true, true},
+		{Rule{IP: []string{"203.0.113.7", "10.8.0.0/24"}}, false, true},
+		{Rule{IP: []string{"fd00::1"}}, false, true},
+		{Rule{DomainSuffix: []string{"example.com", "office.local"}}, false, true},
+		{Rule{Domain: []string{"localhost"}}, false, true},
+		{Rule{Domain: []string{"full:Printer.home.arpa"}}, false, true},
+		{Rule{Domain: []string{"geosite:private"}}, false, true},
+		{Rule{IP: []string{"!geoip:private"}}, false, false},
+		{Rule{IP: []string{"0.0.0.0/1"}}, false, false}, // from one of its networks to another
+		{Rule{IP: []string{"0.0.0.0/0", "::/0", "203.0.113.0/24", "geoip:ir"}}, false, false},
+		{Rule{Domain: []string{"keyword:local", "dotless:nas", "regexp:local$", "geosite:ir", "local.example.com"}, List: []string{"ir"}}, false, false},
+		{Rule{Protocol: []string{"bittorrent"}}, false, false},
+	} {
+		if all, some := c.rule.Local(); all != c.all || some != c.some {
+			t.Errorf("%+v: %v, %v; want %v, %v", c.rule, all, some, c.all, c.some)
 		}
 	}
 }
