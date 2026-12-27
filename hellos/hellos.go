@@ -176,6 +176,10 @@ func (g Given) Clients() Given {
 // place is a key of Given.By.
 var place = regexp.MustCompile(`^([0-9]{3}-[0-9]{2,3}|AS[1-9][0-9]{0,9}|[A-Z]{2})$`)
 
+// IsPlace reports whether key may name a network a server gives something for: a mobile
+// network's codes, a provider's number, or a country's code.
+func IsPlace(key string) bool { return place.MatchString(key) }
+
 // Validate says what is wrong with g, if anything.
 func (g Given) Validate() error {
 	if err := g.Settings.Validate(); err != nil {
@@ -188,7 +192,7 @@ func (g Given) Validate() error {
 		return fmt.Errorf("by: at most %d networks", MostBy)
 	}
 	for k, s := range g.By {
-		if !place.MatchString(k) {
+		if !IsPlace(k) {
 			return fmt.Errorf("by: %q: want a mobile network's codes (432-11), a provider's number (AS58224) or a country's code (IR)", k)
 		}
 		if err := s.Validate(); err != nil {
@@ -337,7 +341,7 @@ func (o *Option) UnmarshalJSON(raw []byte) error {
 	*o = Option(p)
 	o.Settings = o.Settings.known()
 	for k, s := range o.By {
-		if !place.MatchString(k) {
+		if !IsPlace(k) {
 			delete(o.By, k)
 			continue
 		}
