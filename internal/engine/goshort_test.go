@@ -493,7 +493,7 @@ func TestOnesThatHangKeepNoneFromTheSession(t *testing.T) {
 	b.x.off.Store(false)
 	at := slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == b.e.Status().Chain })
 	if _, short := b.fewOf(at); !short {
-		t.Fatalf("connected over %s, and not over short connections", b.e.Status().Chain)
+		t.Fatalf("connected over %s, and not over short connections: %+v", b.e.Status().Chain, b.e.stoppedAfter("test", b.p.Chains[at]).Learned())
 	}
 	b.askBeside(15 * time.Second)
 	made, began := b.x.made.Load(), time.Now()
