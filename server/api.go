@@ -42,7 +42,8 @@ import (
 //	PUT    /api/cdn                 set it
 //	GET    /api/routing             the routing
 //	PUT    /api/routing             set the routing
-//	POST   /api/routing/test        where a destination goes ({"destination", "network", "routing"?})
+//	POST   /api/routing/test        where a destination goes (RouteTest)
+//	GET    /api/routing/observatory how the outbounds do that the routing has tried, and what balancers make of it (ObservatoryView)
 //	GET    /api/geo                 the routing's lists: where they come from, and as the server has them (GeoView)
 //	PUT    /api/geo                 where they come from (GeoLists); downloaded at once
 //	POST   /api/geo/update          download them again now
@@ -501,6 +502,9 @@ func (s *Server) api(token string) http.Handler {
 		res, err := s.TestRoute(r.Context(), req)
 		reply(w, res, err)
 	})
+	mux.HandleFunc("GET /api/routing/observatory", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, s.Observatory(), nil)
+	})
 	mux.HandleFunc("GET /api/cover", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, s.Cover(), nil)
 	})
@@ -696,7 +700,7 @@ func (s *Server) Routing() Routing {
 // takes it into use; an empty routing removes it.
 func (s *Server) SetRouting(r Routing) error {
 	var next *Routing
-	if !r.plain() {
+	if !r.Plain() {
 		next = &r
 	}
 	if err := next.Validate(); err != nil {

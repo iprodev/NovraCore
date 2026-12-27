@@ -135,7 +135,7 @@ func (w *ways) start(in Inbound) *running {
 	ctx, cancel := context.WithCancel(w.ctx)
 	r := &running{in: in, cancel: cancel, done: make(chan struct{})}
 	cfg := w.cfg
-	cfg.Way = in.Type
+	cfg.Way, cfg.Port = in.Type, in.port()
 	cfg.Name = wayName(in)
 	cfg.OverDNS = in.Type == InboundDNS
 	key := wayKey(in)

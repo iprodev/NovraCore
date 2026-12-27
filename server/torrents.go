@@ -5,6 +5,8 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
+	"net/netip"
 	"slices"
 
 	"github.com/iprodev/novracore/internal/geo"
@@ -47,7 +49,12 @@ func (r *Routing) blocksTorrents() bool {
 // blocksTorrents says whether the rules refuse BitTorrent to a destination
 // (torrents.Blocks): the first that fits it decides, as for all else.
 func (r *routes) blocksTorrents(ctx context.Context, network string, dst transport.Address, name string) bool {
-	return r.router.Decide(ctx, router.Query{Network: network, Dst: dst, Name: name, Protocol: torrentsProtocol}).Action == router.Block
+	d, q := r.decide(ctx, router.Query{Network: network, Dst: dst, Name: name, Protocol: torrentsProtocol})
+	if d.Action != router.Block {
+		return false
+	}
+	r.tell(ctx, d, q, OutboundBlock)
+	return true
 }
 
 // ruleForTorrents gives a server that runs for the first time with a rule for
@@ -80,6 +87,43 @@ func (s *Server) ruleForTorrents() {
 	}
 	s.book.keepTorrentsRule()
 	s.book.save(next.statePath(s.dir)) // if it fails it is tried again soon, and said
+}
+
+// askerFor says whom a stream is of (routes.who).
+func (s *Server) askerFor(ctx context.Context) (who asker) {
+	p, ok := session.PassOf(ctx)
+	if !ok {
+		return asker{}
+	}
+	who.user, who.device = s.book.whoOf(p)
+	who.from, who.inbounds = s.book.whereOf(p)
+	return who
+}
+
+// whereOf says where the device of a session comes from now, and by which ways: each as its
+// type ("ssh") and with its port ("ssh:22"). Those that carry it longest are first.
+func (b *book) whereOf(p *session.Pass) (from []netip.AddrPort, inbounds []string) {
+	l, ok := p.Value.(*live)
+	if !ok {
+		return nil, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ways := slices.SortedFunc(maps.Keys(l.ways), func(x, y *wayAt) int { return x.since.Compare(y.since) })
+	for _, w := range ways {
+		if at, err := netip.ParseAddrPort(w.From); err == nil {
+			at = netip.AddrPortFrom(at.Addr().Unmap().WithZone(""), at.Port())
+			if !slices.Contains(from, at) {
+				from = append(from, at)
+			}
+		}
+		for _, tag := range []string{w.Kind, fmt.Sprintf("%s:%d", w.Kind, w.Port)} {
+			if w.Kind != "" && !slices.Contains(inbounds, tag) {
+				inbounds = append(inbounds, tag)
+			}
+		}
+	}
+	return from, inbounds
 }
 
 // whoFor names the user and the device a stream is of, for what is kept of each

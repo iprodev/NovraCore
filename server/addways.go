@@ -618,12 +618,17 @@ func (s *Server) wayView(f *File, i int) WayView {
 			v.Certificate = "file"
 		}
 	}
-	if _, p, err := net.SplitHostPort(in.listen()); err == nil {
-		v.Port, _ = strconv.Atoi(p)
-	}
+	v.Port = in.port()
 	v.State, v.Error = s.wayState(in)
 	v.Cert = s.wayCert(in)
 	return v
+}
+
+// port is the port the way listens on.
+func (in Inbound) port() int {
+	_, p, _ := net.SplitHostPort(in.listen())
+	n, _ := strconv.Atoi(p)
+	return n
 }
 
 // Ways returns the server's ways in, with how each fares.

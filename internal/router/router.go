@@ -7,10 +7,11 @@
 // The decision is made from rules, looked at in order; the first that fits
 // decides. A rule fits a destination by its name, by its address, by a list
 // that holds either, by its port, by whether it is asked for over TCP or
-// UDP, and by what the application speaks. Names and addresses are written
-// as Xray writes them: "domain:example.com", "full:a.example.com",
-// "keyword:google", "regexp:...", "geosite:cn", "geoip:ir", "geoip:!ru",
-// "ext:file.dat:tag", and prefixes. Lists come with Novra: every country by
+// UDP, and by what the application speaks; and, on a server, by who asks.
+// Names and addresses are written as Xray writes them: "domain:example.com",
+// "full:a.example.com", "keyword:google", "regexp:...", "dotless:nas",
+// "geosite:cn", "geoip:ir", "!geoip:ru", "ext:file.dat:tag", and prefixes.
+// Lists come with Novra: every country by
 // its code ("ir", "cn", "ru"), with its addresses, the names under its
 // top-level domains and the names v2fly lists for it, and "private", what
 // is not on the internet at all.
@@ -28,6 +29,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +64,9 @@ const (
 	IPOnDemand = "ip_on_demand"
 )
 
+// bothNetworks is a rule's Network that is either.
+const bothNetworks = "tcp,udp"
+
 // Protocols a rule can ask for: what the application speaks, as far as its
 // first bytes tell.
 var protocols = map[string]bool{"tls": true, "http": true, "quic": true, "bittorrent": true}
@@ -87,6 +92,10 @@ type Config struct {
 	// Geo says where the lists of geosite: and geoip: may be updated
 	// from; without it they are those that come with Novra.
 	Geo *GeoConfig `json:"geo,omitempty"`
+
+	// Server says that it is a server's routing, whose rules may ask who wants a
+	// destination, and what an HTTP request says (Rule.User and what follows it).
+	Server bool `json:"-"`
 }
 
 // GeoConfig says where lists are updated from.
@@ -103,11 +112,16 @@ type GeoConfig struct {
 // A Rule fits a destination that is one of the destinations it names (by
 // Domain, DomainSuffix, IP or List; any destination if it names none), on
 // one of its ports (any if it names none), over its network (either if it
-// names none), speaking one of its protocols (any if it names none).
+// names none), speaking one of its protocols (any if it names none); and, on
+// a server, where who asks is one of those it names, come from one of its
+// addresses by one of its ways (anyone if it names none).
 type Rule struct {
+	// RuleTag is the rule's name, for people.
+	RuleTag string `json:"rule_tag,omitempty"`
 	// Domain are names: "full:NAME" fits NAME alone, "domain:NAME" it
 	// and every name under it, "keyword:TEXT" every name holding TEXT,
-	// "regexp:EXPR" every name EXPR matches, "geosite:TAG" (or
+	// "regexp:EXPR" every name EXPR matches, "dotless:TEXT" every name with
+	// no dot in it that holds TEXT, "geosite:TAG" (or
 	// "geosite:TAG@ATTR", "@!ATTR") and "ext:FILE:TAG" the names of a
 	// list. A name with no prefix fits as it is, as "full:" does (Xray
 	// takes it for "keyword:"; an Xray routing that is imported is
@@ -116,19 +130,43 @@ type Rule struct {
 	// DomainSuffix are names that fit themselves and every name under
 	// them: "example.com" fits "www.example.com" too.
 	DomainSuffix []string `json:"domain_suffix,omitempty"`
-	// IP are addresses and prefixes, "geoip:CC", "geoip:!CC" (every
-	// address not in it), "geoip:private" and "ext:FILE:TAG".
+	// IP are addresses and prefixes, "geoip:CC", "geoip:private" and
+	// "ext:FILE:TAG"; with "!" before it ("!geoip:CC", or "geoip:!CC"), every
+	// address that is not in it. Of several with "!" an address has to be in
+	// none; one that is in any of the others fits in any case.
 	IP []string `json:"ip,omitempty"`
 	// List are lists: of Novra's, or of Config.Lists.
 	List []string `json:"list,omitempty"`
+	// DomainAndIP has a rule for names and for addresses ask for both, as
+	// Xray's do. Without it either is enough: "geosite:ir" and "geoip:ir" in
+	// one rule are all that is of Iran.
+	DomainAndIP bool `json:"domain_and_ip,omitempty"`
 	// Port are ports and ranges of them: "443", "8000-8100".
 	Port []string `json:"port,omitempty"`
-	// Network is "tcp" or "udp".
+	// Network is "tcp" or "udp"; "tcp,udp" is either, for a rule that fits
+	// everything.
 	Network string `json:"network,omitempty"`
 	// Protocol are what the application speaks: "tls", "http", "quic",
 	// "bittorrent". It is known where its first bytes are read, through
 	// the tunnel device.
 	Protocol []string `json:"protocol,omitempty"`
+
+	// The rules of a server alone may ask what follows (Config.Server).
+
+	// Attrs are what an HTTP request has to say, by the names of its headers:
+	// text that is in the header, or a regular expression that matches it.
+	// ":method" and ":path" are those of its first line.
+	Attrs map[string]string `json:"attrs,omitempty"`
+	// User are users, by their names, or by "regexp:EXPR".
+	User []string `json:"user,omitempty"`
+	// SourceIP are the addresses their devices come from, written as IP is.
+	SourceIP []string `json:"source_ip,omitempty"`
+	// InboundTag are the ways in they come by: "ssh", or "ssh:22" for the one
+	// on that port.
+	InboundTag []string `json:"inbound_tag,omitempty"`
+	// Webhook, if set, is told of each connection the rule fits.
+	Webhook *Webhook `json:"webhook,omitempty"`
+
 	// Action is what happens to a destination the rule fits.
 	Action Action `json:"action,omitempty"`
 	// Outbound, with the action "tunnel" (or none), is a profile whose
@@ -137,11 +175,24 @@ type Rule struct {
 	Outbound string `json:"outbound,omitempty"`
 }
 
+// Webhook is who is told of the connections a rule fits, with a POST of JSON.
+type Webhook struct {
+	// URL is where to: http, https, or a Unix socket ("/run/x.sock", with a
+	// path of its own as "/run/x.sock:/path").
+	URL string `json:"url"`
+	// Deduplication, if set, is for how many seconds a user is not told of
+	// again.
+	Deduplication int `json:"deduplication,omitempty"`
+	// Headers are sent with it.
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
 // The limits are far above what is useful and keep a settings file from
 // being a way to make the engine slow.
 const (
 	maxRules   = 256
 	maxEntries = 4096
+	maxRuleTag = 128
 	// lookupTime bounds a lookup asked for by the domain strategy.
 	lookupTime = 5 * time.Second
 )
@@ -200,6 +251,10 @@ type Decision struct {
 	Outbound string
 	// Why names what decided: "rule 2", "list ir", "default".
 	Why string
+	// Rule is the number of the rule that decided, from 1, and RuleTag its
+	// name; 0 where none did.
+	Rule    int
+	RuleTag string
 }
 
 // A Resolver looks a name up, for the domain strategy.
@@ -220,6 +275,8 @@ type Router struct {
 	names    bool // a rule fits by name
 	sniff    bool // a rule fits by protocol
 	addrs    bool // a rule fits by address
+	attrs    bool // a rule fits by what an HTTP request says
+	asker    bool // a rule fits by who asks
 	strategy string
 	resolve  Resolver
 }
@@ -227,21 +284,63 @@ type Router struct {
 // rule is a Rule ready to be asked.
 type rule struct {
 	why       string
+	n         int
+	tag       string
 	action    Action
 	outbound  string
 	network   string
 	ports     [][2]uint16
 	protocols map[string]bool
+	attrs     map[string]*regexp.Regexp
+	users     *users
+	from      *addresses
+	inbounds  map[string]bool
 	// any is set when the rule names no destinations, and so fits all.
 	any   bool
 	names *domains
+	addresses
+	// both is set when it asks for one of its names and one of its addresses.
+	both bool
+}
+
+// users are the users a rule names.
+type users struct {
+	names map[string]bool
+	regex []*regexp.Regexp
+}
+
+func (u *users) has(name string) bool {
+	if name == "" {
+		return false
+	}
+	return u.names[name] || slices.ContainsFunc(u.regex, func(re *regexp.Regexp) bool { return re.MatchString(name) })
+}
+
+// addresses are what a rule names of addresses.
+type addresses struct {
 	addrs *List
-	// notAddrs fit every address they do not hold: geoip:!CC.
+	// notAddrs are those that no address may be in: "!geoip:CC".
 	notAddrs []*List
 }
 
-func (r *rule) hasAddrs() bool {
-	return r.addrs != nil && len(r.addrs.v4)+len(r.addrs.v6) > 0 || len(r.notAddrs) > 0
+func (a *addresses) hasAddrs() bool {
+	return a.addrs != nil && len(a.addrs.v4)+len(a.addrs.v6) > 0 || len(a.notAddrs) > 0
+}
+
+// ready merges what was gathered, for it to be asked.
+func (a *addresses) ready() {
+	if a.addrs != nil {
+		a.addrs.v4, a.addrs.v6 = merge(a.addrs.v4), merge(a.addrs.v6)
+	}
+}
+
+// fitsAddr reports whether addr is one of the addresses, or in none of those that it
+// may not be in, where there are any.
+func (a *addresses) fitsAddr(addr netip.Addr) bool {
+	if a.addrs != nil && a.addrs.HasAddr(addr) {
+		return true
+	}
+	return len(a.notAddrs) > 0 && !slices.ContainsFunc(a.notAddrs, func(l *List) bool { return l.HasAddr(addr) })
 }
 
 // New makes a router with the lists that come with Novra.
@@ -335,7 +434,7 @@ func (c Config) compile(o *Options) (*Router, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d]: %w", i, err)
 		}
-		out.why = "rule " + strconv.Itoa(i+1)
+		out.n, out.why = i+1, "rule "+strconv.Itoa(i+1)
 		r.rules = append(r.rules, out)
 	}
 	for _, name := range c.Direct {
@@ -345,18 +444,16 @@ func (c Config) compile(o *Options) (*Router, error) {
 	}
 	for i := range r.rules {
 		rule := &r.rules[i]
-		if rule.addrs != nil {
-			rule.addrs.v4, rule.addrs.v6 = merge(rule.addrs.v4), merge(rule.addrs.v6)
+		rule.ready()
+		if rule.from != nil {
+			rule.from.ready()
 		}
-		if !rule.names.empty() {
-			r.names = true
-		}
-		if len(rule.protocols) > 0 {
-			r.sniff = true
-		}
-		if rule.hasAddrs() {
-			r.addrs = true
-		}
+		rule.both = rule.both && !rule.names.empty() && rule.hasAddrs()
+		r.names = r.names || !rule.names.empty()
+		r.sniff = r.sniff || len(rule.protocols) > 0
+		r.addrs = r.addrs || rule.hasAddrs()
+		r.attrs = r.attrs || len(rule.attrs) > 0
+		r.asker = r.asker || rule.users != nil || rule.from != nil || len(rule.inbounds) > 0
 	}
 	return r, nil
 }
@@ -381,7 +478,7 @@ func (in Rule) check(c Config, need *needs) error {
 		}
 	}
 	switch in.Network {
-	case "", "tcp", "udp":
+	case "", "tcp", "udp", bothNetworks:
 	default:
 		return fmt.Errorf("network: %q is not tcp or udp", in.Network)
 	}
@@ -390,12 +487,19 @@ func (in Rule) check(c Config, need *needs) error {
 			return fmt.Errorf("protocol: %q is not tls, http, quic or bittorrent", p)
 		}
 	}
-	if len(in.Domain)+len(in.DomainSuffix)+len(in.IP)+len(in.List)+len(in.Port)+len(in.Protocol) > maxEntries {
+	entries := len(in.Domain) + len(in.DomainSuffix) + len(in.IP) + len(in.List) + len(in.Port) + len(in.Protocol) +
+		len(in.Attrs) + len(in.User) + len(in.SourceIP) + len(in.InboundTag)
+	if entries > maxEntries {
 		return fmt.Errorf("more than %d entries; a list in a file has room for more", maxEntries)
 	}
-	if len(in.Domain)+len(in.DomainSuffix)+len(in.IP)+len(in.List) == 0 &&
-		len(in.Port) == 0 && in.Network == "" && len(in.Protocol) == 0 {
+	if entries == 0 && in.Network == "" {
 		return errors.New("the rule names nothing; what no rule fits is decided by default")
+	}
+	if len(in.RuleTag) > maxRuleTag {
+		return fmt.Errorf("rule_tag: longer than %d bytes", maxRuleTag)
+	}
+	if err := in.checkAsker(c, need); err != nil {
+		return err
 	}
 	for _, entry := range in.Domain {
 		if err := need.domain(entry); err != nil {
@@ -426,11 +530,70 @@ func (in Rule) check(c Config, need *needs) error {
 	return nil
 }
 
+// checkAsker reads what a rule asks that a server alone can tell.
+func (in Rule) checkAsker(c Config, need *needs) error {
+	if !c.Server {
+		only := ""
+		switch {
+		case len(in.Attrs) > 0:
+			only = "attrs"
+		case len(in.User) > 0:
+			only = "user"
+		case len(in.SourceIP) > 0:
+			only = "source_ip"
+		case len(in.InboundTag) > 0:
+			only = "inbound_tag"
+		case in.Webhook != nil:
+			only = "webhook"
+		default:
+			return nil
+		}
+		return fmt.Errorf("%s: only a server's routing has that", only)
+	}
+	for key, value := range in.Attrs {
+		if key == "" || value == "" {
+			return errors.New("attrs: a header's name, and what it has to say")
+		}
+		if _, err := regexp.Compile(value); err != nil {
+			return fmt.Errorf("attrs: %s: %w", key, err)
+		}
+	}
+	for _, name := range in.User {
+		if expr, ok := strings.CutPrefix(name, "regexp:"); ok {
+			if _, err := regexp.Compile(expr); err != nil {
+				return fmt.Errorf("user: %s: %w", name, err)
+			}
+		} else if name == "" {
+			return errors.New("user: a name is empty")
+		}
+	}
+	for _, entry := range in.SourceIP {
+		if err := need.ip(entry); err != nil {
+			return fmt.Errorf("source_ip: %w", err)
+		}
+	}
+	for _, tag := range in.InboundTag {
+		kind, port, one := strings.Cut(tag, ":")
+		if _, err := cleanListName(kind); err != nil {
+			return fmt.Errorf("inbound_tag: %q is not a way in, nor one with its port (ssh:22)", tag)
+		}
+		if one {
+			if p, err := parsePorts(port); err != nil || p[0] != p[1] {
+				return fmt.Errorf("inbound_tag: %q: %q is not a port", tag, port)
+			}
+		}
+	}
+	return nil
+}
+
 // compile makes a checked rule ready to be asked.
 func (in Rule) compile(got *loaded) (rule, error) {
-	out := rule{action: in.Action, outbound: in.Outbound, network: in.Network, names: &domains{}, addrs: &List{}}
+	out := rule{tag: in.RuleTag, action: in.Action, outbound: in.Outbound, network: in.Network, both: in.DomainAndIP, names: &domains{}, addresses: addresses{addrs: &List{}}}
 	if out.action == "" {
 		out.action = Tunnel
+	}
+	if out.network == bothNetworks {
+		out.network = ""
 	}
 	if len(in.Protocol) > 0 {
 		out.protocols = map[string]bool{}
@@ -451,7 +614,7 @@ func (in Rule) compile(got *loaded) (rule, error) {
 		out.names.addSuffix(clean)
 	}
 	for _, entry := range in.IP {
-		if err := got.addIP(&out, entry); err != nil {
+		if err := got.addIP(&out.addresses, entry); err != nil {
 			return rule{}, fmt.Errorf("ip: %w", err)
 		}
 	}
@@ -461,6 +624,36 @@ func (in Rule) compile(got *loaded) (rule, error) {
 	for _, text := range in.Port {
 		ports, _ := parsePorts(text)
 		out.ports = append(out.ports, ports)
+	}
+	for key, value := range in.Attrs {
+		if out.attrs == nil {
+			out.attrs = map[string]*regexp.Regexp{}
+		}
+		out.attrs[strings.ToLower(key)] = regexp.MustCompile(value)
+	}
+	for _, name := range in.User {
+		if out.users == nil {
+			out.users = &users{names: map[string]bool{}}
+		}
+		if expr, ok := strings.CutPrefix(name, "regexp:"); ok {
+			out.users.regex = append(out.users.regex, regexp.MustCompile(expr))
+		} else {
+			out.users.names[name] = true
+		}
+	}
+	for _, entry := range in.SourceIP {
+		if out.from == nil {
+			out.from = &addresses{addrs: &List{}}
+		}
+		if err := got.addIP(out.from, entry); err != nil {
+			return rule{}, fmt.Errorf("source_ip: %w", err)
+		}
+	}
+	for _, tag := range in.InboundTag {
+		if out.inbounds == nil {
+			out.inbounds = map[string]bool{}
+		}
+		out.inbounds[tag] = true
 	}
 	return out, nil
 }
@@ -510,6 +703,14 @@ func (r *Router) Sniffs() bool { return r != nil && (r.names || r.sniff) }
 // which is read from what it sends first even where its name is given.
 func (r *Router) Protocols() bool { return r != nil && r.sniff }
 
+// Attrs reports whether any rule fits by what an HTTP request says (Attrs), for
+// which the whole of its head has to be read.
+func (r *Router) Attrs() bool { return r != nil && r.attrs }
+
+// AsksWho reports whether any rule fits by who asks: Query.User, Sources and
+// Inbounds.
+func (r *Router) AsksWho() bool { return r != nil && r.asker }
+
 // Looks reports whether the router looks names up, given a way to: where
 // the domain strategy asks for it and a rule fits by address.
 func (r *Router) Looks() bool { return r != nil && r.strategy != AsIs && r.addrs }
@@ -525,6 +726,14 @@ type Query struct {
 	// Protocol is what the application speaks, where that is known:
 	// "tls", "http", "quic", "bittorrent".
 	Protocol string
+	// Attrs are what its HTTP request says, where that was read (Attrs).
+	Attrs map[string]string
+	// User is who asks, on a server; Sources are the addresses their device comes
+	// from now, as far as they are known, and Inbounds the ways in it comes by, each
+	// as "ssh" and as "ssh:22".
+	User     string
+	Sources  []netip.Addr
+	Inbounds []string
 }
 
 // Route decides what happens to dst, asked for over network ("tcp" or
@@ -568,35 +777,27 @@ func (r *Router) Decide(ctx context.Context, q Query) Decision {
 		return found
 	}
 	decided := func(rule *rule) Decision {
-		return Decision{Action: rule.action, Outbound: rule.outbound, Why: rule.why}
+		return Decision{Action: rule.action, Outbound: rule.outbound, Why: rule.why, Rule: rule.n, RuleTag: rule.tag}
 	}
 	for i := range r.rules {
 		rule := &r.rules[i]
-		if !rule.admits(q.Network, port, q.Protocol) {
+		if !rule.admits(&q, port) {
 			continue
 		}
-		if rule.any || isAddr && rule.fitsAddr(addr) || name != "" && rule.names.has(name) {
+		named, there := name != "" && rule.names.has(name), isAddr && rule.fitsAddr(addr)
+		if rule.any || named && there || !rule.both && (named || there) {
 			return decided(rule)
 		}
-		if r.strategy == IPOnDemand && !isAddr && rule.hasAddrs() {
-			for _, a := range lookup() {
-				if rule.fitsAddr(a) {
-					return decided(rule)
-				}
-			}
+		if r.strategy == IPOnDemand && !isAddr && rule.hasAddrs() && (named || !rule.both) && slices.ContainsFunc(lookup(), rule.fitsAddr) {
+			return decided(rule)
 		}
 	}
 	if r.strategy == IPIfNonMatch && !isAddr && r.addrs {
 		if addrs := lookup(); len(addrs) > 0 {
 			for i := range r.rules {
 				rule := &r.rules[i]
-				if !rule.admits(q.Network, port, q.Protocol) || !rule.hasAddrs() {
-					continue
-				}
-				for _, a := range addrs {
-					if rule.fitsAddr(a) {
-						return decided(rule)
-					}
+				if rule.hasAddrs() && rule.admits(&q, port) && (!rule.both || rule.names.has(name)) && slices.ContainsFunc(addrs, rule.fitsAddr) {
+					return decided(rule)
 				}
 			}
 		}
@@ -604,35 +805,25 @@ func (r *Router) Decide(ctx context.Context, q Query) Decision {
 	return Decision{Action: r.fallback, Why: "default"}
 }
 
-// admits reports whether the network, port and protocol are the rule's.
-func (r *rule) admits(network string, port uint16, protocol string) bool {
-	if r.network != "" && r.network != network {
+// admits reports whether all but the destination's name and address is as the rule asks.
+func (r *rule) admits(q *Query, port uint16) bool {
+	if r.network != "" && r.network != q.Network {
 		return false
 	}
-	if len(r.protocols) > 0 && !r.protocols[protocol] {
+	if len(r.protocols) > 0 && !r.protocols[q.Protocol] {
 		return false
 	}
-	if len(r.ports) > 0 {
-		for _, p := range r.ports {
-			if port >= p[0] && port <= p[1] {
-				return true
-			}
-		}
+	if len(r.ports) > 0 && !slices.ContainsFunc(r.ports, func(p [2]uint16) bool { return port >= p[0] && port <= p[1] }) {
 		return false
 	}
-	return true
-}
-
-func (r *rule) fitsAddr(addr netip.Addr) bool {
-	if r.addrs != nil && r.addrs.HasAddr(addr) {
-		return true
-	}
-	for _, l := range r.notAddrs {
-		if !l.HasAddr(addr) {
-			return true
+	for key, expr := range r.attrs {
+		if value, said := q.Attrs[key]; !said || !expr.MatchString(value) {
+			return false
 		}
 	}
-	return false
+	return (r.users == nil || r.users.has(q.User)) &&
+		(r.from == nil || slices.ContainsFunc(q.Sources, r.from.fitsAddr)) &&
+		(len(r.inbounds) == 0 || slices.ContainsFunc(q.Inbounds, func(tag string) bool { return r.inbounds[tag] }))
 }
 
 // Names is a set of names, as a list of sites holds them.
@@ -659,11 +850,12 @@ type domains struct {
 	full    map[string]struct{}
 	suffix  map[string]struct{}
 	keyword []string
+	dotless []string
 	regex   []*regexp.Regexp
 }
 
 func (d *domains) empty() bool {
-	return d == nil || len(d.full)+len(d.suffix)+len(d.keyword)+len(d.regex) == 0
+	return d == nil || len(d.full)+len(d.suffix)+len(d.keyword)+len(d.dotless)+len(d.regex) == 0
 }
 
 func (d *domains) addFull(name string) {
@@ -724,6 +916,13 @@ func (d *domains) has(name string) bool {
 	for _, k := range d.keyword {
 		if strings.Contains(name, k) {
 			return true
+		}
+	}
+	if len(d.dotless) > 0 && !strings.Contains(name, ".") {
+		for _, k := range d.dotless {
+			if strings.Contains(name, k) {
+				return true
+			}
 		}
 	}
 	for _, re := range d.regex {
