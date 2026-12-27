@@ -408,7 +408,8 @@ func TestAKindThatDoesNotHold(t *testing.T) {
 	if answered < asked*9/10 {
 		t.Errorf("%d of %d asked were answered after the move", answered, asked)
 	}
-	if n := b.tls.made.Load(); n > 5 || n != tlsMade {
+	// The last of them short ones, ready while another kind was looked for (goshort.go).
+	if n := b.tls.made.Load(); n > 9 || n != tlsMade {
 		t.Errorf("%d connections to TLS, %d of them after the session left it", n, n-tlsMade)
 	}
 	now := time.Now()
