@@ -923,6 +923,20 @@ labels are a-z and 2-7 alone. In the full shape none is; in the stealth shape, w
 label with the mark may be shorter, 3 in 1,000 are, and a socket is stopped by more than
 16 of its last 32.
 
+Measured with that filter in a laboratory, over a line of 12 Mbit/s down and 3 up, 140 ms
+there and back and 0.2 % lost, in KB a second, the middle of 5 to 6 runs of each by turns:
+
+| | v0.95.0 | with the filter | v0.97.0 | with the filter |
+|---|---|---|---|---|
+| the server itself alone, over UDP; each socket counted: down | 724 | 712, once 510 | 707 | 692 |
+| up | 104 | 1.2 | 103 | 106 |
+| two resolvers alone, over UDP; all queries counted together: down | 50 | not connected in 90 s | 51 | 52 |
+| up | 6.9 | | 6.9 | 6.8 |
+| all open: down | 698 | | 700 | |
+| up | 104 | | 104 | |
+
+A connection is made in a second with both.
+
 ### 7.2 `native` framing
 
 Upstream payload before it is written into a name:
