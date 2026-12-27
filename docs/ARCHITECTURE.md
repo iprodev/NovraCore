@@ -1976,6 +1976,20 @@ for none), a date their access ends (none for never), and can be turned off.
   Novra's own ways never send as much, on a line that takes packets of 1,330 bytes or
   more, and on a smaller one QUIC goes over to packets of 1,228 bytes when its first
   are refused: only large datagrams of applications are lost.
+- **A server with several addresses** (`internal/udpsrc`, core v0.96.0). Its ways listen
+  on all of them. Over TCP the system answers from the one a client came to; over UDP it
+  sends from the one it picks for the way out, as a rule the first of the line, unless it is told.
+  Before, whoever came to another address over QUIC, WebRTC, TURN or DNS got the answers
+  from one they had not asked, and their system or their NAT dropped them: the way did not
+  connect. (Over HTTP/3 it did: QUIC's library sees to it where it has the socket itself, not
+  one of Novra's before it.) Now the system says with each packet which address it came to
+  (`IP_PKTINFO`, `IPV6_RECVPKTINFO`), and is told to send the answer from there. What has to be
+  known of a client for that (the address, and the socket, where a way has a range of ports) is
+  kept for ten minutes after it was last heard of, of 131,072 at most, and nothing is ever
+  looked through: anyone can send packets from any address. An address that is gone from
+  the machine is not sent from. On Linux, where servers run; elsewhere it is as the
+  system has it. Four addresses of one server, over QUIC, WebRTC, TURN and DNS: before, one of
+  four was answered from, now all; the processor's part of a download is 1 to 3 in a hundred more.
 - **Lists from addresses.** `PUT /api/geo` names where the routing's
   `geosite.dat` and `geoip.dat` come from, and more lists that rules name as
   `ext:FILE:TAG` (Iran's, for one, from Chocolate4U/Iran-v2ray-rules). They
