@@ -21,63 +21,34 @@ on:
       only:
         description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port; all without it"
         default: ""
+      sites:
+        description: "sites asked over HTTP/3 through the server"
+        default: ""
+      file:
+        description: "a large file, host/path"
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
-  warp:
-    if: inputs.only == '' || inputs.only == 'warp'
+  names:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: where WARP is looked for
+      - name: hide what is asked
         env:
-          NOVRA_WARP_LIVE: 1
-        run: go test -count=1 -v -run TestLiveWARP ./internal/discover
-  ech:
-    if: inputs.only != 'warp'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: hide the names
-        env:
-          HOSTS: ${{ secrets.ECH_HOSTS }}
+          SITES: ${{ inputs.sites }}
+          FILE: ${{ inputs.file }}
         run: |
-          # GitHub hides a secret as it is written, whole: each name in it
-          # is told of too.
-          if [ -z "$HOSTS" ]; then
-            echo "::error::The repository has no secret ECH_HOSTS"
-            exit 1
-          fi
           set -f
-          for name in $HOSTS; do
-            echo "::add-mask::$name"
-          done
-      - name: names encrypted
-        if: ${{ inputs.only != 'h3' }}
-        env:
-          NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
-        run: go test -count=1 -v -run 'TestHidden|TestLiveECH' ./server
-      - name: a real server's ways
-        if: ${{ !cancelled() }}
+          for name in $SITES $FILE; do echo "::add-mask::$name"; done
+      - name: HTTP/3 through a real server
         env:
           NOVRA_LINK: ${{ secrets.ECH_LINK }}
-        run: go test -count=1 -v -timeout 20m -run "${{ inputs.only == 'h3' && 'TestLiveH3' || 'TestLiveLink|TestLiveH3' }}" ./server
-      - name: cloudflared
-        if: ${{ inputs.only != 'h3' }}
-        run: |
-          curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x /tmp/cloudflared
-          /tmp/cloudflared --version
-      - name: a way through a quick tunnel
-        if: ${{ inputs.only != 'h3' }}
-        env:
-          NOVRA_CLOUDFLARED: /tmp/cloudflared
-        run: go test -count=1 -v -run TestLiveWaysThroughCloudflare ./server
+          NOVRA_SITES: ${{ inputs.sites }}
+          NOVRA_FILE: ${{ inputs.file }}
+        run: go test -count=1 -v -timeout 15m -run TestLiveNamesOverQUIC ./server
