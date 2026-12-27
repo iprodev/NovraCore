@@ -1798,7 +1798,45 @@ for none), a date their access ends (none for never), and can be turned off.
   the state every 5 minutes, and read back when the server starts.
 - **The route tester.** `POST /api/routing/test` says where a destination
   goes by the server's routing, or by one not saved yet: the outbound, the
-  rule that sent it there (or `default`), and the addresses looked up.
+  rule that sent it there (or `default`; `torrents` for a public tracker's name
+  while torrents are blocked), and the addresses looked up.
+- **Torrents** (`internal/torrents`, `server/torrents.go`, core v0.92.0) go nowhere
+  unless the routing says `"torrents": "allow"`, on every server, with a routing or
+  without: a provider that is told of what a user shared turns the machine off. It
+  is `block` for a routing written by a panel that does not know of it, and a rule
+  for the protocol `bittorrent` that sends it somewhere comes before it. A rule
+  alone does not do: BitTorrent is spoken over UDP too, most of its connections
+  are encrypted from the first byte, and what a client asks and whom it finds is
+  what gives it away. So each stream's first bytes, and the first four datagrams of
+  each flow, are looked at as they go by, and nothing waits for it:
+  - what ends a stream or a flow: a peer's handshake, a request to a tracker over
+    HTTP (`info_hash`) or UDP, a message of the DHT, the first packet of uTP, and
+    the name of a public tracker (v2fly's `category-public-tracker`, from the
+    server's own `geosite.dat` where that has it), asked for by name or in TLS;
+  - an address and port that one of these went to is not reached again by that
+    device for 30 minutes, over TCP or UDP (4,096 of a device at most, 65,536 of
+    all): a client that is refused in the clear tries the same peer encrypted, over
+    TCP, and over uTP, and this is what stops it there. Trackers over HTTP are not kept so, as a
+    site may stand at their address too.
+  What is refused is told in the log once in ten minutes a user, with how often and
+  no address. It does not stop a client that is told to encrypt always and has its
+  peers from a tracker nobody lists, or by hand: nothing of what it sends says what
+  it is, and to refuse what only looks random would refuse other people's proxies.
+  Tried with libtorrent, Transmission and aria2 and a file of 48 MB, which is there
+  in 2 to 15 seconds otherwise: with every way of finding peers but that one,
+  nothing of it arrives.
+- **Fragments of UDP** (`internal/udpfrag`, core v0.92.0). A datagram larger than
+  the line takes (1,472 bytes over IPv4 on most) is sent in fragments by the system.
+  Some providers take fragments of UDP for an attack, or drop them. With
+  `"udp_fragmentation": "never"` (`GET`, `PUT /api/udp-fragmentation`; `allow` if not
+  given) none leaves the server: every UDP socket it has, those of the ways in, of
+  what its users send on, directly or through a proxy, and of its TURN relay, has
+  the system refuse what does not fit (`IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` set
+  to `PROBE` on Linux), and mark the rest so that no router cuts it up. It takes hold
+  at once, of the sockets that are open too; one that cannot be set so is not used.
+  Novra's own ways never send as much, on a line that takes packets of 1,330 bytes or
+  more, and on a smaller one QUIC goes over to packets of 1,228 bytes when its first
+  are refused: only large datagrams of applications are lost.
 - **Lists from addresses.** `PUT /api/geo` names where the routing's
   `geosite.dat` and `geoip.dat` come from, and more lists that rules name as
   `ext:FILE:TAG` (Iran's, for one, from Chocolate4U/Iran-v2ray-rules). They
@@ -3711,6 +3749,8 @@ internal/
   tundns/           the resolver a tunnel device's applications get
   sockmark/         the mark that keeps the engine's own sockets out of its device
   router/           rules, lists and decisions; the name in a first packet
+  torrents/         what of a server's users is BitTorrent, refused as it goes by
+  udpfrag/          keeps a server's UDP sockets from sending fragments
   discovery/        ladder
   engine/           actor, state machine, lifecycle, health, memory of chains
   control/          JSON-RPC API: server, client, in-process calls

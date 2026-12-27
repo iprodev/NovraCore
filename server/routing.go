@@ -44,6 +44,19 @@ type Routing struct {
 	Lists map[string]string `json:"lists,omitempty"`
 	// Outbounds are the proxies rules may send destinations to.
 	Outbounds []Outbound `json:"outbounds,omitempty"`
+	// Torrents is "allow" for BitTorrent to go where the rules say, as all
+	// else does. It goes nowhere if that is "block" or not given, whatever the
+	// rules say, but where one of them is for it (protocol "bittorrent") and
+	// sends it somewhere: a machine's provider that is told of a user's
+	// torrents turns off the server.
+	Torrents string `json:"torrents,omitempty"`
+}
+
+// plain reports whether r has nothing that says where a destination goes: all
+// are reached directly.
+func (r *Routing) plain() bool {
+	return r == nil || len(r.Rules) == 0 && len(r.Outbounds) == 0 && len(r.Lists) == 0 &&
+		(r.Default == "" || r.Default == OutboundDirect) && r.DomainStrategy == ""
 }
 
 // RoutingRule is a rule of a routing: what it fits (domain, domain_suffix,
@@ -98,6 +111,9 @@ func (r *Routing) Validate() error {
 }
 
 func (r *Routing) check() error {
+	if r.Torrents != "" && r.Torrents != TorrentsBlock && r.Torrents != TorrentsAllow {
+		return fmt.Errorf("routing: torrents: want %s or %s", TorrentsBlock, TorrentsAllow)
+	}
 	if len(r.Outbounds) > maxOutbounds {
 		return fmt.Errorf("routing: outbounds: at most %d", maxOutbounds)
 	}
@@ -186,8 +202,9 @@ type routes struct {
 }
 
 // newRoutes makes the relay's router of r, reading the lists it names
-// from beside the file (dir).
-func newRoutes(r *Routing, dir string) (*routes, error) {
+// from beside the file (dir). keep, if not nil, is told of each UDP socket opened
+// towards a proxy (udpfrag.Sockets).
+func newRoutes(r *Routing, dir string, keep func(*net.UDPConn) error) (*routes, error) {
 	c, err := r.config()
 	if err != nil {
 		return nil, err
@@ -204,7 +221,7 @@ func newRoutes(r *Routing, dir string) (*routes, error) {
 		out.fallback = d
 	}
 	for _, o := range r.Outbounds {
-		out.outbounds[o.Tag] = newPool(o)
+		out.outbounds[o.Tag] = newPool(o, keep)
 	}
 	return out, nil
 }
@@ -240,13 +257,14 @@ func (r *routes) Decide(ctx context.Context, network string, dst transport.Addre
 // pool is an outbound: its servers, taken in turn.
 type pool struct {
 	o      Outbound
+	keep   func(*net.UDPConn) error
 	next   atomic.Uint64
 	mu     sync.Mutex
 	failed map[string]time.Time
 }
 
-func newPool(o Outbound) *pool {
-	return &pool{o: o, failed: map[string]time.Time{}}
+func newPool(o Outbound, keep func(*net.UDPConn) error) *pool {
+	return &pool{o: o, keep: keep, failed: map[string]time.Time{}}
 }
 
 // order is the pool's servers to try: in turn, those that failed lately
@@ -311,7 +329,7 @@ func (p *pool) DialPacket(ctx context.Context, dst transport.Address) (net.Conn,
 	}
 	var last error
 	for _, server := range p.order() {
-		conn, err := (&socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password}).DialPacket(ctx, dst)
+		conn, err := (&socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password, Keep: p.keep}).DialPacket(ctx, dst)
 		p.result(server, err)
 		if err == nil {
 			return conn, nil
@@ -389,7 +407,8 @@ type RouteTest struct {
 type RouteResult struct {
 	// Outbound is "direct", "block", or the tag of a proxy.
 	Outbound string `json:"outbound"`
-	// Why names what decided: "rule 2", "default".
+	// Why names what decided: "rule 2", "default"; "torrents" where it is a
+	// public tracker's name and torrents are blocked.
 	Why string `json:"why"`
 	// Rule is the number of the rule that decided, from 1; 0 for none.
 	Rule int `json:"rule,omitempty"`
@@ -428,13 +447,16 @@ func (s *Server) TestRoute(ctx context.Context, req RouteTest) (RouteResult, err
 		own := s.Routing()
 		routing = &own
 	}
-	if routing == nil || (len(routing.Rules) == 0 && routing.Default == "") {
-		return RouteResult{Outbound: OutboundDirect, Why: "no routing"}, nil
-	}
 	if err := routing.Validate(); err != nil {
 		return RouteResult{}, badRequest("%v", err)
 	}
-	rt, err := newRoutes(routing, s.dir)
+	if routing.BlocksTorrents() && s.isTracker(dst.Host()) {
+		return RouteResult{Outbound: OutboundBlock, Why: "torrents"}, nil
+	}
+	if len(routing.Rules) == 0 && routing.Default == "" {
+		return RouteResult{Outbound: OutboundDirect, Why: "no routing"}, nil
+	}
+	rt, err := newRoutes(routing, s.dir, nil)
 	if err != nil {
 		return RouteResult{}, badRequest("%v", err)
 	}

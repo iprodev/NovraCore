@@ -65,17 +65,25 @@ func broken(err error) bool {
 // When a side fails rather than finishes (a read or a write comes back
 // with an error), both are ended as failed (abort), so that neither takes
 // what it got for all there was.
-func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet, 0) }
+func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet, 0, nil) }
 
 // JoinIdle is Join that also ends the connection when nothing has gone
 // either way for idle: an application's connection left open and unused,
 // which a server with many users would otherwise keep, a socket on each
 // side, for as long as the application cares to. 0 is Join.
 func JoinIdle(ctx context.Context, a, b net.Conn, idle time.Duration) error {
-	return join(ctx, a, b, Quiet, idle)
+	return join(ctx, a, b, Quiet, idle, nil)
 }
 
-func join(ctx context.Context, a, b net.Conn, quiet, idle time.Duration) error {
+// JoinLooking is JoinIdle that shows look what a sends first, a piece at a time
+// and each before it goes to b, for as long as look says that it wants more. An
+// error of look's ends both as failed, and the piece it was shown does not go to
+// b. Nil has nothing shown.
+func JoinLooking(ctx context.Context, a, b net.Conn, idle time.Duration, look func(p []byte) (more bool, err error)) error {
+	return join(ctx, a, b, Quiet, idle, look)
+}
+
+func join(ctx context.Context, a, b net.Conn, quiet, idle time.Duration, look func(p []byte) (more bool, err error)) error {
 	var (
 		wg   sync.WaitGroup
 		once sync.Once
@@ -108,6 +116,9 @@ func join(ctx context.Context, a, b net.Conn, quiet, idle time.Duration) error {
 		moved.Store(time.Now().UnixNano())
 		toA, toB = &noted{w: toA, at: &moved}, &noted{w: b, at: &moved}
 		defer idleWatch.add(&idleEntry{moved: &moved, idle: idle, a: a, b: b})()
+	}
+	if look != nil {
+		toB = &shown{w: toB, look: look}
 	}
 	answered := make(chan struct{})
 
@@ -278,6 +289,25 @@ type noted struct {
 func (n *noted) Write(p []byte) (int, error) {
 	n.at.Store(time.Now().UnixNano())
 	return n.w.Write(p)
+}
+
+// shown is a writer that shows look what is written first.
+type shown struct {
+	w    io.Writer
+	look func(p []byte) (more bool, err error)
+}
+
+func (s *shown) Write(p []byte) (int, error) {
+	if s.look != nil {
+		more, err := s.look(p)
+		if err != nil {
+			return 0, err
+		}
+		if !more {
+			s.look = nil
+		}
+	}
+	return s.w.Write(p)
 }
 
 // silence returns when done is closed, or when nothing has been heard for

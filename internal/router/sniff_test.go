@@ -201,6 +201,7 @@ func TestProtocol(t *testing.T) {
 		"tls":        {hello, "tls"},
 		"http":       {[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), "http"},
 		"bittorrent": {append(append([]byte{}, btHandshake...), make([]byte, 48)...), "bittorrent"},
+		"tracker":    {[]byte("GET /announce?info_hash=%ca%67&port=6881 HTTP/1.1\r\nHost: tracker.test\r\n\r\n"), "bittorrent"},
 		"ssh":        {[]byte("SSH-2.0-OpenSSH_9.6\r\n"), ""},
 		"nothing":    {nil, ""},
 	} {
@@ -227,18 +228,59 @@ func TestProtocol(t *testing.T) {
 		d    []byte
 		want string
 	}{
-		"quic v1":        {quic, "quic"},
-		"quic v2":        {quic2, "quic"},
-		"quic too short": {short, ""},
-		"quic handshake": {handshake, ""},
-		"dht query":      {[]byte("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe"), "bittorrent"},
-		"utp syn":        {syn, "bittorrent"},
-		"tracker":        {tracker, "bittorrent"},
-		"dns":            {dns, ""},
-		"nothing":        {nil, ""},
+		"quic v1":         {quic, "quic"},
+		"quic v2":         {quic2, "quic"},
+		"quic too short":  {short, ""},
+		"quic handshake":  {handshake, ""},
+		"dht query":       {[]byte("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe"), "bittorrent"},
+		"dht answer":      {[]byte("d2:ip6:\xcb\x00\x71\x05\x1a\xe11:rd2:id20:abcdefghij0123456789e1:t2:aa1:y1:re"), "bittorrent"},
+		"dht error":       {[]byte("d1:eli201e7:Genericre1:t2:aa1:y1:ee"), "bittorrent"},
+		"a dictionary":    {[]byte("d1:ad2:id20:abcdefghij0123456789ee"), ""},
+		"utp syn":         {syn, "bittorrent"},
+		"utp syn, longer": {append(append([]byte{0x41, 2}, make([]byte, 18)...), 0, 8, 0, 0, 0, 0, 0, 0, 0, 0), "bittorrent"},
+		"utp data":        {append([]byte{0x01}, make([]byte, 60)...), ""},
+		"like a utp syn":  {append([]byte{0x41}, make([]byte, 60)...), ""},
+		"tracker":         {tracker, "bittorrent"},
+		"dns":             {dns, ""},
+		"nothing":         {nil, ""},
 	} {
 		if got := DatagramProtocol(c.d); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// Whether a stream is BitTorrent's is told from its first bytes, as many as there
+// are, and asks for more only where they could still be.
+func TestTorrent(t *testing.T) {
+	hello := clientHello(t, "example.com")
+	peer := append(append([]byte{}, btHandshake...), make([]byte, 48)...)
+	long := []byte("GET /" + strings.Repeat("a", SniffLimit))
+	for name, c := range map[string]struct {
+		first    []byte
+		is, more bool
+	}{
+		"nothing":                 {nil, false, true},
+		"a peer":                  {peer, true, false},
+		"a peer, no more than so": {btHandshake, true, false},
+		"part of one":             {peer[:5], false, true},
+		"almost one":              {append(append([]byte{}, peer[:10]...), "something else, longer"...), false, false},
+		"announce":                {[]byte("GET /announce?info_hash=%ca%67 HTTP/1.1\r\n"), true, false},
+		"announce, later":         {[]byte("GET /x/announce.php?passkey=1&info_hash=%ca%67&port=1 HTTP/1.0\r\n"), true, false},
+		"scrape":                  {[]byte("GET /scrape?info_hash=%ca%67 HTTP/1.1\r\n"), true, false},
+		"announce, cut":           {[]byte("GET /announce?info_ha"), false, true},
+		"a page":                  {[]byte("GET /a?q=info_hash%3D1 HTTP/1.1\r\nHost: example.com\r\n\r\n"), false, false},
+		"a page about it":         {[]byte("GET /info_hash=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"), false, false},
+		"HTTP/0.9":                {[]byte("GET /\r\n"), false, false},
+		"no end to it":            {long, false, false},
+		"a form":                  {[]byte("POST /announce?info_hash=1 HTTP/1.1\r\n"), false, false},
+		"G":                       {[]byte("G"), false, true},
+		"tls":                     {hello, false, false},
+		"ssh":                     {[]byte("SSH-2.0-OpenSSH_9.6\r\n"), false, false},
+		"mail":                    {[]byte("EHLO example.com\r\n"), false, false},
+	} {
+		if is, more := Torrent(c.first); is != c.is || more != c.more {
+			t.Errorf("%s: %v, more %v; want %v, %v", name, is, more, c.is, c.more)
 		}
 	}
 }

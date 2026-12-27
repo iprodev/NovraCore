@@ -210,7 +210,8 @@ func hostName(s string) string {
 var btHandshake = append([]byte{19}, "BitTorrent protocol"...)
 
 // Protocol tells what the first bytes of a stream are: "tls", "http" or
-// "bittorrent"; "" for none of them.
+// "bittorrent" (a peer's handshake, or a request to a tracker); "" for none of
+// them.
 func Protocol(first []byte) string {
 	switch {
 	case len(first) >= 3 && first[0] == 22 && first[1] == 3:
@@ -220,10 +221,53 @@ func Protocol(first []byte) string {
 	}
 	for _, method := range methods {
 		if bytes.HasPrefix(first, method) {
+			if is, _ := asksTracker(first); is {
+				return "bittorrent"
+			}
 			return "http"
 		}
 	}
 	return ""
+}
+
+// Torrent reports whether the first bytes of a stream are BitTorrent's: a
+// peer's handshake, or a request to a tracker over HTTP. more reports that they
+// are not so far, and still could be once more of them are there. A handshake
+// that is encrypted (MSE) looks like nothing, and one over TLS is told by the
+// tracker's name at most (Name).
+func Torrent(first []byte) (is, more bool) {
+	if len(first) < len(btHandshake) {
+		if bytes.HasPrefix(btHandshake, first) {
+			return false, true
+		}
+	} else if bytes.HasPrefix(first, btHandshake) {
+		return true, false
+	}
+	return asksTracker(first)
+}
+
+// asksTracker reports whether an HTTP request is one to a BitTorrent tracker
+// (BEP 3, BEP 48): a GET whose query names a torrent by its info_hash. more
+// reports that its first line is not whole yet.
+func asksTracker(b []byte) (is, more bool) {
+	get := methods[0]
+	if len(b) < len(get) {
+		return false, bytes.HasPrefix(get, b)
+	}
+	if !bytes.HasPrefix(b, get) {
+		return false, false
+	}
+	target, _, whole := bytes.Cut(b[len(get):], []byte(" "))
+	if _, query, ok := bytes.Cut(target, []byte("?")); ok {
+		for len(query) > 0 {
+			var one []byte
+			one, query, _ = bytes.Cut(query, []byte("&"))
+			if bytes.HasPrefix(one, []byte("info_hash=")) {
+				return true, false
+			}
+		}
+	}
+	return false, !whole && !bytes.ContainsAny(target, "\r\n") && len(b) < SniffLimit
 }
 
 // utpTracker is how a request to a BitTorrent tracker over UDP begins: the
@@ -231,7 +275,7 @@ func Protocol(first []byte) string {
 var utpTracker = []byte{0, 0, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80}
 
 // DatagramProtocol tells what the first datagram of a flow is: "quic" or
-// "bittorrent"; "" for neither.
+// "bittorrent" (the DHT, a uTP connection, a tracker); "" for neither.
 func DatagramProtocol(d []byte) string {
 	// A QUIC client's first datagram holds an Initial packet, with a long
 	// header, and is padded to 1200 bytes at least (RFC 9000, 14.1); the
@@ -243,18 +287,43 @@ func DatagramProtocol(d []byte) string {
 			return "quic"
 		}
 	}
-	switch {
-	// BitTorrent's DHT sends bencoded dictionaries (BEP 5), whose keys
-	// are in order: "a" or "e" or "r" comes first.
-	case len(d) >= 12 && (bytes.HasPrefix(d, []byte("d1:a")) || bytes.HasPrefix(d, []byte("d1:r")) || bytes.HasPrefix(d, []byte("d1:e"))) && d[len(d)-1] == 'e':
-		return "bittorrent"
-	// uTP (BEP 29) begins a connection with ST_SYN of version 1.
-	case len(d) >= 20 && d[0] == 0x41 && d[1] <= 2:
-		return "bittorrent"
-	case len(d) >= 16 && bytes.HasPrefix(d, utpTracker) && binary.BigEndian.Uint32(d[8:12]) == 0:
+	if isDHT(d) || opensUTP(d) || len(d) >= 16 && bytes.HasPrefix(d, utpTracker) && binary.BigEndian.Uint32(d[8:12]) == 0 {
 		return "bittorrent"
 	}
 	return ""
+}
+
+// isDHT reports whether d is a message of BitTorrent's DHT (BEP 5): a bencoded
+// dictionary, whose keys are in order, so that "a" (a query's arguments), "r" (an
+// answer), "e" (an error) or "ip" (BEP 42) comes first; and "y", which says which
+// of them it is, is always there.
+func isDHT(d []byte) bool {
+	if len(d) < 12 || d[len(d)-1] != 'e' || !bytes.Contains(d, []byte("1:y1:")) {
+		return false
+	}
+	for _, begins := range []string{"d1:ad", "d1:rd", "d1:el", "d2:ip"} {
+		if bytes.HasPrefix(d, []byte(begins)) {
+			return true
+		}
+	}
+	return false
+}
+
+// opensUTP reports whether d opens a uTP connection (BEP 29), which BitTorrent
+// alone speaks: ST_SYN of version 1, which has heard nothing of the other end yet
+// (no time between them, nothing acknowledged) and carries nothing: a header of 20
+// bytes, and one extension after it at the most.
+func opensUTP(d []byte) bool {
+	if len(d) < 20 || d[0] != 0x41 || binary.BigEndian.Uint32(d[8:]) != 0 || binary.BigEndian.Uint16(d[18:]) != 0 {
+		return false
+	}
+	switch d[1] {
+	case 0:
+		return len(d) == 20
+	case 1, 2:
+		return len(d) >= 22 && d[20] == 0 && len(d) == 22+int(d[21])
+	}
+	return false
 }
 
 // ReadFirst reads what an application sends first, until the name it wants is
