@@ -296,9 +296,15 @@ func TestAServerThatHadNoRuleForTorrents(t *testing.T) {
 	}
 	t.Run("a file that cannot be written", func(t *testing.T) {
 		path := as(t, "", nil)
-		ts := runServerWith(t, path, nil, func(s *Server) { s.path = filepath.Join(s.dir, "gone", "config.json") })
-		if r := ts.Routing(); !reflect.DeepEqual(r.Rules, []RoutingRule{block}) {
-			t.Errorf("%+v", r)
+		for _, at := range []string{filepath.Join(filepath.Dir(path), "gone", "config.json"), path} {
+			ts := runServerWith(t, path, nil, func(s *Server) { s.path = at })
+			if r := ts.Routing(); !reflect.DeepEqual(r.Rules, []RoutingRule{block}) {
+				t.Errorf("%s: %+v", at, r)
+			}
+			ts.stop()
+		}
+		if f, err := ReadFile(path); err != nil || f.Routing == nil {
+			t.Errorf("once it can be: %v, %+v", err, f)
 		}
 	})
 	t.Run("a pipe", func(t *testing.T) {

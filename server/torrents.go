@@ -58,26 +58,28 @@ func (s *Server) ruleForTorrents() {
 	s.editing.Lock()
 	defer s.editing.Unlock()
 	next := *s.File() // but for its routing
-	if next.Exit.Mode == ModePipe || !s.book.firstRule() {
+	if next.Exit.Mode == ModePipe || s.book.hadTorrentsRule() {
 		return
 	}
-	defer s.book.save(next.statePath(s.dir)) // tried again soon, and said, if it fails
 	routing := Routing{}
 	if next.Routing != nil {
 		routing = *next.Routing
 	}
-	if routing.torrentsAllowed || !routing.blockTorrents() {
-		return
+	if !routing.torrentsAllowed && routing.blockTorrents() {
+		next.Routing = &routing
+		unwritten := next.WriteFile(s.path)
+		if err := s.apply(&next); err != nil {
+			s.log.Warn("the routing could not be given the rule that blocks BitTorrent", "err", err)
+			return
+		}
+		if unwritten != nil { // it is given again when the server is started again
+			s.log.Warn("the rule that blocks BitTorrent could not be written to the file", "err", unwritten)
+			return
+		}
+		s.log.Info("the routing blocks BitTorrent by a rule now, which can be changed as any other")
 	}
-	next.Routing = &routing
-	if err := next.WriteFile(s.path); err != nil {
-		s.log.Warn("the rule that blocks BitTorrent could not be written to the file, and holds until the server is started again", "err", err)
-	}
-	if err := s.apply(&next); err != nil {
-		s.log.Warn("BitTorrent is not blocked", "err", err)
-		return
-	}
-	s.log.Info("the routing blocks BitTorrent by a rule now, which can be changed as any other")
+	s.book.keepTorrentsRule()
+	s.book.save(next.statePath(s.dir)) // if it fails it is tried again soon, and said
 }
 
 // whoFor names the user and the device a stream is of, for what is kept of each

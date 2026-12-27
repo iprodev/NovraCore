@@ -553,17 +553,18 @@ type state struct {
 	TorrentsRule bool `json:"torrents_rule,omitempty"`
 }
 
-// firstRule reports whether the server had no rule for BitTorrent before, and keeps
-// that it has from now on.
-func (b *book) firstRule() bool {
+// hadTorrentsRule is state.TorrentsRule, and keepTorrentsRule sets it.
+func (b *book) hadTorrentsRule() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.torrentsRule {
-		return false
-	}
+	return b.torrentsRule
+}
+
+func (b *book) keepTorrentsRule() {
+	b.mu.Lock()
 	b.torrentsRule = true
+	b.mu.Unlock()
 	b.changed.Store(true)
-	return true
 }
 
 // lastOnline is when one of the user's devices was last connected: now,
