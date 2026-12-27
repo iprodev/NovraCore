@@ -260,14 +260,19 @@ func (l *List) HasName(name string) bool {
 // HasAddr reports whether the list holds addr.
 func (l *List) HasAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
+	return l.hasRun(span{addr, addr})
+}
+
+// hasRun reports whether the list holds every address of a run.
+func (l *List) hasRun(run span) bool {
 	spans := l.v6
-	if addr.Is4() {
+	if run.first.Is4() {
 		spans = l.v4
 	}
-	// The first span that ends at addr or after it is the only one
+	// The first span that ends where the run does or after it is the only one
 	// that can hold it.
-	i := sort.Search(len(spans), func(i int) bool { return !spans[i].last.Less(addr) })
-	return i < len(spans) && !addr.Less(spans[i].first)
+	i := sort.Search(len(spans), func(i int) bool { return !spans[i].last.Less(run.last) })
+	return i < len(spans) && !run.first.Less(spans[i].first)
 }
 
 // Size returns how many names and how many runs of addresses the list

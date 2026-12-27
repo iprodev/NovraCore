@@ -5,7 +5,9 @@ package dnswire
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base32"
 	"errors"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -35,12 +37,15 @@ func TestParseZone(t *testing.T) {
 
 func TestNameCapacity(t *testing.T) {
 	z := mustZone(t, "t.example.com")
-	// 147 bytes -> 236 base32 chars in 4 labels; plus the zone, 253.
-	if got := fullShape.capacity(z); got != 147 {
-		t.Fatalf("capacity = %d, want 147", got)
+	// 146 bytes -> 234 characters, and the mark, in 4 labels; plus the zone, 252.
+	if got := fullShape.capacity(z); got != 146 {
+		t.Fatalf("capacity = %d, want 146", got)
 	}
-	if got := upstreamMTU(Native, fullShape, []Zone{z}); got != 138 {
-		t.Errorf("native upstream MTU = %d, want 138", got)
+	if got := fullShape.nameLen(146, z); got != 252 {
+		t.Errorf("the longest name has %d characters, not 252", got)
+	}
+	if got := upstreamMTU(Native, fullShape, []Zone{z}); got != 137 {
+		t.Errorf("native upstream MTU = %d, want 137", got)
 	}
 }
 
@@ -99,7 +104,7 @@ func TestStealthShape(t *testing.T) {
 
 	// The names the scanner probes resolvers with are the longest of each
 	// shape.
-	for stealth, want := range map[bool]int{false: maxNameLen, true: longest} {
+	for stealth, want := range map[bool]int{false: 252, true: longest} {
 		name, err := LongestQueryName(z, stealth)
 		if err != nil || len(name) != want+1 || !strings.HasSuffix(name, ".t.example.com.") {
 			t.Errorf("LongestQueryName(stealth=%v) = %q (%d characters), %v; want %d", stealth, name, len(name)-1, err, want)
@@ -223,7 +228,7 @@ func TestAAAARecords(t *testing.T) {
 
 func TestNameRoundTrip(t *testing.T) {
 	z := mustZone(t, "t.example.com")
-	for _, n := range []int{0, 1, 39, 40, 147} {
+	for _, n := range []int{0, 1, 39, 40, 146} {
 		payload := bytes.Repeat([]byte{0xa5}, n)
 		name, err := fullShape.encode(payload, z)
 		if err != nil {
@@ -242,8 +247,111 @@ func TestNameRoundTrip(t *testing.T) {
 			t.Errorf("round trip of %d bytes: %x, %v", n, got, err)
 		}
 	}
-	if _, err := fullShape.encode(make([]byte, 148), z); err == nil {
+	if _, err := fullShape.encode(make([]byte, 147), z); err == nil {
 		t.Error("encode accepted a payload longer than the name allows")
+	}
+}
+
+// likeBase32 reports whether a filter that goes by the letters of names takes this one for
+// base32: one of its labels has 16 characters or more, and all that do are a-z and 2-7 alone.
+func likeBase32(name string) bool {
+	long := false
+	for label := range strings.SplitSeq(strings.TrimSuffix(strings.ToLower(name), "."), ".") {
+		if len(label) < 16 {
+			continue
+		}
+		if strings.Trim(label, "abcdefghijklmnopqrstuvwxyz234567") != "" {
+			return false
+		}
+		long = true
+	}
+	return long
+}
+
+// Short names and long, in either shape, of what a client sends and of data that would look
+// the most like base32: each has a digit that base32 does not have, and the server reads what
+// was written, whatever a resolver does to the case of the letters.
+func TestNamesAreNotBase32(t *testing.T) {
+	z := mustZone(t, "t.example.com")
+	taken, started := 0, map[byte]int{}
+	for i := range 10000 {
+		s := []shape{fullShape, stealthShape}[i%2]
+		payload := make([]byte, i%(s.capacity(z)+1))
+		switch i % 3 {
+		case 0:
+			rand.Read(payload)
+		case 1: // letters alone: "z" again and again
+			for j := range payload {
+				payload[j] = 0xff
+			}
+		case 2: // what a client sends, a query with nothing in it for the most part
+			payload = Native.AppendUpstream(nil, NewClientID(), i%4 == 0, nil)
+		}
+		full, err := s.encode(payload, z)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := full.String()
+		prefix, _ := splitName(name, z)
+		if !strings.ContainsAny(prefix, "0189") {
+			t.Fatalf("%s has none of 0, 1, 8 and 9", name)
+		}
+		started[prefix[0]]++
+		if likeBase32(prefix) {
+			if i%2 == 0 {
+				t.Fatalf("%s is taken for base32", name)
+			}
+			// In the stealth shape the first label, which has the mark, may be too short to be
+			// looked at, and then it is for the data to have one of the digits.
+			if i%3 != 1 {
+				taken++
+			}
+		}
+		if len(name)-1 > s.nameLen(len(payload), z) || len(name)-1 > maxNameLen {
+			t.Fatalf("%s: %d characters for %d bytes", name, len(name)-1, len(payload))
+		}
+		mixed := []byte(name)
+		for j, c := range mixed {
+			if c >= 'a' && c <= 'z' && mrand.IntN(2) == 0 {
+				mixed[j] = c - 'a' + 'A'
+			}
+		}
+		prefix, ok := splitName(string(mixed), z)
+		if got, err := decodePrefix(prefix); !ok || err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("%s is read as %x, not %x: %v", mixed, got, payload, err)
+		}
+	}
+	if taken > 100 {
+		t.Errorf("%d of some 3300 in the stealth shape are taken for base32", taken)
+	}
+	t.Logf("%d of some 3300 in the stealth shape are taken for base32", taken)
+	for _, m := range []byte(marks) {
+		if n := started[m]; n < 2200 || n > 2800 {
+			t.Errorf("%d of 10000 begin with %c", n, m)
+		}
+	}
+}
+
+// What a name does not say is not read out of it: the names of versions before, in base32, and
+// others that have not the mark or the letters.
+func TestNamesThatAreNotOurs(t *testing.T) {
+	old := base32.StdEncoding.WithPadding(base32.NoPadding)
+	for range 200 {
+		payload := Native.AppendUpstream(nil, NewClientID(), false, [][]byte{[]byte("hello")})
+		if got, err := decodePrefix(strings.ToLower(old.EncodeToString(payload))); err == nil {
+			t.Fatalf("a name in base32 is read as %x", got)
+		}
+	}
+	for _, prefix := range []string{"", ".", "a", "7abc", "8abi", "0u", "1-a", "9ab!"} {
+		if got, err := decodePrefix(prefix); err == nil {
+			t.Errorf("%q is read as %x", prefix, got)
+		}
+	}
+	for _, n := range []int{1, 8, 12, 63} {
+		l := RandomLabel(n)
+		if len(l) != n || !strings.Contains(marks, l[:1]) || strings.Trim(l, nameAlphabet) != "" || l != strings.ToLower(l) {
+			t.Errorf("a label of %d characters: %q", n, l)
+		}
 	}
 }
 

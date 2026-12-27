@@ -40,8 +40,8 @@ type book struct {
 	onUsedUp func(name string)
 	// clients are the addresses they come from.
 	clients clientPlaces
-	// torrentsRule is state.TorrentsRule.
-	torrentsRule bool
+	// given are the rules of state.rulesGiven.
+	given rulesGiven
 }
 
 // account is one user's, or the keyless clients', part of the book.
@@ -548,21 +548,27 @@ type state struct {
 	Users map[string]counts `json:"users"`
 	// Last is when each user was last connected.
 	Last map[string]time.Time `json:"last,omitempty"`
-	// TorrentsRule is whether the routing was given the rule that blocks BitTorrent,
-	// or had one, once (Server.ruleForTorrents).
-	TorrentsRule bool `json:"torrents_rule,omitempty"`
+	rulesGiven
 }
 
-// hadTorrentsRule is state.TorrentsRule, and keepTorrentsRule sets it.
-func (b *book) hadTorrentsRule() bool {
+// rulesGiven says which of the rules that a routing begins with this one was given, or had,
+// once (Server.giveRules): the one that blocks BitTorrent, and the one that blocks what is
+// not on the internet.
+type rulesGiven struct {
+	Torrents bool `json:"torrents_rule,omitempty"`
+	Local    bool `json:"local_rule,omitempty"`
+}
+
+// givenRules is state.rulesGiven, and keepRules sets it.
+func (b *book) givenRules() rulesGiven {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.torrentsRule
+	return b.given
 }
 
-func (b *book) keepTorrentsRule() {
+func (b *book) keepRules(given rulesGiven) {
 	b.mu.Lock()
-	b.torrentsRule = true
+	b.given = given
 	b.mu.Unlock()
 	b.changed.Store(true)
 }
@@ -600,7 +606,7 @@ func (b *book) load(path string) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.torrentsRule = st.TorrentsRule
+	b.given = st.rulesGiven
 	for name, c := range st.Users {
 		if a := b.byName[name]; a != nil {
 			a.up.Store(c.Up)
@@ -624,7 +630,7 @@ func (b *book) save(path string) error {
 		return nil
 	}
 	b.mu.Lock()
-	st := state{Saved: b.now().UTC(), Users: make(map[string]counts, len(b.byName)), Last: map[string]time.Time{}, TorrentsRule: b.torrentsRule}
+	st := state{Saved: b.now().UTC(), Users: make(map[string]counts, len(b.byName)), Last: map[string]time.Time{}, rulesGiven: b.given}
 	for name, a := range b.byName {
 		if up, down := a.up.Load(), a.down.Load(); up != 0 || down != 0 {
 			st.Users[name] = counts{up, down}

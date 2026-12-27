@@ -5,10 +5,12 @@ package dnswire
 import (
 	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -169,7 +171,10 @@ func rawQueryID(t *testing.T, id uint16, name string, typ dnsmessage.Type, edns 
 
 func TestServerAnswersLikeAnAuthoritativeServer(t *testing.T) {
 	_, addr := startServer(t, Native)
-	tunnel, _ := fullShape.encode(Native.AppendUpstream(nil, NewClientID(), false, nil), mustZone(t, "t.example.com"))
+	poll := Native.AppendUpstream(nil, NewClientID(), false, nil)
+	tunnel, _ := fullShape.encode(poll, mustZone(t, "t.example.com"))
+	// The same as versions before v0.97.0 wrote it.
+	base32Name := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(poll)) + ".t.example.com."
 
 	tests := []struct {
 		name    string
@@ -181,7 +186,9 @@ func TestServerAnswersLikeAnAuthoritativeServer(t *testing.T) {
 		{"outside the zone", rawQuery(t, "example.org.", dnsmessage.TypeA, 1232), dnsmessage.RCodeRefused, false, 0},
 		{"zone apex", rawQuery(t, "t.example.com.", dnsmessage.TypeSOA, 1232), dnsmessage.RCodeSuccess, true, 0},
 		{"other type inside", rawQuery(t, "x.t.example.com.", dnsmessage.TypeA, 1232), dnsmessage.RCodeSuccess, true, 0},
-		{"not base32", rawQuery(t, "not-base32!.t.example.com.", dnsmessage.TypeTXT, 1232), dnsmessage.RCodeNameError, true, 0},
+		{"not a tunnel's name", rawQuery(t, "0ot-0ne.t.example.com.", dnsmessage.TypeTXT, 1232), dnsmessage.RCodeNameError, true, 0},
+		{"a tunnel's name of before", rawQuery(t, base32Name, dnsmessage.TypeTXT, 1232), dnsmessage.RCodeNameError, true, 0},
+		{"a tunnel's name of before, for AAAA", rawQuery(t, base32Name, dnsmessage.TypeAAAA, 1232), dnsmessage.RCodeSuccess, true, 0},
 		{"not tunnel data", rawQuery(t, "aaaa.t.example.com.", dnsmessage.TypeTXT, 1232), dnsmessage.RCodeNameError, true, 0},
 		{"no EDNS", rawQuery(t, tunnel.String(), dnsmessage.TypeTXT, 0), dnsmessage.RCodeFormatError, true, 0},
 		{"tunnel poll", rawQuery(t, tunnel.String(), dnsmessage.TypeTXT, 1232), dnsmessage.RCodeSuccess, true, 1},

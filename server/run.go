@@ -377,7 +377,7 @@ func (s *Server) change(edit func(f *File) error) (*File, error) {
 // apiRetryEvery. The ways in change as the file does.
 func (s *Server) Run(ctx context.Context) error {
 	hostdns.Install()
-	s.ruleForTorrents()
+	s.giveRules()
 	f := s.File()
 	s.since = s.now()
 	go s.readTrackers()

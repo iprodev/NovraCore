@@ -3,7 +3,7 @@
 // Package dnswire carries a stream of datagrams inside DNS queries and
 // responses, in both directions, under a tunnel zone such as t.example.com.
 //
-// Upstream data rides in the query name, base32-encoded; downstream data
+// Upstream data rides in the query name, five bits a character; downstream data
 // rides in a TXT answer. Because a server can only speak when spoken to, the
 // client keeps queries in flight by polling.
 //

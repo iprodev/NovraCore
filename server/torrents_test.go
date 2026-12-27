@@ -17,8 +17,8 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// aboutTorrents is a rule for BitTorrent.
-func aboutTorrents(outbound string) RoutingRule {
+// forTorrents is a rule for BitTorrent.
+func forTorrents(outbound string) RoutingRule {
 	return RoutingRule{Protocol: []string{"bittorrent"}, Outbound: outbound}
 }
 
@@ -28,16 +28,16 @@ func aboutTorrents(outbound string) RoutingRule {
 func TestTheRuleForTorrents(t *testing.T) {
 	ads := RoutingRule{Domain: []string{"geosite:category-ads-all"}, Outbound: OutboundBlock}
 	quic := RoutingRule{Protocol: []string{"quic"}, Outbound: OutboundBlock}
-	some := aboutTorrents(OutboundBlock)
+	some := forTorrents(OutboundBlock)
 	some.Port = []string{"6881-6889"}
-	block := aboutTorrents(OutboundBlock)
+	block := forTorrents(OutboundBlock)
 	for name, c := range map[string]struct{ rules, want []RoutingRule }{
 		"no rule":                {nil, []RoutingRule{block}},
 		"others":                 {[]RoutingRule{ads, quic}, []RoutingRule{block, ads, quic}},
 		"one, after another":     {[]RoutingRule{ads, block}, []RoutingRule{ads, block}},
 		"one for some ports":     {[]RoutingRule{some}, []RoutingRule{some}},
-		"one that sends it on":   {[]RoutingRule{aboutTorrents(OutboundDirect)}, []RoutingRule{aboutTorrents(OutboundDirect)}},
-		"one through some proxy": {[]RoutingRule{aboutTorrents("pool")}, []RoutingRule{aboutTorrents("pool")}},
+		"one that sends it on":   {[]RoutingRule{forTorrents(OutboundDirect)}, []RoutingRule{forTorrents(OutboundDirect)}},
+		"one through some proxy": {[]RoutingRule{forTorrents("pool")}, []RoutingRule{forTorrents("pool")}},
 	} {
 		r := Routing{Rules: c.rules}
 		if r.blockTorrents(); !reflect.DeepEqual(r.Rules, c.want) {
@@ -72,8 +72,8 @@ func TestTheRuleForTorrents(t *testing.T) {
 		"blocked":                   {[]RoutingRule{block}, true, false},
 		"blocked, and QUIC":         {[]RoutingRule{block, quic}, true, true},
 		"blocked by a rule of both": {[]RoutingRule{{Protocol: []string{"bittorrent", "quic"}, Outbound: OutboundBlock}}, true, true},
-		"sent through a proxy":      {[]RoutingRule{aboutTorrents("pool")}, false, true},
-		"some of it blocked":        {[]RoutingRule{some, aboutTorrents("pool")}, true, true},
+		"sent through a proxy":      {[]RoutingRule{forTorrents("pool")}, false, true},
+		"some of it blocked":        {[]RoutingRule{some, forTorrents("pool")}, true, true},
 	} {
 		r := &Routing{Rules: c.rules, Outbounds: pool}
 		rt, err := newRoutes(r, t.TempDir(), nil)
@@ -200,10 +200,10 @@ func TestTorrentsAreBlockedByARule(t *testing.T) {
 			t.Errorf("the API says %+v, want %+v", got, rules)
 		}
 	}
-	block := aboutTorrents(OutboundBlock)
+	block := forTorrents(OutboundBlock)
 
 	check("with nothing said", false)
-	if r := say(); !reflect.DeepEqual(r, *NewRouting()) || !reflect.DeepEqual(r.Rules, []RoutingRule{block}) {
+	if r := say(); !reflect.DeepEqual(r, *NewRouting(Exit{AllowPrivate: true})) || !reflect.DeepEqual(r.Rules, []RoutingRule{block}) {
 		t.Errorf("the API says %+v", r)
 	}
 	if f, err := ReadFile(ts.path); err != nil || f.Routing == nil || !reflect.DeepEqual(f.Routing.Rules, []RoutingRule{block}) {
@@ -219,7 +219,7 @@ func TestTorrentsAreBlockedByARule(t *testing.T) {
 	check("the rule for other addresses alone", true)
 	put(RoutingRule{Protocol: []string{"tls"}, Outbound: OutboundBlock}, block)
 	check("with a rule for another protocol", false)
-	put(aboutTorrents(OutboundDirect))
+	put(forTorrents(OutboundDirect))
 	check("a rule that lets it through", true)
 
 	// Taken away, it stays so when the server is started again.
@@ -235,7 +235,7 @@ func TestTorrentsAreBlockedByARule(t *testing.T) {
 // and all else in it stays; but for one whose operator had allowed torrents, and one that
 // passes on what it cannot read.
 func TestAServerThatHadNoRuleForTorrents(t *testing.T) {
-	block, ads := aboutTorrents(OutboundBlock), RoutingRule{Domain: []string{"full:ads.example.test"}, Outbound: OutboundBlock}
+	block, ads := forTorrents(OutboundBlock), RoutingRule{Domain: []string{"full:ads.example.test"}, Outbound: OutboundBlock}
 	pool := []Outbound{{Tag: "pool", Type: OutboundSOCKS5, Servers: []string{"127.0.0.1:1"}}}
 	toPool := RoutingRule{DomainSuffix: []string{"example.test"}, Outbound: "pool"}
 	// as is what an older server had in its file.
@@ -270,7 +270,7 @@ func TestAServerThatHadNoRuleForTorrents(t *testing.T) {
 	}{
 		"no routing":            {"", &Routing{Rules: []RoutingRule{block}}},
 		"rules of its own":      {`{"rules":[{"domain":["full:ads.example.test"],"outbound":"block"},{"domain_suffix":["example.test"],"outbound":"pool"}],"outbounds":[{"tag":"pool","type":"socks5","servers":["127.0.0.1:1"]}],"domain_strategy":"as_is"}`, &Routing{Rules: []RoutingRule{block, ads, toPool}, Outbounds: pool, DomainStrategy: "as_is"}},
-		"a rule for it already": {`{"rules":[{"protocol":["bittorrent"],"outbound":"direct"}]}`, &Routing{Rules: []RoutingRule{aboutTorrents(OutboundDirect)}}},
+		"a rule for it already": {`{"rules":[{"protocol":["bittorrent"],"outbound":"direct"}]}`, &Routing{Rules: []RoutingRule{forTorrents(OutboundDirect)}}},
 		"blocked, said apart":   {`{"torrents":"block"}`, &Routing{Rules: []RoutingRule{block}}},
 		"allowed":               {`{"torrents":"allow","rules":[{"domain":["full:ads.example.test"],"outbound":"block"}]}`, &Routing{Rules: []RoutingRule{ads}}},
 	} {
@@ -339,8 +339,8 @@ func TestTheNamesOfTrackers(t *testing.T) {
 		want RouteResult
 	}{
 		{"https://Retracker.local/announce", nil, RouteResult{Outbound: OutboundBlock, Why: "rule 1", Rule: 1}},
-		{"retracker.local", &Routing{Rules: []RoutingRule{{Domain: []string{"full:retracker.local"}, Outbound: OutboundDirect}, aboutTorrents(OutboundBlock)}}, RouteResult{Outbound: OutboundDirect, Why: "rule 1", Rule: 1}},
-		{"retracker.local", &Routing{Rules: []RoutingRule{aboutTorrents(OutboundDirect)}, Default: OutboundBlock}, RouteResult{Outbound: OutboundBlock, Why: "default"}},
+		{"retracker.local", &Routing{Rules: []RoutingRule{{Domain: []string{"full:retracker.local"}, Outbound: OutboundDirect}, forTorrents(OutboundBlock)}}, RouteResult{Outbound: OutboundDirect, Why: "rule 1", Rule: 1}},
+		{"retracker.local", &Routing{Rules: []RoutingRule{forTorrents(OutboundDirect)}, Default: OutboundBlock}, RouteResult{Outbound: OutboundBlock, Why: "default"}},
 		{"retracker.local", &Routing{}, RouteResult{Outbound: OutboundDirect, Why: "no routing"}},
 		{"www.example.com", nil, RouteResult{Outbound: OutboundDirect, Why: "default"}},
 	} {
