@@ -39,16 +39,15 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: hide what is asked
-        env:
-          SITES: ${{ inputs.sites }}
-          FILE: ${{ inputs.file }}
-        run: |
-          set -f
-          for name in $SITES $FILE; do echo "::add-mask::$name"; done
       - name: HTTP/3 through a real server
         env:
           NOVRA_LINK: ${{ secrets.ECH_LINK }}
-          NOVRA_SITES: ${{ inputs.sites }}
-          NOVRA_FILE: ${{ inputs.file }}
-        run: go test -count=1 -v -timeout 15m -run TestLiveNamesOverQUIC ./server
+          ASKED: ${{ inputs.sites }}
+          FILE: ${{ inputs.file }}
+        run: |
+          # Given in base64, and hidden before they are written anywhere.
+          set -f
+          NOVRA_SITES=$(echo "$ASKED" | base64 -d); NOVRA_FILE=$(echo "$FILE" | base64 -d)
+          for name in $NOVRA_SITES $NOVRA_FILE; do echo "::add-mask::$name"; done
+          export NOVRA_SITES NOVRA_FILE
+          go test -count=1 -v -timeout 15m -run TestLiveNamesOverQUIC ./server

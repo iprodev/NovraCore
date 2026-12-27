@@ -18,9 +18,9 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 
-	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
