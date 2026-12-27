@@ -13,7 +13,10 @@ import (
 func TestTheRouteTester(t *testing.T) {
 	ts := startServer(t, nil)
 	var res RouteResult
-	if _, err := ts.call("POST", "/api/routing/test", RouteTest{Destination: "chatgpt.com"}, &res); err != nil || res.Outbound != OutboundDirect || res.Why != "no routing" {
+	if _, err := ts.call("POST", "/api/routing/test", RouteTest{Destination: "chatgpt.com"}, &res); err != nil || res.Outbound != OutboundDirect || res.Why != "default" {
+		t.Fatalf("a new server's routing: %+v %v", res, err)
+	}
+	if _, err := ts.call("POST", "/api/routing/test", RouteTest{Destination: "chatgpt.com", Routing: &Routing{}}, &res); err != nil || res.Outbound != OutboundDirect || res.Why != "no routing" {
 		t.Fatalf("no routing: %+v %v", res, err)
 	}
 	socks := Outbound{Tag: "lightwarp", Type: OutboundSOCKS5, Servers: []string{"127.0.0.1:40000"}}

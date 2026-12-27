@@ -30,6 +30,7 @@ type byName struct {
 	blocks           func(name string) bool
 	known            bool
 	refused          error
+	through          Outbound // for what is no QUIC to an address
 
 	mu           sync.Mutex
 	asked        []string
@@ -53,7 +54,17 @@ func (r *byName) said() []string {
 
 func (r *byName) Decide(_ context.Context, network string, _ transport.Address, name, protocol string) (Outbound, error) {
 	r.say("%s %q %q", network, name, protocol)
-	return nil, nil
+	return r.through, nil
+}
+
+// proxyTo is a proxy that reaches one address, whatever it is asked for.
+type proxyTo struct{ addr string }
+
+func (p proxyTo) DialStream(context.Context, transport.Address) (net.Conn, error) {
+	return net.Dial("tcp", p.addr)
+}
+func (p proxyTo) DialPacket(context.Context, transport.Address) (net.Conn, error) {
+	return net.Dial("udp", p.addr)
 }
 
 func (r *byName) DecideQUIC(_ context.Context, _ transport.Address, name string) (Outbound, func() func(), error) {
@@ -243,12 +254,13 @@ func TestNamesOfQUICThatDoNotCome(t *testing.T) {
 		"half a name":             {&byName{names: true}, "", sent[0], true, `quic ""`},
 		"damaged":                 {&byName{names: true}, "", broken, false, `quic ""`},
 		"rules for protocols":     {&byName{protocols: true}, "", sent[0], false, `quic ""`},
-		"a destination by a name": {&byName{names: true, protocols: true}, "localhost", sent[0], false, `udp "" "quic"`},
+		"a destination by a name": {&byName{names: true, protocols: true}, "www.example.test", sent[0], false, `udp "" "quic"`},
 	} {
 		f := newFlows(t, tc.r)
 		dst := f.dst
-		if tc.by != "" {
+		if tc.by != "" { // which is not looked up here
 			dst, _ = transport.ParseAddress(net.JoinHostPort(tc.by, fmt.Sprint(f.dst.Port())))
+			tc.r.through = proxyTo{f.dst.String()}
 		}
 		c := f.open(t, dst)
 		began := time.Now()

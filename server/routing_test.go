@@ -262,7 +262,7 @@ func TestRouting(t *testing.T) {
 
 	// The API shows the routing, and changes it while the server runs.
 	var shown Routing
-	if _, err := ts.call("GET", "/api/routing", nil, &shown); err != nil || len(shown.Rules) != 4 || len(shown.Outbounds) != 2 {
+	if _, err := ts.call("GET", "/api/routing", nil, &shown); err != nil || len(shown.Rules) != 1+4 || len(shown.Outbounds) != 2 { // the rule for BitTorrent before them
 		t.Fatalf("the routing shown: %+v, %v", shown, err)
 	}
 	if code, err := ts.call("PUT", "/api/routing", Routing{Default: "nowhere"}, nil); code != http.StatusBadRequest {

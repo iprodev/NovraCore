@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package torrents keeps BitTorrent from going through a server.
+// Package torrents recognizes BitTorrent as it goes through a server, for the rules
+// of its routing that have it go nowhere.
 //
 // What an application sends first says what it speaks: a peer's handshake, a
 // request to a tracker, a message of the DHT, the opening of a uTP connection
 // (router.Torrent, router.DatagramProtocol). It is looked at as it goes by. A
 // destination is reached as without this, nothing waits, and a connection that is
-// something else is not touched; one that is BitTorrent's is broken off before
-// any of it reached the far side.
+// something else is not touched; one that is BitTorrent's, and that the rules refuse
+// as such, is broken off before any of it reached the far side.
 //
 // A torrent client that is broken off tries the same peer another way: over uTP,
 // over TCP, and with a handshake that is encrypted (MSE) and looks like nothing.
@@ -48,9 +49,13 @@ const (
 )
 
 // ErrRefused is why a connection of BitTorrent's was refused or broken off.
-var ErrRefused = errors.New("torrents are blocked on this server")
+var ErrRefused = errors.New("the routing blocks BitTorrent")
 
-// A Guard refuses BitTorrent.
+// Blocks reports whether BitTorrent goes nowhere: to dst, over network ("tcp" or
+// "udp"), where it asks for name there ("" where it gives none).
+type Blocks func(ctx context.Context, network string, dst transport.Address, name string) bool
+
+// A Guard recognizes BitTorrent, and refuses it where the rules of the day do (By).
 type Guard struct {
 	// Who names the user and the device a stream is of, "" for one that is not known.
 	who func(ctx context.Context) (user, device string)
@@ -75,44 +80,60 @@ func New(who func(ctx context.Context) (user, device string), tracker func(name 
 	}
 }
 
+// By returns the guard with the rules it goes by. What it knows of peers it has from
+// the guard, and it outlives a change of the rules.
+func (g *Guard) By(blocks Blocks) *Rules { return &Rules{g, blocks} }
+
+// Rules is a Guard with the rules it goes by (relay.Guard).
+type Rules struct {
+	*Guard
+	blocks Blocks
+}
+
 // Reach returns ErrRefused for a destination that is known to be BitTorrent's
 // before anything is sent to it: a public tracker's name, or an address the same
 // device spoke BitTorrent to a short while ago.
-func (g *Guard) Reach(ctx context.Context, network string, dst transport.Address) error {
+func (g *Rules) Reach(ctx context.Context, network string, dst transport.Address) error {
 	at, isPeer := peerOf(dst)
 	if !isPeer {
-		if g.tracker != nil && g.tracker(dst.Host()) {
+		if g.tracker != nil && g.tracker(dst.Host()) && g.blocks(ctx, network, dst, "") {
 			return g.refuse(ctx, "a tracker, by its name")
 		}
 		return nil
 	}
+	if !g.knows(ctx, at) || !g.blocks(ctx, network, dst, "") {
+		return nil
+	}
+	g.remember(ctx, dst)
+	return g.refuse(ctx, "a peer, once more")
+}
+
+// knows reports whether the device ctx is of spoke BitTorrent to an address.
+func (g *Guard) knows(ctx context.Context, at netip.AddrPort) bool {
 	_, key := g.of(ctx)
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	until, known := g.peers[key][at]
 	if known && !g.now().Before(until) {
 		g.drop(key, at)
 		known = false
 	}
-	if known {
-		g.peers[key][at] = g.now().Add(peersFor)
-	}
-	g.mu.Unlock()
-	if !known {
-		return nil
-	}
-	return g.refuse(ctx, "a peer, once more")
+	return known
 }
 
 // First returns what is shown the bytes an application sends first to dst, as they
 // go by, and returns ErrRefused for those of BitTorrent. more reports that it wants
 // to be shown the next as well. Over UDP it is shown a datagram at a time.
-func (g *Guard) First(ctx context.Context, network string, dst transport.Address) func(p []byte) (more bool, err error) {
+func (g *Rules) First(ctx context.Context, network string, dst transport.Address) func(p []byte) (more bool, err error) {
 	if network == "udp" {
 		seen := 0
 		return func(d []byte) (bool, error) {
 			seen++
 			switch router.DatagramProtocol(d) {
 			case "bittorrent":
+				if !g.blocks(ctx, network, dst, "") {
+					return false, nil
+				}
 				g.remember(ctx, dst)
 				return false, g.refuse(ctx, "a peer, a tracker or the DHT, over UDP")
 			case "quic":
@@ -129,16 +150,23 @@ func (g *Guard) First(ctx context.Context, network string, dst transport.Address
 			first = kept
 		}
 		is, more := router.Torrent(first)
-		switch {
-		case is && first[0] == 'G':
-			return false, g.refuse(ctx, "a tracker, over HTTP")
-		case is:
-			g.remember(ctx, dst)
-			return false, g.refuse(ctx, "a peer, over TCP")
+		if is {
+			what, name := "a peer, over TCP", ""
+			if first[0] == 'G' {
+				what = "a tracker, over HTTP"
+				name, _ = router.Name(first)
+			}
+			if !g.blocks(ctx, network, dst, name) {
+				return false, nil
+			}
+			if first[0] != 'G' {
+				g.remember(ctx, dst)
+			}
+			return false, g.refuse(ctx, what)
 		}
 		if g.tracker != nil && len(first) > 0 && first[0] == 22 {
 			name, cut := router.Name(first)
-			if name != "" && g.tracker(name) {
+			if name != "" && g.tracker(name) && g.blocks(ctx, network, dst, name) {
 				return false, g.refuse(ctx, "a tracker, over HTTPS")
 			}
 			more = cut

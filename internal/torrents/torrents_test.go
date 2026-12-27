@@ -62,8 +62,11 @@ const (
 
 var utpOpens = string(append([]byte{0x41}, make([]byte, 19)...))
 
+// everywhere are rules that block BitTorrent, wherever to.
+func everywhere(context.Context, string, transport.Address, string) bool { return true }
+
 // show gives a guard pieces, and returns how many it wanted and what it said.
-func show(g *Guard, ctx context.Context, network string, dst transport.Address, pieces ...[]byte) (int, error) {
+func show(g *Rules, ctx context.Context, network string, dst transport.Address, pieces ...[]byte) (int, error) {
 	look := g.First(ctx, network, dst)
 	for i, p := range pieces {
 		p = bytes.Clone(p)
@@ -105,11 +108,60 @@ func TestWhatIsRefused(t *testing.T) {
 		"a call":                 {"udp", [][]byte{{0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42}, {0x80, 0x6f}, {0x80, 0x6f}, {0x80, 0x6f}, []byte(utpOpens)}, false, 4},
 		"a TCP peer's, over UDP": {"udp", [][]byte{[]byte(peerHandshake)}, false, 1},
 	} {
-		g := New(who, tracker, nil)
+		g := New(who, tracker, nil).By(everywhere)
 		seen, err := show(g, as("u", "d"), c.network, dst, c.pieces...)
 		if errors.Is(err, ErrRefused) != c.refused || seen != c.seen {
 			t.Errorf("%s: %v after %d, want refused %v after %d", name, err, seen, c.refused, c.seen)
 		}
+	}
+}
+
+// The rules decide: they are asked of what is BitTorrent, and only of that, by where it goes
+// to; and what they let through is not looked at further, nor kept.
+func TestTheRulesDecide(t *testing.T) {
+	var asked []string
+	open := to(t, "203.0.113.9:6881")
+	tracker := func(name string) bool { return strings.HasPrefix(name, "tracker") }
+	g := New(who, tracker, nil).By(func(_ context.Context, network string, dst transport.Address, name string) bool {
+		asked = append(asked, strings.TrimSpace(network+" "+dst.String()+" "+name))
+		return dst != open && name != "tracker.open.test" && dst.Host() != "tracker.open.test"
+	})
+	ctx, blocked := as("u", "d"), to(t, "203.0.113.7:6881")
+	announce := []byte("GET /announce?info_hash=%ca%67 HTTP/1.1\r\nHost: tracker.open.test\r\n\r\n")
+	for _, c := range []struct {
+		what, network string
+		dst           transport.Address
+		said          []byte
+		refused       bool
+		asked         string
+	}{
+		{"a peer", "tcp", blocked, []byte(peerHandshake), true, "tcp 203.0.113.7:6881"},
+		{"a peer they let through", "tcp", open, []byte(peerHandshake), false, "tcp 203.0.113.9:6881"},
+		{"the same over UDP", "udp", open, []byte(utpOpens), false, "udp 203.0.113.9:6881"},
+		{"a tracker they let through, over HTTP", "tcp", blocked, announce, false, "tcp 203.0.113.7:6881 tracker.open.test"},
+		{"the same over HTTPS", "tcp", to(t, "203.0.113.8:443"), hello(t, "tracker.open.test"), false, "tcp 203.0.113.8:443 tracker.open.test"},
+		{"another", "tcp", to(t, "203.0.113.8:443"), hello(t, "tracker.test"), true, "tcp 203.0.113.8:443 tracker.test"},
+		{"a site", "tcp", to(t, "203.0.113.8:443"), hello(t, "www.example.test"), false, ""},
+	} {
+		asked = nil
+		if _, err := show(g, ctx, c.network, c.dst, c.said); errors.Is(err, ErrRefused) != c.refused {
+			t.Errorf("%s: %v", c.what, err)
+		}
+		if got := strings.Join(asked, ", "); got != c.asked {
+			t.Errorf("%s: the rules were asked of %q, want %q", c.what, got, c.asked)
+		}
+	}
+	for dst, refused := range map[string]bool{"203.0.113.7:6881": true, "203.0.113.9:6881": false, "tracker.test:443": true, "tracker.open.test:443": false} {
+		if err := g.Reach(ctx, "tcp", to(t, dst)); errors.Is(err, ErrRefused) != refused {
+			t.Errorf("%s, once more: %v", dst, err)
+		}
+	}
+	// Other rules go by the same peers: these let the first through.
+	if err := g.Guard.By(func(context.Context, string, transport.Address, string) bool { return false }).Reach(ctx, "tcp", blocked); err != nil {
+		t.Errorf("a peer that other rules let through: %v", err)
+	}
+	if err := g.Guard.By(everywhere).Reach(ctx, "tcp", blocked); !errors.Is(err, ErrRefused) {
+		t.Errorf("a peer, by rules made anew: %v", err)
 	}
 }
 
@@ -118,7 +170,7 @@ func TestWhatIsRefused(t *testing.T) {
 // other devices and users.
 func TestAPeerIsNotReachedAgain(t *testing.T) {
 	now := time.Now()
-	g := New(who, nil, nil)
+	g := New(who, nil, nil).By(everywhere)
 	g.now = func() time.Time { return now }
 	mine, dst := as("u", "phone"), to(t, "203.0.113.7:51413")
 	if err := g.Reach(mine, "udp", dst); err != nil {
@@ -157,7 +209,7 @@ func TestAPeerIsNotReachedAgain(t *testing.T) {
 // A tracker over HTTP or TLS may be at an address that others are at too: that is not
 // kept, only its name is refused.
 func TestATrackersAddressIsNotKept(t *testing.T) {
-	g := New(who, func(name string) bool { return name == "tracker.test" }, nil)
+	g := New(who, func(name string) bool { return name == "tracker.test" }, nil).By(everywhere)
 	ctx, dst := as("u", "d"), to(t, "203.0.113.8:443")
 	if _, err := show(g, ctx, "tcp", dst, hello(t, "tracker.test")); !errors.Is(err, ErrRefused) {
 		t.Fatal(err)
@@ -177,7 +229,7 @@ func TestATrackersAddressIsNotKept(t *testing.T) {
 // as a device has any of its own to give for it; and what is over goes.
 func TestWhatIsKeptHasABound(t *testing.T) {
 	now := time.Now()
-	g := New(who, nil, nil)
+	g := New(who, nil, nil).By(everywhere)
 	g.now = func() time.Time { return now }
 	at := func(n int) transport.Address {
 		return transport.AddressFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, byte(n >> 8), byte(n)}), 6881))
@@ -221,7 +273,7 @@ func TestWhatIsKeptHasABound(t *testing.T) {
 // connection, and says no address.
 func TestTheLogSaysWhoOnce(t *testing.T) {
 	var out bytes.Buffer
-	g := New(who, nil, slog.New(slog.NewTextHandler(&out, nil)))
+	g := New(who, nil, slog.New(slog.NewTextHandler(&out, nil))).By(everywhere)
 	for n := range 40 {
 		show(g, as("ann", "d"), "udp", to(t, fmt.Sprintf("203.0.113.%d:6881", n+1)), []byte(dhtPing))
 	}
