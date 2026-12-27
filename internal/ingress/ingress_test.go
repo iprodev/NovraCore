@@ -37,6 +37,7 @@ type world struct {
 	refused map[string]bool
 	nowhere map[string]bool // datagrams to it go nowhere
 	blocked map[string]bool // names whose datagrams are refused
+	quiet   bool            // and nothing said of it
 	silent  bool            // no datagram is sent back
 	last    *echoSocket
 }
@@ -89,7 +90,7 @@ func (w *world) DialPacket(_ context.Context, dst transport.Address, seen Seen) 
 		return nil, errors.New("no datagrams")
 	}
 	if blocked {
-		return nil, &Refused{errors.New("blocked")}
+		return nil, &Refused{Err: errors.New("blocked"), Quiet: w.quiet}
 	}
 	socket := &echoSocket{back: make(chan []byte, 16), done: make(chan struct{}), silent: w.silent}
 	w.mu.Lock()
@@ -684,6 +685,43 @@ func TestARefusedNameOverQUIC(t *testing.T) {
 	}
 }
 
+// One that is refused quietly hears nothing, whatever it sends, and may begin anew after
+// a while.
+func TestAFlowRefusedQuietly(t *testing.T) {
+	w := &world{names: true, blocked: map[string]bool{"blocked.example.com": true}, quiet: true}
+	apps, err := testpeer.NewApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := Start(apps.Device(), w, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	in.refuseFor = 500 * time.Millisecond
+	conn, err := apps.DialContext(context.Background(), "udp", "198.51.100.7:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for i, d := range append(hello("blocked.example.com"), []byte{0xff, 1}, []byte{0xff, 2}) {
+		conn.Write(d)
+		conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if n, err := conn.Read(make([]byte, 2000)); !isTimeout(err) {
+			t.Errorf("after %d datagrams: %d bytes, %v; want to hear nothing", i+1, n, err)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	conn.Write([]byte{0xff, 3})
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := conn.Read(make([]byte, 100)); err != nil || n != 5 {
+		t.Errorf("after a while: %d bytes, %v", n, err)
+	}
+	if _, packets := w.asked(); !slices.Equal(packets, []string{"198.51.100.7:443 blocked.example.com (quic)", "198.51.100.7:443"}) {
+		t.Errorf("asked for %q", packets)
+	}
+}
+
 // How many flows are refused has a bound, and those that are over make room.
 func TestRefusedFlowsHaveABound(t *testing.T) {
 	in := &Ingress{refuseFor: 50 * time.Millisecond}
@@ -693,7 +731,7 @@ func TestRefusedFlowsHaveABound(t *testing.T) {
 	for i := range maxFlows + 100 {
 		in.refuse(flow(i))
 	}
-	if n := len(in.refused); n != maxFlows {
+	if n := len(in.refusedUntil); n != maxFlows {
 		t.Errorf("%d are refused, want %d at most", n, maxFlows)
 	}
 	time.Sleep(60 * time.Millisecond)
@@ -701,7 +739,7 @@ func TestRefusedFlowsHaveABound(t *testing.T) {
 		t.Error("one is refused for longer than said")
 	}
 	in.refuse(flow(maxFlows + 200))
-	if n := len(in.refused); !in.isRefused(flow(maxFlows+200)) || n != 1 {
+	if n := len(in.refusedUntil); !in.isRefused(flow(maxFlows+200)) || n != 1 {
 		t.Errorf("%d are refused, want the last alone", n)
 	}
 }

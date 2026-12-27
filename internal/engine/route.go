@@ -163,7 +163,7 @@ func (r *routed) dialPacket(ctx context.Context, q router.Query, goesOn bool) (n
 			quic, d = true, router.Decision{Action: way.action, Outbound: way.outbound, Why: "the connection's former flow"}
 			r.log.Debug("routed", "network", q.Network, "dst", q.Dst.String(), "action", string(d.Action), "outbound", d.Outbound, "by", d.Why)
 		default:
-			return nil, &ingress.Refused{Err: errWhichWay}
+			return nil, &ingress.Refused{Err: errWhichWay, Quiet: true}
 		}
 	} else {
 		d = r.decide(ctx, q)

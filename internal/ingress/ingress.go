@@ -87,7 +87,12 @@ type Dialer interface {
 // Refused is the error of DialPacket for a flow that is to go nowhere, though its
 // next datagram alone may not show why: QUIC's, which gives the name it wants in
 // the first few and no more.
-type Refused struct{ Err error }
+type Refused struct {
+	Err error
+	// Quiet has what the application sends thrown away, and nothing told to it:
+	// so one that tries another port for a connection goes on with the one it had.
+	Quiet bool
+}
 
 func (r *Refused) Error() string { return r.Err.Error() }
 func (r *Refused) Unwrap() error { return r.Err }
@@ -189,12 +194,12 @@ type Ingress struct {
 	flows  atomic.Int32
 	idle   time.Duration // flowIdle, but in tests
 
-	// refused are the flows of datagrams that go nowhere for now, and until
+	// refusedUntil are the flows of datagrams that go nowhere for now, and until
 	// when.
-	refusedMu sync.Mutex
-	refused   map[netstack.Flow]time.Time
-	sweptAt   time.Time     // when those that are over were forgotten last
-	refuseFor time.Duration // refusedFor, but in tests
+	refusedMu    sync.Mutex
+	refusedUntil map[netstack.Flow]time.Time
+	sweptAt      time.Time     // when those that are over were forgotten last
+	refuseFor    time.Duration // refusedFor, but in tests
 }
 
 // Start begins carrying what arrives on dev. A nil resolver leaves DNS
@@ -373,33 +378,54 @@ func (in *Ingress) Refuses(flow netstack.Flow) bool {
 	return own(flow.Dst.Addr()) || in.dial.RefusesPacket(transport.AddressFromAddrPort(flow.Dst)) || in.isRefused(flow)
 }
 
-// refuse has a flow refused for a while.
+// refused keeps a flow from going anywhere for a while. Its application is told at
+// once, first being what it sent first, and with whatever it sends then; or, where
+// that is to be quiet, not at all.
+func (in *Ingress) refused(flow netstack.Flow, conn *netstack.Datagrams, first []byte, quiet bool) {
+	if !quiet {
+		in.refuse(flow)
+		conn.Close()
+		in.gateway.Again(flow, first)
+		return
+	}
+	stop := context.AfterFunc(in.ctx, func() { conn.Close() })
+	defer stop()
+	conn.SetReadDeadline(time.Now().Add(in.refuseFor))
+	var some [1]byte // the rest of a datagram is dropped
+	for {
+		if _, err := conn.Read(some[:]); err != nil {
+			return
+		}
+	}
+}
+
+// refuse has a flow refused for a while (Refuses).
 func (in *Ingress) refuse(flow netstack.Flow) {
 	now := time.Now()
 	in.refusedMu.Lock()
 	defer in.refusedMu.Unlock()
 	if now.Sub(in.sweptAt) > in.refuseFor {
 		in.sweptAt = now
-		for f, until := range in.refused {
+		for f, until := range in.refusedUntil {
 			if !now.Before(until) {
-				delete(in.refused, f)
+				delete(in.refusedUntil, f)
 			}
 		}
 	}
-	if in.refused == nil {
-		in.refused = map[netstack.Flow]time.Time{}
+	if in.refusedUntil == nil {
+		in.refusedUntil = map[netstack.Flow]time.Time{}
 	}
-	if len(in.refused) < maxFlows {
-		in.refused[flow] = now.Add(in.refuseFor)
+	if len(in.refusedUntil) < maxFlows {
+		in.refusedUntil[flow] = now.Add(in.refuseFor)
 	}
 }
 
 func (in *Ingress) isRefused(flow netstack.Flow) bool {
 	in.refusedMu.Lock()
 	defer in.refusedMu.Unlock()
-	until, ok := in.refused[flow]
+	until, ok := in.refusedUntil[flow]
 	if ok && !time.Now().Before(until) {
-		delete(in.refused, flow)
+		delete(in.refusedUntil, flow)
 		ok = false
 	}
 	return ok
@@ -452,9 +478,7 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 		}
 		in.unreached.Add(key, "network", "udp", "dst", dst.String(), "name", seen.Name, "err", err)
 		if refused := new(Refused); errors.As(err, &refused) && len(first) > 0 {
-			in.refuse(flow)
-			conn.Close()
-			in.gateway.Again(flow, first[0])
+			in.refused(flow, conn, first[0], refused.Quiet)
 		}
 		return
 	}
