@@ -86,6 +86,7 @@ fuzz:
 	$(GO) test -run '^$$' -fuzz FuzzOpen -fuzztime $(FUZZTIME) ./internal/quicinitial
 	$(GO) test -run '^$$' -fuzz FuzzFrames -fuzztime $(FUZZTIME) ./internal/quicinitial
 	$(GO) test -run '^$$' -fuzz FuzzExchange -fuzztime $(FUZZTIME) ./internal/tundns
+	$(GO) test -run '^$$' -fuzz FuzzWritePackets -fuzztime $(FUZZTIME) ./internal/netstack
 
 cross:
 	@set -e; for t in $(TARGETS); do \

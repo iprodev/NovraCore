@@ -19,6 +19,12 @@ func (*FDDevice) MTU() int { return 0 }
 // ReadPacket returns the next packet the system sent into the device.
 func (*FDDevice) ReadPacket([]byte) (int, error) { return 0, ErrUnsupported }
 
+// ReadPackets returns the packets that are waiting.
+func (*FDDevice) ReadPackets([][]byte) (int, error) { return 0, ErrUnsupported }
+
+// LargestPacket is the size of the largest packet WritePacket takes.
+func (*FDDevice) LargestPacket() int { return 0 }
+
 // WritePacket hands the system a packet.
 func (*FDDevice) WritePacket([]byte) error { return ErrUnsupported }
 

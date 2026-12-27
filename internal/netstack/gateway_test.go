@@ -50,7 +50,7 @@ func (r *recorder) Refuses(flow Flow) bool {
 	return r.refused[flow.Dst]
 }
 
-func (r *recorder) Datagrams(flow Flow, conn net.Conn) {
+func (r *recorder) Datagrams(flow Flow, conn *Datagrams) {
 	r.mu.Lock()
 	r.flows = append(r.flows, flow)
 	r.mu.Unlock()
@@ -66,16 +66,38 @@ func (r *recorder) Datagrams(flow Flow, conn net.Conn) {
 	}
 }
 
+// outlet is an Outlet that is a function.
+type outlet func(p []byte) error
+
+func (o outlet) WritePacket(p []byte) error { return o(p) }
+
+const gatewayMTU = 1400
+
 // behindGateway returns a host whose packets all go to a gateway with the
 // handler given, as an application's go to a TUN device.
 func behindGateway(t *testing.T, handler Handler) (*Stack, *Gateway) {
 	t.Helper()
-	const mtu = 1400
+	return behind(t, handler, func(host *Stack) Outlet {
+		return outlet(func(p []byte) error {
+			if len(p) > gatewayMTU {
+				t.Errorf("a packet of %d bytes over an MTU of %d", len(p), gatewayMTU)
+			}
+			host.WritePacket(p)
+			return nil
+		})
+	})
+}
+
+// behind is behindGateway with the outlet the gateway's packets go to, made for
+// the host they are for.
+func behind(t *testing.T, handler Handler, out func(host *Stack) Outlet) (*Stack, *Gateway) {
+	t.Helper()
+	const mtu = gatewayMTU
 	host, err := New([]netip.Addr{netip.MustParseAddr("10.9.0.2"), netip.MustParseAddr("fd00:9::2")}, nil, mtu)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway, err := NewGateway(mtu, handler)
+	gateway, err := NewGateway(mtu, out(host), handler, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,16 +109,6 @@ func behindGateway(t *testing.T, handler Handler) (*Stack, *Gateway) {
 				return
 			}
 			gateway.WritePacket(buf[:n])
-		}
-	}()
-	go func() {
-		buf := make([]byte, mtu)
-		for {
-			n, err := gateway.ReadPacket(buf)
-			if err != nil {
-				return
-			}
-			host.WritePacket(buf[:n])
 		}
 	}()
 	t.Cleanup(func() {
@@ -174,7 +186,7 @@ func (e *ends) Stream(_ Flow, accept func() (net.Conn, error), _ func()) {
 
 func (e *ends) Refuses(Flow) bool { return false }
 
-func (e *ends) Datagrams(Flow, net.Conn) {}
+func (e *ends) Datagrams(Flow, *Datagrams) {}
 
 // Datagrams the handler refuses are answered as a host where nobody listens
 // answers, with ICMP's port unreachable from the address they were sent to:
@@ -189,21 +201,15 @@ func TestGatewayRefusesDatagrams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer host.Close()
-	gateway, err := NewGateway(mtu, handler)
+	answers := make(chan []byte, 8)
+	gateway, err := NewGateway(mtu, outlet(func(p []byte) error {
+		answers <- bytes.Clone(p)
+		return nil
+	}), handler, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer gateway.Close()
-	answers := make(chan []byte, 8)
-	go func() {
-		for buf := make([]byte, mtu); ; {
-			n, err := gateway.ReadPacket(buf)
-			if err != nil {
-				return
-			}
-			answers <- bytes.Clone(buf[:n])
-		}
-	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	for _, dst := range []netip.AddrPort{v4, v6} {
@@ -301,12 +307,10 @@ func TestGatewayStreams(t *testing.T) {
 		}
 	}
 
-	// After Close nothing is carried, and reading packets ends.
+	// After Close nothing is carried.
 	gateway.Close()
-	if _, err := gateway.ReadPacket(make([]byte, 1400)); err == nil {
-		t.Error("a packet was read from a closed gateway")
-	}
 	gateway.WritePacket([]byte{0x45, 0, 0, 20})
+	gateway.WritePackets([][]byte{{0x45, 0, 0, 20}, {}, nil})
 	gateway.Close()
 }
 

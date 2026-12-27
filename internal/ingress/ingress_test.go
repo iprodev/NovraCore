@@ -13,6 +13,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,8 @@ type world struct {
 	packets []string
 	refused map[string]bool
 	nowhere map[string]bool // datagrams to it go nowhere
+	silent  bool            // no datagram is sent back
+	last    *echoSocket
 }
 
 func (w *world) RefusesPacket(dst transport.Address) bool { return w.nowhere[dst.String()] }
@@ -69,7 +72,18 @@ func (w *world) DialPacket(_ context.Context, dst transport.Address, seen Seen) 
 	if refused {
 		return nil, errors.New("no datagrams")
 	}
-	return &echoSocket{back: make(chan []byte, 16), done: make(chan struct{})}, nil
+	socket := &echoSocket{back: make(chan []byte, 16), done: make(chan struct{}), silent: w.silent}
+	w.mu.Lock()
+	w.last = socket
+	w.mu.Unlock()
+	return socket, nil
+}
+
+// socket returns the last datagram socket that was opened.
+func (w *world) socket() *echoSocket {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.last
 }
 
 func (w *world) asked() (streams, packets []string) {
@@ -80,14 +94,18 @@ func (w *world) asked() (streams, packets []string) {
 
 // echoSocket is a datagram socket whose other end sends back what it gets.
 type echoSocket struct {
-	back chan []byte
-	done chan struct{}
-	once sync.Once
-	mu   sync.Mutex
-	dl   time.Time
+	back   chan []byte
+	done   chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	dl     time.Time
+	silent bool // it does not
 }
 
 func (e *echoSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if e.silent {
+		return len(p), nil
+	}
 	select {
 	case e.back <- append([]byte("re:"), p...):
 	default:
@@ -346,6 +364,141 @@ func TestDatagrams(t *testing.T) {
 	conn.Close()
 	if _, packets := w.asked(); len(packets) != 4 || packets[0] != "198.51.100.7:443" || packets[1] != "[2001:db8::7]:3478" || packets[2] != "198.51.100.53:53" {
 		t.Errorf("flows asked for: %q", packets)
+	}
+}
+
+// A flow of datagrams lives while they pass, whichever way they do, and ends when
+// none has for a while.
+func TestFlowsEndWhenQuiet(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	for name, talk := range map[string]func(app net.Conn, far *echoSocket){
+		"the application talks": func(app net.Conn, _ *echoSocket) { app.Write([]byte("on")) },
+		"the far side talks":    func(_ net.Conn, far *echoSocket) { far.back <- []byte("on") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := &world{silent: true}
+			apps, err := testpeer.NewApps()
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, err := Start(apps.Device(), w, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+			in.idle = idle
+			conn, err := apps.DialContext(context.Background(), "udp", "198.51.100.7:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.Write([]byte("first"))
+			var far *echoSocket
+			for far == nil {
+				time.Sleep(5 * time.Millisecond)
+				far = w.socket()
+			}
+			for range 20 { // three times as long as it may be quiet
+				talk(conn, far)
+				select {
+				case <-far.done:
+					t.Fatal("the flow ended while datagrams passed")
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+			start := time.Now()
+			select {
+			case <-far.done:
+				if quiet := time.Since(start); quiet < idle/2 {
+					t.Errorf("the flow ended after %v of silence", quiet)
+				}
+			case <-time.After(10 * idle):
+				t.Error("the flow did not end")
+			}
+			if n := in.flows.Load(); n > 1 {
+				t.Errorf("%d flows", n)
+			}
+		})
+	}
+}
+
+// phone is a device as a phone's is: it hands over the packets that are waiting,
+// and takes packets of TCP over its MTU.
+type phone struct {
+	*testpeer.AppsDevice
+	packets chan []byte
+	largest atomic.Int64
+}
+
+func (p *phone) ReadPackets(bufs [][]byte) (int, error) {
+	packet, ok := <-p.packets
+	if !ok {
+		return 0, net.ErrClosed
+	}
+	n := 0
+	for {
+		bufs[n] = bufs[n][:copy(bufs[n][:cap(bufs[n])], packet)]
+		if n++; n == len(bufs) || len(p.packets) == 0 {
+			return n, nil
+		}
+		if packet, ok = <-p.packets; !ok {
+			return n, nil
+		}
+	}
+}
+
+func (p *phone) LargestPacket() int { return 9000 }
+
+func (p *phone) WritePacket(b []byte) error {
+	if size := int64(len(b)); size > p.largest.Load() {
+		p.largest.Store(size)
+	}
+	return p.AppsDevice.WritePacket(b)
+}
+
+// With a device like a phone's, everything is carried as with any other.
+func TestAPhonesDevice(t *testing.T) {
+	apps, err := testpeer.NewApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := &phone{AppsDevice: apps.Device(), packets: make(chan []byte, 256)}
+	go func() {
+		defer close(dev.packets)
+		for buf := make([]byte, dev.MTU()); ; {
+			n, err := dev.ReadPacket(buf)
+			if err != nil {
+				return
+			}
+			dev.packets <- bytes.Clone(buf[:n])
+		}
+	}()
+	in, err := Start(dev, &world{}, answers{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	for _, dst := range []string{"198.51.100.7:443", "[2001:db8::7]:443"} {
+		conn, err := apps.DialContext(context.Background(), "tcp", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoes(t, conn, 1<<20)
+		conn.Close()
+		if conn, err = apps.DialContext(context.Background(), "udp", dst); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		conn.Write([]byte("hello"))
+		buf := make([]byte, 100)
+		if n, err := conn.Read(buf); err != nil || string(buf[:n]) != "re:hello" {
+			t.Errorf("%s: a datagram came back as %q: %v", dst, buf[:n], err)
+		}
+		conn.Close()
+	}
+	if largest := int(dev.largest.Load()); largest <= dev.MTU() || largest > dev.LargestPacket() {
+		t.Errorf("the largest packet written was of %d bytes", largest)
 	}
 }
 
