@@ -1814,9 +1814,9 @@ for none), a date their access ends (none for never), and can be turned off.
     the name of a public tracker (v2fly's `category-public-tracker`, from the
     server's own `geosite.dat` where that has it), asked for by name or in TLS;
   - an address and port that one of these went to is not reached again by that
-    device for 30 minutes, over TCP or UDP (4,096 of a device at most): a client
-    that is refused in the clear tries the same peer encrypted, over TCP, and over
-    uTP, and this is what stops it there. Trackers over HTTP are not kept so, as a
+    device for 30 minutes, over TCP or UDP (4,096 of a device at most, 65,536 of
+    all): a client that is refused in the clear tries the same peer encrypted, over
+    TCP, and over uTP, and this is what stops it there. Trackers over HTTP are not kept so, as a
     site may stand at their address too.
   What is refused is told in the log once in ten minutes a user, with how often and
   no address. It does not stop a client that is told to encrypt always and has its

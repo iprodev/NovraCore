@@ -173,7 +173,8 @@ func TestATrackersAddressIsNotKept(t *testing.T) {
 	}
 }
 
-// What is kept of a device, and of how many, has a bound; and what is new is kept.
+// What is kept of a device, and of all together, has a bound; what is new is kept, as long
+// as a device has any of its own to give for it; and what is over goes.
 func TestWhatIsKeptHasABound(t *testing.T) {
 	now := time.Now()
 	g := New(who, nil, nil)
@@ -188,20 +189,31 @@ func TestWhatIsKeptHasABound(t *testing.T) {
 			t.Fatalf("the %dth, just kept: %v", n, err)
 		}
 	}
-	if n := len(g.peers["u\x00d"]); n > most {
+	if n := len(g.peers["u\x00d"]); n != most {
 		t.Errorf("%d are kept of a device", n)
 	}
-	for n := range mostDevices + 10 {
-		g.remember(as("u", fmt.Sprint("x", n)), at(1))
+	sum := func() (n int) {
+		for _, m := range g.peers {
+			n += len(m)
+		}
+		return n
 	}
-	if len(g.peers) > mostDevices {
-		t.Errorf("%d devices are kept", len(g.peers))
+	for n := range mostOfAll/most + 4 {
+		for i := range most {
+			g.remember(as("u", fmt.Sprint("x", n)), at(i))
+		}
+	}
+	if n := sum(); n != mostOfAll || g.kept != n {
+		t.Errorf("%d are kept of all, and %d counted", n, g.kept)
+	}
+	if g.remember(ctx, at(20000)); !errors.Is(g.Reach(ctx, "tcp", at(20000)), ErrRefused) || sum() != mostOfAll {
+		t.Errorf("a device that has some: what is new is not kept, or %d are", sum())
 	}
 	now = now.Add(peersFor + time.Second)
 	late := as("u", "late")
 	g.remember(late, at(1))
-	if err := g.Reach(late, "tcp", at(1)); !errors.Is(err, ErrRefused) || len(g.peers) != 1 {
-		t.Errorf("once the others are over: %v, %d devices kept", err, len(g.peers))
+	if err := g.Reach(late, "tcp", at(1)); !errors.Is(err, ErrRefused) || sum() != 1 || g.kept != 1 || len(g.peers) != 1 {
+		t.Errorf("once the others are over: %v, %d kept, %d counted, of %d devices", err, sum(), g.kept, len(g.peers))
 	}
 }
 

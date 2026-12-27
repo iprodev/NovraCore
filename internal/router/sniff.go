@@ -310,10 +310,11 @@ func isDHT(d []byte) bool {
 }
 
 // opensUTP reports whether d opens a uTP connection (BEP 29), which BitTorrent
-// alone speaks: ST_SYN of version 1, which acknowledges nothing yet and carries
-// nothing: a header of 20 bytes, and one extension after it at the most.
+// alone speaks: ST_SYN of version 1, which has heard nothing of the other end yet
+// (no time between them, nothing acknowledged) and carries nothing: a header of 20
+// bytes, and one extension after it at the most.
 func opensUTP(d []byte) bool {
-	if len(d) < 20 || d[0] != 0x41 || d[18] != 0 || d[19] != 0 {
+	if len(d) < 20 || d[0] != 0x41 || binary.BigEndian.Uint32(d[8:]) != 0 || binary.BigEndian.Uint16(d[18:]) != 0 {
 		return false
 	}
 	switch d[1] {

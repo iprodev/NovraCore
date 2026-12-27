@@ -37,10 +37,10 @@ import (
 const (
 	// peersFor is how long an address that BitTorrent was spoken to is not reached.
 	peersFor = 30 * time.Minute
-	// most is how many such addresses are kept of one device, and mostDevices of how
-	// many devices.
-	most        = 4096
-	mostDevices = 1024
+	// most is how many such addresses are kept of one device, and mostOfAll of all
+	// together: some 10 MB.
+	most      = 4096
+	mostOfAll = 65536
 	// datagrams is how many of a flow's first datagrams are looked at.
 	datagrams = 4
 	// said is how often a line of the log says that a user's torrents are refused.
@@ -61,6 +61,9 @@ type Guard struct {
 
 	mu    sync.Mutex
 	peers map[string]map[netip.AddrPort]time.Time // by device; until when
+	kept  int                                     // how many they are together
+	// looked is when those that are over were dropped last.
+	looked time.Time
 }
 
 // New returns a Guard. who names the user and the device a stream is of; tracker
@@ -87,7 +90,7 @@ func (g *Guard) Reach(ctx context.Context, network string, dst transport.Address
 	g.mu.Lock()
 	until, known := g.peers[key][at]
 	if known && !g.now().Before(until) {
-		delete(g.peers[key], at)
+		g.drop(key, at)
 		known = false
 	}
 	if known {
@@ -164,43 +167,49 @@ func (g *Guard) remember(ctx context.Context, dst transport.Address) {
 	now := g.now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	m := g.peers[key]
-	if m == nil {
-		if len(g.peers) >= mostDevices {
-			g.forget(now)
+	if _, known := g.peers[key][at]; !known {
+		g.forget(now, peersFor/3)
+		if len(g.peers[key]) >= most || g.kept >= mostOfAll {
+			g.forget(now, time.Minute)
 		}
-		if len(g.peers) >= mostDevices {
-			return
-		}
-		m = map[netip.AddrPort]time.Time{}
-		g.peers[key] = m
-	}
-	if _, known := m[at]; !known && len(m) >= most {
-		for a, until := range m {
-			if !now.Before(until) {
-				delete(m, a)
-			}
-		}
-		if len(m) >= most {
-			for a := range m { // any of them makes room
-				delete(m, a)
+		if len(g.peers[key]) >= most || g.kept >= mostOfAll {
+			for a := range g.peers[key] { // any of its own makes room
+				g.drop(key, a)
 				break
 			}
 		}
+		if g.kept >= mostOfAll {
+			return
+		}
+		if g.peers[key] == nil {
+			g.peers[key] = map[netip.AddrPort]time.Time{}
+		}
+		g.kept++
 	}
-	m[at] = now.Add(peersFor)
+	g.peers[key][at] = now.Add(peersFor)
 }
 
-// forget drops what is over. Called with g.mu held.
-func (g *Guard) forget(now time.Time) {
+// drop forgets one address of a device's. Called with g.mu held.
+func (g *Guard) drop(key string, at netip.AddrPort) {
+	delete(g.peers[key], at)
+	g.kept--
+	if len(g.peers[key]) == 0 {
+		delete(g.peers, key)
+	}
+}
+
+// forget drops all that is over, if that was not done for so long. Called with g.mu
+// held.
+func (g *Guard) forget(now time.Time, after time.Duration) {
+	if now.Before(g.looked.Add(after)) {
+		return
+	}
+	g.looked = now
 	for key, m := range g.peers {
 		for a, until := range m {
 			if !now.Before(until) {
-				delete(m, a)
+				g.drop(key, a)
 			}
-		}
-		if len(m) == 0 {
-			delete(g.peers, key)
 		}
 	}
 }
