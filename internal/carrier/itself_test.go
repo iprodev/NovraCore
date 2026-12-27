@@ -662,7 +662,8 @@ func TestThePortsItIsAskedFrom(t *testing.T) {
 			if most == 0 && ports > 12 {
 				t.Errorf("%d queries from %d ports", asked, ports)
 			}
-			if got < 1500 {
+			// Some 1,900 and 1,600 do on a machine that does nothing else, 1,300 on a busy one.
+			if got < 900 {
 				t.Errorf("%d packets came back", got)
 			}
 			if st := l.stats(); !st.Open {

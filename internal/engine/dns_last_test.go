@@ -96,7 +96,7 @@ func TestDNSIsTheLastWay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(sctx) }()
 	defer func() { stop(); <-done }()
-	time.Sleep(100 * time.Millisecond)
+	serving(t, srv)
 
 	link, err := srv.UserLink("hemn")
 	if err != nil {

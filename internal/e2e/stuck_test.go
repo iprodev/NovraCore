@@ -291,7 +291,7 @@ func newStuckBench(t *testing.T, ctx context.Context, only ...string) *stuckBenc
 	done := make(chan error, 1)
 	go func() { done <- s.Run(sctx) }()
 	t.Cleanup(func() { stop(); <-done })
-	time.Sleep(100 * time.Millisecond)
+	serving(t, s)
 	link, err := s.UserLink("hemn")
 	if err != nil {
 		t.Fatal(err)

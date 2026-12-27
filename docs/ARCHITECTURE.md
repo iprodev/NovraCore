@@ -328,15 +328,17 @@ It decides by the `routing` section of the settings (§12):
 - **Names**, in `domain`, as Xray writes them: `full:a.example.com` (that
   name alone), `domain:example.com` (it and every name under it),
   `keyword:google` (every name holding it), `regexp:^cdn[0-9]+\.` (Go's
-  regular expressions, which are Xray's), `geosite:TAG` with
+  regular expressions, which are Xray's), `dotless:nas` (every name holding it
+  that has no dot), `geosite:TAG` with
   `@ATTR` or `@!ATTR` to keep the entries that have an attribute or not
   (`geosite:google@cn`), and `ext:FILE:TAG` for a list of one's own in
   Xray's format. A name with no prefix fits as it is, as `full:` does: Xray
   takes it for `keyword:`, and an imported routing is written out with the
   prefixes, so the difference never shows.
-- **Addresses**, in `ip`: addresses and prefixes, `geoip:CC`, `geoip:!CC`
-  (every address not in the country's list), `geoip:private` and
-  `ext:FILE:TAG`.
+- **Addresses**, in `ip`: addresses and prefixes, `geoip:CC`, `geoip:private` and
+  `ext:FILE:TAG`; with `!` before it (`!geoip:CC`, or `geoip:!CC`), every address
+  that is not in it. Of several with `!` an address is in none; one that is in any
+  other entry fits whatever they say.
 - **Protocols**, in `protocol`: `tls`, `http` and `bittorrent` from the
   first bytes of a stream, `quic` and `bittorrent` (DHT, uTP, a tracker)
   from the first datagram of a flow. They are known where those bytes are
@@ -403,11 +405,11 @@ outbound tag becomes an action: one the user maps to a profile sends what
 its rules fit through that profile's chain; a `freedom` outbound, or a tag
 named `direct`, is `direct`; `blackhole`, or `block`, is `block`; any other
 is the tunnel. What no rule fits goes where Xray would send it, the first
-outbound. Rules that ask what Novra cannot tell — `inboundTag`, `source`,
-`user`, `attrs`, `process` — are left out, as are those after a rule that
-fits everything; a balancer is the tunnel; and where Xray asks for a name
-and an address together, Novra fits either. Each such difference is said
-as a warning.
+outbound. Rules that ask what an app of Novra's cannot tell — `inboundTag`,
+`source`, `user`, `attrs`, `process` — are left out, as are those after a rule
+that fits everything; and a balancer is the tunnel. Each such difference is said
+as a warning. A rule that asks for a name and an address together does so here
+too (`domain_and_ip`; without it a rule for both fits either).
 
 **A name is compared with names and an address with addresses**, unless
 `domain_strategy` says otherwise. By default (`as_is`) nothing is looked up
@@ -1847,8 +1849,60 @@ for none), a date their access ends (none for never), and can be turned off.
   every 2 seconds for half an hour, every minute for 2 days, and every 10
   minutes for 7 days; the last two are written to `history.json.gz` beside
   the state every 5 minutes, and read back when the server starts.
+- **The routing is Xray's** (`server/routing.go`, core v0.96.0). Rules send
+  what they fit to an outbound (`direct`, `block`, or a proxy over SOCKS5 or HTTP
+  CONNECT) or to a balancer, which chooses one; the first that fits decides, and
+  `default` takes the rest. What a rule asks, beside a client's (§5.3):
+  - `user`, by names or `regexp:EXPR`; `source_ip`, where the device comes from,
+    written as `ip` is; `inbound_tag`, the ways that carry its session as the
+    connection is opened, `ssh` or `ssh:22`. Of a way over DNS the address is not
+    known, and a rule for addresses does not fit then.
+  - `attrs`, what the head of an HTTP/1 request says, by its headers, `:method` and
+    `:path`: text that is in it, or an expression that matches. Where a rule asks, a
+    connection to one of its ports is decided once that head is there, as one by
+    protocol is once its first bytes are: a server that speaks first is waited for
+    300 ms.
+  - All it asks has to be so, but a rule for names and for addresses fits either,
+    unless `domain_and_ip` says both, as in Xray. `!` before an address is any that is
+    not in it, and several such are all asked for.
+  - `rule_tag` is its name, which the log has once in ten minutes with how often it
+    fitted; `webhook` is told of each connection it fits (`server/webhook.go`): a POST
+    of JSON with the keys of Xray's, to an address or a Unix socket, once for a user in
+    `deduplication` seconds, 16 at once at most and nothing kept back for later. A rule
+    that blocks BitTorrent tells it whose that was.
+
+  **Xray's own form is read too** (`server/xrayform.go`): `outboundTag`,
+  `balancerTag`, `sourceIP`, `domainStrategy`, `probeUrl` and the rest, or a whole
+  configuration with its routing and observatory. A name with no prefix is a part of
+  names there, and names and addresses in one rule are asked for both: the rule is
+  written out so (`keyword:`, `domain_and_ip`). What a server of Novra's cannot tell
+  (`process`, `sourcePort`, `vlessRoute`, …) is an error that says it, not left out.
+- **Balancers and observatories** (`server/balancer.go`, `server/observatory.go`).
+  A balancer names outbounds by how their tags begin (`selector`; `direct` may be one)
+  and takes one for each connection: `random`, `round_robin`, `least_ping`, the one
+  that answered soonest, or `least_load`, the steadiest, by the deviation of the time
+  answers take, with Xray's settings (`expected`, `max_rtt`, `tolerance`, `baselines`,
+  `costs`). Where none will do its `fallback_tag` takes the connection, or else
+  `default`. An `observatory` asks for a page through each outbound in turn
+  (`probe_interval` after each, or all at once with `enable_concurrency`); a
+  `burst_observatory` at random times, and goes by its last `sampling` probes together.
+  `GET /api/routing/observatory` has what they see and what balancers take now.
+
+  Where this is more than Xray's: all outbounds are tried at once when the server
+  starts, and until one was, a balancer that goes by them takes any and not the
+  default; one that is dead is left out by `random` and `round_robin` with no fallback
+  set as well; and a proxy that does not answer a connection is left alone for 30 s, as
+  one of several in an outbound always was, that connection going on through another
+  proxy (after 4 s where the first says nothing at all). For UDP, HTTP proxies are left
+  out, and for ten minutes a SOCKS5 proxy that refused to carry it; where none that will
+  do carries it the flow is refused, and the application goes on over TCP through one of
+  them: sent past them, a site would see one address over HTTP/3 and another without. A
+  flow of QUIC that goes on from another port goes to the outbound that was chosen for
+  it. A change of the file, as a user added, does not begin anew what is seen of
+  outbounds, nor what webhooks were told.
 - **The route tester.** `POST /api/routing/test` says where a destination
-  goes by the server's routing, or by one not saved yet: the outbound, the
+  goes by the server's routing, or by one not saved yet, for a user, an address
+  and a way in where they are given: the outbound, the balancer that chose it, the
   rule that sent it there (or `default`), and the addresses looked up. A public
   tracker's name is BitTorrent to a rule that blocks that.
 - **Names over QUIC** (`router.ReadFirstDatagrams`, `internal/quicinitial`, core
@@ -1922,6 +1976,20 @@ for none), a date their access ends (none for never), and can be turned off.
   Novra's own ways never send as much, on a line that takes packets of 1,330 bytes or
   more, and on a smaller one QUIC goes over to packets of 1,228 bytes when its first
   are refused: only large datagrams of applications are lost.
+- **A server with several addresses** (`internal/udpsrc`, core v0.96.0). Its ways listen
+  on all of them. Over TCP the system answers from the one a client came to; over UDP it
+  sends from the one it picks for the way out, as a rule the first of the line, unless it is told.
+  Before, whoever came to another address over QUIC, WebRTC, TURN or DNS got the answers
+  from one they had not asked, and their system or their NAT dropped them: the way did not
+  connect. (Over HTTP/3 it did: QUIC's library sees to it where it has the socket itself, not
+  one of Novra's before it.) Now the system says with each packet which address it came to
+  (`IP_PKTINFO`, `IPV6_RECVPKTINFO`), and is told to send the answer from there. What has to be
+  known of a client for that (the address, and the socket, where a way has a range of ports) is
+  kept for ten minutes after it was last heard of, of 131,072 at most, and nothing is ever
+  looked through: anyone can send packets from any address. An address that is gone from
+  the machine is not sent from. On Linux, where servers run; elsewhere it is as the
+  system has it. Four addresses of one server, over QUIC, WebRTC, TURN and DNS: before, one of
+  four was answered from, now all; the processor's part of a download is 1 to 3 in a hundred more.
 - **Lists from addresses.** `PUT /api/geo` names where the routing's
   `geosite.dat` and `geoip.dat` come from, and more lists that rules name as
   `ext:FILE:TAG` (Iran's, for one, from Chocolate4U/Iran-v2ray-rules). They

@@ -27,6 +27,7 @@ import (
 // keeps what it was asked.
 type byName struct {
 	names, protocols bool
+	attrs            bool
 	blocks           func(name string) bool
 	known            bool
 	refused          error
@@ -37,8 +38,9 @@ type byName struct {
 	open, opened int
 }
 
-func (r *byName) Names() bool     { return r.names }
-func (r *byName) Protocols() bool { return r.protocols }
+func (r *byName) Names() bool       { return r.names }
+func (r *byName) Protocols() bool   { return r.protocols }
+func (r *byName) Attrs(uint16) bool { return r.attrs }
 
 func (r *byName) say(format string, a ...any) {
 	r.mu.Lock()
@@ -52,8 +54,11 @@ func (r *byName) said() []string {
 	return slices.Clone(r.asked)
 }
 
-func (r *byName) Decide(_ context.Context, network string, _ transport.Address, name, protocol string) (Outbound, error) {
-	r.say("%s %q %q", network, name, protocol)
+func (r *byName) Decide(_ context.Context, network string, _ transport.Address, seen Seen) (Outbound, error) {
+	r.say("%s %q %q", network, seen.Name, seen.Protocol)
+	if r.attrs {
+		r.say("%v", seen.Attrs)
+	}
 	return r.through, nil
 }
 
@@ -354,7 +359,7 @@ func (r failingRouter) DecideQUIC(ctx context.Context, dst transport.Address, na
 	_, opened, _ := r.byName.DecideQUIC(ctx, dst, name)
 	return failing{}, opened, nil
 }
-func (r failingRouter) Decide(context.Context, string, transport.Address, string, string) (Outbound, error) {
+func (r failingRouter) Decide(context.Context, string, transport.Address, Seen) (Outbound, error) {
 	return failing{}, nil
 }
 

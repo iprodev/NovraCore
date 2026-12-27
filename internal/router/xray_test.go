@@ -77,7 +77,7 @@ func TestXrayEntries(t *testing.T) {
 		{"udp", "198.51.100.1:53", "", Decision{Action: Tunnel, Why: "default"}},
 	} {
 		got := r.Decide(context.Background(), Query{Network: c.network, Dst: addr(t, c.dst), Protocol: c.protocol})
-		if got != c.want {
+		if got != numbered(c.want) {
 			t.Errorf("%s %s %s: %+v, want %+v", c.network, c.dst, c.protocol, got, c.want)
 		}
 	}
@@ -212,7 +212,7 @@ func TestFromXray(t *testing.T) {
 	      {"type": "field", "domain": ["domain:work.example"], "outboundTag": "office"},
 	      {"type": "field", "port": 53, "network": "udp", "outboundTag": "proxy"},
 	      {"type": "field", "balancerTag": "b1", "domain": ["full:x.example"]},
-	      {"type": "field", "domain": ["full:both.example"], "ip": ["192.0.2.0/24"], "outboundTag": "proxy"},
+	      {"type": "field", "domain": ["full:both.example"], "ip": ["192.0.2.0/24"], "outboundTag": "proxy", "ruleTag": "both"},
 	      {"type": "field", "port": "0-65535", "network": "tcp,udp", "outboundTag": "direct"},
 	      {"type": "field", "domain": ["full:never.example"], "outboundTag": "block"}
 	    ]
@@ -226,14 +226,14 @@ func TestFromXray(t *testing.T) {
 		DomainStrategy: IPIfNonMatch,
 		Rules: []Rule{
 			{Domain: []string{"geosite:category-ads-all"}, Action: Block},
-			{Domain: []string{"geosite:cn", "domain:Example.CN", "keyword:baidu", `regexp:^a+\.test$`}, Action: Direct},
+			{Domain: []string{"geosite:cn", "domain:Example.CN", "keyword:baidu", `regexp:^a+\.test$`, "dotless:x"}, Action: Direct},
 			{IP: []string{"geoip:cn", "geoip:private"}, Action: Direct},
 			{Protocol: []string{"bittorrent"}, Action: Direct},
 			{Port: []string{"25", "465-587"}, Network: "tcp", Action: Block},
 			{Domain: []string{"domain:work.example"}, Outbound: "work-vps"},
 			{Port: []string{"53"}, Network: "udp", Action: Tunnel},
 			{Domain: []string{"full:x.example"}, Action: Tunnel},
-			{Domain: []string{"full:both.example"}, IP: []string{"192.0.2.0/24"}, Action: Tunnel},
+			{RuleTag: "both", Domain: []string{"full:both.example"}, IP: []string{"192.0.2.0/24"}, DomainAndIP: true, Action: Tunnel},
 			{Port: []string{"1-65535"}, Action: Direct},
 			{Domain: []string{"full:never.example"}, Action: Block},
 		},
@@ -245,10 +245,8 @@ func TestFromXray(t *testing.T) {
 	}
 	for _, w := range []string{
 		"rule 1 is left out: Novra cannot tell inboundTag",
-		`rule 3: "dotless:x"`,
 		`rule 4: "not-an-ip" is neither`,
 		`rule 9: balancer "b1"`,
-		"rule 10 names both names and addresses",
 	} {
 		if !slices.ContainsFunc(warn, func(s string) bool { return strings.Contains(s, w) }) {
 			t.Errorf("no warning %q in %q", w, warn)

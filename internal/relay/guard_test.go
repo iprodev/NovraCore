@@ -44,18 +44,19 @@ func (g *wordGuard) First(context.Context, string, transport.Address) func([]byt
 // byProtocol sends what speaks QUIC nowhere, and has the first bytes read for that.
 type byProtocol struct{ asked atomic.Pointer[string] }
 
-func (r *byProtocol) Names() bool     { return false }
-func (r *byProtocol) Protocols() bool { return true }
-func (r *byProtocol) Decide(_ context.Context, network string, _ transport.Address, _, protocol string) (Outbound, error) {
-	said := network + " " + protocol
+func (r *byProtocol) Names() bool       { return false }
+func (r *byProtocol) Protocols() bool   { return true }
+func (r *byProtocol) Attrs(uint16) bool { return false }
+func (r *byProtocol) Decide(_ context.Context, network string, _ transport.Address, seen Seen) (Outbound, error) {
+	said := network + " " + seen.Protocol
 	r.asked.Store(&said)
-	if protocol == "quic" {
+	if seen.Protocol == "quic" {
 		return nil, errors.New("no QUIC")
 	}
 	return nil, nil
 }
 func (r *byProtocol) DecideQUIC(ctx context.Context, dst transport.Address, name string) (Outbound, func() func(), error) {
-	out, err := r.Decide(ctx, "udp", dst, name, "quic")
+	out, err := r.Decide(ctx, "udp", dst, Seen{Name: name, Protocol: "quic"})
 	return out, nil, err
 }
 func (r *byProtocol) ContinueQUIC(context.Context, transport.Address) (Outbound, func() func(), bool, error) {
