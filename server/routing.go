@@ -71,6 +71,9 @@ func (r *Routing) Plain() bool {
 // its outbound or balancer, its name (rule_tag), and who is told (webhook).
 type RoutingRule = router.Rule
 
+// Webhook is who is told of the connections a rule fits.
+type Webhook = router.Webhook
+
 // The outbounds every routing has.
 const (
 	OutboundDirect = "direct"
