@@ -112,6 +112,23 @@ func (e *Engine) noneWritten(network string, c config.Chain) bool {
 	return texts == ""
 }
 
+// Unwritten are the places of the chains that begin with what is written for the network,
+// where nothing is for the one the device is on now: for a user interface to leave them out.
+func (e *Engine) Unwritten(chains []config.Chain) (places []int) {
+	network := ""
+	for i, c := range chains {
+		if c.BeginsWithOwn() {
+			if network == "" {
+				network = e.networkNow()
+			}
+			if len(e.firstsOn(network, c.Peer())) == 0 {
+				places = append(places, i)
+			}
+		}
+	}
+	return places
+}
+
 // ownKind is the kind of way c is, for which of the beginnings gets through: to a CDN is
 // another road than straight to a server.
 func ownKind(c config.Chain) string {

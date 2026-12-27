@@ -224,8 +224,9 @@ func (e *Engine) Ping(ctx context.Context, profiles []config.Profile, o PingOpti
 // no other answered.
 func (e *Engine) pingWays(ctx context.Context, p config.Profile, o PingOptions, r *PingResult, current int, held []string, lockAll func([]string) func()) {
 	var ways []int
+	none := e.Unwritten(p.Chains)
 	for i, c := range p.Chains {
-		if !c.Off {
+		if !c.Off && !slices.Contains(none, i) {
 			ways = append(ways, i)
 		}
 	}

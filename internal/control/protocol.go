@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/engine"
@@ -62,6 +63,7 @@ const (
 	MethodCDNCancel           = "cdn.cancel"
 	MethodCDNNow              = "cdn.now"
 	MethodWARPNow             = "warp.now"
+	MethodFirstsCheck         = "firsts.check"
 
 	// NotificationEvent is the method of the notifications a
 	// subscriber is sent.
@@ -172,6 +174,18 @@ var askedBy = map[string]string{
 	"phone":        "the phone, which took the VPN away (onRevoke)",
 }
 
+// FirstsParams are the parameters of firsts.check: packets to go ahead of the ways over
+// UDP, as settings.ways.firsts has them.
+type FirstsParams struct {
+	Firsts []firsts.Beginning `json:"firsts"`
+}
+
+// FirstsResult is its answer: what is wrong with them and where, if anything, and in words.
+type FirstsResult struct {
+	Wrong *firsts.Error `json:"wrong,omitempty"`
+	Error string        `json:"error,omitempty"`
+}
+
 // ProfileSummary is a profile as profiles.list gives it: what it is called
 // and what it is made of, without its keys.
 type ProfileSummary struct {
@@ -180,6 +194,9 @@ type ProfileSummary struct {
 	Chains []string `json:"chains"`
 	// Off lists the chains turned off, by their place in Chains.
 	Off []int `json:"off,omitempty"`
+	// Unwritten lists those that begin with packets written for the network the device is
+	// on, where none are: they are not tried there, and not to be shown.
+	Unwritten []int `json:"unwritten,omitempty"`
 	// Subscription is where the profile is fetched from again, if it is.
 	Subscription *SubscriptionView `json:"subscription,omitempty"`
 	// Servers are the servers its ways reach (hosts, CDN names, zones),

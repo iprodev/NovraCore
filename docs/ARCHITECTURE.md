@@ -1366,7 +1366,7 @@ bytes:
 | `tls` | a TCP connection to port 443 and TLS, as an HTTPS site is reached; no KCP, since TCP is reliable | 1 |
 | `reality` | TLS whose handshake is a browser's for a real site's name; whoever is not a client gets the real site | 2, done |
 | `cdn` | a WebSocket through a CDN such as Cloudflare, the server behind it | 2, done |
-| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked; in the forms the way names, what a call begins with (two STUN binding requests) or a DNS query sent first to each port (`first`, `udpway.FirstPackets`), for a filter that tells a flow by its first packets, and once a port was stopped the first of these in every form; the server lets them go as packets it cannot read | 2, done |
+| `quic` | QUIC over UDP, moving between the server's ports, its packets scrambled if asked; in the forms the way names, what a call begins with (two STUN binding requests) or a DNS query sent first to each port (`first`, `udpway.FirstPackets`), for a filter that tells a flow by its first packets, and once a port was stopped the first of these in every form; or, in the form `own`, packets written for the network ("Packets written for a network", §9.3); the server lets them go as packets it cannot read | 2, done |
 
 - **`tls`.** The server listens on TCP port 443 with a certificate: one it
   makes for itself and keeps (the default; the link pins its key, so the
@@ -2761,7 +2761,9 @@ v0.84.0), and `xhttp:h3-dns`, begun with a DNS query (`"first": "dns"`, core
 v0.88.0), as a way over QUIC has them: ahead of the first packet of each socket,
 and again after 15 s of silence. Which of the three links have is the owner's
 choice (`"http3_first": ["stun", "dns", "whole"]`, `whole` being nothing), and
-they come in that order; with none named, STUN and nothing. A core that does not
+they come in that order; with none named, STUN and nothing. After all other ways
+but DNS comes `xhttp:h3-own`, for "Packets written for a network" (§9.3; core
+v0.98.0). A core that does not
 know one leaves that chain and goes on at once. The client takes them
 over QUIC (quic-go's HTTP/3, pins or an authority as for TLS), stream-up to the
 server itself. What becomes of them is told with the steps and the packets, as
@@ -3359,6 +3361,54 @@ connection is made in 1 s there and in the first case. The filter forgets a flow
 after 15 s in which the client sent nothing: with the client stopped for 20 s,
 as a phone that sleeps, the first answer came 0.3 to 1.8 s after it went on,
 whatever the filter does with what the server sent meanwhile.
+
+**Packets written for a network** (implemented, core v0.98.0; package `firsts`). What has a
+flow over UDP let through differs from one network to another and from one month to the
+next, and a call's beginning and a DNS query, which are in the code, are two guesses. So
+each way over QUIC, and over HTTP/3, through a CDN or straight to a server, has one more
+form, `own`, whose first packets are written as text, by the owner of a server for each
+network, or by a user in their own app.
+
+- *The language* is the one there is for this, of AmneziaWG's `I1` to `I5` and Xray's noise
+  of type `exp`: `<b HEX>` for bytes, with `0x` before them or without, `<r N>` or `<r A-B>`
+  for so many random ones, `<rc N>` for letters, `<rd N>` for digits, `<t>` for the time and
+  `<c>` for a counter, in 4 bytes each, and `<n>` for 8 random bytes; so
+  `<b 0d0a0d0a><t><r 24>`. A beginning has a name and one to three packets, of 1250 bytes at
+  most, that go one right after another: they are taken from what a network lets a port
+  carry, which may be five. There are up to four for a network, 64 networks, and 16 KB in
+  all. What is wrong with a text is said at once, and at which character.
+- *The way* is added by the server to each such way in, but not where only what is encrypted
+  is asked for (`ech`, §8.5): the last of a link, ahead of DNS. The link has the form's name
+  alone, some ten characters more in a short one; no text is in it, for a packet of 1200
+  bytes would make a link of 600 characters one of 2400.
+- *What holds* on a network is the user's own (`settings.ways.firsts`), else what the server
+  gives for the mobile network's codes, for the provider's number, for the country, or for
+  all: the first of these that has something, as the names of decoys (`firsts.On`). The
+  server has it in its file (`firsts`: `all`, and `by` network; `GET` and `PUT /api/firsts`)
+  and tells it to a client with its hints (`relay.Hints`), after each connection; so one that
+  never connected has only its user's. Hints that would be too long to be read leave out the
+  networks that the fewest tries came from.
+- *Where nothing is written* the way is none: it is not tried, checked, pinged or shown
+  (`internal/engine/own.go`; `unwritten` in `profiles.list`), and nothing is as it was
+  before only in that. Where something is, it is a form like another: after the others, till
+  what it did puts it elsewhere, and tried by the engine itself while connected, as one of the
+  ways least is known of.
+- *Each beginning has a connection of its own* (`behindEach`), on a socket of its own: until
+  QUIC's handshake is over a server answers the first address alone that the connection came
+  from, and a filter goes by what came first. The next is tried where 2 s brought no answer to
+  the connection itself: a text that is a whole packet of QUIC is answered as one by whoever
+  gets it, which says nothing. The one behind which a connection was made last goes first the
+  next time on that network, kept between runs, and one that was answered with none made goes
+  last.
+- *On each new socket and port* they go first, made anew, and again after 15 s in which
+  nothing went, as a call's beginning does. They are never exchanged for that: neither where
+  a port was stopped, nor where calls are known to be let through. What such ports carry is
+  learned apart, and says nothing of whether calls help the others (`Limits.OwnFirst`).
+- *Told.* A report names the beginnings a way went behind (`names`: `silent`, or `answered`)
+  and which list it was (`texts`, a digest of it): never a packet, which no log has either.
+  What a way did with another list is not held against it, neither in the client's memory nor
+  in the server's hints.
+- WARP has none of this: its own beginnings are the app's (`warp.Noise`).
 
 **A session that stood still with its ways answering** (mended, core v0.82.0).
 Of two ways passed over one after the other, one could be left the one to carry

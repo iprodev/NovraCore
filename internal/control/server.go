@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
@@ -377,6 +378,9 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		for _, p := range profiles {
 			sum := Summary(p)
 			sum.Subscription = viewOf(subs[p.ID])
+			if s.Engine != nil {
+				sum.Unwritten = s.Engine.Unwritten(p.Chains)
+			}
 			out = append(out, sum)
 		}
 		return out, nil
@@ -622,6 +626,18 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 			return nil, err
 		}
 		return WARPView{Now: s.Engine.WARPNow(), Initial: places.Initial()}, nil
+
+	case MethodFirstsCheck:
+		var p FirstsParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		var res FirstsResult
+		if err := firsts.Check(p.Firsts); err != nil {
+			errors.As(err, &res.Wrong)
+			res.Error = err.Error()
+		}
+		return res, nil
 
 	case MethodRoutingImport, MethodRoutingCheck, MethodGeoInfo, MethodGeoUpdate, MethodGeoReset:
 		return s.routingCall(ctx, method, params)
