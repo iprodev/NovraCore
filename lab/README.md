@@ -69,5 +69,12 @@ together. It is told how many names there were, and how many looked so. `names.s
 over DNS by turns of two builds: straight to the server alone, the resolvers alone, and all
 open; `names.py` sums up what it wrote.
 
+`-rule begins` lets a flow over UDP go on only where its first packet is as `-begins` writes it,
+in the language of Xray and AmneziaWG (`-count 0` with it: all others are dropped from the first
+packet on); `-firsts` is what the server gives for a network, and `-settings` what the user has
+of their own. The kinds `quic-own`, `hop-own`, `h3-own` and `web-h3-own` are the ways that begin
+with what is written. `begins.sh` runs what core v0.98.0 was measured by; `begins.py` and
+`firstseq.py` read a capture and say what went first, and print no address.
+
 On a machine whose `net.ipv4.tcp_allowed_congestion_control` has no `cubic` netlab says that
 the operation is not permitted: write `reno bbr cubic` there first.

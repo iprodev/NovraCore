@@ -89,12 +89,12 @@ type options struct {
 	filled, swaps                   float64
 	beside                          int
 	most                            int
-	learn                           string
+	learn, firsts                   string
 }
 
 func main() {
 	var o options
-	var count, till, names, resets, dark, spare, bytesTo string
+	var count, till, names, resets, dark, spare, bytesTo, beginsWith string
 	flag.StringVar(&o.client, "client", "", "the client `program`")
 	flag.StringVar(&o.server, "server", "", "the server `program`")
 	flag.StringVar(&o.home, "home", "", "the client's home, kept between runs; one of its own if not given")
@@ -138,7 +138,9 @@ func main() {
 	flag.Float64Var(&o.up, "up", 3, "Mbit/s from it")
 	flag.Float64Var(&o.loss, "loss", 0.2, "per cent of the packets lost, each way")
 	flag.DurationVar(&o.lasts, "for", 100*time.Second, "how long the user is there")
-	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, dns, time, name, cut, bytes, or nothing")
+	flag.StringVar(&o.rule.kind, "rule", "", "what the filter goes by: count, stun, dns, begins, time, name, cut, bytes, or nothing")
+	flag.StringVar(&beginsWith, "begins", "", "with -rule begins: the packets a flow over UDP begins with that is let through, as Xray writes them, with | between")
+	flag.StringVar(&o.firsts, "firsts", "", "what the server gives to go first over UDP on each network, as JSON")
 	flag.DurationVar(&o.rule.cutAt, "cut-at", 0, "with -rule cut: when, after the user is there, every connection there is is stopped for good")
 	flag.DurationVar(&o.rule.cutEvery, "cut-every", 0, "with -rule cut: and again after so long, each time")
 	flag.DurationVar(&o.rule.cutDark, "cut-dark", 0, "with -rule cut: for how long nothing gets through at all then")
@@ -186,6 +188,10 @@ func main() {
 			fatal(err)
 		}
 		o.rule.hi = o.rule.lo
+	}
+	var err error
+	if o.rule.begins, err = newBegins(beginsWith); err != nil || (o.rule.kind == "begins") != (len(o.rule.begins) > 0) {
+		fatal(fmt.Errorf("-rule begins takes -begins: %v", err))
 	}
 	if _, err := fmt.Sscanf(bytesTo, "%d-%d", &o.rule.brings, &o.rule.bringsTo); err != nil {
 		if _, err := fmt.Sscanf(bytesTo, "%d", &o.rule.brings); err != nil {
@@ -593,7 +599,12 @@ func startServer(o *options, sv *space) (string, error) {
 		ways = nil
 		for _, k := range kinds {
 			in := inboundOf(k)
-			if i := slices.IndexFunc(ways, func(w any) bool { return w.(map[string]any)["listen"] == in["listen"] && in["type"] == "xhttp" }); i >= 0 {
+			if strings.HasPrefix(k, "hop") {
+				in["ports"], in["obfs"] = o.ports, "the lab's own password"
+			}
+			if i := slices.IndexFunc(ways, func(w any) bool {
+				return w.(map[string]any)["listen"] == in["listen"] && (in["type"] == "xhttp" || in["type"] == "quic")
+			}); i >= 0 {
 				if in["http3"] == true { // the same way in serves both
 					ways[i].(map[string]any)["http3"] = true
 				}
@@ -639,6 +650,9 @@ func startServer(o *options, sv *space) (string, error) {
 		"isp_list": "off", "exit": map[string]any{"allow_private": true}, "inbounds": ways, "users": []any{}}
 	if o.given != "" {
 		file["cdn"] = json.RawMessage(o.given)
+	}
+	if o.firsts != "" {
+		file["firsts"] = json.RawMessage(o.firsts)
 	}
 	b, _ := json.MarshalIndent(file, "", " ")
 	config := filepath.Join(dir, "config.json")

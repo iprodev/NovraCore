@@ -304,7 +304,8 @@ type rule struct {
 	// kind: "" for all; "count", so many packets of each connection, both
 	// ways together; "stun", the same, but for a flow over UDP that begins as
 	// a call does, which is let through whole; "dns", that but for one that
-	// begins with a DNS query; "time", for so long.
+	// begins with a DNS query; "begins", for one that does with the packets of begins, and
+	// for one whose first are some of them so far; "time", for so long.
 	kind   string
 	lo, hi int
 	// from and to bound how long, for "time".
@@ -336,7 +337,8 @@ type rule struct {
 	forget time.Duration
 	any    bool
 	// plain has the simple request of before count as a call's beginning too.
-	plain bool
+	plain  bool
+	begins begins
 	// inbound is what a packet of the server's on a connection not known, or
 	// forgotten, does: "pass", "drop", or "begin" one, which is no call.
 	inbound string
@@ -376,6 +378,7 @@ type flowSeen struct {
 	till                   time.Duration
 	white, cut             bool
 	hello                  stream
+	begun                  int  // how many packets of rule.begins it began with
 	began0                 bool // the first packet with something in it was read
 	again                  int  // how many connections were made over the port after the first
 	noTLS                  bool // and is none of TLS to a filter that goes by it
@@ -432,6 +435,9 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	call := proto == 17 && up && isCall(b[h+8:], r.plain)
 	if r.kind == "dns" {
 		call = proto == 17 && up && isQuery(b[h+8:])
+	}
+	if r.kind == "begins" {
+		call = false // known of a flow, not of a packet
 	}
 	toCDN := isCDN(k.server.Addr().String())
 	r.mu.Lock()
@@ -492,6 +498,14 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	if f.cut && !open {
 		return nil, nil, false
 	}
+	if r.kind == "begins" && proto == 17 && up && !f.white && f.begun >= 0 {
+		if !r.begins.is(f.begun, b[h+8:]) {
+			f.begun = -1 // and is none of them any more
+		} else if f.begun++; f.begun == len(r.begins) {
+			f.white = true
+			r.calls++
+		}
+	}
 	if s, ok := segmentOf(b, h); ok && proto == 6 && up && dst.Port() == 443 {
 		if s.flags&2 != 0 {
 			f.hello, f.began0, f.noTLS = stream{isn: s.seq, reads: r.reads, names: r.resets}, false, false
@@ -543,6 +557,8 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		stop = f.up+f.down >= f.most && (r.of == "" || proto == 6 && (r.of == "tcp" || (r.of == "cdn-tcp") == toCDN))
 	case r.kind == "stun", r.kind == "dns":
 		stop = proto == 17 && !f.white && f.up+f.down >= f.most
+	case r.kind == "begins":
+		stop = proto == 17 && !f.white && f.begun <= 0 && f.up+f.down >= f.most
 	case r.kind == "time":
 		stop = now.Sub(f.began) >= f.till
 	case r.kind == "cut":
