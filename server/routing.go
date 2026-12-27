@@ -249,36 +249,45 @@ func (r *routes) Decide(ctx context.Context, network string, dst transport.Addre
 	return r.outbound(tag)
 }
 
-func (r *routes) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (relay.Outbound, func() func(), error) {
-	ip, _ := dst.IP()
-	at := netip.AddrPortFrom(ip.Unmap(), dst.Port())
-	device := ""
-	if r.who != nil {
-		user, its := r.who(ctx)
-		device = user + "\x00" + its
+func (r *routes) DecideQUIC(ctx context.Context, dst transport.Address, name string) (relay.Outbound, func() func(), error) {
+	tag, err := r.where(ctx, router.Query{Network: "udp", Dst: dst, Name: name, Protocol: "quic"})
+	if err != nil {
+		return nil, nil, err
 	}
-	var tag string
-	if begins {
-		var err error
-		if tag, err = r.where(ctx, router.Query{Network: "udp", Dst: dst, Name: name, Protocol: "quic"}); err != nil {
-			return nil, nil, err
-		}
-	} else {
-		var different int
-		switch tag, different = r.ways.Of(device, at); different {
-		case 0:
-			out, err := r.Decide(ctx, "udp", dst, "", "")
-			return out, nil, err
-		case 1:
-		default:
-			return nil, nil, errWhichWay
-		}
+	return r.outboundQUIC(ctx, dst, tag)
+}
+
+func (r *routes) ContinueQUIC(ctx context.Context, dst transport.Address) (out relay.Outbound, opened func() func(), known bool, err error) {
+	switch tag, different := r.ways.Of(r.deviceTo(ctx, dst)); different {
+	case 0:
+		return nil, nil, false, nil
+	case 1:
+		out, opened, err = r.outboundQUIC(ctx, dst, tag)
+		return out, opened, true, err
 	}
+	return nil, nil, true, errWhichWay
+}
+
+// outboundQUIC returns the outbound of a tag for a flow of QUIC to dst, and what has it
+// remembered while that is open.
+func (r *routes) outboundQUIC(ctx context.Context, dst transport.Address, tag string) (relay.Outbound, func() func(), error) {
 	out, err := r.outbound(tag)
 	if err != nil {
 		return nil, nil, err
 	}
+	device, at := r.deviceTo(ctx, dst)
 	return out, func() func() { return r.ways.Took(device, at, tag) }, nil
+}
+
+// deviceTo returns what the ways of the device a stream is of are kept under, and dst, an
+// address, as they have it.
+func (r *routes) deviceTo(ctx context.Context, dst transport.Address) (device string, at netip.AddrPort) {
+	if r.who != nil {
+		user, its := r.who(ctx)
+		device = user + "\x00" + its
+	}
+	ip, _ := dst.IP()
+	return device, netip.AddrPortFrom(ip.Unmap(), dst.Port())
 }
 
 // where returns the tag of the outbound the rules send q to, or an error where they

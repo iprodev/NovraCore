@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,11 +22,13 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// byName is a router that blocks those that blocks says, and what goes on with a
-// connection where refused is set. It keeps what it was asked.
+// byName is a router that blocks the names that blocks says, and that knows of the
+// connection a flow goes on with where known is set, and refuses it with refused. It
+// keeps what it was asked.
 type byName struct {
 	names, protocols bool
 	blocks           func(name string) bool
+	known            bool
 	refused          error
 
 	mu           sync.Mutex
@@ -53,20 +56,25 @@ func (r *byName) Decide(_ context.Context, network string, _ transport.Address, 
 	return nil, nil
 }
 
-func (r *byName) DecideQUIC(_ context.Context, _ transport.Address, name string, begins bool) (Outbound, func() func(), error) {
-	r.say("quic %q %v", name, begins)
-	switch {
-	case begins && r.blocks != nil && r.blocks(name):
+func (r *byName) DecideQUIC(_ context.Context, _ transport.Address, name string) (Outbound, func() func(), error) {
+	r.say("quic %q", name)
+	if r.blocks != nil && r.blocks(name) {
 		return nil, nil, errors.New("blocked")
-	case !begins && r.refused != nil:
-		return nil, nil, r.refused
 	}
-	return nil, func() func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		r.open, r.opened = r.open+1, r.opened+1
-		return func() { r.mu.Lock(); r.open--; r.mu.Unlock() }
-	}, nil
+	return nil, r.flow, nil
+}
+
+func (r *byName) ContinueQUIC(context.Context, transport.Address) (Outbound, func() func(), bool, error) {
+	r.say("goes on")
+	return nil, r.flow, r.known, r.refused
+}
+
+// flow notes that one was opened, and that it is over.
+func (r *byName) flow() func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.open, r.opened = r.open+1, r.opened+1
+	return func() { r.mu.Lock(); r.open--; r.mu.Unlock() }
 }
 
 // flows is a relay with that router before a destination that keeps what it gets, and
@@ -172,15 +180,18 @@ func TestNamesOfQUIC(t *testing.T) {
 	goesOn := func(n int) []byte { return append([]byte{0x40 | byte(n)}, make([]byte, 1199)...) }
 	for what, tc := range map[string]struct {
 		sent  [][]byte
+		known bool
 		asked string
 	}{
-		"in one, with 0-RTT":              {one(), `quic "www.example.com" true`},
-		"in two, cut and mixed":           {hello(quicinitial.Version1, name), `quic "www.example.com" true`},
-		"in two, cut and mixed, version2": {hello(quicinitial.Version2, name), `quic "www.example.com" true`},
-		"a connection that goes on":       {[][]byte{goesOn(1), goesOn(2)}, `quic "" false`},
-		"a game":                          {[][]byte{[]byte("\x01first"), []byte("\x02second"), []byte("\x03third")}, `udp "" ""`},
+		"in one, with 0-RTT":               {one(), false, `quic "www.example.com"`},
+		"in two, cut and mixed":            {hello(quicinitial.Version1, name), false, `quic "www.example.com"`},
+		"in two, cut and mixed, version 2": {hello(quicinitial.Version2, name), false, `quic "www.example.com"`},
+		"a connection that goes on":        {[][]byte{goesOn(1), goesOn(2)}, true, `goes on`},
+		"one that is not known":            {[][]byte{goesOn(1), goesOn(2)}, false, `goes on, udp "" ""`},
+		"a game that begins with a letter": {[][]byte{[]byte("one"), []byte("two")}, false, `goes on, udp "" ""`},
+		"a game":                           {[][]byte{[]byte("\x01first"), []byte("\x02second"), []byte("\x03third")}, false, `udp "" ""`},
 	} {
-		f := newFlows(t, &byName{names: true})
+		f := newFlows(t, &byName{names: true, known: tc.known})
 		c := f.open(t, f.dst)
 		began := time.Now()
 		for _, d := range tc.sent {
@@ -198,8 +209,8 @@ func TestNamesOfQUIC(t *testing.T) {
 		if took := when[len(when)-1].Sub(began); took > sniffWait/2 {
 			t.Errorf("%s: it took %v", what, took)
 		}
-		if asked := f.r.said(); len(asked) != 1 || asked[0] != tc.asked {
-			t.Errorf("%s: the router was asked %q, want %q", what, asked, tc.asked)
+		if asked := strings.Join(f.r.said(), ", "); asked != tc.asked {
+			t.Errorf("%s: the router was asked %s, want %s", what, asked, tc.asked)
 		}
 		// Answers come back, more goes on, and the way it took is told as over once
 		// the flow is.
@@ -229,9 +240,9 @@ func TestNamesOfQUICThatDoNotCome(t *testing.T) {
 		waits bool
 		asked string
 	}{
-		"half a name":             {&byName{names: true}, "", sent[0], true, `quic "" true`},
-		"damaged":                 {&byName{names: true}, "", broken, false, `quic "" true`},
-		"rules for protocols":     {&byName{protocols: true}, "", sent[0], false, `quic "" true`},
+		"half a name":             {&byName{names: true}, "", sent[0], true, `quic ""`},
+		"damaged":                 {&byName{names: true}, "", broken, false, `quic ""`},
+		"rules for protocols":     {&byName{protocols: true}, "", sent[0], false, `quic ""`},
 		"a destination by a name": {&byName{names: true, protocols: true}, "localhost", sent[0], false, `udp "" "quic"`},
 	} {
 		f := newFlows(t, tc.r)
@@ -273,7 +284,7 @@ func TestARefusedQUICFlowIsSwallowed(t *testing.T) {
 		sent [][]byte
 	}{
 		"a blocked name":           {&byName{names: true, blocks: func(n string) bool { return n == name }}, hello(quicinitial.Version1, name)},
-		"goes on, two ways known":  {&byName{names: true, refused: errors.New("which way?")}, [][]byte{append([]byte{0x55}, make([]byte, 1199)...)}},
+		"goes on, two ways known":  {&byName{names: true, known: true, refused: errors.New("which way?")}, [][]byte{append([]byte{0x55}, make([]byte, 1199)...)}},
 		"blocked, no name is read": {&byName{protocols: true, blocks: func(n string) bool { return n == "" }}, hello(quicinitial.Version1, name)},
 	} {
 		f := newFlows(t, tc.r)
@@ -316,13 +327,23 @@ func TestAQUICFlowWhoseProxyFails(t *testing.T) {
 	if f.r.opened != 0 {
 		t.Error("the way of a flow that never was open is told as one")
 	}
+	// What is not known to be QUIC is ended at once, and can try again.
+	c = f.open(t, f.dst)
+	began = time.Now()
+	writeDatagram(c, []byte("a game"))
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) || time.Since(began) > 200*time.Millisecond {
+		t.Errorf("a game: %v after %v", err, time.Since(began))
+	}
 }
 
 type failingRouter struct{ *byName }
 
-func (r failingRouter) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func() func(), error) {
-	_, opened, _ := r.byName.DecideQUIC(ctx, dst, name, begins)
+func (r failingRouter) DecideQUIC(ctx context.Context, dst transport.Address, name string) (Outbound, func() func(), error) {
+	_, opened, _ := r.byName.DecideQUIC(ctx, dst, name)
 	return failing{}, opened, nil
+}
+func (r failingRouter) Decide(context.Context, string, transport.Address, string, string) (Outbound, error) {
+	return failing{}, nil
 }
 
 type failing struct{}

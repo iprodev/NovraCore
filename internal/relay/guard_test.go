@@ -54,13 +54,12 @@ func (r *byProtocol) Decide(_ context.Context, network string, _ transport.Addre
 	}
 	return nil, nil
 }
-func (r *byProtocol) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func() func(), error) {
-	protocol := ""
-	if begins {
-		protocol = "quic"
-	}
-	out, err := r.Decide(ctx, "udp", dst, name, protocol)
+func (r *byProtocol) DecideQUIC(ctx context.Context, dst transport.Address, name string) (Outbound, func() func(), error) {
+	out, err := r.Decide(ctx, "udp", dst, name, "quic")
 	return out, nil, err
+}
+func (r *byProtocol) ContinueQUIC(context.Context, transport.Address) (Outbound, func() func(), bool, error) {
+	return nil, nil, false, nil
 }
 
 // tcpKeeper takes connections and keeps what comes over them.
