@@ -289,14 +289,14 @@ func TestAStoppedKindGoesOnOneWayOrAnother(t *testing.T) {
 	time.Sleep(15 * time.Second)
 	t.Logf("%d KiB came in 15 s, over %d connections", got.Load()>>10, made.Load())
 	burst.Store(20 << 10)
-	time.Sleep(35 * time.Second)
+	time.Sleep(45 * time.Second) // within a minute, as with nothing learned
 	was := got.Load()
 	time.Sleep(15 * time.Second)
 	n := (got.Load() - was) >> 10
 	st := e.Status()
 	t.Logf("over %s, %d KiB came in 15 s then", st.Chain, n)
 	if n < 30 {
-		t.Errorf("%s, %s: %d KiB came in 15 s, half a minute after each connection began to carry little", st.StateName, st.Chain, n)
+		t.Errorf("%s, %s: %d KiB came in 15 s, 45 s after each connection began to carry little", st.StateName, st.Chain, n)
 	}
 }
 

@@ -240,7 +240,7 @@ func (c *Conn) uncorkLocked() {
 	}
 	c.corked = false
 	if len(c.held) > 0 && c.werr == nil {
-		_, c.werr = c.sealLocked(c.held)
+		c.werr = c.sealLocked(c.held)
 	}
 	c.held = nil
 }
@@ -478,43 +478,51 @@ func (c *Conn) Write(p []byte) (int, error) {
 		return 0, c.werr
 	}
 	if c.corked {
-		first := len(c.held) == 0
-		c.held = append(c.held, p...)
-		if first && len(c.held) < corkMax {
+		if len(c.held) == 0 && len(p) < corkMax {
+			c.held = append(c.held, p...)
 			return len(p), nil
 		}
-		c.uncorkLocked()
-		if c.werr != nil {
+		held := c.held
+		c.corked, c.held = false, nil
+		if c.werr = c.sealLocked(held, p); c.werr != nil {
 			return 0, c.werr
 		}
 		return len(p), nil
 	}
-	return c.sealLocked(p)
-}
-
-// sealLocked encrypts p and writes it in one piece. Under c.wmu.
-func (c *Conn) sealLocked(p []byte) (int, error) {
-	out := make([]byte, 0, len(p)+(len(p)/maxPlaintext+1)*(2+16))
-	for rest := p; len(rest) > 0; {
-		n := min(len(rest), maxPlaintext)
-		at := len(out)
-		out = append(out, 0, 0)
-		var err error
-		out, err = c.send.Encrypt(out, nil, rest[:n])
-		if err != nil {
-			return 0, err
-		}
-		size := len(out) - at - 2
-		if size > 0xffff {
-			return 0, errors.New("noise: message too long")
-		}
-		binary.BigEndian.PutUint16(out[at:], uint16(size))
-		rest = rest[n:]
-	}
-	if _, err := c.rw.Write(out); err != nil {
+	if err := c.sealLocked(p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// sealLocked encrypts each of parts by itself, and writes them in one piece: the first can
+// be read before all of the next is there, which a network may stop on its way. Under c.wmu.
+func (c *Conn) sealLocked(parts ...[]byte) error {
+	size := 0
+	for _, p := range parts {
+		size += len(p) + (len(p)/maxPlaintext+1)*(2+16)
+	}
+	out := make([]byte, 0, size)
+	for _, rest := range parts {
+		for len(rest) > 0 {
+			n := min(len(rest), maxPlaintext)
+			at := len(out)
+			out = append(out, 0, 0)
+			var err error
+			out, err = c.send.Encrypt(out, nil, rest[:n])
+			if err != nil {
+				return err
+			}
+			size := len(out) - at - 2
+			if size > 0xffff {
+				return errors.New("noise: message too long")
+			}
+			binary.BigEndian.PutUint16(out[at:], uint16(size))
+			rest = rest[n:]
+		}
+	}
+	_, err := c.rw.Write(out)
+	return err
 }
 
 // Close closes the underlying stream.

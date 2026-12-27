@@ -2447,7 +2447,9 @@ exchange and protocol (ALPN) it answers with, for each name, again every
 is in the clear; it had always been X25519MLKEM768 and h2, whatever the
 site did); each end's first things go in one piece (the Noise channel is
 corked from its first write to its second, or 5 ms: the hello with the
-first frames, the welcome with the first answers); a Noise write goes
+first frames, the welcome with the first answers, each a message of its own
+since core v0.91.0: a welcome can be read though the network stops the 16 kB
+of answers that came with it); a Noise write goes
 below in one write, and a way's writer puts what is ready, up to 64 kB,
 in one, so that TLS makes records of its own size (up to 16 kB) and not
 one of 4131 bytes per 4 kB message and one per small frame; the server's
