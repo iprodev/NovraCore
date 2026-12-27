@@ -17,8 +17,10 @@ import (
 	"strings"
 	"time"
 
+	ap "github.com/apernet/quic-go"
 	"github.com/quic-go/quic-go"
 
+	"github.com/iprodev/novracore/internal/bbrtry"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/phase"
@@ -331,8 +333,8 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		pc = udpway.Scramble(pc, s.obfs)
 	}
 	pc = answers(pc, b)
-	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, peer, s.tls, quicConfig(s.obfs != ""))
+	tr := &ap.Transport{Conn: pc}
+	conn, err := tr.Dial(ctx, peer, s.tls, APConfig(s.obfs != ""))
 	if err != nil {
 		tr.Close()
 		pc.Close()
@@ -345,6 +347,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
 	phase.Mark(ctx, phase.Handshake)
+	bbrtry.Use(conn)
 	closeAll := func() {
 		conn.CloseWithError(0, "")
 		tr.Close()
@@ -355,7 +358,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		closeAll()
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
-	sc := QUICStream(conn, stream)
+	sc := APStream(conn, stream)
 	if dl, ok := ctx.Deadline(); ok {
 		sc.SetDeadline(dl)
 	}
@@ -372,7 +375,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		closeAll()
 	}}
 	if hopper != nil {
-		l.ports = quicPorts{hopper, conn}
+		l.ports = apPorts{hopper, conn}
 	}
 	return l.agreedOn(agreed), nil
 }
@@ -414,6 +417,36 @@ func (p peerFixed) SetWriteBuffer(n int) error {
 	}
 	return nil
 }
+
+// APConfig, APStream and apPorts are quicConfig, QUICStream and quicPorts for the changed
+// quic-go: measuring only.
+func APConfig(obfs bool) *ap.Config {
+	c := quicConfig(obfs)
+	return &ap.Config{KeepAlivePeriod: c.KeepAlivePeriod, MaxIdleTimeout: c.MaxIdleTimeout, HandshakeIdleTimeout: c.HandshakeIdleTimeout,
+		InitialStreamReceiveWindow: c.InitialStreamReceiveWindow, MaxStreamReceiveWindow: c.MaxStreamReceiveWindow,
+		InitialConnectionReceiveWindow: c.InitialConnectionReceiveWindow, MaxConnectionReceiveWindow: c.MaxConnectionReceiveWindow, InitialPacketSize: c.InitialPacketSize}
+}
+
+func APStream(conn *ap.Conn, s *ap.Stream) net.Conn { return apStream{s, conn} }
+
+type apStream struct {
+	*ap.Stream
+	conn *ap.Conn
+}
+
+func (s apStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
+func (s apStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
+func (s apStream) Close() error {
+	s.Stream.CancelRead(0)
+	return s.Stream.Close()
+}
+
+type apPorts struct {
+	*udpway.Hopper
+	conn *ap.Conn
+}
+
+func (p apPorts) RTT() time.Duration { return p.conn.ConnectionStats().SmoothedRTT }
 
 // quicStream is a QUIC stream as a connection.
 type quicStream struct {

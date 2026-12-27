@@ -10,8 +10,9 @@ import (
 	"net"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/apernet/quic-go"
 
+	"github.com/iprodev/novracore/internal/bbrtry"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/udpway"
@@ -71,7 +72,7 @@ func (q *quicInbound) serve(ctx context.Context, socks *udpway.Sockets) error {
 		socks.Close()
 		tr.Close()
 	}()
-	ln, err := tr.Listen(q.tls, session.QUICConfig(q.obfs != ""))
+	ln, err := tr.Listen(q.tls, session.APConfig(q.obfs != ""))
 	if err != nil {
 		return err
 	}
@@ -90,13 +91,14 @@ func (q *quicInbound) serve(ctx context.Context, socks *udpway.Sockets) error {
 
 func (q *quicInbound) conn(ctx context.Context, conn *quic.Conn) {
 	defer conn.CloseWithError(0, "")
+	bbrtry.Use(conn)
 	actx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
 	stream, err := conn.AcceptStream(actx)
 	cancel()
 	if err != nil {
 		return
 	}
-	sc := session.QUICStream(conn, stream)
+	sc := session.APStream(conn, stream)
 	defer sc.Close()
 	sc.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
 	secured, err := session.Handshake(sc, q.session)
