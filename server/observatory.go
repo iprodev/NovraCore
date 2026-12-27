@@ -360,7 +360,7 @@ func dialerOf(out Outbound) func(ctx context.Context, network, addr string) (net
 		if err != nil {
 			return nil, err
 		}
-		return through.DialStream(ctx, dst)
+		return through.dialStream(ctx, dst, connectTime)
 	}
 }
 

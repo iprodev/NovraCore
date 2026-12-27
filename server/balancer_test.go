@@ -3,7 +3,10 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -249,5 +252,37 @@ func TestAnotherProxyTakesTheConnection(t *testing.T) {
 	}
 	if good.asked.Load() == 0 {
 		t.Error("the good one took nothing")
+	}
+}
+
+// Of a proxy that says nothing at all no more is waited for than there is time to go on to
+// another; where there is none, it has all the time there is.
+func TestASilentProxyIsNotWaitedFor(t *testing.T) {
+	dst, err := transport.ParseAddress("192.0.2.7:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Routing{Outbounds: poolOf("w1", "w2", "alone", "http"), Balancers: []Balancer{{Tag: "b", Selector: []string{"w"}}, {Tag: "one", Selector: []string{"alone"}}, {Tag: "h", Selector: []string{"http", "alone"}}}}
+	for tag, want := range map[string][]time.Duration{
+		"b": {connectTimeOfMany, connectTimeOfMany, connectTime}, "one": {connectTime}, "alone": {connectTime}, "http": {connectTime},
+	} {
+		rt, err := newRoutes(r, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var waited []time.Duration
+		for _, p := range rt.outbounds {
+			p.dial = func(_ context.Context, server string, within time.Duration) (net.Conn, error) {
+				waited = append(waited, within)
+				return nil, errors.New("i/o timeout")
+			}
+		}
+		if _, err := rt.to(tag, "tcp").DialStream(t.Context(), dst); err == nil {
+			t.Errorf("%s: a silent proxy answered", tag)
+		}
+		// Of two both were asked, and then one again or none.
+		if len(waited) > len(want) || !slices.Equal(waited, want[:len(waited)]) || len(waited) < min(len(want), 2) {
+			t.Errorf("%s: it waited %v, want %v", tag, waited, want)
+		}
 	}
 }

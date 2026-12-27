@@ -107,6 +107,11 @@ const (
 	// restAfterFailure is how long a proxy's server that did not answer
 	// is left alone.
 	restAfterFailure = 30 * time.Second
+	// connectTime is how long a proxy's server may take to take a connection, and
+	// connectTimeOfMany that where a balancer has another proxy to go on to: a relay
+	// gives up after 15 seconds in all.
+	connectTime       = 15 * time.Second
+	connectTimeOfMany = 4 * time.Second
 )
 
 // Validate checks the routing without reading the files it names.
@@ -444,20 +449,23 @@ func (d *destined) outbound() (relay.Outbound, error) {
 }
 
 func (d *destined) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	return d.dial(ctx, func(p *pool) (net.Conn, error) { return p.DialStream(ctx, dst) })
+	return d.dial(ctx, func(p *pool, within time.Duration) (net.Conn, error) { return p.dialStream(ctx, dst, within) })
 }
 
 func (d *destined) DialPacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	return d.dial(ctx, func(p *pool) (net.Conn, error) { return p.DialPacket(ctx, dst) })
+	return d.dial(ctx, func(p *pool, within time.Duration) (net.Conn, error) { return p.dialPacket(ctx, dst, within) })
 }
 
 // dial dials through the outbound. Where that does not answer and a balancer chose it, the
 // balancer chooses another proxy, twice at most: it leaves alone those that did not answer.
-func (d *destined) dial(ctx context.Context, through func(p *pool) (net.Conn, error)) (net.Conn, error) {
+func (d *destined) dial(ctx context.Context, through func(p *pool, within time.Duration) (net.Conn, error)) (net.Conn, error) {
 	noProxy := func(tag string) bool { return d.r.outbounds[tag] == nil || d.r.rests(tag) }
 	for tries := 0; ; tries++ {
-		p := d.r.outbounds[d.tag]
-		conn, err := through(p)
+		p, within := d.r.outbounds[d.tag], connectTime
+		if d.by != nil && len(d.by.tags) > 1 && tries < 2 {
+			within = connectTimeOfMany
+		}
+		conn, err := through(p, within)
 		if err == nil || d.by == nil || tries == 2 || ctx.Err() != nil || !p.rests() {
 			return conn, err
 		}
@@ -471,15 +479,26 @@ func (d *destined) dial(ctx context.Context, through func(p *pool) (net.Conn, er
 
 // pool is an outbound: its servers, taken in turn.
 type pool struct {
-	o      Outbound
-	keep   func(*net.UDPConn) error
+	o    Outbound
+	keep func(*net.UDPConn) error
+	// dial connects to one of the servers, which has within to take the connection.
+	dial   func(ctx context.Context, server string, within time.Duration) (net.Conn, error)
 	next   atomic.Uint64
 	mu     sync.Mutex
 	failed map[string]time.Time
 }
 
 func newPool(o Outbound, keep func(*net.UDPConn) error) *pool {
-	return &pool{o: o, keep: keep, failed: map[string]time.Time{}}
+	return &pool{o: o, keep: keep, failed: map[string]time.Time{}, dial: func(ctx context.Context, server string, within time.Duration) (net.Conn, error) {
+		return (&net.Dialer{Timeout: within}).DialContext(ctx, "tcp", server)
+	}}
+}
+
+// socks returns the client of one of the servers.
+func (p *pool) socks(server string, within time.Duration) *socks5.Client {
+	return &socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password, Keep: p.keep, Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return p.dial(ctx, addr, within)
+	}}
 }
 
 // order is the pool's servers to try: in turn, those that failed lately
@@ -529,15 +548,17 @@ func (p *pool) result(server string, err error) {
 	}
 }
 
-func (p *pool) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
+func (p *pool) dialStream(ctx context.Context, dst transport.Address, within time.Duration) (net.Conn, error) {
 	var last error
 	for _, server := range p.order() {
 		var conn net.Conn
 		var err error
 		if p.o.Type == OutboundHTTP {
-			conn, err = httpConnect(ctx, server, p.o.Username, p.o.Password, dst)
+			if conn, err = p.dial(ctx, server, within); err == nil {
+				conn, err = httpConnect(ctx, conn, p.o.Username, p.o.Password, dst)
+			}
 		} else {
-			conn, err = (&socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password}).DialStream(ctx, dst)
+			conn, err = p.socks(server, within).DialStream(ctx, dst)
 		}
 		p.result(server, err)
 		if err == nil {
@@ -552,13 +573,13 @@ func (p *pool) DialStream(ctx context.Context, dst transport.Address) (net.Conn,
 	return nil, fmt.Errorf("outbound %s: %w", p.o.Tag, last)
 }
 
-func (p *pool) DialPacket(ctx context.Context, dst transport.Address) (net.Conn, error) {
+func (p *pool) dialPacket(ctx context.Context, dst transport.Address, within time.Duration) (net.Conn, error) {
 	if p.o.Type == OutboundHTTP {
 		return nil, fmt.Errorf("outbound %s: an HTTP proxy carries no UDP", p.o.Tag)
 	}
 	var last error
 	for _, server := range p.order() {
-		conn, err := (&socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password, Keep: p.keep}).DialPacket(ctx, dst)
+		conn, err := p.socks(server, within).DialPacket(ctx, dst)
 		p.result(server, err)
 		if err == nil {
 			return conn, nil
@@ -571,12 +592,8 @@ func (p *pool) DialPacket(ctx context.Context, dst transport.Address) (net.Conn,
 	return nil, fmt.Errorf("outbound %s: %w", p.o.Tag, last)
 }
 
-// httpConnect reaches dst through an HTTP proxy with CONNECT.
-func httpConnect(ctx context.Context, server, user, password string, dst transport.Address) (net.Conn, error) {
-	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", server)
-	if err != nil {
-		return nil, err
-	}
+// httpConnect reaches dst through an HTTP proxy, which conn is to, with CONNECT.
+func httpConnect(ctx context.Context, conn net.Conn, user, password string, dst transport.Address) (net.Conn, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(dl)
 	}
