@@ -38,9 +38,9 @@ type byName struct {
 	open, opened int
 }
 
-func (r *byName) Names() bool     { return r.names }
-func (r *byName) Protocols() bool { return r.protocols }
-func (r *byName) Attrs() bool     { return r.attrs }
+func (r *byName) Names() bool       { return r.names }
+func (r *byName) Protocols() bool   { return r.protocols }
+func (r *byName) Attrs(uint16) bool { return r.attrs }
 
 func (r *byName) say(format string, a ...any) {
 	r.mu.Lock()

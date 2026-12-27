@@ -678,11 +678,12 @@ type Server struct {
 type Router interface {
 	// Names reports whether destinations known by their address are decided by
 	// the name an application wants there too, Protocols whether any are
-	// by what it speaks, and Attrs by what its HTTP request says. What the
-	// application sends first says all that, and is read for it only then.
+	// by what it speaks, and Attrs whether any on that port are by what an HTTP
+	// request says. What the application sends first says all that, and is read
+	// for it only then.
 	Names() bool
 	Protocols() bool
-	Attrs() bool
+	Attrs(port uint16) bool
 	// Decide says how dst, over network ("tcp" or "udp"), is reached: by
 	// the server itself (a nil Outbound) or through an Outbound; an
 	// error refuses it. seen is what the application's first bytes said, where
@@ -884,7 +885,7 @@ func (s *Server) sniffs(network string, dst transport.Address) bool {
 		return false
 	}
 	_, isIP := dst.IP()
-	return (s.Route.Protocols() || isIP && s.Route.Names() || network == "tcp" && s.Route.Attrs()) && s.permits(dst)
+	return (s.Route.Protocols() || isIP && s.Route.Names() || network == "tcp" && s.Route.Attrs(dst.Port())) && s.permits(dst)
 }
 
 // permits reports whether the policy permits dst, as far as is known before a
@@ -916,10 +917,10 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 	if command == CmdFramed {
 		app = NewFramedConn(stream)
 	}
-	var seen Seen
-	first, name := router.ReadFirst(app, sniffWait, s.Route.Attrs())
-	seen.Name, seen.Protocol = name, router.Protocol(first)
-	if s.Route.Attrs() {
+	head := s.Route.Attrs(dst.Port())
+	first, name := router.ReadFirst(app, sniffWait, head)
+	seen := Seen{Name: name, Protocol: router.Protocol(first)}
+	if head {
 		seen.Attrs = router.Attrs(first)
 	}
 	var conn net.Conn

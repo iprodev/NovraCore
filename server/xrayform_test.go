@@ -106,7 +106,7 @@ func TestWhatARoutingCannotSay(t *testing.T) {
 		`{"rules": [{"port": 1, "outboundTag": "direct", "outbound": "block"}]}`:                            "one of the two",
 		`{"rules": [{"port": 1, "outbound": "direct", "action": "block"}]}`:                                 "action",
 		`{"rules": [{"port": 1, "outbound": "direct", "colour": "red"}]}`:                                   `unknown field "colour"`,
-		`{"rules": [{"sourceIP": ["192.0.2.1"], "source_ip": ["192.0.2.2"], "outbound": "direct"}]}`:            "source_ip: it is there twice",
+		`{"rules": [{"sourceIP": ["192.0.2.1"], "source_ip": ["192.0.2.2"], "outbound": "direct"}]}`:        "source_ip: it is there twice",
 		`{"rules": {}}`:                   "rules: a list",
 		`{"rules": [7]}`:                  "rules[0]: not a JSON object",
 		`[]`:                              "not a JSON object",

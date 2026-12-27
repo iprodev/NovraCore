@@ -275,7 +275,6 @@ type Router struct {
 	names    bool // a rule fits by name
 	sniff    bool // a rule fits by protocol
 	addrs    bool // a rule fits by address
-	attrs    bool // a rule fits by what an HTTP request says
 	asker    bool // a rule fits by who asks
 	strategy string
 	resolve  Resolver
@@ -452,7 +451,6 @@ func (c Config) compile(o *Options) (*Router, error) {
 		r.names = r.names || !rule.names.empty()
 		r.sniff = r.sniff || len(rule.protocols) > 0
 		r.addrs = r.addrs || rule.hasAddrs()
-		r.attrs = r.attrs || len(rule.attrs) > 0
 		r.asker = r.asker || rule.users != nil || rule.from != nil || len(rule.inbounds) > 0
 	}
 	return r, nil
@@ -703,9 +701,11 @@ func (r *Router) Sniffs() bool { return r != nil && (r.names || r.sniff) }
 // which is read from what it sends first even where its name is given.
 func (r *Router) Protocols() bool { return r != nil && r.sniff }
 
-// Attrs reports whether any rule fits by what an HTTP request says (Attrs), for
-// which the whole of its head has to be read.
-func (r *Router) Attrs() bool { return r != nil && r.attrs }
+// Attrs reports whether any rule fits by what an HTTP request to that port says
+// (Attrs), for which the whole of its head has to be read.
+func (r *Router) Attrs(port uint16) bool {
+	return r != nil && slices.ContainsFunc(r.rules, func(rule rule) bool { return len(rule.attrs) > 0 && rule.onPort(port) })
+}
 
 // AsksWho reports whether any rule fits by who asks: Query.User, Sources and
 // Inbounds.
@@ -813,7 +813,7 @@ func (r *rule) admits(q *Query, port uint16) bool {
 	if len(r.protocols) > 0 && !r.protocols[q.Protocol] {
 		return false
 	}
-	if len(r.ports) > 0 && !slices.ContainsFunc(r.ports, func(p [2]uint16) bool { return port >= p[0] && port <= p[1] }) {
+	if !r.onPort(port) {
 		return false
 	}
 	for key, expr := range r.attrs {
@@ -824,6 +824,11 @@ func (r *rule) admits(q *Query, port uint16) bool {
 	return (r.users == nil || r.users.has(q.User)) &&
 		(r.from == nil || slices.ContainsFunc(q.Sources, r.from.fitsAddr)) &&
 		(len(r.inbounds) == 0 || slices.ContainsFunc(q.Inbounds, func(tag string) bool { return r.inbounds[tag] }))
+}
+
+// onPort reports whether port is one of the rule's.
+func (r *rule) onPort(port uint16) bool {
+	return len(r.ports) == 0 || slices.ContainsFunc(r.ports, func(p [2]uint16) bool { return port >= p[0] && port <= p[1] })
 }
 
 // Names is a set of names, as a list of sites holds them.

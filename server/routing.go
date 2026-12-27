@@ -163,8 +163,6 @@ func (r *Routing) check() error {
 		if tags[b.Tag] {
 			return fmt.Errorf("routing: balancers[%d]: tag %q is taken", i, b.Tag)
 		}
-	}
-	for _, b := range r.Balancers {
 		tags[b.Tag] = true
 	}
 	known := func(tag string) bool { return tag == "" || tags[tag] }
@@ -291,9 +289,9 @@ func waitsFor(rule RoutingRule) bool {
 	})
 }
 
-func (r *routes) Names() bool     { return r.router.Names() }
-func (r *routes) Protocols() bool { return r.protocols }
-func (r *routes) Attrs() bool     { return r.router.Attrs() }
+func (r *routes) Names() bool            { return r.router.Names() }
+func (r *routes) Protocols() bool        { return r.protocols }
+func (r *routes) Attrs(port uint16) bool { return r.router.Attrs(port) }
 
 var (
 	// errBlocked is a destination the routing refuses.

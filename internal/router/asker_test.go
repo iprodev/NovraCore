@@ -37,8 +37,8 @@ func TestRulesOfAServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !r.AsksWho() || !r.Attrs() || r.Protocols() {
-		t.Errorf("what it asks: who %v, attrs %v, protocols %v", r.AsksWho(), r.Attrs(), r.Protocols())
+	if !r.AsksWho() || !r.Attrs(80) || r.Attrs(443) || r.Protocols() {
+		t.Errorf("what it asks: who %v, attrs %v and %v, protocols %v", r.AsksWho(), r.Attrs(80), r.Attrs(443), r.Protocols())
 	}
 	post := map[string]string{":method": "POST", ":path": "/x", "user-agent": "Curl/8"}
 	for name, c := range map[string]struct {
