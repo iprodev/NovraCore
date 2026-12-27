@@ -46,7 +46,7 @@ func TestWaysOverUDPAtASecondAddress(t *testing.T) {
 	ways := map[string]int{"relay > quic > direct": 2, "relay > xhttp:h3": 2, "relay > webrtc > direct": 1, "relay > webrtc:relay > direct": 1}
 	for _, c := range p.Chains {
 		for way := range ways {
-			if !strings.HasPrefix(c.Stages(), way) {
+			if !strings.HasPrefix(c.Stages(), way) || c.BeginsWithOwn() {
 				continue
 			}
 			ways[way]--

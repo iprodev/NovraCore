@@ -32,7 +32,7 @@ func TestWhatLinksGiveOfTheFormsOfACDN(t *testing.T) {
 		t.Helper()
 		names, by := waysOf(t, ts)
 		if got := strings.Join(names, ", "); got != "cdn:whole, cdn:decoy, cdn:oob, cdn:split, cdn:disorder, cdn:records, cdn:pieces, cdn:sni, "+
-			"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3" {
+			"xhttp:whole, xhttp:decoy, xhttp:oob, xhttp:split, xhttp:disorder, xhttp:records, xhttp:pieces, xhttp:sni, xhttp:h3-stun, xhttp:h3, xhttp:h3-own" {
 			t.Fatalf("the ways: %s", got)
 		}
 		for _, n := range names {
