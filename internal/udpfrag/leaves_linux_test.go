@@ -187,6 +187,11 @@ func TestWhatLeaves(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
+	// Package net tries once what the system can, with its loopback addresses, which
+	// the namespace does not have: one socket for IPv4 and IPv6 would be of IPv4 alone.
+	if c, err := net.ListenPacket("udp", ":0"); err == nil {
+		c.Close()
+	}
 	l := &line{}
 	set, done := make(chan error, 1), make(chan struct{})
 	go func() {
