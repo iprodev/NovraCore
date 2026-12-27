@@ -82,6 +82,9 @@ fuzz:
 	$(GO) test -run '^$$' -fuzz FuzzReadCapsules -fuzztime $(FUZZTIME) ./internal/masque
 	$(GO) test -run '^$$' -fuzz FuzzName -fuzztime $(FUZZTIME) ./internal/router
 	$(GO) test -run '^$$' -fuzz FuzzParseList -fuzztime $(FUZZTIME) ./internal/router
+	$(GO) test -run '^$$' -fuzz FuzzQUICName -fuzztime $(FUZZTIME) ./internal/router
+	$(GO) test -run '^$$' -fuzz FuzzOpen -fuzztime $(FUZZTIME) ./internal/quicinitial
+	$(GO) test -run '^$$' -fuzz FuzzFrames -fuzztime $(FUZZTIME) ./internal/quicinitial
 	$(GO) test -run '^$$' -fuzz FuzzExchange -fuzztime $(FUZZTIME) ./internal/tundns
 	$(GO) test -run '^$$' -fuzz FuzzWritePackets -fuzztime $(FUZZTIME) ./internal/netstack
 

@@ -1833,6 +1833,31 @@ for none), a date their access ends (none for never), and can be turned off.
   goes by the server's routing, or by one not saved yet: the outbound, the
   rule that sent it there (or `default`; `torrents` for a public tracker's name
   while torrents are blocked), and the addresses looked up.
+- **Names over QUIC** (`router.ReadFirstDatagrams`, `internal/quicinitial`, core
+  v0.94.0). A client behind a tunnel device asks for addresses, so where a rule is for
+  a name the server reads it from what the application sends first: from TLS and HTTP
+  over TCP, and from the first packets of QUIC. Before that all that browsers open
+  over HTTP/3 went by its address, around the rules for its name. Those packets are
+  protected with keys made of the connection ID that is in them (RFC 9001, 5.2; RFC
+  9369 for version 2), which hides nothing from anyone on the way. A browser's
+  ClientHello, with a post-quantum key share, fills two datagrams, its pieces mixed
+  and the name cut on purpose; they are put together by their offsets. The name is
+  waited for no longer than 300 ms after the first datagram and in no more than 8;
+  then, and at once where the first cannot be read, the address decides, as it always
+  did. What was held goes on in its order. What begins no QUIC connection (calls,
+  games, DNS) waits for nothing, and where no rule is for a name or a protocol nothing
+  is read. With Encrypted ClientHello the name is the one in the clear, as over TCP.
+  - A flow that is refused, because its name is blocked, or its proxy does not answer
+    or carries no UDP, is not ended at once: for 30 s what comes is thrown away. Were
+    it ended, the browser's next datagram would begin another, perhaps without the
+    whole name, and that would go by its address. The browser goes on to TCP by itself.
+  - A connection can go on in another flow: from another port, where a browser finds
+    the line worse, or after a pause in which its flow was given up. That one begins
+    with a packet (its first byte 0x40 to 0x7f) that gives no name. It goes to the
+    outbound that the connections of the same device to the same address and port go
+    to, or went to within the last five minutes (`router.Ways`: 1,024 of a device,
+    65,536 of all). If some went one way and some another it is refused, and the
+    browser stays on the port it had; if none is known, the address decides.
 - **Torrents** (`internal/torrents`, `server/torrents.go`, core v0.92.0) go nowhere
   unless the routing says `"torrents": "allow"`, on every server, with a routing or
   without: a provider that is told of what a user shared turns the machine off. It
@@ -3782,7 +3807,8 @@ internal/
   tundev/           the system's TUN device and the routing into it (Linux)
   tundns/           the resolver a tunnel device's applications get
   sockmark/         the mark that keeps the engine's own sockets out of its device
-  router/           rules, lists and decisions; the name in a first packet
+  router/           rules, lists and decisions; the name in what is sent first
+  quicinitial/      opens the first packets of QUIC, which everybody can, and their keys
   torrents/         what of a server's users is BitTorrent, refused as it goes by
   udpfrag/          keeps a server's UDP sockets from sending fragments
   discovery/        ladder

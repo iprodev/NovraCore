@@ -66,6 +66,49 @@ func readData(r io.Reader, p []byte, n int) (int, error) {
 	return n, nil
 }
 
+// datagrams reads a stream's datagrams, and goes on where a deadline cut one off.
+type datagrams struct {
+	r io.Reader
+	// head is what was read of the next one's length, and part of it itself.
+	head  [2]byte
+	heads int
+	part  []byte
+}
+
+// next returns the next datagram, for the caller to keep.
+func (d *datagrams) next() ([]byte, error) {
+	for d.heads < len(d.head) {
+		n, err := d.r.Read(d.head[d.heads:])
+		d.heads += n
+		if err != nil && d.heads < len(d.head) {
+			return nil, err
+		}
+	}
+	size := int(binary.BigEndian.Uint16(d.head[:]))
+	if d.part == nil {
+		d.part = make([]byte, 0, size)
+	}
+	for len(d.part) < size {
+		n, err := d.r.Read(d.part[len(d.part):size])
+		d.part = d.part[:len(d.part)+n]
+		if err != nil && len(d.part) < size {
+			return nil, err
+		}
+	}
+	p := d.part
+	d.heads, d.part = 0, nil
+	return p, nil
+}
+
+// read reads the next datagram into p, as readDatagram does.
+func (d *datagrams) read(p []byte) (int, error) {
+	if d.heads == 0 {
+		return readDatagram(d.r, p)
+	}
+	next, err := d.next()
+	return copy(p, next), err
+}
+
 // packetConn is the client's end of a stream after Packet: a datagram
 // socket connected to the destination that was asked for.
 type packetConn struct {
@@ -137,9 +180,9 @@ func (c *packetConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWr
 
 // relayPackets carries datagrams between the stream and the UDP socket
 // until either fails, ctx is cancelled, or nothing has passed for
-// packetIdleTimeout. It closes both. look, if not nil, is shown the first
-// datagrams that go out (Guard.First).
-func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn, look func(p []byte) (more bool, err error)) {
+// packetIdleTimeout. It closes both. from reads those of the stream. look, if
+// not nil, is shown the first datagrams that go out (Guard.First).
+func relayPackets(ctx context.Context, stream net.Conn, from *datagrams, conn net.Conn, look func(p []byte) (more bool, err error)) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 		stream.Close()
@@ -154,7 +197,7 @@ func relayPackets(ctx context.Context, stream net.Conn, conn net.Conn, look func
 		defer conn.Close()
 		buf := make([]byte, MaxDatagram)
 		for {
-			n, err := readDatagram(stream, buf)
+			n, err := from.read(buf)
 			if err != nil {
 				return
 			}
