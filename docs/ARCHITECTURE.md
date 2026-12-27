@@ -1834,7 +1834,7 @@ for none), a date their access ends (none for never), and can be turned off.
   rule that sent it there (or `default`; `torrents` for a public tracker's name
   while torrents are blocked), and the addresses looked up.
 - **Names over QUIC** (`router.ReadFirstDatagrams`, `internal/quicinitial`, core
-  v0.93.0). A client behind a tunnel device asks for addresses, so where a rule is for
+  v0.94.0). A client behind a tunnel device asks for addresses, so where a rule is for
   a name the server reads it from what the application sends first: from TLS and HTTP
   over TCP, and from the first packets of QUIC. Before that all that browsers open
   over HTTP/3 went by its address, around the rules for its name. Those packets are
