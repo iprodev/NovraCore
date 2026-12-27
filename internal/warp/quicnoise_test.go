@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"math/big"
 	"net"
 	"testing"
@@ -17,24 +16,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 )
-
-// The keys of RFC 9001's sample (Appendix A.1).
-func TestQUICInitialKeys(t *testing.T) {
-	dcid, _ := hex.DecodeString("8394c8f03e515708")
-	key, iv, hp, err := quicInitialKeys(dcid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, got := range map[string][]byte{
-		"1f369613dd76d5467730efcbe3b1a22d": key,
-		"fa044b2f42a3fd3b46fb255c":         iv,
-		"9f50449e04a0e810283a1e9933adedd2": hp,
-	} {
-		if hex.EncodeToString(got) != name {
-			t.Errorf("got %x, want %s", got, name)
-		}
-	}
-}
 
 // The QUIC packet that goes first is one a QUIC server takes for the
 // start of a connection: it answers it.

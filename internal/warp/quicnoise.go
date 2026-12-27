@@ -6,12 +6,12 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hkdf"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+
+	"github.com/iprodev/novracore/internal/quicinitial"
 )
 
 // NoiseQUIC makes the first datagram of noise the first packet of a QUIC
@@ -21,42 +21,6 @@ import (
 // such. Nothing follows it: the endpoint, which is no QUIC server, drops
 // it.
 const NoiseQUIC = "quic"
-
-// quicV1Salt is QUIC version 1's initial salt (RFC 9001, 5.2).
-var quicV1Salt = []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
-
-// quicInitialKeys returns the client's Initial packet protection keys for
-// a destination connection ID (RFC 9001, 5.2): the AEAD key, the IV and
-// the header protection key.
-func quicInitialKeys(dcid []byte) (key, iv, hp []byte, err error) {
-	initial, err := hkdf.Extract(sha256.New, dcid, quicV1Salt)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	client, err := expandLabel(initial, "client in", 32)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if key, err = expandLabel(client, "quic key", 16); err != nil {
-		return nil, nil, nil, err
-	}
-	if iv, err = expandLabel(client, "quic iv", 12); err != nil {
-		return nil, nil, nil, err
-	}
-	hp, err = expandLabel(client, "quic hp", 16)
-	return key, iv, hp, err
-}
-
-// expandLabel is TLS 1.3's HKDF-Expand-Label with an empty context.
-func expandLabel(secret []byte, label string, length int) ([]byte, error) {
-	full := "tls13 " + label
-	info := make([]byte, 0, 4+len(full))
-	info = binary.BigEndian.AppendUint16(info, uint16(length))
-	info = append(info, byte(len(full)))
-	info = append(info, full...)
-	info = append(info, 0)
-	return hkdf.Expand(sha256.New, secret, string(info), length)
-}
 
 // quicClientHello returns the ClientHello Go's QUIC client sends for name,
 // from a connection whose source connection ID is scid.
@@ -114,7 +78,7 @@ func quicInitial(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, iv, hp, err := quicInitialKeys(dcid)
+	key, iv, hp, err := quicinitial.ClientKeys(quicinitial.Version1, dcid)
 	if err != nil {
 		return nil, err
 	}
