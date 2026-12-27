@@ -107,9 +107,9 @@ const (
 	// restAfterFailure is how long a proxy's server that did not answer
 	// is left alone.
 	restAfterFailure = 30 * time.Second
-	// connectTime is how long a proxy's server may take to take a connection, and
-	// connectTimeOfMany that where a balancer has another proxy to go on to: a relay
-	// gives up after 15 seconds in all.
+	// connectTime is how long a proxy's server may take to take a connection and let
+	// the server in, and connectTimeOfMany that where a balancer has another proxy to go
+	// on to: a relay gives up after 15 seconds in all.
 	connectTime       = 15 * time.Second
 	connectTimeOfMany = 4 * time.Second
 	// udpRefused is how long a proxy that refused to carry UDP is not chosen for it.
@@ -497,19 +497,22 @@ type pool struct {
 	dial   func(ctx context.Context, server string, within time.Duration) (net.Conn, error)
 	next   atomic.Uint64
 	mu     sync.Mutex
-	failed map[string]time.Time
-	noUDP  time.Time // when it refused to carry UDP
+	failed map[string]time.Time // servers that did not answer, and when
+	// unreached are those of them that were not reached, or let nobody in: the others may
+	// have waited for a destination that does not answer itself.
+	unreached map[string]time.Time
+	noUDP     time.Time // when it refused to carry UDP
 }
 
 func newPool(o Outbound, keep func(*net.UDPConn) error) *pool {
-	return &pool{o: o, keep: keep, failed: map[string]time.Time{}, dial: func(ctx context.Context, server string, within time.Duration) (net.Conn, error) {
+	return &pool{o: o, keep: keep, failed: map[string]time.Time{}, unreached: map[string]time.Time{}, dial: func(ctx context.Context, server string, within time.Duration) (net.Conn, error) {
 		return (&net.Dialer{Timeout: within}).DialContext(ctx, "tcp", server)
 	}}
 }
 
 // socks returns the client of one of the servers.
 func (p *pool) socks(server string, within time.Duration) *socks5.Client {
-	return &socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password, Keep: p.keep, Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
+	return &socks5.Client{Server: server, Username: p.o.Username, Password: p.o.Password, Within: within, Keep: p.keep, Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
 		return p.dial(ctx, addr, within)
 	}}
 }
@@ -541,30 +544,43 @@ func (p *pool) refusesUDP() bool {
 	return !p.noUDP.IsZero() && time.Since(p.noUDP) < udpRefused
 }
 
-// rests reports whether none of its servers answered when it was asked last, a short
+// rests reports whether none of its servers was reached when it was tried last, a short
 // while ago.
 func (p *pool) rests() bool {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, s := range p.o.Servers {
-		if t, ok := p.failed[s]; !ok || now.Sub(t) >= restAfterFailure {
+		if t, ok := p.unreached[s]; !ok || now.Sub(t) >= restAfterFailure {
 			return false
 		}
 	}
 	return true
 }
 
-func (p *pool) result(server string, err error) {
+// result notes how one of the servers did.
+func (p *pool) result(ctx context.Context, server string, err error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return // whoever wanted it is gone
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err == nil {
-		delete(p.failed, server)
-		return
-	}
 	var de *transport.DialError
-	if !errors.As(err, &de) { // the proxy's own refusal is no failure of it
-		p.failed[server] = time.Now()
+	var ue *socks5.UnreachedError
+	switch refused := errors.As(err, &de); {
+	case errors.As(err, &ue):
+		p.unreached[server] = time.Now()
+		if !refused {
+			p.failed[server] = time.Now()
+		}
+	case err == nil:
+		delete(p.failed, server)
+		delete(p.unreached, server)
+	default:
+		delete(p.unreached, server)
+		if !refused { // the proxy's own refusal is no failure of it
+			p.failed[server] = time.Now()
+		}
 	}
 }
 
@@ -574,13 +590,15 @@ func (p *pool) dialStream(ctx context.Context, dst transport.Address, within tim
 		var conn net.Conn
 		var err error
 		if p.o.Type == OutboundHTTP {
-			if conn, err = p.dial(ctx, server, within); err == nil {
+			if conn, err = p.dial(ctx, server, within); err != nil {
+				err = &socks5.UnreachedError{Err: err}
+			} else {
 				conn, err = httpConnect(ctx, conn, p.o.Username, p.o.Password, dst)
 			}
 		} else {
 			conn, err = p.socks(server, within).DialStream(ctx, dst)
 		}
-		p.result(server, err)
+		p.result(ctx, server, err)
 		if err == nil {
 			return conn, nil
 		}
@@ -600,7 +618,7 @@ func (p *pool) dialPacket(ctx context.Context, dst transport.Address, within tim
 	var last error
 	for _, server := range p.order() {
 		conn, err := p.socks(server, within).DialPacket(ctx, dst)
-		p.result(server, err)
+		p.result(ctx, server, err)
 		if err == nil {
 			return conn, nil
 		}
@@ -647,7 +665,11 @@ func httpConnect(ctx context.Context, conn net.Conn, user, password string, dst 
 		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusProxyAuthRequired {
 			code = transport.DialNotAllowed
 		}
-		return nil, &transport.DialError{Code: code, Err: fmt.Errorf("the proxy answered %s", resp.Status)}
+		err := &transport.DialError{Code: code, Err: fmt.Errorf("the proxy answered %s", resp.Status)}
+		if resp.StatusCode == http.StatusProxyAuthRequired {
+			return nil, &socks5.UnreachedError{Err: err}
+		}
+		return nil, err
 	}
 	conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {

@@ -209,8 +209,8 @@ func (r *Routing) selected(beginnings []string) []string {
 }
 
 // known is what is known of each outbound: seen, by an observatory (nil for one it does not
-// try, or did not yet); rests, whether it did not answer a connection a short while ago;
-// and noUDP, whether it refused to carry UDP.
+// try, or did not yet); rests, whether it was not reached a short while ago; and noUDP,
+// whether it refused to carry UDP.
 type known struct {
 	seen         func(tag string) *sight
 	rests, noUDP func(tag string) bool

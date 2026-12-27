@@ -3,9 +3,11 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -339,5 +341,84 @@ func TestUDPDoesNotGoPastTheProxies(t *testing.T) {
 			t.Fatalf("UDP goes to %q, %v; the other carries it", to.tag, err)
 		}
 		conn.Close()
+	}
+}
+
+// A proxy is left alone where it is the one that does not answer, and not where what was
+// wanted through it does not: phones ask for hosts that are gone all day.
+func TestAProxyIsNotBlamedForADestination(t *testing.T) {
+	dst, err := transport.ParseAddress("192.0.2.7:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// says answers each connection with these, one after each thing it reads, and closes it
+	// then, or, with hold, waits.
+	says := func(hold bool, answers ...string) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					buf := make([]byte, 512)
+					for _, a := range answers {
+						if _, err := c.Read(buf); err != nil {
+							return
+						}
+						io.WriteString(c, a)
+					}
+					c.Read(buf)
+					if hold {
+						c.Read(buf)
+					}
+				}()
+			}
+		}()
+		return ln.Addr().String()
+	}
+	const greets, refuses = "\x05\x00", "\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00"
+	gone, away := context.WithCancel(t.Context())
+	away()
+	for name, c := range map[string]struct {
+		kind, server string
+		ctx          context.Context
+		rests        bool
+	}{
+		"nothing listens":                      {OutboundSOCKS5, "127.0.0.1:1", nil, true},
+		"it takes connections and is silent":   {OutboundSOCKS5, says(true), nil, true},
+		"it takes connections and closes them": {OutboundSOCKS5, says(false), nil, true},
+		"it wants a password":                  {OutboundSOCKS5, says(true, "\x05\xff"), nil, true},
+		"it waits for the destination":         {OutboundSOCKS5, says(true, greets), nil, false},
+		"it gives the destination up":          {OutboundSOCKS5, says(false, greets), nil, false},
+		"it says the destination is gone":      {OutboundSOCKS5, says(false, greets, refuses), nil, false},
+		"who asked is gone":                    {OutboundSOCKS5, "127.0.0.1:1", gone, false},
+		"no HTTP proxy listens":                {OutboundHTTP, "127.0.0.1:1", nil, true},
+		"an HTTP proxy wants a password":       {OutboundHTTP, says(false, "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n"), nil, true},
+		"an HTTP proxy waits":                  {OutboundHTTP, says(true), nil, false},
+		"an HTTP proxy finds nobody":           {OutboundHTTP, says(false, "HTTP/1.1 502 No\r\nContent-Length: 0\r\n\r\n"), nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newPool(Outbound{Tag: "w", Type: c.kind, Servers: []string{c.server}}, nil)
+			ctx, cancel := context.WithTimeout(cmp.Or(c.ctx, t.Context()), 600*time.Millisecond)
+			defer cancel()
+			began := time.Now()
+			if _, err := p.dialStream(ctx, dst, 200*time.Millisecond); err == nil {
+				t.Fatal("it got through")
+			}
+			if took := time.Since(began); c.rests && took > 500*time.Millisecond {
+				t.Errorf("it was waited for %v", took)
+			}
+			if p.rests() != c.rests {
+				t.Errorf("it is left alone: %v", p.rests())
+			}
+		})
 	}
 }
