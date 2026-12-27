@@ -352,6 +352,7 @@ func TestWhichWayOverShortConnectionsIsTaken(t *testing.T) {
 		t.Fatal("the server takes no short connections")
 	}
 	all, some := proof{asked: true, health: healthy, came: transport.ShortProofSize}, proof{asked: true, came: 4 << 10}
+	one := proof{asked: true, health: healthy, came: transport.ProofSize}
 	for n, tc := range []struct {
 		name             string
 		did              proof
@@ -359,7 +360,8 @@ func TestWhichWayOverShortConnectionsIsTaken(t *testing.T) {
 		takes, new, left bool // what comes of it: taken, still to be seen, short ones left for a while
 	}{
 		{"all came", all, false, false, true, false, false},
-		{"all came, over one", all, true, false, true, false, true},
+		{"all came, over one", one, true, false, true, false, true},
+		{"all came, and there are to be no more", all, true, false, false, false, true},
 		{"some came", some, false, false, false, false, true},
 		{"none known of", proof{}, true, false, false, false, true},
 		{"some came, and nothing else connected", some, false, true, true, true, false},
