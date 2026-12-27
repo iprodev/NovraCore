@@ -35,6 +35,9 @@ type ownFirsts struct {
 	// texts are what a chain was last seen with on a network, for what the engine saw of it
 	// (steady.go) to be forgotten when that changes.
 	texts map[string]string
+	// told is what was written for the network the device was on, by the server, when those
+	// that listen were last told that a profile is not what it was (tellWritten).
+	told map[string]string
 }
 
 // ownLast is what is known of the beginnings on a network, each by firsts.Digest: Good, the
@@ -127,6 +130,23 @@ func (e *Engine) Unwritten(chains []config.Chain) (places []int) {
 		}
 	}
 	return places
+}
+
+// tellWritten tells those that listen that the profile connected has other ways than it had
+// (Unwritten), where what its server peer gives for network is not what it was.
+func (e *Engine) tellWritten(network, peer string) {
+	texts := firsts.Digest(e.firstsOn(network, peer))
+	o := &e.own
+	o.mu.Lock()
+	changed := o.told[peer] != texts
+	if o.told == nil || len(o.told) >= ownMost {
+		o.told = map[string]string{}
+	}
+	o.told[peer] = texts
+	o.mu.Unlock()
+	if id := e.Status().Profile; changed && id != "" {
+		e.TellProfile(id)
+	}
 }
 
 // ownKind is the kind of way c is, for which of the beginnings gets through: to a CDN is

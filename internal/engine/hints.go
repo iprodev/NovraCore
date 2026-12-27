@@ -87,6 +87,7 @@ func (e *Engine) askHints(ctx context.Context, ch *chain.Chain, peer, network st
 		if hints.You != (relay.Place{}) {
 			m.RememberPlace(network, hints.You)
 		}
+		e.tellWritten(network, peer)
 		return
 	}
 }
