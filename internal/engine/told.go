@@ -101,10 +101,13 @@ type untold struct {
 func (u *untold) nameFared(network string, c config.Chain, n relay.NameTry) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.nameFaredLocked(network+"\x00"+c.Digest(), n)
+}
+
+func (u *untold) nameFaredLocked(key string, n relay.NameTry) {
 	if u.names == nil || len(u.names) >= 256 {
 		u.names = map[string][]relay.NameTry{}
 	}
-	key := network + "\x00" + c.Digest()
 	names := append(u.names[key], n)
 	u.names[key] = names[max(0, len(names)-relay.MostNames):]
 }
@@ -113,17 +116,15 @@ func (u *untold) nameFared(network string, c config.Chain, n relay.NameTry) {
 // towards several addresses at once, and is told of once, as it fared best.
 func (u *untold) firstFared(network string, c config.Chain, n relay.NameTry) {
 	u.mu.Lock()
-	for i, had := range u.names[network+"\x00"+c.Digest()] {
-		if had.Name == n.Name {
-			if n.Fate != relay.NameSilent {
-				u.names[network+"\x00"+c.Digest()][i].Fate = n.Fate
-			}
-			u.mu.Unlock()
-			return
-		}
+	defer u.mu.Unlock()
+	key := network + "\x00" + c.Digest()
+	i := slices.IndexFunc(u.names[key], func(had relay.NameTry) bool { return had.Name == n.Name })
+	switch {
+	case i < 0:
+		u.nameFaredLocked(key, n)
+	case n.Fate != relay.NameSilent:
+		u.names[key][i].Fate = n.Fate
 	}
-	u.mu.Unlock()
-	u.nameFared(network, c, n)
 }
 
 // takeNames is before, and those noted of c on network since.
