@@ -15,7 +15,7 @@ jobs:
       - name: several addresses, IPv6 too
         run: |
           go test -race -count=1 ./internal/udpsrc ./internal/udpway ./internal/rtc
-          go test -race -count=3 -run 'TestWaysOverUDPAtASecondAddress|TestWebRTC|TestNoSocketSendsFragments|TestXHTTPOverHTTP3|TestTheWaysOfPhaseTwo' ./server
+          for i in 1 2 3; do go test -race -count=1 -run 'TestWaysOverUDPAtASecondAddress|TestWebRTC|TestNoSocketSendsFragments|TestXHTTPOverHTTP3|TestTheWaysOfPhaseTwo' ./server || exit 1; done
       - name: tests that failed on a busy machine, on one
         run: |
           for i in 1 2 3 4; do (while :; do :; done) & done
