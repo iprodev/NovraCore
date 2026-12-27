@@ -14,7 +14,6 @@ jobs:
           go-version-file: go.mod
       - name: several addresses, IPv6 too
         run: |
-          sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" go test -count=3 -v -run 'TestAnswersFromEachAddress' ./internal/udpsrc
           go test -race -count=1 ./internal/udpsrc ./internal/udpway ./internal/rtc
           go test -race -count=3 -run 'TestWaysOverUDPAtASecondAddress|TestWebRTC|TestNoSocketSendsFragments|TestXHTTPOverHTTP3|TestTheWaysOfPhaseTwo' ./server
       - name: tests that failed on a busy machine, on one
