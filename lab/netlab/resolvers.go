@@ -198,9 +198,10 @@ func (r *resolver) told() string {
 // port53 is what the network does with port 53.
 type port53 struct {
 	operator bool // takes every query to its own resolver
+	letters  letters
 
 	mu sync.Mutex
-	// shut is what of it is closed: "resolvers", "itself-udp", "itself-tcp".
+	// shut is what of it is closed: "resolvers", "resolvers-tcp", "itself-udp", "itself-tcp".
 	shut map[string]bool
 	took map[netip.AddrPort]netip.Addr // where a client's port had gone
 
@@ -238,6 +239,9 @@ func (p *port53) passes(b []byte, up bool) bool {
 		return true
 	}
 	at := netip.AddrFrom4([4]byte(far))
+	if b[9] == 17 && !p.letters.passes(near, b[h+8:], up) {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.operator {
@@ -253,7 +257,7 @@ func (p *port53) passes(b []byte, up bool) bool {
 		return true
 	}
 	if at.String() != serverAddr {
-		return !p.shut["resolvers"]
+		return !p.shut["resolvers"] && !(b[9] == 6 && p.shut["resolvers-tcp"])
 	}
 	switch what := map[byte]string{6: "itself-tcp", 17: "itself-udp"}[b[9]]; {
 	case p.shut[what]:
@@ -306,6 +310,9 @@ func (p *port53) told(rs []*resolver) string {
 		if r.asked.Load() > 0 {
 			out = append(out, r.told())
 		}
+	}
+	if p.letters.by != "" {
+		out = append(out, p.letters.told())
 	}
 	return fmt.Sprintf("port 53: the server itself had %d packets over UDP, %d over TCP, and sent %d; %s", p.udp.Load(), p.tcp.Load(), p.back.Load(), strings.Join(out, "; "))
 }

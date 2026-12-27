@@ -61,5 +61,13 @@ carry; `ports.sh` uses `-client-ports`. They run in the folder that has `bin/`, 
 programs as `client-NAME` and `server-NAME`, `src/`, this branch, and `logs/`; `LAB` names
 another.
 
+`-letters` is a filter that goes by the letters of the names asked for over UDP: what asks for
+more than 16 names that look like base32 of its last 32 gets nothing more, either way. A name
+looks so when it has a label of 16 characters or more, and all such labels are a-z and 2-7
+alone. `socket` counts by the client's port, as such a filter does; `phone`, all it asks
+together. It is told how many names there were, and how many looked so. `names.sh` runs the way
+over DNS by turns of two builds: straight to the server alone, the resolvers alone, and all
+open; `names.py` sums up what it wrote.
+
 On a machine whose `net.ipv4.tcp_allowed_congestion_control` has no `cubic` netlab says that
 the operation is not permitted: write `reno bbr cubic` there first.
