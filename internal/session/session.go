@@ -103,6 +103,7 @@ func checkProtocol(p string) error {
 type leg struct {
 	conn   io.ReadWriteCloser // *noise.Conn, or the many it is made of (bundle)
 	raw    net.Conn           // what the handshake ran over, for deadlines
+	under  net.Conn           // the connection below, where raw does not say its addresses; nil, raw does
 	close  func()
 	resume bool // the server keeps sessions that can move
 	leaves bool // and lets their ways go when asked (noise.Leave)

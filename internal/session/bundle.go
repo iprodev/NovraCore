@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -44,6 +45,9 @@ const (
 	// shortSetup is how many packets making a connection takes, where the system does not
 	// say.
 	shortSetup = 20
+	// portsFor is for how long a port a connection was made from counts as used
+	// (usedLocked).
+	portsFor = 5 * time.Minute
 	// A connection that could not be made is tried again after shortRetry, twice as long
 	// each time in a row, shortRetryMost at the most.
 	shortRetry     = 250 * time.Millisecond
@@ -91,6 +95,10 @@ type bundle struct {
 	setup   int           // how many making the last one took
 	setups  []int         // and the last setupsKept
 	share   int
+	// ports are the device's own ports they were made from, each with the address it went
+	// to: of the last portsFor at the most, since portsAt, and of as long before.
+	ports   [2]map[netip.AddrPort]struct{}
+	portsAt time.Time
 }
 
 // connect makes a way's connection to the server: one, or, where it was learned that the
@@ -228,6 +236,7 @@ func (b *bundle) add(l *leg) {
 		return
 	}
 	b.n++
+	again := b.usedLocked(l, time.Now())
 	b.share = max(b.t.left(b.lim, b.packets, b.setup), short.Least)
 	h := short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: tookOf(l)}
 	b.mu.Unlock()
@@ -238,14 +247,42 @@ func (b *bundle) add(l *leg) {
 		return
 	}
 	if sc, err := b.st.Add(c, h, l.meter); err == nil { // it is closed where the stream is over
-		go b.watch(sc)
+		go b.watch(sc, again)
 	}
+}
+
+// usedLocked reports whether another of b's connections was made from l's port to the same
+// address a while ago, twice portsFor at the most. Under mu.
+func (b *bundle) usedLocked(l *leg, now time.Time) bool {
+	at := l.raw
+	if l.under != nil {
+		at = l.under
+	}
+	if at == nil {
+		return false
+	}
+	local, ok := at.LocalAddr().(*net.TCPAddr)
+	remote, known := at.RemoteAddr().(*net.TCPAddr)
+	if !ok || !known || local.Port == 0 {
+		return false
+	}
+	if b.ports[0] == nil || now.Sub(b.portsAt) >= portsFor {
+		b.ports[1], b.ports[0], b.portsAt = b.ports[0], map[netip.AddrPort]struct{}{}, now
+	}
+	key := netip.AddrPortFrom(remote.AddrPort().Addr().Unmap(), uint16(local.Port))
+	_, used := b.ports[0][key]
+	if !used {
+		_, used = b.ports[1][key]
+	}
+	b.ports[0][key] = struct{}{}
+	return used
 }
 
 // watch waits for c to be over, and learns of how it ended. Where the far end lets one
 // after another go before anything came on them, the next are made one at a time, and later
-// and later.
-func (b *bundle) watch(c *short.Conn) {
+// and later. Again, that its port was used before (usedLocked): that the network stopped it
+// says nothing then, as it may have counted on from where that one was done.
+func (b *bundle) watch(c *short.Conn, again bool) {
 	<-c.Done()
 	barren := c.Barren()
 	n, stopped := c.Over()
@@ -264,9 +301,9 @@ func (b *bundle) watch(c *short.Conn) {
 	}
 	b.mu.Unlock()
 	if stopped {
-		b.t.log.Debug("the network stopped a short connection before all of its share came", "after packets", packets, "lived", roundTime(c.Lived()))
+		b.t.log.Debug("the network stopped a short connection before all of its share came", "after packets", packets, "lived", roundTime(c.Lived()), "port used before", again)
 	}
-	if barren {
+	if barren || stopped && again {
 		return // it says nothing of the network
 	}
 	b.lim.ShortOver(packets, stopped)

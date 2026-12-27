@@ -4,6 +4,8 @@ package session
 
 import (
 	"context"
+	"net"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -195,6 +197,43 @@ func TestTheShareOfAShortConnection(t *testing.T) {
 		if got := b.worthLocked(tc.packets); got != (tc.share > 0) {
 			t.Errorf("%+v: worth it: %v", tc, got)
 		}
+	}
+}
+
+// placed is a connection from one address to another.
+type placed struct {
+	net.Conn
+	from, to string
+}
+
+func (p placed) LocalAddr() net.Addr  { return net.TCPAddrFromAddrPort(netip.MustParseAddrPort(p.from)) }
+func (p placed) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(netip.MustParseAddrPort(p.to)) }
+
+// A port the device had for another of them in the last minutes, to the same address, is
+// known: what is stopped over it says nothing of the network.
+func TestAPortThatWasUsedBefore(t *testing.T) {
+	b, now := &bundle{}, time.Now()
+	for i, tc := range []struct {
+		from, to string
+		after    time.Duration
+		used     bool
+	}{
+		{"192.0.2.7:40000", "203.0.113.5:443", 0, false},
+		{"192.0.2.7:40002", "203.0.113.5:443", time.Second, false},
+		{"192.0.2.7:40000", "203.0.113.5:443", 2 * time.Second, true},
+		{"192.0.2.7:40000", "203.0.113.6:443", 3 * time.Second, false},
+		{"192.0.2.7:40002", "203.0.113.5:443", portsFor + time.Second, true},
+		{"192.0.2.7:40004", "203.0.113.5:443", 2*portsFor + 2*time.Second, false},
+		{"192.0.2.7:40002", "203.0.113.5:443", 2*portsFor + 3*time.Second, true},
+		{"192.0.2.7:40004", "203.0.113.5:443", 5 * portsFor, true}, // of the last there were
+		{"192.0.2.7:40002", "203.0.113.5:443", 6 * portsFor, false},
+	} {
+		if got := b.usedLocked(&leg{raw: placed{from: tc.from, to: tc.to}}, now.Add(tc.after)); got != tc.used {
+			t.Errorf("%d: from %s to %s after %v: used before: %v", i, tc.from, tc.to, tc.after, got)
+		}
+	}
+	if b.usedLocked(&leg{}, now) {
+		t.Error("used before, where it is not known")
 	}
 }
 

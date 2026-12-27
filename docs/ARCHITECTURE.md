@@ -3009,10 +3009,11 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   megabyte waiting in the session.
 - *It goes on learning.* How many packets each short connection carried is kept, of the last
   twenty-four, and whether it was stopped before its share was used up: P comes down to the
-  second least of those that were, unless more than three others for each that was went
-  farther, or as far but for a seventh, and were not. (Some are stopped by chance: over a
-  port that one had before which was stopped, or went far, a few in a hundred and fewer. All
-  of XHTTP's are done at half of P, and none goes much farther.) Where even the least share does not fit the
+  second least of those that were, unless more than three others went farther for each that
+  did not. One that is stopped over a port which another had in the last minutes is left out:
+  the network may have counted on from there, or have stopped that one. (A system picks its
+  ports at random, so that this happens to a few in a hundred where hundreds are made in a
+  minute.) Where even the least share does not fit the
   network counts something else, time perhaps: it is left for an hour, and ways go as they did.
   One connection comes in the place of the short ones then, at both ends at once: these may
   all be stopped, and the far end hear on none of them that they are done with.
