@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -247,6 +248,26 @@ func (c *countedConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteTo has the stream below write itself out where it can, as it then holds
+// a buffer only while there is something in it, and counts what goes.
+func (c *countedConn) WriteTo(w io.Writer) (int64, error) {
+	if from, ok := c.Conn.(io.WriterTo); ok {
+		return from.WriteTo(&receivedWriter{w, c.c})
+	}
+	return io.Copy(w, struct{ io.Reader }{c})
+}
+
+// receivedWriter counts what is written to it as received.
+type receivedWriter struct {
+	io.Writer
+	c *counters
+}
+
+func (w *receivedWriter) Write(p []byte) (int, error) {
+	w.c.received.Add(uint64(len(p)))
+	return w.Writer.Write(p)
+}
+
 // halfCloser is a stream of which one direction can be ended.
 type halfCloser interface{ CloseWrite() error }
 
@@ -265,6 +286,9 @@ type countedPacketConn struct {
 	net.PacketConn
 	c *counters
 }
+
+// WaitDatagram implements transport.DatagramWaiter.
+func (c *countedPacketConn) WaitDatagram() error { return transport.WaitDatagram(c.PacketConn) }
 
 func (c *countedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	n, addr, err := c.PacketConn.ReadFrom(p)

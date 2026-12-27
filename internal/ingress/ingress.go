@@ -38,12 +38,25 @@ type Device interface {
 	// ReadPacket waits for the next IP packet an application sent and
 	// copies it into p, which has room for the MTU.
 	ReadPacket(p []byte) (int, error)
-	// WritePacket sends an IP packet to the application it is for.
+	// WritePacket sends an IP packet to the application it is for. It
+	// keeps nothing of p, and is called from several goroutines at once.
 	WritePacket(p []byte) error
-	// MTU returns the size of the largest packet the device carries.
+	// MTU returns the size of the largest packet the device carries. One
+	// that takes larger packets of TCP from here says so by being a
+	// netstack.LargeOutlet too.
 	MTU() int
 	// Close makes ReadPacket return.
 	Close() error
+}
+
+// A BatchDevice is a Device that hands over all the packets that are waiting in
+// it at once.
+type BatchDevice interface {
+	Device
+	// ReadPackets waits for a packet and returns how many it put in bufs:
+	// that one, and those that were waiting behind it. Each of bufs has
+	// room for the MTU, and is cut to the size of its packet.
+	ReadPackets(bufs [][]byte) (int, error)
 }
 
 // A Dialer reaches the destinations applications ask for.
@@ -100,7 +113,18 @@ const (
 	maxFlows = 2048
 	// maxDatagram is the largest datagram carried.
 	maxDatagram = 65535
+	// batch is how many packets are taken from a BatchDevice at once, if
+	// as many are waiting: what an application sends goes into the device
+	// some ten packets at a time, and more where it sends fast.
+	batch = 32
 )
+
+// datagramBuffers hold one datagram each while it is carried. A flow that waits
+// for one has none.
+var datagramBuffers = sync.Pool{New: func() any {
+	b := make([]byte, maxDatagram)
+	return &b
+}}
 
 // Own are the device's own networks, as the phone's VPN and the Linux
 // device are given them (mobile, tundev): the device and its resolver.
@@ -155,38 +179,45 @@ func Start(dev Device, dial Dialer, resolver Resolver, log *slog.Logger) (*Ingre
 	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log,
 		unreached: logsum.New(log, slog.LevelDebug, "a destination was not reached", logEvery)}
 	in.ctx, in.cancel = context.WithCancel(context.Background())
-	gateway, err := netstack.NewGateway(dev.MTU(), in)
+	gateway, err := netstack.NewGateway(dev.MTU(), dev, in, log)
 	if err != nil {
 		in.cancel()
 		return nil, err
 	}
 	in.gateway = gateway
-	go func() {
-		buf := make([]byte, dev.MTU())
-		for {
-			n, err := dev.ReadPacket(buf)
-			if err != nil {
-				if in.ctx.Err() == nil {
-					log.Warn("the tunnel device stopped", "err", err)
-				}
-				return
-			}
-			gateway.WritePacket(buf[:n])
-		}
-	}()
-	go func() {
-		buf := make([]byte, dev.MTU())
-		for {
-			n, err := gateway.ReadPacket(buf)
-			if err != nil {
-				return
-			}
-			if err := dev.WritePacket(buf[:n]); err != nil && in.ctx.Err() == nil && !errors.Is(err, os.ErrClosed) {
-				log.Debug("a packet was not written to the tunnel device", "err", err)
-			}
-		}
-	}()
+	go in.read()
 	return in, nil
+}
+
+// read hands the gateway what applications send, until the device ends.
+func (in *Ingress) read() {
+	var err error
+	if dev, ok := in.dev.(BatchDevice); ok {
+		mtu := dev.MTU()
+		all, bufs := make([]byte, batch*mtu), make([][]byte, batch)
+		for i := range bufs {
+			bufs[i] = all[i*mtu:][:mtu:mtu]
+		}
+		var n int
+		for {
+			if n, err = dev.ReadPackets(bufs); err != nil {
+				break
+			}
+			in.gateway.WritePackets(bufs[:n])
+		}
+	} else {
+		buf := make([]byte, in.dev.MTU())
+		var n int
+		for {
+			if n, err = in.dev.ReadPacket(buf); err != nil {
+				break
+			}
+			in.gateway.WritePacket(buf[:n])
+		}
+	}
+	if in.ctx.Err() == nil {
+		in.log.Warn("the tunnel device stopped", "err", err)
+	}
 }
 
 // Close stops the ingress and closes its device. Everything in flight
@@ -315,7 +346,7 @@ func (in *Ingress) Refuses(flow netstack.Flow) bool {
 }
 
 // Datagrams implements netstack.Handler: the first datagram of a flow.
-func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
+func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 	defer conn.Close()
 	if in.flows.Add(1) > maxFlows {
 		in.flows.Add(-1)
@@ -332,13 +363,16 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 	var seen Seen
 	if in.dial.Sniffs() {
 		// The flow began with a datagram, which is there to be read.
-		first = make([]byte, maxDatagram)
+		buf := datagramBuffers.Get().(*[]byte)
 		conn.SetReadDeadline(time.Now().Add(sniffTime))
-		n, err := conn.Read(first)
+		n, err := conn.Read(*buf)
+		if err == nil {
+			first = append([]byte{}, (*buf)[:n]...)
+		}
+		datagramBuffers.Put(buf)
 		if err != nil {
 			return
 		}
-		first = first[:n]
 		seen.Protocol = router.DatagramProtocol(first)
 	}
 	ctx, cancel := context.WithTimeout(in.ctx, dialTime)
@@ -360,60 +394,61 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn net.Conn) {
 	})
 	defer stop()
 
-	// A flow lives while datagrams pass, either way. Each direction
-	// pushes the other's deadline along with its own.
-	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
-	alive := func() bool { return time.Since(time.Unix(0, last.Load())) < flowIdle }
+	// A flow lives while datagrams pass, either way. A direction in which
+	// none has come for that long looks when the last passed in the other:
+	// a datagram then costs no more than noting when it passed.
+	var used atomic.Int64
+	used.Store(time.Now().UnixNano())
+	last := func() time.Time { return time.Unix(0, used.Load()) }
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		buf := make([]byte, maxDatagram)
+		defer conn.Close()
+		upstream.SetReadDeadline(time.Now().Add(flowIdle))
 		for {
-			upstream.SetReadDeadline(time.Now().Add(flowIdle))
-			n, _, err := upstream.ReadFrom(buf)
-			if err != nil {
-				if isTimeout(err) && alive() {
-					continue
-				}
-				conn.Close()
-				return
-			}
-			last.Store(time.Now().UnixNano())
-			if _, err := conn.Write(buf[:n]); err != nil {
-				return
-			}
-		}
-	}()
-	buf := make([]byte, maxDatagram)
-	for {
-		conn.SetReadDeadline(time.Now().Add(flowIdle))
-		n, err := conn.Read(buf)
-		if err != nil {
-			if isTimeout(err) && alive() {
+			err := answer(conn, upstream, &used)
+			if err == nil {
 				continue
 			}
-			break
+			left := flowIdle - time.Since(last())
+			if !isTimeout(err) || left <= 0 {
+				return
+			}
+			upstream.SetReadDeadline(time.Now().Add(left))
 		}
-		last.Store(time.Now().UnixNano())
-		if _, err := upstream.WriteTo(buf[:n], nil); err != nil {
-			break
-		}
-	}
+	}()
+	conn.ReadEach(flowIdle, last, &datagramBuffers, func(p []byte) error {
+		used.Store(time.Now().UnixNano())
+		_, err := upstream.WriteTo(p, nil)
+		return err
+	})
 	upstream.Close()
 	<-done
 }
 
+// answer carries the next datagram from upstream to the application, and notes
+// when it passed.
+func answer(conn net.Conn, upstream net.PacketConn, used *atomic.Int64) error {
+	if err := transport.WaitDatagram(upstream); err != nil {
+		return err
+	}
+	buf := datagramBuffers.Get().(*[]byte)
+	defer datagramBuffers.Put(buf)
+	n, _, err := upstream.ReadFrom(*buf)
+	if err != nil {
+		return err
+	}
+	used.Store(time.Now().UnixNano())
+	_, err = conn.Write((*buf)[:n])
+	return err
+}
+
 // dnsFlow answers the queries of a flow of DNS datagrams.
-func (in *Ingress) dnsFlow(conn net.Conn) {
-	buf := make([]byte, maxDatagram)
-	for {
-		conn.SetReadDeadline(time.Now().Add(dnsIdle))
-		n, err := conn.Read(buf)
-		if err != nil {
-			return
-		}
-		query := append([]byte(nil), buf[:n]...)
+func (in *Ingress) dnsFlow(conn *netstack.Datagrams) {
+	asked := time.Now()
+	conn.ReadEach(dnsIdle, func() time.Time { return asked }, &datagramBuffers, func(p []byte) error {
+		asked = time.Now()
+		query := append([]byte(nil), p...)
 		go func() {
 			ctx, cancel := context.WithTimeout(in.ctx, dnsTime)
 			defer cancel()
@@ -421,7 +456,8 @@ func (in *Ingress) dnsFlow(conn net.Conn) {
 				conn.Write(response)
 			}
 		}()
-	}
+		return nil
+	})
 }
 
 func isTimeout(err error) bool {

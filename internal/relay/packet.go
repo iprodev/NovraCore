@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -26,6 +27,10 @@ const (
 // ErrDatagramTooLarge is returned for datagrams over MaxDatagram.
 var ErrDatagramTooLarge = errors.New("relay: datagram too large")
 
+// errCutShort is what reading a datagram returns when the stream stopped in the
+// middle of it: what comes after it could not be told apart any more.
+var errCutShort = errors.New("relay: a datagram was cut short")
+
 // writeDatagram writes p with its two-byte length in front, in one write.
 func writeDatagram(w io.Writer, p []byte) error {
 	if len(p) > MaxDatagram {
@@ -44,7 +49,11 @@ func readDatagram(r io.Reader, p []byte) (int, error) {
 	if _, err := io.ReadFull(r, size[:]); err != nil {
 		return 0, err
 	}
-	n := int(binary.BigEndian.Uint16(size[:]))
+	return readData(r, p, int(binary.BigEndian.Uint16(size[:])))
+}
+
+// readData reads the n bytes of a datagram whose length has been read.
+func readData(r io.Reader, p []byte, n int) (int, error) {
 	if _, err := io.ReadFull(r, p[:min(n, len(p))]); err != nil {
 		return 0, err
 	}
@@ -60,8 +69,12 @@ func readDatagram(r io.Reader, p []byte) (int, error) {
 // packetConn is the client's end of a stream after Packet: a datagram
 // socket connected to the destination that was asked for.
 type packetConn struct {
-	stream  net.Conn
-	readMu  sync.Mutex
+	stream net.Conn
+
+	readMu sync.Mutex
+	head   [2]byte // the length of the next datagram
+	headN  int     // bytes of head read so far
+
 	writeMu sync.Mutex
 }
 
@@ -73,11 +86,38 @@ func NewPacketConn(stream net.Conn) net.PacketConn {
 	return &packetConn{stream: stream}
 }
 
+// WaitDatagram implements transport.DatagramWaiter: a datagram has come when its
+// length has, which goes with it.
+func (c *packetConn) WaitDatagram() error {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	return c.readHead()
+}
+
+func (c *packetConn) readHead() error {
+	for c.headN < len(c.head) {
+		n, err := c.stream.Read(c.head[c.headN:])
+		if c.headN += n; err != nil && c.headN < len(c.head) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
-	n, err := readDatagram(c.stream, p)
-	return n, transport.PeerAddr{}, err
+	if err := c.readHead(); err != nil {
+		return 0, transport.PeerAddr{}, err
+	}
+	n, err := readData(c.stream, p, int(binary.BigEndian.Uint16(c.head[:])))
+	if err != nil {
+		// Not the error itself, by which a deadline that passed would
+		// look like nothing having come.
+		return 0, transport.PeerAddr{}, fmt.Errorf("%w (%v)", errCutShort, err)
+	}
+	c.headN = 0
+	return n, transport.PeerAddr{}, nil
 }
 
 func (c *packetConn) WriteTo(p []byte, _ net.Addr) (int, error) {

@@ -6,9 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/netip"
-	"os"
 	"sync"
 	"time"
 
@@ -16,7 +17,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -35,6 +35,12 @@ const (
 	// go unanswered.
 	keepaliveIdle  = 2 * time.Minute
 	keepaliveEvery = 15 * time.Second
+	// window is the most that is held of a connection each way. Its
+	// application is on this machine, a tenth of a millisecond away, for
+	// which it is enough at gigabits a second. More would only be memory;
+	// and an upload to a slow network would look finished to the
+	// application that much longer before it is.
+	window = 256 << 10
 )
 
 // A Flow is one connection or one exchange of datagrams: who began it, and
@@ -58,35 +64,48 @@ type Handler interface {
 	// Datagrams is called for the first datagram of a flow, with a
 	// socket that reads what the application sends to flow.Dst from
 	// flow.Src and writes what goes back. The handler closes it.
-	Datagrams(flow Flow, conn net.Conn)
+	Datagrams(flow Flow, conn *Datagrams)
 }
 
 // Gateway is a TCP/IP stack that stands where a router would: the packets
 // handed to it are what applications send to anywhere at all, and it
 // answers for every destination, handing each connection and each flow of
 // datagrams to a Handler. An ingress that is given IP packets, as a TUN
-// device gives them, puts one behind it.
+// device gives them, puts one behind it. The packets it sends go to an
+// Outlet.
 //
 // Echo requests are not answered: there is no telling here whether the
 // destination would have.
 type Gateway struct {
 	stack *stack.Stack
-	link  *channel.Endpoint
-	mtu   int
+	link  *outletLink
 
 	ctx    context.Context // done when the gateway is closed
 	cancel context.CancelFunc
 	once   sync.Once
 }
 
-// NewGateway returns a gateway that sends packets of at most mtu bytes and
-// hands what arrives to handler.
-func NewGateway(mtu int, handler Handler) (*Gateway, error) {
-	inner, link, err := newStack(mtu, false)
+// NewGateway returns a gateway that hands what arrives to handler and sends its
+// packets to out: of at most mtu bytes, but for those of TCP where out takes
+// larger ones (LargeOutlet). A nil log is none.
+func NewGateway(mtu int, out Outlet, handler Handler, log *slog.Logger) (*Gateway, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	inner, err := newStack(false)
 	if err != nil {
 		return nil, err
 	}
-	g := &Gateway{stack: inner, link: link, mtu: mtu}
+	send := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: window, Max: window}
+	if err := inner.SetTransportProtocolOption(tcp.ProtocolNumber, &send); err != nil {
+		return nil, fmt.Errorf("netstack: %v", err)
+	}
+	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: window, Max: window}
+	if err := inner.SetTransportProtocolOption(tcp.ProtocolNumber, &receive); err != nil {
+		return nil, fmt.Errorf("netstack: %v", err)
+	}
+	link := newOutletLink(mtu, out, log)
+	g := &Gateway{stack: inner, link: link}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 
 	if err := inner.CreateNIC(nic, link); err != nil {
@@ -103,7 +122,7 @@ func NewGateway(mtu int, handler Handler) (*Gateway, error) {
 	inner.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: nic})
 	inner.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: nic})
 
-	streams := tcp.NewForwarder(inner, 0, pending, func(r *tcp.ForwarderRequest) {
+	streams := tcp.NewForwarder(inner, window, pending, func(r *tcp.ForwarderRequest) {
 		var once sync.Once
 		accept := func() (conn net.Conn, err error) {
 			err = errors.New("netstack: the connection was decided already")
@@ -120,7 +139,7 @@ func NewGateway(mtu int, handler Handler) (*Gateway, error) {
 				idle, every := tcpip.KeepaliveIdleOption(keepaliveIdle), tcpip.KeepaliveIntervalOption(keepaliveEvery)
 				endpoint.SetSockOpt(&idle)
 				endpoint.SetSockOpt(&every)
-				conn, err = resettable{gonet.NewTCPConn(&queue, endpoint), endpoint}, nil
+				conn, err = resettable{gonet.NewTCPConn(&queue, endpoint), endpoint, &queue}, nil
 			})
 			return conn, err
 		}
@@ -139,7 +158,7 @@ func NewGateway(mtu int, handler Handler) (*Gateway, error) {
 		if failed != nil {
 			return
 		}
-		go handler.Datagrams(flowOf(r.ID()), gonet.NewUDPConn(&queue, endpoint))
+		go handler.Datagrams(flowOf(r.ID()), &Datagrams{gonet.NewUDPConn(&queue, endpoint), endpoint, &queue})
 	})
 	inner.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, packet *stack.PacketBuffer) bool {
 		if handler.Refuses(flowOf(id)) {
@@ -161,41 +180,28 @@ func flowOf(id stack.TransportEndpointID) Flow {
 	}
 }
 
-// MTU returns the size of the largest packet the gateway sends.
-func (g *Gateway) MTU() int { return g.mtu }
-
-// ReadPacket waits for the next IP packet the gateway sends to an
-// application and copies it into p, which should have room for the MTU.
-// After Close it returns os.ErrClosed.
-func (g *Gateway) ReadPacket(p []byte) (int, error) {
-	packet := g.link.ReadContext(g.ctx)
-	if packet == nil {
-		return 0, os.ErrClosed
-	}
-	view := packet.ToView()
-	packet.DecRef()
-	n := copy(p, view.AsSlice())
-	view.Release()
-	return n, nil
-}
-
 // WritePacket hands the gateway an IP packet an application sent. The
 // gateway keeps nothing of p. What is not an IP packet is dropped.
 func (g *Gateway) WritePacket(p []byte) {
-	if len(p) == 0 || g.ctx.Err() != nil {
+	if len(p) == 0 || p[0]>>4 != 4 && p[0]>>4 != 6 || g.ctx.Err() != nil {
 		return
 	}
-	var protocol tcpip.NetworkProtocolNumber
-	switch p[0] >> 4 {
-	case 4:
+	if at := tcpAt(p); at != 0 {
+		g.link.large.heard(p, at)
+	} else {
+		g.link.large.tooBig(p)
+	}
+	g.inject(p[0]>>4 == 4, buffer.MakeWithData(p))
+}
+
+// inject hands the stack an IP packet.
+func (g *Gateway) inject(v4 bool, payload buffer.Buffer) {
+	protocol := tcpip.NetworkProtocolNumber(ipv6.ProtocolNumber)
+	if v4 {
 		protocol = ipv4.ProtocolNumber
-	case 6:
-		protocol = ipv6.ProtocolNumber
-	default:
-		return
 	}
-	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(p)})
-	g.link.InjectInbound(protocol, packet)
+	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: payload})
+	g.link.deliver(protocol, packet)
 	packet.DecRef()
 }
 
@@ -206,7 +212,6 @@ func (g *Gateway) Close() error {
 		g.cancel()
 		g.stack.RemoveNIC(nic)
 		g.stack.Close()
-		g.link.Close()
 	})
 	return nil
 }
@@ -217,10 +222,116 @@ func (g *Gateway) Close() error {
 type resettable struct {
 	*gonet.TCPConn
 	endpoint tcpip.Endpoint
+	queue    *waiter.Queue
 }
 
 // Abort resets the connection and lets it go.
 func (c resettable) Abort() error {
 	c.endpoint.Abort()
 	return c.TCPConn.Close()
+}
+
+// readBuffers are WriteTo's buffers.
+var readBuffers = sync.Pool{New: func() any {
+	b := make([]byte, 32<<10)
+	return &b
+}}
+
+// WriteTo writes what the application sends to w until it has finished, as
+// io.Copy would, but holds a buffer only while there is something to put in
+// it: a connection that is open and unused has none. It is for a connection
+// without a deadline for reading: it does not look at one.
+func (c resettable) WriteTo(w io.Writer) (int64, error) {
+	readable, done := waitReadable(c.queue)
+	defer done()
+	var sent int64
+	for {
+		buf := readBuffers.Get().(*[]byte)
+		into := tcpip.SliceWriter(*buf)
+		read, failed := c.endpoint.Read(&into, tcpip.ReadOptions{})
+		var err error
+		if read.Count > 0 {
+			var n int
+			n, err = w.Write((*buf)[:read.Count])
+			sent += int64(n)
+			if err == nil && n < read.Count {
+				err = io.ErrShortWrite
+			}
+		}
+		readBuffers.Put(buf)
+		if err != nil {
+			return sent, err
+		}
+		switch failed.(type) {
+		case nil:
+		case *tcpip.ErrWouldBlock:
+			<-readable
+		case *tcpip.ErrClosedForReceive:
+			return sent, nil
+		default:
+			return sent, &net.OpError{Op: "read", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: errors.New(failed.String())}
+		}
+	}
+}
+
+// waitReadable returns a channel that has something in it when there may be
+// something to read on the endpoint queue belongs to, or it ended, until done.
+func waitReadable(queue *waiter.Queue) (readable <-chan struct{}, done func()) {
+	entry, readable := waiter.NewChannelEntry(waiter.ReadableEvents)
+	queue.EventRegister(&entry)
+	return readable, func() { queue.EventUnregister(&entry) }
+}
+
+// Datagrams is a flow of datagrams of the gateway, as a socket.
+type Datagrams struct {
+	*gonet.UDPConn
+	endpoint tcpip.Endpoint
+	queue    *waiter.Queue
+}
+
+// errQuiet is what ReadEach returns when there was no datagram for long.
+var errQuiet = errors.New("netstack: no datagram for long")
+
+// ReadEach calls do with each datagram the application sends, one after the
+// other, until reading or do fails, or none has come for as long as idle and
+// last, which says when the flow was last used, is as long ago. It takes a buffer
+// from buffers for each datagram, of the size they are, and holds none while it
+// waits. It does not look at deadlines.
+func (d *Datagrams) ReadEach(idle time.Duration, last func() time.Time, buffers *sync.Pool, do func(p []byte) error) error {
+	readable, done := waitReadable(d.queue)
+	defer done()
+	quiet := time.NewTimer(idle)
+	defer quiet.Stop()
+	for {
+		buf := buffers.Get().(*[]byte)
+		into := tcpip.SliceWriter(*buf)
+		read, failed := d.endpoint.Read(&into, tcpip.ReadOptions{})
+		var err error
+		if failed == nil {
+			err = do((*buf)[:read.Count])
+		}
+		buffers.Put(buf)
+		if err != nil {
+			return err
+		}
+		switch failed.(type) {
+		case nil:
+			continue
+		case *tcpip.ErrWouldBlock:
+		default:
+			return errors.New("netstack: " + failed.String())
+		}
+		for waiting := true; waiting; {
+			select {
+			case <-readable:
+				waiting = false
+			case <-quiet.C:
+				left := idle - time.Since(last())
+				if left <= 0 {
+					return errQuiet
+				}
+				quiet.Reset(left)
+			}
+		}
+	}
 }
