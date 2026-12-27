@@ -39,6 +39,7 @@
 package relay
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -670,20 +671,29 @@ type Server struct {
 
 	namesOnce sync.Once
 	namesAt   *namesClients
+	swallow   time.Duration // swallowFor, but in tests
 }
 
 // A Router decides where a relay's destinations are reached from.
 type Router interface {
-	// Sniffs reports whether a connection is decided by what its
-	// application sends first — the name it wants, what it speaks — for
-	// a destination known by its address (byName false) or by its name.
-	// A flow of datagrams, which says no name, is as one known by its name.
-	Sniffs(byName bool) bool
+	// Names reports whether destinations known by their address are decided by
+	// the name an application wants there too, and Protocols whether any are
+	// by what it speaks. What the application sends first says both, and is
+	// read for it only then.
+	Names() bool
+	Protocols() bool
 	// Decide says how dst, over network ("tcp" or "udp"), is reached: by
 	// the server itself (a nil Outbound) or through an Outbound; an
 	// error refuses it. name and protocol are what the application's
 	// first bytes said, where they were read.
 	Decide(ctx context.Context, network string, dst transport.Address, name, protocol string) (Outbound, error)
+	// DecideQUIC is Decide for a flow of datagrams of a QUIC connection to an
+	// address. begins says that the connection begins with it; name is the
+	// name it gave, where one was read. A flow that goes on with a connection
+	// gives no name, and goes the way that those to the same address took
+	// which were decided a short while ago. over, if not nil, is called when
+	// the flow is over.
+	DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (out Outbound, over func(), err error)
 }
 
 // An Outbound reaches destinations for a relay, as a proxy does.
@@ -706,9 +716,16 @@ type Guard interface {
 	First(ctx context.Context, network string, dst transport.Address) func(p []byte) (more bool, err error)
 }
 
-// sniffWait is how long an application has to say whom it wants, where
-// the router asks.
-const sniffWait = 300 * time.Millisecond
+const (
+	// sniffWait is how long an application has to say whom it wants, where
+	// the router asks.
+	sniffWait = 300 * time.Millisecond
+	// swallowFor is how long the datagrams of a QUIC flow that is refused are
+	// thrown away before it is ended. A browser that hears nothing sends its first
+	// ones again, for 10 seconds or so: were the flow ended at once, one of those
+	// would begin another, and might not have the whole name in it.
+	swallowFor = 30 * time.Second
+)
 
 // Handle serves one stream: it reads the request, checks the policy,
 // connects, replies, and then copies bytes until both sides have finished
@@ -814,11 +831,11 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		look = s.Guard.First(ctx, network, dst)
 	}
 	if command == CmdPacket {
-		if s.Route != nil && s.Route.Sniffs(true) && s.permits(dst) {
+		if s.sniffs(dst) {
 			s.sniffedPackets(ctx, stream, dst, look, log)
 			return
 		}
-		conn, err := s.routePacket(ctx, dst, "")
+		conn, err := s.routePacket(ctx, dst, func() (Outbound, error) { return s.Route.Decide(ctx, "udp", dst, "", "") })
 		if werr := WriteReply(stream, transport.CodeOf(err)); werr != nil || conn == nil {
 			if conn != nil {
 				conn.Close()
@@ -826,10 +843,10 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 			logFailed(log, dst, err, werr)
 			return
 		}
-		relayPackets(ctx, stream, conn, look)
+		relayPackets(ctx, stream, &datagrams{r: stream}, conn, look)
 		return
 	}
-	if _, isIP := dst.IP(); s.Route != nil && s.Route.Sniffs(!isIP) && s.permits(dst) {
+	if s.sniffs(dst) {
 		s.sniffed(ctx, stream, command, dst, look, log)
 		return
 	}
@@ -846,6 +863,16 @@ func (s *Server) Handle(ctx context.Context, stream net.Conn) {
 		return
 	}
 	transport.JoinLooking(ctx, stream, conn, s.Idle, look)
+}
+
+// sniffs reports whether what an application sends first to dst is read before it is
+// decided where that is reached from.
+func (s *Server) sniffs(dst transport.Address) bool {
+	if s.Route == nil {
+		return false
+	}
+	_, isIP := dst.IP()
+	return (s.Route.Protocols() || isIP && s.Route.Names()) && s.permits(dst)
 }
 
 // permits reports whether the policy permits dst, as far as is known before a
@@ -909,8 +936,9 @@ func (s *Server) sniffed(ctx context.Context, stream net.Conn, command byte, dst
 }
 
 // sniffedPackets serves a flow of datagrams whose destination is decided by what
-// its application speaks: it is told the destination is reached, its first
-// datagram is read, and only then is the destination reached, or the flow ended.
+// its application sends first: it is told the destination is reached, its first
+// datagram is read, and as many more as it takes to know the name a QUIC client
+// wants; and only then is the destination reached, or the flow ended.
 func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transport.Address, look func(p []byte) (more bool, err error), log *slog.Logger) {
 	defer stream.Close()
 	if err := WriteReply(stream, transport.DialOK); err != nil {
@@ -918,29 +946,59 @@ func (s *Server) sniffedPackets(ctx context.Context, stream net.Conn, dst transp
 	}
 	stop := context.AfterFunc(ctx, func() { stream.Close() })
 	defer stop()
-	buf := make([]byte, MaxDatagram)
-	stream.SetReadDeadline(time.Now().Add(packetIdleTimeout))
-	n, err := readDatagram(stream, buf)
+	_, isIP := dst.IP()
+	from := &datagrams{r: stream}
+	first, name, protocol, _ := router.ReadFirstDatagrams(isIP && s.Route.Names(), sniffWait, func(until time.Time) ([]byte, error) {
+		if until.IsZero() {
+			until = time.Now().Add(packetIdleTimeout)
+		}
+		stream.SetReadDeadline(until)
+		return from.next()
+	})
 	stream.SetReadDeadline(time.Time{})
-	if err != nil {
+	if len(first) == 0 {
 		return
 	}
-	var conn net.Conn
-	if look != nil {
-		var more bool
-		if more, err = look(buf[:n]); !more {
+	// An error after the first datagram comes again when more are read: what was
+	// sent before it goes on in any case.
+	for _, d := range first {
+		if look == nil {
+			break
+		}
+		more, err := look(d)
+		if err != nil {
+			log.Debug("relay failed", "dst", dst, "err", err)
+			return
+		}
+		if !more {
 			look = nil
 		}
 	}
-	if err == nil {
-		conn, err = s.routePacket(ctx, dst, router.DatagramProtocol(buf[:n]))
+	var over func()
+	begins := protocol == "quic"
+	quic := isIP && (begins || router.GoesOnWithQUIC(first[0]))
+	conn, err := s.routePacket(ctx, dst, func() (out Outbound, err error) {
+		if !quic {
+			return s.Route.Decide(ctx, "udp", dst, "", protocol)
+		}
+		out, over, err = s.Route.DecideQUIC(ctx, dst, name, begins)
+		return out, err
+	})
+	if over != nil {
+		defer over()
 	}
 	if err != nil {
-		log.Debug("relay failed", "dst", dst, "err", err)
+		log.Debug("relay failed", "dst", dst, "name", name, "err", err)
+		if quic {
+			stream.SetReadDeadline(time.Now().Add(cmp.Or(s.swallow, swallowFor)))
+			io.Copy(io.Discard, stream)
+		}
 		return
 	}
-	conn.Write(buf[:n]) // an unreachable destination is no reason to stop
-	relayPackets(ctx, stream, conn, look)
+	for _, d := range first {
+		conn.Write(d) // an unreachable destination is no reason to stop
+	}
+	relayPackets(ctx, stream, from, conn, look)
 }
 
 // routeStream reaches dst for a connection, where the router says.
@@ -964,16 +1022,16 @@ func (s *Server) routeStream(ctx context.Context, dst transport.Address, name, p
 	return out.DialStream(ctx, dst)
 }
 
-// routePacket opens a flow of datagrams to dst, where the router says; protocol is
-// what its application speaks, where that was read.
-func (s *Server) routePacket(ctx context.Context, dst transport.Address, protocol string) (net.Conn, error) {
+// routePacket opens a flow of datagrams to dst, where the router says when it is asked
+// (decide).
+func (s *Server) routePacket(ctx context.Context, dst transport.Address, decide func() (Outbound, error)) (net.Conn, error) {
 	if s.Route == nil {
 		return s.dialPacket(ctx, dst)
 	}
 	if !s.Policy.AllowsPort(dst.Port()) {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed}
 	}
-	out, err := s.Route.Decide(ctx, "udp", dst, "", protocol)
+	out, err := decide()
 	if err != nil {
 		return nil, &transport.DialError{Code: transport.DialNotAllowed, Err: err}
 	}

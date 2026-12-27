@@ -41,11 +41,11 @@ func (g *wordGuard) First(context.Context, string, transport.Address) func([]byt
 	}
 }
 
-// byProtocol sends what speaks QUIC nowhere, and asks for the first bytes of what is
-// known by its name, where names is false.
+// byProtocol sends what speaks QUIC nowhere, and has the first bytes read for that.
 type byProtocol struct{ asked atomic.Pointer[string] }
 
-func (r *byProtocol) Sniffs(bool) bool { return true }
+func (r *byProtocol) Names() bool     { return false }
+func (r *byProtocol) Protocols() bool { return true }
 func (r *byProtocol) Decide(_ context.Context, network string, _ transport.Address, _, protocol string) (Outbound, error) {
 	said := network + " " + protocol
 	r.asked.Store(&said)
@@ -53,6 +53,14 @@ func (r *byProtocol) Decide(_ context.Context, network string, _ transport.Addre
 		return nil, errors.New("no QUIC")
 	}
 	return nil, nil
+}
+func (r *byProtocol) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (Outbound, func(), error) {
+	protocol := ""
+	if begins {
+		protocol = "quic"
+	}
+	out, err := r.Decide(ctx, "udp", dst, name, protocol)
+	return out, nil, err
 }
 
 // tcpKeeper takes connections and keeps what comes over them.
@@ -192,6 +200,7 @@ func TestAGuardOfDatagrams(t *testing.T) {
 		}
 		if route != nil {
 			c = open()
+			c.SetDeadline(time.Now().Add(200 * time.Millisecond)) // it is not ended, but nothing comes
 			go c.WriteTo(quic, nil)
 			if n, _, err := c.ReadFrom(buf); err == nil {
 				t.Errorf("QUIC, which the router refuses, was answered %d bytes", n)

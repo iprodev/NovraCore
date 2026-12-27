@@ -117,6 +117,9 @@ type Server struct {
 	// udp are the UDP sockets that are open, and whether they send fragments
 	// (File.UDPFragmentation).
 	udp *udpfrag.Sockets
+	// quicWays are the outbounds QUIC connections go to. They outlive a change of the
+	// file, as the connections do.
+	quicWays router.Ways[string]
 
 	// Let's Encrypt as the server asks it for a way's certificate: its
 	// directory, the ports it proves the machine on (HTTP, TLS), and what
@@ -193,6 +196,7 @@ func (s *Server) exitFor(f *File) (func(context.Context, net.Conn), error) {
 		if err != nil {
 			return nil, err
 		}
+		r.ways, r.who = &s.quicWays, s.whoFor
 		rt = r
 	}
 	hooks := exitHooks{account: s.accountFor, report: s.reportFor, hints: s.hintsFor, ways: s.waysFor, keep: s.udp.Keep}

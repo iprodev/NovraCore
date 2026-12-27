@@ -199,6 +199,10 @@ type routes struct {
 	outbounds map[string]*pool
 	// fallback is the outbound of what no rule fits, if a proxy.
 	fallback string
+	// ways are the outbounds the QUIC connections of each device go to, by their
+	// tags; who names the user and the device a stream is of.
+	ways *router.Ways[string]
+	who  func(ctx context.Context) (user, device string)
 }
 
 // newRoutes makes the relay's router of r, reading the lists it names
@@ -216,7 +220,7 @@ func newRoutes(r *Routing, dir string, keep func(*net.UDPConn) error) (*routes, 
 	rt = rt.WithResolver(func(ctx context.Context, name string) ([]netip.Addr, error) {
 		return net.DefaultResolver.LookupNetIP(ctx, "ip", name)
 	})
-	out := &routes{router: rt, outbounds: map[string]*pool{}}
+	out := &routes{router: rt, outbounds: map[string]*pool{}, ways: &router.Ways[string]{}}
 	if d := r.Default; d != "" && d != OutboundDirect && d != OutboundBlock {
 		out.fallback = d
 	}
@@ -226,32 +230,81 @@ func newRoutes(r *Routing, dir string, keep func(*net.UDPConn) error) (*routes, 
 	return out, nil
 }
 
-func (r *routes) Sniffs(byName bool) bool {
-	if byName {
-		return r.router.Protocols()
-	}
-	return r.router.Sniffs()
-}
+func (r *routes) Names() bool     { return r.router.Names() }
+func (r *routes) Protocols() bool { return r.router.Protocols() }
 
-// errBlocked is a destination the routing refuses.
-var errBlocked = errors.New("blocked by the routing")
+var (
+	// errBlocked is a destination the routing refuses.
+	errBlocked = errors.New("blocked by the routing")
+	// errWhichWay is a QUIC connection that goes on in another flow, to where some
+	// go one way and some another: it stays on the port it had.
+	errWhichWay = errors.New("a QUIC connection goes on, and which way it went is not known")
+)
 
 func (r *routes) Decide(ctx context.Context, network string, dst transport.Address, name, protocol string) (relay.Outbound, error) {
-	d := r.router.Decide(ctx, router.Query{Network: network, Dst: dst, Name: name, Protocol: protocol})
-	switch d.Action {
-	case router.Block:
-		return nil, errBlocked
-	case router.Tunnel:
-		tag := d.Outbound
-		if tag == "" {
-			tag = r.fallback
-		}
-		if p := r.outbounds[tag]; p != nil {
-			return p, nil
-		}
-		return nil, fmt.Errorf("no outbound %q", tag)
+	tag, err := r.where(ctx, router.Query{Network: network, Dst: dst, Name: name, Protocol: protocol})
+	if err != nil {
+		return nil, err
 	}
-	return nil, nil
+	return r.outbound(tag)
+}
+
+func (r *routes) DecideQUIC(ctx context.Context, dst transport.Address, name string, begins bool) (relay.Outbound, func(), error) {
+	ip, _ := dst.IP()
+	at := netip.AddrPortFrom(ip.Unmap(), dst.Port())
+	device := ""
+	if r.who != nil {
+		user, its := r.who(ctx)
+		device = user + "\x00" + its
+	}
+	var tag string
+	if begins {
+		var err error
+		if tag, err = r.where(ctx, router.Query{Network: "udp", Dst: dst, Name: name, Protocol: "quic"}); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		var different int
+		switch tag, different = r.ways.Of(device, at); different {
+		case 0:
+			out, err := r.Decide(ctx, "udp", dst, "", "")
+			return out, nil, err
+		case 1:
+		default:
+			return nil, nil, errWhichWay
+		}
+	}
+	out, err := r.outbound(tag)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, r.ways.Took(device, at, tag), nil
+}
+
+// where returns the tag of the outbound the rules send q to, or an error where they
+// refuse it.
+func (r *routes) where(ctx context.Context, q router.Query) (tag string, err error) {
+	switch d := r.router.Decide(ctx, q); d.Action {
+	case router.Block:
+		return "", errBlocked
+	case router.Tunnel:
+		if d.Outbound == "" {
+			return r.fallback, nil
+		}
+		return d.Outbound, nil
+	}
+	return OutboundDirect, nil
+}
+
+// outbound returns the outbound of a tag, nil for the server's own network.
+func (r *routes) outbound(tag string) (relay.Outbound, error) {
+	if tag == OutboundDirect {
+		return nil, nil
+	}
+	if p := r.outbounds[tag]; p != nil {
+		return p, nil
+	}
+	return nil, fmt.Errorf("no outbound %q", tag)
 }
 
 // pool is an outbound: its servers, taken in turn.

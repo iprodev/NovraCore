@@ -10,10 +10,15 @@ import (
 	"github.com/iprodev/novracore/internal/quicinitial"
 )
 
-// MostFirst is how many of a flow's datagrams are read for a name at most. A
-// browser's ClientHello has two, with a post-quantum key share, and a third where it
-// takes a connection up again and the site gave it a large ticket.
-const MostFirst = 8
+const (
+	// MostFirst is how many of a flow's datagrams are read for a name at most. A
+	// browser's ClientHello has two, with a post-quantum key share, and a third where
+	// it takes a connection up again and the site gave it a large ticket.
+	MostFirst = 8
+	// mostFirstBytes is the same in bytes: none is read once that many are held. QUIC
+	// begins with datagrams that fit any line, of 1500 bytes and less.
+	mostFirstBytes = MostFirst * 1500
+)
 
 // ReadFirstDatagrams reads what an application sends first in a flow of datagrams:
 // the first, which says what it speaks (DatagramProtocol), and, where names asks for
@@ -34,9 +39,10 @@ func ReadFirstDatagrams(names bool, wait time.Duration, read func(until time.Tim
 	}
 	var q QUICName
 	until := time.Now().Add(wait)
-	for {
+	for held := 0; ; {
+		held += len(d)
 		var more bool
-		if name, more = q.Add(d); !more || len(first) == MostFirst {
+		if name, more = q.Add(d); !more || len(first) == MostFirst || held >= mostFirstBytes {
 			return first, name, protocol, nil
 		}
 		if d, err = read(until); errors.Is(err, os.ErrDeadlineExceeded) {
