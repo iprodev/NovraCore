@@ -28,6 +28,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 
+	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
@@ -242,6 +243,7 @@ func TestLiveLink(t *testing.T) {
 		case config.FormH3:
 			with[config.FormH3STUN] = map[string]any{"first": config.FormSTUN}
 			with[config.FormH3DNS] = map[string]any{"first": config.FormDNS}
+			with[config.FormH3Own] = map[string]any{"first": config.FormOwn}
 		}
 		for form, more := range with {
 			if !given[way(c, o)+form] {
@@ -268,7 +270,7 @@ func TestLiveLink(t *testing.T) {
 			names = append(names, strings.ToLower(o.Path))
 		}
 		say := hidden(names)
-		t.Run(c.Session.Type+" "+form, func(t *testing.T) {
+		carries := func(t *testing.T, env transport.Env) {
 			start := time.Now()
 			log, saidOf := decoysSaid()
 			defer func() {
@@ -278,7 +280,8 @@ func TestLiveLink(t *testing.T) {
 			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
-			ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{Logger: log}, c)
+			env.Logger = log
+			ch, err := chain.Build(ctx, builtin.Registry(), env, c)
 			if err != nil {
 				t.Fatal(say("not up: %v", err))
 			}
@@ -303,7 +306,28 @@ func TestLiveLink(t *testing.T) {
 				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %s", made, came, resp.Status))
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
-		})
+		}
+		if !c.BeginsWithOwn() {
+			t.Run(c.Session.Type+" "+form, func(t *testing.T) { carries(t, transport.Env{}) })
+			continue
+		}
+		// Packets as an owner writes them for a network: those of others' guides, and as many as
+		// there may be.
+		for _, b := range []firsts.Beginning{
+			{Name: "Xray's", Packets: []string{"<b 0d0a0d0a><t><r 24>"}},
+			{Name: "AmneziaWG's", Packets: []string{"<r 2><b 0x8580000100010000000004796162730679616e6465780272750000010001c00c000100010000026d000457fa27d1>"}},
+			{Name: "three", Packets: []string{"<c><rc 5-20><rd 3>", "<n><r 1000-1200>", "<r 1250>"}},
+		} {
+			t.Run(c.Session.Type+" "+form+", "+b.Name, func(t *testing.T) {
+				made := false
+				carries(t, transport.Env{Firsts: func() transport.Firsts {
+					return transport.Firsts{List: firsts.Read([]firsts.Beginning{b}), Fared: func(_ string, how transport.FirstFared) { made = made || how == transport.FirstMade }}
+				}})
+				if !made {
+					t.Error("it is not said that the connection was made behind them")
+				}
+			})
+		}
 	}
 }
 
