@@ -526,16 +526,56 @@ func TestHopperCloses(t *testing.T) {
 	}
 }
 
+// Ports that begin with what was written for the network are counted from the first that
+// was stopped, and none begins as a call does, where those of the other ways do. A way of
+// its own has its own Limits: what stops its ports says nothing of the others'.
+func TestPortsOfItsOwnAreCounted(t *testing.T) {
+	const most = 24
+	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
+	kept := NewLimits(Learned{}, nil, nil).OwnFirst()
+	l, m := NewLimits(kept.Learned(), nil, nil).OwnFirst(), &wire.Meter{}
+	made := 0
+	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m, First: FirstOwn, Own: func() [][]byte {
+		made++
+		return [][]byte{[]byte("written")}
+	}})
+	silent := lasts(t, h, 400)
+	after, _ := l.now()
+	// One alone may have been chance: they are left later again, until the second.
+	if len(silent) != 2 || l.calling() == callsGo || after != 16 {
+		t.Errorf("silent at %d, ports left after %d; learned %+v", silent, after, l.Learned())
+	}
+	if calls, others := s.begun(); calls != 0 || others != made || others < 20 {
+		t.Errorf("%d ports began as calls do, %d did not; what was written was made %d times", calls, others, made)
+	}
+	if c, _ := m.Count(); c.Ports.Stops != 2 || c.Ports.Calls != 0 {
+		t.Errorf("told %+v", c.Ports)
+	}
+	// Those of a day ago are forgotten, and nothing is tried as a call then.
+	stop := Stop{At: time.Now().Add(-learnedFor - time.Hour), Packets: 45}
+	old := NewLimits(Learned{Stops: []Stop{stop}, Calls: int(callsUseless), After: 15}, nil, nil).OwnFirst()
+	if n, _ := old.now(); n != 0 || old.first(FirstOwn) != FirstOwn {
+		t.Errorf("after a day: %+v", old.Learned())
+	}
+}
+
 // What goes first goes on each port before its first packet, and once more
 // after a silence, as a call's does on another port: what was learned to, where
 // something was.
 func TestWhatGoesFirstOnEachPort(t *testing.T) {
+	written := []string{"w1", "w2", "w3"}
+	goes := []string{"w1", "w2", "w3", "q1", "q2", "w1", "w2", "w3", "q3", "w1", "w2", "w3", "q4"}
 	for _, tc := range []struct {
 		own     string
 		l       *Limits
 		want    []string
 		sockets int
 	}{
+		// What was written for the network goes whatever is known of calls.
+		{FirstOwn, nil, goes, 3},
+		{FirstOwn, NewLimits(Learned{}, nil, nil), goes, 3},
+		{FirstOwn, NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil), goes, 3},
+		{FirstOwn, NewLimits(Learned{}, nil, nil).OwnFirst(), goes, 3},
 		{FirstDNS, nil, []string{"dns", "q1", "q2", "dns", "q3", "dns", "q4"}, 2},
 		{"", nil, []string{"q1", "q2", "q3", "q4"}, 2},
 		{"", NewLimits(Learned{}, nil, nil), []string{"q1", "q2", "q3", "stun", "stun", "q4"}, 2},
@@ -544,7 +584,16 @@ func TestWhatGoesFirstOnEachPort(t *testing.T) {
 		{FirstSTUN, NewLimits(Learned{Calls: int(callsUseless), Judged: time.Now()}, nil, nil), []string{"q1", "q2", "q3", "q4"}, 2},
 	} {
 		s := newServerOf(t, 1, nil)
-		h := s.hopper(t, HopperConfig{First: tc.own, Limits: tc.l})
+		c := HopperConfig{First: tc.own, Limits: tc.l}
+		if tc.own == FirstOwn {
+			c.Own = func() (out [][]byte) {
+				for _, w := range written {
+					out = append(out, []byte(w))
+				}
+				return out
+			}
+		}
+		h := s.hopper(t, c)
 		silence := func(d time.Duration) { h.on.Load().sent -= int64(d) }
 		ask(h, "q1")
 		silence(firstAgain - time.Second)
