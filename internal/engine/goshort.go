@@ -14,6 +14,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/limits"
 	nsession "github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/short"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -52,6 +53,11 @@ var (
 // a few off, up to eight where the network stopped one after 22 to 28. One is made again over
 // them only once the others came to nothing, those over DNS among them.
 var earlyFew = 36
+
+// lastFirst: one of which each connection would carry no more than the least that is worth it
+// (short.Least), XHTTP's in most cases, has its turn after so many times lookFirst: another
+// that is stopped a few seconds later may do better.
+const lastFirst = 2
 
 // fewFor is for how long it is known at which address connections were stopped after few
 // packets (stoppedHere): as long as it is after how many.
@@ -348,7 +354,11 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 		if packets < knob(&earlyFew) && !last {
 			return 0
 		}
-		return shortShare(w.ch, packets)
+		n := shortShare(w.ch, packets)
+		if n <= short.Least && !last && time.Since(began) < lastFirst*knob(&lookFirst) {
+			return 0
+		}
+		return n
 	}
 	s.work.Go(func() {
 		under, made := 0, make(chan chain.Result)
@@ -391,6 +401,9 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 			case last && under == 0:
 				return
 			default:
+				if left := lastFirst*knob(&lookFirst) - time.Since(began); left > 0 {
+					next.Reset(left)
+				}
 				continue
 			}
 			tried[w.index], due = true, false

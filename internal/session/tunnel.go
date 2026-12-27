@@ -314,10 +314,10 @@ func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
 	if l.short != nil {
-		// Its connections are seen to by themselves. What it is filled with goes over
-		// several of them, to see that short ones are of use.
+		// Its connections are seen to by themselves. The first there is filled with what
+		// takes several of them, to see that short ones are of use.
 		o.short, o.bundle, o.rtt, o.limits = true, l.short, l.rtt, nil
-		if ln.n == 0 && t.prove && t.proved.CompareAndSwap(false, true) {
+		if ln.n == 0 && t.prove && t.learned().ShortNew() && t.proved.CompareAndSwap(false, true) {
 			o.ask = transport.ShortProofSize
 		}
 		return o
