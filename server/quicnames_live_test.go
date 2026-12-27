@@ -5,6 +5,8 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -96,7 +98,12 @@ func TestLiveNamesOverQUIC(t *testing.T) {
 		for range 3 {
 			status, body, took, err := get(site, "/cdn-cgi/trace", 1250)
 			if err != nil {
-				t.Errorf("site %d: %T after %v", n, err, took.Round(time.Millisecond))
+				code := ""
+				var te *quic.TransportError
+				if errors.As(err, &te) {
+					code = fmt.Sprintf("code %#x, remote %v", uint64(te.ErrorCode), te.Remote)
+				}
+				t.Errorf("site %d: %T %s after %v", n, err, code, took.Round(time.Millisecond))
 				continue
 			}
 			t.Logf("site %d: %d, %s, in %v", n, status, strings.Join(line.FindAllString(string(body), -1), " "), took.Round(time.Millisecond))
