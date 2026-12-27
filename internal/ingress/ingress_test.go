@@ -734,6 +734,9 @@ func TestRefusedFlowsHaveABound(t *testing.T) {
 	if n := len(in.refusedUntil); n != maxFlows {
 		t.Errorf("%d are refused, want %d at most", n, maxFlows)
 	}
+	if in.isRefused(flow(0)) || !in.isRefused(flow(maxFlows+99)) {
+		t.Error("the first does not make room for the last")
+	}
 	time.Sleep(60 * time.Millisecond)
 	if in.isRefused(flow(1)) {
 		t.Error("one is refused for longer than said")

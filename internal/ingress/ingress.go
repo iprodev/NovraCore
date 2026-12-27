@@ -415,9 +415,18 @@ func (in *Ingress) refuse(flow netstack.Flow) {
 	if in.refusedUntil == nil {
 		in.refusedUntil = map[netstack.Flow]time.Time{}
 	}
-	if len(in.refusedUntil) < maxFlows {
-		in.refusedUntil[flow] = now.Add(in.refuseFor)
+	if _, there := in.refusedUntil[flow]; !there && len(in.refusedUntil) >= maxFlows {
+		// The one that has been refused longest makes room.
+		oldest := flow
+		var until time.Time
+		for f, u := range in.refusedUntil {
+			if until.IsZero() || u.Before(until) {
+				oldest, until = f, u
+			}
+		}
+		delete(in.refusedUntil, oldest)
 	}
+	in.refusedUntil[flow] = now.Add(in.refuseFor)
 }
 
 func (in *Ingress) isRefused(flow netstack.Flow) bool {

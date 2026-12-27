@@ -426,8 +426,26 @@ sends addresses by the addresses. An ingress that only ever sees addresses
 the server name of a TLS ClientHello or the `Host` of an HTTP request
 (`router.Name`, implemented) — and a rule fits if it fits the address or
 that name. With Encrypted ClientHello the name found is the one sent in the
-clear, not the real one. UDP flows are routed by address, port and
-protocol; the name inside a QUIC Initial is not read.
+clear, not the real one.
+
+Over UDP the name is read from what begins a QUIC connection (core v0.95.0),
+as the server reads it (**Names over QUIC**, among what the server does), so
+that a site which browsers open over HTTP/3 goes where its name says. Before
+that such a flow went by its address, port and protocol: with `default`
+`direct`, a site meant for the tunnel left outside of it. Where no rule is for
+a name nothing is read or held, and what begins no QUIC waits for nothing.
+
+- A flow of QUIC that the rules refuse, or send to another profile that does
+  not connect, stays refused for 30 seconds, and its application is told with
+  every datagram, the first one too, by ICMP's port unreachable: browsers go
+  on to TCP at once, and no later datagram gets through for want of the name
+  (`ingress.Refused`).
+- A connection that goes on in another flow, from another port or after a
+  pause, gives no name there. It goes the way that connections of this device
+  to the same address and port take, or took within the last five minutes
+  (`router.Ways`, kept from one session to the next). Where some went one way
+  and some another it is thrown away for as long, without a word, and the
+  browser stays on the port it had; where none is known the address decides.
 
 **False addresses** (`internal/engine/falseaddr.go`). Networks that hide
 sites answer for their names with an address on the local network, and
