@@ -158,7 +158,7 @@ func (t *tunnel) ShortShare(packets int) int {
 func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
 	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets}
 	if t.left(lim, packets, setupLeast(setupOf(l))) < short.Least {
-		lim.NoShort()
+		lim.NotWorth()
 		return l
 	}
 	rand.Read(b.id[:])

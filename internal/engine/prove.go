@@ -407,6 +407,13 @@ func (r *round) connected(index int, a attempt) {
 	r.tries[index] = a
 }
 
+// how is how chain index connected.
+func (r *round) how(index int) attempt {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tries[index]
+}
+
 // didConnect reports whether chain index connected, in a turn of it.
 func (r *round) didConnect(index int) bool {
 	r.mu.Lock()

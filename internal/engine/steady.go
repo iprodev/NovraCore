@@ -5,6 +5,7 @@ package engine
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,9 @@ type netSteady struct {
 	// unsteadyWithin; and guarded, until when the network is unsteady.
 	losses  []time.Time
 	guarded time.Time
+	// choked is when a way of each kind (limitKind) was last stopped within
+	// transport.YoungFor.
+	choked map[string]time.Time
 }
 
 // pairAt is how a kind of way fared at an address.
@@ -556,6 +560,39 @@ func (st *steady) youngHere(network string, c config.Chain) bool {
 	return p != nil && !p.lastYoung.IsZero() && p.held.Before(p.lastYoung)
 }
 
+// chokedWithin is for how long it is known that ways of a kind were stopped within seconds
+// (chokedAt).
+const chokedWithin = time.Hour
+
+// noteChoked notes that a way of c's was stopped on network within seconds, now.
+func (st *steady) noteChoked(network string, c config.Chain, now time.Time) {
+	kind, _ := limitKind(c)
+	if kind == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ns := st.net(network)
+	if ns.choked == nil {
+		ns.choked = map[string]time.Time{}
+	}
+	ns.choked[strings.TrimSuffix(kind, ownPorts)] = now
+}
+
+// chokedAt is when a way of c's kind, however it begins and to whatever server, was last so on
+// network, within chokedWithin; zero for never.
+func (st *steady) chokedAt(network string, c config.Chain, now time.Time) time.Time {
+	kind, _ := limitKind(c)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if ns := st.nets[network]; ns != nil {
+		if at := ns.choked[strings.TrimSuffix(kind, ownPorts)]; now.Sub(at) < chokedWithin {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
 // noteFew notes that a connection of c's kind to c's address was stopped after few packets on
 // network, now.
 func (st *steady) noteFew(network string, c config.Chain, now time.Time) {
@@ -665,6 +702,9 @@ func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.WayNews) {
 	now := time.Now()
 	if n.Lost && n.Choked {
+		if n.Short == nil && n.Lived < transport.YoungFor {
+			e.steady.noteChoked(network, c, now)
+		}
 		e.limitStopped(network, c, n)
 		if e.shortable(network, c).Few() > 0 {
 			defer s.pokeWays() // it may have to go over short connections

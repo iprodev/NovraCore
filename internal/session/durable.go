@@ -422,9 +422,10 @@ type way struct {
 	dataAt, owedAt time.Time
 	// ports is wayOptions'; movedAt, when it last went on over another for
 	// nothing having come on the one it was on.
-	ports   ports
-	movedAt time.Time
-	shown   string // wayOptions'
+	ports    ports
+	ownPorts bool
+	movedAt  time.Time
+	shown    string // wayOptions'
 	// short, bundle and onMost are wayOptions'.
 	short  bool
 	bundle *bundle
@@ -912,8 +913,11 @@ type wayOptions struct {
 	// server that says nothing of the session: one to a request that took some
 	// of its bytes.
 	news func() time.Time
-	// ports, if set, is what goes on over another of the server's ports.
-	ports ports
+	// ports, if set, is what goes on over another of the server's ports; or, ownPorts, of
+	// the device's: such a one is mostly not answered where the network stopped the one
+	// before, and another connection is, so that it is made at the same time (nextPort).
+	ports    ports
+	ownPorts bool
 	// shown is the name a decoy showed on it (transport.Shows).
 	shown string
 	// limits, if not nil, is what was learned of how much a connection like the way's
@@ -958,7 +962,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -1272,11 +1276,16 @@ func (d *durable) asksPortAgain(w *way, now time.Time) (in time.Duration, again 
 	return max(d.portSilentAfter(w)/2-now.Sub(quiet), 0), true
 }
 
-// nextPort has w go on over another of its server's ports. Under mu.
+// nextPort has w go on over another of its server's ports; or of the device's, and another
+// connection be made beside it (wayOptions.ownPorts). Under mu.
 func (d *durable) nextPort(w *way, now time.Time) {
 	w.movedAt = now
 	w.ports.Stopped()
 	d.log.Debug("nothing comes on the server's port any more though an answer is due: the way goes on over another", w.said("in a row", w.ports.InARow())...)
+	if w.ownPorts && w.onChoke != nil && !w.chokeSaid && !w.leaving {
+		w.chokeSaid = true
+		go w.onChoke(w)
+	}
 }
 
 // trying reports whether w, on which an answer is due since asked, may yet

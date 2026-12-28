@@ -23,29 +23,52 @@ import (
 )
 
 // How much a network lets a connection carry before it stops it without a word is
-// learned by network and by the kind of way, and kept between runs: of QUIC, how many
-// packets each of a server's ports lets through (udpway.Limits), and so of HTTP/3,
-// whose server has one port, of each of the device's own; and of what goes over TCP
-// (limits.Limits). What is learned of the way to a CDN says nothing of one straight to
-// a server, nor the other way about, nor of how the connection begins: all the forms
-// of a kind are one. Nothing is learned, or gone by, where the user turned it off
-// (config.WaysSettings.Learn).
+// learned by network and by way, and kept between runs: of QUIC, how many packets each of a
+// server's ports lets through (udpway.Limits); and so of HTTP/3, whose server has one port,
+// of each of the device's own, and how long a connection of its lives; and of what goes
+// over TCP, how much one carries (limits.Limits). A way is one chain of the profile: one
+// form, to one server. What is done to one says nothing for certain of another: a network
+// may stop one that shows its name and let one that hides it be. But one none of whose was
+// stopped yet goes by the most that others of its kind were let carry (limits.Kin,
+// udpway.Limits.Guess), a kind being what they are on the wire, however each begins. Nothing
+// is learned, or gone by, where the user turned it off (config.WaysSettings.Learn).
 type learnedLimits struct {
 	// said is what the user set (config.WaysSettings.Learn); off, the servers whose owner
 	// turned it off for those who set nothing (relay.Hints.Learn), under mu.
 	said atomic.Pointer[string]
 	mu   sync.Mutex
 	off  map[string]bool
-	// ports are of what goes over QUIC, and conns of what goes over TCP, by the kind.
-	ports map[string]*learnedBy[*udpway.Limits, udpway.Learned]
-	conns map[string]*learnedBy[*limits.Limits, limits.Learned]
+	// ports are of what goes over QUIC or HTTP/3, and conns of what goes over TCP or HTTP/3.
+	ports learnedBy[*portsThere, keptWays[udpway.Learned]]
+	conns learnedBy[*connsThere, keptWays[limits.Learned]]
 	// seats count the connections there are over each way of a server (seatsOf).
 	seats map[string]*transport.Seats
 }
 
-// portsName is what is learned of the ports of QUIC's ways is kept under between runs:
-// the others have the kind behind theirs.
-const portsName = "ports"
+// What is learned of each way's ports and connections is kept under portsName and connsName
+// between runs. Up to core v0.98.0 what was learned was of all the ways of a kind together,
+// kept under oldPorts and oldConns and the kind: it is their first guess.
+const (
+	portsName = "ports-by-way"
+	connsName = "limits-by-way"
+	oldPorts  = "ports"
+	oldConns  = "limits-"
+)
+
+// portsThere is what was learned on one network of the ports of each way, and connsThere, of
+// the connections; before, what a release of before left of all of a kind.
+type portsThere struct {
+	waysThere[*udpway.Limits, udpway.Learned]
+	kinds  map[string][]*udpway.Limits // under mu
+	before func(kind string) udpway.Learned
+}
+
+type connsThere struct {
+	waysThere[*limits.Limits, limits.Learned]
+	kins   map[string]*limits.Kin // under mu
+	turns  *limits.Turns
+	before func(kind string) limits.Learned
+}
 
 // ApplyWays takes what the user set of the ways that holds at once, connected or not.
 func (e *Engine) ApplyWays(w config.WaysSettings) {
@@ -159,58 +182,88 @@ func toCDN(c config.Chain) bool {
 	return o.Host != ""
 }
 
-// portsOn is what is learned on network of the ports of the ways of kind, "" for QUIC's, to
-// the server peer among others; nil where nothing is to be.
-func (e *Engine) portsOn(network, kind, peer string) *udpway.Limits {
-	if !e.learnsTo(peer) {
+// portsOf is what is learned on network of the ports of c's way, over QUIC or HTTP/3; nil
+// where nothing is to be.
+func (e *Engine) portsOf(network string, c config.Chain) *udpway.Limits {
+	kind, over3 := limitKind(c)
+	if quic, ok := quicKind(c); ok {
+		kind, over3 = quic, true
+	}
+	if !over3 || !e.learnsTo(c.Peer()) {
 		return nil
+	}
+	name := oldPorts
+	if kind != "" {
+		name += "-" + kind
 	}
 	p := &e.limits
 	p.mu.Lock()
-	by := p.ports[kind]
-	if by == nil {
-		by = &learnedBy[*udpway.Limits, udpway.Learned]{name: portsName, begin: func(kept udpway.Learned, keep func()) *udpway.Limits {
-			l := udpway.NewLimits(kept, e.log, keep)
-			if strings.HasPrefix(kind, "h3") {
-				l.ManyTell() // HTTP/3's; QUIC's own ways do as they did
-			}
-			if strings.HasSuffix(kind, ownPorts) {
-				l.OwnFirst()
-			}
-			return l
-		}}
-		if kind != "" {
-			by.name += "-" + kind
+	if p.ports.begin == nil {
+		p.ports.name = portsName
+		p.ports.begin = func(network string, kept keptWays[udpway.Learned], keep func()) *portsThere {
+			return &portsThere{waysThere: waysThere[*udpway.Limits, udpway.Learned]{kept: kept, keep: keep}, kinds: map[string][]*udpway.Limits{},
+				before: func(name string) udpway.Learned { return keptOf[udpway.Learned](e, name, network) }}
 		}
-		if p.ports == nil {
-			p.ports = map[string]*learnedBy[*udpway.Limits, udpway.Learned]{}
-		}
-		p.ports[kind] = by
 	}
 	p.mu.Unlock()
-	return by.here(e, network)
+	there := p.ports.here(e, network)
+	there.mu.Lock()
+	defer there.mu.Unlock()
+	way, fresh := there.ofLocked(c.Digest(), func(kept udpway.Learned, keep func()) *udpway.Limits {
+		l := udpway.NewLimits(kept, e.log.With("chain", c.Stages()), keep)
+		if strings.HasPrefix(kind, "h3") {
+			l.ManyTell() // HTTP/3's; QUIC's own ways do as they did
+		}
+		if strings.HasSuffix(kind, ownPorts) {
+			l.OwnFirst()
+		}
+		return l
+	})
+	if fresh {
+		there.kinds[kind] = append(there.kinds[kind], way)
+	}
+	others := []udpway.Learned{there.before(name)}
+	for _, o := range there.kinds[kind] {
+		if o != way {
+			others = append(others, o.Learned())
+		}
+	}
+	return way.Guess(udpway.Most(others, time.Now()))
 }
 
-// limitsOn is what is learned on network of the connections over TCP of the ways of
-// kind, to the server peer among others; nil where nothing is to be.
-func (e *Engine) limitsOn(network, kind, peer string) *limits.Limits {
-	if kind == "" || !e.learnsTo(peer) {
+// limitsOf is what is learned on network of the connections of c's way, over TCP or HTTP/3;
+// nil where nothing is to be.
+func (e *Engine) limitsOf(network string, c config.Chain) *limits.Limits {
+	kind, over3 := limitKind(c)
+	if kind == "" || !e.learnsTo(c.Peer()) {
 		return nil
 	}
 	p := &e.limits
 	p.mu.Lock()
-	by := p.conns[kind]
-	if by == nil {
-		by = &learnedBy[*limits.Limits, limits.Learned]{name: "limits-" + kind, begin: func(kept limits.Learned, keep func()) *limits.Limits {
-			return limits.New(kept, e.log.With("kind", kind), keep)
-		}}
-		if p.conns == nil {
-			p.conns = map[string]*learnedBy[*limits.Limits, limits.Learned]{}
+	if p.conns.begin == nil {
+		p.conns.name = connsName
+		p.conns.begin = func(network string, kept keptWays[limits.Learned], keep func()) *connsThere {
+			return &connsThere{waysThere: waysThere[*limits.Limits, limits.Learned]{kept: kept, keep: keep}, kins: map[string]*limits.Kin{}, turns: limits.NewTurns(e.log),
+				before: func(kind string) limits.Learned { return keptOf[limits.Learned](e, oldConns+kind, network) }}
 		}
-		p.conns[kind] = by
 	}
 	p.mu.Unlock()
-	return by.here(e, network)
+	there := p.conns.here(e, network)
+	there.mu.Lock()
+	defer there.mu.Unlock()
+	kin := there.kins[kind]
+	if kin == nil {
+		kin = limits.NewKin(there.before(kind))
+		there.kins[kind] = kin
+	}
+	way, _ := there.ofLocked(c.Digest(), func(kept limits.Learned, keep func()) *limits.Limits {
+		l := limits.New(kept, e.log.With("chain", c.Stages()), keep)
+		if over3 {
+			l.ByTime()
+		}
+		return l.Of(kin, there.turns)
+	})
+	return way
 }
 
 // seatsOf counts the connections over c's way of its server, which may let the device have
@@ -239,57 +292,54 @@ func (e *Engine) seatsOf(c config.Chain) *transport.Seats {
 	return s
 }
 
-// learns gives env what is learned of ways like c's, and the count of their connections.
+// learns gives env what is learned of c's way, and the count of its connections.
 func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 	env.Seats = e.seatsOf(c)
-	peer := c.Peer()
-	ports, _ := quicKind(c)
-	env.PortLimits = func() *udpway.Limits { return e.portsOn(e.networkNow(), ports, peer) }
+	ports := func() *udpway.Limits { return e.portsOf(e.networkNow(), c) }
+	if _, ok := quicKind(c); ok {
+		env.PortLimits = ports
+	}
 	env.Firsts = e.firstsOf(c)
-	switch kind, over3 := limitKind(c); {
-	case over3:
-		env.H3Limits = func() *udpway.Limits { return e.portsOn(e.networkNow(), kind, peer) }
-	case kind != "":
-		env.Limits = func() *limits.Limits { return e.limitsOn(e.networkNow(), kind, peer) }
+	if kind, over3 := limitKind(c); kind != "" {
+		if over3 {
+			env.H3Limits = ports
+		}
+		env.Limits = func() *limits.Limits { return e.limitsOf(e.networkNow(), c) }
 		env.Whole = inPieces(c)
 	}
 	return env
 }
 
-// limitTold is what c's server is told of what was learned on network of ways like c's,
-// ports being how one of them went on over others; nil where nothing was.
+// limitTold is what c's server is told of what was learned on network of c's own way, ports
+// being how one connection of it went on over others; nil where nothing was.
 func (e *Engine) limitTold(network string, c config.Chain, ports *wire.Ports) *relay.Limit {
-	kind, over3 := limitKind(c)
-	if ports, ok := quicKind(c); ok {
-		kind, over3 = ports, true
-	}
-	if over3 {
-		packets, lived := e.portsOn(network, kind, c.Peer()).Least()
-		if packets == 0 {
-			return nil
+	lim := e.limitsOf(network, c)
+	t := lim.Tell()
+	out := &relay.Limit{Packets: t.Least.Packets, KB: int((t.Least.Bytes + 512) >> 10), MS: int(t.Least.Lived.Milliseconds()), Renewed: t.Anew, Stopped: t.Again, NoShort: int(lim.NoShortFor().Minutes())}
+	if t.Least == (limits.Carried{}) {
+		packets, lived := e.portsOf(network, c).Least()
+		if packets > 0 {
+			out.Packets, out.MS = packets, int(lived.Milliseconds())
 		}
-		out := &relay.Limit{Packets: packets, MS: int(lived.Milliseconds())}
-		if ports != nil {
+		if packets > 0 && ports != nil {
 			out.Renewed, out.Stopped = max(ports.Moves-ports.Stops, 0), ports.Stops
 		}
-		return out
 	}
-	t := e.limitsOn(network, kind, c.Peer()).Tell()
-	if t.Least == (limits.Carried{}) {
+	if out.Packets == 0 && out.KB == 0 && out.MS == 0 && out.NoShort == 0 {
 		return nil
 	}
-	return &relay.Limit{Packets: t.Least.Packets, KB: int((t.Least.Bytes + 512) >> 10), MS: int(t.Least.Lived.Milliseconds()), Renewed: t.Anew, Stopped: t.Again}
+	return out
 }
 
 // limitStopped learns from the news n of a way of c that the network stopped, and not
 // the line, after how much it did. network is where its connection was made.
 func (e *Engine) limitStopped(network string, c config.Chain, n transport.WayNews) {
-	kind, over3 := limitKind(c)
-	if over3 || n.Short != nil {
-		return // of its ports it is learned as they are left; and of short connections by each
+	if n.Short != nil {
+		return // of short connections it is learned by each
 	}
 	did := limits.Carried{Packets: n.Count.Passed, Bytes: cmp.Or(n.Carried, n.Count.BytesUp+n.Count.BytesDown, n.Received), Lived: n.Lived}
-	if e.limitsOn(network, kind, c.Peer()).Stopped(n.Made, n.Idle, did) && did.Many() < limits.Few {
+	lim := e.limitsOf(network, c)
+	if lim.Stopped(n.Made, n.Idle, did) && !lim.Timed() && did.Many() < limits.Few {
 		e.steady.noteFew(network, c, time.Now())
 	}
 }

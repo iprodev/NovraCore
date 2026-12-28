@@ -285,21 +285,27 @@ func (e *Engine) nextWay(at lookReply, mode string, extras []*extra, making map[
 // moveOrder is the order the chains of the profile to move the session to,
 // off chain from, are taken in, on network: of the same server, one of
 // each kind at each address, none whose kind rests there and none lost
-// young lately: the kinds that held on the network; those not tried at
+// young lately: the kinds that held on the network; those of use over short
+// connections (goshort.go); those not tried at
 // their address, at addresses that do not rest first; the others; those
 // lost young at their address before; the ways over DNS; and the kinds
 // that carry little here (small.go). Of those that did not hold, the ones like
 // one that was stopped soon after it was taken come last (short.go).
-func (e *Engine) moveOrder(network string, chains []config.Chain, from int, now time.Time) []int {
+//
+// Of those of use over short connections there is one of each kind, on the wire
+// (limitKind): where it comes to nothing the next form has its turn the next time, and the
+// other kinds theirs before. That its ways were lost young before is no matter: it is seen
+// to why. One that skip says, if not nil, is left out.
+func (e *Engine) moveOrder(network string, chains []config.Chain, from int, skip func(i int) bool, now time.Time) []int {
 	peer := chains[from].Peer()
-	seen := map[string]bool{}
+	seen, well := map[string]bool{}, map[string]bool{}
 	if k := e.steady.key(chains[from]); k != "" {
 		seen[k+" "+kindOf(chains[from])] = true
 	}
-	var held, untried, behind, other, young, dns, little []int
+	var held, short, untried, behind, other, young, dns, little []int
 	for _, i := range e.orderFresh(chains, "", network, now) {
 		c := chains[i]
-		if i == from || c.Off || c.Peer() != peer {
+		if i == from || c.Off || c.Peer() != peer || skip != nil && skip(i) {
 			continue
 		}
 		if c.OverDNS() {
@@ -307,6 +313,13 @@ func (e *Engine) moveOrder(network string, chains []config.Chain, from int, now 
 			continue
 		}
 		st := e.standOf(network, chains, i, now)
+		if e.goesWell(network, c) && !st.held {
+			if kind, _ := limitKind(c); !well[kind] {
+				well[kind] = true
+				short = append(short, i)
+			}
+			continue
+		}
 		if st.kindRests || st.shaky || seen[st.pair] {
 			continue
 		}
@@ -327,13 +340,14 @@ func (e *Engine) moveOrder(network string, chains []config.Chain, from int, now 
 		}
 	}
 	rest := e.shortLast(network, chains, slices.Concat(untried, behind, other, young), now)
-	return slices.Concat(held, rest, dns, little)
+	return slices.Concat(held, short, rest, dns, little)
 }
 
 // exitOrder is the order the ways are tried in, one at a time, to take the
 // session off the way over DNS in use (best.go), on network: of every
 // server, one of each kind at each address, none over DNS and none lost
-// young lately: the kinds that held on the network; those not tried at
+// young lately: the kinds that held on the network; those of use over short
+// connections, one of each kind on the wire (moveOrder); those not tried at
 // their address, whether it rests or not; the others; those lost young at
 // their address before; the best form of each kind that rests, once in
 // its rest, but for one that was stopped while DNS answered; and last the
@@ -341,8 +355,8 @@ func (e *Engine) moveOrder(network string, chains []config.Chain, from int, now 
 // use's first, in each.
 func (e *Engine) exitOrder(network string, chains []config.Chain, from int, now time.Time) []int {
 	peer := chains[from].Peer()
-	seen := map[string]bool{}
-	var held, untried, other, young, resting, little []int
+	seen, well := map[string]bool{}, map[string]bool{}
+	var held, short, untried, other, young, resting, little []int
 	order := e.orderFresh(chains, "", network, now)
 	slices.SortStableFunc(order, func(a, b int) int {
 		pa, pb := chains[a].Peer() == peer, chains[b].Peer() == peer
@@ -360,6 +374,13 @@ func (e *Engine) exitOrder(network string, chains []config.Chain, from int, now 
 			continue
 		}
 		st := e.standOf(network, chains, i, now)
+		if e.goesWell(network, c) && !st.held {
+			if kind, _ := limitKind(c); !well[c.Peer()+" "+kind] {
+				well[c.Peer()+" "+kind] = true
+				short = append(short, i)
+			}
+			continue
+		}
 		if st.shaky || seen[c.Peer()+" "+st.pair] {
 			continue
 		}
@@ -382,7 +403,7 @@ func (e *Engine) exitOrder(network string, chains []config.Chain, from int, now 
 			other = append(other, i)
 		}
 	}
-	return slices.Concat(held, untried, other, young, resting, little)
+	return slices.Concat(held, short, untried, other, young, resting, little)
 }
 
 // trialOrder is the order the ways are taken in to tell whether the

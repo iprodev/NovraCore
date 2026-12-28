@@ -24,58 +24,78 @@ import (
 	"github.com/iprodev/novracore/server"
 )
 
-// What a network lets the server's ports through is known by network, to all
-// the ways there, and to the next run; not on one without a name, nor a day
-// later.
-func TestPortLimitsAreKeptByNetwork(t *testing.T) {
+// What a network lets a server's ports through is known by network and way, to the next run
+// too; not on one without a name, nor a day later. And one none of whose ports was stopped
+// yet goes by the way of its kind there that was let carry the most, or by what a release of
+// before knew of all of them.
+func TestPortLimitsAreKeptByNetworkAndWay(t *testing.T) {
 	now := time.Now()
 	learned := func(after int, at time.Time) udpway.Learned {
 		at = at.UTC().Truncate(time.Second)
 		return udpway.Learned{After: after, Known: 2, Stops: []udpway.Stop{{At: at, Packets: 3 * after, Call: true}}, Calls: 2, Plain: 3 * after, Judged: at}
 	}
+	plain := novraChain(t, "quic", map[string]any{"server": "s.example.org:443"})
+	dns := novraChain(t, "quic", map[string]any{"server": "s.example.org:443", "first": "dns"})
+	other := novraChain(t, "quic", map[string]any{"server": "o.example.org:443"})
 	mem := &keptMemory{}
-	raw, _ := json.Marshal(map[string]udpway.Learned{
-		"mobile 432-11": learned(15, now.Add(-2*time.Hour)),
-		"wifi 1a2b":     learned(20, now.Add(-time.Hour)),
-		"wifi old":      learned(25, now.Add(-25*time.Hour)),
+	raw, _ := json.Marshal(map[string]map[string]udpway.Learned{
+		"mobile 432-11": {plain.Digest(): learned(15, now.Add(-2*time.Hour)), dns.Digest(): learned(9, now.Add(-time.Hour))},
+		"wifi 1a2b":     {plain.Digest(): learned(20, now.Add(-time.Hour))},
+		"wifi old":      {plain.Digest(): learned(25, now.Add(-25*time.Hour))},
 	})
 	mem.Keep(portsName, raw)
+	raw, _ = json.Marshal(map[string]udpway.Learned{"wifi before": learned(12, now.Add(-time.Hour)), "wifi 1a2b": learned(31, now.Add(-time.Hour))})
+	mem.Keep(oldPorts, raw)
 	network := "mobile 432-11"
 	e := New(Config{Memory: mem, Network: func() string { return network }})
-	on := func(name string) *udpway.Limits {
+	on := func(name string, c config.Chain) *udpway.Limits {
 		network = name
 		e.onNetwork.at = time.Time{} // looked at anew
-		return e.envAlone(config.Chain{}).PortLimits()
+		return e.envAlone(c).PortLimits()
 	}
-	if l := on("mobile 432-11"); l.Learned().After != 15 || on("mobile 432-11") != l {
-		t.Errorf("on the mobile network: %+v", l.Learned())
+	for _, tc := range []struct {
+		network string
+		c       config.Chain
+		after   int
+	}{
+		{"mobile 432-11", plain, 15}, {"mobile 432-11", dns, 9}, {"mobile 432-11", other, 15},
+		{"wifi 1a2b", plain, 20}, {"wifi 1a2b", dns, 31},
+		{"wifi before", plain, 12}, {"wifi before", other, 12},
+		{"wifi old", plain, 0}, {"wifi new", plain, 0},
+	} {
+		l := on(tc.network, tc.c)
+		if got := l.After(); got != tc.after || on(tc.network, tc.c) != l {
+			t.Errorf("on %q %s is left after %d packets, not %d", tc.network, tc.c.Stages(), got, tc.after)
+		}
 	}
-	if l := on("wifi old"); l.Learned().After != 0 {
-		t.Errorf("a day later: %+v", l.Learned())
+	there := e.limits.ports.nets[""]
+	if there == nil {
+		on("", plain)
+		there = e.limits.ports.nets[""]
 	}
-	if l := on("wifi new"); l.Learned().After != 0 {
-		t.Errorf("on a network not known: %+v", l.Learned())
-	}
-	ports := e.limits.ports[""]
-	ports.nets[""] = udpway.NewLimits(learned(30, now), nil, nil)
-	if on("").Learned().After != 30 {
+	there.ways[plain.Digest()] = udpway.NewLimits(learned(30, now), nil, nil)
+	if on("", plain).After() != 30 {
 		t.Error("on one without a name it is not known for this run")
 	}
-	ports.keep(e)
-	var kept map[string]udpway.Learned
+	e.limits.ports.keep(e)
+	var kept map[string]map[string]udpway.Learned
 	if err := json.Unmarshal(mem.Kept(portsName), &kept); err != nil {
 		t.Fatal(err)
 	}
-	if want := map[string]udpway.Learned{"mobile 432-11": learned(15, now.Add(-2*time.Hour)), "wifi 1a2b": learned(20, now.Add(-time.Hour))}; !reflect.DeepEqual(kept, want) {
+	if want := map[string]map[string]udpway.Learned{
+		"mobile 432-11": {plain.Digest(): learned(15, now.Add(-2*time.Hour)), dns.Digest(): learned(9, now.Add(-time.Hour))},
+		"wifi 1a2b":     {plain.Digest(): learned(20, now.Add(-time.Hour))},
+	}; !reflect.DeepEqual(kept, want) {
 		t.Errorf("kept %+v, want %+v", kept, want)
 	}
 }
 
-// How much a connection carries is learned by network and kind of way: what is learned
-// through a CDN is not of a way straight to the server, nor of one over HTTP/3 of one
-// over TCP; nothing of a way over DNS, nor through another stage; and nothing at all
-// where the user turned it off.
-func TestLimitsAreLearnedByKind(t *testing.T) {
+// How much a connection carries is learned by network and way: what the network does to one
+// form says nothing for certain of another, nor of the same to another server; but one none
+// of whose was stopped goes by its kind, and through a CDN is another kind than straight to
+// the server, and over HTTP/3 than over TCP. Nothing is learned of a way over DNS, nor
+// through another stage; and nothing at all where the user turned it off.
+func TestLimitsAreLearnedByWay(t *testing.T) {
 	network := "mobile 432-11"
 	mem := &keptMemory{}
 	e := New(Config{Memory: mem, Network: func() string { return network }})
@@ -85,6 +105,8 @@ func TestLimitsAreLearnedByKind(t *testing.T) {
 		"ssh":              novraChain(t, "ssh", map[string]any{"server": "s.example.org:22"}),
 		"scrambled":        novraChain(t, "scrambled", map[string]any{"server": "s.example.org:443"}),
 		"cdn":              novraChain(t, "cdn", map[string]any{"host": "cdn.example.org"}),
+		"cdn split":        novraChain(t, "cdn", map[string]any{"host": "cdn.example.org", "hello": "split"}),
+		"cdn elsewhere":    novraChain(t, "cdn", map[string]any{"host": "other.example.org"}),
 		"xhttp":            novraChain(t, "xhttp", map[string]any{"host": "cdn.example.org"}),
 		"xhttp-straight":   novraChain(t, "xhttp", map[string]any{"server": "s.example.org:443"}),
 		"h3 h3":            novraChain(t, "xhttp", map[string]any{"host": "cdn.example.org", "http3": true}),
@@ -101,69 +123,86 @@ func TestLimitsAreLearnedByKind(t *testing.T) {
 	seen := map[any]string{}
 	for name, c := range chains {
 		env := e.envAlone(c)
-		if env.PortLimits() == nil {
-			t.Errorf("%s: QUIC's ports are learned nothing of", name)
+		if (env.PortLimits != nil) != (name == "none, quic") {
+			t.Errorf("%s: QUIC's ports are learned of: %v", name, env.PortLimits != nil)
 		}
-		switch over3 := strings.HasPrefix(name, "h3 "); {
-		case strings.HasPrefix(name, "none"):
+		over3 := strings.HasPrefix(name, "h3 ")
+		if strings.HasPrefix(name, "none") {
 			if env.Limits != nil || env.H3Limits != nil {
 				t.Errorf("%s: something is learned", name)
 			}
 			continue
-		case over3 != (env.H3Limits != nil) || over3 == (env.Limits != nil):
-			t.Errorf("%s: over HTTP/3 %v, TCP %v", name, env.H3Limits != nil, env.Limits != nil)
+		}
+		if over3 != (env.H3Limits != nil) || env.Limits == nil || env.Limits().Timed() != over3 {
+			t.Errorf("%s: of its ports over HTTP/3 %v, of its connections %v", name, env.H3Limits != nil, env.Limits != nil)
 			continue
-		case over3:
-			if l := env.H3Limits(); seen[l] != "" || l == env.PortLimits() || l != e.envAlone(c).H3Limits() {
-				t.Errorf("%s has what %q has", name, seen[l])
-			} else {
-				seen[l] = name
-			}
-		default:
-			if l := env.Limits(); seen[l] != "" || l != e.envAlone(c).Limits() {
-				t.Errorf("%s has what %q has", name, seen[l])
-			} else {
-				seen[l] = name
-			}
+		}
+		if l := env.Limits(); seen[l] != "" || l != e.envAlone(c).Limits() {
+			t.Errorf("%s has what %q has", name, seen[l])
+		} else {
+			seen[l] = name
+		}
+		if !over3 {
+			continue
+		}
+		if l := env.H3Limits(); seen[l] != "" || l != e.envAlone(c).H3Limits() {
+			t.Errorf("%s has what %q has", name, seen[l])
+		} else {
+			seen[l] = name
 		}
 	}
 
-	// From the news of one the network stopped, to the ways of its kind there, the
-	// server told of it, and the next run.
+	// From the news of one the network stopped, to the next connections of the way, the
+	// server told of it, and the next run; and the first guess of the others of its kind.
 	news := transport.WayNews{Lost: true, Choked: true, Made: time.Now().Add(-9 * time.Second), Lived: 8 * time.Second, Received: 500 << 10,
 		Count: wire.Count{Passed: 900, BytesUp: 100 << 10, BytesDown: 560 << 10}}
 	s := &session{tell: make(chan bool, 1)}
 	e.newsOf(s, network, chains["cdn"], news)
 	e.newsOf(s, network, chains["cdn"], news)
+	anew := func(e *Engine, name string) time.Duration {
+		after, _, _ := e.envAlone(chains[name]).Limits().Renew()
+		return after
+	}
 	if after, bytes, _ := e.envAlone(chains["cdn"]).Limits().Renew(); after != 4*time.Second || bytes != 330<<10 {
 		t.Errorf("made anew after %v and %d KB", after, bytes>>10)
 	}
-	if after, _, _ := e.envAlone(chains["tls"]).Limits().Renew(); after != 0 {
-		t.Errorf("tls, of which none was stopped, is made anew after %v", after)
+	for name, want := range map[string]time.Duration{"cdn split": 4 * time.Second, "cdn elsewhere": 4 * time.Second, "tls": 0, "xhttp": 0} {
+		if got := anew(e, name); got != want {
+			t.Errorf("%s, of which none was stopped, is made anew after %v, not %v", name, got, want)
+		}
 	}
 	if got, want := e.limitTold(network, chains["cdn"], nil), (&relay.Limit{Packets: 900, KB: 660, MS: 8000}); !reflect.DeepEqual(got, want) {
 		t.Errorf("the server is told %+v, want %+v", got, want)
 	}
-	if got := e.limitTold(network, chains["tls"], nil); got != nil {
-		t.Errorf("of tls it is told %+v", got)
+	for _, name := range []string{"tls", "cdn split"} {
+		if got := e.limitTold(network, chains[name], nil); got != nil {
+			t.Errorf("of %s it is told %+v", name, got)
+		}
 	}
-	e.limits.conns["cdn"].keep(e)
+	// Its own, once one of its was stopped, says what it is by then: less, or more.
+	soon := news
+	soon.Lived, soon.Received, soon.Count = 2*time.Second, 280<<10, wire.Count{Passed: 450, BytesUp: 40 << 10, BytesDown: 280 << 10}
+	e.newsOf(s, network, chains["cdn split"], soon)
+	if a, b, c := anew(e, "cdn split"), anew(e, "cdn"), anew(e, "cdn elsewhere"); a != time.Second || b != 4*time.Second || c != 4*time.Second {
+		t.Errorf("after one of split's was stopped sooner: split is made anew after %v, whole after %v, and one elsewhere after %v", a, b, c)
+	}
+	e.limits.conns.keep(e)
 	next := New(Config{Memory: mem, Network: func() string { return network }})
-	if after, _, _ := next.envAlone(chains["cdn"]).Limits().Renew(); after != 4*time.Second {
-		t.Errorf("the next run has it made anew after %v", after)
+	if a, b, c := anew(next, "cdn split"), anew(next, "cdn"), anew(next, "cdn elsewhere"); a != time.Second || b != 4*time.Second || c != 4*time.Second {
+		t.Errorf("the next run has split made anew after %v, whole after %v, and one elsewhere after %v", a, b, c)
 	}
 	next.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
-	if env := next.envAlone(chains["cdn"]); env.Limits() != nil || env.PortLimits() != nil {
+	if next.envAlone(chains["cdn"]).Limits() != nil || next.envAlone(chains["none, quic"]).PortLimits() != nil {
 		t.Error("turned off, it is learned all the same")
 	}
 	next.newsOf(s, network, chains["tls"], news)
 	next.ApplyWays(config.WaysSettings{})
-	if after, _, _ := next.envAlone(chains["tls"]).Limits().Renew(); after != 0 {
+	if anew(next, "tls") != 0 {
 		t.Error("something was learned while it was turned off")
 	}
 	network = "wifi 1a2b"
 	next.onNetwork.at = time.Time{}
-	if after, _, _ := next.envAlone(chains["cdn"]).Limits().Renew(); after != 0 {
+	if anew(next, "cdn") != 0 {
 		t.Error("it is known on another network")
 	}
 }

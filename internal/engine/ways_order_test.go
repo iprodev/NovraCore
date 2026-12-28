@@ -192,7 +192,7 @@ func TestMovingAndTrying(t *testing.T) {
 	b.made(2)
 	b.held(2)
 	b.young(5)
-	if got := b.e.moveOrder(b.net, b.chains, 0, b.now); !slices.Equal(got, []int{2, 1, 4, 3}) {
+	if got := b.e.moveOrder(b.net, b.chains, 0, nil, b.now); !slices.Equal(got, []int{2, 1, 4, 3}) {
 		t.Errorf("moved to, in order: %v", got)
 	}
 	silent := []string{"203.0.113.30 tls"}
@@ -242,7 +242,7 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	if !slices.Equal(first, []int{1, 2, 3}) || !slices.Equal(later, []int{0}) {
 		t.Errorf("connecting: first %v, later %v; want [1 2 3], [0]", first, later)
 	}
-	if got := b.e.moveOrder(b.net, b.chains, 1, b.now); !slices.Equal(got, []int{2, 3, 0}) {
+	if got := b.e.moveOrder(b.net, b.chains, 1, nil, b.now); !slices.Equal(got, []int{2, 3, 0}) {
 		t.Errorf("moving off 1: %v, want [2 3 0]", got)
 	}
 	if got := b.e.exitOrder(b.net, b.chains, 3, b.now); slices.Contains(got, 0) {

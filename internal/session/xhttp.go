@@ -621,7 +621,7 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 	if rt.ports != nil {
 		on, first := rt.ports()
 		if on != nil {
-			l.ports = on
+			l.ports, l.ownPorts = on, true
 		}
 		l.shown = cmp.Or(l.shown, first)
 	}

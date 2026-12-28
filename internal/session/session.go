@@ -122,8 +122,10 @@ type leg struct {
 	// news, if set, is when it last had an answer that says nothing of the
 	// session (wayOptions).
 	news func() time.Time
-	// ports, if set, is what goes on over another of the server's ports.
-	ports ports
+	// ports, if set, is what goes on over another of the server's ports; or, ownPorts, of
+	// the device's, the server having one (HTTP/3's).
+	ports    ports
+	ownPorts bool
 	// shown is the name a decoy showed on it (transport.Shows).
 	shown string
 }

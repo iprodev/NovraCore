@@ -309,7 +309,7 @@ func soonClosed(polite func(), m *wire.Meter, over func()) func() {
 // first way is filled by the server where that is asked for (Env.Prove), with
 // as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, shown: l.shown, limits: t.learned()}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned()}
 	if !t.last {
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
@@ -1135,6 +1135,11 @@ func pick[T ~int64 | ~uint64](r [2]T) T {
 	return r[0] + T(rand.Int64N(int64(r[1]-r[0])+1))
 }
 
+// timedIdles is how long after the session's last bytes one still takes another's place where
+// the network stops each after a second or two (limits.Timed): the next bytes may come any
+// moment, and would find it stopped.
+const timedIdles = 2 * time.Second
+
 // anewRetry is how long after a connection could not be made anew before the network
 // stops the one there is it is tried again: twice as long after each more.
 const anewRetry = 500 * time.Millisecond
@@ -1234,11 +1239,16 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		}
 		lived, carried, used := cs.d.wayUse(own)
 		half, most, _ := lim.Renew()
-		soon, much := half, most
-		if !lim.Trying() {
-			soon, much = ahead(half, most, time.Duration(t.makes.Load()), lived, carried)
+		soon, much, idles := half, most, half
+		switch makes := time.Duration(t.makes.Load()); {
+		case lim.Trying():
+		case lim.Timed():
+			soon, idles = max(half-makes, half/4), max(half, timedIdles)
+		default:
+			soon, much = ahead(half, most, makes, lived, carried)
+			idles = soon
 		}
-		old, idle := soon > 0 && lived >= soon, now.Sub(used) >= soon
+		old, idle := soon > 0 && lived >= soon, now.Sub(used) >= idles
 		learned := (old && !idle || much > 0 && carried >= much) && !now.Before(not)
 		if !learned && (age == 0 || lived < age) && (carry == 0 || carried < carry) {
 			if soon > 0 || much > 0 {
@@ -1512,6 +1522,12 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 	ln.own, ln.addr = own, addrOf(l)
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
+	if !asked {
+		// Where the network stops each after so long it does so to the new one too, before
+		// it is known whether it stopped this one (judge).
+		lived, _, _, _ := cs.d.state(old)
+		t.learned().Suspect(old.began, cs.d.idleBefore(old), lived)
+	}
 	t.log.Info("the connection made beside it answers, and carries the session", "after", roundTime(time.Since(began)), "connection", connectionOf(ln.n, t.lanesWanted()))
 	t.tell(transport.WayNews{Addr: addrOf(l), Lane: ln.n})
 	go t.judge(ln, cs, old, oldAddr, began, asked)
@@ -1552,6 +1568,7 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 	for !over {
 		if cs.d.heardSince(old, began) {
 			t.log.Info("the connection before answers too: the line had stalled; nothing is counted", "connection", connectionOf(ln.n, t.lanesWanted()))
+			t.learned().Pardon(old.began)
 			t.tellLeft(cs, old, addr, ln.n)
 			cs.d.retire(old)
 			return

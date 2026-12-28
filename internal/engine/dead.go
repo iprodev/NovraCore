@@ -198,7 +198,7 @@ func (s *session) pokeWays() {
 // another address first; then the others as a session is moved to them
 // (moveOrder), those to another address first too, as what stops one way to
 // an address may stop all. Those left so lately come last.
-func (e *Engine) deadOrder(s *session, network string, chains []config.Chain, from int, extras []*extra, now time.Time) []int {
+func (e *Engine) deadOrder(s *session, network string, chains []config.Chain, from int, extras []*extra, skip func(i int) bool, now time.Time) []int {
 	key := e.steady.key(chains[from])
 	var beside, besideHere, other, here, last []int
 	seen := map[int]bool{from: true}
@@ -221,7 +221,7 @@ func (e *Engine) deadOrder(s *session, network string, chains []config.Chain, fr
 			put(x.index, &beside, &besideHere)
 		}
 	}
-	order := e.moveOrder(network, chains, from, now)
+	order := e.moveOrder(network, chains, from, skip, now)
 	for _, i := range order {
 		if !chains[i].OverDNS() {
 			put(i, &other, &here)
