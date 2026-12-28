@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -44,7 +43,7 @@ const (
 	turnFor = 50 * time.Millisecond
 )
 
-var lead = func() uint64 { n, _ := strconv.Atoi(os.Getenv("NOVRA_SIMLEAD")); return uint64(max(n, 0)) << 10 }()
+var lead = uint64(simF("NOVRA_SIMLEAD", 16)) << 10
 
 // turn is a stream waiting to write n bytes, or let write them.
 type turn struct {

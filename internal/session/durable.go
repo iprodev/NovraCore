@@ -2890,7 +2890,7 @@ func (d *durable) trace() {
 		if p := d.primary; p != nil && p.flow.came != came {
 			now := time.Now()
 			r, _ := p.flow.rate()
-			d.log.Debug("trace", "t", now.UnixMilli(), "came", (p.flow.came-came)/1000, "rate", int(r/1000), "under", p.flow.under/1000, "room", d.roomOn(p, now)/1000, "took", p.flow.took.Milliseconds(), "queued", p.flow.queued.Milliseconds(), "low", p.flow.low, "lows", p.flow.lows, "waits", d.waiting()/1000, "turns", len(d.queue), "late", now.Sub(p.flow.knownAt).Milliseconds(), "way", p.name)
+			d.log.Debug("trace", "id", fmt.Sprintf("%p", d)[8:], "ways", len(d.ways), "resent", d.resent/1000, "t", now.UnixMilli(), "came", (p.flow.came-came)/1000, "rate", int(r/1000), "under", p.flow.under/1000, "room", d.roomOn(p, now)/1000, "took", p.flow.took.Milliseconds(), "queued", p.flow.queued.Milliseconds(), "low", p.flow.low, "lows", p.flow.lows, "waits", d.waiting()/1000, "turns", len(d.queue), "late", now.Sub(p.flow.knownAt).Milliseconds(), "way", p.name)
 			came = p.flow.came
 		}
 		d.mu.Unlock()

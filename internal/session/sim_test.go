@@ -164,7 +164,7 @@ func (l *simLine) way(t *testing.T, client, server *durable) (a, b *way) {
 	return a, b
 }
 
-var simOptions = wayOptions{leaves: true, times: os.Getenv("SIMFAR") != ""}
+var simOptions = wayOptions{leaves: true, times: os.Getenv("SIMFAR") != "0"}
 
 // simUser is someone who downloads and uploads, sends a message every half second, and opens
 // connections, over one session after another of lanes.
@@ -373,6 +373,7 @@ func simQ(v []float64, q float64) float64 {
 type simResult struct {
 	msg3, msgMid, msg95, fresh8, freshMid, fresh95, down, up float64
 	each                                                     []int
+	lows                                                     [2]int
 }
 
 func simRun(t *testing.T, c simCase) (r simResult) {
@@ -447,6 +448,15 @@ func simRun(t *testing.T, c simCase) (r simResult) {
 			}
 			return 100 * float64(n) / float64(max(len(v), 1))
 		}
+		for i, ends := range [][]*durable{clients, servers} {
+			for _, e := range ends {
+				e.mu.Lock()
+				if e.primary != nil {
+					r.lows[i] += e.primary.flow.lows
+				}
+				e.mu.Unlock()
+			}
+		}
 		r.msg3, r.msgMid, r.msg95 = in(u.messages, 3), simQ(u.messages, .5), simQ(u.messages, .95)
 		r.fresh8, r.freshMid, r.fresh95 = in(u.fresh, 8), simQ(u.fresh, .5), simQ(u.fresh, .95)
 		for i := range u.down {
@@ -461,7 +471,7 @@ func simRun(t *testing.T, c simCase) (r simResult) {
 }
 
 func (r simResult) String() string {
-	return fmt.Sprintf("messages %5.1f %% <3 s, mid %5.2f, 95 %% %6.2f | fresh %5.1f %% <8 s, mid %5.2f, 95 %% %6.2f | down %6.1f up %6.1f KB/s each %v", r.msg3, r.msgMid, r.msg95, r.fresh8, r.freshMid, r.fresh95, r.down, r.up, r.each)
+	return fmt.Sprintf("messages %5.1f %% <3 s, mid %5.2f, 95 %% %6.2f | fresh %5.1f %% <8 s, mid %5.2f, 95 %% %6.2f | down %6.1f up %6.1f KB/s lows %v each %v", r.msg3, r.msgMid, r.msg95, r.fresh8, r.freshMid, r.fresh95, r.down, r.up, r.lows, r.each)
 }
 
 func TestSimAll(t *testing.T) {

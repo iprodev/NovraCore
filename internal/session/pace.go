@@ -21,12 +21,13 @@ import (
 // so quick that this is more than a way may have under way at all, nothing
 // changes.
 
+var roomFirst = int(simF("NOVRA_SIMFIRST", 16)) << 10
+
 const (
 	// roomFirst is what a way has under way before it is known how quick it
 	// is; and roomLeast, the least it ever has: some seconds of the slowest
 	// line, and as much as leaves a way that is found too slow, once, room to
 	// show how quick it is.
-	roomFirst = 64 << 10
 	roomLeast = 8 << 10
 	// paceSpan is how long the quickest a way was found to be stands: for the
 	// span it was found in, and the next.
@@ -55,11 +56,16 @@ type flow struct {
 	least        time.Duration
 	leastAt      time.Time // when it was last seen to be so
 	knownAt      time.Time // when it was last known that something came
-	path         time.Duration
+	// path is what the way there and back takes with nothing waiting at either end: what the
+	// first of it took, and by how much least changed since.
+	path time.Duration
 	// low: little goes in, so that the queue is gone and least shows; lowAt, since when.
 	low   bool
 	lowAt time.Time
 	lows  int
+	// lately is the least of what took to come there since latelyAt, a round trip or two.
+	lately   time.Duration
+	latelyAt time.Time
 	// most is the quickest it was in this span of ten seconds and the one before.
 	most   [2]float64
 	mostAt time.Time
@@ -100,9 +106,6 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	f.under = max(f.under-n, 0)
 	f.came += uint64(n)
 	f.took, f.knownAt = max(now.Sub(g.at), time.Millisecond), now
-	if f.path == 0 || f.took < f.path {
-		f.path = f.took
-	}
 	f.nears(at.Sub(g.at), g, now)
 	// What came since it went in, in the time that took, or that it took to go
 	// in where that is longer: much of it may have come before, unknown, behind
@@ -117,7 +120,7 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 		f.cameAt = at
 	}
 	switch {
-	case !g.more:
+	case !g.more, f.sim.empty > 0 && f.full && (g.low || f.sim.empty == 1 && at.Sub(g.at) < f.least+leastNear):
 		f.quick = max(f.quick, r) // it says only how little went in
 	case !f.full:
 		f.full, f.quick = true, max(f.quick, r)
@@ -138,7 +141,10 @@ func (f *flow) aim(d, rest time.Duration) time.Duration {
 		a = max(a, time.Duration(f.sim.total*float64(d))-rest)
 	}
 	if f.sim.path > 0 {
-		a = max(a, min(f.path, d))
+		a = max(a, time.Duration(f.sim.path*float64(f.path)))
+	}
+	if f.sim.doubles > 0 && f.queued < leastNear && !f.leastAt.IsZero() {
+		a = max(a, time.Duration(f.sim.doubles*float64(rest)))
 	}
 	return a
 }
@@ -152,14 +158,18 @@ func simF(name string, or float64) float64 {
 
 // simSet are what a try goes by, of each end.
 type simSet struct {
-	aim, late, total, gain, down, span, falls, queued, low, path float64
+	aim, late, total, gain, down, span, lately, grown, low, path, latePath, empty, doubles, falls float64
 }
 
 func simOf(side string) *simSet {
+	aim, late := 0.5, 0.5
+	if side == "C" {
+		aim, late = 0.1, 0.1
+	}
 	f := func(name string, or float64) float64 {
 		return simF("NOVRA_SIM"+side+"_"+name, simF("NOVRA_SIM"+name, or))
 	}
-	return &simSet{aim: f("AIM", 0.5), late: f("LATE", 0.5), total: f("TOTAL", 1), gain: f("GAIN", 1), down: f("DOWN", 1), span: f("SPAN", 60), falls: f("FALLS", 0.5), queued: f("QUEUED", 0.4), low: f("LOW", 0.75), path: f("PATH", 0)}
+	return &simSet{aim: f("AIM", aim), late: f("LATE", late), total: f("TOTAL", 1), gain: f("GAIN", 1), down: f("DOWN", 1), span: f("SPAN", 60), lately: f("LATELY", 2), grown: f("GROWN", 2), low: f("LOW", 0.75), path: f("PATH", 0), latePath: f("LATEPATH", 1), empty: f("EMPTY", 2), doubles: f("DOUBLES", 0), falls: f("FALLS", 0.5)}
 }
 
 var simC, simS = simOf("C"), simOf("S")
@@ -176,6 +186,10 @@ func (f *flow) more(n, room int) time.Duration {
 
 // nears notes that what went in as g says took there to come.
 func (f *flow) nears(there time.Duration, g given, now time.Time) {
+	d, least := time.Second, f.least
+	if f.leastAt.IsZero() {
+		f.path, least = f.took, there
+	}
 	switch {
 	case f.leastAt.IsZero(), f.low && g.low:
 		f.least, f.leastAt, f.low = there, now, false
@@ -184,13 +198,27 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 		f.low = false
 	}
 	f.queued = min(max(there-f.least, 0), f.took)
+	f.path = min(max(f.path+f.least-least, 0), f.took)
 	if f.full && f.quick > f.most[0] {
 		f.most[0] = f.quick
 	}
 	if now.Sub(f.mostAt) >= mostSpan {
 		f.most[1], f.most[0], f.mostAt = f.most[0], f.quick, now
 	}
-	if !f.low && g.more && (now.Sub(f.leastAt).Seconds() >= f.sim.span || f.quick < max(f.most[0], f.most[1])*f.sim.falls && f.queued.Seconds() >= f.sim.queued && now.Sub(f.leastAt) >= 2*f.took) {
+	if f.latelyAt.IsZero() || f.low {
+		f.lately, f.latelyAt = there, now
+	}
+	f.lately = min(f.lately, there)
+	if f.low || !g.more {
+		return
+	}
+	stale := now.Sub(f.leastAt).Seconds() >= f.sim.span
+	if now.Sub(f.latelyAt).Seconds() >= max(f.sim.lately*f.took.Seconds(), 1) {
+		stale = stale || (f.lately-f.least).Seconds() > f.sim.grown*f.aim(d, f.took-f.queued).Seconds()
+		f.lately, f.latelyAt = there, now
+	}
+	stale = stale || f.quick < max(f.most[0], f.most[1])*f.sim.falls && f.queued.Seconds() >= 0.4 && now.Sub(f.leastAt) >= 2*f.took
+	if stale {
 		f.low, f.lowAt = true, now
 		f.most = [2]float64{}
 		f.lows++
@@ -234,7 +262,7 @@ func (f *flow) room(d time.Duration, most int, now time.Time) int {
 		t = max(time.Duration(f.sim.low*float64(rest)), d/8)
 	default:
 		if late := now.Sub(f.knownAt); f.sim.late > 0 && !f.knownAt.IsZero() {
-			t += min(late, time.Duration(f.sim.late*float64(d)))
+			t += min(late, max(time.Duration(f.sim.late*float64(d)), time.Duration(f.sim.latePath*float64(f.path))))
 		}
 	}
 	n := r * t.Seconds()
@@ -433,6 +461,6 @@ func (d *durable) taken() uint64 {
 }
 
 func init() {
-	clientDurable.queued = time.Duration(simF("NOVRA_SIMQC", 1) * float64(time.Second))
+	clientDurable.queued = time.Duration(simF("NOVRA_SIMQC", 0.6) * float64(time.Second))
 	serverDurable.queued = time.Duration(simF("NOVRA_SIMQS", 1) * float64(time.Second))
 }
