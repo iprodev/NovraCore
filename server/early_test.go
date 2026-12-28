@@ -35,6 +35,8 @@ type passing struct {
 	// refuses has it answer that it does not pass on what comes for the name; and mute, that
 	// it answers no hello that is without the large key of a browser of today.
 	refuses, mute bool
+	// most, if not 0, is how many bytes a packet holds at the most.
+	most int
 
 	mu       sync.Mutex
 	requests int
@@ -102,7 +104,7 @@ func startPassing(t *testing.T, ip, host string, origin int, change func(*passin
 	}
 	ca, cert := testCA(t, host)
 	p.ca = ca
-	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	ln, err := (&net.ListenConfig{Control: segmentsOf(p.most)}).Listen(context.Background(), "tcp", net.JoinHostPort(ip, "0"))
 	if err != nil {
 		t.Skipf("no listening on %s: %v", ip, err)
 	}
