@@ -239,8 +239,8 @@ type Limits struct {
 	soonest  time.Time // since when each is to be let go as soon as can be; zero while none is
 	// live are the connections there are, and passed how much each of those carried that
 	// ended within passedFor; odd are those of passedFor that were stopped by chance, as it
-	// seemed. What one carried that was made no later than before says nothing: the network
-	// did otherwise then (changedAfter).
+	// seemed, or where the network goes by nothing. What one carried that was made no later
+	// than before says nothing: the network did otherwise then (changedAfter).
 	live   map[*Conn]struct{}
 	passed []ended
 	odd    []ended
@@ -467,15 +467,14 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 		return true
 	}
 	this := ended{made, Stop{At: now, Carried: s}}
-	if last, chance := l.farthest(others, this); chance {
+	if last, chance := l.farthest(others, this); chance || now.Sub(l.loose) < looseFor {
 		l.odd = append(l.odd, this)
 		if l.oddLocked(others, last, now) {
 			return true
 		}
-		l.chanceLocked(now)
-		return false
-	}
-	if now.Sub(l.loose) < looseFor {
+		if chance {
+			l.chanceLocked(now)
+		}
 		return false
 	}
 	l.learnLocked(this.Stop)
@@ -518,7 +517,7 @@ func (l *Limits) carriedBy(now time.Time) []ended {
 }
 
 // farthest reports whether one of others was let go farther than s, one that was stopped, so
-// that s was by chance; and when the last of those was made.
+// that s was by chance; and when the last of those was made. Under l.mu.
 func (l *Limits) farthest(others []ended, s ended) (last time.Time, chance bool) {
 	for _, o := range others {
 		if !o.made.Equal(s.made) && o.made.After(l.before) && o.far(s.Carried) {
@@ -531,8 +530,8 @@ func (l *Limits) farthest(others []ended, s ended) (last time.Time, chance bool)
 	return last, chance
 }
 
-// alike are those that were stopped by chance, as it seemed, and made after last, but for
-// those than which one was let go farther that was made since then too. Under l.mu.
+// alike are those of l.odd made after last, but for those than which one was let go farther that
+// was made since then too. Under l.mu.
 func (l *Limits) alike(others []ended, last time.Time) (out []ended) {
 	for _, s := range l.odd {
 		since, _ := l.farthest(others, s)
@@ -546,10 +545,10 @@ func (l *Limits) alike(others []ended, last time.Time) (out []ended) {
 	return out
 }
 
-// oddLocked reports whether the last of l.odd, than which others were let go farther, the last
-// of them made at last, was one of changedAfter alike since then: the network does otherwise,
-// and they are learned of. Where it was found to go by nothing before the first of them it
-// takes twice as many. Under l.mu.
+// oddLocked reports whether the newest of l.odd is one of changedAfter alike made after last,
+// when the last was that was let go farther than it: the network does otherwise, and they are
+// learned of. Where it was found to go by nothing before the first of them it takes twice as
+// many. Under l.mu.
 func (l *Limits) oddLocked(others []ended, last, now time.Time) bool {
 	l.odd = slices.DeleteFunc(l.odd, func(s ended) bool { return now.Sub(s.At) >= passedFor })
 	alike := l.alike(others, last)

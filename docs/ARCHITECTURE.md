@@ -3258,6 +3258,17 @@ kind of way: *Each way for itself*, below), for a day and between runs.
   stopped so while others are made anew in time, within 64 of those, the network goes by
   no certain amount, and making them anew is no help: it is left, and nothing is learned
   there for a day.
+- *Otherwise than before* (core v0.103.0). A network that let connections carry megabytes
+  may begin to stop each after its first packets, while one is connected too. Where three
+  are stopped one after another, alike, and none of those made since the last that went
+  farther went farther than they, it was not by chance: what the network let through before
+  says nothing any more, and of the three it is learned. It takes six where the network was
+  found to go by nothing before. Where one way after another is stopped as one connects
+  (*In connecting*, below) that is enough. Until then nothing was learned for an hour after
+  the last that went farther, and for a day once two were stopped, and the session stayed on
+  one whole connection after another: over the one way of a server, where each is stopped
+  after 60 KB, none of five pages of 200 KB came within ten seconds; now the session goes over
+  short connections some ten seconds after the network began, and a page takes as long as before.
 - *Off again by itself.* After 64 connections made anew and none stopped the next goes on
   for four times as long, though for an hour after the last was stopped not beyond half of
   the least; after eight where one alone was ever stopped. Beyond 20 minutes nothing is

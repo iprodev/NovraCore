@@ -183,6 +183,38 @@ func TestANetworkThatDoesOtherwise(t *testing.T) {
 	}
 }
 
+// A network that was found to go by nothing, in an earlier run, and stops each after few packets
+// now: that is seen of the sixth. One among them that is let go far says that it is by chance.
+func TestANetworkThatWentByNothingDoesOtherwise(t *testing.T) {
+	for _, tc := range []struct {
+		one  int // which goes far, and ends unstopped
+		want []bool
+	}{
+		{-1, []bool{false, false, false, false, false, true, true}},
+		{3, []bool{false, false, false, false, false, false, false, false, false, true, true}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l := New(Learned{Stops: []Stop{{time.Now(), carried(900, 700, 9*time.Second)}}, Known: 1, Loose: time.Now()}, nil, nil)
+			for i, want := range tc.want {
+				time.Sleep(time.Minute)
+				did := carried(50+i, uint64(40+i), 50*time.Millisecond)
+				if i == tc.one {
+					did = carried(5000, 4000, 20*time.Second)
+				}
+				c := l.Carries(time.Now(), func() Carried { return did })
+				time.Sleep(did.Lived)
+				if i != tc.one && l.Stopped(c.made, 0, did) != want {
+					t.Errorf("number %d: learned %v", i+1, !want)
+				}
+				c.End(did)
+			}
+			if few := l.Few(); few != 50 && tc.one < 0 || few != 54 && tc.one >= 0 {
+				t.Errorf("one is stopped after %d packets, it is said", few)
+			}
+		})
+	}
+}
+
 // Where the ways of a network were stopped one after another as one connected, that the
 // connections of one went farther before says nothing: it is learned at once, though it was
 // told of before, and though the network went by nothing.
