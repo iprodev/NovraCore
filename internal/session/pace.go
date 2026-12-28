@@ -2,76 +2,82 @@
 
 package session
 
-import (
-	"os"
-	"strconv"
-	"time"
-)
+import "time"
 
 // How much waits below the session.
 //
 // What a way was given and its far end has not yet had waits in the system's
 // buffers, in a CDN's requests, and in the network's own queues, in the order it
-// was given: nothing overtakes it there, no ping, and no request of an
-// application's. On a line that carries 90 KB a second up, the 4 MiB a way may
-// have under way are 45 seconds of it, and a way that carried them well was
-// taken for one that the network had stopped. So a client gives a way about as
-// much as it carries in a second (durableConfig.queued), as it is found to: by
-// how much the far end has had of what it was given, and in what time. On a line
-// so quick that this is more than a way may have under way at all, nothing
-// changes.
-
-var roomFirst = int(simF("NOVRA_SIMFIRST", 16)) << 10
+// was given: nothing overtakes it there, no ping, no request of an application's
+// and no answer to one. On a line that carries 40 KB a second, the 4 MiB a way
+// may have under way are 100 seconds of it, a way that carried them well was
+// taken for one that the network had stopped, and beside a download no name was
+// found. So either end gives a way about as much as it carries in a second
+// (durableConfig.queued), as it is found to: by how much the far end has had of
+// what it was given, and in what time. On a line so quick that this is more than
+// a way may have under way at all, nothing changes.
+//
+// What the far end says of it waits there in turn, behind what that end sends;
+// where both send much, neither could tell its own queue from the other's by how
+// long its word took. So it says when what it tells of came, by its own clock
+// (noise.Times): how far that is from this one's is not known, but by how much
+// longer something took to come there than the least that anything did is, and that
+// is what it waited for what this end had sent before.
 
 const (
 	// roomFirst is what a way has under way before it is known how quick it
-	// is; and roomLeast, the least it ever has: some seconds of the slowest
-	// line, and as much as leaves a way that is found too slow, once, room to
-	// show how quick it is.
+	// is: about what TCP sends before it hears of any; and roomLeast, the least
+	// it ever has: some seconds of the slowest line, and as much as leaves a way
+	// that is found too slow, once, room to show how quick it is.
+	roomFirst = 16 << 10
 	roomLeast = 8 << 10
+	// paceSpan is over how long it is found how quick a way is, at the most: over
+	// a round trip where that is less.
+	paceSpan = 1500 * time.Millisecond
+	// leastFor is for how long the least time anything took to come there stands
+	// though nothing comes in that any more, but for leastNear: the path may have
+	// got longer. Then less is under way for a moment (flow.low), lowPart of what
+	// the path holds, so that nothing waits, and it is found anew.
+	leastFor  = time.Minute
+	leastNear = 50 * time.Millisecond
+	lowPart   = 0.75
+	// pathPart is how long what goes in is to wait for what went before it at
+	// least, of what the path takes: where that is long, so is the time until
+	// what was lost comes again, and what came meanwhile is not known of before.
+	pathPart = 0.75
 )
 
 // flow is what is under way somewhere, and how quickly it comes through. It is
 // told what goes in (give) and what is known to have come out (comes).
 type flow struct {
-	sim *simSet
-	// under is how many bytes are under way, came how many have come in all,
-	// cameAt when that last grew, by the far end's clock, and wentAt when what
-	// came last had gone in.
-	under          int
-	came           uint64
-	cameAt, wentAt time.Time
-	// was is how that stood half a paceSpan to a whole one ago.
+	// under is how many bytes are under way.
+	under int
+	stood
+	// was is how it stood half a paceSpan to a whole one ago, and since then.
 	was [2]stood
-	// quick is how quick it is, in bytes a second, over about the last round trip, or the
-	// last paceSpan where that is shorter.
+	// quick is how quick it is, in bytes a second, over about the last round
+	// trip, or paceSpan. full: it was found so while there was more to go in than
+	// went; what was found before says only how quick the flow is at the least.
 	quick float64
-	// full: it was found so while there was more to go in than went; what was
-	// found before says only how quick the flow is at the least.
-	full bool
-	// took is how long what came last took until that was known here, knownAt; of that,
-	// queued is what it waited for this flow's own, as far as is known: what it
-	// took to come by the far end's clock, less the least it took so (least, at leastAt).
-	took, queued time.Duration
-	knownAt      time.Time
-	least        time.Duration
-	leastAt      time.Time
-	// path is what the way there and back takes with nothing waiting at either end: what the
-	// first of it took, and by how much least changed since.
-	path time.Duration
-	// low: little goes in, so that the queue is gone and least shows.
-	low  bool
-	lows int
-	// lately is the least of what took to come there since latelyAt, a round trip or two.
-	lately   time.Duration
+	full  bool
+	// took is how long what came last took until that was known here, knownAt; of
+	// that, queued is what it waited for this flow's own, as far as is known: what
+	// it took to come there less the least anything did, last at leastAt.
+	took, queued, least time.Duration
+	knownAt, leastAt    time.Time
+	// lately is the least that anything took to come there since latelyAt, in this
+	// round trip or two, and in those before.
+	lately   [2]time.Duration
 	latelyAt time.Time
-	// most is the quickest it was in this span of ten seconds and the one before.
-	most   [2]float64
-	mostAt time.Time
+	// path is what the way there and back takes with nothing waiting at either
+	// end: what the first of it took, and by how much least changed since.
+	path time.Duration
+	// low: little goes in, so that least shows (leastFor).
+	low bool
 }
 
-// stood is how much of a flow had come at a time, by the far end's clock, and when what had
-// come last had gone in.
+// stood is how much of a flow had come at a time, by the far end's clock, and when
+// what had come last had gone in.
 type stood struct {
 	came           uint64
 	cameAt, wentAt time.Time
@@ -82,41 +88,33 @@ type given struct {
 	at time.Time
 	stood
 	// more: there was more to go in than went, so that how quickly it comes
-	// through is how quick the flow is.
-	more bool
-	// low: it went in as the flow was low.
-	low bool
+	// through is how quick the flow is. low: the flow was low.
+	more, low bool
 }
 
 // give notes that n bytes go in now, more of them waiting or not.
 func (f *flow) give(n int, more bool, now time.Time) given {
-	if f.sim == nil {
-		f.sim = simC
-	}
 	if f.under <= 0 {
 		f.under, f.cameAt, f.wentAt, f.was = 0, time.Time{}, now, [2]stood{}
 	}
 	f.under += n
-	return given{at: now, stood: stood{f.came, f.cameAt, f.wentAt}, more: more, low: f.low}
+	return given{at: now, stood: f.stood, more: more, low: f.low}
 }
 
-// comes notes that n bytes have come out by at, by the clock of whoever says so, which went
-// in as g says or before; it is known now.
+// comes notes that n bytes have come out, and what went in as g says after them, by at,
+// by the clock of whoever says so; it is known now.
 func (f *flow) comes(n int, g given, at, now time.Time) {
-	if f.sim == nil {
-		f.sim = simC
-	}
 	f.nears(at.Sub(g.at), g, now)
 	if n <= 0 {
 		return
 	}
 	f.under = max(f.under-n, 0)
 	f.came += uint64(n)
-	// What came since it went in, or in the last paceSpan, in the time that took, or that it
-	// took to go in where that is longer: much of it may have come before, unknown, behind
-	// something that was lost.
+	// What came since it went in, or in the last paceSpan, in the time that took, or
+	// that it took to go in where that is longer: much of it may have come before,
+	// unknown, behind something that was lost.
 	since := g.stood
-	if w := f.was[1]; !w.cameAt.IsZero() && w.came > since.came {
+	if w := f.was[0]; !w.cameAt.IsZero() && w.came > since.came {
 		since = w
 	}
 	in := f.took
@@ -125,12 +123,11 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	}
 	came := float64(f.came - since.came)
 	r := came / max(in, g.at.Sub(since.wentAt), time.Millisecond).Seconds()
-	f.wentAt = g.at
-	if at.After(f.cameAt) {
+	if f.wentAt = g.at; at.After(f.cameAt) {
 		f.cameAt = at
 	}
-	if f.was[0].cameAt.IsZero() || f.cameAt.Sub(f.was[0].cameAt) >= f.sim.span2/2 {
-		f.was = [2]stood{{f.came, f.cameAt, f.wentAt}, f.was[0]}
+	if l := f.was[1].cameAt; l.IsZero() || f.cameAt.Sub(l) >= paceSpan/2 {
+		f.was = [2]stood{f.was[1], f.stood}
 	}
 	switch {
 	case !g.more, g.low:
@@ -138,11 +135,12 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	case !f.full:
 		f.full, f.quick = true, max(f.quick, r)
 	default:
-		f.quick += (min(r, 4*f.quick) - f.quick) * min(float64(n)/came*f.sim.gain, 1)
+		f.quick += (min(r, 4*f.quick) - f.quick) * float64(n) / came
 	}
 }
 
-// nears notes that what went in as g says took there to come, by the far end's clock.
+// nears notes that what went in as g says took there to come, by the far end's clock and
+// this one's, however far apart they are.
 func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	f.took, f.knownAt = max(now.Sub(g.at), time.Millisecond), now
 	least := f.least
@@ -152,83 +150,16 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	switch {
 	case f.leastAt.IsZero(), f.low && g.low:
 		f.least, f.leastAt, f.low = there, now, false
+		f.lately, f.latelyAt = [2]time.Duration{there, there}, now
 	case there < f.least+leastNear:
-		f.least, f.leastAt = min(f.least, there), now
-		f.low = false
+		f.least, f.leastAt, f.low = min(f.least, there), now, false
 	}
 	f.queued = min(max(there-f.least, 0), f.took)
 	f.path = min(max(f.path+f.least-least, 0), f.took)
-	if f.full && f.quick > f.most[0] {
-		f.most[0] = f.quick
+	if now.Sub(f.latelyAt) >= max(2*min(f.took, paceSpan), time.Second) {
+		f.lately, f.latelyAt = [2]time.Duration{f.lately[1], there}, now
 	}
-	if now.Sub(f.mostAt) >= mostSpan {
-		f.most[1], f.most[0], f.mostAt = f.most[0], f.quick, now
-	}
-	if f.latelyAt.IsZero() || f.low {
-		f.lately, f.latelyAt = there, now
-	}
-	f.lately = min(f.lately, there)
-	if f.low || !g.more {
-		return
-	}
-	stale := now.Sub(f.leastAt).Seconds() >= f.sim.span ||
-		f.quick < max(f.most[0], f.most[1])*f.sim.falls && f.queued.Seconds() >= 0.4 && now.Sub(f.leastAt) >= 2*f.took
-	if now.Sub(f.latelyAt).Seconds() >= max(f.sim.lately*min(f.took.Seconds(), 1.5), 1) {
-		stale = stale || (f.lately-f.least).Seconds() > f.sim.grown*f.aim(time.Second, f.took-f.queued).Seconds()
-		f.lately, f.latelyAt = there, now
-	}
-	if stale {
-		f.low = true
-		f.most = [2]float64{}
-		f.lows++
-	}
-}
-
-// aim is how long what goes in is to wait for what went in before it.
-func (f *flow) aim(d, rest time.Duration) time.Duration {
-	far := time.Duration(f.sim.far * float64(max(rest-f.path, 0)))
-	return max(d-rest-far, time.Duration(f.sim.aim*float64(d)))
-}
-
-const (
-	mostSpan  = 10 * time.Second
-	leastNear = 50 * time.Millisecond
-)
-
-func simF(name string, or float64) float64 {
-	if n, err := strconv.ParseFloat(os.Getenv(name), 64); err == nil {
-		return n
-	}
-	return or
-}
-
-// simSet are what a try goes by, of each end.
-type simSet struct {
-	aim, late, gain, span, lately, grown, low, latePath, falls, far float64
-	span2                                                      time.Duration
-}
-
-func simOf(side string) *simSet {
-	aim, late, far := 0.5, 0.5, 0.
-	if side == "C" {
-		aim, late, far = 0.17, 0.17, 1.
-	}
-	f := func(name string, or float64) float64 {
-		return simF("NOVRA_SIM"+side+"_"+name, simF("NOVRA_SIM"+name, or))
-	}
-	return &simSet{aim: f("AIM", aim), late: f("LATE", late), gain: f("GAIN", 1), span: f("SPAN", 60), span2: time.Duration(f("PACE", 1.5) * 1e9), lately: f("LATELY", 2), grown: f("GROWN", 2), low: f("LOW", 0.75), latePath: f("LATEPATH", 1), falls: f("FALLS", 0.5), far: f("FAR", far)}
-}
-
-var simC, simS = simOf("C"), simOf("S")
-
-// more is in how long there is room for n more bytes though nothing is heard until then; 0
-// where that is not to be waited for.
-func (f *flow) more(n, room int) time.Duration {
-	r, known := f.rate()
-	if !known || r <= 0 || f.low || f.under < room {
-		return 0
-	}
-	return time.Duration(float64(f.under-room+n) / r * 1e9)
+	f.lately[1] = min(f.lately[1], there)
 }
 
 // rate is how quick the flow is, in bytes a second, or, where that is not known,
@@ -244,30 +175,51 @@ func (f *flow) takes(now time.Time) time.Duration {
 	return f.took
 }
 
-// room is how many bytes may be under way for the flow to have about as many as
-// come through in d, or in half that and what it takes besides its own queue, where that
-// is longer; most at the most.
-func (f *flow) room(d time.Duration, most int, now time.Time) int {
-	if f.sim == nil {
-		f.sim = simC
-	}
-	r, known := f.rate()
+// aim is how long what goes in is to wait for what went in before it: what is left of
+// c.queued beside what it takes else until it is known to have come; where c.yields, less by
+// as much as what the far end sends has its word of that wait there.
+func (f *flow) aim(c *durableConfig) time.Duration {
 	rest := f.took - f.queued
-	t := rest + f.aim(d, rest)
-	switch {
-	case f.low:
-		t = max(time.Duration(f.sim.low*float64(rest)), d/8)
-	case !f.knownAt.IsZero():
-		t += min(now.Sub(f.knownAt), max(time.Duration(f.sim.late*float64(d)), time.Duration(f.sim.latePath*float64(f.path))))
+	left := c.queued - rest
+	if c.yields {
+		left -= max(rest-f.path, 0)
+	}
+	return max(left, c.waits, time.Duration(pathPart*float64(f.path)))
+}
+
+// room is how many bytes may be under way: as many as come through while what goes in waits
+// so long (aim) and is heard of; and in the time that nothing was heard, for a while.
+func (f *flow) room(c *durableConfig, now time.Time) int {
+	r, known := f.rate()
+	rest, aim := f.took-f.queued, f.aim(c)
+	t := rest + aim
+	if !f.knownAt.IsZero() {
+		t += min(now.Sub(f.knownAt), max(c.waits, f.path))
 	}
 	n := r * t.Seconds()
-	if n >= float64(most) {
-		return most
+	switch {
+	case n >= float64(c.wayWindow):
+		f.low = false
+		return c.wayWindow
+	case !known:
+		return min(max(int(n), roomFirst), c.wayWindow)
+	case !f.low && float64(f.under) >= n:
+		f.low = now.Sub(f.leastAt) >= leastFor || f.lately[0]-f.least > 2*aim
 	}
-	if !known {
-		return min(max(int(n), roomFirst), most)
+	if f.low {
+		n = r * max(lowPart*rest.Seconds(), c.queued.Seconds()/8)
 	}
-	return min(max(int(n), roomLeast), most)
+	return min(max(int(n), roomLeast), c.wayWindow)
+}
+
+// more is in how long there is room for n more bytes, though nothing is heard until then; 0
+// where that is not to be waited for.
+func (f *flow) more(n, room int) time.Duration {
+	r, known := f.rate()
+	if !known || r <= 0 || f.low || f.under < room {
+		return 0
+	}
+	return time.Duration(float64(f.under-room+n) / r * 1e9)
 }
 
 // roomOn is how many bytes w may have under way. Under mu.
@@ -278,7 +230,7 @@ func (d *durable) roomOn(w *way, now time.Time) int {
 	if d.cfg.queued <= 0 || w.last {
 		return d.cfg.wayWindow
 	}
-	return w.flow.room(d.cfg.queued, d.cfg.wayWindow, now)
+	return w.flow.room(&d.cfg, now)
 }
 
 // step is how many bytes go on a way at a time that may have room under way: a
@@ -288,7 +240,8 @@ func step(room int) int {
 }
 
 // sent is some of the session's bytes that went on a way, at a time: from the place put on
-// it. again: they had gone on another before, so that the far end may have them from there.
+// it. again: they had gone on another before, so that the far end may have them from there,
+// and how quick this one is does not show; no matter over DNS, nor over short connections.
 type sent struct {
 	span
 	at    time.Time
@@ -303,14 +256,14 @@ type laid struct {
 	put uint64
 }
 
-// goes notes that s goes on w now, more waiting or not. Under mu.
+// goes notes that s goes on w now, again or not, more waiting or not. Under mu.
 func (w *way) goes(s span, again, more bool, now time.Time) {
 	n := int(s.to - s.from)
 	if w.inflightLen == 0 {
 		w.progress = now
 	}
 	w.put += uint64(n)
-	w.inflight = append(w.inflight, sent{span: s, at: now, put: w.put, again: again})
+	w.inflight = append(w.inflight, sent{span: s, at: now, put: w.put, again: again && !w.short && !w.last})
 	w.inflightLen += n
 	w.laid = append(w.laid, laid{given: w.flow.give(n, more, now), n: n, put: w.put})
 	w.used(now)
@@ -368,15 +321,15 @@ func (w *way) passed(put uint64, g given, at, now time.Time) {
 	w.flow.comes(n, g, at, now)
 }
 
-// tells reports whether something under way on w will tell that there is room again once it
-// has come: something that had gone on no other, before the place gap in the session, up to
-// which nothing is missing. Under mu.
-func (w *way) tells(gap uint64) bool {
+// tells reports whether something under way on w tells, once it has come, that there is
+// room again: something that had gone on no other, before which nothing is to go again.
+// Under mu.
+func (d *durable) tells(w *way) bool {
 	if len(w.laid) == 0 {
 		return true
 	}
 	for _, s := range w.inflight {
-		if !s.again && s.put >= w.laid[0].put && s.from <= gap {
+		if !s.again && s.put >= w.laid[0].put && (len(d.resend) == 0 || s.from <= d.resend[0].from) {
 			return true
 		}
 	}
@@ -461,9 +414,4 @@ func (d *durable) taken() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.peerHas
-}
-
-func init() {
-	clientDurable.queued = time.Duration(simF("NOVRA_SIMQC", 0.9) * float64(time.Second))
-	serverDurable.queued = time.Duration(simF("NOVRA_SIMQS", 1) * float64(time.Second))
 }

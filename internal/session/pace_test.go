@@ -273,7 +273,8 @@ func TestAnUploadGoesOnAfterItsWaysWereCut(t *testing.T) {
 // where a second of it is more than a way may have under way at all, as much as
 // that.
 func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
-	const most = 4 << 20
+	c := &serverDurable
+	most := float64(c.wayWindow)
 	for _, tc := range []struct {
 		rate float64 // bytes a second
 		path time.Duration
@@ -294,8 +295,8 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 				under = under[1:]
 				f.comes(p.n, p.g, p.at, p.at)
 			}
-			for f.under < f.room(time.Second, most, now) {
-				n := step(f.room(time.Second, most, now))
+			for f.under < f.room(c, now) {
+				n := step(f.room(c, now))
 				if free.Before(now) {
 					free = now
 				}
@@ -318,7 +319,7 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 		}
 		want := min(tc.rate*max(1, 0.5+tc.path.Seconds()), most)
 		f.low = false
-		room := f.room(time.Second, most, now)
+		room := f.room(c, now)
 		if float64(room) < 0.8*want || float64(room) > 1.7*want {
 			t.Errorf("%.0f bytes a second, %v: %d bytes under way, not about %.0f", tc.rate, tc.path, room, want)
 		}
@@ -334,12 +335,12 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 // it wait: that lets twice as much out for each round trip, from ten packets on.
 func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 	const (
-		most  = 4 << 20
 		path  = 140 * time.Millisecond
 		acked = 20 * time.Millisecond // what the far end waits before it says so
 	)
 	upload := func(size int, before, paced bool) time.Duration {
 		var f flow
+		c := &clientDurable
 		now := time.Now()
 		if before {
 			for range 10 {
@@ -356,7 +357,7 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 		start, given, came, window := now, 0, 0, 14_600
 		var under []piece
 		for came < size {
-			for room := f.room(time.Second, most, now); given < size && (!paced || f.under < room); {
+			for room := f.room(c, now); given < size && (!paced || f.under < room); {
 				n := min(step(room), size-given)
 				under = append(under, piece{n, f.give(n, given+n < size, now)})
 				given += n

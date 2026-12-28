@@ -424,7 +424,7 @@ func simRun(t *testing.T, c simCase) (r simResult) {
 							e.mu.Lock()
 							if p := e.primary; p != nil {
 								rate, _ := p.flow.rate()
-								s += fmt.Sprintf(" | rate %6.1f under %4d room %4d took %4d queued %4d low %v %d queue %d", rate/1000, p.flow.under/1000, e.roomOn(p, time.Now())/1000, p.flow.took.Milliseconds(), p.flow.queued.Milliseconds(), p.flow.low, p.flow.lows, len(e.queue))
+								s += fmt.Sprintf(" | rate %6.1f under %4d room %4d took %4d queued %4d low %v queue %d", rate/1000, p.flow.under/1000, e.roomOn(p, time.Now())/1000, p.flow.took.Milliseconds(), p.flow.queued.Milliseconds(), p.flow.low, len(e.queue))
 							}
 							e.mu.Unlock()
 						}
@@ -452,7 +452,7 @@ func simRun(t *testing.T, c simCase) (r simResult) {
 			for _, e := range ends {
 				e.mu.Lock()
 				if e.primary != nil {
-					r.lows[i] += e.primary.flow.lows
+					r.lows[i]++
 				}
 				e.mu.Unlock()
 			}
@@ -507,6 +507,9 @@ var simCases = []simCase{
 	{name: "slow2", up: 250, down: 250, rtt: 100 * time.Millisecond, downs: 1},
 	{name: "far", up: 100, down: 100, rtt: 900 * time.Millisecond, loss: 0.01, downs: 1},
 	{name: "far-up", up: 100, down: 100, rtt: 900 * time.Millisecond, loss: 0.01, downs: 1, ups: 1},
+	{name: "upload", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, ups: 1},
+	{name: "far-upload", up: 100, down: 100, rtt: 900 * time.Millisecond, loss: 0.01, ups: 1},
+	{name: "slow-upload", up: 90, down: 1500, rtt: 100 * time.Millisecond, loss: 0.002, ups: 1},
 	{name: "quick", up: 2500, down: 7500, rtt: 60 * time.Millisecond, loss: 0.0002, downs: 1, lasts: 30 * time.Second},
 	{name: "grows-far", up: 100, down: 100, rtt: 230 * time.Millisecond, loss: 0.01, downs: 1, during: func(l *simLine, _, _ []*durable) {
 		time.Sleep(40 * time.Second)
