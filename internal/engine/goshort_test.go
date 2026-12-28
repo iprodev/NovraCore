@@ -600,8 +600,8 @@ func TestAKindThatIsStoppedNoMoreTakesTheSession(t *testing.T) {
 // ones that failed.
 func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
 	now := time.Now()
-	ssh := steadyChain(t, "ssh", "192.0.2.1:22", nil)
-	chains := []config.Chain{ssh}
+	scrambled := steadyChain(t, "scrambled", "192.0.2.1:8443", nil)
+	chains := []config.Chain{scrambled}
 	for i := range 6 {
 		chains = append(chains, steadyChain(t, "quic", fmt.Sprintf("192.0.2.1:%d", 443+i), nil))
 	}
@@ -616,8 +616,8 @@ func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
 	is(0, 1, 2, 3, 4, 5, 6)
 	e.note("net", chains[2], failedOnce, now)
 	is(0, 1, 2, 3, 4, 5, 6)
-	e.limitStopped("net", ssh, transport.WayNews{Made: now.Add(-2 * time.Second), Lived: time.Second, Received: 30 << 10, Count: wire.Count{Passed: 50}})
-	if few := e.stoppedAfter("net", ssh).Few(); few != 50 {
+	e.limitStopped("net", scrambled, transport.WayNews{Made: now.Add(-2 * time.Second), Lived: time.Second, Received: 30 << 10, Count: wire.Count{Passed: 50}})
+	if few := e.stoppedAfter("net", scrambled).Few(); few != 50 {
 		t.Fatalf("known to be stopped after %d packets, not 50", few)
 	}
 	is(1, 0, 3, 4, 5, 6, 2)
@@ -693,9 +693,9 @@ func TestWhereShortConnectionsMayDoWell(t *testing.T) {
 	}
 }
 
-// With what is learned turned off nothing goes over short connections; nor does a way that
-// begins in pieces, or with its name in pieces, REALITY's too, as making each would take most
-// of what the network lets one carry.
+// With what is learned turned off nothing goes over short connections; nor does a way over
+// SSH, whatever the last run had it do, nor one that begins in pieces, or with its name in
+// pieces, REALITY's too, as making each would take most of what the network lets one carry.
 func TestWhatNeverGoesShort(t *testing.T) {
 	e := New(Config{})
 	chain := func(kind, options string) config.Chain {
@@ -732,16 +732,54 @@ func TestWhatNeverGoesShort(t *testing.T) {
 			}
 		}
 	}
-	for _, kind := range []string{"ssh", "scrambled"} { // these have no form to say
-		c := chain(kind, `"user":"ops"`)
-		if e.shortable("net", c) == nil || e.learns(transport.Env{}, c).Whole {
-			t.Errorf("%s does not go over short connections", kind)
-		}
+	if c := chain("scrambled", `"user":"ops"`); e.shortable("net", c) == nil || e.learns(transport.Env{}, c).Whole { // it has no form to say
+		t.Error("scrambled TCP does not go over short connections")
+	}
+	overSSH := chain("ssh", `"user":"ops"`)
+	if e.shortable("net", overSSH) != nil || !e.learns(transport.Env{}, overSSH).Whole {
+		t.Error("SSH goes over short connections")
+	}
+	if e.stoppedAfter("net", overSSH) == nil {
+		t.Error("nothing is learned of how much a connection over SSH carries")
 	}
 	whole := chain("tls", wholeSays)
 	e.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
 	if e.shortable("net", whole) != nil {
 		t.Error("turned off, it goes over them all the same")
+	}
+}
+
+// What core v0.99.0 kept of a way over SSH, that the session goes over short connections, and
+// what one of before kept of all of them, has it go over none; what one connection carries is
+// known on.
+func TestSSHStaysWholeWhateverIsRemembered(t *testing.T) {
+	now := time.Now()
+	own, other := steadyChain(t, "ssh", "192.0.2.1:22", nil), steadyChain(t, "ssh", "192.0.2.2:22", nil)
+	scrambled := steadyChain(t, "scrambled", "192.0.2.1:8443", nil)
+	short := limits.Learned{Short: true, Known: 1, Alone: true, At: now, Stops: []limits.Stop{{At: now, Carried: limits.Carried{Packets: 130, Bytes: 80 << 10, Lived: time.Second}}}}
+	m := &keptMemory{}
+	keep := func(name string, all any) {
+		raw, err := json.Marshal(map[string]any{"net": all})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Keep(name, raw)
+	}
+	keep(connsName, map[string]limits.Learned{own.Digest(): short, scrambled.Digest(): short})
+	keep(oldConns+"ssh", short)
+	e := New(Config{Memory: m, Network: func() string { return "net" }})
+	for _, c := range []config.Chain{own, other} {
+		env := e.learns(transport.Env{}, c)
+		_, known := env.Limits().Short()
+		if _, on := e.overShort("net", c); on || known || !env.Whole || e.takenShort("net", c) || e.goesWell("net", c) {
+			t.Errorf("to %s it goes over short connections", c.Server())
+		}
+		if few := e.stoppedAfter("net", c).Few(); few != 130 {
+			t.Errorf("to %s one is known to be stopped after %d packets, not 130", c.Server(), few)
+		}
+	}
+	if _, on := e.overShort("net", scrambled); !on {
+		t.Error("scrambled TCP does not go on so")
 	}
 }
 
@@ -907,19 +945,19 @@ func TestOneThatHangsKeepsNoOtherFromItsTurn(t *testing.T) {
 	b.p.ID = "another" // nothing is remembered of it
 	b.p.Chains = append(slices.Clone(b.p.Chains), through(t, b.p.Chains[b.tlsAt], mute.Addr().String()))
 	b.e.raceAfter = 300 * time.Millisecond
-	// Each came up; TLS, whose short connections would carry the most, and XHTTP do not when
-	// they are made again.
-	time.AfterFunc(1800*time.Millisecond, func() {
-		b.tls.off.Store(true)
-		b.x.off.Store(true)
-	})
+	// Each came up; TLS, whose short connections would carry the most, does not when it is
+	// made again. (SSH is not made so at all.)
+	time.AfterFunc(1800*time.Millisecond, func() { b.tls.off.Store(true) })
 	began := time.Now()
 	b.connect(t)
 	at, took := b.e.Status().Chain, time.Since(began).Round(10*time.Millisecond)
-	_, short := b.fewOf(b.sshAt)
+	_, short := b.fewOf(b.xAt)
 	t.Logf("connected over %s after %v", at, took)
-	if at != b.p.Chains[b.sshAt].Stages() || !short || took > 10*time.Second {
+	if at != b.xS || !short || took > 10*time.Second {
 		t.Errorf("connected over %s after %v, over short connections: %v", at, took, short)
+	}
+	if _, short := b.fewOf(b.sshAt); short {
+		t.Error("SSH goes over short connections")
 	}
 	if longest, answered, asked := b.slowest(3 * time.Second); answered < asked {
 		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)

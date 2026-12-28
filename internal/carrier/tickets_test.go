@@ -169,3 +169,55 @@ func TestTicketsOfTLS12(t *testing.T) {
 		}
 	}
 }
+
+// firstConn notes how long what is written on it first is.
+type firstConn struct {
+	net.Conn
+	n int
+}
+
+func (c *firstConn) Write(b []byte) (int, error) {
+	if c.n == 0 {
+		c.n = len(b)
+	}
+	return c.Conn.Write(b)
+}
+
+// The smaller of Chrome's hellos is a packet, with a ticket too that a larger one was given,
+// and so is what the server answers; the one of today is not. The other browsers' are as
+// they are.
+func TestSmallHello(t *testing.T) {
+	addr, roots, wrote, _ := ticketsServer(t)
+	const packet = 1300
+	for _, f := range []Fingerprint{FingerprintChrome, FingerprintFirefox, FingerprintSafari} {
+		keep := &Tickets{}
+		make := func(small bool) (hello, answer int, resumed bool) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var first *firstConn
+			conn, _, err := Options{Fingerprint: f, Roots: roots, Tickets: keep.At("a"), Small: small}.DialTLS(ctx, "example.com", nil, func(ctx context.Context) (net.Conn, error) {
+				c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+				first = &firstConn{Conn: c}
+				return first, err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.Write([]byte{1})
+			if _, err := io.ReadFull(conn, []byte{0}); err != nil {
+				t.Fatal(err)
+			}
+			return first.n, wrote(), Resumed(conn)
+		}
+		usual, _, _ := make(false)
+		small, answer, resumed := make(true)
+		if !resumed || small > packet || answer > packet {
+			t.Errorf("%s: the smaller hello is %d bytes, its answer %d; gone on with: %v", f, small, answer, resumed)
+		}
+		if f == FingerprintChrome && usual <= packet {
+			t.Errorf("the usual one is %d bytes", usual)
+		}
+	}
+}

@@ -118,6 +118,8 @@ type leg struct {
 	// said: a short connection, of which that was said so. ticket: its TLS goes on with an
 	// earlier one's session; dear, that it does not, and the next one's to the same place may.
 	said, ticket, dear bool
+	// asked, of one that said it so, is how many packets had gone through as its request went.
+	asked int
 	// short is what it is made of, if it is; rtt, how long a word takes on it then.
 	short *bundle
 	rtt   time.Duration

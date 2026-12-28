@@ -14,7 +14,8 @@ import (
 )
 
 // A connection made to take few packets has what comes on it not acknowledged at once, from
-// before it is made; one made as any has. Both are counted as they begin.
+// before it is made; one made as any has, and so has that one once it is to carry on. Both are
+// counted as they begin.
 func TestSparing(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -45,6 +46,11 @@ func TestSparing(t *testing.T) {
 		Spare(ctx, conn)
 		if quick := at(conn.(*net.TCPConn)); (quick == 0) != sparing {
 			t.Errorf("sparing %v: what comes is acknowledged at once: %d", sparing, quick)
+		}
+		wire.TCP(ctx, conn)
+		SpareNoMore(m)
+		if quick := at(conn.(*net.TCPConn)); quick == 0 {
+			t.Errorf("sparing %v, and then no more: what comes is not acknowledged at once", sparing)
 		}
 		conn.Close()
 	}

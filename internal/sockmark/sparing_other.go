@@ -7,4 +7,4 @@ package sockmark
 import "syscall"
 
 // spare does nothing where the system cannot be told.
-func spare(syscall.RawConn) {}
+func spare(syscall.RawConn, bool) {}

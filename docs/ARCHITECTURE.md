@@ -3223,9 +3223,15 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   what was on the one that was stopped goes again there at once. Such a way is tried right
   after those that held on the network, one of each kind at a time (core v0.99.0; after all
   others but those over DNS until then), and goes over short connections from its first on;
-  it is so for every way over TCP: tls, reality, ssh, scrambled TCP, a CDN and XHTTP. Each
+  it is so for the ways over TCP: tls, reality, scrambled TCP, a CDN and XHTTP. Each
   is made in the form that got through, a decoy's pause and all; not in pieces, nor with its
   name in pieces, REALITY's too, as those take most of what the network lets one carry.
+- *Never over SSH* (core v0.100.0; it did until then). Making a connection takes 26 packets
+  there, of which nothing can be left out the next time, and a device that makes a hundred of
+  them in a minute looks like one that guesses passwords. How much one carries is learned as
+  of any way, and one is made anew before that; where each is stopped after fewer than 400
+  packets the session goes to another way. What the release before remembered of short ones
+  over SSH is forgotten (`staysWhole`, `limits.Whole`).
 - *In connecting.* Where one way after another comes up and is stopped so, of two kinds or
   forms, and one of them with no name of its own to be seen, a way that carries on is looked
   for for ten seconds; then the one of those stopped whose connections would carry the most
@@ -3286,11 +3292,10 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   twenty-four, and whether it was stopped before its share was used up: P comes down to the
   second least of those that were, unless more than three others went farther for each that
   did not. One that is stopped over a port which another had in the last minutes is left out:
-  the network may have counted on from there, or have stopped that one. (A system picks its
-  ports at random, so that this happens to a few in a hundred where hundreds are made in a
-  minute.) Where even the least share does not fit the
-  network counts something else, time perhaps: the way goes over none for a while, and over
-  one connection as it did.
+  the network may have counted on from there, or have stopped that one. (Ports are given in
+  turn since core v0.100.0, *Cheap to make*, below.) Where even the least share does not fit
+  the network counts something else, time perhaps: the way goes over none for a while, and
+  over one connection as it did.
   One connection comes in the place of the short ones then, at both ends at once: these may
   all be stopped, and the far end hear on none of them that they are done with.
 - *A way that carries on* is looked for at once, beside, as in connecting: the others are
@@ -3321,7 +3326,64 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   nothing changes. Devices and traffic are counted as of one connection, for the way runs
   under the first one's account. A report has one row of a way that went so, once it is
   over (`short`: `conns`, on how many something was `late`, how many the network `stopped`,
-  the last `share` in bytes, `packets`, P, and `setup`, S).
+  the last `share` in bytes, `packets`, P, and `setup`, S; since core v0.100.0 `tickets` and
+  `begun` too, below).
+
+**Cheap to make** (implemented, core v0.100.0). On a fixed line in Iran (27 December 2026)
+connections were stopped after 35 to 51 packets, and making one took 20 to 29 of them: 5 KB
+were left for what it was made for. Through a CDN, whole, one took 22 packets and five round
+trips up to the first of what it carries, and ending it some ten more. Now it takes 11 and
+three, or 7 with the smaller hello, and one to end.
+
+- *No certificates* (`carrier.Tickets`). A connection to a CDN goes on with the TLS session of
+  an earlier one to the same address, by a ticket of TLS 1.3, as a browser's does: most of the
+  CDN's answer are its certificates, three packets of Cloudflare's, and one without. A ticket
+  goes with one connection, but the last there is with others too. They are in memory alone,
+  and by address, as each of a CDN's sites has keys of its own; one that is not taken costs
+  nothing, for the handshake is as without it. So it is for `cdn` and `xhttp`; not where the
+  name goes encrypted, nor as Go's own TLS.
+- *The last message of the handshake waits for the request* (`carrier/together.go`), 3 ms at
+  the most, and goes in one packet with it.
+- *Less is acknowledged* (`sockmark.Sparing`; Linux and Android). The system acknowledges what
+  first comes on a connection packet by packet; told not to before it connects, and again once
+  it has, as some forget, it does so for two at once, and TCP's own word goes with the hello.
+  One that is to carry on is given back to the system's ways once it is made.
+- *One packet to end each.* The client ends one 0.9 s after its share was used up and all of it
+  had come, by RST; before, the WebSocket, TLS and TCP each said so and were answered. The
+  server does after 4 s, so as not to be first.
+- *Ports in turn* (`sockmark.InTurn`). One that ended so leaves no trace in the system, which
+  gave its port to another within seconds; the network goes on counting where the one before
+  was. So the client gives short connections ports of its own choice, one after another of 28
+  thousand.
+- *The session's first message goes with the request* (`noise.Early`, `session/early.go`). In
+  the request that opens the WebSocket a cookie holds the client's first Noise message, and in
+  that, behind the device's name, the connection's hello; a cookie of the response has the
+  server's answer and its welcome, and the first of what the way carries comes right behind.
+  So two of five round trips are left out. The server says in each handshake that it reads
+  this (the last of the flags there is room for), and to one that did not nothing changes. A
+  request may be sent again, by whoever sees it whole, as the CDN does: what came so is one
+  more connection of a way that is there, of each number one, and begins none. Where the
+  response has no answer the client says the same inside, over the connection there is; after
+  two of those in a row it does so from the start.
+- *One address at a time.* The address that answered last has a second to itself before the
+  next is tried beside it; before, 180 ms, and four connections over TCP were begun for each
+  that was of use. One counts as good only once the server itself answered there, not as soon
+  as TLS was made, and no more where it does not; one that refuses the name (403, an address
+  of some of the CDN's customers alone) is tried last for six hours, and the next at once.
+- *What making one takes is learned apart* (`limits.Made`): a connection's number and share are
+  said as it is begun, and so its share goes by those before it: the middle of the last eight,
+  the first left out, which had the certificates sent, unless three in a row had; and without
+  what came right behind the answer.
+- *A smaller hello* (`limits.Hellos`). Where one is stopped after fewer than 60 packets it
+  begins as Chrome did (120) before one of its key shares was for quantum computers: with one
+  packet, and the answer is one. Whether a filter minds is not known. So none does while one
+  that did hangs, and for a day once two in a row on the network had no answer to it.
+- *The form that leaves the most room first* (`byRoom`). Of the forms of one kind that are of
+  use over short connections the one goes first of which P less what making one takes is the
+  most; where none was made in a form yet, disorder is taken for one packet more than whole,
+  decoy two, split five and records nine. The user's own order stands.
+- A report says of how many the TLS went on with an earlier session (`tickets`), and how many
+  connections over TCP were begun for all of them (`begun`).
 
 **Each way for itself** (implemented, core v0.99.0). What was learned of how much a connection
 carries, and that short ones were of no use, had been one for all the ways of a kind, whatever

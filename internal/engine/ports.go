@@ -67,6 +67,7 @@ type connsThere struct {
 	waysThere[*limits.Limits, limits.Learned]
 	kins   map[string]*limits.Kin // under mu
 	turns  *limits.Turns
+	hellos *limits.Hellos
 	before func(kind string) limits.Learned
 }
 
@@ -243,7 +244,14 @@ func (e *Engine) limitsOf(network string, c config.Chain) *limits.Limits {
 	if p.conns.begin == nil {
 		p.conns.name = connsName
 		p.conns.begin = func(network string, kept keptWays[limits.Learned], keep func()) *connsThere {
-			return &connsThere{waysThere: waysThere[*limits.Limits, limits.Learned]{kept: kept, keep: keep}, kins: map[string]*limits.Kin{}, turns: limits.NewTurns(e.log),
+			var usual time.Time
+			for _, l := range kept {
+				if l.Usual.After(usual) {
+					usual = l.Usual
+				}
+			}
+			return &connsThere{waysThere: waysThere[*limits.Limits, limits.Learned]{kept: kept, keep: keep}, kins: map[string]*limits.Kin{},
+				turns: limits.NewTurns(e.log), hellos: limits.NewHellos(usual, e.log),
 				before: func(kind string) limits.Learned { return keptOf[limits.Learned](e, oldConns+kind, network) }}
 		}
 	}
@@ -261,7 +269,10 @@ func (e *Engine) limitsOf(network string, c config.Chain) *limits.Limits {
 		if over3 {
 			l.ByTime()
 		}
-		return l.Of(kin, there.turns)
+		if staysWhole(c) {
+			l.Whole() // whatever the last run had it do
+		}
+		return l.WithHellos(there.hellos).Of(kin, there.turns)
 	})
 	return way
 }
@@ -305,7 +316,7 @@ func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 			env.H3Limits = ports
 		}
 		env.Limits = func() *limits.Limits { return e.limitsOf(e.networkNow(), c) }
-		env.Whole = inPieces(c)
+		env.Whole = staysWhole(c)
 	}
 	return env
 }

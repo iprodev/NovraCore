@@ -125,7 +125,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 	}
 
 	// The browser's handshake, with only the ALPN list changed if asked.
-	spec, err := specOf(fingerprint, name, o.NameWithin)
+	spec, err := specOf(fingerprint, name, o.NameWithin, o.Small)
 	if err != nil {
 		raw.Close()
 		return nil, "", err

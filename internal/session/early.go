@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/short"
@@ -47,12 +48,16 @@ var ServerOfBefore atomic.Bool
 // before (asShort).
 type shortDial struct {
 	hello short.Hello
+	at    time.Time // when it was begun
 	// early: the server takes the hello with the request that opens the connection; and
 	// unheard, that this was opened, and it did not, nor went on as any other.
 	early   bool
 	unheard atomic.Bool
-	// begun is how many connections over TCP were begun for it.
-	begun atomic.Int32
+	// small: it begins with a smaller hello (carrier.Options.Small).
+	small bool
+	// begun is how many connections over TCP were begun for it; asked, how many packets had
+	// gone through as the request that opens it went, 0 where that is not known.
+	begun, asked atomic.Int32
 }
 
 type shortKey struct{}
@@ -102,9 +107,15 @@ type headed struct {
 	net.Conn
 	head []byte
 	over bool
+	// asked is called as the response is waited for.
+	asked func()
 }
 
 func (h *headed) Read(b []byte) (int, error) {
+	if h.asked != nil {
+		h.asked()
+		h.asked = nil
+	}
 	n, err := h.Conn.Read(b)
 	if !h.over && n > 0 {
 		h.head = append(h.head, b[:n]...)

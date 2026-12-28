@@ -79,7 +79,7 @@ func Dialer() *net.Dialer {
 		}
 		wire.Begins(ctx)
 		if isSparing(ctx) {
-			spare(c)
+			spare(c, true)
 		}
 		return nil
 	}}
@@ -97,6 +97,11 @@ func isSparing(ctx context.Context) bool {
 	return yes
 }
 
+// SpareNoMore has the connections over TCP noted in m, made as Sparing's, be as any are from
+// here on: one that is to carry on does so faster with more of what comes acknowledged at
+// once.
+func SpareNoMore(m *wire.Meter) { m.EachTCP(func(c syscall.RawConn) { spare(c, false) }) }
+
 // Spare is said of a connection that was made in ctx: once it is there some systems forget
 // what was said of it before.
 func Spare(ctx context.Context, conn net.Conn) {
@@ -105,7 +110,7 @@ func Spare(ctx context.Context, conn net.Conn) {
 	}
 	if sc, ok := conn.(syscall.Conn); ok {
 		if raw, err := sc.SyscallConn(); err == nil {
-			spare(raw)
+			spare(raw, true)
 		}
 	}
 }

@@ -97,6 +97,16 @@ func (p *Phases) Done(step string) bool {
 	return done
 }
 
+// At is when step was done, from the start; 0, it was not.
+func (p *Phases) At(step string) time.Duration {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.at[step]
+}
+
 // Milliseconds are the steps done and when, in milliseconds from the
 // start (at least 1, so that a step done at once is not taken for one not
 // done); nil if none.

@@ -82,13 +82,21 @@ const wholeTimes = 2
 const wholeFor = 850
 
 // shortable is what was learned on network of the connections of c's way, where it may be
-// made of short ones: not in pieces, or with its name in pieces, as making each would take
-// most of what the network lets one carry. nil where it may not.
+// made of short ones; nil where it never is (staysWhole).
 func (e *Engine) shortable(network string, c config.Chain) *limits.Limits {
-	if inPieces(c) {
+	if staysWhole(c) {
 		return nil
 	}
 	return e.stoppedAfter(network, c)
+}
+
+// staysWhole reports whether c's way is never made of short connections. One over SSH is
+// not: making a connection takes 26 packets, of which nothing can be left out the next time,
+// and a device that makes a hundred of them in a minute looks like one that guesses
+// passwords. Nor is one that begins in pieces, or with its name in pieces, as making each
+// would take most of what the network lets one carry.
+func staysWhole(c config.Chain) bool {
+	return c.Session != nil && c.Session.Type == nsession.SSHName || inPieces(c)
 }
 
 // inPieces reports whether the first message of c, a way over TLS, goes in pieces, or its

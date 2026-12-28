@@ -264,6 +264,9 @@ func (t *tunnel) connectOne(ctx context.Context, what place) (*leg, error) {
 		l, err := t.dial(sockmark.Sparing(wire.With(ctx, m)))
 		if d := shortOf(ctx); d != nil {
 			d.begun.Store(int32(m.Begun()))
+			if l != nil && l.said {
+				l.asked = int(d.asked.Load())
+			}
 		}
 		if l != nil {
 			l.meter, l.close = m, soonClosed(l.close, m, t.seats.Leave)

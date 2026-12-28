@@ -238,6 +238,19 @@ func TCP(ctx context.Context, conn net.Conn) {
 	m.socket(conn)
 }
 
+// EachTCP has f be called with each of the connections over TCP noted in m.
+func (m *Meter) EachTCP(f func(syscall.RawConn)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	tcp := slices.Clone(m.tcp)
+	m.mu.Unlock()
+	for _, raw := range tcp {
+		f(raw)
+	}
+}
+
 // Datagrams is pc, whose packets count in the Meter ctx carries; pc itself
 // where it carries none.
 func Datagrams(ctx context.Context, pc net.PacketConn) net.PacketConn {

@@ -116,10 +116,13 @@ func (s *helloTLS) resumes(o carrier.Options, ca []byte) {
 // comes next, to go with it.
 const goesWith = 3 * time.Millisecond
 
-// tlsAt is how TLS is made to at, by one connection.
-func (s *helloTLS) tlsAt(at transport.Address) carrier.Options {
+// tlsAt is how TLS is made to at, by one connection, the one that is made in ctx.
+func (s *helloTLS) tlsAt(ctx context.Context, at transport.Address) carrier.Options {
 	o := s.tls
 	o.Together = goesWith
+	if d := shortOf(ctx); d != nil {
+		o.Small = d.small
+	}
 	if s.keeps != "" {
 		o.Tickets = tlsTickets.At(s.keeps + at.String())
 	}
@@ -143,7 +146,7 @@ func (s *helloTLS) handshake(ctx context.Context, at transport.Address, protocol
 	if s.hello == hellos.Decoy {
 		conn, agreed, err = s.behindDecoy(ctx, at, protocols)
 	} else {
-		conn, agreed, err = s.tlsAt(at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
+		conn, agreed, err = s.tlsAt(ctx, at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
 			raw, err := s.below.DialStream(ctx, at)
 			if err != nil {
 				return nil, err
@@ -240,7 +243,7 @@ var errNotMeant = errors.New("what the server answered is not what was meant: th
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
 	if len(ways.Names) == 0 {
-		return s.tlsAt(at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
+		return s.tlsAt(ctx, at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
 	}
 	var errs []error
 	for left := ways.Names; len(left) > 0; {
@@ -302,7 +305,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		ttl  int
 		why  error // it goes on none
 	)
-	with := s.tlsAt(at)
+	with := s.tlsAt(ctx, at)
 	with.NameWithin = decoy.NameWithin
 	made, agreed, err := with.DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
 		raw, err := s.below.DialStream(ctx, at)

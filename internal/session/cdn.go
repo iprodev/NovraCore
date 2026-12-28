@@ -22,6 +22,7 @@ import (
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 // CDNName is the name of the session through a CDN in profiles.
@@ -286,8 +287,13 @@ func (s *CDN) dialAt(ctx context.Context) (l *leg, shown string, err error) {
 	}
 	conn.SetDeadline(until)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	begun, asked := s.keys.begin(shortOf(ctx)), time.Now()
-	ws, answer, err := s.open(conn, begun)
+	d := shortOf(ctx)
+	begun, asked := s.keys.begin(d), time.Now()
+	ws, answer, err := s.open(conn, begun, func() {
+		if c, ok := wire.Of(ctx).Count(); ok && d != nil {
+			d.asked.Store(int32(c.Passed))
+		}
+	})
 	if err != nil {
 		stop()
 		conn.Close()
@@ -311,7 +317,7 @@ func (s *CDN) dialAt(ctx context.Context) (l *leg, shown string, err error) {
 	if err != nil {
 		conn.Close()
 		if begun != nil && ctx.Err() == nil {
-			shortOf(ctx).unheard.Store(true)
+			d.unheard.Store(true)
 		}
 		if err = handshakeError(ctx, err); ctx.Err() == nil && stopped(err) {
 			at.failed(false)
@@ -326,9 +332,9 @@ func (s *CDN) dialAt(ctx context.Context) (l *leg, shown string, err error) {
 	return l.agreedOn(agreed), shown, nil
 }
 
-// open opens the WebSocket on conn, with begun, if there is one, in the request; answer is
-// the server's to that, nil where it did not take it.
-func (s *CDN) open(conn net.Conn, begun *noise.Begun) (ws *websocket.Conn, answer []byte, err error) {
+// open opens the WebSocket on conn, with begun, if there is one, in the request, and calls
+// asked once that has gone; answer is the server's to begun, nil where it did not take it.
+func (s *CDN) open(conn net.Conn, begun *noise.Begun, asked func()) (ws *websocket.Conn, answer []byte, err error) {
 	origin := &url.URL{Scheme: "https", Host: s.host}
 	cfg := &websocket.Config{
 		Location: s.location,
@@ -339,7 +345,7 @@ func (s *CDN) open(conn net.Conn, begun *noise.Begun) (ws *websocket.Conn, answe
 	if begun != nil {
 		cfg.Header.Set("Cookie", earlyCookie+"="+earlyText.EncodeToString(begun.First))
 	}
-	on := &headed{Conn: conn}
+	on := &headed{Conn: conn, asked: asked}
 	ws, err = websocket.NewClient(cfg, on)
 	status, answer := on.response()
 	if err != nil {

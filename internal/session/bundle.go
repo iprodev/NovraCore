@@ -15,7 +15,9 @@ import (
 
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/short"
+	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -44,11 +46,18 @@ const (
 	shortFits = short.Least * 6 / 5
 	// shortSetup is how many packets making a connection takes, where the system does not
 	// say. Of these certified are left out by one that goes on with an earlier one's TLS
-	// session (leg.dear), the certificate and what says that it came; and inside by one that
-	// says with the request that opens it what the others say after it (noise.Early).
+	// session, the certificate and what says that it came; and inside by one that says with
+	// the request that opens it what the others say after it (noise.Early).
 	shortSetup = 20
 	certified  = 3
 	inside     = 5
+	// Where it does say, the next takes fewerNext fewer than one that did without either
+	// (leg.dear), for each, until one tells: the rest of those are answers, some of which
+	// were spared already (sockmark.Sparing).
+	fewerNext = 2
+	// answered is how many come till a request is answered: it itself, that it came, and the
+	// response.
+	answered = 3
 	// portsFor is for how long a port a connection was made from counts as used
 	// (usedLocked).
 	portsFor = 5 * time.Minute
@@ -103,6 +112,8 @@ type bundle struct {
 	// notEarly is how many in a row it did not take it of all the same.
 	early    bool
 	notEarly int
+	// smalls are those being made that begin with the smaller hello (smallLocked).
+	smalls []*shortDial
 	// tickets are how many went on with an earlier one's TLS session, and begun, how many
 	// connections over TCP were begun for all of them.
 	tickets, begun int
@@ -126,8 +137,11 @@ func (t *tunnel) connect(ctx context.Context, what place) (*leg, error) {
 	t.nextTakes.Store(int64(next))
 	lim.Made(setup, next)
 	if packets, on := t.overShort(lim); on {
-		return t.ofShort(l, lim, packets), nil
+		if many := t.ofShort(l, lim, packets); many != l {
+			return many, nil
+		}
 	}
+	sockmark.SpareNoMore(l.meter)
 	return l, nil
 }
 
@@ -208,12 +222,25 @@ func tookOf(l *leg) time.Duration {
 	return 0
 }
 
-// setupOf is how many packets making l took.
+// setupOf is how many packets making l took. What the way carries comes right behind the
+// answer to a request that said what l is, on a fast line all of it before the answer is
+// read: then it is as many as had gone through as the request went, and answered.
 func setupOf(l *leg) int {
-	if c, ok := l.meter.Count(); ok && c.Passed > 0 {
-		return c.Passed
+	c, ok := l.meter.Count()
+	switch {
+	case !ok || c.Passed <= 0:
+		n := shortSetup
+		if l.ticket {
+			n -= certified
+		}
+		if l.said {
+			n -= inside
+		}
+		return n
+	case l.asked > 0:
+		return min(c.Passed, l.asked+answered)
 	}
-	return shortSetup
+	return c.Passed
 }
 
 // worthLocked reports whether what is left for one's share is worth it, where the network
@@ -226,12 +253,15 @@ func (b *bundle) worthLocked(packets int) bool {
 // nextOf is how many packets making the next connection after l is to take: fewer, where it
 // goes on with what l was given.
 func (t *tunnel) nextOf(l *leg) int {
-	n := setupOf(l)
+	n, of, says := setupOf(l), fewerNext, fewerNext
+	if c, ok := l.meter.Count(); !ok || c.Passed <= 0 {
+		of, says = certified, inside
+	}
 	if l.dear {
-		n -= certified
+		n -= of
 	}
 	if l.early && t.asks && !l.said {
-		n -= inside
+		n -= says
 	}
 	return n
 }
@@ -285,7 +315,17 @@ func (b *bundle) next() *shortDial {
 	}
 	b.n++
 	b.share = max(b.t.left(b.lim, b.packets, b.t.setupNext(b.lim)), short.Least)
-	return &shortDial{hello: short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: b.rtt}, early: b.early}
+	return &shortDial{hello: short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: b.rtt}, early: b.early, at: time.Now()}
+}
+
+// slowLocked is how long one is waited for before it is thought to hang. Under mu.
+func (b *bundle) slowLocked() time.Duration { return max(slowTimes*b.takes, slowLeast) }
+
+// smallLocked reports whether one begun now begins with the smaller hello: not while another
+// that did hangs, as it may have no answer for that. Under mu.
+func (b *bundle) smallLocked(now time.Time) bool {
+	slow := b.slowLocked()
+	return b.lim.SmallHello(b.packets) && !slices.ContainsFunc(b.smalls, func(d *shortDial) bool { return now.Sub(d.at) >= slow })
 }
 
 // add has the stream go over l too, whose hello is h: that is said on it now, if it was not
@@ -445,8 +485,9 @@ func (b *bundle) keep() {
 		b.mu.Unlock()
 		want, ready, most := b.st.Need(takes)
 		room, changed := b.t.seats.Room(0) // of those being made it knows
-		now, soon := time.Now(), max(slowTimes*takes, slowLeast)
+		now := time.Now()
 		b.mu.Lock()
+		soon := b.slowLocked()
 		making, look := 0, time.Hour
 		for _, began := range b.dials {
 			if left := soon - now.Sub(began); left > 0 {
@@ -510,8 +551,26 @@ func (b *bundle) dial(at time.Time) {
 	case <-time.After(time.Until(at)):
 	case <-ctx.Done():
 	}
-	began, d := time.Now(), b.next()
+	ctx, steps := phase.Branch(ctx)
+	d := b.next()
+	b.mu.Lock()
+	if d.small = b.smallLocked(d.at); d.small {
+		b.smalls = append(b.smalls, d)
+	}
+	b.mu.Unlock()
 	l, err := b.t.connectOne(asShort(ctx, d), toReplace)
+	if d.small {
+		// That it has no answer says nothing where nothing else came after it went either, or
+		// the way is over.
+		if answered := steps.Done(phase.Answer); answered || steps.Done(phase.Connect) && !errors.Is(ctx.Err(), context.Canceled) && b.st.Heard().After(d.at.Add(steps.At(phase.Connect))) {
+			b.lim.SmallHelloDid(answered)
+		}
+		b.mu.Lock()
+		if i := slices.Index(b.smalls, d); i >= 0 {
+			b.smalls = slices.Delete(b.smalls, i, i+1)
+		}
+		b.mu.Unlock()
+	}
 	if err == nil && !l.shorts {
 		l.close()
 		err = errors.New("the server takes no short connections any more")
@@ -523,7 +582,7 @@ func (b *bundle) dial(at time.Time) {
 	b.begun += int(d.begun.Load())
 	b.earlyLocked(d, l, err)
 	if err != nil {
-		if b.made.Before(began) { // or it was that one alone
+		if b.made.Before(d.at) { // or it was that one alone
 			b.failed++
 		}
 	} else {
@@ -531,7 +590,7 @@ func (b *bundle) dial(at time.Time) {
 		if b.barren < barrenMost {
 			b.failed = 0
 		}
-		if took := time.Since(began); b.takes == 0 {
+		if took := time.Since(d.at); b.takes == 0 {
 			b.takes = took
 		} else {
 			b.takes = (3*b.takes + took) / 4
@@ -542,7 +601,7 @@ func (b *bundle) dial(at time.Time) {
 	if err == nil {
 		b.add(l, d.hello)
 	} else if !errors.Is(ctx.Err(), context.Canceled) {
-		b.t.log.Debug("a short connection could not be made", "err", err, "took", roundTime(time.Since(began)), "in a row", failed)
+		b.t.log.Debug("a short connection could not be made", "err", err, "took", roundTime(time.Since(d.at)), "in a row", failed)
 	}
 	b.poke()
 }

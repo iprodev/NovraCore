@@ -5,6 +5,7 @@ package carrier
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,6 +15,10 @@ import (
 type together struct {
 	net.Conn
 	most time.Duration
+
+	// answered: something came; through: the handshake is done, and what waited went, so
+	// that everything goes as it is.
+	answered, through atomic.Bool
 
 	mu    sync.Mutex
 	state int
@@ -28,8 +33,6 @@ const (
 	shaking
 	// The handshake is done: what waits goes with the next.
 	lastWaits
-	// And from then on everything as it is.
-	asItIs
 )
 
 func newTogether(conn net.Conn, most time.Duration) *together {
@@ -38,21 +41,23 @@ func newTogether(conn net.Conn, most time.Duration) *together {
 
 func (t *together) Read(b []byte) (int, error) {
 	n, err := t.Conn.Read(b)
-	if n > 0 {
-		t.mu.Lock()
-		if t.state == beforeAnswer {
-			t.state = shaking
-		}
-		t.mu.Unlock()
+	if n > 0 && !t.answered.Load() {
+		t.answered.Store(true)
 	}
 	return n, err
 }
 
 func (t *together) Write(b []byte) (int, error) {
+	if t.through.Load() {
+		return t.Conn.Write(b) // which may wait for long, with nothing held
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.err != nil {
 		return 0, t.err
+	}
+	if t.state == beforeAnswer && t.answered.Load() {
+		t.state = shaking
 	}
 	switch t.state {
 	case shaking:
@@ -62,14 +67,16 @@ func (t *together) Write(b []byte) (int, error) {
 		t.held = append(t.held, b...)
 		return len(b), nil
 	case lastWaits:
-		if t.state = asItIs; len(t.held) > 0 {
-			all := append(t.held, b...)
-			t.held = nil
-			if _, t.err = t.Conn.Write(all); t.err != nil {
-				return 0, t.err
-			}
-			return len(b), nil
+		if len(t.held) > 0 {
+			b = append(t.held, b...)
 		}
+		n := len(b) - len(t.held)
+		t.held = nil
+		if _, t.err = t.Conn.Write(b); t.err != nil {
+			return 0, t.err
+		}
+		t.through.Store(true)
+		return n, nil
 	}
 	return t.Conn.Write(b)
 }
@@ -93,6 +100,8 @@ func (t *together) lets() {
 
 // Close sends what waits, and closes the connection.
 func (t *together) Close() error {
-	t.lets()
+	if !t.through.Load() {
+		t.lets()
+	}
 	return t.Conn.Close()
 }

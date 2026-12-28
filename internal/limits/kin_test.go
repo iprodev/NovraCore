@@ -252,3 +252,37 @@ func TestWhatIsKeptOfTheStops(t *testing.T) {
 		}
 	})
 }
+
+// A way that never goes over short connections does not where the last run had it do so,
+// whether that knew it of the way itself or of all of its kind; that short ones of it were of
+// no use, or stopped sooner, is forgotten too. How much one connection carries is learned of
+// it as of any.
+func TestAWayThatStaysWhole(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		short := Learned{Short: true, Known: 1, Alone: true, Stops: []Stop{{At: now, Carried: few(130)}}, Fewer: 60, At: now}
+		no := short
+		no.Short, no.NoShort, no.Rests, no.Judged = false, now.Add(time.Hour), 3, 60
+		ofAll := NewKin(Learned{Short: true, Known: 1, Stops: []Stop{{At: now, Carried: few(130)}}, At: now})
+		for what, l := range map[string]*Limits{
+			"it went over them":                New(short, nil, nil).Whole().Of(NewKin(Learned{}), nil),
+			"they were of no use":              New(no, nil, nil).Whole().Of(NewKin(Learned{}), nil),
+			"ways of its kind went over them":  New(Learned{}, nil, nil).Whole().Of(ofAll, nil),
+			"and the way itself, in a release": New(short, nil, nil).Whole().Of(ofAll, nil),
+		} {
+			if _, on := l.Short(); on || l.ShortNew() || l.MayGoShort() || l.GoShort() || l.NoShorts() || l.Useless() || l.NoShortFor() > 0 {
+				t.Errorf("%s: it goes over short connections, or did", what)
+			}
+			if l.Few() != 130 {
+				t.Errorf("%s: a connection is stopped after %d packets, not 130", what, l.Few())
+			}
+			if kept := l.Learned(); kept.Short || !kept.NoShort.IsZero() || kept.Fewer > 0 {
+				t.Errorf("%s: kept on: %+v", what, kept)
+			}
+			stop(l, Carried{Packets: 900, Bytes: 900 * packetTakes, Lived: 20 * time.Second})
+			if after, bytes, _ := l.Renew(); after != 10*time.Second || bytes != 450*packetTakes {
+				t.Errorf("%s: one that was stopped after 900 packets: the next is made anew after %v, %d bytes", what, after, bytes)
+			}
+		}
+	})
+}

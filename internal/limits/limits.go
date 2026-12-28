@@ -145,6 +145,9 @@ type Learned struct {
 	Alone bool `json:"alone,omitempty"`
 	// Setup is how many packets making a connection of the way takes (Setup).
 	Setup int `json:"setup,omitempty"`
+	// Usual is till when short connections begin with the usual hello, the smaller one having
+	// had no answer (Hellos).
+	Usual time.Time `json:"usual,omitzero"`
 	// At is when that of the short ones was learned last, or that one carried on (Opened).
 	At time.Time `json:"at,omitzero"`
 }
@@ -183,6 +186,8 @@ type Limits struct {
 	keep  func()
 	kin   *Kin   // the ways of its kind on the network; nil: it goes by its own alone
 	turns *Turns // of all ways there that short connections are tried of; nil: none waits
+	// hellos is how short connections begin there; nil: as any do.
+	hellos *Hellos
 
 	mu    sync.Mutex
 	stops []Stop // the last, the oldest first
@@ -216,6 +221,9 @@ type Limits struct {
 	// alone: what others of its kind did says nothing of the way any more. One of its own
 	// connections was stopped, or carried on where theirs were.
 	alone bool
+	// whole: the way never goes over short connections (Whole).
+	whole bool
+	usual time.Time // Learned.Usual
 	// By time (bytime.go): suspects are those that may have been stopped; trying, that one
 	// goes on for longer to see whether it is, grown, how many did so, and tries, how often
 	// one was stopped at that.
@@ -259,12 +267,22 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 		l.after, l.bytes, l.loose = min(max(kept.After, 0), offAfter), kept.Bytes, kept.Loose
 		l.short, l.fewer, l.noShort = kept.Short, max(kept.Fewer, 0), kept.NoShort
 		l.rests, l.judged, l.sooner, l.at = max(kept.Rests, 0), kept.Judged, kept.Sooner, kept.At
-		l.setup = max(kept.Setup, 0)
+		l.setup, l.usual = max(kept.Setup, 0), kept.Usual
 		l.shortDid, l.alone = l.short, kept.Alone || len(l.stops) > 0
 		if !slices.ContainsFunc(l.stops, func(s Stop) bool { return time.Since(s.At) < learnedFor }) {
 			l.stops, l.known, l.after, l.bytes, l.alone = nil, 0, 0, 0, kept.Alone
 		}
 	}
+	return l
+}
+
+// Whole has the session never go over short connections of the way: what was learned of those
+// before, by a release that let it, is forgotten. How much one carries is learned as of any.
+// It is for before a way has l; it returns l.
+func (l *Limits) Whole() *Limits {
+	l.whole = true
+	l.short, l.shortDid, l.fewer, l.lately = false, false, 0, nil
+	l.noShort, l.rests, l.judged, l.sooner = time.Time{}, 0, 0, false
 	return l
 }
 
@@ -274,7 +292,7 @@ func (l *Limits) Learned() Learned {
 	defer l.mu.Unlock()
 	mid, _ := l.setupLocked()
 	return Learned{Stops: l.stopsLeftLocked(), After: l.after, Bytes: l.bytes, Known: l.known, Loose: l.loose,
-		Short: l.short, Fewer: l.fewer, NoShort: l.noShort, Rests: l.rests, Judged: l.judged, Sooner: l.sooner, Alone: l.alone, Setup: mid, At: l.at}
+		Short: l.short, Fewer: l.fewer, NoShort: l.noShort, Rests: l.rests, Judged: l.judged, Sooner: l.sooner, Alone: l.alone, Setup: mid, Usual: l.usual, At: l.at}
 }
 
 // Made notes that making a connection of the way took so many packets, and that the next is
@@ -562,9 +580,9 @@ func (l *Limits) few(others int) int {
 
 // MayGoShort reports whether the session may go over short connections of the way, where
 // connections are known to be stopped after few packets: those that were seen to carry, and
-// others in their turn (Turns).
+// others in their turn (Turns); never of one that is not to (Whole).
 func (l *Limits) MayGoShort() bool {
-	if l == nil || l.Few() == 0 {
+	if l == nil || l.whole || l.Few() == 0 {
 		return false
 	}
 	now := time.Now()

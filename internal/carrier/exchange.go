@@ -93,6 +93,10 @@ type Options struct {
 	// Together, if set, is how long the handshake's last message waits at the most for what
 	// is said next, to go with it.
 	Together time.Duration
+	// Small has Chrome's hello be as it was before one of its key shares was made for the
+	// day of quantum computers, and grew past what a packet holds: it is one packet then,
+	// and so is the answer where it goes on with an earlier session (Tickets).
+	Small bool
 }
 
 // dial opens a stream to a resolver.
