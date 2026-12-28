@@ -376,6 +376,41 @@ func TestAProofComesOverOneConnection(t *testing.T) {
 	t.Logf("%d connections to XHTTP", b.stingy.made.Load())
 }
 
+// What a connection brings of a kind that fell back, made before the session left it, does not
+// bring the kind back before DNS, as it would one that is not on trial: only as much does as
+// one on trial must bring, or another proof.
+func TestWhatBringsAKindBackThatFellBack(t *testing.T) {
+	const network = "wifi 1a2b"
+	dns, x := novraChain(t, "noise-kcp", map[string]any{"zone": "t.example.org"}), novraChain(t, "xhttp", map[string]any{"server": "s.example.org:443"})
+	chains := []config.Chain{x, dns}
+	lost := func(kb uint64) transport.WayNews {
+		return transport.WayNews{Lost: true, Counted: true, Received: kb << 10}
+	}
+	for name, tc := range map[string]struct {
+		then   func(e *Engine, at time.Time)
+		little bool
+	}{
+		"100 KB more, stopped again":   {func(e *Engine, at time.Time) { e.noteLostCarried(network, chains, x, lost(100), at) }, true},
+		"as much as one on trial must": {func(e *Engine, at time.Time) { e.noteLostCarried(network, chains, x, lost(1025), at) }, false},
+		"another proof":                {func(e *Engine, at time.Time) { e.noteProven(network, x, at) }, false},
+	} {
+		e := New(Config{Network: func() string { return network }})
+		at := time.Now().Add(-time.Hour)
+		next := func() time.Time { at = at.Add(time.Minute); return at }
+		e.noteCarried(network, chains, dns, true, next())
+		e.noteCarried(network, chains, x, false, next())
+		e.noteProven(network, x, next())
+		e.noteLostCarried(network, chains, x, lost(100), next())
+		if k := e.kindNoteOf(network, chains, x, at); k.tries != 1 || !k.fell(at) {
+			t.Fatalf("%s: it did not fall back: %+v", name, k)
+		}
+		tc.then(e, next())
+		if little, _ := e.carriesLittle(network, chains, x, at); little != tc.little {
+			t.Errorf("%s: it carries little %v", name, little)
+		}
+	}
+}
+
 // A kind that takes the session after a proof, and then goes silent after
 // 100 KiB, before it carried a megabyte, is back behind DNS: the session
 // goes back to DNS, and the kind is tried again only after twice as long
