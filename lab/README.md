@@ -101,5 +101,7 @@ beside other ways straight to the server, and alone.
 For core v0.100.0 `cheap.py` runs both ends over networks that stop each connection after few
 packets, through the CDN alone: `-chain 1800` has the CDN's certificates be as long as a real
 one's, `-dark-at 203.0.113.3@30s` closes one of its addresses, and what a run says has how many
-packets it took. `cheap-setup.py` counts, in a capture (`CAPTURE=1`), how many it took to make
+packets it took. For core v0.101.0 it has the way over TLS straight to the server too, with the
+server's own certificate or, by `-own-chain 2800`, one of an authority's as long as those are.
+`cheap-setup.py` counts, in a capture (`CAPTURE=1`), how many it took to make
 each connection, in how many round trips, and to end it.

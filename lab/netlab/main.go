@@ -191,6 +191,7 @@ func main() {
 	flag.DurationVar(&pagePause, "page-pause", pagePause, "how long the user looks at a page before the next")
 	flag.BoolVar(&pageWhole, "page-whole", false, "the page is one piece, over one connection")
 	flag.IntVar(&chainBytes, "chain", 0, "how many bytes the CDN's certificates are together at the least")
+	flag.IntVar(&ownChain, "own-chain", 0, "those of the server's way over TLS, signed by an authority; 0: one that the server makes itself")
 	flag.IntVar(&o.synRate, "syn-rate", 0, "how many connections over TCP may be begun in a second; the first packets of more are dropped")
 	flag.IntVar(&o.always, "always", 0, "at which of the CDN's addresses, from 1, a packet with something in it arrives however few routers it is to go through")
 	flag.Float64Var(&o.filled, "filled", 0, "the share of the line up that something else uses")
@@ -685,6 +686,13 @@ func startServer(o *options, sv *space) (string, error) {
 	if o.most > 0 {
 		for _, w := range ways {
 			w.(map[string]any)["device_connections"] = o.most
+		}
+	}
+	if ownChain > 0 {
+		for _, w := range ways {
+			if in := w.(map[string]any); in["type"] == "tls" {
+				in["certificate"], in["certificate_key"] = ownFiles(o.work)
+			}
 		}
 	}
 	if o.h3First != "" {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""cheap.py BUILD TIMES [REGEX] [PARALLEL]: both ends of BUILD (CLIENT+SERVER for two) over the networks core v0.100.0 was measured by, of short connections
-through a CDN. LAB names the folder that has bin/ (netlab, client-NAME, server-NAME) and logs/. What each run said goes to runs.jsonl there; one that is there
+"""cheap.py BUILD TIMES [REGEX] [PARALLEL]: both ends of BUILD (CLIENT+SERVER for two) over the networks core v0.100.0 and v0.101.0 were measured by, of short
+connections through a CDN, and over TLS straight to the server (t*: its own certificate; a*: one of an authority's). LAB names the folder that has bin/ (netlab, client-NAME, server-NAME) and logs/. What each run said goes to runs.jsonl there; one that is there
 is not made again. With CAPTURE set each is captured, for cheap-setup.py."""
 import json, os, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
@@ -29,6 +29,14 @@ N={
  'shut': (f'{line} {whole} {c}35-51 -cdns 3 -dark-at 203.0.113.3@30s',60),
 }
 for f in ('split','records','disorder','oob','decoy'): N['f-'+f]=(f'{line} -kinds cdn -forms {f} -dark server,cdn-udp {c}35-51',60)
+direct='-kinds tls -forms whole'  # the way over TLS straight to the server
+for k,v in {'t35':'35-51','t24':'24-30','t27':'27-68','t120':'111-171'}.items(): N[k]=(f'{line} {direct} {c}{v}',60)
+N['t35d']=(f'{line} {direct} {c}35-51 -download 60',60); N['tok']=(f'{line} {direct}',60); N['t35r']=(f'{bad} {direct} {c}35-51',60); N['tokd']=(f'{line} {direct} -download 60',60)
+for f in ('split','records','disorder','oob','decoy'): N['tf-'+f]=(f'{line} -kinds tls -forms {f} {c}35-51',60)
+signed=direct+' -own-chain 2800'  # the same, its certificate from an authority, as long as Let's Encrypt's
+for k,v in {'a35':'35-51','a24':'24-30','a27':'27-68','a120':'111-171'}.items(): N[k]=(f'{line} {signed} {c}{v}',60)
+N['a35d']=(f'{line} {signed} {c}35-51 -download 60',60); N['aok']=(f'{line} {signed}',60); N['a35r']=(f'{bad} {signed} {c}35-51',60); N['aokd']=(f'{line} {signed} -download 60',60); N['a120d']=(f'{line} {signed} {c}111-171 -download 60',60)
+for f in ('split','records','disorder','oob','decoy'): N['af-'+f]=(f'{line} -kinds tls -own-chain 2800 -forms {f} {c}35-51',60)
 done=set()
 if OUT.exists():
     for l in OUT.open(): j=json.loads(l); done.add((j['net'],j['build'],j['run']))

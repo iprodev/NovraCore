@@ -42,6 +42,35 @@ var cdnName = "cdn.lab.test"
 // three packets or four.
 var chainBytes int
 
+// ownChain is how long those of the server's own way over TLS are, signed by the same
+// authority; 0 for one that the server makes itself, as it does if it is given none.
+var ownChain int
+
+// ownFiles are where they are kept, and their key.
+func ownFiles(work string) (cert, key string) {
+	return filepath.Join(work, "own.pem"), filepath.Join(work, "own.key")
+}
+
+func writeOwn(work string, make func() (tls.Certificate, error)) error {
+	c, err := make()
+	if err != nil {
+		return err
+	}
+	var chain []byte
+	for _, b := range c.Certificate {
+		chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b})...)
+	}
+	k, err := x509.MarshalPKCS8PrivateKey(c.PrivateKey)
+	if err != nil {
+		return err
+	}
+	cert, key := ownFiles(work)
+	if err := os.WriteFile(cert, chain, 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: k}), 0o600)
+}
+
 // cdns are all the addresses it has, cdnAddr the first, each in a network of its own.
 var cdns = []string{cdnAddr}
 
@@ -91,7 +120,7 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 	if err != nil {
 		return "", err
 	}
-	f.leaf = func(name string) (tls.Certificate, error) {
+	leafOf := func(name string, least int) (tls.Certificate, error) {
 		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return tls.Certificate{}, err
@@ -99,13 +128,19 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 		of := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
 			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 		leaf, err := x509.CreateCertificate(rand.Reader, of, parent, &leafKey.PublicKey, key)
-		if more := chainBytes - len(leaf) - len(root); err == nil && more > 0 {
+		if more := least - len(leaf) - len(root); err == nil && more > 0 {
 			fill := make([]byte, more)
 			rand.Read(fill)
 			of.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}, Value: fill}}
 			leaf, err = x509.CreateCertificate(rand.Reader, of, parent, &leafKey.PublicKey, key)
 		}
 		return tls.Certificate{Certificate: [][]byte{leaf, root}, PrivateKey: leafKey}, err
+	}
+	f.leaf = func(name string) (tls.Certificate, error) { return leafOf(name, chainBytes) }
+	if ownChain > 0 {
+		if err := writeOwn(work, func() (tls.Certificate, error) { return leafOf("lab.test", ownChain) }); err != nil {
+			return "", err
+		}
 	}
 	ca = filepath.Join(work, "ca.pem")
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root}), 0o600); err != nil {
