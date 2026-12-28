@@ -92,15 +92,25 @@ func TestLiveTickets(t *testing.T) {
 	}
 }
 
-// addressesOf are the IPv4 addresses of name, whose record may be a moment old: it is asked
-// for again for a while, and of a resolver that does not keep that there was none.
+// addressesOf are the IPv4 addresses of name, whose record may be a moment old: the servers
+// of its zone are asked for it, for a while, as a resolver keeps that there was none.
 func addressesOf(name string) (at []netip.Addr, err error) {
-	open := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, "1.1.1.1:53")
+	zone := name
+	var servers []*net.NS
+	for ; strings.Contains(zone, "."); _, zone, _ = strings.Cut(zone, ".") {
+		if servers, err = net.LookupNS(zone); err == nil && len(servers) > 0 {
+			break
+		}
+	}
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("no servers of its zone: %w", err)
+	}
+	own := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(servers[0].Host, "53"))
 	}}
 	for began := time.Now(); ; time.Sleep(3 * time.Second) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		at, err = open.LookupNetIP(ctx, "ip4", name)
+		at, err = own.LookupNetIP(ctx, "ip4", name+".")
 		cancel()
 		if err == nil && len(at) > 0 || time.Since(began) > 90*time.Second {
 			return at, err
