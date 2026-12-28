@@ -325,7 +325,7 @@ func (b *bundle) slowLocked() time.Duration { return max(slowTimes*b.takes, slow
 // that did hangs, as it may have no answer for that. Under mu.
 func (b *bundle) smallLocked(now time.Time) bool {
 	slow := b.slowLocked()
-	return b.lim.SmallHello(b.packets) && !slices.ContainsFunc(b.smalls, func(d *shortDial) bool { return now.Sub(d.at) >= slow })
+	return b.lim.SmallHello(b.packets) && !slices.ContainsFunc(b.smalls, func(d *shortDial) bool { return d.unanswered(now) >= slow })
 }
 
 // add has the stream go over l too, whose hello is h: that is said on it now, if it was not
@@ -551,18 +551,19 @@ func (b *bundle) dial(at time.Time) {
 	case <-time.After(time.Until(at)):
 	case <-ctx.Done():
 	}
-	ctx, steps := phase.Branch(ctx)
 	d := b.next()
+	told, steps := phase.Branch(ctx)
+	d.steps = steps
 	b.mu.Lock()
 	if d.small = b.smallLocked(d.at); d.small {
 		b.smalls = append(b.smalls, d)
 	}
 	b.mu.Unlock()
-	l, err := b.t.connectOne(asShort(ctx, d), toReplace)
+	l, err := b.t.connectOne(asShort(told, d), toReplace)
 	if d.small {
 		// That it has no answer says nothing where nothing else came after it went either, or
 		// the way is over.
-		if answered := steps.Done(phase.Answer); answered || steps.Done(phase.Connect) && !errors.Is(ctx.Err(), context.Canceled) && b.st.Heard().After(d.at.Add(steps.At(phase.Connect))) {
+		if answered := d.steps.Done(phase.Answer); answered || d.steps.Done(phase.Connect) && !errors.Is(ctx.Err(), context.Canceled) && b.st.Heard().After(d.connected()) {
 			b.lim.SmallHelloDid(answered)
 		}
 		b.mu.Lock()

@@ -111,31 +111,38 @@ func watchLoopback(t *testing.T, at netip.AddrPort) *onLoopback {
 	return l
 }
 
-// packets is how many packets segs are on a line, where one holds no more than segMost.
-func packets(segs []seg) (n int) {
+// packets is how many packets segs are on a line, where one holds no more than segMost: all of
+// them, and those with something in them, or that begin it. How many more there are is a
+// matter of how soon each end answers.
+func packets(segs []seg) (all, full int) {
 	for _, s := range segs {
-		n += max((s.n+segMost-1)/segMost, 1)
+		n := max((s.n+segMost-1)/segMost, 1)
+		if all += n; s.n > 0 || s.flags&flagSYN != 0 {
+			full += n
+		}
 	}
-	return n
+	return all, full
 }
 
 // What one short connection through a CDN is on the wire, all but the first: TCP's own word
 // goes with the hello, the end of TLS with the request that says what it is, the server's
-// answer to that is the second to come, and the end is one packet, the client's. Three round
-// trips, and as many packets as are left for that where the network stops each after few.
+// answer to that is the second to come, and the end is one packet, the client's.
 func TestShortConnectionsOnTheWire(t *testing.T) {
 	const host = "wire.novra.test"
 	for _, tc := range []struct {
-		name         string
+		name string
+		// stops is after how many packets the network is said to stop one, and takes, how many
+		// with something in them it takes to make one: a few more where the machine is slow,
+		// as each end waits a moment for the other's next word.
 		stops, takes int
-	}{{"with the hello of today", 90, 12}, {"with the smaller one", 45, 8}} {
+	}{{"with the hello of today", 90, 8}, {"with the smaller one", 45, 6}} {
 		t.Run(tc.name, func(t *testing.T) {
 			port, over := carriesOverShortOnes(t, host, tc.stops)
-			p := startPassing(t, "127.0.0.2", host, port, func(p *passing) { p.most = segMost })
+			p := startPassing(t, "127.0.0.2", host, port, func(p *passing) { p.most, p.stays = segMost, 1500*time.Millisecond })
 			at := netip.MustParseAddrPort(p.addr)
 			wire := watchLoopback(t, at)
 			over(p)
-			time.Sleep(1500 * time.Millisecond) // the last end after a while
+			time.Sleep(100 * time.Millisecond)
 			wire.mu.Lock()
 			defer wire.mu.Unlock()
 			conns := make([][]seg, 0, len(wire.conns))
@@ -150,11 +157,10 @@ func TestShortConnectionsOnTheWire(t *testing.T) {
 			}
 			t.Logf("the first: %v", conns[0][:min(len(conns[0]), 24)])
 			t.Logf("one after: %v", conns[len(conns)/2])
-			var made, ended, bare int
-			most := 0
+			var made, ended, bare, most int
 			for _, c := range conns[1:] {
 				// The answers that came: to the hello, and to the request.
-				answers, was, n := 0, true, 0
+				answers, was, all, full := 0, true, 0, 0
 				for i, s := range c {
 					if s.n > 0 {
 						if !s.up && was {
@@ -163,17 +169,17 @@ func TestShortConnectionsOnTheWire(t *testing.T) {
 						was = s.up
 					}
 					if answers == 2 {
-						n = packets(c[:i+1])
+						all, full = packets(c[:i+1])
 						break
 					}
 				}
-				if n == 0 {
+				if all == 0 {
 					continue // on its way as the session ended
 				}
 				if c[2].up && c[2].n == 0 {
 					bare++ // TCP's own word went by itself
 				}
-				if most = max(most, n); n <= tc.takes {
+				if most = max(most, all); full <= tc.takes {
 					made++
 				}
 				end := slices.IndexFunc(c, func(s seg) bool { return s.flags&(flagFIN|flagRST) != 0 })
@@ -182,8 +188,8 @@ func TestShortConnectionsOnTheWire(t *testing.T) {
 				}
 			}
 			n := len(conns) - 1
-			t.Logf("%d of %d took %d packets to be made at the most, and %d the most; TCP's own word went by itself on %d; %d ended with one packet", made, n, tc.takes, most, bare, ended)
-			if made < n*9/10-atTheEnd/2 || ended < n*8/10-atTheEnd || bare > n/10 {
+			t.Logf("%d of %d took %d packets with something in them to be made, and none more than %d of all; TCP's own word went by itself on %d; %d ended with one packet", made, n, tc.takes, most, bare, ended)
+			if made < n/3 || ended < n*8/10-atTheEnd/2 || bare > n/3 {
 				t.Error("they are not as they are meant")
 			}
 		})

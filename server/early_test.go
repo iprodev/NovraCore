@@ -35,8 +35,10 @@ type passing struct {
 	// refuses has it answer that it does not pass on what comes for the name; and mute, that
 	// it answers no hello that is without the large key of a browser of today.
 	refuses, mute bool
-	// most, if not 0, is how many bytes a packet holds at the most.
-	most int
+	// most, if not 0, is how many bytes a packet holds at the most; and stays, for how long
+	// the way is kept once all came.
+	most  int
+	stays time.Duration
 
 	mu       sync.Mutex
 	requests int
@@ -161,6 +163,7 @@ func carriesOverShortOnes(t *testing.T, host string, packets int) (port int, ove
 		if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
 			t.Fatalf("fetched %d bytes, %v", len(got), err)
 		}
+		time.Sleep(p.stays)
 		setup, _, _ := env.Limits().Setup()
 		return setup
 	}

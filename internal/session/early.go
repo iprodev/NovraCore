@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/short"
 	"github.com/iprodev/novracore/internal/sockmark"
 )
@@ -48,7 +49,8 @@ var ServerOfBefore atomic.Bool
 // before (asShort).
 type shortDial struct {
 	hello short.Hello
-	at    time.Time // when it was begun
+	at    time.Time     // when it was begun
+	steps *phase.Phases // and how far it got since
 	// early: the server takes the hello with the request that opens the connection; and
 	// unheard, that this was opened, and it did not, nor went on as any other.
 	early   bool
@@ -58,6 +60,17 @@ type shortDial struct {
 	// begun is how many connections over TCP were begun for it; asked, how many packets had
 	// gone through as the request that opens it went, 0 where that is not known.
 	begun, asked atomic.Int32
+}
+
+// connected is when TCP was made of it, and its hello went.
+func (d *shortDial) connected() time.Time { return d.at.Add(d.steps.At(phase.Connect)) }
+
+// unanswered is for how long its hello has had no answer; 0, it has, or did not go yet.
+func (d *shortDial) unanswered(now time.Time) time.Duration {
+	if !d.steps.Done(phase.Connect) || d.steps.Done(phase.Answer) {
+		return 0
+	}
+	return now.Sub(d.connected())
 }
 
 type shortKey struct{}
