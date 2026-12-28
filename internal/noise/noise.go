@@ -66,10 +66,10 @@ type Features byte
 
 // Features.
 const (
-	// Resume was the first version of sessions that outlive their way,
-	// with one way at a time (core v0.32.0). It is no longer offered or
-	// taken: those ends speak plain sessions with these.
-	Resume Features = 1 << 0
+	// Times: with Ways, an acknowledgement says when what it tells of came, by the clock
+	// of the end that says it (see the session package). (The flag was that of the first
+	// version of sessions that outlive their way, in core v0.32.0 alone.)
+	Times Features = 1 << 0
 	// Ways: the session outlives the connection that carries it, is taken
 	// up again over another, and can be carried by several at once (see
 	// the session package).

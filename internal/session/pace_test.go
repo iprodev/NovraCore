@@ -292,7 +292,7 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 			for len(under) > 0 && !under[0].at.After(now) {
 				p := under[0]
 				under = under[1:]
-				f.comes(p.n, p.g, p.at)
+				f.comes(p.n, p.g, p.at, p.at)
 			}
 			for f.under < f.room(time.Second, most, now) {
 				n := step(f.room(time.Second, most, now))
@@ -313,14 +313,12 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 		// But for a line so slow that the least there is under way takes long,
 		// or so quick that it is never without a queue.
 		queue := max(2*time.Second/5, time.Duration(roomLeast/tc.rate*1e9))
-		if least := f.least(); least < tc.path || least > tc.path+queue && tc.rate < most {
+		if least := f.least; least < tc.path || least > tc.path+queue && tc.rate < most {
 			t.Errorf("%.0f bytes a second, %v: its path found to take %v", tc.rate, tc.path, least)
 		}
 		want := min(tc.rate*max(1, 0.5+tc.path.Seconds()), most)
-		room := 0
-		for i := range 20 { // over a dip, which is a part of one span
-			room = max(room, f.room(time.Second, most, now.Add(time.Duration(i)*nearSpan/20)))
-		}
+		f.low = false
+		room := f.room(time.Second, most, now)
 		if float64(room) < 0.8*want || float64(room) > 1.7*want {
 			t.Errorf("%.0f bytes a second, %v: %d bytes under way, not about %.0f", tc.rate, tc.path, room, want)
 		}
@@ -347,7 +345,7 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 			for range 10 {
 				g := f.give(700, false, now)
 				now = now.Add(path + acked)
-				f.comes(700, g, now)
+				f.comes(700, g, now, now)
 				now = now.Add(500 * time.Millisecond)
 			}
 		}
@@ -369,11 +367,11 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 			at := now.Add(acked)
 			for came += out; len(under) > 0 && under[0].n <= out; under = under[1:] {
 				out -= under[0].n
-				f.comes(under[0].n, under[0].g, at)
+				f.comes(under[0].n, under[0].g, at, at)
 			}
 			if len(under) > 0 && out > 0 {
 				p := under[0]
-				f.comes(out, p.g, at)
+				f.comes(out, p.g, at, at)
 				under[0].n -= out
 			}
 			if paced {
@@ -393,7 +391,7 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 	}
 	c := &xhttpClient{}
 	now := time.Now()
-	c.posts.comes(700, c.posts.give(700, false, now), now.Add(path))
+	c.posts.comes(700, c.posts.give(700, false, now), now.Add(path), now.Add(path))
 	if n := c.postSize(); n != xhttpFirstPost {
 		t.Errorf("a POST after a small one carries %d bytes", n)
 	}
@@ -415,7 +413,7 @@ func TestAPostIsAsLargeAsTheLineIsQuick(t *testing.T) {
 			n := c.postSize()
 			g := c.posts.give(n, true, now)
 			now = now.Add(time.Duration(float64(n) / float64(tc.rate) * 1e9))
-			c.posts.comes(n, g, now)
+			c.posts.comes(n, g, now, now)
 		}
 		if n := c.postSize(); float64(n) < 0.9*float64(tc.want) || float64(n) > 1.1*float64(tc.want) {
 			t.Errorf("on a line of %d bytes a second: %d bytes, not about %d", tc.rate, n, tc.want)

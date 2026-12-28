@@ -866,7 +866,7 @@ func (c *xhttpClient) packetsUp() {
 			now := time.Now()
 			c.answered.Store(now.UnixNano())
 			c.mu.Lock()
-			c.posts.comes(len(chunk), as, now)
+			c.posts.comes(len(chunk), as, now, now)
 			c.mu.Unlock()
 		}()
 	}

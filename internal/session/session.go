@@ -53,7 +53,7 @@ func parseKeys(server, user string) (keys, error) {
 }
 
 // offers is what a client offers its server.
-const offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early
+const offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early | noise.Times
 
 // secure runs the client's handshake over rw, and says what the server
 // takes of what the client offers: sessions that can move and be carried
@@ -115,6 +115,7 @@ type leg struct {
 	more   bool // and with more than transport.ProofSize (noise.FillMore)
 	shorts bool // and takes a way that is made of short connections (noise.Short)
 	early  bool // and what one is with the request that opens it (noise.Early)
+	times  bool // and says when what it acknowledges came (noise.Times)
 	// said: a short connection, of which that was said so. ticket: its TLS goes on with an
 	// earlier one's session; dear, that it does not, and the next one's to the same place may.
 	said, ticket, dear bool
@@ -164,6 +165,7 @@ func (l *leg) agreedOn(agreed noise.Features) *leg {
 	l.more = l.fills && agreed&noise.FillMore != 0
 	l.shorts = l.resume && agreed&noise.Short != 0
 	l.early = l.shorts && agreed&noise.Early != 0
+	l.times = l.resume && agreed&noise.Times != 0
 	return l
 }
 
@@ -384,6 +386,7 @@ type Secured struct {
 	pads   bool // and its ways take pad frames (noise.Pad)
 	fills  bool // and are filled when asked (noise.Fill)
 	shorts bool // and are made of short connections (noise.Short)
+	times  bool // and say when what they acknowledge came (noise.Times)
 	// short: it is the many connections a way is made of, not one.
 	short bool
 	way   Way
@@ -464,6 +467,9 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 			offer |= noise.Leave
 		}
 		offer |= noise.Pad | noise.Fill
+		if !ServerOfBefore.Load() {
+			offer |= noise.Times
+		}
 		if serverFillsMore {
 			offer |= noise.FillMore
 		}
@@ -482,7 +488,7 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 		return nil, nil, err
 	}
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, way: way, sent: sentOn(rw), dev: deviceOf(user, name, from)}, more, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, times: resume && agreed&noise.Times != 0, way: way, sent: sentOn(rw), dev: deviceOf(user, name, from)}, more, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

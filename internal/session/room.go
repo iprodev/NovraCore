@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -43,9 +44,12 @@ const (
 	turnFor = 50 * time.Millisecond
 )
 
+var lead = func() uint64 { n, _ := strconv.Atoi(os.Getenv("NOVRA_SIMLEAD")); return uint64(max(n, 0)) << 10 }()
+
 // turn is a stream waiting to write n bytes, or let write them.
 type turn struct {
 	n     int
+	from  uint64        // where it stands among the others (durable.turns)
 	ok    chan struct{} // closed once it may
 	kept  bool          // room is kept for it
 	timer *time.Timer
@@ -94,12 +98,21 @@ func (d *durable) letOn() {
 		return
 	}
 	n, _, slow := d.ahead()
+	inOrder := d.primary != nil && (d.primary.last || d.primary.short)
 	for len(d.queue) > 0 && (!slow || d.waiting() < n) {
-		t := d.queue[0]
-		d.queue[0] = nil
-		if d.queue = d.queue[1:]; len(d.queue) == 0 {
+		next := 0
+		if !inOrder {
+			for i, t := range d.queue {
+				if t.from < d.queue[next].from {
+					next = i
+				}
+			}
+		}
+		t := d.queue[next]
+		if d.queue = slices.Delete(d.queue, next, next+1); len(d.queue) == 0 {
 			d.queue = nil
 		}
+		d.turns = max(d.turns, t.from)
 		d.letting += t.n
 		t.kept = true
 		t.timer = time.AfterFunc(turnFor, func() { d.wrote(t) })
@@ -123,7 +136,7 @@ func (d *durable) wrote(t *turn) {
 // returns how many, and its turn, given back with wrote once they are
 // written; nil where it need not wait for one. It gives up when over says
 // so, or gone is closed.
-func (d *durable) await(p int, over, gone <-chan struct{}) (n int, t *turn, err error) {
+func (d *durable) await(p int, had *uint64, over, gone <-chan struct{}) (n int, t *turn, err error) {
 	d.mu.Lock()
 	_, most, slow := d.ahead()
 	if !slow {
@@ -131,6 +144,8 @@ func (d *durable) await(p int, over, gone <-chan struct{}) (n int, t *turn, err 
 		return p, nil, nil
 	}
 	t = &turn{n: min(p, most), ok: make(chan struct{})}
+	t.from = max(*had, d.turns-min(d.turns, lead))
+	*had = t.from + uint64(t.n)
 	d.queue = append(d.queue, t)
 	d.letOn()
 	d.mu.Unlock()
@@ -151,6 +166,7 @@ func (d *durable) await(p int, over, gone <-chan struct{}) (n int, t *turn, err 
 	i := slices.Index(d.queue, t)
 	if i >= 0 {
 		d.queue = slices.Delete(d.queue, i, i+1)
+		*had = t.from
 	}
 	d.mu.Unlock()
 	if i < 0 {
@@ -164,6 +180,7 @@ func (d *durable) await(p int, over, gone <-chan struct{}) (n int, t *turn, err 
 type roomy struct {
 	net.Conn
 	d    *durable
+	had  uint64
 	over *deadline.Deadline // for writing
 	gone chan struct{}
 	once sync.Once
@@ -176,7 +193,7 @@ func newRoomy(s net.Conn, d *durable) *roomy {
 func (r *roomy) Write(p []byte) (int, error) {
 	written := 0
 	for {
-		n, t, err := r.d.await(len(p)-written, r.over.Done(), r.gone)
+		n, t, err := r.d.await(len(p)-written, &r.had, r.over.Done(), r.gone)
 		if err != nil {
 			return written, err
 		}
