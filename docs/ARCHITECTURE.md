@@ -3385,6 +3385,28 @@ three, or 7 with the smaller hello, and one to end.
 - A report says of how many the TLS went on with an earlier session (`tickets`), and how many
   connections over TCP were begun for all of them (`begun`).
 
+A way that is not whole takes little more: 9 packets split, in two records, disordered or with an
+urgent byte, 7 behind a decoy (which is one more, ahead of them), all with the smaller hello;
+XHTTP over HTTP/2 takes 18. So it is with Android's own system too (14, on an emulator).
+
+Measured over the line above (110 ms there and back, 0.3 % lost, 8 Mbit/s down and 1.5 up; a
+message every half second and a page of 211 KB again and again, for a minute, or a download beside the
+messages; 28 December 2026, `lab/cheap.py`), over the way through the CDN alone unless it is
+said, each network two to five times:
+
+| each connection over TCP is stopped after | v0.98.0 | v0.100.0 |
+|---|---|---|
+| 35 to 51 packets: a page | 1.9 to 2.2 s | 1.3 to 1.4 s |
+| the same: a download | 98 to 126 KB/s | 290 to 440 KB/s |
+| the same: all the packets of the minute | 26 to 27 thousand | 14 thousand |
+| the same, over XHTTP over HTTP/2: messages answered within 3 s | 64 to 86 % | 97 to 100 % |
+| 24 to 30 | nothing came | 100 %, a page in 1.4 to 1.5 s |
+| 27 to 68 | a page in 3.1 to 3.2 s | 1.3 to 1.4 s |
+| 35 to 51, 150 ms and 2 % lost | 4.1 to 4.6 s | 2.4 to 2.7 s |
+| 111 to 171: a download | 543 to 551 KB/s | 764 to 813 KB/s |
+| all together have 150 packets, and 35 more a second; every way, HTTP/3 closed | 69 to 75 %, a page in 11 to 14 s | 98 to 99 %, 1.4 to 1.5 s |
+| none is | a page in 1.4 to 1.5 s | the same |
+
 **Each way for itself** (implemented, core v0.99.0). What was learned of how much a connection
 carries, and that short ones were of no use, had been one for all the ways of a kind, whatever
 form each begins in and whichever server it is to. On a fixed line in Iran (27 December 2026)
