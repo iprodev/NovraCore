@@ -162,6 +162,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		return nil, "", err
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
+		o.Tickets.failed(ctx, err)
 		if rejected := (*utls.ECHRejectionError)(nil); errors.As(err, &rejected) {
 			err = o.refusedBy(ech, conn.ConnectionState().PeerCertificates, err)
 		}

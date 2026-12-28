@@ -4,11 +4,13 @@ package short
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -28,12 +30,19 @@ type line struct {
 	made   int
 	cut    int // how many were stopped
 	links  []*link
+	// each, if set, is how many packets each connection is stopped after, those that making it
+	// took (making) among them.
+	each func() int
 }
+
+// making is how many packets it takes to make a connection, where the line counts them.
+const making = 7
 
 type link struct {
 	l       *line
 	made    time.Time
 	packets int
+	limit   int // its own, in place of the line's, 0 for none
 	stopped bool
 }
 
@@ -69,6 +78,9 @@ func (l *line) conn() (a, b *end, k *link) {
 	l.mu.Lock()
 	l.made++
 	l.links = append(l.links, k)
+	if l.each != nil {
+		k.packets, k.limit = making, l.each()
+	}
 	l.mu.Unlock()
 	return a, b, k
 }
@@ -81,7 +93,7 @@ func (k *link) passes(n int) bool {
 		return false
 	}
 	k.packets += n
-	if k.l.limit > 0 && k.packets > k.l.limit || k.l.lives > 0 && time.Since(k.made) > k.l.lives {
+	if limit := max(k.limit, k.l.limit); limit > 0 && k.packets > limit || k.l.lives > 0 && time.Since(k.made) > k.l.lives {
 		k.stopped = true
 		k.l.cut++
 		return false
@@ -172,6 +184,7 @@ type pair struct {
 	n        uint32
 	making   int
 	finished bool
+	stays    bool // the share stays, however many are stopped before it is used up
 	pokes    chan struct{}
 }
 
@@ -233,8 +246,9 @@ func (p *pair) dial() {
 		if _, stopped := c.Over(); stopped {
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			p.stopped++
-			p.share = max(p.share*8/10, Least) // the next has less to carry
+			if p.stopped++; !p.stays {
+				p.share = max(p.share*8/10, Least) // the next has less to carry
+			}
 		}
 	}()
 }
@@ -385,6 +399,176 @@ func TestTheLineStandsStill(t *testing.T) {
 			t.Errorf("it took %v", took)
 		}
 	})
+}
+
+// ends is a stream's two ends over l, with a connection for each of shares.
+func ends(l *line, shares ...int) (a, b *Stream) {
+	a, b = New(Config{RTT: l.rtt, Client: true}), New(Config{RTT: l.rtt})
+	for i, share := range shares {
+		h := Hello{N: uint32(i + 1), Share: uint32(share), RTT: l.rtt}
+		x, y, _ := l.conn()
+		b.Add(y, h, nil)
+		a.Add(x, h, nil)
+	}
+	return a, b
+}
+
+// fullWith is the share of a connection that is full once n bytes went on it.
+func fullWith(n int) int { return leastRoom + counts(8+n) - 1 }
+
+// A small word goes every half second, and one is lost with the last room of its connection:
+// it goes again soon, though between any two things that are said of the others there is as
+// long a while with nothing as there is where a line stands still for a moment.
+func TestALostWordGoesAgainThoughOthersCome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT}
+		word := make([]byte, 100)
+		a, b := ends(l, fullWith(len(word)), Share(131, 0, 1), Share(131, 0, 1))
+		l.links[0].stopped = true
+		time.AfterFunc(400*time.Millisecond, func() { b.Write([]byte("something else")) })
+		go func() {
+			for range 40 {
+				a.Write(word)
+				time.Sleep(500 * time.Millisecond)
+			}
+		}()
+		began := time.Now()
+		b.SetDeadline(began.Add(20 * time.Second))
+		_, err := io.ReadFull(b, make([]byte, len(word)))
+		took := time.Since(began)
+		t.Logf("the word that was lost came after %v; client %+v", took, a.Stats())
+		if err != nil || took > 2*time.Second {
+			t.Errorf("the word that was lost came after %v, %v", took, err)
+		}
+		time.Sleep(20 * time.Second)
+		a.Close()
+		b.Close()
+		time.Sleep(time.Minute)
+	})
+}
+
+// A line stands still for less than what goes may take: once something comes again, what
+// went meanwhile has the time it takes to be known to have come, and nothing goes twice.
+func TestTheLineStandsStillForAMoment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: 114 * time.Millisecond}
+		word := make([]byte, 100)
+		a, b := ends(l, fullWith(len(word)), Share(131, 0, 1))
+		b.Write(word)
+		time.Sleep(l.rtt/2 + 5*time.Millisecond) // it came
+		l.mu.Lock()
+		l.stands = time.Now().Add(600 * time.Millisecond)
+		l.mu.Unlock()
+		a.Write(word)
+		b.Write(word)
+		time.Sleep(3 * time.Second)
+		if st, other := a.Stats(), b.Stats(); st.Late+other.Late > 0 || st.Again+other.Again > 0 {
+			t.Errorf("late where the line stood still: client %+v, server %+v", st, other)
+		}
+		a.Close()
+		b.Close()
+		time.Sleep(time.Minute)
+	})
+}
+
+// talks has the client's end ask for a page again and again, and for a small word every so
+// often, for d, and returns how long one of the words was waited for at the longest.
+func (p *pair) talks(page int, every, d time.Duration) (longest time.Duration) {
+	type asked struct {
+		upto uint64 // it has come once so much has
+		at   time.Time
+		page bool
+	}
+	var mu sync.Mutex
+	var due []asked
+	var sum uint64
+	ask := func(n int, page bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		sum += uint64(n)
+		due = append(due, asked{sum, time.Now(), page})
+		p.a.Write(binary.BigEndian.AppendUint32(make([]byte, 96), uint32(n)))
+	}
+	go func() {
+		q, b := make([]byte, 100), make([]byte, max(page, 300))
+		for {
+			if _, err := io.ReadFull(p.b, q); err != nil {
+				return
+			}
+			p.b.Write(b[:binary.BigEndian.Uint32(q[96:])])
+		}
+	}()
+	pages := make(chan struct{}, 1)
+	go func() {
+		b := make([]byte, 32<<10)
+		for came := uint64(0); ; {
+			n, err := p.a.Read(b)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			for came += uint64(n); len(due) > 0 && due[0].upto <= came; due = due[1:] {
+				if due[0].page {
+					pages <- struct{}{}
+				} else {
+					longest = max(longest, time.Since(due[0].at))
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+	go func() {
+		for {
+			ask(page, true)
+			select {
+			case <-pages:
+			case <-p.a.Done():
+				return
+			}
+			time.Sleep(time.Second)
+		}
+	}()
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(every) {
+		ask(300, false)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, w := range due {
+		if !w.page {
+			longest = max(longest, time.Since(w.at))
+		}
+	}
+	return longest
+}
+
+// The network stops each connection after a number of packets of its own, 27 to 68, many of
+// them before their share is used up, while a page is asked for again and again and a small
+// word every half second: whatever is lost, and wherever, goes again soon, and nothing is
+// waited for long. In every third of such half minutes something took 4 to 25 seconds as long
+// as what was under way had its time anew each time that something came (goesOn). In none of
+// a thousand did anything take 4 since.
+func TestNothingIsWaitedForLong(t *testing.T) {
+	for _, c := range []struct {
+		page  int
+		every time.Duration
+	}{{30 << 10, 500 * time.Millisecond}, {30 << 10, 450 * time.Millisecond}, {120 << 10, 500 * time.Millisecond}} {
+		var longest []time.Duration
+		for seed := range uint64(12) {
+			synctest.Test(t, func(t *testing.T) {
+				r := rand.New(rand.NewPCG(seed, uint64(c.page)))
+				l := &line{rtt: 110 * time.Millisecond, each: func() int { return 27 + r.IntN(68-27+1) }}
+				p := newPair(l, Share(65, making, 2.0/3))
+				p.stays = true
+				longest = append(longest, p.talks(c.page, c.every, 30*time.Second).Round(10*time.Millisecond))
+				p.close()
+			})
+		}
+		slices.Sort(longest)
+		t.Logf("a page of %d KB, a word every %v: the longest wait of each half minute %v", c.page>>10, c.every, longest)
+		if most := longest[len(longest)-1]; most > 5*time.Second {
+			t.Errorf("a word was waited for for %v", most)
+		}
+	}
 }
 
 // The words of one end reach the other soon, one after another, for minutes, over few
