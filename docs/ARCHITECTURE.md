@@ -2926,48 +2926,48 @@ back on a way over DNS has the ways tried to leave it again at once and on the u
 schedule (two minutes, doubling to eight), not after the half hour a look
 that took it off DNS before waits.
 
-**DNS beside the others** (implemented, core v0.99.0). A way over DNS carries little, and
-so it is the last there is to go to; but it takes some seconds to be made, and where a
-network stops the others one after another each of those takes as long to come to nothing.
-On a fixed line in Iran (December 2026) a session lost its way, eleven others were tried
-ahead of DNS, each for eight seconds, and what the user asked for got no answer for more
-than two minutes; the one over DNS, when its turn came, was up in three seconds. (Before, from core v0.75.0
-on, a trial had one over DNS last, and waited for it, up to twenty seconds in which
-the silent ways were not made again either: where DNS was closed too that alone was half
-a minute of silence.)
+**DNS beside the others** (implemented, core v0.99.0). A way over DNS carries little, and so
+it is the last there is to go to; but it takes some seconds to be made, and where a network
+stops the others one after another each of those takes as long to come to nothing. On a fixed
+line in Iran (December 2026) a session lost its way, eleven others were tried ahead of DNS,
+each for eight seconds, and what the user asked for got no answer for more than two minutes;
+the one over DNS, when its turn came, was up in three seconds. (Before, from core v0.75.0 on,
+a trial had one over DNS last, and waited for it, up to twenty seconds in which the silent
+ways were not made again either: where DNS was closed too that alone was half a minute of
+silence.)
 
-- *Connected* (`internal/engine/beside.go`), one is made at the first sign of trouble,
-  apart from whatever else is tried: the way in use is to be left, as one that does not
-  hold or through which nothing that is asked is answered; or is down; or every way has
-  been silent for a second and a half. It joins the session, which goes over it by itself
-  while no other way answers, and off it as soon as one does; nothing is moved for that.
-  Meanwhile the others have their turn as they would without it, and the first that answers
-  has the session: also where the way in use is not to be left, but has been down for three
-  seconds and DNS alone answers. It is not one of the ways kept ready (`ways.most`), and takes
-  the place of the way in use only once each of the others was tried and came to nothing;
-  not from a way whose connections bring 64 KiB or more before each is stopped, unless that
-  stays down for eight seconds. It is let go once all has been well for a minute, and
-  where it does not come up within twenty seconds the next the profile has is tried twenty
-  seconds later.
+- *Connected* (`internal/engine/beside.go`), one is made at the first sign of trouble, apart
+  from whatever else is tried: the way in use is to be left, as one that does not hold or
+  through which nothing that is asked is answered; or is down; or every way has been silent
+  for a second and a half. It joins the session, which goes over it by itself while no other
+  way answers, and off it as soon as one does; nothing is moved for that. Meanwhile the others
+  have their turn as they would without it, and the first that answers has the session: also
+  where the way in use is not to be left, but has been down for three seconds and DNS alone
+  answers. It is not one of the ways kept ready (`ways.most`), and takes the place of the way
+  in use only once each of the others was tried and came to nothing; not from a way whose
+  connections bring 64 KiB or more before each is stopped, unless that stays down for eight
+  seconds. It is let go once all has been well for a minute, and where it does not come up
+  within twenty seconds the next the profile has is tried twenty seconds later.
 - *The ways to move to* are made apart from the loop that watches those there are, the next
   begun three seconds after the last or as that one fails, three at a time at the most.
-- *Connecting*, the ways over DNS have a race of their own. It begins once every other came
-  to nothing, or after ten seconds beside those that are being tried yet. Once one is up
-  the others have five seconds more, unless they all came to nothing; then the session is on DNS, and connected,
-  and the others go on being tried, with all they had begun: the first of them that comes up
-  takes it over. Those that did not hold on the network lately come after DNS, as before.
+- *Connecting*, the ways over DNS have a race of their own. It begins once every other came to
+  nothing, or after ten seconds beside those that are being tried yet. Once one is up the
+  others have five seconds more, unless they all came to nothing; then the session is on DNS,
+  and connected, and the others go on being tried, with all they had begun: the first of them
+  that comes up takes it over. Those that did not hold on the network lately come after DNS,
+  as before.
 - *On DNS*, the others are tried at once, one after another, and then on the usual schedule;
   not where they had their turn just before.
 - *A way that is being tried leaves the session to DNS* (`way.proving`,
   `internal/session/durable.go`). A way not over DNS had the session's bytes as soon as it
   joined, and where the network stops each after a few packets one after another took them
-  from the way over DNS as it was filled to see whether it carries, and died with them. Now it takes
-  them once what it was asked to bring came (or it answers for ten seconds, on a slow
-  line). The server goes by the client: it knows a way is being tried by the first word on
-  it, which asks to be filled, and puts its bytes there once the client's bytes or acks come
-  on it.
-- *Told*: a way over DNS made so has in its report how long after the trouble began it was
-  up, or was given up (`trouble_ms`).
+  from the way over DNS as it was filled to see whether it carries, and died with them. Now it
+  takes them once what it was asked to bring came (or it answers for ten seconds, on a slow
+  line). The server goes by the client: it knows a way is being tried by the first word on it,
+  which asks to be filled, and puts its bytes there once the client's bytes or acks come on
+  it.
+- *Told*: a way over DNS made so has in its report how long after the trouble began it was up,
+  or was given up (`trouble_ms`).
 
 **Connections that answer nothing, and ways that stop again and again**
 (implemented, core v0.78.0). Twenty minutes on a mobile network in Iran
@@ -3323,63 +3323,82 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   over (`short`: `conns`, on how many something was `late`, how many the network `stopped`,
   the last `share` in bytes, `packets`, P, and `setup`, S).
 
-**Each way for itself** (implemented, core v0.99.0). What was learned of how much a
-connection carries, and that short ones were of no use, had been one for all the ways of a
-kind, whatever form each begins in and whichever server it is to. On a fixed line in Iran
-(27 December 2026) short connections of one form to one server were stopped after 27 to 68
-packets, and none was tried for an hour with any other form, nor to the other server, where
-each connection was stopped after 124 to 147. A network that stops one that shows its name
-after few packets may let one that hides it carry more, or the other way about.
+**Each way for itself** (implemented, core v0.99.0). What was learned of how much a connection
+carries, and that short ones were of no use, had been one for all the ways of a kind, whatever
+form each begins in and whichever server it is to. On a fixed line in Iran (27 December 2026)
+short connections of one form to one server were stopped after 27 to 68 packets, and none was
+tried for an hour with any other form, nor to the other server, where each connection was
+stopped after 124 to 147. A network that stops one that shows its name after few packets may
+let one that hides it carry more, or the other way about.
 
-- *A way* is one form to one address of one server (a chain's digest), on one network. It
-  has its own numbers, and its own word on whether short connections are of use: of the ways
-  over TCP and over HTTP/3 (`internal/limits`), and of the ports of those over QUIC. They are
-  kept for a day, and between runs, for the 48 ways of a network's that learned last. A way that does
-  not connect tells nothing of them; one that connects and is stopped has short ones tried;
-  one that is not stopped has the one connection.
+- *A way* is one form to one address of one server (a chain's digest), on one network. It has
+  its own numbers, and its own word on whether short connections are of use: of the ways over
+  TCP and over HTTP/3 (`internal/limits`), and of the ports of those over QUIC. They are kept
+  for a day, and between runs, for the 48 ways of a network's that learned last. A way that
+  does not connect tells nothing of them; one that connects and is stopped has short ones
+  tried; one that is not stopped has the one connection.
 - *A first guess* (`limits.Kin`). A way none of whose connections was stopped yet goes by the
   most that a connection of another way of its kind was let carry on that network, and from
   the first of its own that is stopped by its own alone: so that not each has to be stopped
-  once to know that connections are. What a release before had learned of a whole kind is
-  such a guess too; that the session went over short connections then stands for its ways,
-  that they were of no use does not.
+  once to know that connections are. What a release before had learned of a whole kind is such
+  a guess too; that the session went over short connections then stands for its ways, that
+  they were of no use does not.
 - *Of no use.* Where short connections of a way are, they are left for two minutes, and then
   for 10, 20, 40 and 60 each time that they are again; and tried once sooner where, after the
   first time, a whole connection of the way was stopped after one and a half times as many
-  packets as they had been judged by, or more. The way is left at once then, if it is the one in use. A report
-  says for how many minutes (`limit.no_short`).
-- *In turn* (`limits.Turns`). Once those of three ways in a row were of no use, those of
-  the next wait for a minute, then two, four, eight and ten: a network that lets all of a
-  device's connections over TCP have so much together takes each try from the others.
-  Once those of any are of use there is no wait any more.
+  packets as they had been judged by, or more. The way in use is left for another as soon as
+  that is found of it. A report says for how many minutes (`limit.no_short`).
+- *In turn* (`limits.Turns`). Once those of three ways in a row were of no use, those of the
+  next wait for a minute, then two, four, eight and ten: a network that lets all of a device's
+  connections over TCP have so much together takes each try from the others. Once those of any
+  are of use there is no wait any more.
 
 **HTTP/3 connections that live for a second or two** (implemented, core v0.99.0). On the same
-line each connection over HTTP/3 was stopped after 1.4 to 3.3 seconds, and of 38 times that one
-went on over another of the device's ports about six got an answer, while of eleven new
+line each connection over HTTP/3 was stopped after 1.4 to 3.3 seconds, and of 38 times that
+one went on over another of the device's ports about six got an answer, while of eleven new
 connections eight were answered within 1.2 s. Short means short in time there.
 
 - *At the first silence* of one, another connection is made beside it as it goes on over
   another port, not after three of those, and up to two more 1.2 s apart while none answers.
   Whichever answers first has the session.
 - *Before the next is stopped* (`limits.ByTime`): from the first that was, another takes the
-  place of each within half of the shortest that one lived in the last hour, counted from
-  the first packet of its making, as the network does, but no sooner
-  than 0.7 s after it carried first. All goes on over it, and nothing waits. The other rules of what is learned do
-  not hold there: lives differ, so that one that lived for more than twice as long says
-  nothing against it; and that so many were made anew in time says little where there is one
-  every second. Once none was stopped for five minutes one goes on for four times as long,
-  to see: where that is stopped the next such try is after ten minutes, twenty, forty, an
-  hour. One is gone by at once, before it is known whether the network stopped it or the line
-  stood still, and is forgotten where it was the line. Where three of five are stopped all the same
-  that is no help, and it is left for a while, as short connections are.
-- *The server goes where the client does* (`durable.follow`). The client says on a
-  connection that it lets it go; where the network stopped that just before, the server heard
-  nothing, and kept the connection among its ways for a minute: its bytes went on one of these after another, a
-  second and a half each, as such a one had once been quicker than the newest, of which no
-  round trip was known. Now they go where the client's come as soon as nothing was heard for a second
-  on the way they go on, nor of what went on it; and of its ways the server takes one that
-  was heard of a second or more after another rather than that one.
+  place of each within half of the shortest that one lived in the last hour, counted from the
+  first packet of its making, as the network does, but no sooner than 0.7 s after it carried
+  first. All goes on over it, and nothing waits. The other rules of what is learned do not
+  hold there: lives differ, so that one that lived for more than twice as long says nothing
+  against it; and that so many were made anew in time says little where there is one every
+  second. Once none was stopped for five minutes one goes on for four times as long, to see:
+  where that is stopped the next such try is after ten minutes, twenty, forty, an hour. One is
+  gone by at once, before it is known whether the network stopped it or the line stood still,
+  and is forgotten where it was the line. Where three of five are stopped all the same that is
+  no help, and it is left for a while, as short connections are.
+- *The server goes where the client does* (`durable.follow`). The client says on a connection
+  that it lets it go; where the network stopped that just before, the server heard nothing,
+  and kept the connection among its ways for a minute: its bytes went on one of these after
+  another, a second and a half each, as such a one had once been quicker than the newest, of
+  which no round trip was known. Now they go where the client's come as soon as nothing was
+  heard for a second on the way they go on, nor of what went on it; and of its ways the server
+  takes one that was heard of a second or more after another rather than that one.
 - (Many connections side by side, as over TCP, were not made: this met what was asked of it.)
+
+Measured with the real programs over a line made for it (110 ms there and back, 0.3 % lost,
+8 Mbit/s down and 1.5 up; a message every half second and a page of 211 KB again and again,
+for two minutes, all the ways of a server, whose own address is silent, and resolvers that answer;
+28 December 2026, `lab/each.py`): the share of messages answered within 3 s, and the longest time
+without an answer.
+
+| | v0.98.0 | v0.99.0 |
+|---|---|---|
+| HTTP/3 closed; each over TCP stopped after 111 to 171 packets, but after 24 to 28 those that show the name whole, from the fifth on | 74 to 100 %, 14 s | 98 to 99 %, 5 s |
+| each over HTTP/3 stopped after 1.4 to 2.5 s, and hardly let go on over another port; over TCP after 111 to 171 packets | 69 to 74 %, 7 s | 99 to 100 %, 3 s |
+| the same, the line standing still for 4 s of every 45 | 69 to 80 %, 25 s | 95 to 97 %, 7 s |
+| the same HTTP/3, and no other way | 63 to 67 %, 7 s | 100 %, 3 s |
+| all connections over TCP have 150 packets together, and 35 more a second; HTTP/3 as above | 58 to 62 %, 36 s | 99 to 100 %, 4 s |
+| the same, HTTP/3 closed | 68 to 73 %, 10 s | 87 to 95 %, 10 s |
+| only DNS is left, 25 s on | 26 to 84 %, 105 s | 95 to 100 %, 5 s |
+| only SSH straight to the server is left, 25 s on | 88 %, 13 s | 99 to 100 %, 4 s; on SSH after 35 s, not at all before |
+| connected, where only DNS answers | after 45 s | after 16 s |
+| nothing stopped | 100 %, 1.1 s | 100 %, 1.1 s |
 
 **How many connections a device may have** (implemented, core v0.91.0). A network may find a
 server by how many connections go to it from one device. A way of a server's may have a bound
