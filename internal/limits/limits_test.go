@@ -113,6 +113,163 @@ func TestOneStoppedByChance(t *testing.T) {
 	}
 }
 
+// Where connections are stopped one after another, alike, than which one was let go far
+// farther, the network does otherwise now, and it is learned of the third: whether that one
+// goes on still or not. Not where another was let go farther meanwhile, nor where they are not
+// alike, and one of them says that another was stopped by chance; and where the network went by
+// nothing before that takes six.
+func TestANetworkThatDoesOtherwise(t *testing.T) {
+	far := carried(5000, 4000, time.Minute)
+	few := func(packets int) Carried { return carried(packets, uint64(packets), 40*time.Millisecond) }
+	for _, tc := range []struct {
+		name  string
+		lives bool
+		loose time.Duration // how long ago the network was found to go by nothing; 0: never
+		does  []Carried     // each connection's, one after another
+		goes  int           // which of them ends unstopped
+		learn int           // of which it is learned that they are stopped, after so many; 0: of none
+		least int
+	}{
+		{"three alike", false, 0, []Carried{few(50), few(44), few(60)}, -1, 3, 44},
+		{"three alike, the one before goes on", true, 0, []Carried{few(50), few(44), few(60)}, -1, 3, 44},
+		{"three of few packets, one of three times as many", true, 0, []Carried{few(27), carried(80, 60, 2*time.Second), few(35)}, -1, 3, 27},
+		{"one meanwhile went farther", true, 0, []Carried{few(50), few(44), carried(900, 700, 9*time.Second), few(60), few(50)}, 2, 0, 0},
+		{"and three since", true, 0, []Carried{few(50), carried(900, 700, 9*time.Second), few(60), few(52), few(50)}, 1, 5, 50},
+		{"one meanwhile went no farther", true, 0, []Carried{few(50), few(80), few(44), few(60)}, 1, 4, 44},
+		{"not alike", true, 0, []Carried{few(50), carried(900, 700, 9*time.Second), few(60), carried(900, 700, 9*time.Second), few(50)}, -1, 0, 0},
+		{"after much", true, 0, []Carried{carried(900, 700, 9*time.Second), carried(1100, 800, 8*time.Second), carried(1000, 750, 9*time.Second)}, -1, 3, 900},
+		{"where it went by nothing", true, time.Hour, []Carried{few(50), few(44), few(60), few(50), few(44)}, -1, 0, 0},
+		{"where it went by nothing, six", true, time.Hour, []Carried{few(50), few(44), few(60), few(50), few(44), few(48)}, -1, 6, 44},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l := New(Learned{}, nil, nil)
+			c := l.Carries(time.Now(), func() Carried { return far })
+			if time.Sleep(time.Minute); !tc.lives {
+				c.End(far)
+			}
+			if tc.loose > 0 {
+				l.loose = time.Now().Add(-tc.loose)
+			}
+			for i, did := range tc.does {
+				time.Sleep(time.Second)
+				mine := l.Carries(time.Now(), func() Carried { return did })
+				time.Sleep(did.Lived)
+				if i == tc.goes {
+					mine.End(did)
+					continue
+				}
+				if got, want := l.Stopped(mine.made, 0, did), i+1 == tc.learn; got != want {
+					t.Errorf("%s: number %d: learned %v", tc.name, i+1, got)
+				}
+				mine.End(did)
+			}
+			least := 0
+			for _, s := range l.Learned().Stops {
+				if n := s.packets(); least == 0 || n < least {
+					least = n
+				}
+			}
+			if least != tc.least {
+				t.Errorf("%s: one is known to be stopped after %d packets, not %d", tc.name, least, tc.least)
+			}
+			if tc.learn == 0 {
+				return
+			}
+			// What went before says nothing any more: of the next like it, it is learned at once.
+			time.Sleep(time.Second)
+			if !l.Stopped(time.Now(), 0, tc.does[tc.learn-1]) {
+				t.Errorf("%s: of the next it is not learned", tc.name)
+			}
+		})
+	}
+}
+
+// One that went farther and was stopped after few packets itself does not say that the next was
+// stopped by chance; one stopped after many does.
+func TestOneStoppedAfterFewIsNoEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		first Carried
+		want  bool
+	}{{carried(120, 90, 2*time.Second), true}, {carried(500, 400, 5*time.Second), false}} {
+		synctest.Test(t, func(t *testing.T) {
+			l := New(Learned{}, nil, nil)
+			c := l.Carries(time.Now(), func() Carried { return tc.first })
+			time.Sleep(tc.first.Lived)
+			if !l.Stopped(c.made, 0, tc.first) {
+				t.Fatal("of the first it is not learned")
+			}
+			c.End(tc.first)
+			time.Sleep(time.Second)
+			if got := l.Stopped(time.Now(), 0, carried(40, 30, 100*time.Millisecond)); got != tc.want {
+				t.Errorf("after one of %d packets: learned %v", tc.first.Packets, got)
+			}
+		})
+	}
+}
+
+// A network that was found to go by nothing, in an earlier run, and stops each after few packets
+// now: that is seen of the sixth. One among them that is let go far says that it is by chance.
+func TestANetworkThatWentByNothingDoesOtherwise(t *testing.T) {
+	for _, tc := range []struct {
+		one  int // which goes far, and ends unstopped
+		want []bool
+	}{
+		{-1, []bool{false, false, false, false, false, true, true}},
+		{3, []bool{false, false, false, false, false, false, false, false, false, true, true}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l := New(Learned{Stops: []Stop{{time.Now(), carried(900, 700, 9*time.Second)}}, Known: 1, Loose: time.Now()}, nil, nil)
+			for i, want := range tc.want {
+				time.Sleep(time.Minute)
+				did := carried(50+i, uint64(40+i), 50*time.Millisecond)
+				if i == tc.one {
+					did = carried(5000, 4000, 20*time.Second)
+				}
+				c := l.Carries(time.Now(), func() Carried { return did })
+				time.Sleep(did.Lived)
+				if i != tc.one && l.Stopped(c.made, 0, did) != want {
+					t.Errorf("number %d: learned %v", i+1, !want)
+				}
+				c.End(did)
+			}
+			if few := l.Few(); few != 50 && tc.one < 0 || few != 54 && tc.one >= 0 {
+				t.Errorf("one is stopped after %d packets, it is said", few)
+			}
+		})
+	}
+}
+
+// Where the ways of a network were stopped one after another as one connected, that the
+// connections of one went farther before says nothing: it is learned at once, though it was
+// told of before, and though the network went by nothing.
+func TestWaysStoppedOneAfterAnother(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := New(Learned{}, nil, nil)
+		far, few := carried(5000, 4000, time.Minute), carried(50, 40, 10*time.Millisecond)
+		l.Carries(time.Now(), func() Carried { return far }).End(far)
+		l.loose = time.Now()
+		time.Sleep(time.Minute)
+		at := time.Now()
+		if l.Stopped(at, 0, few) {
+			t.Error("it is learned of one that others were let go farther than")
+		}
+		if !l.Otherwise(at) || l.Few() != 50 {
+			t.Errorf("one is stopped after %d packets, it is said", l.Few())
+		}
+		if l.Otherwise(at) {
+			t.Error("it is learned of the same once more")
+		}
+		// Of one that was not told of it is learned as it is.
+		l = New(Learned{}, nil, nil)
+		l.Carries(time.Now(), func() Carried { return far }).End(far)
+		l.loose = time.Now()
+		time.Sleep(time.Minute)
+		if at = time.Now(); l.Otherwise(at) || !l.Stopped(at, 0, few) || l.Few() != 50 {
+			t.Errorf("one is stopped after %d packets, it is said", l.Few())
+		}
+	})
+}
+
 // Of one on which nothing went for a while when it was found stopped nothing is learned.
 func TestAnIdleOneTellsNothing(t *testing.T) {
 	l := New(Learned{}, nil, nil)

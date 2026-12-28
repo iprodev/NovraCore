@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/limits"
 	nsession "github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -239,6 +241,71 @@ func TestShortConnectionsFromTheStart(t *testing.T) {
 			t.Errorf("connected again after %v", took.Round(10*time.Millisecond))
 		}
 	}
+}
+
+// A network lets connections carry megabytes, and then begins to stop each after its first 60 KB:
+// how far those before were let go says nothing of it any more, and the session goes over short
+// ones as soon as it is seen that one after another is stopped, not an hour later; also where
+// there is no other way.
+func TestANetworkThatBeginsToStopEach(t *testing.T) {
+	for _, alone := range []bool{true, false} {
+		t.Run(fmt.Sprintf("alone %v", alone), func(t *testing.T) {
+			shortKnobs(t, time.Hour)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			b := newKindsBench(t, ctx, 0, false)
+			if alone {
+				if err := b.e.Disconnect(ctx); err != nil {
+					t.Fatal(err)
+				}
+				b.p.ID, b.p.Chains = "another", b.p.Chains[b.tlsAt:b.tlsAt+1]
+				b.connect(t)
+			}
+			source := serveTCP(t, func(c net.Conn) { c.Write(make([]byte, 200<<10)) })
+			for range 8 {
+				if _, ok := b.page(source, 5*time.Second); !ok {
+					t.Fatal("a page did not come, though nothing is stopped")
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+			for _, w := range []*lineWay{b.tls, b.x, b.ssh} {
+				w.most.Store(60 << 10)
+			}
+			began := time.Now()
+			for soon := 0; soon < 5; {
+				took, ok := b.page(source, 10*time.Second)
+				t.Logf("after %v: a page in %v, whole: %v", time.Since(began).Round(100*time.Millisecond), took.Round(10*time.Millisecond), ok)
+				if soon++; !ok || took > time.Second {
+					soon = 0
+				}
+				if time.Since(began) > 45*time.Second {
+					t.Fatal("pages do not come")
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+			at := b.on()
+			if few, short := b.fewOf(at); !short {
+				t.Errorf("on way %d, over short connections: %v; one is stopped after %d packets", at, short, few)
+			}
+		})
+	}
+}
+
+// page fetches what source gives, and returns how long that took, and whether all came.
+func (b *kindsBench) page(source string, within time.Duration) (took time.Duration, ok bool) {
+	began := time.Now()
+	conn, err := net.DialTimeout("tcp", *b.socks.Load(), time.Second)
+	if err != nil {
+		return time.Since(began), false
+	}
+	defer conn.Close()
+	conn.SetDeadline(began.Add(within))
+	dst, _ := transport.ParseAddress(source)
+	if socks5.Connect(conn, dst) != nil {
+		return time.Since(began), false
+	}
+	_, err = io.Copy(io.Discard, conn)
+	return time.Since(began), err == nil
 }
 
 // Each way that comes up is stopped after its first 60 KB, and one more hangs, which comes to

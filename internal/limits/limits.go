@@ -32,6 +32,11 @@ const (
 	// passedFor: whichever the network went by, that one was let go farther.
 	passedFor   = time.Hour
 	passedTimes = 2
+	// Where changedAfter are stopped so one after another, each after fewer packets than Few
+	// or none after far more than another, and none of those made since was let go farther,
+	// the network does otherwise than it did, and it was not by chance: what it let through
+	// before says nothing any more.
+	changedAfter = 3
 	// Where chancesMost are stopped so while others are made anew in time, with no more
 	// than calm of those between them, the network stops connections after no certain
 	// amount: that they are made anew is no help, and for looseFor nothing is learned
@@ -233,10 +238,14 @@ type Limits struct {
 	grown    int
 	tries    int
 	soonest  time.Time // since when each is to be let go as soon as can be; zero while none is
-	// live are the connections there are, and passed how much each of those carried
-	// that ended within passedFor.
+	// live are the connections there are, and passed how much each of those carried that
+	// ended within passedFor; odd are those of passedFor that were stopped by chance, as it
+	// seemed, or where the network goes by nothing. What one carried that was made no later
+	// than before says nothing: the network did otherwise then (changedAfter).
 	live   map[*Conn]struct{}
-	passed []Stop
+	passed []ended
+	odd    []ended
+	before time.Time
 	// changed is closed when after or bytes change, and another put in its place.
 	changed chan struct{}
 	// told are when the last of those stopped were made: each is told of once, though
@@ -245,6 +254,12 @@ type Limits struct {
 	// anew and again are how many connections were made anew before they were stopped,
 	// and how many were stopped since something was learned, that nobody was told of.
 	anew, again int
+}
+
+// ended is a connection that is no more: when it was made, and Stop's When it ended.
+type ended struct {
+	made time.Time
+	Stop
 }
 
 // Conn is a connection there is.
@@ -391,11 +406,12 @@ func (c *Conn) End(last Carried) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.live, c)
-	// Of those that carried no more than another by any of the three one is enough.
-	l.passed = slices.DeleteFunc(l.passed, func(s Stop) bool {
-		return now.Sub(s.At) >= passedFor || s.packets() <= last.packets() && s.Bytes <= last.Bytes && s.Lived <= last.Lived
+	// Of those made no later that carried no more than another by any of the three one is
+	// enough.
+	l.passed = slices.DeleteFunc(l.passed, func(s ended) bool {
+		return now.Sub(s.At) >= passedFor || !s.made.After(c.made) && s.packets() <= last.packets() && s.Bytes <= last.Bytes && s.Lived <= last.Lived
 	})
-	l.passed = append(l.passed, Stop{At: now, Carried: last})
+	l.passed = append(l.passed, ended{c.made, Stop{At: now, Carried: last}})
 }
 
 // Renew is when a connection is to be made anew: once it is so old, or has carried so
@@ -440,18 +456,7 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 		return false
 	}
 	now := time.Now()
-	l.mu.Lock()
-	others := slices.Clone(l.passed)
-	live := slices.Collect(maps.Keys(l.live))
-	l.mu.Unlock()
-	// What a connection carries is asked with nothing held: it is held itself as it is
-	// noted here (Carries).
-	for _, c := range live {
-		if !c.made.Equal(made) {
-			others = append(others, Stop{At: now, Carried: c.carried()})
-		}
-	}
-	chance := slices.ContainsFunc(others, func(o Stop) bool { return now.Sub(o.At) < passedFor && o.far(s) })
+	others := l.carriedBy(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if slices.ContainsFunc(l.told, made.Equal) {
@@ -462,12 +467,125 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 		l.stoppedByTime(made, s, now)
 		return true
 	}
-	if chance {
-		l.chanceLocked(now)
-	}
-	if chance || now.Sub(l.loose) < looseFor {
+	this := ended{made, Stop{At: now, Carried: s}}
+	if last, chance := l.farthest(others, this); chance || now.Sub(l.loose) < looseFor {
+		l.odd = append(l.odd, this)
+		if l.oddLocked(others, last, now) {
+			return true
+		}
+		if chance {
+			l.chanceLocked(now)
+		}
 		return false
 	}
+	l.learnLocked(this.Stop)
+	l.keepLocked()
+	return true
+}
+
+// Otherwise is for where the network was seen to stop the connections of one way after another
+// since at: it does otherwise than it did, and what those of the way carried that were made
+// before says nothing any more, nor that it went by nothing. Of those since that were stopped
+// by chance, as it seemed, it is learned; Otherwise reports whether there were any.
+func (l *Limits) Otherwise(at time.Time) bool {
+	if l == nil {
+		return false
+	}
+	now := time.Now()
+	others := l.carriedBy(now)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byTime {
+		return false
+	}
+	before := at.Add(-1)
+	return l.otherwiseLocked(l.alike(others, before), before, now)
+}
+
+// carriedBy is what the connections of the way carried that there are, and those that ended
+// within passedFor.
+func (l *Limits) carriedBy(now time.Time) []ended {
+	l.mu.Lock()
+	others := slices.Clone(l.passed)
+	live := slices.Collect(maps.Keys(l.live))
+	l.mu.Unlock()
+	// What a connection carries is asked with nothing held: it is held itself as it is
+	// noted here (Carries).
+	for _, c := range live {
+		others = append(others, ended{c.made, Stop{At: now, Carried: c.carried()}})
+	}
+	return slices.DeleteFunc(others, func(o ended) bool { return now.Sub(o.At) >= passedFor })
+}
+
+// farthest reports whether one of others was let go farther than s, one that was stopped, so
+// that s was by chance; and when the last of those was made. One that was stopped after few
+// packets itself does not say so. Under l.mu.
+func (l *Limits) farthest(others []ended, s ended) (last time.Time, chance bool) {
+	for _, o := range others {
+		if o.made.Equal(s.made) || !o.made.After(l.before) || !o.far(s.Carried) || o.packets() < Few && slices.ContainsFunc(l.told, o.made.Equal) {
+			continue
+		}
+		if chance = true; o.made.After(last) {
+			last = o.made
+		}
+	}
+	return last, chance
+}
+
+// alike are those of l.odd made after last, but for those than which one was let go farther that
+// was made since then too. Under l.mu.
+func (l *Limits) alike(others []ended, last time.Time) (out []ended) {
+	for _, s := range l.odd {
+		since, _ := l.farthest(others, s)
+		if at, _ := l.farthest(l.odd, s); at.After(since) {
+			since = at
+		}
+		if s.made.After(last) && !since.After(last) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// oddLocked reports whether the newest of l.odd is one of changedAfter alike made after last,
+// when the last was that was let go farther than it: the network does otherwise, and they are
+// learned of. Where it was found to go by nothing before the first of them it takes twice as
+// many. Under l.mu.
+func (l *Limits) oddLocked(others []ended, last, now time.Time) bool {
+	l.odd = slices.DeleteFunc(l.odd, func(s ended) bool { return now.Sub(s.At) >= passedFor })
+	alike := l.alike(others, last)
+	if len(alike) == 0 {
+		return false
+	}
+	need := changedAfter
+	if now.Sub(l.loose) < looseFor && l.loose.Before(alike[0].At) {
+		need *= 2
+	}
+	return len(alike) >= need && l.otherwiseLocked(alike, last, now)
+}
+
+// otherwiseLocked learns of stops, now that the network does otherwise than when those were
+// made that were made no later than before; it reports whether there are any. Under l.mu.
+func (l *Limits) otherwiseLocked(stops []ended, before, now time.Time) bool {
+	if before.After(l.before) {
+		l.before = before
+	}
+	l.passed = slices.DeleteFunc(l.passed, func(s ended) bool { return !s.made.After(l.before) })
+	l.loose, l.chances, l.odd = time.Time{}, 0, nil
+	if len(stops) == 0 {
+		return false
+	}
+	l.log.Info("the network lets connections carry less than it did", "stopped so", len(stops))
+	for _, s := range stops {
+		l.learnLocked(s.Stop)
+	}
+	l.keepLocked()
+	return true
+}
+
+// learnLocked learns of s, a connection that was stopped. Under l.mu.
+func (l *Limits) learnLocked(s Stop) {
+	now := s.At
 	if len(l.stops) > 0 {
 		l.again++
 	}
@@ -477,7 +595,7 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 		l.log.Info("a connection was let carry more than short ones were judged by: they are tried once more", "after packets", n, "judged by", l.judged)
 	}
 	l.stops = slices.DeleteFunc(l.stops, func(s Stop) bool { return now.Sub(s.At) >= learnedFor })
-	l.stops = append(l.stops, Stop{At: now, Carried: s})
+	l.stops = append(l.stops, s)
 	l.stops = l.stops[max(0, len(l.stops)-stopsKept):]
 	l.known++
 	l.calm = 0
@@ -485,8 +603,6 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 		least := l.leastLocked(now, learnedFor)
 		l.setLocked(max(least.Lived/2, 1), max(least.Bytes/2, 1))
 	}
-	l.keepLocked()
-	return true
 }
 
 // chanceLocked notes that a connection was stopped by chance. Under l.mu.

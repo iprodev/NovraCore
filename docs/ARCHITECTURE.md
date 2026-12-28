@@ -3258,6 +3258,19 @@ kind of way: *Each way for itself*, below), for a day and between runs.
   stopped so while others are made anew in time, within 64 of those, the network goes by
   no certain amount, and making them anew is no help: it is left, and nothing is learned
   there for a day.
+- *Otherwise than before* (core v0.103.0). A network that let connections carry megabytes
+  may begin to stop each after its first packets, while one is connected too. Where three
+  are stopped one after another, each after fewer than 400 packets or none after far more
+  than another, and none of those made meanwhile was let go farther, it was not by chance:
+  what the network let through before says nothing any more, and of the three it is learned.
+  It takes six where the network was found to go by nothing before; and none, where one way
+  after another is stopped as one connects (*In connecting*, below). One that was stopped
+  after few packets itself does not say that another was by chance. Until then nothing was
+  learned for an hour after the last that went farther, and for a day once two were stopped,
+  and the session went on over one whole connection after another. Measured with the real
+  programs, a way through a CDN alone, on a network that begins to stop each connection after
+  27 to 68 packets, or 35 to 51, once one has been connected for 40 s: in 7 of 12 runs nothing
+  was answered any more; now, 20 s after it began, 96 to 100 % within three seconds in all 12.
 - *Off again by itself.* After 64 connections made anew and none stopped the next goes on
   for four times as long, though for an hour after the last was stopped not beyond half of
   the least; after eight where one alone was ever stopped. Beyond 20 minutes nothing is

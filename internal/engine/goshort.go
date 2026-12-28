@@ -641,6 +641,11 @@ func (e *Engine) shortFromNow(ctx context.Context, s *session, network string, c
 	if _, on := lim.Short(); on || !takesShorts(ch) || !silentSince(ctx, was.ch, was.p.heard) || ctx.Err() != nil {
 		return false
 	}
+	// That others of the way went farther an hour ago says nothing any more: each that came up
+	// now was stopped.
+	if lim.Otherwise(was.p.heard.Add(-was.p.lived)) && lim.FewOwn() > 0 {
+		e.steady.noteFew(network, c, time.Now())
+	}
 	e.limitProved(network, c, attempt{err: errChoked, proof: was.p})
 	if !lim.GoShort() {
 		return false
