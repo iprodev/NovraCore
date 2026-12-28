@@ -77,7 +77,7 @@ jobs:
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
-        run: go test -count=1 -v -run 'TestLiveTickets|TestLiveShortConnections' ./server
+        run: go test -count=1 -v -timeout 20m -run 'TestLiveTickets|TestLiveShortConnections' ./server
       - name: a real server's ways
         if: ${{ !cancelled() && inputs.only != 'tickets' }}
         env:
@@ -88,4 +88,4 @@ jobs:
         if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' }}
         env:
           NOVRA_CLOUDFLARED: /tmp/cloudflared
-        run: go test -count=1 -v -run TestLiveWaysThroughCloudflare ./server
+        run: go test -count=1 -v -timeout 20m -run TestLiveWaysThroughCloudflare ./server

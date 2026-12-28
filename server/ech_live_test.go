@@ -505,7 +505,7 @@ func throughQuickTunnel(t *testing.T, program string, port int) string {
 // asked too soon has it that there is no such name, and says so for a minute or more.
 func untilKnown(t *testing.T, host string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute) // it took 2 to 4 on 2026-12-28
 	defer cancel()
 	_, zone, _ := strings.Cut(host, ".")
 	keepers, err := net.DefaultResolver.LookupNS(ctx, zone)
