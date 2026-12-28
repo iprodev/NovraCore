@@ -105,3 +105,14 @@ packets it took. For core v0.101.0 it has the way over TLS straight to the serve
 server's own certificate or, by `-own-chain 2800`, one of an authority's as long as those are.
 `cheap-setup.py` counts, in a capture (`CAPTURE=1`), how many it took to make
 each connection, in how many round trips, and to end it.
+
+What core v0.102.0 was measured by, the way over QUIC and HTTP/3 by BBR: `quic.py` (a download or
+an upload over fifteen lines, with messages beside it), `quic-h3.py` (HTTP/3 straight to the
+server and through the CDN, on lines that lose packets and on networks that stop each
+connection), `quic-user.py` (messages and pages over many ports), and `quic-cpu.py` (the
+processor's time and the memory for each GB). `VARS` names the builds they run by turns.
+
+`-rule-at 40s` has the rule begin only then, after the user is there, and count from then on: a
+network that was well before. `later.py` runs core v0.103.0 and what it is held against so:
+what is learned of a network that stops each connection from the beginning says nothing of one
+that begins to.

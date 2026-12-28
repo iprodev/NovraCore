@@ -60,6 +60,7 @@ type options struct {
 	rule                            rule
 	stands                          string
 	openAt, spareAt, darkFor        time.Duration
+	ruleAt                          time.Duration
 	sleep                           string
 	idle                            bool
 	ran                             *exec.Cmd // the server
@@ -180,6 +181,7 @@ func main() {
 	flag.IntVar(&o.besideDown, "beside-down", 0, "how many plain downloads over TCP, not through the client, there are beside, from as soon as it is connected")
 	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
 	flag.DurationVar(&o.openAt, "open-at", 0, "when the rule ends")
+	flag.DurationVar(&o.ruleAt, "rule-at", 0, "when, after the user is there, the rule begins, counting from then on; from the beginning, if not given")
 	flag.StringVar(&o.sleep, "sleep", "", "`at/for`: when the client's machine sleeps, and how long")
 	flag.BoolVar(&o.idle, "idle", false, "the user does nothing, but for a message a second in the last ten")
 	flag.BoolVar(&o.verbose, "v", false, "")
@@ -336,6 +338,7 @@ func run(o *options) error {
 	l := &line{rule: &o.rule, port53: &o.port53, began: time.Now(), hops: o.hops, serverHops: o.serverHops, filterAt: o.filterAt, says: o.says,
 		up:   pipe{out: sv.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.up), loss: o.loss / 100},
 		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
+	l.open.Store(o.ruleAt > 0)
 	if o.stands != "" {
 		l.standsEvery, l.standsFor = span(o.stands, "/")
 	}
@@ -449,6 +452,14 @@ func run(o *options) error {
 	o.rule.mu.Unlock()
 	if o.openAt > 0 {
 		time.AfterFunc(o.openAt, func() { l.open.Store(true) })
+	}
+	if o.ruleAt > 0 {
+		time.AfterFunc(o.ruleAt, func() {
+			o.rule.mu.Lock()
+			o.rule.flows = map[flowKey]*flowSeen{}
+			o.rule.mu.Unlock()
+			l.open.Store(false)
+		})
 	}
 	u := &user{cl: cl, began: since, took: map[int]time.Duration{}}
 	ctx, cancel := context.WithTimeout(context.Background(), o.lasts)
