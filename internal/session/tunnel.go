@@ -1243,7 +1243,10 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		switch makes := time.Duration(t.makes.Load()); {
 		case lim.Trying():
 		case lim.Timed():
-			soon, idles = max(half-makes, half/4), max(half, timedIdles)
+			// The network counts from the first packet of a connection, and that went as long
+			// before the way joined as making one takes: half of it all is over so much sooner.
+			at := max(half-makes/2, limits.TimeLeast)
+			soon, idles = max(at-makes, at/4), max(half, timedIdles)
 		default:
 			soon, much = ahead(half, most, makes, lived, carried)
 			idles = soon

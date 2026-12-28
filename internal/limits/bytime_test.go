@@ -36,17 +36,17 @@ func TestHalfOfTheShortestLife(t *testing.T) {
 		}
 		stop(3 * time.Second)
 		stop(time.Second)
-		if after() != timeLeast {
+		if after() != TimeLeast {
 			t.Errorf("after one of 1 s: %v", after())
 		}
 		if l.Few() != 0 || l.MayGoShort() || l.GoShort() {
 			t.Error("over HTTP/3 it goes over many short ones")
 		}
-		if l.Stopped(time.Now(), idleMost, lived(10*time.Millisecond)); after() != timeLeast {
+		if l.Stopped(time.Now(), idleMost, lived(10*time.Millisecond)); after() != TimeLeast {
 			t.Error("one that was idle tells something")
 		}
 		if back := New(l.Learned(), nil, nil).ByTime(); true {
-			if d, _ := renews(back); d != timeLeast {
+			if d, _ := renews(back); d != TimeLeast {
 				t.Errorf("in the next run: %v", d)
 			}
 		}
@@ -98,8 +98,8 @@ func TestWhenOneGoesOnForLonger(t *testing.T) {
 		l := New(Learned{}, nil, nil).ByTime()
 		after := func() time.Duration { d, _ := renews(l); return d }
 		anew := func(for_ time.Duration) (n int) {
-			for end := time.Now().Add(for_); time.Now().Before(end) && after() == timeLeast; n++ {
-				time.Sleep(timeLeast)
+			for end := time.Now().Add(for_); time.Now().Before(end) && after() == TimeLeast; n++ {
+				time.Sleep(TimeLeast)
 				l.Anew()
 			}
 			return n
@@ -107,18 +107,18 @@ func TestWhenOneGoesOnForLonger(t *testing.T) {
 		made := time.Now()
 		time.Sleep(1400 * time.Millisecond)
 		l.Stopped(made, 0, lived(1400*time.Millisecond))
-		if anew(timeCalm - 2*time.Second); after() != timeLeast || l.Trying() {
+		if anew(timeCalm - 2*time.Second); after() != TimeLeast || l.Trying() {
 			t.Fatalf("within %v one goes on for %v", timeCalm, after())
 		}
-		if anew(4 * time.Second); after() != grows*timeLeast || !l.Trying() {
+		if anew(4 * time.Second); after() != grows*TimeLeast || !l.Trying() {
 			t.Fatalf("after %v the next goes on for %v", timeCalm, after())
 		}
 		made = time.Now()
 		time.Sleep(1500 * time.Millisecond)
-		if l.Stopped(made, 0, lived(1500*time.Millisecond)); after() != timeLeast || l.Trying() {
+		if l.Stopped(made, 0, lived(1500*time.Millisecond)); after() != TimeLeast || l.Trying() {
 			t.Fatalf("it was stopped, and the next goes on for %v", after())
 		}
-		if anew(2*timeCalm - 2*time.Second); after() != timeLeast {
+		if anew(2*timeCalm - 2*time.Second); after() != TimeLeast {
 			t.Errorf("tried again too soon: %v", after())
 		}
 		anew(4 * time.Second)
@@ -152,14 +152,14 @@ func TestWhereToMakeThemAnewIsOfNoUse(t *testing.T) {
 		for range 4 {
 			one(500*time.Millisecond, true)
 			for range timeLately {
-				one(timeLeast, false)
+				one(TimeLeast, false)
 			}
 		}
 		if l.Useless() {
 			t.Fatal("one now and then, and it is said to be of no use")
 		}
 		one(500*time.Millisecond, true)
-		one(timeLeast, false)
+		one(TimeLeast, false)
 		one(500*time.Millisecond, true)
 		if l.Useless() {
 			t.Fatal("two, and it is said to be of no use")
@@ -176,7 +176,7 @@ func TestWhereToMakeThemAnewIsOfNoUse(t *testing.T) {
 			t.Error("two minutes later it is of no use yet")
 		}
 		one(1200*time.Millisecond, true)
-		if after, _ := renews(l); after != timeLeast {
+		if after, _ := renews(l); after != TimeLeast {
 			t.Errorf("then they are made anew after %v again", after)
 		}
 	})

@@ -20,7 +20,9 @@ import (
 type gate struct {
 	a, b    net.Conn // the two ends' sides
 	silent  atomic.Bool
+	unsaid  atomic.Bool // silent, one end is not told either that the other closed it
 	carried atomic.Int64
+	most    atomic.Int64 // it falls silent once so much was carried; 0: it does not
 }
 
 func newGate() *gate {
@@ -32,13 +34,18 @@ func newGate() *gate {
 		for {
 			n, err := from.Read(buf)
 			if err != nil {
-				to.Close()
+				if !g.unsaid.Load() {
+					to.Close()
+				}
 				return
 			}
 			if g.silent.Load() {
 				continue
 			}
-			g.carried.Add(int64(n))
+			if most := g.most.Load(); g.carried.Add(int64(n)) > most && most > 0 {
+				g.silent.Store(true)
+				continue
+			}
 			if _, err := to.Write(buf[:n]); err != nil {
 				from.Close()
 				return
@@ -848,5 +855,186 @@ func TestDurableKnowsWhetherAWayAnswers(t *testing.T) {
 	join(t, a, b)
 	if !a.answered() {
 		t.Error("another way joined, and none is said to answer")
+	}
+}
+
+// The network stops a connection as the client lets it go for another, so that the server is
+// not told: what the server says goes on where the client's bytes come as soon as those do,
+// and what was under way there too; and of the ways there are it goes on none that was not
+// heard of for a while, however quick that was.
+func TestTheServerGoesWhereTheClientDoes(t *testing.T) {
+	a, b := newDurable(clientDurable, nil), newDurable(serverDurable, nil)
+	defer a.Close()
+	defer b.Close()
+	add := func() (g *gate, atA *way) {
+		g = newGate()
+		ra, rb := a.hasReceived(), b.hasReceived()
+		o := wayOptions{leaves: true}
+		atA, err := a.attachWay(g.a, rb, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.attachWay(g.b, ra, o); err != nil {
+			t.Fatal(err)
+		}
+		return g, atA
+	}
+	// says has the client ask, and is how long the answer takes, which the server begins to
+	// write after it heard.
+	says := func(what string) time.Duration {
+		t.Helper()
+		began := time.Now()
+		p := []byte(what)
+		if _, err := a.Write(p); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(b, make([]byte, len(p))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Write(p); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(p))
+		if _, err := io.ReadFull(a, got); err != nil || string(got) != what {
+			t.Fatalf("%q came, %v", got, err)
+		}
+		return time.Since(began)
+	}
+	first, atFirst := add()
+	both(t, a, b, 64<<10, nil)
+	says("one")
+	// Stopped, and let go at once: what the server says on it meanwhile is lost.
+	first.unsaid.Store(true)
+	first.silent.Store(true)
+	time.Sleep(20 * time.Millisecond)
+	_, atSecond := add()
+	a.leave(atFirst)
+	lost := []byte("said on the one that was let go")
+	if _, err := b.Write(lost); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	began := time.Now()
+	if _, err := a.Write([]byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(a, make([]byte, len(lost))); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 200*time.Millisecond {
+		t.Errorf("what went on the way that was let go came %v after the client was heard on the other", took)
+	}
+	if _, err := io.ReadFull(b, make([]byte, 3)); err != nil {
+		t.Fatal(err)
+	}
+	// One after another is let go so, of which the server is told nothing.
+	for range 4 {
+		gone, atGone := add()
+		says("on a new one")
+		time.Sleep(50 * time.Millisecond)
+		gone.unsaid.Store(true)
+		gone.silent.Store(true)
+		a.leave(atGone)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	says("on the second again")
+	a.leave(atSecond)
+	add()
+	if took := says("and on the last"); took > 200*time.Millisecond {
+		t.Errorf("what was asked on the last way was answered after %v", took)
+	}
+}
+
+// A way that is being tried, by what the client asked it to be filled with, does not take the
+// session from a way over DNS before all of that came: the network may stop it a moment
+// later. What is asked meanwhile is answered over DNS, at both ends, and over the way once it
+// is known to carry; and at once over one that is not tried, as an older client's.
+func TestAWayThatIsTriedLeavesTheSessionToDNS(t *testing.T) {
+	a, b := newDurable(clientDurable, nil), newDurable(serverDurable, nil)
+	defer a.Close()
+	defer b.Close()
+	add := func(ask uint32, last bool, most int64) (g *gate, atA, atB *way) {
+		g = newGate()
+		g.most.Store(most)
+		ra, rb := a.hasReceived(), b.hasReceived()
+		o := wayOptions{leaves: true, pads: !last, fills: !last, last: last}
+		ofB := o
+		ofB.mayAsk = !last
+		o.ask = ask
+		atB, err := b.attachWay(g.b, ra, ofB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if atA, err = a.attachWay(g.a, rb, o); err != nil {
+			t.Fatal(err)
+		}
+		return g, atA, atB
+	}
+	primary := func(d *durable) *way {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.primary
+	}
+	ask := func(what string) (took time.Duration) {
+		t.Helper()
+		began := time.Now()
+		for _, d := range [][2]*durable{{a, b}, {b, a}} {
+			if _, err := d[0].Write([]byte(what)); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, len(what))
+			if _, err := io.ReadFull(d[1], got); err != nil || string(got) != what {
+				t.Fatalf("%q came, %v", got, err)
+			}
+		}
+		return time.Since(began)
+	}
+	_, dnsA, dnsB := add(0, true, 0)
+	ask("over DNS")
+
+	// One the network stops after 20 KB, before the 64 it was to bring.
+	_, stopped, _ := add(64<<10, false, 20<<10)
+	var most time.Duration
+	for range 20 {
+		most = max(most, ask("while a way is tried that is stopped"))
+		time.Sleep(20 * time.Millisecond)
+	}
+	if most > 200*time.Millisecond {
+		t.Errorf("what was asked while a way was tried was answered after %v", most)
+	}
+	if primary(a) != dnsA || primary(b) != dnsB {
+		t.Errorf("a way that was being tried has the session: at the client %v, at the server %v", primary(a) != dnsA, primary(b) != dnsB)
+	}
+	a.leave(stopped)
+
+	// One that carries.
+	goesOver := func(what string, atA, atB *way) {
+		t.Helper()
+		for end := time.Now().Add(time.Second); primary(a) != atA || primary(b) != atB; time.Sleep(5 * time.Millisecond) {
+			if ask(what); time.Now().After(end) {
+				t.Fatalf("%s: the session does not go over it: at the client %v, at the server %v", what, primary(a) == atA, primary(b) == atB)
+			}
+		}
+	}
+	_, atA, atB := add(64<<10, false, 0)
+	goesOver("one that carries", atA, atB)
+
+	// And one that is not tried, the server knowing only that it may be.
+	a.leave(atA)
+	b.leave(atB)
+	ask("over DNS again")
+	_, atA, atB = add(0, false, 0)
+	goesOver("one that is not tried", atA, atB)
+
+	// One whose filling takes long is taken by who tries it.
+	a.leave(atA)
+	b.leave(atB)
+	ask("over DNS once more")
+	_, atA, _ = add(64<<10, false, 10<<10)
+	if primary(a) == atA {
+		t.Error("one that is being tried has the session")
+	}
+	if a.inUse(atA); primary(a) != atA {
+		t.Error("one that is taken for one that carries does not have the session")
 	}
 }

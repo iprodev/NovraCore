@@ -16,9 +16,9 @@ import (
 // time since the last was stopped that one goes on for longer again, to see whether it still
 // is.
 const (
-	// timeLeast is how soon a connection takes the place of another at the soonest: making
+	// TimeLeast is how soon a connection takes the place of another at the soonest: making
 	// one takes some round trips.
-	timeLeast = 700 * time.Millisecond
+	TimeLeast = 700 * time.Millisecond
 	// After timeCalm with none stopped the next goes on for grows times as long; twice as
 	// long after each time that one was, timeCalmMost at the most. Where timeSteps of those
 	// were let go on, the next does for grows times as long again.
@@ -159,7 +159,7 @@ func (l *Limits) timedLocked(after time.Duration) {
 	if after == was {
 		return
 	}
-	if l.after = after; after == 0 || after > timeLeast {
+	if l.after = after; after == 0 || after > TimeLeast {
 		l.soonest = time.Time{}
 	} else {
 		l.soonest = time.Now()
@@ -193,7 +193,7 @@ func (l *Limits) byLivesLocked(now time.Time) {
 	look := func(s Stop) {
 		// One that hardly lived tells of a line that stood still as it was made, or that none
 		// is made anew in time: to be let go sooner than can be would be no help.
-		if s.Lived >= timeLeast/2 && now.Sub(s.At) < heldFor && (least == 0 || s.Lived < least) {
+		if s.Lived >= TimeLeast/2 && now.Sub(s.At) < heldFor && (least == 0 || s.Lived < least) {
 			least = s.Lived
 		}
 	}
@@ -207,5 +207,5 @@ func (l *Limits) byLivesLocked(now time.Time) {
 		l.timedLocked(0)
 		return
 	}
-	l.timedLocked(max(least/2, timeLeast))
+	l.timedLocked(max(least/2, TimeLeast))
 }

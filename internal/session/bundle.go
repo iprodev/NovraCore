@@ -129,6 +129,18 @@ func (t *tunnel) overShort(lim *limits.Limits) (packets int, on bool) {
 
 // InUse implements transport.User.
 func (t *tunnel) InUse() {
+	t.mu.Lock()
+	lanes := slices.Clone(t.lanes)
+	var own []func()
+	for _, ln := range lanes {
+		if cs, w := ln.cs, ln.own; cs != nil && w != nil {
+			own = append(own, func() { cs.d.inUse(w) })
+		}
+	}
+	t.mu.Unlock()
+	for _, inUse := range own {
+		inUse()
+	}
 	if !t.beside.Swap(false) {
 		return
 	}

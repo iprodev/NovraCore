@@ -172,7 +172,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		// let go, so that the user has one session and not two.
 		sec.release()
 		s.d.setSplit(h.split)
-		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, short: sec.short, instead: h.instead, name: cfg.name(), from: sec.way.From})
+		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, mayAsk: sec.fills, short: sec.short, instead: h.instead, name: cfg.name(), from: sec.way.From})
 		if aerr != nil {
 			// This way is turned away; the session goes on over the
 			// ways it has.
