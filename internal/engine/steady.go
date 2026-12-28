@@ -115,9 +115,6 @@ type pairAt struct {
 	triedResting time.Time
 	// carried is what the last of them lost young had brought.
 	carried uint64
-	// byDNS: it rests for having been stopped while a way over DNS
-	// answered (stoppedByDNS); it is not tried to leave DNS meanwhile.
-	byDNS bool
 }
 
 type youngLoss struct {
@@ -373,30 +370,8 @@ func (st *steady) youngLocked(ns *netSteady, key, kind, digest string, now time.
 func (p *pairAt) rest(key, kind string, now time.Time) rested {
 	d := min(restFirst<<min(p.rests, 8), restMax)
 	p.rests++
-	p.until, p.young, p.triedResting, p.byDNS = now.Add(d), nil, time.Time{}, false
+	p.until, p.young, p.triedResting = now.Add(d), nil, time.Time{}
 	return rested{key: key, kind: kind, until: p.until, for_: d}
-}
-
-// stoppedByDNS has c's kind of way rest at its address on network, as one
-// that the network stops a little after it is made: the session's way of
-// it went silent having carried little, no other way answered, and one over
-// DNS did. It rests from the first time: made again, it would connect,
-// carry as little, and leave the session waiting once more.
-func (st *steady) stoppedByDNS(network string, c config.Chain, now time.Time) (rested, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	key := st.keyLocked(c)
-	if key == "" {
-		return rested{}, false
-	}
-	p := st.net(network).pair(key + " " + kindOf(c))
-	var r rested
-	fresh := !now.Before(p.until)
-	if fresh {
-		r = p.rest(key, kindOf(c), now)
-	}
-	p.byDNS = true
-	return r, fresh
 }
 
 // stoppedShort has c's kind of way rest at its address on network from the first
@@ -414,15 +389,6 @@ func (st *steady) stoppedShort(network string, c config.Chain, now time.Time) (r
 		return rested{}, false
 	}
 	return p.rest(key, kindOf(c), now), true
-}
-
-// restsByDNS reports whether c's kind rests at its address on network for
-// having been stopped while a way over DNS answered.
-func (st *steady) restsByDNS(network string, c config.Chain, now time.Time) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	p := st.pairAtLocked(network, c)
-	return p != nil && p.byDNS && now.Before(p.until)
 }
 
 // keyOfPair is the address of a pair.

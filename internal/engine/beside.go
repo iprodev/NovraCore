@@ -43,10 +43,17 @@ type besideDNS struct {
 	// since is when the trouble began, zero while there is none; calm, since when there is
 	// none, one having been made.
 	since, calm time.Time
-	making      bool
+	under       bool      // one is being made
 	not         time.Time // none is made before
 	tried       int       // how many were, for the next one's turn
 	x           *extra
+}
+
+// making reports whether one is being made.
+func (b *besideDNS) making() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.under
 }
 
 // tell has b know how the session does: whether it is in trouble, now. at says what it is on.
@@ -72,9 +79,22 @@ func (b *besideDNS) tell(at lookReply, trouble bool, now time.Time) {
 
 // makeLocked begins to make one, where there is none and it is time. Under b.mu.
 func (b *besideDNS) makeLocked(now time.Time) {
-	if b.x != nil || b.making || b.since.IsZero() || now.Before(b.not) || b.s.ctx.Err() != nil {
+	if b.x != nil || b.under || b.since.IsZero() || now.Before(b.not) || b.s.ctx.Err() != nil {
 		return
 	}
+	i, at, since := b.next(now), b.at, b.since
+	if i < 0 {
+		return
+	}
+	b.tried++
+	b.under = true
+	b.e.log.Info("the ways of the session are in trouble: one over DNS is made beside them", "chain", at.profile.Chains[i].Stages())
+	b.s.work.Go(func() { b.make(at, i, since) })
+}
+
+// next is the chain over DNS whose turn it is, of the server in use; -1, there is none, or the
+// one in use is. Under b.mu.
+func (b *besideDNS) next(now time.Time) int {
 	chains := b.at.profile.Chains
 	var ways []int
 	for _, i := range b.e.orderFresh(chains, "", b.e.netNow(), now) {
@@ -83,13 +103,9 @@ func (b *besideDNS) makeLocked(now time.Time) {
 		}
 	}
 	if len(ways) == 0 || chains[b.at.index].OverDNS() {
-		return
+		return -1
 	}
-	i, at, since := ways[b.tried%len(ways)], b.at, b.since
-	b.tried++
-	b.making = true
-	b.e.log.Info("the ways of the session are in trouble: one over DNS is made beside them", "chain", chains[i].Stages())
-	b.s.work.Go(func() { b.make(at, i, since) })
+	return ways[b.tried%len(ways)]
 }
 
 func (b *besideDNS) make(at lookReply, i int, since time.Time) {
@@ -103,7 +119,7 @@ func (b *besideDNS) make(at lookReply, i int, since time.Time) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.making = false
+	b.under = false
 	switch {
 	case s.ctx.Err() != nil:
 		if x != nil {

@@ -498,20 +498,9 @@ func (e *Engine) helloWaits(network string, c config.Chain) bool {
 func (e *Engine) turns(network string, now *round, of func(i int) config.Chain, tries []int, inTurn func(i int) bool) func(i int) chain.Turn {
 	late := func(i int) bool { return now.late(of(i)) }
 	behind := func(i int) bool { return roadOf(of(i)) != none && !late(i) && now.stoppedBeside(of(i)) }
-	// waits reports whether i has yet to have its turn. A way over DNS takes some
-	// seconds, and longer beside one that comes up and is stopped: the session is
-	// theirs both, and waits on it.
-	waits := func(i int) bool {
-		if of(i).OverDNS() {
-			return !now.didBegin(i, dnsAlone)
-		}
-		return !now.didBegin(i, 0)
-	}
 	return func(i int) chain.Turn {
 		c := of(i)
 		switch {
-		case c.OverDNS() && slices.ContainsFunc(tries, func(o int) bool { return behind(o) && waits(o) }):
-			return chain.Behind // as ever: after those too
 		case roadOf(c) == none || inTurn(i):
 			return chain.InTurn
 		case e.helloWaits(network, c) && !now.suspected(roadOf(c)):
@@ -521,7 +510,7 @@ func (e *Engine) turns(network string, now *round, of func(i int) config.Chain, 
 			// it does may come up beside it and be stopped, and it would wait on
 			// that.
 			return chain.NotYet
-		case late(i) && slices.ContainsFunc(tries, func(o int) bool { return !late(o) && waits(o) }):
+		case late(i) && slices.ContainsFunc(tries, func(o int) bool { return !late(o) && !now.didBegin(o) }):
 			return chain.NotYet
 		case behind(i) || late(i):
 			return chain.Behind

@@ -17,7 +17,8 @@ type Kin struct {
 	mu   sync.Mutex
 	ways []*Limits
 	// before is what a release that had one Limits for all of them learned (up to core
-	// v0.98.0). That short connections were of no use then says nothing of any of them.
+	// v0.98.0). That short connections were of no use then says nothing of any of them; that
+	// the session went over them, that each may.
 	before Learned
 }
 
@@ -28,6 +29,10 @@ func NewKin(before Learned) *Kin { return &Kin{before: before} }
 // for before a way has l; it returns l.
 func (l *Limits) Of(k *Kin, turns *Turns) *Limits {
 	l.kin, l.turns = k, turns
+	if !l.alone && l.at.IsZero() && k.before.Short && !k.before.Stale(time.Now()) {
+		// The session went over short connections in the last run: it does from the start.
+		l.short, l.shortDid = true, true
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.ways = append(k.ways, l)

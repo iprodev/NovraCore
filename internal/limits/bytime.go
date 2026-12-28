@@ -191,8 +191,10 @@ func (l *Limits) lastStopLocked() (last time.Time) {
 func (l *Limits) byLivesLocked(now time.Time) {
 	var least time.Duration
 	look := func(s Stop) {
-		if now.Sub(s.At) < heldFor && (least == 0 || s.Lived < least) {
-			least = max(s.Lived, 1)
+		// One that hardly lived tells of a line that stood still as it was made, or that none
+		// is made anew in time: to be let go sooner than can be would be no help.
+		if s.Lived >= timeLeast/2 && now.Sub(s.At) < heldFor && (least == 0 || s.Lived < least) {
+			least = s.Lived
 		}
 	}
 	for _, s := range l.stops {

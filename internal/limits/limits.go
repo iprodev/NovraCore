@@ -138,7 +138,7 @@ type Learned struct {
 	Sooner bool `json:"sooner,omitempty"`
 	// Alone: what is known of others of the kind says nothing of the way (Kin).
 	Alone bool `json:"alone,omitempty"`
-	// At is when that of the short ones was learned last.
+	// At is when that of the short ones was learned last, or that one carried on (Opened).
 	At time.Time `json:"at,omitzero"`
 }
 
@@ -327,7 +327,7 @@ func (l *Limits) Renew() (after time.Duration, bytes uint64, changed <-chan stru
 	after, bytes, changed = l.after, l.bytes, l.changed
 	alone := l.alone
 	l.mu.Unlock()
-	if !alone {
+	if !alone && after == 0 && bytes == 0 {
 		_, after, bytes = l.kin.most(l, time.Now())
 	}
 	return after, bytes, changed
@@ -706,8 +706,8 @@ func (l *Limits) Opened(packets int) {
 	}
 	l.short, l.fewer, l.lately, l.stops, l.known = false, 0, nil, nil, 0
 	l.after, l.bytes = 0, 0
-	l.rests, l.sooner, l.noShort, l.at = 0, false, time.Time{}, time.Time{}
-	l.alone = true
+	l.rests, l.sooner, l.noShort = 0, false, time.Time{}
+	l.alone, l.at = true, time.Now()
 	l.changedLocked()
 }
 

@@ -293,8 +293,8 @@ func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.
 		a.took, a.phases, a.names, a.texts = m.a.took, m.a.phases, m.a.names, m.a.texts
 	}
 	u.mu.Unlock()
-	if !made && a.proof.health == healthUnknown {
-		return
+	if !made && (a.proof.health == healthUnknown || n.Left && n.Lived < transport.YoungFor) {
+		return // or one of many, each made anew in time: how many there were is told with the way (limitTold)
 	}
 	e.keepTry(s, network, c, a)
 	s.tellSoon(made && n.Held)

@@ -383,7 +383,7 @@ func (e *Engine) keepWays(s *session) {
 			} else {
 				order = e.moveOrder(network, at.profile.Chains, at.index, skip, now)
 			}
-			order = slices.DeleteFunc(order, func(i int) bool { return skip(i) || at.profile.Chains[i].OverDNS() })
+			order = slices.DeleteFunc(order, skip)
 			left := slices.DeleteFunc(slices.Clone(order), func(i int) bool { return tried[i] || moving[i] })
 			switch {
 			case len(left) > 0:
@@ -397,17 +397,16 @@ func (e *Engine) keepWays(s *session) {
 				}
 			}
 		} else if len(moved) > 0 {
-			// None is needed any more.
-			for _, x := range moved {
-				x.ch.Close()
-			}
-			moved = nil
+			// None is needed for that any more: they are as any other kept ready.
+			extras, moved = append(extras, moved...), nil
 		}
 		switch {
 		case len(moving)+len(moved) > 0:
 		case dead:
 			if len(order) == 0 {
-				s.left.cannot(chosen)
+				if !beside.making() {
+					s.left.cannot(chosen)
+				}
 				continue
 			}
 		case leave && len(order) == 0:
@@ -642,7 +641,7 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 	for _, x := range extras {
 		add(x.ch, x.index, x)
 	}
-	order := slices.DeleteFunc(e.trialOrder(network, chains, at.index, pairs, time.Now()), func(i int) bool { return chains[i].OverDNS() })
+	order := e.trialOrder(network, chains, at.index, pairs, time.Now())
 	if len(silent) == 0 || len(order) == 0 {
 		return extras, false
 	}
