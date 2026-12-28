@@ -639,13 +639,10 @@ func (e *Engine) shortFromNow(ctx context.Context, s *session, network string, c
 	defer was.letGo()
 	lim := e.shortable(network, c)
 	if _, on := lim.Short(); on || !takesShorts(ch) || !silentSince(ctx, was.ch, was.p.heard) || ctx.Err() != nil {
-		p, ok := provesOf(was.ch)
-		e.log.Info("ZZ not short", "on", on, "takes", takesShorts(ch), "ok", ok, "gone", p.Gone, "heard later", p.Heard.Sub(was.p.heard).String(), "since", time.Since(was.p.heard).String(), "ctx", ctx.Err())
 		return false
 	}
 	e.limitProved(network, c, attempt{err: errChoked, proof: was.p})
 	if !lim.GoShort() {
-		e.log.Info("ZZ may not", "few", lim.Few(), "own", lim.FewOwn(), "may", lim.MayGoShort())
 		return false
 	}
 	e.keepTry(s, network, c, attempt{err: errChoked, proof: was.p, shown: shownOf(was.ch)})
