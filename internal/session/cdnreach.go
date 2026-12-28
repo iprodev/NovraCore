@@ -72,8 +72,9 @@ func cdnAddress(a string, port uint16) (transport.Address, error) {
 }
 
 // cdnGood is, by the name a CDN serves a server under (and /udp for
-// HTTP/3) and the network, the address of it that last answered: tried first
-// next time.
+// HTTP/3) and the network, the address of it over which the server itself last
+// answered: tried first next time. A CDN makes TLS for a name at many an address
+// that does not pass on what comes for it.
 var cdnGood sync.Map
 
 // goodAt is an address in cdnGood. afterSix: one over IPv6 was tried before it,
@@ -83,13 +84,55 @@ type goodAt struct {
 	afterSix bool
 }
 
+// cdnNot is, by the same and the address, when one last answered that it does not
+// pass on what comes for the name: it goes behind the others for cdnNotFor.
+var cdnNot sync.Map
+
+type notAt struct {
+	key string
+	at  transport.Address
+}
+
+const cdnNotFor = 6 * time.Hour
+
 // cdnStagger is how long an address is given alone before the next is
 // tried beside it; cdnSpread, within how long all are under way, however
-// many there are.
+// many there are. cdnAlone is how long the one that answered last has alone
+// where a short connection is made (asShort): there are many, one after another, and
+// what is begun beside each is let go as soon as that one answers.
 var (
 	cdnStagger = 1200 * time.Millisecond
 	cdnSpread  = 6 * time.Second
+	cdnAlone   = time.Second
 )
+
+// cdnAt is where a connection to a CDN was made, as cdnGood has it.
+type cdnAt struct {
+	key string // "": there is no other
+	goodAt
+}
+
+// answered notes that the server itself answered there.
+func (c cdnAt) answered() {
+	if c.key != "" {
+		cdnGood.Store(c.key, c.goodAt)
+		cdnNot.Delete(notAt{c.key, c.at})
+	}
+}
+
+// failed notes that the server did not: it is not tried first any more; and refuses, that
+// the CDN said that it does not pass on what comes for the name there.
+func (c cdnAt) failed(refuses bool) {
+	if c.key == "" {
+		return
+	}
+	if v, ok := cdnGood.Load(c.key); ok && v.(goodAt).at == c.at {
+		cdnGood.CompareAndDelete(c.key, v)
+	}
+	if refuses {
+		cdnNot.Store(notAt{c.key, c.at}, time.Now())
+	}
+}
 
 // key is what the address that answers on network is kept under in cdnGood.
 func (p cdnPlaces) key(network string) string {
@@ -111,13 +154,34 @@ func isSix(a transport.Address) bool {
 
 // addresses are where the CDN is tried, in turn: the one that answered last on
 // the network, the user's own, the server's over IPv6, those the server gives
-// for the network, the link's, and the server's name. One over IPv4 that
+// for the network, the link's, and the server's name; and behind them those that
+// said lately that they are not for it (cdnNot). One over IPv4 that
 // answered last does not go ahead of IPv6 that was not tried since. key is what
 // the one that answers is kept under.
 func (p cdnPlaces) addresses(ctx context.Context) (list []transport.Address, key string) {
 	if p.only {
 		return []transport.Address{p.server}, p.key("")
 	}
+	list, key = p.inTurn(ctx)
+	now := time.Now()
+	not := func(at transport.Address) bool {
+		since, ok := cdnNot.Load(notAt{key, at})
+		return ok && now.Sub(since.(time.Time)) < cdnNotFor
+	}
+	slices.SortStableFunc(list, func(a, b transport.Address) int {
+		switch na, nb := not(a), not(b); {
+		case na == nb:
+			return 0
+		case nb:
+			return -1
+		}
+		return 1
+	})
+	return list, key
+}
+
+// inTurn is addresses but for what cdnNot has.
+func (p cdnPlaces) inTurn(ctx context.Context) (list []transport.Address, key string) {
 	seen := map[string]bool{}
 	add := func(more ...transport.Address) {
 		for _, a := range more {
@@ -234,10 +298,11 @@ func (p cdnPlaces) far(steps map[string]int, err error) string {
 // addresses: each is given a while alone (cdnStagger, less when there are
 // many, so that all are under way within cdnSpread) before the next is
 // tried beside it, the first that is made taken, and its address
-// remembered. What the others make after all is given to letGo. The
-// context try is given ends once one is taken: what it makes must outlive
-// it.
-func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try func(context.Context, transport.Address) (T, error), letGo func(T)) (T, error) {
+// returned, for what comes of it to be noted (cdnAt). For a short connection the one
+// that answered last has longer alone (cdnAlone). What the others make after all is
+// given to letGo. The context try is given ends once one is taken: what it makes must
+// outlive it.
+func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try func(context.Context, transport.Address) (T, error), letGo func(T)) (T, cdnAt, error) {
 	var none T
 	list, key := p.addresses(ctx)
 	// Each try is said in the log with how far it got.
@@ -252,11 +317,16 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 		return made, err
 	}
 	if len(list) == 1 {
-		return said(ctx, list[0])
+		made, err := said(ctx, list[0])
+		return made, cdnAt{}, err
 	}
 	stagger := min(cdnStagger, cdnSpread/time.Duration(len(list)))
 	if p.together {
 		stagger = 0
+	}
+	alone := stagger
+	if v, ok := cdnGood.Load(key); ok && v.(goodAt).at == list[0] && shortOf(ctx) != nil {
+		alone = max(stagger, cdnAlone)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -290,22 +360,26 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 					made, err := said(ctx, at)
 					results <- result{made, at, err}
 				}()
-				next.Reset(stagger)
+				if next.Reset(stagger); started == 1 {
+					next.Reset(alone)
+				}
 			}
 		case r := <-results:
 			if r.err == nil {
 				cancel(errAnotherAnswered)
 				drain(started - failed - 1)
-				cdnGood.Store(key, goodAt{at: r.at, afterSix: !isSix(r.at) && slices.ContainsFunc(list[:started], isSix)})
-				return r.made, nil
+				return r.made, cdnAt{key, goodAt{at: r.at, afterSix: !isSix(r.at) && slices.ContainsFunc(list[:started], isSix)}}, nil
 			}
 			failed++
 			errs = append(errs, r.err)
+			if ctx.Err() == nil {
+				cdnAt{key, goodAt{at: r.at}}.failed(false)
+			}
 			if failed == len(list) {
 				if ctx.Err() != nil {
-					return none, ctx.Err()
+					return none, cdnAt{}, ctx.Err()
 				}
-				return none, errors.Join(errs...)
+				return none, cdnAt{}, errors.Join(errs...)
 			}
 			if failed == started && started < len(list) {
 				// None is on its way: the next at once.
@@ -313,7 +387,7 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 			}
 		case <-ctx.Done():
 			drain(started - failed)
-			return none, ctx.Err()
+			return none, cdnAt{}, ctx.Err()
 		}
 	}
 }

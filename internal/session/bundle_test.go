@@ -6,7 +6,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"slices"
 	"testing"
 	"time"
 
@@ -184,16 +183,19 @@ func TestTheShareOfAShortConnection(t *testing.T) {
 			t.Fatalf("stopped after %d packets, not %d", few, tc.packets)
 		}
 		tn := &tunnel{part: tc.part, limits: func() *limits.Limits { return l }}
-		// What it took is taken for one or a few packets more than it takes at the least.
+		// What one took is taken for one or a few packets more than it takes at the least.
 		setup := tc.setup
-		for setupLeast(setup) < tc.setup {
+		for setup-min(setup/setupPart, setupMore) < tc.setup {
 			setup++
 		}
-		tn.packets.Store(int64(setup))
+		tn.nextTakes.Store(int64(setup))
 		if got := tn.ShortShare(tc.packets); got != tc.share {
 			t.Errorf("%+v: a share of %d", tc, got)
 		}
-		b := &bundle{t: tn, lim: l, setups: slices.Repeat([]int{tc.setup}, setupsKept)}
+		for range setupsMany {
+			l.Made(tc.setup, false)
+		}
+		b := &bundle{t: tn, lim: l}
 		if got := b.worthLocked(tc.packets); got != (tc.share > 0) {
 			t.Errorf("%+v: worth it: %v", tc, got)
 		}

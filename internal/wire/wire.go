@@ -71,6 +71,8 @@ type Meter struct {
 	// noted from then on is.
 	open []io.Closer
 	cut  bool
+	// begun is how many connections over TCP were begun (Begins).
+	begun atomic.Int64
 	// parts are the Meters of what is counted here too (Adopt), and past what those
 	// counted that are no more, with pastTaken of Taken.
 	parts     map[*Meter]struct{}
@@ -116,6 +118,26 @@ func (m *Meter) socket(c io.Closer) {
 	if cut {
 		c.Close()
 	}
+}
+
+// Abort is Cut, each connection over TCP ended with one packet: what is on its way on it is
+// not waited for, and nothing more is said.
+func (m *Meter) Abort() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	open, parts := slices.Clone(m.open), slices.Collect(maps.Keys(m.parts))
+	m.mu.Unlock()
+	for _, c := range open {
+		if tcp, ok := c.(interface{ SetLinger(sec int) error }); ok {
+			tcp.SetLinger(0)
+		}
+	}
+	for _, p := range parts {
+		p.Abort()
+	}
+	m.Cut()
 }
 
 // Cut closes every socket noted in m, and each noted from then on: what waits
@@ -182,6 +204,22 @@ func With(ctx context.Context, m *Meter) context.Context { return context.WithVa
 func Of(ctx context.Context) *Meter {
 	m, _ := ctx.Value(key{}).(*Meter)
 	return m
+}
+
+// Begins notes in the Meter ctx carries that a connection over TCP is begun, whatever
+// becomes of it.
+func Begins(ctx context.Context) {
+	if m := Of(ctx); m != nil {
+		m.begun.Add(1)
+	}
+}
+
+// Begun is how many connections over TCP were begun for m.
+func (m *Meter) Begun() int {
+	if m == nil {
+		return 0
+	}
+	return int(m.begun.Load())
 }
 
 // TCP notes a TCP connection in the Meter ctx carries.

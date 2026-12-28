@@ -143,6 +143,9 @@ type ShortWay struct {
 	// Packets is after how many packets the network stops one, as far as is known; Setup,
 	// how many making one takes; and Share, how many bytes each is to carry.
 	Packets, Setup, Share int
+	// Tickets is how many went on with an earlier one's TLS session; and Begun, how many
+	// connections over TCP were begun for them, those among them that came to nothing.
+	Tickets, Begun int
 }
 
 // User is implemented by stages that are told when their chain becomes the one in use

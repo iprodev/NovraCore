@@ -150,6 +150,11 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		// not see: refusedBy checks it instead, below.
 		cfg.EncryptedClientHelloRejectionVerify = func(utls.ConnectionState) error { return nil }
 	}
+	var waits *together
+	if o.Together > 0 {
+		waits = newTogether(raw, o.Together)
+		raw = waits
+	}
 	conn := utls.UClient(raw, cfg, utls.HelloCustom)
 	if err := conn.ApplyPreset(&spec); err != nil {
 		raw.Close()
@@ -161,6 +166,9 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		}
 		raw.Close()
 		return nil, "", err
+	}
+	if waits != nil {
+		waits.done()
 	}
 	phase.Mark(ctx, phase.Handshake)
 	state := conn.ConnectionState()

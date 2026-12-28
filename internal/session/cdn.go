@@ -19,6 +19,7 @@ import (
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -172,13 +173,15 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		location: location,
 		keys:     ks,
 	}
+	s.tunnel.asks = true
+	s.resumes(tlsOpts, []byte(opts.CA))
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 
 // reach makes TLS to the CDN for the server's name, at one of its addresses
 // (reachCDN).
-func (s *CDN) reach(ctx context.Context) (net.Conn, error) {
+func (s *CDN) reach(ctx context.Context) (net.Conn, cdnAt, error) {
 	return reachCDN(ctx, s.places, s.logger, s.shake, func(c net.Conn) { c.Close() })
 }
 
@@ -255,10 +258,25 @@ func (s *CDN) dial(ctx context.Context) (*leg, error) {
 	return s.eachName(ctx, s.dialOnce)
 }
 
+// refusedMost is how many of a CDN's addresses are tried, one after another, that do not
+// pass on what comes for the server's name.
+const refusedMost = 3
+
 // dialOnce makes a connection, and opens the session's own on it. shown is the
 // name a decoy showed on it, where one did, whatever became of it.
 func (s *CDN) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
-	conn, err := s.reach(ctx)
+	for tries := 1; ; tries++ {
+		l, shown, err = s.dialAt(ctx)
+		if !refusesName(err) || tries >= refusedMost || ctx.Err() != nil {
+			return l, shown, err
+		}
+	}
+}
+
+// dialAt is dialOnce at the address that is next: what came of that is noted for those
+// after.
+func (s *CDN) dialAt(ctx context.Context) (l *leg, shown string, err error) {
+	conn, at, err := s.reach(ctx)
 	if err != nil {
 		return nil, "", err
 	}
@@ -268,31 +286,49 @@ func (s *CDN) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
 	}
 	conn.SetDeadline(until)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	ws, err := s.open(conn)
+	begun, asked := s.keys.begin(shortOf(ctx)), time.Now()
+	ws, answer, err := s.open(conn, begun)
 	if err != nil {
 		stop()
 		conn.Close()
 		if ctx.Err() != nil {
 			return nil, shown, ctx.Err()
 		}
+		if status := (*statusError)(nil); !errors.As(err, &status) || refusesName(err) {
+			at.failed(refusesName(err))
+		}
 		return nil, shown, err
 	}
-	secure, agreed, err := s.keys.secure(ws)
+	var secure *noise.Conn
+	var agreed noise.Features
+	if answer != nil {
+		secure, agreed, err = begun.Finish(&behind{ws, answer}, asked)
+	} else {
+		secure, agreed, err = s.keys.secure(ws)
+	}
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {
 		conn.Close()
-		return nil, shown, handshakeError(ctx, err)
+		if begun != nil && ctx.Err() == nil {
+			shortOf(ctx).unheard.Store(true)
+		}
+		if err = handshakeError(ctx, err); ctx.Err() == nil && stopped(err) {
+			at.failed(false)
+		}
+		return nil, shown, err
 	}
-	l = &leg{conn: secure, raw: conn, shown: shown, close: func() {
+	at.answered()
+	l = &leg{conn: secure, raw: conn, shown: shown, said: answer != nil, ticket: resumed(conn), dear: s.dear(conn), close: func() {
 		ws.Close()
 		conn.Close()
 	}}
 	return l.agreedOn(agreed), shown, nil
 }
 
-// open opens the WebSocket on conn.
-func (s *CDN) open(conn net.Conn) (*websocket.Conn, error) {
+// open opens the WebSocket on conn, with begun, if there is one, in the request; answer is
+// the server's to that, nil where it did not take it.
+func (s *CDN) open(conn net.Conn, begun *noise.Begun) (ws *websocket.Conn, answer []byte, err error) {
 	origin := &url.URL{Scheme: "https", Host: s.host}
 	cfg := &websocket.Config{
 		Location: s.location,
@@ -300,10 +336,22 @@ func (s *CDN) open(conn net.Conn) (*websocket.Conn, error) {
 		Version:  websocket.ProtocolVersionHybi13,
 		Header:   http.Header{"User-Agent": {cdnUserAgent}, "Cache-Control": {"no-cache"}, "Pragma": {"no-cache"}},
 	}
-	ws, err := websocket.NewClient(cfg, conn)
+	if begun != nil {
+		cfg.Header.Set("Cookie", earlyCookie+"="+earlyText.EncodeToString(begun.First))
+	}
+	on := &headed{Conn: conn}
+	ws, err = websocket.NewClient(cfg, on)
+	status, answer := on.response()
 	if err != nil {
-		return nil, fmt.Errorf("session cdn: the WebSocket was not opened (is the path right, and the CDN's WebSockets on?): %w", err)
+		err = fmt.Errorf("session cdn: the WebSocket was not opened (is the path right, and the CDN's WebSockets on?): %w", err)
+		if status != 0 {
+			err = &statusError{status, fmt.Errorf("%w (%d)", err, status)}
+		}
+		return nil, nil, err
 	}
 	ws.PayloadType = websocket.BinaryFrame
-	return ws, nil
+	if begun == nil {
+		answer = nil
+	}
+	return ws, answer, nil
 }

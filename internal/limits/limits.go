@@ -71,6 +71,11 @@ const (
 	shortKept    = 24
 	shortFarther = 3
 	shortMore    = 1.5
+	// What making a connection takes is known of the last setupsKept, but for those that were
+	// dear: made with nothing of an earlier one's to go on with, as the next one is. Where
+	// dearMost in a row were, so is the next.
+	setupsKept = 8
+	dearMost   = 3
 	// stopsKept is how many of the connections stopped are kept, stopsLeft, how many of them
 	// for the next run, beside those that carried the most and the least; and packetTakes how
 	// many bytes a packet stands for where packets are not counted, both ways
@@ -138,6 +143,8 @@ type Learned struct {
 	Sooner bool `json:"sooner,omitempty"`
 	// Alone: what is known of others of the kind says nothing of the way (Kin).
 	Alone bool `json:"alone,omitempty"`
+	// Setup is how many packets making a connection of the way takes (Setup).
+	Setup int `json:"setup,omitempty"`
 	// At is when that of the short ones was learned last, or that one carried on (Opened).
 	At time.Time `json:"at,omitzero"`
 }
@@ -197,6 +204,12 @@ type Limits struct {
 	sooner  bool
 	at      time.Time
 	lately  []shortOne
+	// setups are how many packets making each of the last connections took that were not dear,
+	// and dears, how many were since, one after another (Made); setup is what the last run
+	// had of it.
+	setups []int
+	dears  int
+	setup  int
 	// shortDid is that short connections were seen to carry (ShortDid), in this run or, the
 	// session having gone over them, in the last.
 	shortDid bool
@@ -246,6 +259,7 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 		l.after, l.bytes, l.loose = min(max(kept.After, 0), offAfter), kept.Bytes, kept.Loose
 		l.short, l.fewer, l.noShort = kept.Short, max(kept.Fewer, 0), kept.NoShort
 		l.rests, l.judged, l.sooner, l.at = max(kept.Rests, 0), kept.Judged, kept.Sooner, kept.At
+		l.setup = max(kept.Setup, 0)
 		l.shortDid, l.alone = l.short, kept.Alone || len(l.stops) > 0
 		if !slices.ContainsFunc(l.stops, func(s Stop) bool { return time.Since(s.At) < learnedFor }) {
 			l.stops, l.known, l.after, l.bytes, l.alone = nil, 0, 0, 0, kept.Alone
@@ -258,8 +272,55 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	mid, _ := l.setupLocked()
 	return Learned{Stops: l.stopsLeftLocked(), After: l.after, Bytes: l.bytes, Known: l.known, Loose: l.loose,
-		Short: l.short, Fewer: l.fewer, NoShort: l.noShort, Rests: l.rests, Judged: l.judged, Sooner: l.sooner, Alone: l.alone, At: l.at}
+		Short: l.short, Fewer: l.fewer, NoShort: l.noShort, Rests: l.rests, Judged: l.judged, Sooner: l.sooner, Alone: l.alone, Setup: mid, At: l.at}
+}
+
+// Made notes that making a connection of the way took so many packets; dear, that the next
+// takes fewer, going on with what this one was given.
+func (l *Limits) Made(packets int, dear bool) {
+	if l == nil || packets <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if dear {
+		if l.dears++; l.dears < dearMost {
+			return
+		}
+		if l.dears == dearMost {
+			l.setups = nil // what the others took says nothing of these
+		}
+	} else {
+		if l.dears >= dearMost {
+			l.setups = nil
+		}
+		l.dears = 0
+	}
+	l.setups = append(l.setups, packets)
+	l.setups = l.setups[max(0, len(l.setups)-setupsKept):]
+}
+
+// Setup is how many packets making the next connection of the way takes: as the one in the
+// middle of the last did, and the least of these; 0, that is not known. known is by how many
+// of them it goes.
+func (l *Limits) Setup() (mid, least, known int) {
+	if l == nil {
+		return 0, 0, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mid, least = l.setupLocked()
+	return mid, least, len(l.setups)
+}
+
+func (l *Limits) setupLocked() (mid, least int) {
+	if len(l.setups) == 0 {
+		return l.setup, l.setup
+	}
+	in := slices.Sorted(slices.Values(l.setups))
+	return in[len(in)/2], in[0]
 }
 
 // stopsLeftLocked are those of the stops that are kept for the next run: the last, and of

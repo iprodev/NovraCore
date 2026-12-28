@@ -90,6 +90,9 @@ type Options struct {
 	// keeps what the server gives for the next: a browser's handshake alone, whose name
 	// is not encrypted.
 	Tickets *TicketsAt
+	// Together, if set, is how long the handshake's last message waits at the most for what
+	// is said next, to go with it.
+	Together time.Duration
 }
 
 // dial opens a stream to a resolver.

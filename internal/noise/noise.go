@@ -18,7 +18,8 @@
 // offer, and a client that offered none is answered as before. After the
 // flags the client may name the device it runs on (DeviceSize bytes), so
 // that a server can count a user's devices; a server that does not count
-// them reads past it.
+// them reads past it. And after that there may be more, for a server that
+// said that it reads it (Early).
 //
 // Every Noise message travels with a two-byte big-endian length prefix.
 package noise
@@ -94,6 +95,10 @@ const (
 	// Short: with Ways, a connection may be one of many short ones that a session's
 	// way is made of, each with a share of what it carries (see package short).
 	Short Features = 1 << 6
+	// Early: with Short, the first message of a short connection may come with what opens
+	// what it is made in, a WebSocket's request, and with it what the connection is
+	// (see the session package). (The last of the flags there is room for.)
+	Early Features = 1 << 7
 )
 
 // Refusal is what a server answers a user it knows but does not let in, in
@@ -233,6 +238,13 @@ func (c *Conn) Cork(d time.Duration) {
 	})
 }
 
+// Uncork ends the cork there is: what is held goes now, and what comes after as it does.
+func (c *Conn) Uncork() {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.uncorkLocked()
+}
+
 // uncorkLocked ends the cork, sending what it held. Under c.wmu.
 func (c *Conn) uncorkLocked() {
 	if !c.corked {
@@ -299,15 +311,40 @@ func ClientOffering(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, off
 // ClientFrom is ClientOffering from the device named device (DeviceSize
 // bytes; nil names none).
 func ClientFrom(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer Features, device []byte) (*Conn, Features, error) {
-	if device != nil && len(device) != DeviceSize {
-		return nil, 0, fmt.Errorf("noise: a device is named in %d bytes", DeviceSize)
+	b, err := Begin(serverPublic, userPrivate, offer, device, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if _, err := rw.Write(b.First); err != nil {
+		return nil, 0, err
+	}
+	return b.Finish(rw, time.Now())
+}
+
+// Begun is a client's handshake of which the first message is there, First, as it goes on
+// the stream, to be sent by its caller: with something of its own, it may be.
+type Begun struct {
+	First []byte
+	hs    *noise.HandshakeState
+	offer Features
+}
+
+// Begin begins ClientFrom's handshake. more, if given, goes with the first message, behind
+// the device's name, for the server to read (AcceptMore): sealed for it, but with nothing
+// that says that it is not one sent before.
+func Begin(serverPublic, userPrivate []byte, offer Features, device, more []byte) (*Begun, error) {
+	if device != nil && len(device) != DeviceSize || device == nil && more != nil {
+		return nil, fmt.Errorf("noise: a device is named in %d bytes", DeviceSize)
+	}
+	if 1+DeviceSize+len(more) > maxFirstPayload {
+		return nil, errors.New("noise: too much for the first message")
 	}
 	if len(serverPublic) != KeySize {
-		return nil, 0, ErrBadKey
+		return nil, ErrBadKey
 	}
 	userPublic, err := PublicKey(userPrivate)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   cipherSuite,
@@ -318,26 +355,30 @@ func ClientFrom(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer F
 		PeerStatic:    serverPublic,
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	var first []byte
 	if offer != 0 || device != nil {
-		first = append([]byte{byte(offer)}, device...)
+		first = append(append([]byte{byte(offer)}, device...), more...)
 	}
 	msg, _, _, err := hs.WriteMessage(nil, first)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	if err := writeFrame(rw, msg); err != nil {
-		return nil, 0, err
-	}
-	asked := time.Now()
-	msg, err = readFrame(rw)
+	b := &Begun{hs: hs, offer: offer}
+	b.First, err = framed(msg)
+	return b, err
+}
+
+// Finish ends the handshake with the server's answer, read from rw, which the channel goes
+// over from then on; asked is when the first message went.
+func (b *Begun) Finish(rw io.ReadWriteCloser, asked time.Time) (*Conn, Features, error) {
+	msg, err := readFrame(rw)
 	if err != nil {
 		return nil, 0, err
 	}
 	took := time.Since(asked)
-	payload, toServer, toClient, err := hs.ReadMessage(nil, msg)
+	payload, toServer, toClient, err := b.hs.ReadMessage(nil, msg)
 	if err != nil {
 		return nil, 0, fmt.Errorf("noise: handshake: %w", err)
 	}
@@ -349,7 +390,7 @@ func ClientFrom(rw io.ReadWriteCloser, serverPublic, userPrivate []byte, offer F
 	}
 	var agreed Features
 	if len(payload) > 1 {
-		agreed = Features(payload[1]) & offer
+		agreed = Features(payload[1]) & b.offer
 	}
 	return &Conn{rw: rw, send: toServer, recv: toClient, took: took}, agreed, nil
 }
@@ -374,13 +415,20 @@ func Accept(rw io.ReadWriteCloser, private []byte, admit Admit) (*Conn, []byte, 
 // AcceptOffering is Accept for a server that takes the features in offer,
 // and returns those agreed with the client: the ones both offered.
 func AcceptOffering(rw io.ReadWriteCloser, private []byte, admit Admit, offer Features) (*Conn, []byte, Features, error) {
+	conn, user, agreed, _, err := AcceptMore(rw, private, admit, offer)
+	return conn, user, agreed, err
+}
+
+// AcceptMore is AcceptOffering, and returns what came with the client's first message behind
+// its device's name too (Begin): it may have been sent before, by whoever saw it go.
+func AcceptMore(rw io.ReadWriteCloser, private []byte, admit Admit, offer Features) (conn *Conn, user []byte, agreed Features, more []byte, err error) {
 	public, err := PublicKey(private)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	var hdr [2]byte
 	if _, err := io.ReadFull(rw, hdr[:]); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	n := int(binary.BigEndian.Uint16(hdr[:]))
 	pattern, prologue := noise.HandshakeIK, PrologueUsers
@@ -389,14 +437,14 @@ func AcceptOffering(rw io.ReadWriteCloser, private []byte, admit Admit, offer Fe
 		pattern, prologue = noise.HandshakeNK, PrologueNovra
 	case n >= firstIK && n <= firstIK+maxFirstPayload:
 	default:
-		return nil, nil, 0, ErrNotHandshake
+		return nil, nil, 0, nil, ErrNotHandshake
 	}
 	msg := make([]byte, n)
 	if _, err := io.ReadFull(rw, msg); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   cipherSuite,
@@ -406,27 +454,26 @@ func AcceptOffering(rw io.ReadWriteCloser, private []byte, admit Admit, offer Fe
 		StaticKeypair: noise.DHKey{Private: private, Public: public},
 	})
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	first, _, _, err := hs.ReadMessage(nil, msg)
 	if err != nil {
-		return nil, nil, 0, ErrNotHandshake
+		return nil, nil, 0, nil, ErrNotHandshake
 	}
-	var user, device []byte
+	var device []byte
 	if pattern.Name == noise.HandshakeIK.Name {
 		user = hs.PeerStatic()
 		if len(first) >= 1+DeviceSize {
-			device = first[1 : 1+DeviceSize]
+			device, more = first[1:1+DeviceSize], first[1+DeviceSize:]
 		}
 	}
 	reason, known := admit(user, device)
 	if !known || (user == nil && reason != Admitted) {
 		// A client without a key learns nothing either way: the old
 		// handshake has no room for a reason.
-		return nil, user, 0, ErrNotHandshake
+		return nil, user, 0, nil, ErrNotHandshake
 	}
 	var payload []byte
-	var agreed Features
 	if user != nil {
 		payload = []byte{byte(reason)}
 		if len(first) > 0 {
@@ -438,15 +485,15 @@ func AcceptOffering(rw io.ReadWriteCloser, private []byte, admit Admit, offer Fe
 	}
 	msg, toServer, toClient, err := hs.WriteMessage(nil, payload)
 	if err != nil {
-		return nil, user, 0, err
+		return nil, user, 0, nil, err
 	}
 	if err := writeFrame(rw, msg); err != nil {
-		return nil, user, 0, err
+		return nil, user, 0, nil, err
 	}
 	if reason != Admitted {
-		return nil, user, 0, &RefusedError{Reason: reason}
+		return nil, user, 0, nil, &RefusedError{Reason: reason}
 	}
-	return &Conn{rw: rw, send: toClient, recv: toServer}, user, agreed, nil
+	return &Conn{rw: rw, send: toClient, recv: toServer}, user, agreed, more, nil
 }
 
 // Read returns decrypted bytes.
@@ -544,12 +591,20 @@ func readFrame(r io.Reader) ([]byte, error) {
 }
 
 func writeFrame(w io.Writer, msg []byte) error {
+	frame, err := framed(msg)
+	if err == nil {
+		_, err = w.Write(frame)
+	}
+	return err
+}
+
+// framed is msg as it goes on the stream, with its length ahead.
+func framed(msg []byte) ([]byte, error) {
 	if len(msg) > 0xffff {
-		return errors.New("noise: message too long")
+		return nil, errors.New("noise: message too long")
 	}
 	frame := make([]byte, 2+len(msg))
 	binary.BigEndian.PutUint16(frame, uint16(len(msg)))
 	copy(frame[2:], msg)
-	_, err := w.Write(frame)
-	return err
+	return frame, nil
 }

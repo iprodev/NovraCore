@@ -38,17 +38,8 @@ func (c *cdnInbound) serve(ctx context.Context, ln net.Listener) error {
 	if c.tls != nil {
 		ln = tls.NewListener(ln, c.tls)
 	}
-	ws := websocket.Server{
-		// A CDN's request is not a browser's: what it says of its origin
-		// does not matter.
-		Handshake: func(*websocket.Config, *http.Request) error { return nil },
-		Handler: func(conn *websocket.Conn) {
-			conn.PayloadType = websocket.BinaryFrame
-			c.conn(ctx, conn)
-		},
-	}
 	mux := http.NewServeMux()
-	mux.Handle(c.path, ws)
+	mux.HandleFunc(c.path, func(w http.ResponseWriter, r *http.Request) { c.open(ctx, w, r) })
 	mux.Handle("/", c.other())
 	srv := &http.Server{
 		Handler:           mux,
@@ -67,6 +58,33 @@ func (c *cdnInbound) serve(ctx context.Context, ln net.Listener) error {
 		return err
 	}
 	return nil
+}
+
+// open opens a WebSocket, and serves what comes over it. A short connection may say what it
+// is with the request, and has its answer with the response (session.TakeEarly).
+func (c *cdnInbound) open(ctx context.Context, w http.ResponseWriter, r *http.Request) {
+	var early *session.Early
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		early = session.TakeEarly(r, c.session, clientAddr(r))
+	}
+	websocket.Server{
+		// A CDN's request is not a browser's: what it says of its origin
+		// does not matter.
+		Handshake: func(cfg *websocket.Config, _ *http.Request) error {
+			if early != nil {
+				cfg.Header = http.Header{"Set-Cookie": {early.Answer.String()}}
+			}
+			return nil
+		},
+		Handler: func(conn *websocket.Conn) {
+			conn.PayloadType = websocket.BinaryFrame
+			if early != nil {
+				early.Run(ctx, conn, c.session)
+				return
+			}
+			c.conn(ctx, conn)
+		},
+	}.ServeHTTP(w, r)
 }
 
 // other answers what is not the WebSocket: the decoy, or the page.

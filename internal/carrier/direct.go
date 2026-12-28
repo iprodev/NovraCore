@@ -47,7 +47,11 @@ func (Direct) Capabilities() transport.Capability {
 
 // DialStream connects to dst over TCP.
 func (d Direct) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	return d.names.Dial(ctx, sockmark.Dialer(), "tcp", dst.String())
+	conn, err := d.names.Dial(ctx, sockmark.Dialer(), "tcp", dst.String())
+	if err == nil {
+		sockmark.Spare(ctx, conn)
+	}
+	return conn, err
 }
 
 // DialPacket opens a UDP socket connected to dst.
