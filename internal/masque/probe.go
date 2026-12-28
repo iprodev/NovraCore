@@ -17,7 +17,6 @@ import (
 	"time"
 
 	quic "github.com/iprodev/novracore/internal/quicgo"
-
 	"github.com/iprodev/novracore/internal/sockmark"
 )
 

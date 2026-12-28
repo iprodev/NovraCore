@@ -27,6 +27,13 @@ const (
 	Version2 = protocol.Version2
 )
 
+// CongestionController is a congestion control from outside of this package, and PacketMark what
+// it keeps with a packet. (Novra's.)
+type (
+	CongestionController = congestion.Controller
+	PacketMark           = congestion.PacketMark
+)
+
 // CongestionControlAlgorithm is a congestion control algorithm.
 type CongestionControlAlgorithm = congestion.Algorithm
 
@@ -209,6 +216,9 @@ type Config struct {
 	// CongestionControl is the congestion control algorithm used for sending.
 	// The default is NewReno.
 	CongestionControl CongestionControlAlgorithm
+	// NewCongestionController, if set, makes the congestion control of each path in place of
+	// CongestionControl. (Novra's.)
+	NewCongestionController func() CongestionController
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 }

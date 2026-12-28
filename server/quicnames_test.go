@@ -9,9 +9,8 @@ import (
 	"testing"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-
 	"github.com/iprodev/novracore/internal/chain"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/testpeer"

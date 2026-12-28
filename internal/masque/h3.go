@@ -13,8 +13,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 	"github.com/quic-go/qpack"
+
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 )
 
 // The little of HTTP/3 (RFC 9114) a tunnel needs: the control stream that

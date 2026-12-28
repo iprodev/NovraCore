@@ -10,9 +10,8 @@ import (
 	"net"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-
 	"github.com/iprodev/novracore/internal/noise"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/udpway"
 )

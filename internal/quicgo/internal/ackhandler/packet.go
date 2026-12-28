@@ -3,6 +3,7 @@ package ackhandler
 import (
 	"sync"
 
+	"github.com/iprodev/novracore/internal/quicgo/internal/congestion"
 	"github.com/iprodev/novracore/internal/quicgo/internal/monotime"
 	"github.com/iprodev/novracore/internal/quicgo/internal/protocol"
 )
@@ -25,6 +26,8 @@ type packet struct {
 
 	IncludedInBytesInFlight bool
 	IsPathProbePacket       bool
+
+	mark congestion.PacketMark // what a congestion.Controller keeps with it
 }
 
 func (p *packet) Outstanding() bool {
@@ -48,6 +51,7 @@ func getPacket() *packet {
 	p.IsPathMTUProbePacket = false
 	p.IncludedInBytesInFlight = false
 	p.IsPathProbePacket = false
+	p.mark = congestion.PacketMark{}
 	return p
 }
 

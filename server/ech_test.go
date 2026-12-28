@@ -21,13 +21,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"github.com/iprodev/novracore/internal/transport"
 )
 

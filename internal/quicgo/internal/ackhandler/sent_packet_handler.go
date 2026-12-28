@@ -113,8 +113,12 @@ type sentPacketHandler struct {
 	bytesInFlight protocol.ByteCount
 
 	congestion congestion.SendAlgorithm
-	rttStats   *utils.RTTStats
-	connStats  *utils.ConnectionStats
+	// newController makes a congestion control from outside, controller, for
+	// each path; nil where quic-go's own is used.
+	newController func() congestion.Controller
+	controller    congestion.Controller
+	rttStats      *utils.RTTStats
+	connStats     *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -196,6 +200,31 @@ func NewSentPacketHandler(
 	return h
 }
 
+// UseController has the congestion control that newController makes take the place
+// of quic-go's own, on this path and anew on each that the connection goes on to.
+// To be called before anything is sent. ECN is not used then: a Controller isn't
+// told of it.
+func UseController(sph SentPacketHandler, newController func() congestion.Controller, maxDatagramSize protocol.ByteCount) {
+	h := sph.(*sentPacketHandler)
+	h.newController = newController
+	h.enableECN, h.ecnTracker, h.prague = false, nil, false
+	h.useController(maxDatagramSize)
+}
+
+func (h *sentPacketHandler) useController(maxDatagramSize protocol.ByteCount) {
+	h.controller = h.newController()
+	h.congestion = congestion.NewControlled(h.controller, maxDatagramSize)
+	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+}
+
+// NothingToSend is called when a packet may be sent and there is nothing to put
+// into one.
+func (h *sentPacketHandler) NothingToSend(now monotime.Time) {
+	if h.controller != nil {
+		h.controller.NothingToSend(time.Duration(now))
+	}
+}
+
 func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 	if h.qlogger == nil {
 		return
@@ -212,6 +241,9 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 		ev.CongestionController = "newreno"
 		if h.prague && h.enableECN {
 			ev.CongestionController = "prague"
+		}
+		if h.controller != nil {
+			ev.CongestionController = "own"
 		}
 	}
 	h.qlogger.RecordEvent(ev)
@@ -349,6 +381,9 @@ func (h *sentPacketHandler) SentPacket(
 	}
 	if isAckEliciting {
 		pnSpace.lastAckElicitingPacketTime = t
+		if h.controller != nil {
+			p.mark = h.controller.Sent(time.Duration(t), int(size), int(h.bytesInFlight))
+		}
 		h.bytesInFlight += size
 		p.IncludedInBytesInFlight = true
 		if h.numProbesToSend > 0 {
@@ -467,6 +502,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if err != nil {
 		return false, err
 	}
+	var rtt time.Duration // measured by this frame, for the Controller
 	// update the RTT, if:
 	// * the largest acked is newly acknowledged, AND
 	// * at least one new ack-eliciting packet was acknowledged
@@ -478,7 +514,8 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 				ackDelay = min(ack.DelayTime, h.rttStats.MaxAckDelay())
 			}
 			if h.largestAckedTime.IsZero() || !p.SendTime.Before(h.largestAckedTime) {
-				h.rttStats.UpdateRTT(rcvTime.Sub(p.SendTime), ackDelay)
+				rtt = rcvTime.Sub(p.SendTime)
+				h.rttStats.UpdateRTT(rtt, ackDelay)
 				if h.logger.Debug() {
 					h.logger.Debugf("\tupdated RTT: %s (σ: %s)", h.rttStats.SmoothedRTT(), h.rttStats.MeanDeviation())
 				}
@@ -526,6 +563,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			h.qlogMetricsUpdated()
 		}
 		if timeThresholdIncreased {
+			h.told(rcvTime, 0)
 			h.setLossDetectionTimer(rcvTime)
 		}
 		return false, nil
@@ -535,6 +573,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	for _, p := range ackedPackets {
 		if p.IncludedInBytesInFlight {
 			h.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+			if h.controller != nil {
+				h.controller.Acked(p.mark, int(p.Length))
+			}
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
@@ -547,6 +588,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	// After this point, we must not use ackedPackets any longer!
 	// We've already returned the buffers.
+	h.told(rcvTime, rtt)
 	ackedPackets = nil    //nolint:ineffassign // This is just to be on the safe side.
 	clear(h.ackedPackets) // make sure the memory is released
 	h.ackedPackets = h.ackedPackets[:0]
@@ -566,6 +608,13 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	h.setLossDetectionTimer(rcvTime)
 	return acked1RTTPacket, nil
+}
+
+// told ends what an ACK frame or a timer had to tell the Controller.
+func (h *sentPacketHandler) told(now monotime.Time, rtt time.Duration) {
+	if h.controller != nil {
+		h.controller.Told(time.Duration(now), rtt, int(h.bytesInFlight))
+	}
 }
 
 func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime monotime.Time) (_ []protocol.PacketNumber, timeThresholdIncreased bool) {
@@ -1010,6 +1059,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 					h.connStats.PacketsLost.Add(1)
 					h.connStats.BytesLost.Add(int64(p.Length))
 					h.congestion.OnCongestionEvent(pn)
+					if h.controller != nil {
+						h.controller.Lost(p.mark, int(p.Length))
+					}
 				}
 			}
 			// ECN validation fails if all ECN-marked packets are lost, including ACK-only packets.
@@ -1052,6 +1104,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
+		h.told(now, 0)
 		if h.qlogger != nil {
 			h.qlogMetricsUpdated()
 		}
@@ -1312,7 +1365,11 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	if h.newController != nil {
+		h.useController(initialMaxDatagramSize)
+	} else {
+		h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	}
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	if h.ecnTracker != nil {
 		h.enableECN = enableECN

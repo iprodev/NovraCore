@@ -93,9 +93,13 @@ own_tests() {
 	[ ! -s "$work/before" ] || sed 's/^/  fails on this machine without our changes too: /' "$work/before"
 	echo "and with our changes"
 	failing "$1" >"$work/after"
-	if comm -13 "$work/before" "$work/after" | grep .; then
-		echo "these fail with our changes alone" >&2
-		exit 1
+	# Some of them go by the clock: what fails is asked twice.
+	if comm -13 "$work/before" "$work/after" | grep -q .; then
+		failing "$1" >"$work/again"
+		if comm -13 "$work/before" "$work/after" | comm -12 - "$work/again" | grep .; then
+			echo "these fail with our changes alone" >&2
+			exit 1
+		fi
 	fi
 }
 

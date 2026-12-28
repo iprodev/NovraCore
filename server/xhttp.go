@@ -17,11 +17,11 @@ import (
 	"sync"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/internal/noise"
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"github.com/iprodev/novracore/internal/session"
 )
 
@@ -86,7 +86,7 @@ func (x *xhttpInbound) serve(ctx context.Context, ln net.Listener) error {
 		h3 = &http3.Server{
 			Handler:     mux,
 			TLSConfig:   http3.ConfigureTLSConfig(x.tls.Clone()),
-			QUICConfig:  session.QUICConfig(false),
+			QUICConfig:  session.H3Config(),
 			IdleTimeout: 2 * time.Minute,
 			Logger:      x.log,
 		}

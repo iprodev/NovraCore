@@ -27,8 +27,6 @@ import (
 	"testing"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/firsts"
@@ -36,6 +34,8 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
 )

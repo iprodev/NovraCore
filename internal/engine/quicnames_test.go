@@ -17,10 +17,9 @@ import (
 	"testing"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/ingress"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"

@@ -17,11 +17,11 @@ import (
 	"strings"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-
+	"github.com/iprodev/novracore/internal/bbr"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/phase"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
@@ -285,10 +285,10 @@ func (s *QUIC) resolve(ctx context.Context) (netip.Addr, error) {
 	return ips[0], nil
 }
 
-// quicConfig is how both ends set QUIC up: windows wide enough for a fast
-// path far away, kept alive.
-func quicConfig(obfs bool) *quic.Config {
-	cfg := &quic.Config{
+// H3Config is how both ends set QUIC up for HTTP/3: windows wide enough for a
+// fast path far away, kept alive.
+func H3Config() *quic.Config {
+	return &quic.Config{
 		KeepAlivePeriod:                quicKeepAlive,
 		MaxIdleTimeout:                 quicIdle,
 		HandshakeIdleTimeout:           10 * time.Second,
@@ -297,14 +297,18 @@ func quicConfig(obfs bool) *quic.Config {
 		InitialConnectionReceiveWindow: 8 << 20,
 		MaxConnectionReceiveWindow:     32 << 20,
 	}
+}
+
+// QUICConfig is how both ends set QUIC up for the session over it: as for
+// HTTP/3, and each sends as package bbr has it.
+func QUICConfig(obfs bool) *quic.Config {
+	cfg := H3Config()
+	cfg.NewCongestionController = bbr.New
 	if obfs {
 		cfg.InitialPacketSize = 1252 // and the scrambling's nonce
 	}
 	return cfg
 }
-
-// QUICConfig is quicConfig for the server.
-func QUICConfig(obfs bool) *quic.Config { return quicConfig(obfs) }
 
 func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	if _, ok := ctx.Deadline(); !ok {
@@ -332,7 +336,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 	}
 	pc = answers(pc, b)
 	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, peer, s.tls, quicConfig(s.obfs != ""))
+	conn, err := tr.Dial(ctx, peer, s.tls, QUICConfig(s.obfs != ""))
 	if err != nil {
 		tr.Close()
 		pc.Close()

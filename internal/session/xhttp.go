@@ -27,14 +27,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	quic "github.com/iprodev/novracore/internal/quicgo"
-	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/phase"
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
@@ -457,7 +457,7 @@ func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() (ports, string
 	var first string
 	t := &http3.Transport{
 		TLSClientConfig: s.h3,
-		QUICConfig:      quicConfig(false),
+		QUICConfig:      H3Config(),
 		Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
 			c, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (h3Connection, error) {
 				connect := func(ctx context.Context, b beginning) (h3Connection, error) {

@@ -329,6 +329,9 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	if s.config.NewCongestionController != nil {
+		ackhandler.UseController(s.sentPacketHandler, s.config.NewCongestionController, s.config.initialPacketSize())
+	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
@@ -469,6 +472,9 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	if s.config.NewCongestionController != nil {
+		ackhandler.UseController(s.sentPacketHandler, s.config.NewCongestionController, s.config.initialPacketSize())
+	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -917,6 +923,12 @@ func (c *Conn) idleTimeoutStartTime() monotime.Time {
 	return startTime
 }
 
+func onlyPortDiffers(a, b net.Addr) bool {
+	x, ok := a.(*net.UDPAddr)
+	y, ok2 := b.(*net.UDPAddr)
+	return ok && ok2 && x.IP.Equal(y.IP) && x.Zone == y.Zone && x.Port != y.Port
+}
+
 func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	// The connection is registered with the Transport, since it was probed before switching to it.
 	if h, ok := c.connIDGenerator.Handler((*packetHandlerMap)(tr)); ok {
@@ -1326,6 +1338,16 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, err
 	}
 	c.framer.QueueNewToken(token)
+	if c.config.NewCongestionController != nil && onlyPortDiffers(c.conn.RemoteAddr(), p.remoteAddr) {
+		// A change of the port alone is most often a NAT's, and here one that Novra's client made
+		// itself: what is known of the path holds, and what is under way to the port before
+		// arrives (RFC 9000, section 9.4).
+		c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
+		if c.qlogger != nil {
+			c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
+		}
+		return true, nil
+	}
 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize, c.conn.capabilities().ECN)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
@@ -2693,6 +2715,9 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	if !c.handshakeConfirmed {
 		packet, err := c.packer.PackCoalescedPacket(false, c.maxPacketSize(), now, c.version)
 		if err != nil || packet == nil {
+			if err == nil {
+				c.nothingToSend(now)
+			}
 			return err
 		}
 		if !c.sentFirstPacket && c.perspective == protocol.PerspectiveClient && c.qlogger != nil {
@@ -2732,6 +2757,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
 				buf.Release()
+				c.nothingToSend(now)
 				return nil
 			}
 			return err
@@ -2772,6 +2798,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			if err != errNothingToPack {
 				return err
 			}
+			c.nothingToSend(now)
 			if buf.Len() == 0 {
 				buf.Release()
 				return nil
@@ -2820,6 +2847,14 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 
 		ecn = nextECN
 		buf = udp.GetLargePacketBuffer()
+	}
+}
+
+// nothingToSend tells a congestion control from outside that a packet might have left and there
+// was nothing to put into one.
+func (c *Conn) nothingToSend(now monotime.Time) {
+	if h, ok := c.sentPacketHandler.(interface{ NothingToSend(monotime.Time) }); ok {
+		h.NothingToSend(now)
 	}
 }
 

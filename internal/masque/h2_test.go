@@ -29,8 +29,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 	"golang.org/x/net/http2"
+
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 )
 
 // endpointH2 is a stand-in for a WARP MASQUE endpoint over HTTP/2, made of
