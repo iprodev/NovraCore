@@ -1,0 +1,37 @@
+name: try
+
+# One test alone, many times, with the log of a run that failed. Not to stay.
+on:
+  push:
+    branches: [tls-tickets]
+
+permissions:
+  contents: read
+
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: the test, again and again
+        env:
+          NOVRA_TEST_LOG: 1
+        run: |
+          go test -race -c -o /tmp/engine.test ./internal/engine
+          cd internal/engine
+          one() {
+            ok=0; bad=0
+            while [ $SECONDS -lt 1100 ]; do
+              if /tmp/engine.test -test.run 'TestAWayThatHangsIsNotWaitedFor$' -test.v > /tmp/out-$1.txt 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); echo "=== failed in $1"; cut -c1-420 /tmp/out-$1.txt | head -400; fi
+            done
+            echo "passed $ok, failed $bad"
+          }
+          one a & one b & wait
