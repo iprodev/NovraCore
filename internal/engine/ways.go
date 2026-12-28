@@ -81,6 +81,9 @@ var (
 	carriesWithin = 15 * time.Second
 )
 
+// movesMost is how many ways to move the session to are made side by side.
+const movesMost = 3
+
 // errNotShared is why a chain cannot carry the session of another.
 var errNotShared = errors.New("engine: this chain's session cannot be carried by several ways")
 
@@ -154,6 +157,8 @@ func (e *Engine) keepWays(s *session) {
 		i   int
 		c   string
 		err error
+		// well: it is of use over short connections (goesWell), as far as is known by now.
+		well bool
 	}
 	ready, making := make(chan readied, 1), map[int]bool{}
 	var begun time.Time
@@ -161,6 +166,23 @@ func (e *Engine) keepWays(s *session) {
 	// chains the session could not be moved to since that began.
 	beside, tried := &besideDNS{e: e, s: s}, map[int]bool{}
 	defer beside.close()
+	// Ways to move the session to are made beside the loop too, as in connecting: the next is
+	// begun beside those before once they had their head start, or one failed; and the first
+	// that is up has the session. moving are those being made, moveBegun is when the last was,
+	// and moved are those that came of it.
+	moves, moving := make(chan readied, movesMost), map[int]bool{}
+	var moveBegun time.Time
+	var moved []*extra
+	defer func() {
+		for range moving {
+			if r := <-moves; r.x != nil {
+				r.x.ch.Close()
+			}
+		}
+		for _, x := range moved {
+			x.ch.Close()
+		}
+	}()
 	defer func() {
 		for range making {
 			if r := <-ready; r.x != nil {
@@ -192,6 +214,18 @@ func (e *Engine) keepWays(s *session) {
 			delete(failed, r.i)
 			e.log.Info("another way carries the session too", "chain", r.x.ch.String())
 			extras = append(extras, r.x)
+		case r := <-moves:
+			delete(moving, r.i)
+			if r.err == nil {
+				moved = append(moved, r.x)
+				break
+			}
+			e.log.Info("a way to move to could not be made; the next is tried", "chain", r.c, "err", r.err)
+			if !errors.Is(r.err, errChoked) || !r.well {
+				tried[r.i] = true
+				rest(r.i, time.Now()) // or it is made again over short connections, in its turn
+			}
+			moveBegun = time.Time{}
 		}
 		look := make(chan lookReply, 1)
 		if err := e.send(s.ctx, command{look: look}); err != nil {
@@ -350,16 +384,27 @@ func (e *Engine) keepWays(s *session) {
 				order = e.moveOrder(network, at.profile.Chains, at.index, skip, now)
 			}
 			order = slices.DeleteFunc(order, func(i int) bool { return skip(i) || at.profile.Chains[i].OverDNS() })
-			if left := slices.DeleteFunc(slices.Clone(order), func(i int) bool { return tried[i] }); len(left) > 0 {
+			left := slices.DeleteFunc(slices.Clone(order), func(i int) bool { return tried[i] || moving[i] })
+			switch {
+			case len(left) > 0:
 				order = left
-			} else {
+			case len(moving)+len(moved) > 0:
+				order = nil
+			default:
 				clear(tried)
 				if over != nil && (dead || stuck || !e.steady.carries(network, chosenChain)) {
 					order = []int{over.index}
 				}
 			}
+		} else if len(moved) > 0 {
+			// None is needed any more.
+			for _, x := range moved {
+				x.ch.Close()
+			}
+			moved = nil
 		}
 		switch {
+		case len(moving)+len(moved) > 0:
 		case dead:
 			if len(order) == 0 {
 				s.left.cannot(chosen)
@@ -373,38 +418,45 @@ func (e *Engine) keepWays(s *session) {
 		case !leave:
 			e.setSteadiness("")
 		}
-		if (leave || dead || stuck) && len(order) > 0 {
-			i := order[0]
+		if (leave || dead || stuck) && len(order)+len(moving)+len(moved) > 0 {
 			var x *extra
-			if at.profile.Chains[i].OverDNS() {
-				if x = beside.take(); x == nil {
-					continue
+			for len(moved) > 0 && x == nil {
+				if x, moved = moved[0], moved[1:]; x.index >= len(at.profile.Chains) || !standing(x.ch) {
+					x.ch.Close()
+					x = nil
 				}
-				s.triedAll.Store(true)
 			}
-			for _, k := range extras {
-				if k.index == i && standing(k.ch) {
-					x = k
+			if x == nil && len(order) > 0 {
+				i := order[0]
+				for _, k := range extras {
+					if k.index == i && standing(k.ch) {
+						x = k
+					}
+				}
+				switch {
+				case x != nil:
+				case at.profile.Chains[i].OverDNS():
+					if x = beside.take(); x == nil {
+						continue
+					}
+					s.triedAll.Store(true)
+				case len(moving) == 0 || len(moving) < movesMost && now.Sub(moveBegun) >= e.raceAfter:
+					within := moveBuild
+					if dead {
+						within = min(within, knob(&deadMove))
+					}
+					moving[i], moveBegun = true, now
+					time.AfterFunc(e.raceAfter, s.pokeWays) // the next's turn
+					go func() {
+						x, err := e.addWayTaken(s, at, i, ways.Kind() == config.WaysSplit, within, knob(&provesMove))
+						moves <- readied{x: x, i: i, c: at.profile.Chains[i].Stages(), err: err, well: e.goesWell(network, at.profile.Chains[i])}
+					}()
 				}
 			}
 			if x == nil {
-				var err error
-				within := moveBuild
-				if dead {
-					within = min(within, knob(&deadMove))
-				}
-				x, err = e.addWayTaken(s, at, i, ways.Kind() == config.WaysSplit, within, knob(&provesMove))
-				if err != nil {
-					e.log.Info("a way to move to could not be made; the next is tried", "chain", at.profile.Chains[i].Stages(), "err", err)
-					if !errors.Is(err, errChoked) || !e.goesWell(network, at.profile.Chains[i]) {
-						tried[i] = true
-						rest(i, now) // or it is made again over short connections, in its turn
-					}
-					s.pokeWays() // the next's turn
-					continue
-				}
-				extras = append(extras, x)
+				continue
 			}
+			i := x.index
 			why := "the ways it was on do not hold on this network"
 			switch {
 			case dead:
@@ -413,8 +465,8 @@ func (e *Engine) keepWays(s *session) {
 				why = "the way before is down, and one over DNS alone carried the session"
 			}
 			before, had := ownOf(chosen)
+			extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x }) // closed, where it is not taken
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err == nil {
-				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 				chosenDown, lastPromote = time.Time{}, now
 				clear(tried)
 				e.forcedAt.Store(now.UnixNano())
@@ -537,7 +589,7 @@ func (e *Engine) keepWays(s *session) {
 					}
 					go func() {
 						x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
-						ready <- readied{x, i, at.profile.Chains[i].Stages(), err}
+						ready <- readied{x: x, i: i, c: at.profile.Chains[i].Stages(), err: err}
 					}()
 				}
 			}

@@ -614,6 +614,8 @@ type session struct {
 	// so that they need not be again at once (keepBest); racing, that they are being tried yet,
 	// as in connecting, that one having connected first.
 	triedAll, racing atomic.Bool
+	// offRace, for whoever connects, calls those off.
+	offRace func()
 	// kindOn is the kind of way the session is on, since kindFrom
 	// (monitorFor); zero kindFrom: a new connection.
 	kindOn   string
@@ -1230,6 +1232,10 @@ func (e *Engine) connectorFor(s *session, keepTrying bool, giveUpAfter time.Dura
 	if s.phase != nil {
 		s.phase()
 	}
+	if s.offRace != nil {
+		s.offRace()
+		s.offRace = nil
+	}
 	s.phase = cancel
 	s.work.Add(1)
 	go func() {
@@ -1498,7 +1504,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		inTurn := func(i int) bool { return remembered != "" && of(i).Digest() == remembered || slices.Contains(well, i) }
 		// Where they are stopped after few packets, one after another, one is made again
 		// over short connections meanwhile.
-		rctx, enough := context.WithCancel(ctx)
+		// (The others may go on once connected over DNS: they end with connecting only where
+		// that comes to nothing, or another way of theirs connects.)
+		rctx, enough := context.WithCancel(s.ctx)
+		withConnecting := context.AfterFunc(ctx, enough)
 		short := e.shortBeside(rctx, s, now, network, s.held().Chains, &before, try, enough)
 		little := func(i int) bool {
 			little, _ := e.carriesLittle(network, s.held().Chains, of(i), time.Now())
@@ -1581,6 +1590,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// Connected over DNS. The others are not called off: the first of them to connect
 			// has the session.
 			decided.Store(true)
+			withConnecting()
+			s.offRace = enough
 			e.noteTry(network, s.held().Chains, byDNS.Index, now.how(byDNS.Index), time.Now())
 			s.racing.Store(true)
 			s.work.Go(func() {
