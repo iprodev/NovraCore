@@ -446,3 +446,63 @@ func TestTheFirstOfAPieceIsReadByItself(t *testing.T) {
 		t.Errorf("read %q, %v", got, err)
 	}
 }
+
+// What a client has its first message take along comes to the server, sealed: from one that
+// begins its handshake before there is a stream to have it on. The same message again is
+// opened again, as nothing in it says that it was there before.
+func TestTheFirstMessageTakesMoreAlong(t *testing.T) {
+	serverPriv, serverPub, _ := GenerateKey()
+	userPriv, userPub, _ := GenerateKey()
+	device, more := bytes.Repeat([]byte{7}, DeviceSize), []byte("what the connection is")
+	b, err := Begin(serverPub, userPriv, Ways|Early, device, more)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b.First, more) || bytes.Contains(b.First, userPub) {
+		t.Fatal("the first message shows what it has")
+	}
+	for again := range 2 {
+		cli, srv := net.Pipe()
+		type accepted struct {
+			conn   *Conn
+			more   []byte
+			agreed Features
+			err    error
+		}
+		done := make(chan accepted, 1)
+		go func() {
+			// The first message came by another way than the stream.
+			conn, user, agreed, more, err := AcceptMore(struct {
+				io.Reader
+				io.WriteCloser
+			}{io.MultiReader(bytes.NewReader(b.First), srv), srv}, serverPriv, everyone, Ways|Early|Short)
+			if err == nil && !bytes.Equal(user, userPub) {
+				err = errors.New("another user")
+			}
+			done <- accepted{conn, more, agreed, err}
+		}()
+		if again > 0 {
+			io.ReadFull(cli, make([]byte, 2)) // whoever sent it again has no use for the answer
+			cli.Close()
+			if a := <-done; a.err == nil && !bytes.Equal(a.more, more) {
+				t.Fatalf("again it has %q", a.more)
+			}
+			continue
+		}
+		conn, agreed, err := b.Finish(cli, time.Now())
+		a := <-done
+		if err != nil || a.err != nil {
+			t.Fatal(err, a.err)
+		}
+		if agreed != Ways|Early || a.agreed != agreed || !bytes.Equal(a.more, more) {
+			t.Fatalf("agreed on %b and %b; it had %q", agreed, a.agreed, a.more)
+		}
+		traffic(t, conn, a.conn)
+	}
+	if _, err := Begin(serverPub, userPriv, 0, device, make([]byte, maxFirstPayload-DeviceSize)); err == nil {
+		t.Error("more than there is room for goes along")
+	}
+	if _, err := Begin(serverPub, userPriv, 0, nil, more); err == nil {
+		t.Error("it goes along where no device is named")
+	}
+}

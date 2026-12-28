@@ -130,17 +130,18 @@ func (f *filler) fill(ctx context.Context, began time.Time) {
 	defer cancel()
 	ask := f.asker()
 	defer ask.close()
-	answered := make(chan []byte, 1)
+	first := make(chan []byte, 1)
 	go func() {
 		answer := ask.untilAnswered(ctx)
 		f.mu.Lock()
 		f.rtt = time.Since(began)
 		f.mu.Unlock()
-		answered <- answer
+		first <- answer
 		if answer != nil {
 			ask.goOn(ctx)
 		}
 	}()
+	answered := first // nil, once it is not waited for
 
 	type try struct {
 		stop context.CancelFunc

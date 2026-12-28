@@ -15,7 +15,9 @@ import (
 
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/short"
+	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -43,8 +45,19 @@ const (
 	// shortFits is with how much left in all the least share is taken (left).
 	shortFits = short.Least * 6 / 5
 	// shortSetup is how many packets making a connection takes, where the system does not
-	// say.
+	// say. Of these certified are left out by one that goes on with an earlier one's TLS
+	// session, the certificate and what says that it came; and inside by one that says with
+	// the request that opens it what the others say after it (noise.Early).
 	shortSetup = 20
+	certified  = 3
+	inside     = 5
+	// Where it does say, the next takes fewerNext fewer than one that did without either
+	// (leg.dear), for each, until one tells: the rest of those are answers, some of which
+	// were spared already (sockmark.Sparing).
+	fewerNext = 2
+	// answered is how many come till a request is answered: it itself, that it came, and the
+	// response.
+	answered = 3
 	// portsFor is for how long a port a connection was made from counts as used
 	// (usedLocked).
 	portsFor = 5 * time.Minute
@@ -56,9 +69,9 @@ const (
 	// could not be made.
 	barrenMost = 6
 	// Whether what is left for one's share is worth it goes by the fewest packets that
-	// making one of the last setupsKept took: one may have taken a few more by chance, one in
-	// setupPart, and up to setupMore, while there were not so many yet (setupLeast).
-	setupsKept = 8
+	// making one of the last took: one may have taken a few more by chance, one in
+	// setupPart, and up to setupMore, while there were fewer than setupsMany (setupLeast).
+	setupsMany = 8
 	setupPart  = 6
 	setupMore  = 3
 	// One that takes slowTimes as long to be made as they lately did, and slowLeast at the
@@ -92,9 +105,18 @@ type bundle struct {
 	failed  int           // in a row
 	barren  int           // how many in a row were let go at once (watch)
 	packets int           // after how many the network stops one, as last known
-	setup   int           // how many making the last one took
-	setups  []int         // and the last setupsKept
+	first   *leg          // the first of them
+	rtt     time.Duration // how long a word takes there and back, as last known
 	share   int
+	// early: the server takes the hello with the request that opens a connection; and
+	// notEarly is how many in a row it did not take it of all the same.
+	early    bool
+	notEarly int
+	// smalls are those being made that begin with the smaller hello (smallLocked).
+	smalls []*shortDial
+	// tickets are how many went on with an earlier one's TLS session, and begun, how many
+	// connections over TCP were begun for all of them.
+	tickets, begun int
 	// ports are the device's own ports they were made from, each with the address it went
 	// to: of the last portsFor at the most, since portsAt, and of as long before.
 	ports   [2]map[netip.AddrPort]struct{}
@@ -110,11 +132,16 @@ func (t *tunnel) connect(ctx context.Context, what place) (*leg, error) {
 	}
 	// (Of a server of before, till it is brought up to date.)
 	t.noShorts.Store(!l.shorts)
-	t.packets.Store(int64(setupOf(l)))
 	lim := t.learned()
+	setup, next := setupOf(l), t.nextOf(l)
+	t.nextTakes.Store(int64(next))
+	lim.Made(setup, next)
 	if packets, on := t.overShort(lim); on {
-		return t.ofShort(l, lim, packets), nil
+		if many := t.ofShort(l, lim, packets); many != l {
+			return many, nil
+		}
 	}
+	sockmark.SpareNoMore(l.meter)
 	return l, nil
 }
 
@@ -158,7 +185,8 @@ func (t *tunnel) TakesShorts() bool { return !t.noShorts.Load() }
 // stops one after packets, by how many making its connection took; 0, that so little is not
 // worth it, or that the server takes none.
 func (t *tunnel) ShortShare(packets int) int {
-	share := t.left(t.learned(), packets, setupLeast(int(t.packets.Load())))
+	lim := t.learned()
+	share := t.left(lim, packets, t.setupLeast(lim))
 	if t.noShorts.Load() || share < short.Least {
 		return 0
 	}
@@ -168,14 +196,15 @@ func (t *tunnel) ShortShare(packets int) int {
 // ofShort is the way's connection whose first short one is l; l itself, where what is left
 // for each is not worth it.
 func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
-	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets}
-	if t.left(lim, packets, setupLeast(setupOf(l))) < short.Least {
+	b := &bundle{t: t, lim: lim, meter: &wire.Meter{}, pokes: make(chan struct{}, 1), packets: packets, first: l, rtt: tookOf(l), early: l.early && t.asks}
+	if t.left(lim, packets, t.setupLeast(lim)) < short.Least {
 		lim.NotWorth()
 		return l
 	}
 	rand.Read(b.id[:])
-	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: tookOf(l), Changed: b.poke, Most: t.seats.Allow, Tight: func() bool { return tight(t.seats.Most()) }})
-	b.add(l)
+	b.st = short.New(short.Config{Log: t.log, Client: true, RTT: b.rtt, Changed: b.poke, Most: t.seats.Allow, Tight: func() bool { return tight(t.seats.Most()) }})
+	b.begun = l.meter.Begun()
+	b.add(l, b.next().hello)
 	go b.keep()
 	return &leg{conn: b.st, raw: bundledRaw{l.raw, b.st}, close: b.close, resume: true, leaves: l.leaves, fills: l.fills, shorts: true,
 		short: b, rtt: tookOf(l), meter: b.meter, news: b.st.Heard, shown: l.shown}
@@ -193,27 +222,71 @@ func tookOf(l *leg) time.Duration {
 	return 0
 }
 
-// setupOf is how many packets making l took.
+// setupOf is how many packets making l took. What the way carries comes right behind the
+// answer to a request that said what l is, on a fast line all of it before the answer is
+// read: then it is as many as had gone through as the request went, and answered.
 func setupOf(l *leg) int {
-	if c, ok := l.meter.Count(); ok && c.Passed > 0 {
-		return c.Passed
+	c, ok := l.meter.Count()
+	switch {
+	case !ok || c.Passed <= 0:
+		n := shortSetup
+		if l.ticket {
+			n -= certified
+		}
+		if l.said {
+			n -= inside
+		}
+		return n
+	case l.asked > 0:
+		return min(c.Passed, l.asked+answered)
 	}
-	return shortSetup
+	return c.Passed
 }
 
 // worthLocked reports whether what is left for one's share is worth it, where the network
 // stops one after packets; where it is not, no more are made. Under mu.
 func (b *bundle) worthLocked(packets int) bool {
-	setup := slices.Min(b.setups)
-	if len(b.setups) < setupsKept {
-		setup = setupLeast(setup)
-	}
-	b.over = b.over || b.t.left(b.lim, packets, setup) < short.Least
+	b.over = b.over || b.t.left(b.lim, packets, b.t.setupLeast(b.lim)) < short.Least
 	return !b.over
 }
 
-// setupLeast is how many packets making a connection may take where one took setup.
-func setupLeast(setup int) int { return setup - min(setup/setupPart, setupMore) }
+// nextOf is how many packets making the next connection after l is to take: fewer, where it
+// goes on with what l was given.
+func (t *tunnel) nextOf(l *leg) int {
+	n, of, says := setupOf(l), fewerNext, fewerNext
+	if c, ok := l.meter.Count(); !ok || c.Passed <= 0 {
+		of, says = certified, inside
+	}
+	if l.dear {
+		n -= of
+	}
+	if l.early && t.asks && !l.said {
+		n -= says
+	}
+	return n
+}
+
+// setupNext is how many packets making the next short connection takes: as those did that
+// were made lately, or by what the last connection took.
+func (t *tunnel) setupNext(lim *limits.Limits) int {
+	if mid, _, _ := lim.Setup(); mid > 0 {
+		return mid
+	}
+	return cmp.Or(int(t.nextTakes.Load()), shortSetup)
+}
+
+// setupLeast is how many making it may take: as few as the least of those did, or a few less
+// where there were not many.
+func (t *tunnel) setupLeast(lim *limits.Limits) int {
+	_, n, known := lim.Setup()
+	if known >= setupsMany {
+		return n
+	}
+	if n = cmp.Or(n, int(t.nextTakes.Load())); n == 0 {
+		n = shortSetup
+	}
+	return n - min(n/setupPart, setupMore)
+}
 
 // left is what is left for a connection's share where the network stops one after packets
 // and making it took setup. Where short ones are found to be stopped too nothing is to
@@ -232,35 +305,82 @@ func (t *tunnel) left(lim *limits.Limits, packets, setup int) int {
 	return share
 }
 
-// add has the stream go over l too.
-func (b *bundle) add(l *leg) {
+// next is the next connection, to be made now: its number, and its share, by what making one
+// takes.
+func (b *bundle) next() *shortDial {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if packets, on := b.lim.Short(); on {
+		b.packets = packets
+	}
+	b.n++
+	b.share = max(b.t.left(b.lim, b.packets, b.t.setupNext(b.lim)), short.Least)
+	return &shortDial{hello: short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: b.rtt}, early: b.early, at: time.Now()}
+}
+
+// slowLocked is how long one is waited for before it is thought to hang. Under mu.
+func (b *bundle) slowLocked() time.Duration { return max(slowTimes*b.takes, slowLeast) }
+
+// smallLocked reports whether one begun now begins with the smaller hello: not while another
+// that did hangs, as it may have no answer for that. Under mu.
+func (b *bundle) smallLocked(now time.Time) bool {
+	slow := b.slowLocked()
+	return b.lim.SmallHello(b.packets) && !slices.ContainsFunc(b.smalls, func(d *shortDial) bool { return d.unanswered(now) >= slow })
+}
+
+// add has the stream go over l too, whose hello is h: that is said on it now, if it was not
+// as it was made. What it is to carry then goes by what making it took.
+func (b *bundle) add(l *leg, h short.Hello) {
+	setup := setupOf(l)
+	if l != b.first {
+		b.lim.Made(setup, b.t.nextOf(l))
+	}
 	b.mu.Lock()
 	if packets, on := b.lim.Short(); on {
 		b.packets = packets
 	}
-	b.setup = setupOf(l)
-	b.setups = append(b.setups, b.setup)
-	b.setups = b.setups[max(0, len(b.setups)-setupsKept):]
+	b.rtt = cmp.Or(tookOf(l), b.rtt)
+	if l.ticket {
+		b.tickets++
+	}
 	if !b.worthLocked(b.packets) {
 		b.mu.Unlock()
 		b.lim.NoShort()
 		l.close()
 		return
 	}
-	b.n++
 	again := b.usedLocked(l, time.Now())
-	b.share = max(b.t.left(b.lim, b.packets, b.setup), short.Least)
-	h := short.Hello{ID: b.id, N: b.n, Share: uint32(b.share), RTT: tookOf(l)}
+	if !l.said {
+		h.Share, h.RTT = uint32(max(b.t.left(b.lim, b.packets, setup), short.Least)), b.rtt
+	}
 	b.mu.Unlock()
 	b.meter.Adopt(l.meter)
 	c := &bundled{l, b}
-	if err := writeFrame(c, frameShort, h.Append(nil)); err != nil {
-		c.Close()
-		return
+	if !l.said {
+		if err := writeFrame(c, frameShort, h.Append(nil)); err != nil {
+			c.Close()
+			return
+		}
 	}
-	if sc, err := b.st.Add(c, h, l.meter); err == nil { // it is closed where the stream is over
-		go b.watch(sc, again)
+	sc, err := b.st.Add(c, h, l.meter)
+	if err != nil {
+		return // the stream is over, and it is closed
 	}
+	go b.watch(sc, again)
+	if st := b.stats(); st.Made%shortSays == 0 {
+		b.t.log.Debug("short connections so far", shortAttrs(&st)...)
+	}
+}
+
+// shortSays is after how many connections the log says how they fared so far.
+const shortSays = 50
+
+// shortAttrs is what the log says of a way of short connections; nothing, of another.
+func shortAttrs(s *transport.ShortWay) []any {
+	if s == nil {
+		return nil
+	}
+	return []any{"short connections", s.Made, "late", s.Late, "stopped", s.Stopped, "stopped after packets", s.Packets, "making one takes", s.Setup, "share", s.Share, "with a ticket", s.Tickets, "TCP begun", s.Begun}
 }
 
 // usedLocked reports whether another of b's connections was made from l's port to the same
@@ -301,7 +421,7 @@ func (b *bundle) watch(c *short.Conn, again bool) {
 	b.mu.Lock()
 	packets := n.Passed
 	if packets == 0 {
-		packets = b.setup + c.Came()/short.Packet
+		packets = b.t.setupNext(b.lim) + c.Came()/short.Packet
 	}
 	switch {
 	case !barren:
@@ -338,8 +458,12 @@ type bundled struct {
 
 func (c *bundled) Read(p []byte) (int, error)  { return c.l.conn.Read(p) }
 func (c *bundled) Write(p []byte) (int, error) { return c.l.conn.Write(p) }
+
+// Close ends the connection with one packet: all that went on it is known to have come, or
+// goes again on another.
 func (c *bundled) Close() error {
 	c.b.meter.Leave(c.l.meter)
+	c.l.meter.Abort()
 	c.l.close()
 	return nil
 }
@@ -361,8 +485,9 @@ func (b *bundle) keep() {
 		b.mu.Unlock()
 		want, ready, most := b.st.Need(takes)
 		room, changed := b.t.seats.Room(0) // of those being made it knows
-		now, soon := time.Now(), max(slowTimes*takes, slowLeast)
+		now := time.Now()
 		b.mu.Lock()
+		soon := b.slowLocked()
 		making, look := 0, time.Hour
 		for _, began := range b.dials {
 			if left := soon - now.Sub(began); left > 0 {
@@ -426,8 +551,27 @@ func (b *bundle) dial(at time.Time) {
 	case <-time.After(time.Until(at)):
 	case <-ctx.Done():
 	}
-	began := time.Now()
-	l, err := b.t.connectOne(ctx, toReplace)
+	d := b.next()
+	told, steps := phase.Branch(ctx)
+	d.steps = steps
+	b.mu.Lock()
+	if d.small = b.smallLocked(d.at); d.small {
+		b.smalls = append(b.smalls, d)
+	}
+	b.mu.Unlock()
+	l, err := b.t.connectOne(asShort(told, d), toReplace)
+	if d.small {
+		// That it has no answer says nothing where nothing else came after it went either, or
+		// the way is over.
+		if answered := d.steps.Done(phase.Answer); answered || d.steps.Done(phase.Connect) && !errors.Is(ctx.Err(), context.Canceled) && b.st.Heard().After(d.connected()) {
+			b.lim.SmallHelloDid(answered)
+		}
+		b.mu.Lock()
+		if i := slices.Index(b.smalls, d); i >= 0 {
+			b.smalls = slices.Delete(b.smalls, i, i+1)
+		}
+		b.mu.Unlock()
+	}
 	if err == nil && !l.shorts {
 		l.close()
 		err = errors.New("the server takes no short connections any more")
@@ -436,8 +580,10 @@ func (b *bundle) dial(at time.Time) {
 	if i := slices.Index(b.dials, at); i >= 0 {
 		b.dials = slices.Delete(b.dials, i, i+1)
 	}
+	b.begun += int(d.begun.Load())
+	b.earlyLocked(d, l, err)
 	if err != nil {
-		if b.made.Before(began) { // or it was that one alone
+		if b.made.Before(d.at) { // or it was that one alone
 			b.failed++
 		}
 	} else {
@@ -445,7 +591,7 @@ func (b *bundle) dial(at time.Time) {
 		if b.barren < barrenMost {
 			b.failed = 0
 		}
-		if took := time.Since(began); b.takes == 0 {
+		if took := time.Since(d.at); b.takes == 0 {
 			b.takes = took
 		} else {
 			b.takes = (3*b.takes + took) / 4
@@ -454,11 +600,32 @@ func (b *bundle) dial(at time.Time) {
 	failed := b.failed
 	b.mu.Unlock()
 	if err == nil {
-		b.add(l)
+		b.add(l, d.hello)
 	} else if !errors.Is(ctx.Err(), context.Canceled) {
-		b.t.log.Debug("a short connection could not be made", "err", err, "took", roundTime(time.Since(began)), "in a row", failed)
+		b.t.log.Debug("a short connection could not be made", "err", err, "took", roundTime(time.Since(d.at)), "in a row", failed)
 	}
 	b.poke()
+}
+
+// earlyMisses is how many connections in a row are made with their hello in the request
+// though the server did not have it, before the others are made without.
+const earlyMisses = 2
+
+// earlyLocked notes whether the server had d's hello with the request that opened the
+// connection, l, or, where that came to nothing after the request was answered, why. Under
+// mu.
+func (b *bundle) earlyLocked(d *shortDial, l *leg, err error) {
+	switch {
+	case !d.early:
+		b.early = b.early || err == nil && l.early && b.t.asks && b.notEarly == 0
+	case err == nil && l.said:
+		b.notEarly = 0
+	case err == nil || d.unheard.Load():
+		// Something on the way leaves it out, or its answer, or the server is one of before.
+		if b.notEarly++; b.notEarly >= earlyMisses {
+			b.early = false
+		}
+	}
 }
 
 // close ends the way: what was written goes yet, for a moment.
@@ -483,7 +650,7 @@ func (b *bundle) stats() transport.ShortWay {
 	st := b.st.Stats()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return transport.ShortWay{Made: st.Made, Late: st.Late, Stopped: st.Stopped, Packets: b.packets, Setup: b.setup, Share: b.share}
+	return transport.ShortWay{Made: st.Made, Late: st.Late, Stopped: st.Stopped, Packets: b.packets, Setup: b.t.setupNext(b.lim), Share: b.share, Tickets: b.tickets, Begun: b.begun}
 }
 
 // shorts is how w fares as a way of short connections; nil, of one that is one.

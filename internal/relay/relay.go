@@ -343,7 +343,9 @@ type Limit struct {
 // Short is how a way fared that went over short connections: how many there were, on how
 // many something did not come in time, and how many of those the network had stopped; and
 // of the last, how many bytes it was to carry, Share, after how many packets the network
-// stops one, Packets, and how many making one took, Setup.
+// stops one, Packets, and how many making one took, Setup. Tickets is how many went on with
+// an earlier one's TLS session, for which the server sends no certificate; and Begun, how
+// many connections over TCP were begun for them all, 0 from a client that does not say.
 type Short struct {
 	Conns   int `json:"conns"`
 	Late    int `json:"late,omitempty"`
@@ -351,6 +353,8 @@ type Short struct {
 	Share   int `json:"share,omitempty"`
 	Packets int `json:"packets,omitempty"`
 	Setup   int `json:"setup,omitempty"`
+	Tickets int `json:"tickets,omitempty"`
+	Begun   int `json:"begun,omitempty"`
 }
 
 // NameTry is a name that was shown on a connection, and how it fared there.

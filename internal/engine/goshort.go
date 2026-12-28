@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -49,10 +50,19 @@ var (
 )
 
 // earlyFew: where a connection is stopped after fewer packets than that, by what this end
-// counts, short ones may not do either: making each takes most of them, and the count may be
-// a few off, up to eight where the network stopped one after 22 to 28. One is made again over
-// them only once the others came to nothing, those over DNS among them.
+// counts, short ones may not do either: making each takes most of them, dearSetup, and the
+// count may be a few off, up to eight where the network stopped one after 22 to 28. One is
+// made again over them only once the others came to nothing, those over DNS among them. It is
+// as many fewer where making one is known to take fewer (enough).
 var earlyFew = 36
+
+const dearSetup = 21
+
+// enough reports whether short connections of a way may do well, where the network stops one
+// after packets, and making one takes setup; 0, that is not known.
+func enough(packets, setup int) bool {
+	return packets >= knob(&earlyFew)-max(dearSetup-cmp.Or(setup, dearSetup), 0)
+}
 
 // lastFirst: one of which each connection would carry no more than the least that is worth it
 // (short.Least), XHTTP's in most cases, has its turn after so many times lookFirst: another
@@ -72,13 +82,21 @@ const wholeTimes = 2
 const wholeFor = 850
 
 // shortable is what was learned on network of the connections of c's way, where it may be
-// made of short ones: not in pieces, or with its name in pieces, as making each would take
-// most of what the network lets one carry. nil where it may not.
+// made of short ones; nil where it never is (staysWhole).
 func (e *Engine) shortable(network string, c config.Chain) *limits.Limits {
-	if inPieces(c) {
+	if staysWhole(c) {
 		return nil
 	}
 	return e.stoppedAfter(network, c)
+}
+
+// staysWhole reports whether c's way is never made of short connections. One over SSH is
+// not: making a connection takes 26 packets, of which nothing can be left out the next time,
+// and a device that makes a hundred of them in a minute looks like one that guesses
+// passwords. Nor is one that begins in pieces, or with its name in pieces, as making each
+// would take most of what the network lets one carry.
+func staysWhole(c config.Chain) bool {
+	return c.Session != nil && c.Session.Type == nsession.SSHName || inPieces(c)
 }
 
 // inPieces reports whether the first message of c, a way over TLS, goes in pieces, or its
@@ -239,7 +257,69 @@ func (e *Engine) goesWell(network string, c config.Chain) bool {
 	}
 	lim := e.shortable(network, c)
 	_, on := lim.Short()
-	return on || lim.Few() >= knob(&earlyFew) && lim.MayGoShort()
+	setup, _, _ := lim.Setup()
+	return on || enough(lim.Few(), setup) && lim.MayGoShort()
+}
+
+// formTakes is how many packets more than one whole making a connection in a form takes, for
+// where none was made yet: its first message goes in more of them, or one goes ahead of it.
+var formTakes = map[string]int{config.FormDisorder: 1, config.FormDecoy: 2, config.FormSplit: 5, config.FormRecords: 9}
+
+// roomFor is how many packets each short connection of c's way has on network for what the
+// session carries, as far as is known: those the network lets through, less what making it
+// takes; and whether the way comes up there: one of its own connections was stopped after a
+// few.
+func (e *Engine) roomFor(network string, c config.Chain) (packets int, comes bool) {
+	lim := e.shortable(network, c)
+	setup, _, _ := lim.Setup()
+	if setup == 0 {
+		setup = dearSetup + formTakes[formOf(c)]
+	}
+	_, on := lim.Short()
+	return lim.Few() - setup, on || lim.FewOwn() > 0
+}
+
+// byRoom has, of the ways of one kind to a server that are of use on network over short
+// connections (goesWell), those in a form that leaves each the most room go first, in the
+// places that they have in order: of those that come up there, and then of the others. Not
+// where the user put the forms in an order of their own.
+func (e *Engine) byRoom(network string, chains []config.Chain, order []int) []int {
+	places := map[string][]int{}
+	for at, i := range order {
+		c := chains[i]
+		kind, over3 := limitKind(c)
+		if kind == "" || over3 || !e.goesWell(network, c) {
+			continue
+		}
+		places[c.Peer()+" "+kind] = append(places[c.Peer()+" "+kind], at)
+	}
+	for _, at := range places {
+		if len(at) < 2 {
+			continue
+		}
+		if _, own := e.hellosOn(network, chains[order[at[0]]].Peer()); own {
+			continue
+		}
+		of := make([]int, len(at))
+		for k, p := range at {
+			of[k] = order[p]
+		}
+		slices.SortStableFunc(of, func(a, b int) int {
+			na, ca := e.roomFor(network, chains[a])
+			nb, cb := e.roomFor(network, chains[b])
+			if ca != cb {
+				if ca {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(nb, na)
+		})
+		for k, p := range at {
+			order[p] = of[k]
+		}
+	}
+	return order
 }
 
 // takenShort has the ways of c's go over short connections on network from now on, where they
@@ -371,7 +451,7 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 		if few := lim.Few(); few > 0 {
 			packets = min(packets, few)
 		}
-		if packets < knob(&earlyFew) && !last {
+		if setup, _, _ := lim.Setup(); !enough(packets, setup) && !last {
 			return 0
 		}
 		n := shortShare(w.ch, packets)

@@ -22,6 +22,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -87,15 +88,18 @@ type tunnel struct {
 	trial     *transport.Gate         // transport.Env.Trial
 	limits    func() *limits.Limits   // transport.Env.Limits
 	makes     atomic.Int64            // how long making the last connection took
-	packets   atomic.Int64            // and how many packets it took, as far as is known
+	nextTakes atomic.Int64            // and how many packets the next takes, as far as is known
 	// part is how much of what the network lets a connection carry a short one's share is,
 	// where that is not shortPart; noShorts, that the server takes none. whole is
 	// transport.Env.Whole, and beside Env.Beside until the chain is in use.
 	part     float64
 	noShorts atomic.Bool
-	whole    bool
-	beside   atomic.Bool
-	seats    *transport.Seats // transport.Env.Seats
+	// asks: a connection of the way's is opened with a request, which has room for the
+	// session's first message (noise.Early).
+	asks   bool
+	whole  bool
+	beside atomic.Bool
+	seats  *transport.Seats // transport.Env.Seats
 	// waitedFor, under mu, are those that judge waits for, the first the longest.
 	waitedFor []*waited
 	// quiet: the engine is leaving the stage, which makes its ways again
@@ -257,7 +261,13 @@ func (t *tunnel) connectOne(ctx context.Context, what place) (*leg, error) {
 	done := make(chan dialled, 1)
 	began := time.Now()
 	go func() {
-		l, err := t.dial(wire.With(ctx, m))
+		l, err := t.dial(sockmark.Sparing(wire.With(ctx, m)))
+		if d := shortOf(ctx); d != nil {
+			d.begun.Store(int32(m.Begun()))
+			if l != nil && l.said {
+				l.asked = int(d.asked.Load())
+			}
+		}
 		if l != nil {
 			l.meter, l.close = m, soonClosed(l.close, m, t.seats.Leave)
 			t.makes.Store(int64(time.Since(began)))

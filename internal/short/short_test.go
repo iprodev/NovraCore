@@ -517,3 +517,103 @@ func TestHello(t *testing.T) {
 		}
 	}
 }
+
+// Each number is one connection's alone, though its hello comes again, whether that comes by
+// itself or with the connection; and one far behind the last is taken for one there was.
+func TestEachNumberIsForOneConnection(t *testing.T) {
+	var u numbers
+	for _, tc := range []struct {
+		n   uint32
+		new bool
+	}{
+		{1, true}, {1, false}, {3, true}, {2, true}, {2, false}, {3, false}, {70, true}, {64, true}, {64, false}, {6, true},
+		{numbersKept + 2, true}, {2, false}, {3, false}, {4, true}, {70, false}, {numbersKept + 70, true}, {70, false}, {71, true},
+		{10 * numbersKept, true}, {71, false}, {10*numbersKept - 1, true}, {10*numbersKept - 1, false}, {9 * numbersKept, false},
+		{1<<32 - 1, true}, {1<<32 - 1, false}, {1<<32 - 2, true}, {5, false},
+	} {
+		if got := u.take(tc.n); got != tc.new {
+			t.Errorf("%d is taken for a new one: %v", tc.n, got)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT}
+		s := New(Config{RTT: testRTT})
+		add := func(n uint32) error {
+			a, b, _ := l.conn()
+			defer a.Close()
+			_, err := s.Add(b, Hello{N: n, Share: 20 << 10}, nil)
+			return err
+		}
+		if err := add(1); err != nil {
+			t.Fatal(err)
+		}
+		if add(1) == nil {
+			t.Error("another connection of the same number")
+		}
+		if !s.Reserve(2) || s.Reserve(2) {
+			t.Error("a hello is not taken once")
+		}
+		if err := add(2); err != nil {
+			t.Errorf("the connection of a hello that came does not: %v", err)
+		}
+		if add(2) == nil || s.Reserve(1) {
+			t.Error("and one more like it does")
+		}
+		s.Close()
+		if s.Reserve(3) {
+			t.Error("a hello is taken of a stream that is over")
+		}
+		<-s.Done()
+		time.Sleep(time.Minute)
+	})
+}
+
+// A connection that is used up, and on which all came, is let go by the client's end, as that
+// takes one packet; and by the server's a good while later, where the client's did not.
+func TestTheClientsEndLetsGo(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			l := &line{rtt: testRTT}
+			a, b, k := l.conn()
+			client, server := New(Config{RTT: testRTT, Client: true}), New(Config{RTT: testRTT})
+			h := Hello{N: 1, Share: 8 << 10}
+			ca, err := client.Add(a, h, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cb, err := server.Add(b, h, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.Write(make([]byte, 7<<10))
+			used := time.Now()
+			io.ReadFull(client, make([]byte, 7<<10))
+			time.Sleep(300 * time.Millisecond) // it is said that it came
+			if gone {
+				l.mu.Lock()
+				k.stopped = true // and that it is let go never comes
+				l.mu.Unlock()
+			}
+			<-ca.Done()
+			if after := time.Since(used); after < closesAfter || after > closesAfter+testRTT+100*time.Millisecond {
+				t.Errorf("the client let it go after %v", after)
+			}
+			<-cb.Done()
+			after := time.Since(used)
+			switch {
+			case !gone && after > closesAfter+2*testRTT:
+				t.Errorf("the server knows of it after %v", after)
+			case gone && (after < closesLate || after > closesLate+100*time.Millisecond):
+				t.Errorf("the server let it go after %v", after)
+			}
+			if st := server.Stats(); st.Late > 0 || st.Again > 0 {
+				t.Errorf("the server's %+v", st)
+			}
+			client.Close()
+			server.Close()
+			<-client.Done()
+			<-server.Done()
+			time.Sleep(time.Minute)
+		})
+	}
+}

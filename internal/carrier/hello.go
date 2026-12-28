@@ -50,11 +50,19 @@ func HelloFor(name string, most int) ([]byte, error) {
 // the name is as far ahead as it is to be: more than half are, of Chrome's.
 const draws = 100
 
+// smallChrome is the last of Chrome's whose hello fits in a packet (Options.Small). The other
+// browsers' that are imitated do.
+var smallChrome = utls.HelloChrome_120
+
 // specOf is the handshake of a browser, for name; within, if set, is by which byte
-// of the ClientHello's record that is to end (Options.NameWithin).
-func specOf(f Fingerprint, name string, within int) (spec utls.ClientHelloSpec, err error) {
+// of the ClientHello's record that is to end (Options.NameWithin), and small is Options.Small.
+func specOf(f Fingerprint, name string, within int, small bool) (spec utls.ClientHelloSpec, err error) {
+	id := handshakes[f]
+	if small && f == FingerprintChrome {
+		id = smallChrome
+	}
 	for range draws {
-		spec, err = utls.UTLSIdToSpec(handshakes[f])
+		spec, err = utls.UTLSIdToSpec(id)
 		if err != nil || within == 0 || nameEnds(&spec, name) <= within {
 			return spec, err
 		}

@@ -5,6 +5,7 @@ package session
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +41,10 @@ type helloTLS struct {
 	hello    string // one that hellos.Hides, or ""
 	ways     func() transport.CDNWays
 	straight bool // to the server itself, and not to a CDN
-	logger   *slog.Logger
+	// keeps, if not "", is what the tickets are kept by that connections go on with an
+	// earlier one's TLS session with, with the address (resumes).
+	keeps  string
+	logger *slog.Logger
 
 	told sync.Map // the names of decoys that the log said an answer came behind (says)
 }
@@ -91,13 +95,58 @@ func helloForm(o *hellos.Option, fragment *tlsfrag.Fragment, own, ech bool) (str
 	return o.As, nil
 }
 
+// tlsTickets are what the ways of this program go on with earlier TLS sessions by.
+var tlsTickets carrier.Tickets
+
+// resumes has the way's connections go on with the TLS session of an earlier one to the same
+// address, of this way or of another that goes by the same certificates (o and ca): most of
+// the packets that a CDN's answer is are its certificates. Not where the name goes encrypted,
+// nor as Go's own TLS, which keep none.
+func (s *helloTLS) resumes(o carrier.Options, ca []byte) {
+	if len(o.ECH) > 0 || o.Fingerprint == carrier.FingerprintGo {
+		return
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%q %q %x ", s.host, o.Fingerprint, o.Pins)
+	h.Write(ca)
+	s.keeps = string(h.Sum(nil))
+}
+
+// goesWith is for how long the last message of a TLS handshake waits for the request that
+// comes next, to go with it.
+const goesWith = 3 * time.Millisecond
+
+// tlsAt is how TLS is made to at, by one connection, the one that is made in ctx.
+func (s *helloTLS) tlsAt(ctx context.Context, at transport.Address) carrier.Options {
+	o := s.tls
+	o.Together = goesWith
+	if d := shortOf(ctx); d != nil {
+		o.Small = d.small
+	}
+	if s.keeps != "" {
+		o.Tickets = tlsTickets.At(s.keeps + at.String())
+	}
+	return o
+}
+
+// resumed reports whether conn, which handshake made, goes on with an earlier TLS session.
+func resumed(conn net.Conn) bool {
+	if c, ok := conn.(shownConn); ok {
+		conn = c.Conn
+	}
+	return carrier.Resumed(conn)
+}
+
+// dear reports whether conn does not, and the next connection to the same address may.
+func (s *helloTLS) dear(conn net.Conn) bool { return s.keeps != "" && !resumed(conn) }
+
 // handshake makes TLS to at for the name, offering protocols, and returns the one
 // agreed on.
 func (s *helloTLS) handshake(ctx context.Context, at transport.Address, protocols []string) (conn net.Conn, agreed string, err error) {
 	if s.hello == hellos.Decoy {
 		conn, agreed, err = s.behindDecoy(ctx, at, protocols)
 	} else {
-		conn, agreed, err = s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) {
+		conn, agreed, err = s.tlsAt(ctx, at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
 			raw, err := s.below.DialStream(ctx, at)
 			if err != nil {
 				return nil, err
@@ -112,11 +161,6 @@ func (s *helloTLS) handshake(ctx context.Context, at transport.Address, protocol
 		return nil, "", fmt.Errorf("session %s: TLS at %s: %w", s.way, at.String(), err)
 	}
 	return conn, agreed, nil
-}
-
-// tlsOver makes TLS for the name over what dial makes.
-func (s *helloTLS) tlsOver(ctx context.Context, protocols []string, dial func(context.Context) (net.Conn, error)) (net.Conn, string, error) {
-	return s.tls.DialTLS(ctx, s.host, protocols, dial)
 }
 
 // begins is raw, just made, its first message, a ClientHello, to be sent in form,
@@ -199,7 +243,7 @@ var errNotMeant = errors.New("what the server answered is not what was meant: th
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
 	if len(ways.Names) == 0 {
-		return s.tlsOver(ctx, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
+		return s.tlsAt(ctx, at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
 	}
 	var errs []error
 	for left := ways.Names; len(left) > 0; {
@@ -261,7 +305,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		ttl  int
 		why  error // it goes on none
 	)
-	with := s.tls
+	with := s.tlsAt(ctx, at)
 	with.NameWithin = decoy.NameWithin
 	made, agreed, err := with.DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
 		raw, err := s.below.DialStream(ctx, at)

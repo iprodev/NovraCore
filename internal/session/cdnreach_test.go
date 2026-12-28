@@ -120,11 +120,15 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 	}
 	s := st.(*CDN)
 	defer s.Close()
-	conn, err := s.reach(ctx)
+	conn, at, err := s.reach(ctx)
 	if err != nil {
 		t.Fatalf("the CDN was not reached at its clean address: %v", err)
 	}
 	conn.Close()
+	if v, ok := cdnGood.Load(host); ok {
+		t.Fatalf("an address at which the server itself did not answer yet is remembered: %v", v)
+	}
+	at.answered()
 	if v, ok := cdnGood.Load(host); !ok || v.(goodAt).at.String() != "127.0.0.2:"+strconv.Itoa(port) {
 		t.Fatalf("the address that answered is not remembered: %v", v)
 	}
@@ -164,7 +168,7 @@ func TestCDNTriesItsCleanAddresses(t *testing.T) {
 	}
 	s = st.(*CDN)
 	defer s.Close()
-	if _, err := s.reach(ctx); err == nil {
+	if _, _, err := s.reach(ctx); err == nil {
 		t.Fatal("only: another address than the server's was tried")
 	}
 
@@ -248,7 +252,7 @@ func TestCDNSaysHowFarEachAddressGot(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer st.Close()
-		if conn, err := st.(*CDN).reach(ctx); err == nil {
+		if conn, _, err := st.(*CDN).reach(ctx); err == nil {
 			conn.Close()
 		}
 		time.Sleep(200 * time.Millisecond) // the others end

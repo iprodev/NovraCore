@@ -256,7 +256,7 @@ type WayLoss struct {
 // network that stops ways soon after they are made, or once they carry,
 // from one that went away.
 func (l *WayLoss) attrs() []any {
-	return []any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}
+	return append([]any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}, shortAttrs(l.Short)...)
 }
 
 func (l *WayLoss) Error() string { return l.Err.Error() }
