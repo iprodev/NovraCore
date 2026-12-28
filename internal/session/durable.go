@@ -499,7 +499,9 @@ type way struct {
 	// before the ping not yet answered (pace.go).
 	// askedCame, how much had come when the first of those not answered went.
 	flow                    flow
+	laid                    []laid
 	put, pingPut, askedCame uint64
+	pingGiven               given
 	// news is wayOptions'. movedOn is when its connection was last seen to
 	// carry while nothing was said over it, looked being how much it had by
 	// lookedAt, counted since lookedFor, the last word (look).
@@ -1997,7 +1999,7 @@ func (d *durable) readLoop(w *way) {
 						o.kick() // it may be late, and this one answers
 					}
 				}
-				w.passed(w.pingPut, at, now)
+				w.passed(w.pingPut, w.pingGiven, at, now)
 				if w.stalled {
 					// What it took before it stopped says nothing of now.
 					w.stalled, w.upSince = false, now
@@ -2278,7 +2280,7 @@ func (d *durable) owes(w *way) (since, heard time.Time, spare bool) {
 		since = w.askedAt
 	}
 	for _, s := range w.inflight {
-		if !s.came {
+		if len(w.laid) > 0 && s.put >= w.laid[0].put {
 			if since.IsZero() || s.at.Before(since) {
 				since = s.at
 			}
@@ -2544,14 +2546,20 @@ func (d *durable) writeLoop(w *way) {
 			// is room.
 			if d.mayCarry(w) {
 				var s span
+				again := false
 				room := d.roomOn(w, now)
 				chunk := min(chunk, uint64(step(room)))
 				switch {
 				case w.flow.under >= room:
-					if len(d.resend) > 0 && w.beyond(d.resend[0].from) {
+					gap := ^uint64(0)
+					if len(d.resend) > 0 {
+						gap = d.resend[0].from
+					}
+					if !w.tells(gap) {
 						w.pingNow = true
 					}
 				case len(d.resend) > 0:
+					again = true
 					s = d.resend[0]
 					s.to = min(s.to, s.from+chunk)
 					if d.resend[0].from = s.to; d.resend[0].from == d.resend[0].to {
@@ -2566,7 +2574,7 @@ func (d *durable) writeLoop(w *way) {
 					frame = append(frame, frameData, byte((8+n)>>8), byte(8+n))
 					frame = binary.BigEndian.AppendUint64(frame, s.from)
 					frame = append(frame, d.out[s.from-d.acked:s.to-d.acked]...)
-					w.goes(s, d.next < d.written || len(d.resend) > 0 || len(d.queue) > 0, now)
+					w.goes(s, again, d.next < d.written || len(d.resend) > 0 || len(d.queue) > 0, now)
 					sent = n
 					d.letOn()
 				}
@@ -2606,7 +2614,8 @@ func (d *durable) writeLoop(w *way) {
 					w.askedAt, w.askedCame = now, w.flow.came
 				}
 				w.pingAt, w.lastPing, w.pingToken, w.pingNow = now, now, uint64(now.UnixNano()), false
-				w.pingPut, w.pingFree = w.put, w.flow.under <= dataChunk
+				w.pingFree = w.flow.under <= dataChunk
+				w.pingPut, w.pingGiven = w.put, w.flow.give(0, w.flow.under > 0 && d.waiting() > 0, now)
 				d.spreadPing(w)
 				frame = append(frame, framePing, 0, 8)
 				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)

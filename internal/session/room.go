@@ -43,6 +43,8 @@ const (
 	turnFor = 50 * time.Millisecond
 )
 
+var simTurn, simPart = int(simF("NOVRA_SIMTURN", 2048)), simF("NOVRA_SIMPART", 16)
+
 var lead = uint64(simF("NOVRA_SIMLEAD", 16)) << 10
 
 // turn is a stream waiting to write n bytes, or let write them.
@@ -73,6 +75,10 @@ func (d *durable) ahead() (n, turn int, ok bool) {
 	room := d.roomOn(p, time.Now())
 	if room >= d.cfg.wayWindow {
 		return 0, 0, false
+	}
+	if t := simTurn; t > 0 {
+		n = min(max(room/int(simPart), t), 32<<10)
+		return n, n, true
 	}
 	n = max(room/aheadPart, aheadLeast)
 	return n, min(max(n/2, dnsTurn), slowTurn), true
