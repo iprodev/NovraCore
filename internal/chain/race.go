@@ -59,7 +59,8 @@ const readyEvery = 100 * time.Millisecond
 // Race tries the chains whose indexes are in order, in that order and a
 // little apart, and returns the first that connects. The first is started
 // at once. The next is started when the one started last has been tried
-// for after on its own, or at once when an attempt fails; with after zero, only
+// for after on its own, or at once when an attempt fails, and both of these where
+// the two come together; with after zero, only
 // when an attempt fails, so that one chain is tried at a time.
 //
 // holds says what each chain holds (see Holds), by its index; nil holds
@@ -184,8 +185,11 @@ func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) T
 	}
 
 	// due says that a chain is to be started as soon as one may be; asked
-	// again every so often where that is turn's to say.
-	due := true
+	// again every so often where that is turn's to say. dueAt is when the next is by the
+	// time, and two, that an attempt failed within a moment of that (after/20): the next is
+	// started for each, or which of the two came first would say when all that follow are.
+	due, two := true, false
+	var dueAt time.Time
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -194,12 +198,15 @@ func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) T
 	}()
 	for {
 		if due && len(waiting) > 0 && start() {
-			due = false
+			if two && len(waiting) > 0 {
+				start()
+			}
+			due, two = false, false
 			if after > 0 {
 				if timer != nil {
 					timer.Stop()
 				}
-				timer = time.NewTimer(after)
+				timer, dueAt = time.NewTimer(after), time.Now().Add(after)
 			}
 		}
 		if running == 0 {
@@ -239,6 +246,7 @@ func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) T
 				return Result{Index: order[o.at], Chain: o.ch, Failures: failed(order, failures), Done: done}
 			}
 			failures[o.at] = o.err
+			two = !due && timer != nil && time.Until(dueAt) <= after/20
 			due = true
 		}
 	}
