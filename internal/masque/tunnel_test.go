@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 	"github.com/quic-go/qpack"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/quicvarint"
 
 	"github.com/iprodev/novracore/internal/transport"
 )

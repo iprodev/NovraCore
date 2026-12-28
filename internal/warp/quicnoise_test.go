@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 )
 
 // The QUIC packet that goes first is one a QUIC server takes for the

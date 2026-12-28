@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go/http3"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/builtin"

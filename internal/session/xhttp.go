@@ -27,8 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/hellos"

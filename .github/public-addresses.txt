@@ -42,3 +42,7 @@
 # No machine's: a section of RFC 7766, half of IPv6, IPv6 that stands for IPv4
 # (NAT64), and the relays of 6to4 there are no more (RFC 7526)
 6.2.1.1 8000:: 64:ff9b::/96 192.88.99.0/24
+
+# No addresses, though they read as such: sections of RFCs in the comments of
+# quic-go (internal/quicgo)
+7.2.4.1 8.1.2.3 13.4.2.1

@@ -11,7 +11,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 )
 
 // What goes out on the wire, byte for byte. A change here is a change in

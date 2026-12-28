@@ -29,7 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 	"golang.org/x/net/http2"
 )
 

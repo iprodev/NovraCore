@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 )
 
 func TestProbe(t *testing.T) {

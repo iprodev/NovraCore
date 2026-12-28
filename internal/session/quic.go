@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"

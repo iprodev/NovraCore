@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 
