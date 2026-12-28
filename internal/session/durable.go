@@ -168,6 +168,12 @@ type durableConfig struct {
 	// ping each other in the first moment, which a web site and its
 	// visitor do not.
 	firstPing [2]time.Duration
+	// follows: this end's bytes go where the far end's come once nothing was heard for so
+	// long on the way they went on, nor of what went on it (follow); and rather on a way that
+	// was heard of so much later than another. The far end makes the ways, and lets them go:
+	// but where the network stops each connection after a second or two, this end is not told
+	// of each, and what it has to say went on one after another of those. 0: neither.
+	follows time.Duration
 }
 
 // The client gives a way up sooner than the server, which waits longer
@@ -182,7 +188,7 @@ var (
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 70 * time.Second, linger: 3 * time.Minute, pingJitter: 0.4,
-		firstPing: [2]time.Duration{time.Second, 4 * time.Second},
+		firstPing: [2]time.Duration{time.Second, 4 * time.Second}, follows: time.Second,
 	}
 )
 
@@ -422,9 +428,10 @@ type way struct {
 	dataAt, owedAt time.Time
 	// ports is wayOptions'; movedAt, when it last went on over another for
 	// nothing having come on the one it was on.
-	ports   ports
-	movedAt time.Time
-	shown   string // wayOptions'
+	ports    ports
+	ownPorts bool
+	movedAt  time.Time
+	shown    string // wayOptions'
 	// short, bundle and onMost are wayOptions'.
 	short  bool
 	bundle *bundle
@@ -491,6 +498,11 @@ type way struct {
 	askedFor uint64
 	fillLeft int
 	filled   int
+	// proving: the way is being tried by what it is filled with, and takes the session from
+	// no way over DNS that answers until it is known to carry (proved): it may be stopped
+	// a moment later. At the server's end (mayAsk) it is not known at first whether it is
+	// one, and that it carries is that the client's bytes, or its acks, come on it.
+	proving, mayAsk bool
 	// wakes counts how often its writer woke, for what tests see.
 	wakes    atomic.Uint64
 	progress time.Time // when what it carried last arrived, or it began to carry
@@ -906,14 +918,20 @@ type wayOptions struct {
 	fills   bool
 	ask     uint32
 	instead bool
+	// mayAsk, at the server's end: the client may ask for it to be filled with its first
+	// frames.
+	mayAsk bool
 	// meter counts the packets of the way's connections.
 	meter *wire.Meter
 	// news, if set, is when what carries the way last had an answer from the
 	// server that says nothing of the session: one to a request that took some
 	// of its bytes.
 	news func() time.Time
-	// ports, if set, is what goes on over another of the server's ports.
-	ports ports
+	// ports, if set, is what goes on over another of the server's ports; or, ownPorts, of
+	// the device's: such a one is mostly not answered where the network stopped the one
+	// before, and another connection is, so that it is made at the same time (nextPort).
+	ports    ports
+	ownPorts bool
 	// shown is the name a decoy showed on it (transport.Shows).
 	shown string
 	// limits, if not nil, is what was learned of how much a connection like the way's
@@ -958,7 +976,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -970,7 +988,8 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		w.padFirst = padFirst
 	}
 	if w.fills && (w.pads || w.short) && !w.last {
-		w.ask = o.ask
+		w.ask, w.mayAsk = o.ask, o.mayAsk
+		w.proving = (w.ask > 0 || w.mayAsk) && !o.instead
 	}
 	// Split between its ways, the session needs each way's round trip
 	// from the start, to share its bytes between them by it.
@@ -1009,11 +1028,11 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		d.passOver(d.primary)
 		d.primary = w
 	}
-	if d.primary == nil || d.primary.last && (!last || d.primary.stalled) {
+	if d.primary == nil || d.primary.last && (!last && !w.proving || d.primary.stalled) {
 		// A way that is not over DNS takes the session's bytes from
 		// one that is as soon as it comes: it was just made, and so it
-		// works. Should it stall, they go back. So does a newer way
-		// over DNS from the one before.
+		// works, unless it is being tried yet (proving). Should it stall, they go
+		// back. So does a newer way over DNS from the one before.
 		if d.primary != nil && !last {
 			d.log.Debug("a way not over DNS carries the session")
 		}
@@ -1272,11 +1291,16 @@ func (d *durable) asksPortAgain(w *way, now time.Time) (in time.Duration, again 
 	return max(d.portSilentAfter(w)/2-now.Sub(quiet), 0), true
 }
 
-// nextPort has w go on over another of its server's ports. Under mu.
+// nextPort has w go on over another of its server's ports; or of the device's, and another
+// connection be made beside it (wayOptions.ownPorts). Under mu.
 func (d *durable) nextPort(w *way, now time.Time) {
 	w.movedAt = now
 	w.ports.Stopped()
 	d.log.Debug("nothing comes on the server's port any more though an answer is due: the way goes on over another", w.said("in a row", w.ports.InARow())...)
+	if w.ownPorts && w.onChoke != nil && !w.chokeSaid && !w.leaving {
+		w.chokeSaid = true
+		go w.onChoke(w)
+	}
 }
 
 // trying reports whether w, on which an answer is due since asked, may yet
@@ -1337,10 +1361,11 @@ func (d *durable) chokeAfter(w *way, now time.Time) time.Duration {
 // takes to answer now, or what goes on it to come. An upload that fills the line
 // has some of what goes on w lost, too, and sent again one, two and four seconds
 // later: w is not stopped for that. 0 where w carries the session itself, or that
-// one is silent for so long that it may be stopped. Under mu.
+// one is silent for so long that it may be stopped; or is over DNS and w is not: what
+// waits there waits for queries to be asked, and the line is free. Under mu.
 func (d *durable) behind(w *way, now time.Time) time.Duration {
 	p := d.primary
-	if p == nil || p == w || d.split || p.stalled || p.silentFor(now) >= max(d.cfg.chokeAfter, 4*p.ownRTT()) {
+	if p == nil || p == w || d.split || p.stalled || p.last && !w.last || p.silentFor(now) >= max(d.cfg.chokeAfter, 4*p.ownRTT()) {
 		return 0
 	}
 	return max(p.takes(), p.silentFor(now), p.flow.takes(now))
@@ -1493,10 +1518,12 @@ func (d *durable) lateSince(now time.Time) (since time.Time) {
 
 // best is the way to carry the session's bytes in standby: of those that
 // answer, one heard of since another was asked that is late (lateSince), of
-// those one not over DNS, of those one that did not stop lately (settled), and
-// of those the quickest. Under mu.
+// those one not over DNS, of those one that did not stop lately (settled), of
+// those, at the server's end, one heard of just now (durableConfig.follows), and of
+// those the quickest. Under mu.
 func (d *durable) best() *way {
-	late := d.lateSince(time.Now())
+	now := time.Now()
+	late := d.lateSince(now)
 	var b *way
 	for _, w := range d.ways {
 		switch {
@@ -1512,8 +1539,12 @@ func (d *durable) best() *way {
 				b = w
 			}
 		case b.last != w.last:
-			if b.last {
-				b = w
+			dns, other := b, w
+			if w.last {
+				dns, other = w, b
+			}
+			if b = other; other.isTried(now) {
+				b = dns
 			}
 		case b.short != w.short:
 			// The one of short connections, but where the other was heard of since: it
@@ -1527,6 +1558,11 @@ func (d *durable) best() *way {
 			}
 		case b.settled() != w.settled():
 			if w.settled() {
+				b = w
+			}
+		case d.cfg.follows > 0 && b.heard.Sub(w.heard).Abs() >= d.cfg.follows:
+			// The far end may have let go the one that was not heard of since.
+			if w.heard.After(b.heard) {
 				b = w
 			}
 		case w.base() > 0 && (b.base() == 0 || w.base() < b.base()):
@@ -1553,7 +1589,7 @@ func (d *durable) reconsider(now time.Time) {
 	if p.last {
 		var to *way
 		for _, w := range d.ways {
-			if w.last || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() || !w.answersNow(now) {
+			if w.last || w.isTried(now) || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() || !w.answersNow(now) {
 				continue
 			}
 			if to == nil || w.base() > 0 && (to.base() == 0 || w.base() < to.base()) {
@@ -1572,7 +1608,7 @@ func (d *durable) reconsider(now time.Time) {
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.last || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) || !w.answersNow(now) {
+		if w == p || w.last || w.isTried(now) || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) || !w.answersNow(now) {
 			continue
 		}
 		if to == nil || w.takes() < to.takes() {
@@ -1843,10 +1879,14 @@ func (d *durable) readLoop(w *way) {
 			continue
 		}
 		w.heard, w.chokeSaid = now, false
+		if w.proving && w.provedBy(typ) {
+			d.proved(w)
+		}
 		ok := true
 		switch typ {
 		case frameData:
 			d.brought(w, now)
+			d.follow(w, now)
 			ok = len(p) > 8 && d.take(binary.BigEndian.Uint64(p), p[8:])
 		case frameAck:
 			ok = len(p) == 16 && d.ackFrom(binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), now)
@@ -1953,6 +1993,62 @@ func (d *durable) brought(w *way, now time.Time) {
 	first := !w.dataAt.After(w.lastPing)
 	if w.used(now); first && d.cfg.soonPing > 0 {
 		w.kick()
+	}
+}
+
+// follow has this end's bytes go on w from now on, on which some of the far end's just came,
+// where nothing came for d.cfg.follows on the way they go on, nor any word of what is under
+// way there: the far end has let that one go, and its word of it was lost, as where a network
+// stops each connection after a second or two. What is under way there goes again. Under mu.
+func (d *durable) follow(w *way, now time.Time) {
+	p := d.primary
+	if d.cfg.follows <= 0 || d.split || p == nil || p == w || w.gone || w.leaving || w.stalled ||
+		now.Sub(p.heard) < d.cfg.follows || p.inflightLen > 0 && now.Sub(p.arrived) < d.cfg.follows {
+		return
+	}
+	if d.primary = w; p.inflightLen > 0 {
+		d.passOver(p)
+	}
+	d.kickCarriers()
+}
+
+// provedBy reports whether w, one that is being tried, is known to carry now that a frame of
+// typ came on it: all it was filled with did; or, at the server's end, the client has its
+// bytes go on it, or did not ask for it to be filled.
+func (w *way) provedBy(typ byte) bool {
+	switch {
+	case !w.mayAsk:
+		return w.askedFor > 0 && w.got.Load() >= w.askedFor
+	case typ == framePing:
+		return w.filled == 0
+	}
+	return typ == frameData || typ == frameAck
+}
+
+// provesFor is how long a way that is being tried leaves the session to one over DNS at the
+// most: one that answers for so long, on a slow line, carries.
+const provesFor = 10 * time.Second
+
+// isTried reports whether w is being tried yet (proving).
+func (w *way) isTried(now time.Time) bool { return w.proving && now.Sub(w.began) < provesFor }
+
+// proved has w, one that was tried, take the session from a way over DNS. Under mu.
+func (d *durable) proved(w *way) {
+	w.proving = false
+	if p := d.primary; p == nil || !p.last || w.last || w.gone || w.leaving || w.stalled {
+		return
+	}
+	d.log.Debug("a way not over DNS carries the session")
+	d.primary = w
+	d.kickCarriers()
+}
+
+// inUse is proved for w where whoever tried it takes it for one that carries.
+func (d *durable) inUse(w *way) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if w.proving {
+		d.proved(w)
 	}
 }
 

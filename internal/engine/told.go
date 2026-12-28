@@ -72,6 +72,9 @@ type attempt struct {
 	texts string
 	// short is transport.WayNews.Short.
 	short *transport.ShortWay
+	// trouble is how long after the session's trouble began a way over DNS made for that was
+	// up, or came to nothing (besideDNS); 0 for any other.
+	trouble time.Duration
 }
 
 // KeptMemory keeps what the engine gives it between runs, by a name of the
@@ -167,7 +170,7 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 	if _, went := a.phases[phase.Decoy]; form == config.FormDecoy && !went && a.shown == "" && len(a.names) == 0 {
 		form = config.FormWhole // none could go: the hello went as it is
 	}
-	try = relay.Try{Way: way, Form: form, Port: port, Phases: maps.Clone(a.phases), Names: namesOf(a), Texts: a.texts}
+	try = relay.Try{Way: way, Form: form, Port: port, Phases: maps.Clone(a.phases), Names: namesOf(a), Texts: a.texts, TroubleMS: int(a.trouble.Milliseconds())}
 	delete(try.Phases, phase.Decoy)
 	switch {
 	case a.err == nil:
@@ -290,8 +293,8 @@ func (e *Engine) fateOf(s *session, network string, c config.Chain, n transport.
 		a.took, a.phases, a.names, a.texts = m.a.took, m.a.phases, m.a.names, m.a.texts
 	}
 	u.mu.Unlock()
-	if !made && a.proof.health == healthUnknown {
-		return
+	if !made && (a.proof.health == healthUnknown || n.Left && n.Lived < transport.YoungFor) {
+		return // or one of many, each made anew in time: how many there were is told with the way (limitTold)
 	}
 	e.keepTry(s, network, c, a)
 	s.tellSoon(made && n.Held)

@@ -262,6 +262,30 @@ func TestRaceAFailureStartsTheNextAtOnce(t *testing.T) {
 	}
 }
 
+// An attempt that fails just as the next is to be started by the time has another started
+// beside that one, as where it fails a moment after: when those that follow have their turn
+// is no matter of which came first.
+func TestRaceAFailureAsTheNextIsDue(t *testing.T) {
+	const after = time.Second
+	for _, early := range []time.Duration{20 * time.Millisecond, -20 * time.Millisecond} {
+		f := newField(t, 4)
+		results := f.race(context.Background(), []int{0, 1, 2, 3}, after)
+		f.started()
+		time.Sleep(time.Until(f.began.Add(f.when(0) + after - early)))
+		f.end[0] <- errors.New("timed out")
+		f.started()
+		f.started()
+		if first, second := f.when(1)-f.when(0), f.when(2)-f.when(0); first > after+after/10 || second > after+after/10 {
+			t.Errorf("failing %v before the next was due, the two were started after %v and %v", early, first, second)
+		}
+		if f.started(); f.when(3)-f.when(0) < 2*after-after/10 {
+			t.Errorf("the one after them was started after %v", f.when(3)-f.when(0))
+		}
+		f.end[3] <- nil
+		over(t, outcome(t, results))
+	}
+}
+
 // What an attempt that lost builds after all is closed, and the race is
 // over only once it has been.
 func TestRaceClosesWhatTheLosersBuild(t *testing.T) {

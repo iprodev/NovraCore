@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package limits is what was learned, on one network and of one kind of way over
-// TCP, of how much the network lets a connection carry before it stops it without a
-// word. Some stop each after so many packets, or so many bytes, or so long. Which of
-// these it goes by is not known, and need not be: of a connection it stopped all three
-// are, and one that is made anew at half of what the least were is made anew in time.
+// Package limits is what was learned, on one network and of one way over TCP or HTTP/3, of
+// how much the network lets a connection carry before it stops it without a word. Some stop
+// each after so many packets, or so many bytes, or so long. Which of these it goes by is
+// not known, and need not be: of a connection it stopped all three are, and one that is
+// made anew at half of what the least were is made anew in time.
+//
+// Over HTTP/3 it is by time (ByTime): one after a second and a half, the next after three.
+//
+// Each way has its own: a way is one form, to one server. What the network does to one
+// that shows its name it may not do to one that hides it, and where the one is of no use
+// over short connections the other may be. Until a connection of its own was stopped a
+// way goes by what others of its kind were let carry (Kin).
+//
 // (What goes over UDP has the like for its ports, package udpway.)
 package limits
 
@@ -56,16 +64,25 @@ const (
 	// farther for each that did not: that is by chance. (One stopped over a port that another
 	// had a while before is not told of at all: the network may have counted on from there.)
 	// Where what is left for one is not worth it the network goes by something else, by time
-	// perhaps: none are tried again for shortRest.
+	// perhaps: none are tried again for the first of shortRests, and for the next each time
+	// after. But once sooner, where after the first time a whole connection of the way was
+	// stopped after shortMore times as many packets as they had been found to be: they were
+	// judged by too few.
 	shortKept    = 24
 	shortFarther = 3
-	shortRest    = time.Hour
-	// stopsKept is how many of the connections stopped are kept, and packetTakes how
+	shortMore    = 1.5
+	// stopsKept is how many of the connections stopped are kept, stopsLeft, how many of them
+	// for the next run, beside those that carried the most and the least; and packetTakes how
 	// many bytes a packet stands for where packets are not counted, both ways
 	// together.
 	stopsKept   = 16
+	stopsLeft   = 4
 	packetTakes = 650
 )
+
+// shortRests is for how long short connections of a way are not tried again after they were
+// found to be of no use, the first time, the second, and so on.
+var shortRests = [...]time.Duration{2 * time.Minute, 10 * time.Minute, 20 * time.Minute, 40 * time.Minute, time.Hour}
 
 // Carried is how much a connection carried, both ways together, until something last
 // came on it.
@@ -113,6 +130,16 @@ type Learned struct {
 	Short   bool      `json:"short,omitempty"`
 	Fewer   int       `json:"fewer,omitempty"`
 	NoShort time.Time `json:"no_short,omitzero"`
+	// Rests is how often in a row there were to be none; Judged, after how many packets the
+	// network stopped one when that was found, and Sooner, that they were tried again before
+	// the first rest was over.
+	Rests  int  `json:"rests,omitempty"`
+	Judged int  `json:"judged,omitempty"`
+	Sooner bool `json:"sooner,omitempty"`
+	// Alone: what is known of others of the kind says nothing of the way (Kin).
+	Alone bool `json:"alone,omitempty"`
+	// At is when that of the short ones was learned last, or that one carried on (Opened).
+	At time.Time `json:"at,omitzero"`
 }
 
 // shortOne is a short connection that is over: how many packets went and came on it, and
@@ -122,17 +149,33 @@ type shortOne struct {
 	stopped bool
 }
 
-// Stale reports whether so long has passed since a connection was last stopped that
-// what was learned says nothing of now.
-func (l Learned) Stale(now time.Time) bool {
-	return (len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor) && now.Sub(l.Loose) >= looseFor
+// Last is when any of it was learned last.
+func (l Learned) Last() time.Time {
+	last := later(l.Loose, l.At)
+	if n := len(l.Stops); n > 0 {
+		last = later(last, l.Stops[n-1].At)
+	}
+	return last
 }
 
-// Limits is what was learned. All the ways of the kind on the network have it
-// together. A nil Limits has learned nothing, and learns nothing.
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// Stale reports whether so long has passed since a connection was last stopped that
+// what was learned says nothing of now.
+func (l Learned) Stale(now time.Time) bool { return now.Sub(l.Last()) >= learnedFor }
+
+// Limits is what was learned of one way. A nil Limits has learned nothing, and learns
+// nothing.
 type Limits struct {
-	log  *slog.Logger
-	keep func()
+	log   *slog.Logger
+	keep  func()
+	kin   *Kin   // the ways of its kind on the network; nil: it goes by its own alone
+	turns *Turns // of all ways there that short connections are tried of; nil: none waits
 
 	mu    sync.Mutex
 	stops []Stop // the last, the oldest first
@@ -144,14 +187,31 @@ type Limits struct {
 	// since how many of those the first was; loose is Learned.Loose.
 	chances, sinceChance int
 	loose                time.Time
-	// short, fewer and noShort are Learned's, and lately the last short connections.
+	// short, fewer, noShort, rests, judged, sooner and at are Learned's, and lately the last
+	// short connections.
 	short   bool
 	fewer   int
 	noShort time.Time
+	rests   int
+	judged  int
+	sooner  bool
+	at      time.Time
 	lately  []shortOne
 	// shortDid is that short connections were seen to carry (ShortDid), in this run or, the
 	// session having gone over them, in the last.
 	shortDid bool
+	// alone: what others of its kind did says nothing of the way any more. One of its own
+	// connections was stopped, or carried on where theirs were.
+	alone bool
+	// By time (bytime.go): suspects are those that may have been stopped; trying, that one
+	// goes on for longer to see whether it is, grown, how many did so, and tries, how often
+	// one was stopped at that.
+	byTime   bool
+	suspects []suspect
+	trying   bool
+	grown    int
+	tries    int
+	soonest  time.Time // since when each is to be let go as soon as can be; zero while none is
 	// live are the connections there are, and passed how much each of those carried
 	// that ended within passedFor.
 	live   map[*Conn]struct{}
@@ -185,7 +245,11 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 		l.known = max(kept.Known, 1)
 		l.after, l.bytes, l.loose = min(max(kept.After, 0), offAfter), kept.Bytes, kept.Loose
 		l.short, l.fewer, l.noShort = kept.Short, max(kept.Fewer, 0), kept.NoShort
-		l.shortDid = l.short
+		l.rests, l.judged, l.sooner, l.at = max(kept.Rests, 0), kept.Judged, kept.Sooner, kept.At
+		l.shortDid, l.alone = l.short, kept.Alone || len(l.stops) > 0
+		if !slices.ContainsFunc(l.stops, func(s Stop) bool { return time.Since(s.At) < learnedFor }) {
+			l.stops, l.known, l.after, l.bytes, l.alone = nil, 0, 0, 0, kept.Alone
+		}
 	}
 	return l
 }
@@ -194,8 +258,33 @@ func New(kept Learned, log *slog.Logger, keep func()) *Limits {
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Learned{Stops: slices.Clone(l.stops), After: l.after, Bytes: l.bytes, Known: l.known, Loose: l.loose,
-		Short: l.short, Fewer: l.fewer, NoShort: l.noShort}
+	return Learned{Stops: l.stopsLeftLocked(), After: l.after, Bytes: l.bytes, Known: l.known, Loose: l.loose,
+		Short: l.short, Fewer: l.fewer, NoShort: l.noShort, Rests: l.rests, Judged: l.judged, Sooner: l.sooner, Alone: l.alone, At: l.at}
+}
+
+// stopsLeftLocked are those of the stops that are kept for the next run: the last, and of
+// those before the ones that say the most and the least. Under l.mu.
+func (l *Limits) stopsLeftLocked() []Stop {
+	n := max(0, len(l.stops)-stopsLeft)
+	most, fewest, shortest := 0, 0, 0
+	for i, s := range l.stops[:n] {
+		if s.packets() < Few && (s.packets() > l.stops[most].packets() || l.stops[most].packets() >= Few) {
+			most = i
+		}
+		if s.packets() < l.stops[fewest].packets() {
+			fewest = i
+		}
+		if s.Lived < l.stops[shortest].Lived {
+			shortest = i
+		}
+	}
+	var out []Stop
+	for i, s := range l.stops {
+		if i >= n || i == most || i == fewest || i == shortest {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Carries notes a connection made at made, of which carried says how much it has
@@ -228,14 +317,20 @@ func (c *Conn) End(last Carried) {
 }
 
 // Renew is when a connection is to be made anew: once it is so old, or has carried so
-// many bytes; 0, not by that. changed is closed when that is another.
+// many bytes; 0, not by that. changed is closed when that is another by what the way
+// itself did.
 func (l *Limits) Renew() (after time.Duration, bytes uint64, changed <-chan struct{}) {
 	if l == nil {
 		return 0, 0, nil
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.after, l.bytes, l.changed
+	after, bytes, changed = l.after, l.bytes, l.changed
+	alone := l.alone
+	l.mu.Unlock()
+	if !alone && after == 0 && bytes == 0 {
+		_, after, bytes = l.kin.most(l, time.Now())
+	}
+	return after, bytes, changed
 }
 
 // Trying reports whether a connection now goes on for longer than half of what the least
@@ -247,6 +342,9 @@ func (l *Limits) Trying() bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.byTime {
+		return l.trying
+	}
 	least := l.leastLocked(time.Now(), learnedFor)
 	return least.Lived > 0 && l.after > max(least.Lived/2, 1)
 }
@@ -278,6 +376,10 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 		return false
 	}
 	l.told = append(l.told[max(0, len(l.told)-stopsKept):], made)
+	if l.byTime {
+		l.stoppedByTime(made, s, now)
+		return true
+	}
 	if chance {
 		l.chanceLocked(now)
 	}
@@ -286,6 +388,11 @@ func (l *Limits) Stopped(made time.Time, idle time.Duration, s Carried) bool {
 	}
 	if len(l.stops) > 0 {
 		l.again++
+	}
+	l.alone = true
+	if n := s.packets(); l.rests == 1 && !l.sooner && now.Before(l.noShort) && n < Few && float64(n) >= shortMore*float64(l.judged) {
+		l.sooner, l.noShort, l.stops = true, time.Time{}, nil
+		l.log.Info("a connection was let carry more than short ones were judged by: they are tried once more", "after packets", n, "judged by", l.judged)
 	}
 	l.stops = slices.DeleteFunc(l.stops, func(s Stop) bool { return now.Sub(s.At) >= learnedFor })
 	l.stops = append(l.stops, Stop{At: now, Carried: s})
@@ -331,13 +438,30 @@ func (l *Limits) leastLocked(now time.Time, d time.Duration) (least Carried) {
 	return least
 }
 
-// fewLocked is after how few packets the network stops a connection, fewer than Few; 0
-// where it is not known to. Under l.mu.
-func (l *Limits) fewLocked(now time.Time) (few int) {
+// others is after how few packets the network stopped connections of others of the kind, the
+// most of it, where none of this way's was stopped yet, and no more is known of it; else 0.
+// Not under l.mu.
+func (l *Limits) others(now time.Time) int {
+	l.mu.Lock()
+	alone := l.alone
+	l.mu.Unlock()
+	if alone {
+		return 0
+	}
+	few, _, _ := l.kin.most(l, now)
+	return few
+}
+
+// fewLocked is after how few packets the network stops a connection, fewer than Few, by
+// those of the way itself or else as others says; 0 where it is not known to. Under l.mu.
+func (l *Limits) fewLocked(now time.Time, others int) (few int) {
 	for _, s := range l.stops {
 		if n := s.packets(); n < Few && now.Sub(s.At) < learnedFor && (few == 0 || n < few) {
 			few = n
 		}
+	}
+	if few == 0 {
+		few = others
 	}
 	if few == 0 || l.fewer == 0 {
 		return few
@@ -351,31 +475,51 @@ func (l *Limits) Few() int {
 	if l == nil {
 		return 0
 	}
-	now := time.Now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if now.Before(l.noShort) {
-		return 0
-	}
-	return l.fewLocked(now)
+	return l.few(l.others(time.Now()))
 }
 
-// GoShort has the session go over short connections from now on, where connections are
-// known to be stopped after few packets; no other way is known to carry it. It reports
-// whether it is to.
-func (l *Limits) GoShort() bool {
+// FewOwn is Few by the way's own connections alone.
+func (l *Limits) FewOwn() int {
 	if l == nil {
+		return 0
+	}
+	return l.few(0)
+}
+
+func (l *Limits) few(others int) int {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byTime || now.Before(l.noShort) {
+		return 0
+	}
+	return l.fewLocked(now, others)
+}
+
+// MayGoShort reports whether the session may go over short connections of the way, where
+// connections are known to be stopped after few packets: those that were seen to carry, and
+// others in their turn (Turns).
+func (l *Limits) MayGoShort() bool {
+	if l == nil || l.Few() == 0 {
 		return false
 	}
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	few := l.fewLocked(now)
-	if few == 0 || now.Before(l.noShort) {
+	return l.short || l.turns.may(now)
+}
+
+// GoShort has the session go over short connections from now on, where it may; no other way
+// is known to carry it. It reports whether it is to.
+func (l *Limits) GoShort() bool {
+	if !l.MayGoShort() {
 		return false
 	}
+	few := l.Few()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if !l.short {
-		l.short = true
+		l.short, l.at = true, time.Now()
 		l.log.Info("the network stops each connection after few packets, and no other way carries: the session goes over short ones, each let go before", "packets", few)
 		l.changedLocked()
 	}
@@ -388,12 +532,14 @@ func (l *Limits) Short() (packets int, on bool) {
 	if l == nil {
 		return 0, false
 	}
+	now := time.Now()
+	others := l.others(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.short {
 		return 0, false
 	}
-	packets = l.fewLocked(time.Now())
+	packets = l.fewLocked(now, others)
 	return packets, packets > 0
 }
 
@@ -415,7 +561,10 @@ func (l *Limits) ShortDid() {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.shortDid = l.short
+	if l.shortDid = l.short; l.short {
+		l.rests, l.sooner = 0, false
+		l.turns.did()
+	}
 }
 
 // ShortOver notes that a short connection is over, on which so many packets went and came;
@@ -424,6 +573,8 @@ func (l *Limits) ShortOver(packets int, stopped bool) {
 	if l == nil || packets <= 0 {
 		return
 	}
+	now := time.Now()
+	others := l.others(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.lately = append(l.lately, shortOne{packets, stopped})
@@ -431,17 +582,17 @@ func (l *Limits) ShortOver(packets int, stopped bool) {
 	if !stopped {
 		return
 	}
-	was, n := l.fewLocked(time.Now()), l.latelyFewLocked()
+	was, n := l.fewLocked(now, others), l.latelyFewLocked()
 	if n == 0 || was > 0 && n >= was {
 		return
 	}
-	l.fewer = n
+	l.fewer, l.at = n, now
 	l.log.Debug("the network stops short connections too: each is to carry less", "packets", n, "before", was)
 	l.keepLocked()
 }
 
 // ShortStopped reports whether short connections were found to be stopped as well, after
-// fewer packets than was known of others.
+// fewer packets than was known of whole ones.
 func (l *Limits) ShortStopped() bool {
 	if l == nil {
 		return false
@@ -449,6 +600,35 @@ func (l *Limits) ShortStopped() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.fewer > 0
+}
+
+// NoShortFor is for how long there are to be no short connections, from when that was found
+// (shortRests); 0 where there may be.
+func (l *Limits) NoShortFor() time.Duration {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !time.Now().Before(l.noShort) {
+		return 0
+	}
+	return shortRests[min(max(l.rests, 1), len(shortRests))-1]
+}
+
+// Useless reports whether the network stops each of the way's connections after a little, and
+// short ones were of no use lately either: another way is to be looked for.
+func (l *Limits) Useless() bool {
+	if l == nil {
+		return false
+	}
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !now.Before(l.noShort) {
+		return false
+	}
+	return l.byTime || l.fewLocked(now, 0) > 0
 }
 
 // NoShorts reports whether short connections were found to be stopped as well, however
@@ -486,15 +666,32 @@ func (l *Limits) latelyFewLocked() int {
 	return 0
 }
 
-// NoShort has the session go over short connections no more for shortRest: what is left
-// for one is not worth it.
-func (l *Limits) NoShort() {
+// NoShort has the session go over short connections of the way no more for a while
+// (shortRests): they were tried, and what is left for one is not worth it.
+func (l *Limits) NoShort() { l.noShorts(true) }
+
+// NotWorth is NoShort where they need not be tried to know that: the next of another way
+// does not wait for it (Turns).
+func (l *Limits) NotWorth() { l.noShorts(false) }
+
+func (l *Limits) noShorts(tried bool) {
+	now := time.Now()
+	others := l.others(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.noShort, l.fewer, l.lately, l.shortDid = time.Now().Add(shortRest), 0, nil, false
+	if now.Before(l.noShort) {
+		return // said so
+	}
+	rest := shortRests[min(l.rests, len(shortRests)-1)]
+	l.judged = l.fewLocked(now, others)
+	l.rests++
+	l.noShort, l.fewer, l.lately, l.shortDid, l.at = now.Add(rest), 0, nil, false, now
 	if l.short {
 		l.short = false
-		l.log.Info("short connections are stopped as well, however little each carries: the network goes by something else, and the session goes over a connection as before", "for", shortRest.String())
+		l.log.Info("short connections of the way are stopped as well, however little each carries: the network goes by something else, and it goes over a connection as before", "for", rest.String())
+	}
+	if tried {
+		l.turns.failed(now)
 	}
 	l.changedLocked()
 }
@@ -509,6 +706,8 @@ func (l *Limits) Opened(packets int) {
 	}
 	l.short, l.fewer, l.lately, l.stops, l.known = false, 0, nil, nil, 0
 	l.after, l.bytes = 0, 0
+	l.rests, l.sooner, l.noShort = 0, false, time.Time{}
+	l.alone, l.at = true, time.Now()
 	l.changedLocked()
 }
 
@@ -526,9 +725,21 @@ func (l *Limits) Anew() {
 		return
 	}
 	now := time.Now()
+	after, bytes, _ := l.Renew()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.anew++
+	if !l.alone && (after > 0 || bytes > 0) {
+		// It was let be as long as others of its kind were not: from here on it goes by its own.
+		l.alone, l.after, l.bytes, l.known, l.calm = true, after, bytes, 1, 0
+		if l.byTime {
+			l.stops = []Stop{{At: now, Carried: Carried{Lived: 2 * after}}}
+		}
+	}
+	if l.byTime {
+		l.anewByTime(now)
+		return
+	}
 	if l.after == 0 && l.bytes == 0 {
 		return
 	}

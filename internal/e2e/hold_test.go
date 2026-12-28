@@ -102,7 +102,7 @@ type holdBench struct {
 	echo, socks   string
 }
 
-func newHoldBench(t *testing.T, ctx context.Context, ways config.WaysSettings, other time.Duration) *holdBench {
+func newHoldBench(t *testing.T, ctx context.Context, ways config.WaysSettings, fades, other time.Duration) *holdBench {
 	t.Helper()
 	dir := t.TempDir()
 	priv, _, _ := server.GenerateKey()
@@ -145,10 +145,10 @@ func newHoldBench(t *testing.T, ctx context.Context, ways config.WaysSettings, o
 		t.Fatalf("the link's ways: %v", p.Chains)
 	}
 	b := &holdBench{
-		fading: newFadingWay(t, "127.0.0.1:0", fmt.Sprintf("127.0.0.1:%d", tlsPort), 1500*time.Millisecond),
+		fading: newFadingWay(t, "127.0.0.1:0", fmt.Sprintf("127.0.0.1:%d", tlsPort), fades),
 		echo:   echoServer(t),
 	}
-	b.xhttp = newFadingWay(t, "127.0.0.1:0", fmt.Sprintf("127.0.0.1:%d", xPort), 1500*time.Millisecond)
+	b.xhttp = newFadingWay(t, "127.0.0.1:0", fmt.Sprintf("127.0.0.1:%d", xPort), fades)
 	b.other = newFadingWay(t, "127.0.0.2:0", fmt.Sprintf("127.0.0.1:%d", tlsPort), other)
 	through := func(c config.Chain, addr string) config.Chain {
 		var opts map[string]any
@@ -234,10 +234,11 @@ func waitSteadiness(t *testing.T, eng *engine.Engine, want string, within time.D
 }
 
 // Where a network stops the ways to an address a second and a half after
-// each is made, whatever they speak, the session moves, each going silent
-// in turn, to a way of another kind beside it, and so to the way to another
-// address, which holds; the faded address is left alone soon: what is asked
-// through the tunnel is answered from then on.
+// each is made, whatever they speak, the session goes over short connections
+// there, each going silent in turn, while a way to another address is made
+// beside it. That one holds: once it has for twenty seconds, its kind having been
+// stopped within seconds just before, it has the session, and the faded address
+// is left alone: what is asked through the tunnel is answered all along.
 func TestWaysThatDoNotHoldAreLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -249,27 +250,27 @@ func TestWaysThatDoNotHoldAreLeft(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
-			b := newHoldBench(t, ctx, tc.ways, 0)
+			b := newHoldBench(t, ctx, tc.ways, 1500*time.Millisecond, 0)
 			start := time.Now()
-			go b.askFor(30 * time.Second) // an application keeps asking
-			for b.other.made.Load() == 0 || !b.ask() {
+			go b.askFor(60 * time.Second) // an application keeps asking
+			faded := func() int64 { return b.fading.made.Load() + b.xhttp.made.Load() }
+			for before := faded(); ; before = faded() {
+				time.Sleep(5 * time.Second)
+				if faded()-before <= 1 && b.other.made.Load() > 0 && b.ask() {
+					break
+				}
 				if time.Since(start) > 60*time.Second {
 					st := b.eng.Status()
 					t.Fatalf("not on the way to the other address in 60 s: %s over %s, %d connections to it", st.StateName, st.Chain, b.other.made.Load())
 				}
-				time.Sleep(300 * time.Millisecond)
 			}
-			t.Logf("moved %v after connecting, %d connections made to the faded address", time.Since(start).Round(100*time.Millisecond), b.fading.made.Load()+b.xhttp.made.Load())
-			time.Sleep(2 * time.Second)
-			before := b.fading.made.Load() + b.xhttp.made.Load()
+			t.Logf("left the faded address alone %v after connecting, %d connections having been made to it", time.Since(start).Round(100*time.Millisecond)-5*time.Second, faded())
+			before := faded()
 			answered, asked := b.askFor(15 * time.Second)
 			if answered < asked*9/10 {
 				t.Errorf("%d of %d asked were answered after the move", answered, asked)
 			}
-			// The way in use may be stopped once or twice more, and made
-			// again, before the session is moved off it to the one that
-			// holds, ready beside it by then.
-			if made := b.fading.made.Load() + b.xhttp.made.Load() - before; made > 2 {
+			if made := faded() - before; made > 2 {
 				t.Errorf("%d more connections were made to the faded address after the move", made)
 			}
 			if st := b.eng.Status(); st.State != engine.StateConnected {
@@ -279,20 +280,29 @@ func TestWaysThatDoNotHoldAreLeft(t *testing.T) {
 	}
 }
 
-// Where every address's ways fade, the engine says the ways do not hold,
-// and makes them again less and less often.
+// Where every address's ways fade, and too soon for short connections to be of
+// use, each way has them tried, and once more soon; then the engine says that the
+// ways do not hold, and stays where it is, making a connection only as the one
+// before is lost, with an application asking all along.
 func TestWaysThatNeverHold(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	b := newHoldBench(t, ctx, config.WaysSettings{Mode: config.WaysOne, Lanes: 1}, 1500*time.Millisecond)
-	go b.askFor(30 * time.Second)
-	waitSteadiness(t, b.eng, engine.SteadyNot, 90*time.Second)
+	b := newHoldBench(t, ctx, config.WaysSettings{Mode: config.WaysOne, Lanes: 1}, 300*time.Millisecond, 300*time.Millisecond)
 	all := func() int64 { return b.fading.made.Load() + b.xhttp.made.Load() + b.other.made.Load() }
-	before := all()
-	time.Sleep(30 * time.Second)
-	made := all() - before
-	t.Logf("%d connections in 30 s once the ways were found not to hold", made)
-	if made > 8 {
-		t.Errorf("%d connections in 30 s to ways that do not hold", made)
+	start := time.Now()
+	for few := 0; few < 2; {
+		before := all()
+		answered, asked := b.askFor(10 * time.Second)
+		made, st := all()-before, b.eng.Status()
+		t.Logf("after %v: %d connections in 10 s, %d of %d answered, %q", time.Since(start).Round(time.Second), made, answered, asked, st.Steadiness)
+		if few++; made > 6 || st.Steadiness != engine.SteadyNot {
+			few = 0
+		}
+		if answered < asked*9/10 {
+			t.Errorf("%d of %d answered", answered, asked)
+		}
+		if few == 0 && time.Since(start) > 150*time.Second {
+			t.Fatal("it does not come to rest")
+		}
 	}
 }

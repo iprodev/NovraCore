@@ -3,7 +3,6 @@
 package engine
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"math/rand/v2"
@@ -45,10 +44,10 @@ import (
 // goes on over that once it answers (session's choked). Where that does not
 // answer either, and nothing comes on any way for trialAfter, a way of
 // another kind is made beside them (trial): if it answers while they stay
-// silent, they were stopped, and the session moves to it at once; if not,
-// one over DNS is tried; and if that does not answer either, the line
+// silent, they were stopped, and the session moves to it at once; if not, the line
 // stalls, nothing is counted, and the ways are waited for. One connection
-// is made so at a time, in the whole session (session.trial).
+// is made so at a time, in the whole session (session.trial). One over DNS is
+// made beside them all by then, for the session to go on over (beside.go).
 
 // How the ways are kept, and how soon things are done about them.
 var (
@@ -68,9 +67,6 @@ var (
 	trialAfter = 4 * time.Second
 	trialBuild = 5 * time.Second
 	trialKinds = 3
-	// trialBuildDNS is trialBuild for a way over DNS, built through
-	// resolvers, a handshake of several round trips over them.
-	trialBuildDNS = 20 * time.Second
 	// Once the new way answers, the silent ones have as long again as they
 	// were silent to answer too, trialGrace at least and trialGraceMost at
 	// most: a line that stalled lets a new connection, and queries, through
@@ -84,6 +80,9 @@ var (
 	// that it carries on (goshort.go).
 	carriesWithin = 15 * time.Second
 )
+
+// movesMost is how many ways to move the session to are made side by side.
+const movesMost = 3
 
 // errNotShared is why a chain cannot carry the session of another.
 var errNotShared = errors.New("engine: this chain's session cannot be carried by several ways")
@@ -158,9 +157,32 @@ func (e *Engine) keepWays(s *session) {
 		i   int
 		c   string
 		err error
+		// well: it is of use over short connections (goesWell), as far as is known by now.
+		well bool
 	}
 	ready, making := make(chan readied, 1), map[int]bool{}
 	var begun time.Time
+	// beside makes a way over DNS beside the others while those are in trouble; tried are the
+	// chains the session could not be moved to since that began.
+	beside, tried := &besideDNS{e: e, s: s}, map[int]bool{}
+	defer beside.close()
+	// Ways to move the session to are made beside the loop too, as in connecting: the next is
+	// begun beside those before once they had their head start, or one failed; and the first
+	// that is up has the session. moving are those being made, moveBegun is when the last was,
+	// and moved are those that came of it.
+	moves, moving := make(chan readied, movesMost), map[int]bool{}
+	var moveBegun time.Time
+	var moved []*extra
+	defer func() {
+		for range moving {
+			if r := <-moves; r.x != nil {
+				r.x.ch.Close()
+			}
+		}
+		for _, x := range moved {
+			x.ch.Close()
+		}
+	}()
 	defer func() {
 		for range making {
 			if r := <-ready; r.x != nil {
@@ -192,6 +214,18 @@ func (e *Engine) keepWays(s *session) {
 			delete(failed, r.i)
 			e.log.Info("another way carries the session too", "chain", r.x.ch.String())
 			extras = append(extras, r.x)
+		case r := <-moves:
+			delete(moving, r.i)
+			if r.err == nil {
+				moved = append(moved, r.x)
+				break
+			}
+			e.log.Info("a way to move to could not be made; the next is tried", "chain", r.c, "err", r.err)
+			if !errors.Is(r.err, errChoked) || !r.well {
+				tried[r.i] = true
+				rest(r.i, time.Now()) // or it is made again over short connections, in its turn
+			}
+			moveBegun = time.Time{}
 		}
 		look := make(chan lookReply, 1)
 		if err := e.send(s.ctx, command{look: look}); err != nil {
@@ -217,7 +251,7 @@ func (e *Engine) keepWays(s *session) {
 		// Each connection of the chosen chain's is stopped after few packets: the
 		// session goes over many of them, unless another way carries on.
 		few, short := e.goShort(network, at.profile.Chains, at.index, chosen, extras)
-		if short {
+		if short || e.renewedInTime(network, chosenChain) {
 			e.steady.mended(network, chosenChain)
 		}
 		switch {
@@ -258,6 +292,23 @@ func (e *Engine) keepWays(s *session) {
 		} else {
 			stalled = 0
 		}
+		if standing(chosen) {
+			chosenDown = time.Time{}
+		} else if chosenDown.IsZero() {
+			chosenDown = now
+		}
+		// The way in use is to be left (below), or in trouble otherwise: one over DNS is made
+		// beside it. (Each of its connections stopped, and short ones of no use: there is
+		// nothing to wait for.)
+		rests, useless := e.steady.leave(network, chosenChain, now), e.limitsOf(network, chosenChain).Useless()
+		leave, dead := rests || useless, s.left.isLeft(chosen)
+		trouble := leave || dead || silence >= dnsSilent || !chosenDown.IsZero()
+		if beside.tell(at, trouble && peer != "" && shares(chosen) && !chosenChain.OverDNS(), now); !trouble {
+			clear(tried)
+		}
+		if silence > 0 && silence < dnsSilent {
+			time.AfterFunc(dnsSilent-silence, s.pokeWays)
+		}
 
 		// The ways kept: those down too long, of another server, of a
 		// kind that does not hold, or more than wanted, go; none for
@@ -271,7 +322,7 @@ func (e *Engine) keepWays(s *session) {
 			case e.steady.shaky(network, at.profile.Chains[x.index], now) || e.steady.kindRests(network, at.profile.Chains[x.index], now):
 				letGo(x, "its ways do not hold on this network")
 				resting[x.index] = now.Add(steadyWindow)
-			case short && carriesOn(at.profile.Chains, []*extra{x}, few) == nil && (x.filled < wholeSize(few) || now.Sub(x.made) >= knob(&carriesWithin)):
+			case short && !hasCarried(at.profile.Chains, x, few) && (x.filled < wholeSize(few) || now.Sub(x.made) >= knob(&carriesWithin)):
 				// One is made anew, and filled with more, or another tried.
 				letGo(x, "it is not known to carry on where connections are stopped after few packets")
 				if x.filled >= wholeSize(few) {
@@ -293,7 +344,7 @@ func (e *Engine) keepWays(s *session) {
 		}
 
 		// One that carries on takes the session from short connections.
-		if x := carriesOn(at.profile.Chains, extras, few); short && x != nil && now.Sub(lastPromote) >= promoteAfter {
+		if x := e.carriesOn(network, at.profile.Chains, extras, few, now); short && x != nil && now.Sub(lastPromote) >= promoteAfter {
 			e.carriedOn(network, at.profile.Chains[x.index], x)
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "it carries on, and the connections of the way before are stopped after few packets"}); err == nil {
 				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
@@ -312,29 +363,64 @@ func (e *Engine) keepWays(s *session) {
 		// lost; until then the chosen chain makes its way again each time
 		// it is stopped. Not to one over DNS from a kind that carries a
 		// good deal before each time it is stopped (steady.carries): that
-		// brings more. Or what is asked through it gets no answer
-		// (dead.go).
-		leave, dead := e.steady.leave(network, chosenChain, now), s.left.isLeft(chosen)
-		var order []int
-		if leave || dead {
-			if dead {
-				order = e.deadOrder(s, network, at.profile.Chains, at.index, extras, now)
-			} else {
-				order = e.moveOrder(network, at.profile.Chains, at.index, now)
-				if e.steady.carries(network, chosenChain) {
-					order = slices.DeleteFunc(order, func(i int) bool { return at.profile.Chains[i].OverDNS() })
-					leave = len(order) > 0
+		// brings more, unless it stays down. Or what is asked through it gets no answer
+		// (dead.go). Or it has been down for a while, and the way over DNS made
+		// beside it is the only one that answers: any other does better. That one
+		// has the session once each of the others was tried, and came to nothing.
+		over := beside.up()
+		if over != nil && over.index >= len(at.profile.Chains) {
+			over = nil
+		}
+		// Down having brought little, while another answers: its kind carries little here
+		// (small.go).
+		downWithLittle := func() {
+			if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
+				if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
+					e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
 				}
 			}
-			order = slices.DeleteFunc(order, func(i int) bool {
-				t, ok := resting[i]
-				return ok && now.Before(t)
-			})
+		}
+		stuck := over != nil && !chosenDown.IsZero() && now.Sub(chosenDown) >= promoteAfter &&
+			!slices.ContainsFunc(extras, func(x *extra) bool { return standing(x.ch) })
+		var order []int
+		skip := func(i int) bool {
+			t, ok := resting[i]
+			return ok && now.Before(t)
+		}
+		if leave || dead || stuck {
+			if dead {
+				order = e.deadOrder(s, network, at.profile.Chains, at.index, extras, skip, now)
+			} else {
+				order = e.moveOrder(network, at.profile.Chains, at.index, skip, now)
+				if !rests && !stuck {
+					// It would do no better on one that is of as little use, nor stay there.
+					order = slices.DeleteFunc(order, func(i int) bool { return e.limitsOf(network, at.profile.Chains[i]).Useless() })
+				}
+			}
+			order = slices.DeleteFunc(order, skip)
+			left := slices.DeleteFunc(slices.Clone(order), func(i int) bool { return tried[i] || moving[i] })
+			switch {
+			case len(left) > 0:
+				order = left
+			case len(moving)+len(moved) > 0:
+				order = nil
+			default:
+				clear(tried)
+				if over != nil && (dead || !e.steady.carries(network, chosenChain) || stuck && now.Sub(chosenDown) >= moveBuild) {
+					order = []int{over.index}
+				}
+			}
+		} else if len(moved) > 0 {
+			// None is needed for that any more: they are as any other kept ready.
+			extras, moved = append(extras, moved...), nil
 		}
 		switch {
+		case len(moving)+len(moved) > 0:
 		case dead:
 			if len(order) == 0 {
-				s.left.cannot(chosen)
+				if !beside.making() {
+					s.left.cannot(chosen)
+				}
 				continue
 			}
 		case leave && len(order) == 0:
@@ -345,39 +431,66 @@ func (e *Engine) keepWays(s *session) {
 		case !leave:
 			e.setSteadiness("")
 		}
-		if (leave || dead) && len(order) > 0 {
-			i := order[0]
+		if (leave || dead || stuck) && len(order)+len(moving)+len(moved) > 0 {
 			var x *extra
-			for _, k := range extras {
-				if k.index == i && standing(k.ch) {
-					x = k
+			for len(moved) > 0 && x == nil {
+				if x, moved = moved[0], moved[1:]; x.index >= len(at.profile.Chains) || !standing(x.ch) {
+					x.ch.Close()
+					x = nil
+				}
+			}
+			if x == nil && len(order) > 0 {
+				i := order[0]
+				for _, k := range extras {
+					if k.index == i && standing(k.ch) {
+						x = k
+					}
+				}
+				switch {
+				case x != nil:
+				case at.profile.Chains[i].OverDNS():
+					if x = beside.take(); x == nil {
+						continue
+					}
+					s.triedAll.Store(true)
+				case len(moving) == 0 || len(moving) < movesMost && now.Sub(moveBegun) >= e.raceAfter:
+					within := moveBuild
+					if dead {
+						within = min(within, knob(&deadMove))
+					}
+					moving[i], moveBegun = true, now
+					time.AfterFunc(e.raceAfter, s.pokeWays) // the next's turn
+					go func() {
+						x, err := e.addWayTaken(s, at, i, ways.Kind() == config.WaysSplit, within, knob(&provesMove))
+						moves <- readied{x: x, i: i, c: at.profile.Chains[i].Stages(), err: err, well: e.goesWell(network, at.profile.Chains[i])}
+					}()
 				}
 			}
 			if x == nil {
-				var err error
-				within := moveBuild
-				if dead {
-					within = min(within, knob(&deadMove))
-				}
-				x, err = e.addWayTaken(s, at, i, ways.Kind() == config.WaysSplit, within, knob(&provesMove))
-				if err != nil {
-					e.log.Info("a way to move to could not be made; the next is tried", "chain", at.profile.Chains[i].Stages(), "err", err)
-					rest(i, now)
-					continue
-				}
-				extras = append(extras, x)
+				continue
 			}
+			i := x.index
 			why := "the ways it was on do not hold on this network"
-			if dead {
+			switch {
+			case dead:
 				why = "what was asked through the way before got no answer"
+			case stuck:
+				why = "the way before is down, and one over DNS alone carried the session"
 			}
 			before, had := ownOf(chosen)
+			if stuck && !dead {
+				downWithLittle()
+			}
+			extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x }) // closed, where it is not taken
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err == nil {
-				extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 				chosenDown, lastPromote = time.Time{}, now
+				clear(tried)
 				e.forcedAt.Store(now.UnixNano())
 				delete(failed, i)
 				e.remember(at, i)
+				if stuck && !dead {
+					e.steady.lost(network, now)
+				}
 				if dead {
 					// The way before is to blame only where this one
 					// brings the answers it did not.
@@ -431,28 +544,12 @@ func (e *Engine) keepWays(s *session) {
 		// The chosen way down while another carries the session: that
 		// other takes its place, and is looked at the next time round.
 		promoted := false
-		switch {
-		case standing(chosen):
-			chosenDown = time.Time{}
-		case chosenDown.IsZero():
-			chosenDown = now
-		case now.Sub(chosenDown) >= promoteAfter && now.Sub(lastPromote) >= promoteAfter:
-			// One not over DNS first.
-			byDNS := slices.Clone(extras)
-			slices.SortStableFunc(byDNS, func(a, b *extra) int {
-				return cmp.Compare(e.overDNS(at, a), e.overDNS(at, b))
-			})
-			for _, x := range byDNS {
+		if !chosenDown.IsZero() && now.Sub(chosenDown) >= promoteAfter && now.Sub(lastPromote) >= promoteAfter {
+			for _, x := range extras {
 				if !standing(x.ch) {
 					continue
 				}
-				// Down having brought little, while another answers:
-				// its kind carries little here (small.go).
-				if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
-					if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
-						e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
-					}
-				}
+				downWithLittle()
 				if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "its way is down; another way carries the session"}); err == nil {
 					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 					resting[at.index] = now
@@ -502,15 +599,18 @@ func (e *Engine) keepWays(s *session) {
 					}
 					go func() {
 						x, err := e.addWay(s, at, i, ways.Kind() == config.WaysSplit)
-						ready <- readied{x, i, at.profile.Chains[i].Stages(), err}
+						ready <- readied{x: x, i: i, c: at.profile.Chains[i].Stages(), err: err}
 					}()
 				}
 			}
 		}
 
-		names := make([]string, 0, len(extras))
+		names := make([]string, 0, len(extras)+1)
 		for _, x := range extras {
 			names = append(names, x.ch.String())
+		}
+		if name := beside.name(); name != "" {
+			names = append(names, name)
 		}
 		if !slices.Equal(names, shown) {
 			shown = names
@@ -520,9 +620,9 @@ func (e *Engine) keepWays(s *session) {
 }
 
 // trial makes, every way of the session having been silent for silence,
-// a way beside them of another kind, and where that does not answer one over
-// DNS (trialOrder, makeTrial), to tell a way that is stopped from a line
-// that stalls. If one answers while they stay silent, they were stopped:
+// a way beside them of another kind (trialOrder, makeTrial), to tell a way that is
+// stopped from a line that stalls: not one over DNS, which is made beside them by
+// then and not waited for (beside.go). If one answers while they stay silent, they were stopped:
 // each is counted so, as one lost young where it was, and the session moves
 // to the new way at once. If none is made, or the silent ways answer
 // meanwhile, the line stalled, and nothing is counted.
@@ -608,7 +708,7 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 	if answered() || !standing(x.ch) {
 		e.log.Info("the silent ways answer again: the line stalled; nothing is counted")
 		stalls()
-		if len(extras) < want && !chains[i].OverDNS() && standing(x.ch) {
+		if len(extras) < want && standing(x.ch) {
 			return append(extras, x), false
 		}
 		x.ch.Close()
@@ -621,18 +721,9 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 		e.wayStopped(s, network, c, w.own)
 		named := e.nameLeft(network, c, w.own.Shown)
 		// One that carried little since it was taken, stopped while
-		// another answered, carries little here (small.go). Where only
-		// DNS answered, one lost before it carried as much as one on
-		// trial must does not hold here, however it began: taken again,
-		// it would leave the session waiting again.
-		short := w.own.Received < trialCarried && w.own.Heard.Sub(w.own.Made) < trialTime
-		if w.x == nil && !c.OverDNS() && !named && (!s.carriedBig.Load() || chains[i].OverDNS() && short) {
+		// another answered, carries little here (small.go).
+		if w.x == nil && !c.OverDNS() && !named && !s.carriedBig.Load() {
 			e.noteCarried(network, chains, c, false, now)
-		}
-		if w.x == nil && chains[i].OverDNS() && short && !named {
-			if r, ok := e.steady.stoppedByDNS(network, c, now); ok {
-				e.saidRested(r)
-			}
 		}
 		if w.x != nil {
 			e.log.Info("another way no longer carries the session", "chain", w.ch.String(), "why", "it went silent while a way of another kind answers")
@@ -649,12 +740,11 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 	return extras, true
 }
 
-// makeTrial makes the ways a trial takes, in order, one at a time: those not
-// over DNS, trialKinds at the most, each within trialBuild, until one
+// makeTrial makes the ways a trial takes, in order, one at a time: trialKinds at
+// the most, each within trialBuild, until one
 // answers and carries more than its first bytes; the next only where the one
 // before was stopped, or refused, as one that gets no answer at all says
-// that the line may be stalling. Then, or where order begins with it, the first over
-// DNS, within trialBuildDNS. It ends without one when none answers, or once
+// that the line may be stalling. It ends without one when none answers, or once
 // over says that the silent ways answer again.
 func (e *Engine) makeTrial(s *session, at lookReply, order []int, over func() bool) (*extra, error) {
 	split := at.settings.Ways.Kind() == config.WaysSplit
@@ -677,7 +767,7 @@ func (e *Engine) makeTrial(s *session, at lookReply, order []int, over func() bo
 				}
 			}
 		}()
-		return e.addWayCounted(ctx, s, at, i, split, d, knob(&provesMove), false, false)
+		return e.addWayAs(ctx, s, at, i, addWay{split: split, within: d, most: knob(&provesMove)})
 	}
 	var errs []error
 	ended := func(err error) error {
@@ -690,13 +780,10 @@ func (e *Engine) makeTrial(s *session, at lookReply, order []int, over func() bo
 		errs = append(errs, err)
 		return nil
 	}
-	dns := slices.IndexFunc(order, func(i int) bool { return chains[i].OverDNS() })
-	tried, stopped := 0, true
-	for _, i := range order {
-		if chains[i].OverDNS() || tried == trialKinds || !stopped {
+	for n, i := range order {
+		if n == trialKinds {
 			break
 		}
-		tried++
 		x, err := try(i, trialBuild)
 		if err == nil {
 			return x, nil
@@ -704,17 +791,9 @@ func (e *Engine) makeTrial(s *session, at lookReply, order []int, over func() bo
 		if end := ended(err); end != nil {
 			return nil, end
 		}
-		stopped = !timedOut(err)
 		e.log.Info("a way made beside the silent ones does not answer either", "chain", chains[i].Stages(), "err", err)
-	}
-	if dns >= 0 {
-		x, err := try(order[dns], trialBuildDNS)
-		if err == nil {
-			e.log.Info("a way over DNS answers beside the silent ways", "chain", x.ch.String())
-			return x, nil
-		}
-		if end := ended(err); end != nil {
-			return nil, end
+		if timedOut(err) {
+			break
 		}
 	}
 	return nil, errors.Join(errs...)
@@ -738,15 +817,6 @@ func (e *Engine) remember(at lookReply, i int) {
 	if err := e.cfg.Memory.Remember(at.profile.ID, e.netNow(), at.profile.Chains[i].Digest()); err != nil {
 		e.log.Debug("the way moved to could not be noted", "err", err)
 	}
-}
-
-// overDNS says, as a number to sort by, whether the chain kept as x is
-// over DNS: 1 if it is.
-func (e *Engine) overDNS(at lookReply, x *extra) int {
-	if x.index < len(at.profile.Chains) && at.profile.Chains[x.index].OverDNS() {
-		return 1
-	}
-	return 0
 }
 
 // renewal is what the engine asks of its sessions' ways' connections
@@ -785,41 +855,60 @@ func (e *Engine) addWay(s *session, at lookReply, i int, split bool) (*extra, er
 // addWayTaken is addWayWithin for a way that is to have the session as soon as it is up: it
 // goes over short connections at once where it is of use so (takenShort).
 func (e *Engine) addWayTaken(s *session, at lookReply, i int, split bool, d, most time.Duration) (*extra, error) {
-	return e.addWayCounted(s.ctx, s, at, i, split, d, most, true, true)
+	return e.addWayAs(s.ctx, s, at, i, addWay{split: split, within: d, most: most, counted: true, taken: true})
 }
 
 // addWayWithin is addWay, the chain built within d, and seen to carry more
 // than its first bytes within most (prove).
 func (e *Engine) addWayWithin(s *session, at lookReply, i int, split bool, d, most time.Duration) (*extra, error) {
-	return e.addWayCounted(s.ctx, s, at, i, split, d, most, true, false)
+	return e.addWayAs(s.ctx, s, at, i, addWay{split: split, within: d, most: most, counted: true})
 }
 
-// addWayCounted is addWayWithin, until ctx, one of the session's, is done;
-// counted, a chain that fails counts against it (fresh.go), and its server
-// is told (told.go); taken, it is as addWayTaken's. One that was stopped for the
-// name its decoy showed is made again behind the next (hellos.go).
-func (e *Engine) addWayCounted(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted, taken bool) (*extra, error) {
+// addWay is how a chain is made to carry the session too.
+type addWay struct {
+	// split: the session's bytes go over all its ways.
+	split bool
+	// The chain is built within so long, and seen to carry more than its first bytes within
+	// most (prove).
+	within, most time.Duration
+	// counted: one that fails counts against it (fresh.go), and its server is told (told.go).
+	counted bool
+	// taken: it is to have the session as soon as it is up (addWayTaken).
+	taken bool
+	// steps, if not nil, are what it got through; and trouble, since when the session was in
+	// trouble beside whose ways it is made, one over DNS (besideDNS).
+	steps   *phase.Phases
+	trouble time.Time
+}
+
+// addWayAs makes chain i carry the session too, as how says, until ctx, one of the session's,
+// is done. One that was stopped for the name its decoy showed is made again behind the next
+// (hellos.go).
+func (e *Engine) addWayAs(ctx context.Context, s *session, at lookReply, i int, how addWay) (*extra, error) {
 	for tries := 1; ; tries++ {
-		x, again, err := e.addWayOnce(ctx, s, at, i, split, d, most, counted, taken)
+		x, again, err := e.addWayOnce(ctx, s, at, i, how)
 		if !again || tries == helloTries {
 			return x, err
 		}
 	}
 }
 
-// addWayOnce is one try of addWayCounted; again: another name is to be tried.
-func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int, split bool, d, most time.Duration, counted, taken bool) (x *extra, again bool, err error) {
+// addWayOnce is one try of addWayAs; again: another name is to be tried.
+func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int, how addWay) (x *extra, again bool, err error) {
 	profiled := at.profile.Chains[i]
 	network := e.Status().Network
 	if e.steady.kindRests(network, profiled, time.Now()) {
 		e.steady.triedResting(network, profiled, time.Now())
 	}
-	bctx, cancel := context.WithTimeout(ctx, d)
+	bctx, cancel := context.WithTimeout(ctx, how.within)
 	defer cancel()
-	start, steps := time.Now(), phase.New()
+	start, steps := time.Now(), how.steps
+	if steps == nil {
+		steps = phase.New()
+	}
 	c := e.resolversFor(bctx, s, i, network)
-	env := e.envFor(s, at.settings, profiled, split)
-	env.Beside = !taken || !e.takenShort(network, profiled)
+	env := e.envFor(s, at.settings, profiled, how.split)
+	env.Beside = !how.taken || !e.takenShort(network, profiled)
 	fresh := !env.Beside && e.freshShort(network, profiled)
 	if few, on := e.overShort(network, at.profile.Chains[at.index]); on {
 		// One that carries on is looked for, to take the session.
@@ -828,7 +917,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, env, c)
 	did := attempt{took: time.Since(start), err: err, phases: steps.Milliseconds()}
 	if err != nil {
-		if ctx.Err() == nil && counted {
+		if ctx.Err() == nil && how.counted {
 			e.helloFailed(network, profiled, err, did.phases, silenceOf(e.out.active()) == 0)
 			e.checked(s, network, at.profile.Chains, i, did)
 		}
@@ -843,7 +932,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 		return nil, false, errNotShared
 	}
 	quiet(ch, true)
-	did.proof, did.shown = prove(ctx, ch, most, nil), shownOf(ch)
+	did.proof, did.shown = prove(ctx, ch, how.most, nil), shownOf(ch)
 	switch {
 	case ctx.Err() != nil:
 		ch.Close()
@@ -852,7 +941,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 		ch.Close()
 		return nil, false, errShortsToo
 	case did.proof.health == choked:
-		if counted && e.surelyChoked(ctx, s, ch, did.proof) {
+		if how.counted && e.surelyChoked(ctx, s, ch, did.proof) {
 			e.noteShort(network, profiled, did.proof.came, did.proof.lived, time.Now())
 			if again = e.anotherName(network, profiled, ch); !again {
 				did.err = errChoked
@@ -866,6 +955,9 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 	e.noteTry(network, at.profile.Chains, i, did, time.Now())
 	whole := did.proof.health == healthy
 	did.proof.health = healthUnknown // what becomes of it is told later
+	if !how.trouble.IsZero() {
+		did.trouble = time.Since(how.trouble)
+	}
 	e.madeWay(s, network, profiled, did)
 	inherit(ctx, ch)
 	return &extra{ch: ch, index: i, made: time.Now(), filled: env.ProveSize, whole: whole}, false, nil

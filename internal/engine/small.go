@@ -95,6 +95,13 @@ func (k kindNote) onTrial() bool {
 	return !k.proven.IsZero() && k.proven.After(k.big) && k.proven.After(k.small)
 }
 
+// fell reports whether the kind carried little again after a proof, and was neither proven
+// nor carried enough since: what a connection of it brings that was made before the session
+// left it says no more for it than before.
+func (k kindNote) fell(now time.Time) bool {
+	return k.tries > 0 && k.small.After(k.big) && k.small.After(k.proven) && now.Sub(k.small) < smallFor
+}
+
 // retryAfter is how long the kind is not tried after it last carried
 // little.
 func (k kindNote) retryAfter() time.Duration {
@@ -140,11 +147,15 @@ func (e *Engine) broughtLittle(network string, chains []config.Chain, c config.C
 
 // mustCarry is what a connection of c on network must bring for its kind
 // to count as one that carries: smallCarried; and for one on trial,
-// trialCarried, and until trialTime after it took the session.
+// trialCarried, and until trialTime after it took the session, or, where
+// it fell back, whenever that is.
 func (e *Engine) mustCarry(network string, chains []config.Chain, c config.Chain, now time.Time) (bytes uint64, until time.Time) {
 	if !c.OverDNS() {
-		if k := e.kindNoteOf(network, chains, c, now); k.onTrial() {
+		switch k := e.kindNoteOf(network, chains, c, now); {
+		case k.onTrial():
 			return trialCarried, k.proven.Add(trialTime)
+		case k.fell(now):
+			return trialCarried, time.Time{}
 		}
 	}
 	return smallCarried, time.Time{}

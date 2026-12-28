@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -467,5 +468,64 @@ func TestOneStoppedAsItIsMadeAnew(t *testing.T) {
 	}
 	if told := lim.Tell(); told.Anew != 0 {
 		t.Errorf("%d count as made anew in time", told.Anew)
+	}
+}
+
+// Where the network stops each connection after a second and a half, or two and a half, as it
+// does those over HTTP/3 in places, another takes the place of each before, from the first
+// that was stopped on, however much longer any lived; and as the whole line stands still for
+// a while, which stops none, what waited goes on as soon as that is over.
+func TestConnectionsThatLiveForASecondOrTwo(t *testing.T) {
+	srv := startEchoServer(t, true)
+	w := newChokingWay(t, srv.addr)
+	lives := func() { w.within.Store(int64(1400+rand.IntN(1100)) * int64(time.Millisecond)) }
+	lim := limits.New(limits.Learned{}, nil, nil).ByTime()
+	var stopped atomic.Int32
+	env := transport.Env{Trial: transport.NewGate(), Limits: func() *limits.Limits { return lim }, Ways: func(n transport.WayNews) {
+		if n.Lost && n.Choked {
+			stopped.Add(1)
+			lim.Stopped(n.Made, n.Idle, limits.Carried{Bytes: n.Carried, Lived: n.Lived})
+		}
+	}}
+	tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), env)
+	stream, err := tn.OpenStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	limited := false
+	ask := func(for_ time.Duration) (slow []time.Duration) {
+		for end := time.Now().Add(for_); time.Now().Before(end); time.Sleep(30 * time.Millisecond) {
+			if limited {
+				lives()
+			}
+			if took := askEcho(t, stream, 2000); took > time.Second {
+				slow = append(slow, took.Round(10*time.Millisecond))
+			}
+		}
+		return slow
+	}
+	if slow := ask(3 * time.Second); len(slow) > 0 || w.made.Load() > 2 {
+		t.Errorf("with none stopped %d connections were made, and answers took %v", w.made.Load(), slow)
+	}
+	w.stopAll()
+	limited = true
+	lives()
+	slow := ask(15 * time.Second)
+	t.Logf("%d connections, %d stopped, answers after %v", w.made.Load(), stopped.Load(), slow)
+	// (The first lived for 3 s: by half of that one or two more are stopped.)
+	if n := stopped.Load(); n < 1 || n > 4 || len(slow) > 4 {
+		t.Errorf("%d were stopped, %d answers took over a second", n, len(slow))
+	}
+	if n := w.made.Load(); n < 8 {
+		t.Errorf("%d connections were made in 15 s", n)
+	}
+	w.stallFor(3 * time.Second)
+	began := time.Now()
+	if askEcho(t, stream, 2000); time.Since(began) > 4*time.Second {
+		t.Errorf("what was asked as the line stood still for 3 s was answered after %v", time.Since(began))
+	}
+	if slow := ask(4 * time.Second); len(slow) > 1 {
+		t.Errorf("after the line had stood still answers took %v", slow)
 	}
 }

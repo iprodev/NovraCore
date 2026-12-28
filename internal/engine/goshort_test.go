@@ -136,7 +136,7 @@ func TestAWayThatCarriesOnTakesTheSession(t *testing.T) {
 
 // A network may stop the connections to one address of the server's and not those to another:
 // the same kind of way to that one is given a whole connection beside the short ones, though
-// its kind is known to be stopped, and has the session, over the one.
+// its kind is known to be stopped, and has the session, over the one, once it stood for a while.
 func TestAnotherAddressOfAKindThatIsStopped(t *testing.T) {
 	shortKnobs(t, time.Hour)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -155,8 +155,11 @@ func TestAnotherAddressOfAKindThatIsStopped(t *testing.T) {
 	b.e.raceAfter = 300 * time.Millisecond
 	b.connect(t)
 	began := time.Now()
-	b.askBeside(25 * time.Second)
-	waitFor(t, 20*time.Second, "the session is on the way to the other address", func() bool { return b.on() == at })
+	b.askBeside(45 * time.Second)
+	waitFor(t, 40*time.Second, "the session is on the way to the other address", func() bool { return b.on() == at })
+	if took := time.Since(began); took < lastsFor {
+		t.Errorf("on it after %v, though others of its kind were stopped within seconds", took)
+	}
 	t.Logf("on it after %v", time.Since(began).Round(100*time.Millisecond))
 	time.Sleep(3 * time.Second)
 	if few, short := b.fewOf(at); b.on() != at || short {
@@ -168,6 +171,38 @@ func TestAnotherAddressOfAKindThatIsStopped(t *testing.T) {
 	}
 	if n := open.made.Load() - before; n > 2 {
 		t.Errorf("%d connections more, with one enough", n)
+	}
+}
+
+// A way whose connections the network stops, and whose short ones are of no use, is left at
+// once for one of which that is not known. Where it is known of all of them the session stays
+// where it is, and that is said: it does not go round from one to the next.
+func TestTheSessionDoesNotGoRoundWaysOfNoUse(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	ofNoUse := func(at int) {
+		lim := b.e.limitsOf("test", b.p.Chains[at])
+		lim.Stopped(time.Now().Add(-time.Second), 0, limits.Carried{Packets: 50, Bytes: 30 << 10, Lived: time.Second})
+		if lim.NoShort(); !lim.Useless() {
+			t.Fatalf("way %d is of use yet", at)
+		}
+	}
+	for at := range b.p.Chains {
+		if at != b.sshAt {
+			ofNoUse(at)
+		}
+	}
+	b.askBeside(20 * time.Second)
+	waitFor(t, 10*time.Second, "the session is on the one way that may be of use", func() bool { return b.on() == b.sshAt })
+	ofNoUse(b.sshAt)
+	waitFor(t, 5*time.Second, "it is said that no way holds", func() bool { return b.e.Status().Steadiness == SteadyNot })
+	before := b.made()
+	time.Sleep(5 * time.Second)
+	// One may be made to be ready beside it.
+	if n := b.made() - before; n > 2 || b.on() != b.sshAt {
+		t.Errorf("%d connections more, and the session is on way %d", n, b.on())
 	}
 }
 
@@ -551,9 +586,9 @@ func TestAKindThatIsStoppedNoMoreTakesTheSession(t *testing.T) {
 		t.Fatalf("on %s, not TLS", st.Chain)
 	}
 	b.ssh.most.Store(0)
-	b.askBeside(20 * time.Second)
+	b.askBeside(45 * time.Second)
 	began, sshStages := time.Now(), b.p.Chains[b.sshAt].Stages()
-	waitFor(t, 20*time.Second, "the session is on SSH", func() bool { return b.e.Status().Chain == sshStages })
+	waitFor(t, 40*time.Second, "the session is on SSH", func() bool { return b.e.Status().Chain == sshStages })
 	t.Logf("on SSH after %v", time.Since(began).Round(100*time.Millisecond))
 	if few, _ := b.fewOf(b.tlsAt); few == 0 {
 		t.Error("that TLS's are stopped still is not known any more")
@@ -625,8 +660,8 @@ func TestWhatNeverGoesShort(t *testing.T) {
 			if !e.learns(transport.Env{}, c).Whole {
 				t.Errorf("%s: %s is made of short connections once another form of its kind is", kind, form)
 			}
-			if e.stoppedAfter("net", c) != e.stoppedAfter("net", whole) {
-				t.Errorf("%s: what is known of %s is not what is of the others", kind, form)
+			if e.stoppedAfter("net", c) == e.stoppedAfter("net", whole) {
+				t.Errorf("%s: what is known of %s is what is of another form", kind, form)
 			}
 		}
 		for _, c := range []config.Chain{whole, chain(kind, `"hello":{"as":"split"}`+more)} {
