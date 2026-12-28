@@ -86,6 +86,10 @@ type Options struct {
 	// its record: a browser that has its extensions in an order of chance, as Chrome,
 	// is imitated in one of those in which it does.
 	NameWithin int
+	// Tickets, if set, are what HandshakeTLS goes on with an earlier session by, and
+	// keeps what the server gives for the next: a browser's handshake alone, whose name
+	// is not encrypted.
+	Tickets *TicketsAt
 }
 
 // dial opens a stream to a resolver.
