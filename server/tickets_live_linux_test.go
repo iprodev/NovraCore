@@ -4,6 +4,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"strings"
@@ -20,7 +22,9 @@ import (
 	"golang.org/x/net/websocket"
 	"golang.org/x/sys/unix"
 
+	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/chain"
 )
 
 // onWire is what a connection sent and had so far, as the kernel counts it: all of its
@@ -218,4 +222,57 @@ func liveTickets(t *testing.T, name string, at []netip.Addr, f carrier.Fingerpri
 		t.Errorf("a cookie of %d characters came as another (%v)", len(said), err)
 	}
 	t.Logf("a cookie of %d characters came to the server as it was; to its answer: %v", len(said), wireOf(t, tcp))
+}
+
+// A way through Cloudflare itself, of short connections alone: what the client says with the
+// request comes to the server, and what the server answers to it in the answer's cookie comes
+// back, as they go on saying it so; and how many packets making one takes. In each form a
+// way through a CDN has.
+func TestLiveShortConnections(t *testing.T) {
+	program := os.Getenv("NOVRA_CLOUDFLARED")
+	if program == "" {
+		t.Skip("NOVRA_CLOUDFLARED names no program")
+	}
+	port, p := freePort(t, false), &passing{}
+	between := httptest.NewServer(p.before(port))
+	t.Cleanup(between.Close)
+	host := throughQuickTunnel(t, program, between.Listener.Addr().(*net.TCPAddr).Port)
+	say := hidden([]string{host})
+	at, err := addressesOf(host)
+	if err != nil || len(at) == 0 {
+		t.Fatal(say("%v", err))
+	}
+	ts := startServer(t, func(f *File) {
+		f.Inbounds = append(f.Inbounds, Inbound{Type: InboundCDN, Listen: fmt.Sprintf("127.0.0.1:%d", port), Host: host, Path: "/a-secret-path"})
+	})
+	_, by := waysOf(t, ts)
+	dest, body := payloadServer(t, 1<<20)
+	for _, way := range []string{"cdn:whole", "cdn:split", "cdn:disorder", "cdn:records", "cdn:oob", "cdn:decoy"} {
+		t.Run(way, func(t *testing.T) {
+			c := withOptions(t, by[way], func(o map[string]any) {
+				o["servers"], o["server"] = []string{}, netip.AddrPortFrom(at[0], 443).String()
+			})
+			requests, asked, answered, _, _ := p.saw()
+			env := overShortOnes(60)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			ch, err := chain.Build(ctx, builtin.Registry(), env, c)
+			if err != nil {
+				t.Fatal(say("%v", err))
+			}
+			defer ch.Close()
+			began := time.Now()
+			if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
+				t.Fatal(say("fetched %d bytes, %v", len(got), err))
+			}
+			took := time.Since(began)
+			made, said, back, _, _ := p.saw()
+			made, said, back = made-requests, said-asked, back-answered
+			mid, least, known := env.Limits().Setup()
+			t.Logf("1 MiB in %v over %d connections, %d said what they are with the request, %d were answered so; making one takes %d packets, %d at the least (of %d)", took.Round(time.Millisecond), made, said, back, mid, least, known)
+			if made < 2*atTheEnd || said < made-1 || back < said-atTheEnd {
+				t.Error("they are not made so")
+			}
+		})
+	}
 }

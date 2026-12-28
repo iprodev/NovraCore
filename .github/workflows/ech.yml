@@ -72,12 +72,12 @@ jobs:
           curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
-      - name: TLS sessions gone on with, and a cookie of the session's
+      - name: TLS sessions gone on with, and a way of short connections
         if: ${{ !cancelled() && inputs.only != 'h3' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
-        run: go test -count=1 -v -run TestLiveTickets ./server
+        run: go test -count=1 -v -run 'TestLiveTickets|TestLiveShortConnections' ./server
       - name: a real server's ways
         if: ${{ !cancelled() && inputs.only != 'tickets' }}
         env:

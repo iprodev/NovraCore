@@ -41,15 +41,9 @@ type passing struct {
 	resumed  int      // how many came with a ticket
 }
 
-func startPassing(t *testing.T, ip, host string, origin int, change func(*passing)) *passing {
-	t.Helper()
-	p := &passing{}
-	if change != nil {
-		change(p)
-	}
-	ca, cert := testCA(t, host)
-	p.ca = ca
-	to, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", origin))
+// before is what passes on what comes to the server at port here.
+func (p *passing) before(port int) http.Handler {
+	to, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
 	proxy := httputil.NewSingleHostReverseProxy(to)
 	proxy.ModifyResponse = func(r *http.Response) error {
 		p.mu.Lock()
@@ -62,18 +56,13 @@ func startPassing(t *testing.T, ip, host string, origin int, change func(*passin
 		}
 		return nil
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
-	if err != nil {
-		t.Skipf("no listening on %s: %v", ip, err)
-	}
-	p.addr = ln.Addr().String()
-	web := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		p.requests++
 		if c := r.Header.Get("Cookie"); c != "" {
 			p.asked = append(p.asked, c)
 		}
-		if r.TLS.DidResume {
+		if r.TLS != nil && r.TLS.DidResume {
 			p.resumed++
 		}
 		refuses := p.refuses
@@ -83,7 +72,23 @@ func startPassing(t *testing.T, ip, host string, origin int, change func(*passin
 			return
 		}
 		proxy.ServeHTTP(w, r)
-	}))
+	})
+}
+
+func startPassing(t *testing.T, ip, host string, origin int, change func(*passing)) *passing {
+	t.Helper()
+	p := &passing{}
+	if change != nil {
+		change(p)
+	}
+	ca, cert := testCA(t, host)
+	p.ca = ca
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Skipf("no listening on %s: %v", ip, err)
+	}
+	p.addr = ln.Addr().String()
+	web := httptest.NewUnstartedServer(p.before(origin))
 	web.Listener = ln
 	web.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	web.StartTLS()
