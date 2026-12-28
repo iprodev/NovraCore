@@ -1522,7 +1522,8 @@ func (d *durable) lateSince(now time.Time) (since time.Time) {
 // those, at the server's end, one heard of just now (durableConfig.follows), and of
 // those the quickest. Under mu.
 func (d *durable) best() *way {
-	late := d.lateSince(time.Now())
+	now := time.Now()
+	late := d.lateSince(now)
 	var b *way
 	for _, w := range d.ways {
 		switch {
@@ -1542,7 +1543,7 @@ func (d *durable) best() *way {
 			if w.last {
 				dns, other = w, b
 			}
-			if b = other; other.proving {
+			if b = other; other.isTried(now) {
 				b = dns
 			}
 		case b.short != w.short:
@@ -1588,7 +1589,7 @@ func (d *durable) reconsider(now time.Time) {
 	if p.last {
 		var to *way
 		for _, w := range d.ways {
-			if w.last || w.proving && now.Sub(w.began) < provesFor || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() || !w.answersNow(now) {
+			if w.last || w.isTried(now) || w.stalled || w.gone || w.leaving || w.stalls > 1 && !w.settled() || !w.answersNow(now) {
 				continue
 			}
 			if to == nil || w.base() > 0 && (to.base() == 0 || w.base() < to.base()) {
@@ -1607,7 +1608,7 @@ func (d *durable) reconsider(now time.Time) {
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.last || w.proving || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) || !w.answersNow(now) {
+		if w == p || w.last || w.isTried(now) || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) || !w.answersNow(now) {
 			continue
 		}
 		if to == nil || w.takes() < to.takes() {
@@ -2027,6 +2028,9 @@ func (w *way) provedBy(typ byte) bool {
 // provesFor is how long a way that is being tried leaves the session to one over DNS at the
 // most: one that answers for so long, on a slow line, carries.
 const provesFor = 10 * time.Second
+
+// isTried reports whether w is being tried yet (proving).
+func (w *way) isTried(now time.Time) bool { return w.proving && now.Sub(w.began) < provesFor }
 
 // proved has w, one that was tried, take the session from a way over DNS. Under mu.
 func (d *durable) proved(w *way) {

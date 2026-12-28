@@ -1241,7 +1241,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 		half, most, _ := lim.Renew()
 		soon, much, idles := half, most, half
 		switch makes := time.Duration(t.makes.Load()); {
-		case lim.Trying():
+		case lim.Trying(), half == 0 && most == 0:
 		case lim.Timed():
 			// The network counts from the first packet of a connection, and that went as long
 			// before the way joined as making one takes: half of it all is over so much sooner.
