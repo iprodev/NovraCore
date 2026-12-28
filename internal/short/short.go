@@ -286,11 +286,10 @@ type Stream struct {
 	used     []time.Time   // when connections were used up lately
 	busy     time.Time     // when more than a small word last went or came
 	heard    time.Time     // when something last came
-	// back is when something came again after a while in which nothing did, and blind when a
-	// connection was last found late with nothing having come since; doubt is that, at the
-	// client's end, until something comes on one of those there were (sure).
-	back, blind, doubt time.Time
-	stats              Stats
+	// blind is when a connection was last found late with nothing having come since; doubt is
+	// that, at the client's end, until something comes on one of those there were (sure).
+	blind, doubt time.Time
+	stats        Stats
 
 	// closing: Close was called, and what was written goes yet; ended, that it has all come,
 	// and the stream is over goodbye later. ends is how many bytes there are in all, once
@@ -337,6 +336,7 @@ type Conn struct {
 	went         time.Time // when something last went or came
 	heard        time.Time
 	progress     time.Time // when something on it was last known to have come
+	back         time.Time // since when what is under way on it has its time anew (goesOn)
 	fullAt       time.Time
 	lateAt       time.Time // when it was found late
 	gone         bool
@@ -794,8 +794,8 @@ func (s *Stream) read(c *Conn) {
 		}
 		now := time.Now()
 		s.mu.Lock()
-		if now.Sub(s.heard) >= s.lateAfter()/2 {
-			s.back = now
+		if after := now.Sub(s.heard); after >= s.lateAfter()/2 {
+			s.goesOn(after, now)
 		}
 		if !s.sure(c) {
 			s.doubt = time.Time{} // it was not that those were stopped
@@ -1153,7 +1153,7 @@ func (s *Stream) due(now time.Time) (next time.Duration) {
 		if len(c.inflight) > 0 && c.lateAt.IsZero() {
 			since, after := later(c.inflight[0].at, c.progress), s.soonLate()
 			if s.sure(c) || !other {
-				since, after = later(since, s.back), s.lateAfter()
+				since, after = later(since, c.back), s.lateAfter()
 			}
 			if blind := !s.heard.After(since); in(since.Add(after)) && (!blind || in(s.blind.Add(blindEvery))) {
 				if blind {
@@ -1202,6 +1202,20 @@ func (s *Stream) due(now time.Time) (next time.Duration) {
 		time.AfterFunc(goodbye, func() { s.end(ErrClosed) })
 	}
 	return next
+}
+
+// goesOn takes that something comes again after a while in which nothing did: the line may
+// have stood still, and what is under way on each connection has its time anew. Where that
+// was too short for anything to be late, it has it only once: where a small word goes every
+// now and then and one of them is lost, there is such a while between any two of what is
+// said of the others, and the one that was lost would never be late. Under mu.
+func (s *Stream) goesOn(after time.Duration, now time.Time) {
+	long := after >= s.lateAfter()
+	for _, c := range s.conns {
+		if len(c.inflight) > 0 && (long || !c.back.After(later(c.inflight[0].at, c.progress))) {
+			c.back = now
+		}
+	}
 }
 
 func later(a, b time.Time) time.Time {

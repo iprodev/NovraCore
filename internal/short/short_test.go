@@ -34,6 +34,7 @@ type link struct {
 	l       *line
 	made    time.Time
 	packets int
+	limit   int // its own, in place of the line's
 	stopped bool
 }
 
@@ -81,7 +82,7 @@ func (k *link) passes(n int) bool {
 		return false
 	}
 	k.packets += n
-	if k.l.limit > 0 && k.packets > k.l.limit || k.l.lives > 0 && time.Since(k.made) > k.l.lives {
+	if limit := max(k.limit, k.l.limit); limit > 0 && k.packets > limit || k.l.lives > 0 && time.Since(k.made) > k.l.lives {
 		k.stopped = true
 		k.l.cut++
 		return false
@@ -384,6 +385,76 @@ func TestTheLineStandsStill(t *testing.T) {
 		if took > 12*time.Second {
 			t.Errorf("it took %v", took)
 		}
+	})
+}
+
+// ends is a stream's two ends over l, with a connection for each of shares.
+func ends(l *line, shares ...int) (a, b *Stream) {
+	a, b = New(Config{RTT: l.rtt, Client: true}), New(Config{RTT: l.rtt})
+	for i, share := range shares {
+		h := Hello{N: uint32(i + 1), Share: uint32(share), RTT: l.rtt}
+		x, y, _ := l.conn()
+		b.Add(y, h, nil)
+		a.Add(x, h, nil)
+	}
+	return a, b
+}
+
+// fullWith is the share of a connection that is full once n bytes went on it.
+func fullWith(n int) int { return leastRoom + counts(8+n) - 1 }
+
+// A small word goes every half second, and one is lost with the last room of its connection:
+// it goes again soon, though between any two things that are said of the others there is as
+// long a while with nothing as there is where a line stands still for a moment.
+func TestALostWordGoesAgainThoughOthersCome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: testRTT}
+		word := make([]byte, 100)
+		a, b := ends(l, fullWith(len(word)), Share(131, 0, 1), Share(131, 0, 1))
+		l.links[0].stopped = true
+		began := time.Now()
+		var took time.Duration
+		go func() {
+			if _, err := io.ReadFull(b, make([]byte, len(word))); err == nil {
+				took = time.Since(began)
+			}
+		}()
+		time.AfterFunc(400*time.Millisecond, func() { b.Write([]byte("something else")) })
+		for range 40 {
+			a.Write(word)
+			time.Sleep(500 * time.Millisecond)
+		}
+		t.Logf("the word that was lost came after %v; client %+v", took, a.Stats())
+		if took == 0 || took > 2*time.Second {
+			t.Errorf("the word that was lost came after %v", took)
+		}
+		a.Close()
+		b.Close()
+		time.Sleep(time.Minute)
+	})
+}
+
+// A line stands still for less than what goes may take: once something comes again, what
+// went meanwhile has the time it takes to be known to have come, and nothing goes twice.
+func TestTheLineStandsStillForAMoment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{rtt: 114 * time.Millisecond}
+		word := make([]byte, 100)
+		a, b := ends(l, fullWith(len(word)), Share(131, 0, 1))
+		b.Write(word)
+		time.Sleep(l.rtt/2 + 5*time.Millisecond) // it came
+		l.mu.Lock()
+		l.stands = time.Now().Add(600 * time.Millisecond)
+		l.mu.Unlock()
+		a.Write(word)
+		b.Write(word)
+		time.Sleep(3 * time.Second)
+		if st, other := a.Stats(), b.Stats(); st.Late+other.Late > 0 || st.Again+other.Again > 0 {
+			t.Errorf("late where the line stood still: client %+v, server %+v", st, other)
+		}
+		a.Close()
+		b.Close()
+		time.Sleep(time.Minute)
 	})
 }
 
