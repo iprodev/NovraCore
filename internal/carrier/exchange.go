@@ -90,6 +90,11 @@ type Options struct {
 	// keeps what the server gives for the next: a browser's handshake alone, whose name
 	// is not encrypted.
 	Tickets *TicketsAt
+	// DialWithin, if set, is how long a connection to an HTTPS resolver may take to be
+	// made, its TLS included, whatever became of the query it was first made for: for a
+	// resolver that is far, as through a tunnel over a slow line. Unset, it is given up
+	// after dialTimeout, or with that query.
+	DialWithin time.Duration
 	// Together, if set, is how long the handshake's last message waits at the most for what
 	// is said next, to go with it.
 	Together time.Duration
@@ -126,6 +131,15 @@ func NewClient(e Endpoint, o Options) Client {
 	return &udpClient{addr: e.Addr, packet: o.DialPacket, tcp: newStreamClient(func(ctx context.Context) (net.Conn, error) {
 		return o.dial(ctx, e.Addr)
 	})}
+}
+
+// Prepare has c connect to its resolver now, and not when it is first asked, in place of
+// the connection it has: one through a tunnel, which is another then. A client whose
+// connections last no longer than what is asked (Options.DialWithin) does nothing.
+func Prepare(c Client) {
+	if p, ok := c.(interface{ Prepare() }); ok {
+		p.Prepare()
+	}
 }
 
 // question identifies a query so that only its genuine response is taken.

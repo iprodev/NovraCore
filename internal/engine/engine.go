@@ -859,6 +859,7 @@ func (e *Engine) Run(ctx context.Context) {
 					s.pokeBest()
 				}
 				e.shut(old)
+				s.tun.connected()
 				e.keepPins(s.held().ID, sw.chain)
 				// The new chain is watched from now; what the watch of
 				// the old one may have said is of the old one.
@@ -940,6 +941,7 @@ func (e *Engine) Run(ctx context.Context) {
 					attrs = append(attrs, "tun", s.tun.name)
 				}
 				e.log.Info("connected", attrs...)
+				s.tun.connected()
 				e.monitorFor(s)
 				s.tellSoon(true)
 

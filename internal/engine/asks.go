@@ -195,6 +195,9 @@ type askingClient struct {
 	out *outbound
 }
 
+// Prepare is carrier.Prepare's: none of what an application asks, it is not counted.
+func (c askingClient) Prepare() { carrier.Prepare(c.Client) }
+
 func (c askingClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
 	if !c.out.carriesStreams() {
 		return c.Client.Exchange(ctx, query)

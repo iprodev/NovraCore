@@ -52,7 +52,7 @@ type Exchanger interface {
 // Config is what a Resolver is made of.
 type Config struct {
 	// Tunnel are the resolvers reached through the tunnel, asked in
-	// order until one answers.
+	// order until one answers (ask).
 	Tunnel []Exchanger
 	// Local are the network's own resolvers, for names the rules send
 	// directly. With none, such names are asked through the tunnel.
@@ -71,7 +71,7 @@ type Config struct {
 
 const (
 	// attemptTime is how long one resolver has to answer before the
-	// next is asked, and queryTime how long a query may take in all.
+	// next is asked as well, and queryTime how long a query may take in all.
 	attemptTime = 4 * time.Second
 	queryTime   = 10 * time.Second
 	// Answers are kept for as long as their records allow, within
@@ -298,27 +298,53 @@ func (r *Resolver) evict(now time.Time) {
 	}
 }
 
-// ask asks the resolvers the action names, in order, until one answers.
+// ask asks the resolvers the action names, in order, until one answers: the next at once
+// where one could not, and beside it once it has had attemptTime. An answer is taken
+// however late it comes, whosever it is: over a slow tunnel each takes that long.
 func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Action) []byte {
 	resolvers, where := r.cfg.Tunnel, "tunnel"
 	if action == Direct && len(r.cfg.Local) > 0 {
 		resolvers, where = r.cfg.Local, "local"
 	}
-	var last error = errors.New("no resolvers")
-	for _, resolver := range resolvers {
-		if ctx.Err() != nil {
-			break
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		response []byte
+		err      error
+	}
+	var (
+		answers       = make(chan answer, len(resolvers))
+		last    error = errors.New("no resolvers")
+		next          = time.NewTimer(0)
+	)
+	defer next.Stop()
+	for asked, waiting := 0, 0; waiting > 0 || asked < len(resolvers); {
+		select {
+		case <-next.C:
+			if asked == len(resolvers) {
+				continue
+			}
+			resolver := resolvers[asked]
+			asked, waiting = asked+1, waiting+1
+			next.Reset(attemptTime)
+			go func() {
+				response, _, err := resolver.Exchange(ctx, query)
+				if err == nil && !usable(response) {
+					err = errors.New("the resolver could not answer")
+				}
+				answers <- answer{response, err}
+			}()
+		case a := <-answers:
+			if a.err == nil {
+				return a.response
+			}
+			waiting, last = waiting-1, a.err
+			next.Reset(0)
+		case <-ctx.Done():
+			// Those who were asked say so themselves, if they look at their time.
+			r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", ctx.Err())
+			return nil
 		}
-		attempt, cancel := context.WithTimeout(ctx, attemptTime)
-		response, _, err := resolver.Exchange(attempt, query)
-		cancel()
-		if err == nil && usable(response) {
-			return response
-		}
-		if err == nil {
-			err = errors.New("the resolver could not answer")
-		}
-		last = err
 	}
 	r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", last)
 	return nil

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -229,6 +230,44 @@ func TestFailover(t *testing.T) {
 	start := time.Now()
 	if h, _, _ := read(t, r.Exchange(short, query(t, 5, "slow.example", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeServerFailure || time.Since(start) > time.Second {
 		t.Errorf("a caller that gave up: %+v after %v", h, time.Since(start))
+	}
+}
+
+// The next resolver is asked beside one that has not answered in attemptTime, and the answer
+// of either is taken for as long as the query may take: over a slow tunnel each takes so
+// long. Whoever is asked still once one answered is told that it is over.
+func TestALateAnswerIsTaken(t *testing.T) {
+	addr := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	for _, c := range []struct {
+		name          string
+		first, second time.Duration
+		want          string
+		took          time.Duration
+	}{
+		{"the first in time", 3 * time.Second, time.Second, "192.0.2.1", 3 * time.Second},
+		{"the first, late", 6 * time.Second, 5 * time.Second, "192.0.2.1", 6 * time.Second},
+		{"the second", 9 * time.Second, 2 * time.Second, "192.0.2.2", 6 * time.Second},
+		{"the second, late", time.Hour, 5500 * time.Millisecond, "192.0.2.2", 9500 * time.Millisecond},
+		{"neither", time.Hour, time.Hour, "", 10 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := &server{addr: addr("192.0.2.1"), ttl: 60, wait: c.first}
+				second := &server{addr: addr("192.0.2.2"), ttl: 60, wait: c.second}
+				r := New(Config{Tunnel: []Exchanger{first, second}})
+				at := time.Now()
+				h, _, addrs := read(t, r.Exchange(context.Background(), query(t, 1, "example.com", dnsmessage.TypeA, 0), true))
+				if took := time.Since(at); took != c.took {
+					t.Errorf("it took %v, not %v", took, c.took)
+				}
+				if c.want == "" && h.RCode != dnsmessage.RCodeServerFailure || c.want != "" && (len(addrs) != 1 || addrs[0] != addr(c.want)) {
+					t.Errorf("%+v %v, want %s", h, addrs, c.want)
+				}
+				if asked := second.asked.Load() == 1; asked != (c.first > attemptTime) {
+					t.Errorf("the second was asked: %v", asked)
+				}
+			})
+		})
 	}
 }
 
