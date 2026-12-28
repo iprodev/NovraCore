@@ -55,6 +55,15 @@ func TestEachFromAPortOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	go func() { // some systems keep but a few hundred that nobody takes
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
 	from := func(ctx context.Context) int {
 		t.Helper()
 		conn, err := Dial(ctx, func(d *net.Dialer) (net.Conn, error) { return d.DialContext(ctx, "tcp", ln.Addr().String()) })
