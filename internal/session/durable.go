@@ -1997,13 +1997,13 @@ func (d *durable) brought(w *way, now time.Time) {
 }
 
 // follow has this end's bytes go on w from now on, on which some of the far end's just came,
-// where nothing came for d.cfg.follows on the way they go on, nor of what went on it: the far
-// end has let that one go, and its word of it was lost, as where a network stops each connection after a
-// second or two. What was under way there goes again. Under mu.
+// where nothing came for d.cfg.follows on the way they go on, nor any word of what is under
+// way there: the far end has let that one go, and its word of it was lost, as where a network
+// stops each connection after a second or two. What is under way there goes again. Under mu.
 func (d *durable) follow(w *way, now time.Time) {
 	p := d.primary
 	if d.cfg.follows <= 0 || d.split || p == nil || p == w || w.gone || w.leaving || w.stalled ||
-		now.Sub(p.heard) < d.cfg.follows || now.Sub(p.progress) < d.cfg.follows {
+		now.Sub(p.heard) < d.cfg.follows || p.inflightLen > 0 && now.Sub(p.arrived) < d.cfg.follows {
 		return
 	}
 	if d.primary = w; p.inflightLen > 0 {
