@@ -228,7 +228,7 @@ func (c *Control) Sent(now time.Duration, size, inFlight int) quic.PacketMark {
 		}
 	}
 	c.pacer.sent(now, c.rate(), c.packet, float64(size))
-	return quic.PacketMark{SentAt: now, FirstSentAt: c.firstSent, Delivered: c.delivered, DeliveredAt: c.deliveredAt}
+	return quic.PacketMark{SentAt: now, InFlight: inFlight + size, FirstSentAt: c.firstSent, Delivered: c.delivered, DeliveredAt: c.deliveredAt}
 }
 
 // NothingToSend is told whenever a packet might leave and there is none: the
@@ -301,7 +301,7 @@ func (c *Control) deliver(now time.Duration, acked int64) {
 		c.rates.saw(float64(c.delivered-m.Delivered) / took.Seconds())
 	}
 	if m.Delivered >= c.roundEnds {
-		c.endRound(now)
+		c.endRound(now, m)
 	} else if c.soonest > 0 && now-c.slotAt > 2*c.soonest && c.missed == 0 && !c.wasHungry && !c.stood && c.full && c.mode != looking {
 		// Rounds are long where much is queued. BBR's own ten may be a minute
 		// then, in which a line that has become slow is believed to be fast.
@@ -327,11 +327,15 @@ func (c *Control) came(now time.Duration, acked float64) {
 	c.bunches.saw(min(c.bunch-due, c.rates.most()*bunched.Seconds()))
 }
 
-func (c *Control) endRound(now time.Duration) {
+// endRound ends the round that began before the packet of m left.
+func (c *Control) endRound(now time.Duration, m quic.PacketMark) {
 	c.fed(now)
 	lost := share(c.roundLost, c.roundAcked)
 	isHungry := c.missed > hungry*float64(c.roundAcked)
-	tells := !isHungry && !c.wasHungry && !c.stood && c.mode != looking
+	// With as much under way as the line holds it had something to do until this
+	// packet was through, whatever there was to send meanwhile.
+	busy := float64(m.InFlight) >= c.holds(1)
+	tells := (busy || !isHungry && !c.wasHungry) && !c.stood && c.mode != looking
 	if tells {
 		c.told = true
 		if !c.full {

@@ -26,6 +26,7 @@ type line struct {
 	at     map[time.Duration]func(*line)             // what changes, and when
 	stands [2]time.Duration                          // every so often, for so long, nothing gets through
 	leak   func(now time.Duration, inFlight int) int // what quic-go takes away without telling
+	credit int                                       // bytes that may be ahead of what the far end took, in order; 0: any
 
 	rng *rand.Rand
 	now time.Duration
@@ -49,6 +50,7 @@ type line struct {
 	waits    time.Duration
 	asks     bool
 
+	took     int           // of the stream, in order, by the far end, as the sender knows
 	free     time.Duration // when the narrowest place is done with what it has
 	got      map[int]bool  // of the stream
 	inOrder  int
@@ -63,8 +65,8 @@ type line struct {
 	seconds  []int // bytes that came in each second
 	modes    map[mode]time.Duration
 	modeAt   time.Duration
-	queued   []float64 // how much was queued as each packet came to the narrowest place, in time
-	oldQueue int
+	queued   []float64 // how long the queue was as each packet came to the narrowest place, in seconds
+	queuedAt []time.Duration
 }
 
 type flying struct {
@@ -138,6 +140,9 @@ func (l *line) has() bool {
 	if l.wants != nil && !l.wants(l.now-time.Hour) {
 		return false
 	}
+	if l.credit > 0 && (l.stream-l.took)*full >= l.credit {
+		return false
+	}
 	if l.pieces > 0 && l.piece <= 0 {
 		if l.waits == 0 {
 			l.waits = l.now + l.gap
@@ -209,7 +214,7 @@ func (l *line) stood(at time.Duration) (until time.Duration) {
 
 func (l *line) travel(pn, s int) {
 	waits := max(0, l.free-l.now)
-	l.queued = append(l.queued, waits.Seconds())
+	l.queued, l.queuedAt = append(l.queued, waits.Seconds()), append(l.queuedAt, l.now)
 	if waits.Seconds()*l.rate > l.queue {
 		l.dropped++
 		return
@@ -257,9 +262,9 @@ func (l *line) ack() {
 	if len(l.unacked) == 0 {
 		return
 	}
-	pns := l.unacked
+	pns, took := l.unacked, l.inOrder
 	l.unacked = nil
-	l.after(l.soon/2, func() { l.acked(pns) })
+	l.after(l.soon/2, func() { l.took = max(l.took, took); l.acked(pns) })
 }
 
 func (l *line) acked(pns []int) {
@@ -354,4 +359,20 @@ func (l *line) delay(share float64) time.Duration {
 		return 0
 	}
 	return d[min(len(d)-1, int(share*float64(len(d))))].Round(time.Millisecond)
+}
+
+// waited is how long what came to the narrowest place between two times waited there, in the
+// middle.
+func (l *line) waited(from, to time.Duration) time.Duration {
+	var w []float64
+	for i, at := range l.queuedAt {
+		if at -= time.Hour; at >= from && at < to {
+			w = append(w, l.queued[i])
+		}
+	}
+	slices.Sort(w)
+	if len(w) == 0 {
+		return 0
+	}
+	return time.Duration(w[len(w)/2] * float64(time.Second)).Round(time.Millisecond)
 }

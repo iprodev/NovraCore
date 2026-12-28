@@ -14,7 +14,21 @@ Its tests, tools and examples are left out, and its import path is the core's.
 Nothing else is different from the version named above but what is in
 `changes.patch`:
 
-(nothing yet)
+- `internal/congestion/controller.go` (new): `Controller`, a congestion control from
+  outside, what it is told (each packet that leaves, is acknowledged or taken for
+  lost, how many bytes are under way by quic-go's own count, and when there is
+  nothing to send) and what it says (how much may be under way, and when the next
+  packet may leave); and how the rest of quic-go has it as one of its own.
+- `interface.go`, `config.go`: `Config.NewCongestionController`, which makes one for
+  each path; without it nothing is different. HTTP/3 and WARP do not set it.
+- `connection.go`: a connection that has it uses it from its first packet on; tells
+  it when a packet might have left and there was nothing to put into one; and keeps
+  it, with what is under way, where the far end's port alone has changed. Where its
+  address has too another is made, as quic-go makes its own anew.
+- `internal/ackhandler/packet.go`, `sent_packet_handler.go`: what a `Controller`
+  keeps with a packet, and the calls to it. ECN is off with one: it is not told of it.
+- `config_test.go`, and our own `moved_test.go` and
+  `internal/ackhandler/controller_test.go`.
 
 `scripts/quic-go.sh` keeps it: `take v0.68.0` puts a newer version in its place,
 makes the changes in it and runs quic-go's own tests and the core's; `changes`

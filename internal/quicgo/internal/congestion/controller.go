@@ -43,8 +43,9 @@ type Controller interface {
 
 // PacketMark is what a Controller keeps with a packet.
 type PacketMark struct {
-	// SentAt is when the packet left.
-	SentAt time.Duration
+	// SentAt is when the packet left, and InFlight what was under way with it.
+	SentAt   time.Duration
+	InFlight int
 	// Delivered is how many bytes had been acknowledged then, DeliveredAt when
 	// the last of them were, and FirstSentAt when the newest packet of those
 	// had been sent.

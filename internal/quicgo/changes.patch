@@ -138,6 +138,178 @@
  
  	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
  }
+--- unchanged/internal/ackhandler/controller_test.go
++++ changed/internal/ackhandler/controller_test.go
+@@ -0,0 +1,169 @@
++package ackhandler
++
++import (
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/quic-go/quic-go/internal/congestion"
++	"github.com/quic-go/quic-go/internal/monotime"
++	"github.com/quic-go/quic-go/internal/protocol"
++	"github.com/quic-go/quic-go/internal/utils"
++	"github.com/quic-go/quic-go/internal/wire"
++)
++
++// (This file is Novra's.)
++
++// toldController notes what it is told.
++type toldController struct {
++	size           int
++	sent           []int // what was under way before each packet
++	acked, lost    []int // the packets, by the number they were given as they were sent
++	under          int   // what it was last said to be under way
++	rtt            time.Duration
++	ends, nothings int
++}
++
++func (c *toldController) Sent(now time.Duration, _, inFlight int) congestion.PacketMark {
++	c.sent = append(c.sent, inFlight)
++	return congestion.PacketMark{SentAt: now, Delivered: int64(len(c.sent) - 1)}
++}
++func (c *toldController) NothingToSend(time.Duration) { c.nothings++ }
++func (c *toldController) Acked(m congestion.PacketMark, _ int) {
++	c.acked = append(c.acked, int(m.Delivered))
++}
++func (c *toldController) Lost(m congestion.PacketMark, _ int) {
++	c.lost = append(c.lost, int(m.Delivered))
++}
++func (c *toldController) Told(_, rtt time.Duration, inFlight int) {
++	c.ends++
++	c.rtt, c.under = rtt, inFlight
++}
++func (c *toldController) Window() int                { return 10 * 1200 }
++func (c *toldController) MaySend(time.Duration) bool { return true }
++func (c *toldController) NextSend() time.Duration    { return 0 }
++func (c *toldController) SetPacketSize(size int)     { c.size = size }
++
++type controlledHandler struct {
++	SentPacketHandler
++	t    *testing.T
++	now  monotime.Time
++	made []*toldController
++}
++
++func newControlledHandler(t *testing.T) *controlledHandler {
++	h := &controlledHandler{t: t, now: monotime.Now()}
++	h.SentPacketHandler = NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, congestion.AlgorithmNewReno, func(protocol.PacketNumber) {}, protocol.PerspectiveClient, nil, utils.DefaultLogger)
++	UseController(h.SentPacketHandler, func() congestion.Controller {
++		h.made = append(h.made, &toldController{})
++		return h.made[len(h.made)-1]
++	}, 1200)
++	return h
++}
++
++func (h *controlledHandler) told() *toldController { return h.made[len(h.made)-1] }
++
++func (h *controlledHandler) send(n int, enc protocol.EncryptionLevel) (pns []protocol.PacketNumber) {
++	h.t.Helper()
++	for range n {
++		pn := h.PopPacketNumber(enc.PacketNumberSpace())
++		h.SentPacket(h.now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, enc, protocol.ECNNon, 1200, false, false)
++		pns = append(pns, pn)
++	}
++	return pns
++}
++
++func (h *controlledHandler) ack(enc protocol.EncryptionLevel, pns ...protocol.PacketNumber) {
++	h.t.Helper()
++	var ranges []wire.AckRange
++	for _, pn := range slices.Backward(pns) {
++		if n := len(ranges); n > 0 && ranges[n-1].Smallest == pn+1 {
++			ranges[n-1].Smallest = pn
++			continue
++		}
++		ranges = append(ranges, wire.AckRange{Smallest: pn, Largest: pn})
++	}
++	if _, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ranges}, enc, h.now); err != nil {
++		h.t.Fatal(err)
++	}
++}
++
++// A Controller is told of each packet that leaves, is acknowledged or is taken for lost, and
++// how many bytes are under way, by quic-go's own count.
++func TestWhatAControllerIsTold(t *testing.T) {
++	h := newControlledHandler(t)
++	c := h.told()
++	if c.size != 1200 {
++		t.Errorf("a packet is said to be of %d bytes", c.size)
++	}
++	pns := h.send(6, protocol.Encryption1RTT)
++	if !slices.Equal(c.sent, []int{0, 1200, 2400, 3600, 4800, 6000}) {
++		t.Errorf("under way before each packet: %v", c.sent)
++	}
++	h.now = h.now.Add(50 * time.Millisecond)
++	h.ack(protocol.Encryption1RTT, pns[:2]...)
++	if !slices.Equal(c.acked, []int{0, 1}) || len(c.lost) != 0 || c.under != 4*1200 || c.rtt != 50*time.Millisecond || c.ends != 1 {
++		t.Errorf("after two were acknowledged: %+v", c)
++	}
++	// The third is taken for lost, three after it having come.
++	h.ack(protocol.Encryption1RTT, pns[5])
++	if !slices.Equal(c.acked, []int{0, 1, 5}) || !slices.Equal(c.lost, []int{2}) || c.under != 2*1200 || c.ends != 2 {
++		t.Errorf("after one came before the others: %+v", c)
++	}
++	// The other two are, once enough time went by.
++	h.now = h.GetLossDetectionTimeout()
++	if err := h.OnLossDetectionTimeout(h.now); err != nil {
++		t.Fatal(err)
++	}
++	if !slices.Equal(c.lost, []int{2, 3, 4}) || c.under != 0 || c.rtt != 0 || c.ends != 3 {
++		t.Errorf("after the timer: %+v", c)
++	}
++	h.SentPacketHandler.(*sentPacketHandler).NothingToSend(h.now)
++	if c.nothings != 1 {
++		t.Error("it is not told that there is nothing to send")
++	}
++	if len(h.made) != 1 {
++		t.Errorf("%d were made for one path", len(h.made))
++	}
++	if h.ECNMode(true) != protocol.ECNUnsupported {
++		t.Error("packets are marked for ECN, of which it is not told")
++	}
++}
++
++// Keys that are dropped take their packets with them, and it is not told of those; but what is
++// under way is right the next time.
++func TestAControllerAndDroppedKeys(t *testing.T) {
++	h := newControlledHandler(t)
++	c := h.told()
++	h.send(3, protocol.EncryptionInitial)
++	h.send(2, protocol.EncryptionHandshake)
++	h.DropPackets(protocol.EncryptionInitial, h.now)
++	pns := h.send(1, protocol.EncryptionHandshake)
++	if got := c.sent[len(c.sent)-1]; got != 2*1200 {
++		t.Errorf("%d bytes were under way before the packet after the keys were dropped", got)
++	}
++	h.now = h.now.Add(20 * time.Millisecond)
++	h.ack(protocol.EncryptionHandshake, pns...)
++	if len(c.acked) != 1 || len(c.lost) != 0 || c.under != 2*1200 {
++		t.Errorf("after one was acknowledged: %+v", c)
++	}
++}
++
++// Another path is of another Controller, which knows nothing of the one before.
++func TestAControllerForEachPath(t *testing.T) {
++	h := newControlledHandler(t)
++	h.DropPackets(protocol.EncryptionInitial, h.now)
++	h.DropPackets(protocol.EncryptionHandshake, h.now)
++	h.send(4, protocol.Encryption1RTT)
++	h.MigratedPath(h.now, 1300, true)
++	if len(h.made) != 2 || h.told().size != 1300 {
++		t.Fatalf("%d were made for two paths, the last for packets of %d bytes", len(h.made), h.told().size)
++	}
++	h.send(1, protocol.Encryption1RTT)
++	if first, c := h.made[0], h.told(); len(first.sent) != 4 || !slices.Equal(c.sent, []int{0}) {
++		t.Errorf("the first was told of %v, the second of %v", first.sent, c.sent)
++	}
++	if h.ECNMode(true) != protocol.ECNUnsupported {
++		t.Error("packets are marked for ECN on the other path")
++	}
++}
 --- unchanged/internal/ackhandler/packet.go
 +++ changed/internal/ackhandler/packet.go
 @@ -3,6 +3,7 @@
@@ -325,7 +497,7 @@
  		h.enableECN = enableECN
 --- unchanged/internal/congestion/controller.go
 +++ changed/internal/congestion/controller.go
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,86 @@
 +package congestion
 +
 +import (
@@ -371,8 +543,9 @@
 +
 +// PacketMark is what a Controller keeps with a packet.
 +type PacketMark struct {
-+	// SentAt is when the packet left.
-+	SentAt time.Duration
++	// SentAt is when the packet left, and InFlight what was under way with it.
++	SentAt   time.Duration
++	InFlight int
 +	// Delivered is how many bytes had been acknowledged then, DeliveredAt when
 +	// the last of them were, and FirstSentAt when the newest packet of those
 +	// had been sent.
@@ -411,3 +584,187 @@
 +func (controlled) OnCongestionEvent(protocol.PacketNumber)                          {}
 +func (controlled) OnECNCongestionEvent(protocol.PacketNumber, int64, monotime.Time) {}
 +func (controlled) OnSpuriousLoss(protocol.PacketNumber)                             {}
+--- unchanged/moved_test.go
++++ changed/moved_test.go
+@@ -0,0 +1,181 @@
++package quic
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"io"
++	"math/big"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// (This file is Novra's.)
++
++// openController lets everything go, and counts how many there were.
++type openController struct{ sent *atomic.Int64 }
++
++func (c openController) Sent(now time.Duration, _, _ int) PacketMark {
++	c.sent.Add(1)
++	return PacketMark{SentAt: now}
++}
++func (openController) NothingToSend(time.Duration)            {}
++func (openController) Acked(PacketMark, int)                  {}
++func (openController) Lost(PacketMark, int)                   {}
++func (openController) Told(time.Duration, time.Duration, int) {}
++func (openController) Window() int                            { return 64 << 10 }
++func (openController) MaySend(time.Duration) bool             { return true }
++func (openController) NextSend() time.Duration                { return 0 }
++func (openController) SetPacketSize(int)                      {}
++
++// nat passes one client's packets on to a server from a socket of its own, which can be
++// changed for another.
++type nat struct {
++	t      *testing.T
++	in     *net.UDPConn
++	server *net.UDPAddr
++
++	mu     sync.Mutex
++	client net.Addr
++	out    *net.UDPConn
++}
++
++func newNAT(t *testing.T, server net.Addr) *nat {
++	in, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	n := &nat{t: t, in: in, server: server.(*net.UDPAddr)}
++	n.from("127.0.0.1")
++	t.Cleanup(func() { in.Close(); n.out.Close() })
++	go func() {
++		buf := make([]byte, 2000)
++		for {
++			k, addr, err := in.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			n.mu.Lock()
++			n.client = addr
++			n.out.WriteTo(buf[:k], n.server)
++			n.mu.Unlock()
++		}
++	}()
++	return n
++}
++
++// from has what comes now go on from another port, of the address ip. What still comes to the
++// one before is passed on.
++func (n *nat) from(ip string) {
++	out, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip)})
++	if err != nil {
++		n.t.Skipf("no socket at %s: %v", ip, err)
++	}
++	n.mu.Lock()
++	n.out = out
++	n.mu.Unlock()
++	go func() {
++		buf := make([]byte, 2000)
++		for {
++			k, _, err := out.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			n.mu.Lock()
++			client := n.client
++			n.mu.Unlock()
++			n.in.WriteTo(buf[:k], client)
++		}
++	}()
++}
++
++func certificateFor(t *testing.T) tls.Certificate {
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "t.test"}, NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"t.test"}}
++	der, err := x509.CreateCertificate(rand.Reader, c, c, key.Public(), key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++}
++
++// A client behind another port of the same address is on the same path: its server's control
++// goes on, and so does what is under way. Behind another address it is on another path, and
++// one that knows nothing yet is made for it.
++func TestAPortAndAnAddressThatChange(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
++	defer cancel()
++	var made, sent atomic.Int64
++	conf := &Config{NewCongestionController: func() CongestionController {
++		made.Add(1)
++		return openController{&sent}
++	}}
++	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificateFor(t)}, NextProtos: []string{"t"}}, conf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		conn, err := ln.Accept(ctx)
++		if err != nil {
++			return
++		}
++		str, err := conn.AcceptStream(ctx)
++		if err != nil {
++			return
++		}
++		buf := make([]byte, 32<<10)
++		for {
++			if _, err := str.Write(buf); err != nil {
++				return
++			}
++		}
++	}()
++	n := newNAT(t, ln.Addr())
++	conn, err := DialAddr(ctx, n.in.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, ServerName: "t.test", NextProtos: []string{"t"}}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.CloseWithError(0, "")
++	str, err := conn.OpenStreamSync(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := str.Write([]byte("go")); err != nil {
++		t.Fatal(err)
++	}
++	take := func(what string) {
++		t.Helper()
++		str.SetReadDeadline(time.Now().Add(10 * time.Second))
++		if _, err := io.CopyN(io.Discard, str, 4<<20); err != nil {
++			t.Fatalf("%s: %v", what, err)
++		}
++	}
++	take("before anything changed")
++	for range 3 {
++		n.from("127.0.0.1")
++		take("from another port")
++	}
++	if got := made.Load(); got != 1 {
++		t.Errorf("%d were made, the port alone having changed", got)
++	}
++	before := sent.Load()
++	n.from("127.0.0.2")
++	take("from another address")
++	if got := made.Load(); got != 2 {
++		t.Errorf("%d were made, the address having changed", got)
++	}
++	if sent.Load() == before {
++		t.Error("the one made for the other path is told of nothing")
++	}
++}
