@@ -123,10 +123,16 @@ func addressesOf(name string) (at []netip.Addr, err error) {
 }
 
 func liveTickets(t *testing.T, name string, at []netip.Addr, f carrier.Fingerprint, ours bool, say func(string, ...any) string) {
-	keep := &carrier.Tickets{}
+	var keep *carrier.Tickets
+	const (
+		no = iota
+		yes
+		ifAnew // where the connection goes on with no session
+	)
 	// one makes a connection to the address numbered to, with the tickets of the one numbered
-	// of, and has the page if reads, with which the tickets come.
-	one := func(what string, to, of int, reads bool) (resumed bool) {
+	// of, and has the page if reads says so, with which the tickets come, and which of
+	// Cloudflare's sites it is at.
+	one := func(what string, to, of, reads int) (resumed bool, site string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -146,7 +152,7 @@ func liveTickets(t *testing.T, name string, at []netip.Addr, f carrier.Fingerpri
 		defer conn.Close()
 		took, w := time.Since(began), wireOf(t, tcp)
 		resumed = carrier.Resumed(conn)
-		if reads {
+		if reads == yes || reads == ifAnew && !resumed {
 			conn.SetDeadline(time.Now().Add(15 * time.Second))
 			fmt.Fprintf(conn, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\n\r\n", name)
 			answer, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -155,36 +161,43 @@ func liveTickets(t *testing.T, name string, at []netip.Addr, f carrier.Fingerpri
 			}
 			b, _ := io.ReadAll(answer.Body)
 			answer.Body.Close()
-			site := ""
 			for _, line := range strings.Split(string(b), "\n") {
 				if s, ok := strings.CutPrefix(line, "colo="); ok {
-					site = ", at " + s
+					site = s
 				}
 			}
-			t.Logf("%s: gone on with: %v, in %v: %v; then %d tickets are kept%s", what, resumed, took.Round(time.Millisecond), w, keep.Len(at[of].String()), site)
-			return resumed
+			t.Logf("%s: gone on with: %v, in %v: %v; then %d tickets are kept, at %s", what, resumed, took.Round(time.Millisecond), w, keep.Len(at[of].String()), site)
+			return resumed, site
 		}
 		t.Logf("%s: gone on with: %v, in %v: %v", what, resumed, took.Round(time.Millisecond), w)
-		return resumed
+		return resumed, ""
 	}
-	if one("the first", 0, 0, true) {
-		t.Error("the first goes on with a session")
-	}
-	if !one("with a ticket", 0, 0, true) {
-		t.Error("a ticket is not taken")
-		return
-	}
-	if len(at) > 1 {
-		one("with it at another address", 1, 0, false)
-	}
-	for keep.Len(at[0].String()) > 1 {
-		if !one("with another", 0, 0, false) {
+	// One site does not take what another gave, and from some places every other connection
+	// comes to another: there it is begun anew.
+	for try := 1; ; try++ {
+		keep = &carrier.Tickets{}
+		resumed, gave := one("the first", 0, 0, yes)
+		if resumed {
+			t.Error("the first goes on with a session")
+		}
+		taken, site := one("with a ticket", 0, 0, yes)
+		if taken && len(at) > 1 {
+			one("with it at another address", 1, 0, no)
+		}
+		for taken && keep.Len(at[0].String()) > 1 {
+			taken, site = one("with another", 0, 0, ifAnew)
+		}
+		if taken {
+			break
+		}
+		if site == gave || try == 60 {
 			t.Error("a ticket is not taken")
 			return
 		}
+		t.Log("the connection came to another site")
 	}
 	for i := range 3 {
-		one(fmt.Sprintf("with the last, time %d", i+1), 0, 0, false)
+		one(fmt.Sprintf("with the last, time %d", i+1), 0, 0, no)
 	}
 	if !ours {
 		return
