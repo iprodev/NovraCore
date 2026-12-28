@@ -95,4 +95,11 @@ once 24 went on it; and `-dark-at cdn-udp@25s` closes something while the user i
 may be `server-udp` or `server-tcp` too. `each.py` runs the networks it was measured by, two
 minutes each, several at a time, and says what share of the messages was answered in 3 s and
 for how long there was no answer; `each-mem.sh` makes what a client of the release before keeps
-of each, for the runs that begin with it.
+of each, for the runs that begin with it. Its networks `s1` to `s3` are those where SSH matters:
+beside other ways straight to the server, and alone.
+
+For core v0.100.0 `cheap.py` runs both ends over networks that stop each connection after few
+packets, through the CDN alone: `-chain 1800` has the CDN's certificates be as long as a real
+one's, `-dark-at 203.0.113.3@30s` closes one of its addresses, and what a run says has how many
+packets it took. `cheap-setup.py` counts, in a capture (`CAPTURE=1`), how many it took to make
+each connection, in how many round trips, and to end it.

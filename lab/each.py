@@ -25,6 +25,9 @@ N={
  'h':   (f'-dark cdn-tcp,cdn-udp -dark-at server-udp@25s -rule count -of server-tcp -count 40-56 -spare ssh -shut {itself}',120,None),
  'i1':  (f'-dark server,cdn-tcp,cdn-udp -shut {itself}',30,None),
  'i2':  (f'-dark server,cdn-tcp,cdn-udp -spare ssh -shut {itself}',45,None),
+ 's1':  (f'-dark cdn-tcp,cdn-udp,server-udp -rule count -of server-tcp -count 111-171 -shut {itself}',90,None), # SSH and the others straight to the server
+ 's2':  (f'-dark cdn-tcp,cdn-udp,server-udp -rule count -of server-tcp -count 40-56 -shut {itself}',90,None),
+ 's3':  (f'-kinds ssh,true-dns -rule count -of server-tcp -count 111-171 -shut {itself}',90,None), # SSH alone
  'j1':  (f'-dark server,cdn-udp {tcp} -shut {itself}',110,None),
  'j2':  (f'-dark server,cdn-udp {tcp} -stands 30s/4s -shut {itself}',110,None),
  'j3':  (f'-dark server -shut {itself}',110,None),
