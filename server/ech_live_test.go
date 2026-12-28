@@ -497,8 +497,35 @@ func throughQuickTunnel(t *testing.T, program string, port int) string {
 	case <-time.After(time.Minute):
 		t.Fatal("cloudflared did not connect")
 	}
-	time.Sleep(10 * time.Second) // the name spreads
+	untilKnown(t, host)
 	return host
+}
+
+// untilKnown waits until those who keep host's zone know it. Nobody else is asked: who is
+// asked too soon has it that there is no such name, and says so for a minute or more.
+func untilKnown(t *testing.T, host string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	_, zone, _ := strings.Cut(host, ".")
+	keepers, err := net.DefaultResolver.LookupNS(ctx, zone)
+	if err != nil || len(keepers) == 0 {
+		t.Fatalf("who keeps %s: %v", zone, err)
+	}
+	ask := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, network, net.JoinHostPort(strings.TrimSuffix(keepers[0].Host, "."), "53"))
+	}}
+	for began := time.Now(); ; {
+		if ips, err := ask.LookupHost(ctx, host+"."); err == nil && len(ips) > 0 {
+			t.Logf("the tunnel's name is known after %v", time.Since(began).Round(time.Second))
+			return
+		}
+		select {
+		case <-time.After(3 * time.Second):
+		case <-ctx.Done():
+			t.Fatal("the tunnel's name is not known to those who keep its zone")
+		}
+	}
 }
 
 // givesAndTakes is an address that gives 5 MB and takes what is sent to it, for what the
