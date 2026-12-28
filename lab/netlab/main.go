@@ -152,7 +152,7 @@ func main() {
 	flag.StringVar(&bytesTo, "bytes", "75000", "with -rule bytes: how many a connection over TCP to the CDN brings before it is stopped; or from-to")
 	flag.BoolVar(&o.rule.both, "both", false, "with -rule bytes: what it takes to the CDN counts too")
 	flag.StringVar(&o.rule.of, "of", "", "with -rule count: what is counted: everything if not given, or tcp, or cdn-tcp, TCP to the CDN, or server-tcp, to the server itself")
-	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server, all of it but port 53 (-shut); udp, all of it but DNS")
+	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server, all of it but port 53 (-shut); udp, all of it but DNS; or an address")
 	flag.DurationVar(&o.darkFor, "dark-for", 0, "till when, after the user is there, with -dark; to the end, if not given")
 	flag.StringVar(&o.darkAt, "dark-at", "", "`what@when`, of the same, never answered from then on, after the user is there; with commas")
 	flag.StringVar(&o.shown, "shown", "", "`first/lo-hi`: of the connections to the CDN over TCP of which one packet shows its name whole, those after so many are stopped after lo to hi packets, whatever the rule")
@@ -188,6 +188,9 @@ func main() {
 	flag.IntVar(&o.cdns, "cdns", 1, "how many addresses the CDN has, each in a network of its own; with more than one the client has them as the user's own")
 	flag.IntVar(&o.cdnList, "cdn-list", 0, "how many addresses there are in that list, those after the CDN's answering nothing: they begin 6 s apart, divided by as many")
 	flag.StringVar(&cdnName, "cdn-name", cdnName, "the name the CDN serves the server under")
+	flag.DurationVar(&pagePause, "page-pause", pagePause, "how long the user looks at a page before the next")
+	flag.BoolVar(&pageWhole, "page-whole", false, "the page is one piece, over one connection")
+	flag.IntVar(&chainBytes, "chain", 0, "how many bytes the CDN's certificates are together at the least")
 	flag.IntVar(&o.synRate, "syn-rate", 0, "how many connections over TCP may be begun in a second; the first packets of more are dropped")
 	flag.IntVar(&o.always, "always", 0, "at which of the CDN's addresses, from 1, a packet with something in it arrives however few routers it is to go through")
 	flag.Float64Var(&o.filled, "filled", 0, "the share of the line up that something else uses")
@@ -419,6 +422,7 @@ func run(o *options) error {
 		return fmt.Errorf("%w; the client says:\n%s\nthe server:\n%s\nthe filter: %s", err, tail(b, 40), tail(sb, 20), told)
 	}
 	connected := time.Since(began)
+	l.before = l.packets.Load()
 	if o.capture != "" {
 		fmt.Printf("%s: the client began at %.3f, and carried at %.3f\n", o.name, float64(began.UnixMicro())/1e6, float64(began.Add(connected).UnixMicro())/1e6)
 	}
@@ -946,6 +950,13 @@ type user struct {
 	big   move
 }
 
+// pagePause is how long the user looks at a page before the next; pageWhole, that it is one
+// piece.
+var (
+	pagePause = 2 * time.Second
+	pageWhole bool
+)
+
 const (
 	messageEvery = 500 * time.Millisecond
 	inTime       = 3 * time.Second
@@ -1068,7 +1079,7 @@ func (u *user) browse(ctx context.Context) {
 		u.mu.Unlock()
 		select {
 		case <-ctx.Done():
-		case <-time.After(2 * time.Second):
+		case <-time.After(pagePause):
 		}
 	}
 }
@@ -1100,6 +1111,13 @@ func (u *user) page(ctx context.Context) bool {
 			time.Sleep(200 * time.Millisecond)
 		}
 		return false
+	}
+	if pageWhole {
+		n := 0
+		for _, k := range sizes {
+			n += k
+		}
+		return piece(n)
 	}
 	if !piece(sizes[0]) {
 		return false
@@ -1177,6 +1195,8 @@ type result struct {
 	Calls     int       `json:"calls"`
 	Slept     string    `json:"slept,omitempty"`
 	Turned    int       `json:"turned"` // away by the server
+	// Packets are all that went and came at the filter, both ways, while the user was there.
+	Packets int64 `json:"packets"`
 	// Waits are how long each message waited for its answer, -1 for one that got
 	// none, and Sent when each went; Stops, when the filter stopped each connection
 	// it did: all from when the user was there.
@@ -1229,6 +1249,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	fmt.Printf("%-34s messages %5.1f %% (mid %.2f s, 95 %% %.2f s)  pages %d, %d not whole, mid %.2f s, 90 %% %.2f s  %4.0f KB/s  connected in %.2f s  up %d KB, down %d KB\n",
 		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
 	told, conns, stopped, calls := o.rule.told(since.Add(-time.Hour))
+	told += fmt.Sprintf("; %d packets", l.packets.Load()-l.before)
 	if o.results != "" {
 		waits, sent := make([]float64, len(u.sent)), make([]float64, len(u.sent))
 		for i, at := range u.sent {
@@ -1238,7 +1259,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 			}
 		}
 		b, _ := json.Marshal(result{Waits: waits, Sent: sent, Stops: o.rule.stops(since), Name: o.name, Messages: len(u.sent), InTime: ok, Took: secondsOf(took), Pages: secondsOf(inOrder), NotWhole: unfinished, KB: float64(u.bytes.Load()) / 1000,
-			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept, Turned: turned})
+			Seconds: o.lasts.Seconds(), Connected: connected.Seconds(), Conns: conns, Stopped: stopped, Calls: calls, Slept: slept, Turned: turned, Packets: l.packets.Load() - l.before})
 		if f, err := os.OpenFile(o.results, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 			f.Write(append(b, '\n'))
 			f.Close()

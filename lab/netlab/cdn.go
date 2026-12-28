@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -36,6 +37,10 @@ const cdnAddr = "203.0.113.3"
 
 // cdnName is the name it serves the server under.
 var cdnName = "cdn.lab.test"
+
+// chainBytes is how long its certificates are together at the least: a real CDN's take
+// three packets or four.
+var chainBytes int
 
 // cdns are all the addresses it has, cdnAddr the first, each in a network of its own.
 var cdns = []string{cdnAddr}
@@ -91,8 +96,15 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 		if err != nil {
 			return tls.Certificate{}, err
 		}
-		leaf, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
-			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, parent, &leafKey.PublicKey, key)
+		of := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		leaf, err := x509.CreateCertificate(rand.Reader, of, parent, &leafKey.PublicKey, key)
+		if more := chainBytes - len(leaf) - len(root); err == nil && more > 0 {
+			fill := make([]byte, more)
+			rand.Read(fill)
+			of.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}, Value: fill}}
+			leaf, err = x509.CreateCertificate(rand.Reader, of, parent, &leafKey.PublicKey, key)
+		}
 		return tls.Certificate{Certificate: [][]byte{leaf, root}, PrivateKey: leafKey}, err
 	}
 	ca = filepath.Join(work, "ca.pem")

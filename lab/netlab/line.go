@@ -36,7 +36,9 @@ type line struct {
 	// place than the CDN's.
 	hops, serverHops, filterAt int
 	says                       bool
-	taken                      *capture // what comes to the filter, if it is kept
+	taken                      *capture     // what comes to the filter, if it is kept
+	packets                    atomic.Int64 // that came to it, both ways
+	before                     int64        // how many until the user was there
 
 	// synRate, if set, is how many connections over TCP may be begun in a second: the
 	// first packets of more are dropped. always is an address that what a packet with
@@ -284,6 +286,7 @@ func (l *line) pass(b []byte, up bool, now time.Time) {
 	}
 	if !far || int(b[8]) > l.filterAt {
 		l.taken.take(b, now)
+		l.packets.Add(1)
 		back, on, passes := l.rule.passes(b, up, now, l.open.Load())
 		for _, p := range back {
 			l.down.send(p, now)
@@ -498,7 +501,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		case toCDN:
 			what = "cdn-udp"
 		}
-		if to := k.server.Addr().String(); (toCDN || (to == serverAddr || to == webAddr) && k.server.Port() != 53) && slices.Contains(darkened, what) {
+		if to := k.server.Addr().String(); (toCDN || (to == serverAddr || to == webAddr) && k.server.Port() != 53) && slices.Contains(darkened, what) || slices.Contains(darkened, to) {
 			return nil, nil, false
 		}
 		if to := k.server.Addr().String(); (to == serverAddr || to == webAddr) && k.server.Port() != 53 &&
