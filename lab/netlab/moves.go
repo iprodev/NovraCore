@@ -428,6 +428,26 @@ func (m *move) report(o *options, u *user, l *line, log []byte) {
 		fmt.Printf("; found %.2f s after the cut, went on %.1f s after", r.Found, r.Back)
 	}
 	fmt.Printf("\n%-30s messages %d: %5.1f %% within 3 s, mid %.2f s, 95 %% %.2f s, most %.1f s; verdicts %d, lost %d, moves %d, again %d, suspected %d\n", "", r.Messages, r.InTime, r.Mid, r.P95, r.Most, r.Verdicts, r.Lost, r.Moves, r.Again, r.Suspected)
+	if o.besideDown > 0 {
+		b := float64(besideDownBytes.Load()) / 1000 / time.Since(m.began).Seconds()
+		fmt.Printf("%-30s beside: %.1f KB/s over plain TCP, %.0f %% of what both had\n", "", b, 100*b/(b+r.KBs))
+	}
+	if o.seconds {
+		var s []int64
+		var had int64
+		for i, t := range at {
+			for k := int(t.Sub(m.began) / time.Second); len(s) <= k; {
+				s = append(s, 0)
+			}
+			s[len(s)-1] += bytes[i] - had
+			had = bytes[i]
+		}
+		fmt.Printf("%-30s by the second from %.1f s after it connected, KB:", "", m.began.Sub(u.began).Seconds())
+		for _, n := range s {
+			fmt.Printf(" %d", n/1000)
+		}
+		fmt.Println()
+	}
 	if o.results != "" {
 		b, _ := json.Marshal(r)
 		if f, err := os.OpenFile(o.results+".moves", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {

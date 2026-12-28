@@ -23,6 +23,7 @@ type line struct {
 	up, down pipe // from the client; to it
 	rule     *rule
 	port53   *port53
+	nat      *nat
 	// stands, if both are set: of every standsEvery the line carries nothing
 	// for standsFor.
 	standsEvery, standsFor time.Duration
@@ -192,6 +193,12 @@ func (l *line) read(from *os.File, up bool) {
 		if !l.port53.passes(b[:n], up) {
 			continue
 		}
+		if up {
+			l.mu.Lock()
+			n2 := l.nat
+			l.mu.Unlock()
+			n2.out(b[:n], now)
+		}
 		if up && l.swaps > 0 {
 			l.swap(b[:n])
 			continue
@@ -296,6 +303,8 @@ func (l *line) pass(b []byte, up bool, now time.Time) {
 	}
 	if up {
 		l.rule.arrives(b)
+	} else if !l.nat.in(b, now) {
+		return
 	}
 	p.send(b, now)
 }

@@ -88,7 +88,11 @@ type options struct {
 	shut53, shut53At, direct        string
 	cdns, cdnList, synRate, always  int
 	filled, swaps                   float64
-	beside                          int
+	beside, besideDown, phones      int
+	halfLoss                        float64
+	links                           []string // of the clients there are many of
+	natAt                           string
+	seconds                         bool
 	most                            int
 	learn, firsts                   string
 }
@@ -169,6 +173,11 @@ func main() {
 	flag.BoolVar(&o.rule.any, "any", false, "a packet to the client keeps it from forgetting too")
 	flag.StringVar(&o.rule.inbound, "inbound", "pass", "what a packet to the client does on a connection the filter has forgotten: pass, drop, or begin one that is no call")
 	flag.BoolVar(&o.rule.plain, "plain", false, "a STUN request with nothing in it is a call to it as well")
+	flag.IntVar(&o.phones, "phones", 0, "instead of the rest: so many clients, each behind a line of its own, that all download from the one server at once")
+	flag.Float64Var(&o.halfLoss, "half-loss", 1, "with -phones, how many per cent the lines of every other one lose")
+	flag.StringVar(&o.natAt, "nat", "", "`when`, with commas, since the client connected: from then on its flows over UDP go out from another address and another port, as a NAT that forgot them lets them")
+	flag.BoolVar(&o.seconds, "seconds", false, "with -upload or -download, say how many KB came in each second")
+	flag.IntVar(&o.besideDown, "beside-down", 0, "how many plain downloads over TCP, not through the client, there are beside, from as soon as it is connected")
 	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
 	flag.DurationVar(&o.openAt, "open-at", 0, "when the rule ends")
 	flag.StringVar(&o.sleep, "sleep", "", "`at/for`: when the client's machine sleeps, and how long")
@@ -255,7 +264,11 @@ func main() {
 	if o.rule.kind == "time" {
 		o.rule.from, o.rule.to = span(till, "-")
 	}
-	if err := run(&o); err != nil {
+	runs := run
+	if o.phones > 0 {
+		runs = phones
+	}
+	if err := runs(&o); err != nil {
 		fatal(err)
 	}
 }
@@ -435,6 +448,22 @@ func run(o *options) error {
 	u := &user{cl: cl, began: since, took: map[int]time.Duration{}}
 	ctx, cancel := context.WithTimeout(context.Background(), o.lasts)
 	defer cancel()
+	if o.natAt != "" {
+		n := &nat{back: map[natFlow]natFlow{}}
+		for _, s := range split(o.natAt) {
+			at, err := time.ParseDuration(s)
+			if err != nil {
+				fatal(err)
+			}
+			n.at = append(n.at, since.Add(at))
+		}
+		l.mu.Lock()
+		l.nat = n
+		l.mu.Unlock()
+	}
+	for range o.besideDown {
+		go cl.in(downloadBeside)
+	}
 	if o.rule.kind == "cut" {
 		var again func()
 		again = func() {
@@ -690,7 +719,6 @@ func startServer(o *options, sv *space) (string, error) {
 	if err := os.WriteFile(config, b, 0o600); err != nil {
 		return "", err
 	}
-	out := filepath.Join(o.work, "add.log")
 	key, err := sv.start(filepath.Join(o.work, "key.log"), nil, o.server, "keygen", "-key", filepath.Join(dir, "server.key"))
 	if err != nil {
 		return "", err
@@ -699,7 +727,31 @@ func startServer(o *options, sv *space) (string, error) {
 		b, _ := os.ReadFile(filepath.Join(o.work, "key.log"))
 		return "", fmt.Errorf("the server's key: %w: %s", err, b)
 	}
-	add, err := sv.start(out, nil, o.server, "user", "add", "lab", "-config", config)
+	link, err := addUser(o, sv, config, "lab")
+	if err != nil {
+		return "", err
+	}
+	for i := range o.phones {
+		each, err := addUser(o, sv, config, fmt.Sprint("lab", i))
+		if err != nil {
+			return "", err
+		}
+		o.links = append(o.links, each)
+	}
+	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
+		return "", err
+	}
+	if o.ran, err = sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(config)...); err != nil {
+		return "", err
+	}
+	time.Sleep(700 * time.Millisecond)
+	return link, nil
+}
+
+// addUser adds a user to the server's file, and returns its link with the ways asked for.
+func addUser(o *options, sv *space, config, name string) (string, error) {
+	out := filepath.Join(o.work, "add.log")
+	add, err := sv.start(out, nil, o.server, "user", "add", name, "-config", config)
 	if err != nil {
 		return "", err
 	}
@@ -721,17 +773,8 @@ func startServer(o *options, sv *space) (string, error) {
 		}
 	}
 	if o.over3 {
-		if link, err = only(link, func(o map[string]any) bool { return o["http3"] == true }); err != nil {
-			return "", err
-		}
+		return only(link, func(o map[string]any) bool { return o["http3"] == true })
 	}
-	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
-		return "", err
-	}
-	if o.ran, err = sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(config)...); err != nil {
-		return "", err
-	}
-	time.Sleep(700 * time.Millisecond)
 	return link, nil
 }
 
@@ -777,7 +820,23 @@ func uploadBeside() error {
 	}
 }
 
-var besideBytes atomic.Int64
+var besideBytes, besideDownBytes atomic.Int64
+
+func downloadBeside() error {
+	c, err := net.Dial("tcp4", siteAddr+":80")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c, "GET /%d HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n", int64(1e12))
+	b := make([]byte, 64<<10)
+	for {
+		n, err := c.Read(b)
+		if err != nil {
+			return err
+		}
+		besideDownBytes.Add(int64(n))
+	}
+}
 
 // site is what the user talks to, beyond the server: an echo and a page.
 func site() error {
