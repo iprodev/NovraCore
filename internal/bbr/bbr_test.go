@@ -19,7 +19,8 @@ func holding(rate float64, soon time.Duration, times float64) *line {
 }
 
 // A line is filled, whatever it loses of itself, up to a share that a path does not lose for
-// nothing; and what is sent waits little on it.
+// nothing; and what is sent waits little on it. (Two runs are not the same, as the control
+// tries for more at times of its own choice: what is asked is well beyond the worst of 150.)
 func TestTheLineIsFilled(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -28,15 +29,15 @@ func TestTheLineIsFilled(t *testing.T) {
 		least float64       // of the line, once it is found how quick it is
 		mid   time.Duration // the most, in the middle, that a piece takes to come
 	}{
-		{"nothing lost", holding(20*mbit, 100*ms, 2), 0, .98, 60 * ms},
-		{"1 % lost", holding(20*mbit, 100*ms, 2), .01, .965, 140 * ms},
-		{"3 % lost", holding(20*mbit, 100*ms, 2), .03, .92, 165 * ms},
-		{"10 % lost", holding(20*mbit, 100*ms, 2), .10, .79, 260 * ms},
-		{"far away, 3 % lost", holding(20*mbit, 250*ms, 2), .03, .91, 420 * ms},
-		{"slow, with a second of queue", holding(.72*mbit, 100*ms, 10), 0, .98, 110 * ms},
-		{"quick and near", holding(100*mbit, 40*ms, 2), 0, .98, 25 * ms},
-		{"no queue to speak of", holding(20*mbit, 100*ms, .05), 0, .96, 60 * ms},
-		{"slow, and no queue", holding(2*mbit, 100*ms, .05), 0, .95, 80 * ms},
+		{"nothing lost", holding(20*mbit, 100*ms, 2), 0, .98, 70 * ms},
+		{"1 % lost", holding(20*mbit, 100*ms, 2), .01, .96, 170 * ms},
+		{"3 % lost", holding(20*mbit, 100*ms, 2), .03, .92, 190 * ms},
+		{"10 % lost", holding(20*mbit, 100*ms, 2), .10, .79, 300 * ms},
+		{"far away, 3 % lost", holding(20*mbit, 250*ms, 2), .03, .91, 600 * ms},
+		{"slow, with a second of queue", holding(.72*mbit, 100*ms, 10), 0, .98, 120 * ms},
+		{"quick and near", holding(100*mbit, 40*ms, 2), 0, .98, 30 * ms},
+		{"no queue to speak of", holding(20*mbit, 100*ms, .05), 0, .96, 70 * ms},
+		{"slow, and no queue", holding(2*mbit, 100*ms, .05), 0, .95, 120 * ms},
 	} {
 		tc.l.loss = tc.loss
 		tc.l.run(20 * time.Second)
