@@ -3,6 +3,9 @@
 package carrier
 
 import (
+	"context"
+	"errors"
+	"net"
 	"sync"
 
 	utls "github.com/refraction-networking/utls"
@@ -70,15 +73,15 @@ func (a *TicketsAt) Get(string) (*utls.ClientSessionState, bool) {
 	return a.said, true
 }
 
-// Put implements utls.ClientSessionCache: one that the server gave; or, nil, that the one
-// said is of no use any more.
+// Put implements utls.ClientSessionCache: one that the server gave. That there is to be none
+// any more, which the library says with nil whenever a handshake came to nothing, is for
+// failed and went to say, which know why.
 func (a *TicketsAt) Put(_ string, one *utls.ClientSessionState) {
-	a.all.mu.Lock()
-	defer a.all.mu.Unlock()
 	if one == nil {
-		a.leaveLocked()
 		return
 	}
+	a.all.mu.Lock()
+	defer a.all.mu.Unlock()
 	if a.all.of == nil {
 		a.all.of = map[string][]*utls.ClientSessionState{}
 	}
@@ -96,6 +99,18 @@ func (a *TicketsAt) Put(_ string, one *utls.ClientSessionState) {
 // go by it, it will not by the others of its age either.
 func (a *TicketsAt) went(resumed bool) {
 	if a == nil || a.said == nil || resumed {
+		return
+	}
+	a.all.mu.Lock()
+	defer a.all.mu.Unlock()
+	a.leaveLocked()
+}
+
+// failed is told that the handshake came to nothing, with err. It may be that the server does
+// not take what it gave, so the next begins without. But one that was given up here, as those
+// on their way are when the way they are for ends, says nothing of the tickets.
+func (a *TicketsAt) failed(ctx context.Context, err error) {
+	if a == nil || a.said == nil || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, net.ErrClosed) {
 		return
 	}
 	a.all.mu.Lock()

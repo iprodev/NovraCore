@@ -145,6 +145,76 @@ func TestTicketsLeaveTheCertificateOut(t *testing.T) {
 	}
 }
 
+// Of a handshake that was given up here, as those under way are when a way ends, nothing is
+// learned: the tickets there are stay. One that the server ends, or does not answer, may have
+// failed for its ticket: the next begins without.
+func TestTicketsStayWhereAHandshakeWasGivenUp(t *testing.T) {
+	addr, roots, wrote, _ := ticketsServer(t)
+	keep := &Tickets{}
+	dial := func(ctx context.Context, to string) error {
+		conn, _, err := Options{Fingerprint: FingerprintChrome, Roots: roots, Tickets: keep.At("here")}.DialTLS(ctx, "example.com", []string{"http/1.1"}, func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", to)
+		})
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		conn.Write([]byte{1})
+		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+			return err
+		}
+		wrote()
+		return nil
+	}
+	fill := func() {
+		t.Helper()
+		*keep = Tickets{}
+		for range 3 {
+			if err := dial(t.Context(), addr); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	came := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Read(make([]byte, 4096)) // the hello, which it does not answer
+			came <- c
+		}
+	}()
+	mute := ln.Addr().String()
+
+	fill()
+	had := keep.Len("here")
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { (<-came).SetDeadline(time.Now()); cancel() }()
+	if err := dial(ctx, mute); err == nil {
+		t.Fatal("connected to what does not answer")
+	}
+	if n := keep.Len("here"); had < 2 || n != had-1 {
+		t.Errorf("given up: %d tickets of %d, one of which went", n, had)
+	}
+	ctx, cancel = context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	if err := dial(ctx, mute); err == nil || keep.Len("here") != 0 {
+		t.Errorf("not answered in time: %v, %d tickets", err, keep.Len("here"))
+	}
+	fill()
+	go func() { <-came; (<-came).Close() }() // the one that was not answered, and this
+	if err := dial(t.Context(), mute); err == nil || keep.Len("here") != 0 {
+		t.Errorf("ended by the server: %v, %d tickets", err, keep.Len("here"))
+	}
+}
+
 // A server that speaks TLS 1.2 alone gives tickets of another kind, which a browser that has
 // no place for them does not say; every one connects all the same, the second time too.
 func TestTicketsOfTLS12(t *testing.T) {

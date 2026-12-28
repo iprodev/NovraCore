@@ -3340,8 +3340,14 @@ three, or 7 with the smaller hello, and one to end.
   CDN's answer are its certificates, three packets of Cloudflare's, and one without. A ticket
   goes with one connection, but the last there is with others too. They are in memory alone,
   and by address, as each of a CDN's sites has keys of its own; one that is not taken costs
-  nothing, for the handshake is as without it. So it is for `cdn` and `xhttp`; not where the
-  name goes encrypted, nor as Go's own TLS.
+  nothing, for the handshake is as without it. After a handshake with one that came to nothing
+  the next begins without; not after one that was given up here (core v0.101.0), as those on
+  their way are when a way ends. So it is for `cdn` and `xhttp`, and since core v0.101.0 for
+  `tls`, straight to a server; not where the name goes encrypted, nor as Go's own TLS. A
+  server's own certificate, which the link names by its key, is a third of a packet, and is
+  checked as the session is first made: a ticket is of use only with the secret of that. One from
+  an authority, with those that signed it, is two or three packets: over `tls` making a
+  connection takes 7 in place of 10 then, and 7 with the server's own as before.
 - *The last message of the handshake waits for the request* (`carrier/together.go`), 3 ms at
   the most, and goes in one packet with it.
 - *Less is acknowledged* (`sockmark.Sparing`; Linux and Android). The system acknowledges what
