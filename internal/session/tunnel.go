@@ -1333,8 +1333,12 @@ func (t *tunnel) goesShort(own *way, lim *limits.Limits) (short, changes bool) {
 // says that something was owed on one that was not idle: whether the network stopped it is
 // told as of any (judge). errOther: another took the old one's place before it.
 func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (silent bool, err error) {
-	began := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
+	began, within := time.Now(), handshakeTimeout
+	if t.learned().Timed() {
+		// The network may stop this one too, before it is up.
+		within = t.freshIn(cs, old)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
 	go func() {
 		// Another may take its place first (choked), which is to be looked at then.
@@ -1347,19 +1351,15 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 			case <-ctx.Done():
 				return
 			case <-look.C:
-				t.mu.Lock()
-				if ln.cs != cs || ln.own != old {
+				if t.another(ln, cs, old) {
 					cancel()
 				}
-				t.mu.Unlock()
 			}
 		}
 	}()
 	l, err := t.connect(ctx, toReplace)
 	if err != nil {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		if ln.cs != cs || ln.own != old {
+		if t.another(ln, cs, old) {
 			return false, errOther
 		}
 		return false, err
@@ -1369,10 +1369,19 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 		return false, errNoRenewal
 	}
 	owed := cs.d.owed(old, how.stale)
+	over := context.AfterFunc(ctx, func() { l.raw.SetDeadline(time.Now()) })
 	own, err := t.joinAs(ln, cs, l, owed || how.instead)
+	if !over() && err == nil {
+		// Called off as it was joined: its deadline may be past.
+		cs.d.leave(own)
+		return false, errOther
+	}
 	if err != nil {
 		if errors.Is(err, errGone) {
 			l.close()
+		}
+		if ctx.Err() != nil && t.another(ln, cs, old) {
+			return false, errOther
 		}
 		return false, err
 	}
@@ -1394,6 +1403,13 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 	t.tellLeft(cs, old, oldAddr, ln.n)
 	cs.d.retire(old)
 	return false, nil
+}
+
+// another reports whether another connection than own is the lane's in cs, or none is.
+func (t *tunnel) another(ln *lane, cs *clientSession, own *way) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return ln.cs != cs || ln.own != own
 }
 
 // freshWithin is how long another connection made in place of a way's may
@@ -1513,11 +1529,16 @@ func (t *tunnel) freshWays(ctx context.Context, ln *lane, cs *clientSession, old
 // silent: that one answers.
 var errAnswersAgain = errors.New("session: the way answers again")
 
+// freshIn is how long one made in place of old may take.
+func (t *tunnel) freshIn(cs *clientSession, old *way) time.Duration {
+	return min(max(freshWithin[0], 8*cs.d.rttOf(old)), freshWithin[1])
+}
+
 // freshWay makes a new connection for the lane's way, joins it to cs in
 // place of old, and gives old up: what it had under way goes again on the
 // new one. Not asked, it gives up on that once old answers after began.
 func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old *way, began time.Time, asked bool) error {
-	ctx, cancel := context.WithTimeout(ctx, min(max(freshWithin[0], 8*cs.d.rttOf(old)), freshWithin[1]))
+	ctx, cancel := context.WithTimeout(ctx, t.freshIn(cs, old))
 	defer cancel()
 	var answers atomic.Bool
 	go func() {

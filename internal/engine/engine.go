@@ -1508,7 +1508,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// that comes to nothing, or another way of theirs connects.)
 		rctx, enough := context.WithCancel(s.ctx)
 		withConnecting := context.AfterFunc(ctx, enough)
-		short := e.shortBeside(rctx, s, now, network, s.held().Chains, &before, try, enough)
+		shortUp := make(chan struct{})
+		short := e.shortBeside(rctx, s, now, network, s.held().Chains, &before, try, func() {
+			close(shortUp)
+			enough()
+		})
 		little := func(i int) bool {
 			little, _ := e.carriesLittle(network, s.held().Chains, of(i), time.Now())
 			return little
@@ -1517,48 +1521,61 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		for _, i := range first {
 			known[i] = little(i)
 		}
-		turn := but(e.turns(network, now, of, first, inTurn), func(i int) bool {
-			return known[i] || !little(i) // it is since the round began (errNoShorts)
-		})
-		others := make(chan raced, 1)
-		s.work.Go(func() {
-			r, ok := e.race(rctx, s, first, holds, turn, try)
-			if r.Chain != nil {
+		// One that is since the round began (errNoShorts) comes after those over DNS: it is not
+		// tried in this race.
+		since := func(i int) bool { return !known[i] && little(i) }
+		turn := but(e.turns(network, now, of, first, inTurn), func(i int) bool { return !since(i) })
+		tryFirst := func(ctx context.Context, i int) (*chain.Chain, error) {
+			if since(i) {
+				return nil, errNoShorts
+			}
+			return try(ctx, i)
+		}
+		// beside races tries, and takes the way made over short connections beside them where
+		// that is up first; lastShort, once they all came to nothing, waits for the last of
+		// those; and noShort has none be waited for.
+		tookShort := func(o raced) raced {
+			if w := <-short.ended; w.Chain != nil {
+				for _, f := range failedNow.take() {
+					o.Failures = append(o.Failures, chain.Failure{Index: f.index, Err: f.err})
+				}
+				o.Chain, o.Index, o.ok, o.overShort = w.Chain, w.Index, true, true
+			}
+			return o
+		}
+		lastShort := func(o raced) raced {
+			close(short.last)
+			return tookShort(o)
+		}
+		noShort := func() {
+			enough()
+			s.work.Go(func() {
+				if w := <-short.ended; w.Chain != nil {
+					e.shut(w.Chain)
+				}
+			})
+		}
+		beside := func(tries []int, turn func(int) chain.Turn, try chain.Try) (o raced) {
+			o.Result, o.ok = e.race(rctx, s, tries, holds, turn, try)
+			up := false
+			select {
+			case <-shortUp:
+				up = true
+			default:
+			}
+			switch {
+			case o.Chain != nil, !o.ok && !up:
+				noShort()
+			case up:
+				o = tookShort(o)
+			}
+			if o.Chain != nil {
 				decided.Store(true)
 			}
-			if ok && r.Chain == nil && len(later) > 0 {
-				if len(first) > 0 {
-					e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
-				}
-				var again chain.Result
-				again, ok = e.race(rctx, s, later, holds, e.turns(network, now, of, later, inTurn), try)
-				if again.Chain != nil {
-					decided.Store(true)
-				}
-				again.Failures = append(r.Failures, again.Failures...)
-				r = again
-			}
-			overShort := false
-			if r.Chain == nil && ctx.Err() == nil {
-				close(short.last)
-				if w := <-short.ended; w.Chain != nil {
-					for _, f := range failedNow.take() {
-						r.Failures = append(r.Failures, chain.Failure{Index: f.index, Err: f.err})
-					}
-					r.Chain, r.Index, ok, overShort = w.Chain, w.Index, true, true
-					decided.Store(true)
-				}
-			} else {
-				enough()
-				s.work.Go(func() {
-					if w := <-short.ended; w.Chain != nil {
-						e.shut(w.Chain)
-					}
-				})
-			}
-			enough()
-			others <- raced{r, ok, overShort}
-		})
+			return o
+		}
+		others := make(chan raced, 1)
+		s.work.Go(func() { others <- beside(first, turn, tryFirst) })
 		// noted takes what the round says of the ways that were tried in it, r being how it
 		// ended; and returns those that went silent, where none connected.
 		noted := func(o raced) (silent []silentWay) {
@@ -1585,7 +1602,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			return silent
 		}
-		o, byDNS := e.withDNS(ctx, s, overDNS, holds, try, others)
+		o, byDNS := e.withDNS(ctx, s, overDNS, holds, try, others, shortUp, tookShort)
 		if byDNS.Chain != nil {
 			// Connected over DNS. The others are not called off: the first of them to connect
 			// has the session.
@@ -1597,6 +1614,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			s.work.Go(func() {
 				defer s.racing.Store(false)
 				o := <-others
+				if o.ok && o.Chain == nil {
+					o = lastShort(o)
+				}
+				enough()
 				e.settle(s.ctx, s, network, now, noted(o))
 				e.offDNSBy(s, byDNS.Index, o)
 			})
@@ -1604,10 +1625,26 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			inherit(ctx, byDNS.Chain)
 			return event{kind: EventValidated, chain: byDNS.Chain, index: byDNS.Index, net: network}
 		}
-		r, ok := o.Result, o.ok
-		if !ok {
+		if o.Chain != nil {
+			decided.Store(true)
+		}
+		if o.ok && o.Chain == nil && len(later) > 0 {
+			e.log.Info("the ways that did not hold on this network lately are tried, the others having failed", "ways", len(later))
+			again := beside(later, e.turns(network, now, of, later, inTurn), try)
+			again.Failures = append(o.Failures, again.Failures...)
+			o = again
+		}
+		if o.ok && o.Chain == nil {
+			if o = lastShort(o); o.Chain != nil {
+				decided.Store(true)
+			}
+		}
+		enough()
+		if !o.ok || ctx.Err() != nil {
+			e.shut(o.Chain)
 			return stopped()
 		}
+		r := o.Result
 		silent, overLittle := noted(o), now.littles()
 		if r.Chain == nil {
 			before.keep(silent, func(i int) bool { return e.shortable(network, of(i)) != nil })

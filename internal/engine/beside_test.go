@@ -87,7 +87,7 @@ func TestDNSConnectsBesideTheOthers(t *testing.T) {
 			}
 			return &chain.Chain{}, nil
 		}
-		o, byDNS := e.withDNS(s.ctx, s, dns, nil, try, others)
+		o, byDNS := e.withDNS(s.ctx, s, dns, nil, try, others, nil, nil)
 		took := time.Since(began)
 		index := -1
 		switch {
@@ -122,9 +122,33 @@ func TestConnectingWithDNSIsCalledOff(t *testing.T) {
 	o, byDNS := e.withDNS(ctx, s, []int{3}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
-	}, others)
+	}, others, nil, nil)
 	if o.ok || o.Chain != nil || byDNS.Chain != nil {
 		t.Errorf("called off, it ends with %+v, %+v", o, byDNS)
+	}
+	s.work.Wait()
+}
+
+// The race over, one of the others that comes up over short connections has the session, before
+// one over DNS does.
+func TestOneOverShortConnectionsComesBeforeDNS(t *testing.T) {
+	soonDNS(t, 0, time.Hour, time.Second)
+	e := &Engine{log: quietLog(), raceAfter: time.Second}
+	s := &session{}
+	s.ctx, s.cancel = context.WithCancel(t.Context())
+	defer s.cancel()
+	others, up := make(chan raced, 1), make(chan struct{})
+	others <- raced{Result: chain.Result{Index: -1, Failures: []chain.Failure{{Index: 1}}}, ok: true}
+	time.AfterFunc(50*time.Millisecond, func() { close(up) })
+	o, byDNS := e.withDNS(s.ctx, s, []int{3}, nil, func(ctx context.Context, i int) (*chain.Chain, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, others, up, func(o raced) raced {
+		o.Index, o.Chain, o.overShort = 2, &chain.Chain{}, true
+		return o
+	})
+	if !o.ok || o.Index != 2 || !o.overShort || len(o.Failures) != 1 || byDNS.Chain != nil {
+		t.Errorf("it ends with %+v, %+v", o, byDNS)
 	}
 	s.work.Wait()
 }

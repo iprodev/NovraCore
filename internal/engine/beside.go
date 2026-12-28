@@ -215,8 +215,9 @@ type raced struct {
 // withDNS waits for how the race of the others ends, which others tells, and tries beside it
 // the ways over DNS, chains of the profile, by try. Where one of those is to have the session,
 // it is what byDNS says, and others is yet to be read; else o says how it all ended, with why
-// those over DNS came to nothing too.
-func (e *Engine) withDNS(ctx context.Context, s *session, dns []int, holds [][]string, try chain.Try, others chan raced) (o raced, byDNS chain.Result) {
+// those over DNS came to nothing too. The race over, one of the others may yet come up over
+// short connections (shortBeside): shortUp says so then, and took takes it.
+func (e *Engine) withDNS(ctx context.Context, s *session, dns []int, holds [][]string, try chain.Try, others chan raced, shortUp <-chan struct{}, took func(raced) raced) (o raced, byDNS chain.Result) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	first, waits := time.NewTimer(knob(&dnsFirst)), time.NewTimer(time.Hour)
@@ -237,18 +238,28 @@ func (e *Engine) withDNS(ctx context.Context, s *session, dns []int, holds [][]s
 	}
 	var up, failed chain.Result
 	over := false // those over DNS came to nothing
+	// without ends it with o: those over DNS are called off, and what came of them is closed.
+	without := func(o raced) (raced, chain.Result) {
+		o.Failures = append(slices.Clone(o.Failures), failed.Failures...)
+		e.shut(up.Chain)
+		if begun && !over && up.Chain == nil {
+			s.work.Go(func() { e.shut((<-came).Chain) })
+		}
+		return o, chain.Result{}
+	}
+	var late <-chan struct{} // shortUp, once the race is over
 	for {
 		select {
+		case <-late:
+			if o := took(*ended); o.Chain != nil {
+				return without(o)
+			}
+			late = nil
 		case o := <-others:
 			if o.Chain != nil || !o.ok {
-				// Those over DNS are called off, and what came of them is closed.
-				o.Failures = append(o.Failures, failed.Failures...)
-				e.shut(up.Chain)
-				if begun && !over && up.Chain == nil {
-					s.work.Go(func() { e.shut((<-came).Chain) })
-				}
-				return o, chain.Result{}
+				return without(o)
 			}
+			late = shortUp
 			ended = &o
 			begin()
 			switch {
@@ -256,8 +267,7 @@ func (e *Engine) withDNS(ctx context.Context, s *session, dns []int, holds [][]s
 				others <- o
 				return raced{}, up
 			case over || !begun:
-				o.Failures = append(o.Failures, failed.Failures...)
-				return o, chain.Result{}
+				return without(o)
 			}
 		case <-first.C:
 			begin()
