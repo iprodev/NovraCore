@@ -2313,21 +2313,21 @@ Noise channel:
 
   | 100 ms there and back, 20 Mbit/s each way | down: NewReno | BBR | up: NewReno | BBR |
   |---|---|---|---|---|
-  | nothing lost | 2,351, 0.33 s | 2,332, 0.33 s | 2,484, 0.32 s | 2,449, 0.28 s |
-  | 1 % lost | 213, 3.82 s | 2,286, 0.32 s | 225, 0.59 s | 2,366, 0.31 s |
-  | 2 % | 144, 5.63 s | 2,197, 0.35 s | 159, 0.71 s | 2,301, 0.34 s |
-  | 3 % | 123, 6.91 s | 2,120, 0.37 s | 120, 0.65 s | 2,207, 0.34 s |
-  | 3 %, 250 ms there and back | 48, none in time | 1,081, 0.62 s | 54, 0.89 s | 1,079, 0.60 s |
-  | 12 Mbit/s down, 0.72 up, 0.2 % lost | 483, 1.69 s | 1,396, 0.55 s | 90, 0.71 s | 89, 0.59 s |
-  | no queue in the line at all | 1,793, 0.43 s | 2,297, 0.33 s | 1,751, 0.31 s | 2,424, 0.28 s |
-  | 2 Mbit/s, what is over it thrown away | 9, none in time | 226, 3.44 s | 18, 1.61 s | 245, 0.50 s |
-  | 1 % lost, and the phone's address another every 20 s | 217, 3.79 s | 2,253, 0.35 s |  |  |
-  | each port stopped after 40 to 56 packets (140 ms, 12 and 3 Mbit/s) | 149, 5.41 s | 226, 3.60 s | 278, 0.54 s | 361, 0.51 s |
-  | the same, with 1 % lost | 124, 6.46 s | 234, 3.61 s | 150, 0.67 s | 361, 0.53 s |
+  | nothing lost | 2,351, 0.33 s | 2,328, 0.34 s | 2,484, 0.32 s | 2,452, 0.28 s |
+  | 1 % lost | 213, 3.82 s | 2,289, 0.33 s | 225, 0.59 s | 2,362, 0.32 s |
+  | 2 % | 144, 5.63 s | 2,200, 0.34 s | 159, 0.71 s | 2,313, 0.34 s |
+  | 3 % | 123, 6.91 s | 2,119, 0.36 s | 120, 0.65 s | 2,224, 0.34 s |
+  | 3 %, 250 ms there and back | 48, none in time | 1,088, 0.57 s | 54, 0.89 s | 1,086, 0.61 s |
+  | 12 Mbit/s down, 0.72 up, 0.2 % lost | 483, 1.69 s | 1,400, 0.56 s | 90, 0.71 s | 88, 0.60 s |
+  | no queue in the line at all | 1,793, 0.43 s | 2,308, 0.33 s | 1,751, 0.31 s | 2,378, 0.28 s |
+  | 2 Mbit/s, what is over it thrown away | 9, none in time | 227, 3.41 s | 18, 1.61 s | 245, 0.50 s |
+  | 1 % lost, and the phone's address another every 20 s | 217, 3.79 s | 2,257, 0.34 s |  |  |
+  | each port stopped after 40 to 56 packets (140 ms, 12 and 3 Mbit/s) | 149, 5.41 s | 225, 3.57 s | 278, 0.54 s | 361, 0.51 s |
+  | the same, with 1 % lost | 124, 6.46 s | 216, 3.59 s | 150, 0.67 s | 361, 0.53 s |
 
   A line that stands still for 4 s every 30 s does as before, and so does one of the
-  server's ports alone where each is stopped (109 down and 28 up; 119 and 26 by
-  NewReno). Beside a download over plain TCP on the same line it takes 27 % of
+  server's ports alone where each is stopped (108 down and 26 up; 119 and 26 by
+  NewReno). Beside a download over plain TCP on the same line it takes 26 % of
   what comes, where NewReno took 10 %.
   - *What is under way* is quic-go's count, asked for each time: it takes
     packets off it that were neither acknowledged nor lost (a probe for the size
