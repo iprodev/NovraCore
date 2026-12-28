@@ -3276,6 +3276,14 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   moment later, what came ahead of its order too, on any of the connections. A piece that is
   not, 0.7 s after it went or four round trips and 0.24 s, goes again on another, and the
   one it was on takes no more: late counts from the first byte that is not answered.
+  Where something comes again after a while in which nothing did, the line may have stood
+  still, and what is under way has that time anew: once, until something of it comes (core
+  v0.101.0). It had it each time until then, and there is such a while between any two
+  answers where a small word goes every half second: one of them lost was not found late as
+  long as the others went, and all that came after it waited for it. (In virtual time, a page
+  and a word every half second over connections of which many are stopped before their share
+  is used up: in every third half minute something was waited for for 4 to 25 s, and since
+  then in none of a thousand for 4 s: `TestNothingIsWaitedForLong`.)
 - *Where nothing comes at all.* Then the others that stand ready may be stopped too, as they
   are where a network lets each live for a second. They are in doubt until something comes on
   one of them: new ones are made, on which what is due goes first, and once one could be made
@@ -3340,8 +3348,14 @@ three, or 7 with the smaller hello, and one to end.
   CDN's answer are its certificates, three packets of Cloudflare's, and one without. A ticket
   goes with one connection, but the last there is with others too. They are in memory alone,
   and by address, as each of a CDN's sites has keys of its own; one that is not taken costs
-  nothing, for the handshake is as without it. So it is for `cdn` and `xhttp`; not where the
-  name goes encrypted, nor as Go's own TLS.
+  nothing, for the handshake is as without it. After a handshake with one that came to nothing
+  the next begins without; not after one that was given up here (core v0.101.0), as those on
+  their way are when a way ends. So it is for `cdn` and `xhttp`, and since core v0.101.0 for
+  `tls`, straight to a server; not where the name goes encrypted, nor as Go's own TLS. A
+  server's own certificate, which the link names by its key, is a third of a packet, and is
+  checked as the session is first made: a ticket is of use only with the secret of that. One from
+  an authority, with those that signed it, is two or three packets: over `tls` making a
+  connection takes 7 in place of 10 then, and 7 with the server's own as before.
 - *The last message of the handshake waits for the request* (`carrier/together.go`), 3 ms at
   the most, and goes in one packet with it.
 - *Less is acknowledged* (`sockmark.Sparing`; Linux and Android). The system acknowledges what

@@ -131,6 +131,7 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		server: server,
 		keys:   ks,
 	}
+	s.resumes(s.tls, nil)
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
 }
@@ -167,6 +168,6 @@ func (s *TLS) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
 		conn.Close()
 		return nil, shown, handshakeError(ctx, err)
 	}
-	l = &leg{conn: secure, raw: conn, shown: shown, close: func() { conn.Close() }}
+	l = &leg{conn: secure, raw: conn, shown: shown, ticket: resumed(conn), dear: s.dear(conn), close: func() { conn.Close() }}
 	return l.agreedOn(agreed), shown, nil
 }
