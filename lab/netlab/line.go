@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -324,10 +325,27 @@ type rule struct {
 	// of is what "count" is for: everything, or "tcp", or TCP to the CDN, "cdn-tcp", or
 	// to the server itself, "server-tcp".
 	of string
-	// dark is what is never answered: "cdn-tcp", "cdn-udp", "server", or "udp", all
-	// of it but DNS; till darkTill, where that is set.
+	// dark is what is never answered: "cdn-tcp", "cdn-udp", "server", "server-tcp",
+	// "server-udp", or "udp", all of it but DNS; till darkTill, where that is set.
 	dark     []string
 	darkTill time.Time
+	// darkAt is what is never answered from a time on, of the same.
+	darkAt map[string]time.Time
+	// Of the connections to the CDN over TCP of which one packet shows its name whole, those
+	// after the first shownFirst are stopped after shownLo to shownHi packets, whatever the
+	// kind; shown is how many there were.
+	shownFirst, shownLo, shownHi, shown int
+	// h3From and h3To bound for how long a flow of HTTP/3 to the CDN is let be, whatever the
+	// kind; and h3Moved is how often, of 1, one that goes on with a connection that was begun
+	// over another flow gets no answer at all.
+	h3From, h3To time.Duration
+	h3Moved      float64
+	// pool is what all connections over TCP have together, in packets, both ways: so many, and
+	// so many more a second. One that finds nothing left is stopped for good, once poolLeast
+	// went on it.
+	pool, poolMost, poolRate float64
+	poolLeast                int
+	poolAt                   time.Time
 	// spared are the server's own ports over TCP that nothing of this is for, from
 	// spareFrom on, where that is set.
 	spared    []uint16
@@ -381,6 +399,8 @@ type flowSeen struct {
 	begun                  int  // how many packets of rule.begins it began with
 	began0                 bool // the first packet with something in it was read
 	again                  int  // how many connections were made over the port after the first
+	quic                   bool // its first packet of QUIC's was read
+	showed, shows          bool // a packet of it had the CDN's name whole; and it is one too many (rule.shown)
 	noTLS                  bool // and is none of TLS to a filter that goes by it
 }
 
@@ -441,7 +461,18 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	}
 	toCDN := isCDN(k.server.Addr().String())
 	r.mu.Lock()
-	dark := len(r.dark) > 0 && !open && (r.darkTill.IsZero() || now.Before(r.darkTill))
+	var darkened []string
+	if !open {
+		if r.darkTill.IsZero() || now.Before(r.darkTill) {
+			darkened = r.dark
+		}
+		for what, at := range r.darkAt {
+			if !now.Before(at) {
+				darkened = append(slices.Clip(darkened), what)
+			}
+		}
+	}
+	dark := len(darkened) > 0
 	spared := proto == 6 && slices.Contains(r.spared, k.server.Port()) && k.server.Addr().String() == serverAddr && !now.Before(r.spareFrom)
 	if f := r.flows[k]; f != nil && !f.stoppedAt.IsZero() {
 		spared = false // what was stopped before stays so
@@ -458,10 +489,14 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		case toCDN:
 			what = "cdn-udp"
 		}
-		if to := k.server.Addr().String(); (toCDN || (to == serverAddr || to == webAddr) && k.server.Port() != 53) && slices.Contains(r.dark, what) {
+		if to := k.server.Addr().String(); (toCDN || (to == serverAddr || to == webAddr) && k.server.Port() != 53) && slices.Contains(darkened, what) {
 			return nil, nil, false
 		}
-		if proto == 17 && k.server.Port() != 53 && slices.Contains(r.dark, "udp") {
+		if to := k.server.Addr().String(); (to == serverAddr || to == webAddr) && k.server.Port() != 53 &&
+			(proto == 17 && slices.Contains(darkened, "server-udp") || proto == 6 && slices.Contains(darkened, "server-tcp")) {
+			return nil, nil, false
+		}
+		if proto == 17 && k.server.Port() != 53 && slices.Contains(darkened, "udp") {
 			return nil, nil, false
 		}
 	}
@@ -513,6 +548,12 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 				f.again++
 			}
 		}
+		if r.shownHi > 0 && toCDN && !f.showed && s.flags&0x20 == 0 && f.up < 12 && bytes.Contains(s.payload, []byte(r.own[k.server.Addr().String()])) {
+			f.showed = true
+			if r.shown++; r.shown > r.shownFirst {
+				f.most, f.shows = r.shownLo+rand.IntN(r.shownHi-r.shownLo+1), true
+			}
+		}
 		if len(s.payload) > 0 && !f.hello.done && !f.noTLS {
 			if !f.began0 {
 				// Of what it is, one that goes by the first packet knows by that.
@@ -548,9 +589,40 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 			}
 		}
 	}
+	if r.h3To > 0 && proto == 17 && toCDN && k.server.Port() == 443 && !open {
+		if p := b[h+8:]; up && !f.quic && len(p) > 0 && !isCall(p, true) && !isQuery(p) {
+			f.quic = true
+			f.till = r.h3From + time.Duration(rand.Int64N(int64(r.h3To-r.h3From)+1))
+			if p[0]&0x80 == 0 && rand.Float64() < r.h3Moved { // no beginning: it goes on with another's
+				f.till = 0
+			}
+		}
+		if f.quic && now.Sub(f.began) >= f.till {
+			f.cut = true
+			if f.stoppedAt.IsZero() {
+				f.stoppedAt = now
+			}
+			return nil, nil, false
+		}
+	}
+	if r.poolMost > 0 && proto == 6 && !open {
+		if !r.poolAt.IsZero() {
+			r.pool = min(r.poolMost, r.pool+r.poolRate*now.Sub(r.poolAt).Seconds())
+		}
+		r.poolAt = now
+		switch {
+		case r.pool >= 1:
+			r.pool--
+		case f.up+f.down >= r.poolLeast:
+			f.cut, f.stoppedAt = true, now
+			return nil, nil, false
+		}
+	}
 	stop := false
 	switch {
 	case open:
+	case f.shows && f.up+f.down >= f.most:
+		stop = true
 	case r.kind == "name":
 		stop = proto == 6 && k.server.Port() == 443 && !f.white && f.up+f.down >= f.most
 	case r.kind == "count":

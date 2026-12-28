@@ -76,6 +76,7 @@ type options struct {
 	streams                         int
 	uploadAt                        time.Duration
 	kinds                           string
+	shown, h3Till, pool, darkAt     string
 	events, cpu                     bool
 	subs                            int
 	wait                            time.Duration
@@ -149,6 +150,11 @@ func main() {
 	flag.StringVar(&o.rule.of, "of", "", "with -rule count: what is counted: everything if not given, or tcp, or cdn-tcp, TCP to the CDN, or server-tcp, to the server itself")
 	flag.StringVar(&dark, "dark", "", "what is never answered, with commas: cdn-tcp, cdn-udp, server, all of it but port 53 (-shut); udp, all of it but DNS")
 	flag.DurationVar(&o.darkFor, "dark-for", 0, "till when, after the user is there, with -dark; to the end, if not given")
+	flag.StringVar(&o.darkAt, "dark-at", "", "`what@when`, of the same, never answered from then on, after the user is there; with commas")
+	flag.StringVar(&o.shown, "shown", "", "`first/lo-hi`: of the connections to the CDN over TCP of which one packet shows its name whole, those after so many are stopped after lo to hi packets, whatever the rule")
+	flag.StringVar(&o.h3Till, "h3-till", "", "`from-to`: for how long a flow of HTTP/3 to the CDN is let be, whatever the rule")
+	flag.Float64Var(&o.rule.h3Moved, "h3-moved", 0, "with -h3-till: how often, of 1, a flow that goes on with a connection begun over another gets no answer")
+	flag.StringVar(&o.pool, "pool", "", "`size/rate/least`: all connections over TCP have so many packets together, and so many more a second; one that finds nothing left is stopped for good once least went on it")
 	flag.StringVar(&spare, "spare", "", "the server's own ways over TCP, by their kinds, with commas, that the filter leaves alone: ssh, reality, scrambled or tls")
 	flag.DurationVar(&o.spareAt, "spare-at", 0, "from when, after the user is there, with -spare; from the beginning, if not given")
 	flag.BoolVar(&o.events, "events", false, "say when the client connected, lost the connection, moved")
@@ -231,6 +237,20 @@ func main() {
 		ways["learn"], all["ways"] = o.learn, ways
 		b, _ := json.Marshal(all)
 		o.settings = string(b)
+	}
+	if o.shown != "" {
+		if _, err := fmt.Sscanf(o.shown, "%d/%d-%d", &o.rule.shownFirst, &o.rule.shownLo, &o.rule.shownHi); err != nil {
+			fatal(fmt.Errorf("-shown: %w", err))
+		}
+	}
+	if o.h3Till != "" {
+		o.rule.h3From, o.rule.h3To = span(o.h3Till, "-")
+	}
+	if o.pool != "" {
+		if _, err := fmt.Sscanf(o.pool, "%f/%f/%d", &o.rule.poolMost, &o.rule.poolRate, &o.rule.poolLeast); err != nil {
+			fatal(fmt.Errorf("-pool: %w", err))
+		}
+		o.rule.pool = o.rule.poolMost
 	}
 	if o.rule.kind == "time" {
 		o.rule.from, o.rule.to = span(till, "-")
@@ -396,6 +416,17 @@ func run(o *options) error {
 	}
 	if o.darkFor > 0 {
 		o.rule.darkTill = since.Add(o.darkFor)
+	}
+	for _, s := range split(o.darkAt) {
+		what, when, _ := strings.Cut(s, "@")
+		at, err := time.ParseDuration(when)
+		if err != nil {
+			fatal(err)
+		}
+		if o.rule.darkAt == nil {
+			o.rule.darkAt = map[string]time.Time{}
+		}
+		o.rule.darkAt[what] = since.Add(at)
 	}
 	o.rule.mu.Unlock()
 	if o.openAt > 0 {

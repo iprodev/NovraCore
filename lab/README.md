@@ -84,3 +84,15 @@ the operation is not permitted: write `reno bbr cubic` there first.
 `bbr.py TIMES` in a folder with such builds (`bin/netlab`, `bin/client-now`, `client-bbr`,
 `server-now`, `server-bbr`; branch `quic-bbr`) measures the way over QUIC as it is, by BBR, and
 scrambled TCP beside them on twelve lines; `bbrtable.py` gives the medians.
+
+For core v0.99.0 a network may do more than one thing at once: `-shown 4/24-28` stops, of the
+connections to the CDN over TCP of which one packet shows its name whole, those after the first
+four after 24 to 28 packets, whatever `-rule` says; `-h3-till 1.4s-2.5s` lets each flow of
+HTTP/3 to the CDN be for so long, and `-h3-moved 0.85` gives no answer to that share of those
+that go on with a connection begun over another port; `-pool 150/35/24` lets all connections
+over TCP have 150 packets together, and 35 more a second, and stops one that finds nothing left
+once 24 went on it; and `-dark-at cdn-udp@25s` closes something while the user is there, which
+may be `server-udp` or `server-tcp` too. `each.py` runs the networks it was measured by, two
+minutes each, several at a time, and says what share of the messages was answered in 3 s and
+for how long there was no answer; `each-mem.sh` makes what a client of the release before keeps
+of each, for the runs that begin with it.
