@@ -73,7 +73,7 @@ func phones(o *options) error {
 			}
 		}
 	}()
-	if err := sv.in(site); err != nil {
+	if err := sv.in(func() error { return site(true) }); err != nil {
 		return fmt.Errorf("the site: %w", err)
 	}
 	if _, err := startServer(o, sv); err != nil {
@@ -108,8 +108,8 @@ func phones(o *options) error {
 			continue
 		}
 		p.u = &user{cl: p.cl, began: began, took: map[int]time.Duration{}}
-		p.u.big.size, p.u.big.began = 1<<40, began
-		wg.Go(func() { p.u.down(ctx, &p.u.big) })
+		p.u.big.size, p.u.big.began, p.u.big.each = 1<<40, began, make([]int64, 1)
+		wg.Go(func() { p.u.down(ctx, &p.u.big, 0) })
 		wg.Go(func() { p.u.live(ctx, false, true) })
 	}
 	wg.Wait()

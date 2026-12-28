@@ -221,29 +221,47 @@ type move struct {
 	at    []time.Time
 	bytes []int64
 	sum   int64
+	each  []int64 // what each of several downloads had
 }
 
-// moves uploads, or downloads, beside the rest, and has the run end five
+// moves uploads, or downloads, or both, beside the rest, and has the run end five
 // seconds after.
 func (u *user) moves(ctx context.Context, done context.CancelFunc, o *options) {
-	m := &u.big
-	m.size = int64((o.upload + o.download) * 1e6)
-	go func() {
-		defer time.AfterFunc(5*time.Second, done)
-		time.Sleep(o.uploadAt)
-		m.mu.Lock()
-		m.began = time.Now()
-		m.mu.Unlock()
-		var err error
+	var all sync.WaitGroup
+	move := func(m *move, mb float64, over func(context.Context) error) {
+		m.size = int64(mb * 1e6)
+		all.Go(func() {
+			time.Sleep(o.uploadAt)
+			m.mu.Lock()
+			m.began = time.Now()
+			m.mu.Unlock()
+			err := over(ctx)
+			m.mu.Lock()
+			m.end, m.err = time.Now(), err
+			m.mu.Unlock()
+		})
+	}
+	n := max(o.streams, 1)
+	if o.download > 0 {
+		move(&u.big, o.download, func(ctx context.Context) error {
+			errs := make(chan error, n)
+			u.big.each = make([]int64, n)
+			for i := range n {
+				go func() { errs <- u.down(ctx, &u.big, i) }()
+			}
+			var err error
+			for range n {
+				err = cmp.Or(err, <-errs)
+			}
+			return err
+		})
 		if o.upload > 0 {
-			err = u.upOver(ctx, m.size, max(o.streams, 1))
-		} else {
-			err = u.down(ctx, m)
+			move(&u.upBeside, o.upload, func(ctx context.Context) error { return u.upOver(ctx, u.upBeside.size, 1) })
 		}
-		m.mu.Lock()
-		m.end, m.err = time.Now(), err
-		m.mu.Unlock()
-	}()
+	} else {
+		move(&u.big, o.upload, func(ctx context.Context) error { return u.upOver(ctx, u.big.size, n) })
+	}
+	go func() { all.Wait(); time.AfterFunc(5*time.Second, done) }()
 }
 
 // upOver sends size bytes over so many connections at once.
@@ -288,8 +306,9 @@ func (u *user) up(ctx context.Context, size, whole int64) error {
 	return ctx.Err()
 }
 
-func (u *user) down(ctx context.Context, m *move) error {
-	c, err := dial(u.cl, 80, 10*time.Second)
+// down is the ith of the downloads of m.
+func (u *user) down(ctx context.Context, m *move, i int) error {
+	c, err := dial(u.cl, 80, 60*time.Second)
 	if err != nil {
 		return err
 	}
@@ -303,6 +322,7 @@ func (u *user) down(ctx context.Context, m *move) error {
 		n, err := c.Read(b)
 		m.mu.Lock()
 		m.sum += int64(n)
+		m.each[i] += int64(n)
 		m.at, m.bytes = append(m.at, time.Now()), append(m.bytes, m.sum)
 		over := m.sum >= m.size
 		m.mu.Unlock()
@@ -317,7 +337,9 @@ func (u *user) down(ctx context.Context, m *move) error {
 
 // moved is a big move's numbers.
 type moved struct {
-	Name string `json:"name"`
+	Name string    `json:"name"`
+	Way  string    // up or down
+	Each []float64 `json:"each,omitempty"` // KB of each of several downloads
 	// KB is how much came, in Seconds; KBs, how fast; Share, of the line's
 	// rate, in per cent.
 	KB, Seconds, KBs, Share float64
@@ -340,12 +362,12 @@ type moved struct {
 	Found float64 `json:"found,omitempty"`
 }
 
-func (m *move) report(o *options, u *user, l *line, log []byte) {
+func (m *move) report(o *options, u *user, l *line, log []byte, up bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	at, bytes := m.at, m.bytes
 	rate := l.down.rate
-	if o.upload > 0 {
+	if up {
 		got.Lock()
 		at, bytes = slices.Clone(got.at), slices.Clone(got.bytes)
 		got.Unlock()
@@ -422,6 +444,12 @@ func (m *move) report(o *options, u *user, l *line, log []byte) {
 		r.Moves += has("moved to another way")
 		r.Again += has("the connection was lost; connecting again")
 		r.Suspected += has("nothing comes on the connection any more though")
+	}
+	if r.Way = "down"; up {
+		r.Way = "up"
+	}
+	for _, n := range m.each {
+		r.Each = append(r.Each, float64(n)/1000)
 	}
 	fmt.Printf("%-30s %5.0f KB in %6.1f s = %6.1f KB/s, %5.1f %% of the line, whole %v; longest gap %4.1f s at %5.1f s", r.Name, r.KB, r.Seconds, r.KBs, r.Share, r.Whole, r.Gap, r.GapAt)
 	if r.Back != 0 {

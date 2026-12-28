@@ -103,8 +103,9 @@ func (s *several) Accept() (net.Conn, error) { return <-s.came, nil }
 
 type front struct {
 	made, other atomic.Int64 // connections for its name, and for others
-	// leaf is a certificate of its authority's for another name.
-	leaf func(name string) (tls.Certificate, error)
+	// leaf is a certificate of its authority's for another name, and for addresses, its chain
+	// so long at the least.
+	leaf func(name string, least int, ips ...string) (tls.Certificate, error)
 }
 
 // serve begins it, in the namespace this runs in, sv, and leaves its authority's
@@ -120,13 +121,16 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 	if err != nil {
 		return "", err
 	}
-	leafOf := func(name string, least int) (tls.Certificate, error) {
+	leafOf := func(name string, least int, ips ...string) (tls.Certificate, error) {
 		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return tls.Certificate{}, err
 		}
 		of := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
 			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		for _, a := range ips {
+			of.IPAddresses = append(of.IPAddresses, net.ParseIP(a))
+		}
 		leaf, err := x509.CreateCertificate(rand.Reader, of, parent, &leafKey.PublicKey, key)
 		if more := least - len(leaf) - len(root); err == nil && more > 0 {
 			fill := make([]byte, more)
@@ -136,7 +140,7 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 		}
 		return tls.Certificate{Certificate: [][]byte{leaf, root}, PrivateKey: leafKey}, err
 	}
-	f.leaf = func(name string) (tls.Certificate, error) { return leafOf(name, chainBytes) }
+	f.leaf = leafOf
 	if ownChain > 0 {
 		if err := writeOwn(work, func() (tls.Certificate, error) { return leafOf("lab.test", ownChain) }); err != nil {
 			return "", err
@@ -146,7 +150,7 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root}), 0o600); err != nil {
 		return "", err
 	}
-	cert, err := f.leaf(cdnName)
+	cert, err := f.leaf(cdnName, chainBytes)
 	if err != nil {
 		return "", err
 	}

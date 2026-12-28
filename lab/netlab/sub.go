@@ -33,7 +33,7 @@ const (
 
 // fetchPages has the page fetched again and again, and says how soon it came.
 func fetchPages(o *options, cl, sv *space, l *line, cdn *front, ca, link string) error {
-	cert, err := cdn.leaf(pageName)
+	cert, err := cdn.leaf(pageName, chainBytes)
 	if err != nil {
 		return err
 	}

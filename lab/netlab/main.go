@@ -96,6 +96,9 @@ type options struct {
 	seconds                         bool
 	most                            int
 	learn, firsts                   string
+	tun                             bool
+	nameEvery, tlsEvery             time.Duration
+	namesAtOnce, lanes              int
 }
 
 func main() {
@@ -110,7 +113,12 @@ func main() {
 	flag.StringVar(&o.kinds, "kinds", "", "the ways, with commas, in place of -way: "+strings.Join(kindsKnown, ", "))
 	flag.Float64Var(&o.upload, "upload", 0, "so many MB are uploaded over one connection, beside the messages and in place of the page; the run ends some seconds after")
 	flag.Float64Var(&o.download, "download", 0, "the same, down")
-	flag.IntVar(&o.streams, "streams", 1, "over how many connections at once it is uploaded")
+	flag.IntVar(&o.streams, "streams", 1, "over how many connections at once it is uploaded, or, with -download too, downloaded, the upload over one")
+	flag.BoolVar(&o.tun, "tun", false, "the client has its tunnel device on")
+	flag.DurationVar(&o.nameEvery, "names-every", 0, "a name is asked for so often by the client's tunnel device (-tun), each another")
+	flag.IntVar(&o.namesAtOnce, "names-at-once", 0, "so many names are asked for at once, as soon as it is connected")
+	flag.DurationVar(&o.tlsEvery, "tls-every", 0, "a connection over TLS is opened so often, and asked for something, to its first byte")
+	flag.IntVar(&o.lanes, "lanes", 0, "how many connections to the server the client has at once (ways.lanes); as it has it, if not given")
 	flag.DurationVar(&o.uploadAt, "upload-at", 3*time.Second, "when they begin")
 	flag.DurationVar(&backlog, "backlog", backlog, "how much the line holds back before it drops")
 	flag.IntVar(&o.hops, "hops", 12, "how many routers there are on the way")
@@ -242,6 +250,26 @@ func main() {
 		b, _ := json.Marshal(map[string]any{"cdn": map[string]any{"addresses": list}})
 		o.settings = string(b)
 	}
+	if o.tun || o.lanes > 0 {
+		all := map[string]any{}
+		json.Unmarshal([]byte(o.settings), &all)
+		of := func(name string) map[string]any {
+			m, _ := all[name].(map[string]any)
+			if m == nil {
+				m = map[string]any{}
+				all[name] = m
+			}
+			return m
+		}
+		if o.tun {
+			of("tun")["enabled"] = true
+		}
+		if o.lanes > 0 {
+			of("ways")["lanes"] = o.lanes
+		}
+		b, _ := json.Marshal(all)
+		o.settings = string(b)
+	}
 	if o.learn != "" {
 		all := map[string]any{}
 		json.Unmarshal([]byte(o.settings), &all)
@@ -359,7 +387,7 @@ func run(o *options) error {
 	go l.read(cl.tun, true)
 	go l.read(sv.tun, false)
 
-	if err := sv.in(site); err != nil {
+	if err := sv.in(func() error { return site(!o.tun) }); err != nil {
 		return fmt.Errorf("the site: %w", err)
 	}
 	var cdn front
@@ -376,6 +404,11 @@ func run(o *options) error {
 	}
 	if err := sv.in(func() (err error) { ca, err = cdn.serve(work, sv, requests); return err }); err != nil {
 		return fmt.Errorf("the CDN: %w", err)
+	}
+	if o.tun {
+		if err := sv.in(cdn.overHTTPS); err != nil {
+			return fmt.Errorf("the resolvers over HTTPS: %w", err)
+		}
 	}
 	link, err := startServer(o, sv)
 	if err != nil {
@@ -541,10 +574,12 @@ func run(o *options) error {
 			}
 		})
 	}
+	last := u.asks(ctx, o)
 	u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
 	if o.cpu {
 		fmt.Printf("%-34s processor: the client %.2f s, the server %.2f s in %.1f s\n", o.name, cpuOf(c.Process.Pid)-before, cpuOf(o.ran.Process.Pid)-serverBefore, time.Since(since).Seconds())
 	}
+	last()
 	b, _ := os.ReadFile(log)
 	stopClient()
 	if o.verbose {
@@ -862,7 +897,8 @@ func downloadBeside() error {
 }
 
 // site is what the user talks to, beyond the server: an echo and a page.
-func site() error {
+// probes: what the client probes is an echo too.
+func site(probes bool) error {
 	echo, err := net.Listen("tcp4", siteAddr+":7")
 	if err != nil {
 		return err
@@ -882,6 +918,9 @@ func site() error {
 	}
 	go answer(echo)
 	for _, a := range probed {
+		if !probes {
+			break
+		}
 		l, err := net.Listen("tcp4", a+":443")
 		if err != nil {
 			return err
@@ -966,7 +1005,9 @@ type user struct {
 	took  map[int]time.Duration // the messages answered
 	pages []time.Duration       // how long each took; 0, not whole in time
 	bytes atomic.Int64
-	big   move
+	// big is what is downloaded, or uploaded; upBeside, what is uploaded beside a download.
+	big, upBeside  move
+	names, overTLS asked
 }
 
 // pagePause is how long the user looks at a page before the next; pageWhole, that it is one
@@ -1288,7 +1329,15 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 		told += "; " + slept
 	}
 	if o.upload > 0 || o.download > 0 {
-		u.big.report(o, u, l, log)
+		u.big.report(o, u, l, log, o.download == 0)
+	}
+	if o.upload > 0 && o.download > 0 {
+		u.upBeside.report(o, u, l, log, true)
+	}
+	if o.nameEvery > 0 || o.namesAtOnce > 0 || o.tlsEvery > 0 {
+		u.mu.Unlock()
+		u.tellAsked(o)
+		u.mu.Lock()
 	}
 	learned := map[string]int{}
 	for _, line := range strings.Split(string(log), "\n") {
