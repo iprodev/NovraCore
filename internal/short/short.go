@@ -794,8 +794,8 @@ func (s *Stream) read(c *Conn) {
 		}
 		now := time.Now()
 		s.mu.Lock()
-		if after := now.Sub(s.heard); after >= s.lateAfter()/2 {
-			s.goesOn(after, now)
+		if now.Sub(s.heard) >= s.lateAfter()/2 {
+			s.goesOn(now)
 		}
 		if !s.sure(c) {
 			s.doubt = time.Time{} // it was not that those were stopped
@@ -1205,14 +1205,14 @@ func (s *Stream) due(now time.Time) (next time.Duration) {
 }
 
 // goesOn takes that something comes again after a while in which nothing did: the line may
-// have stood still, and what is under way on each connection has its time anew. Where that
-// was too short for anything to be late, it has it only once: where a small word goes every
-// now and then and one of them is lost, there is such a while between any two of what is
-// said of the others, and the one that was lost would never be late. Under mu.
-func (s *Stream) goesOn(after time.Duration, now time.Time) {
-	long := after >= s.lateAfter()
+// have stood still, and what is under way on each connection has its time anew. It has that
+// once, until something of it comes. Where a small word goes every now and then and one of
+// them is lost, there is such a while between any two things that come, what is said of the
+// others or what the far end sends again since it does not hear of it: given its time anew
+// each time, the one that was lost would never be late. Under mu.
+func (s *Stream) goesOn(now time.Time) {
 	for _, c := range s.conns {
-		if len(c.inflight) > 0 && (long || !c.back.After(later(c.inflight[0].at, c.progress))) {
+		if len(c.inflight) > 0 && !c.back.After(later(c.inflight[0].at, c.progress)) {
 			c.back = now
 		}
 	}

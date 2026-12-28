@@ -3277,13 +3277,13 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   not, 0.7 s after it went or four round trips and 0.24 s, goes again on another, and the
   one it was on takes no more: late counts from the first byte that is not answered.
   Where something comes again after a while in which nothing did, the line may have stood
-  still, and what is under way has that time anew; where the while was shorter than that,
-  only once (core v0.101.0). It had it each time until then, and there is such a while
-  between any two answers where a small word goes every half second: one of them lost was
-  not found late as long as the others went, and what came after it waited for it. (In
-  virtual time, a page and a word each half second for a minute, each connection stopped
-  after 27 to 68 packets: in one run of 15 something waited over 4 s, 55 s at the most;
-  since then 3.6 s at the most, of 240 runs.)
+  still, and what is under way has that time anew: once, until something of it comes (core
+  v0.101.0). It had it each time until then, and there is such a while between any two
+  answers where a small word goes every half second: one of them lost was not found late as
+  long as the others went, and all that came after it waited for it. (In virtual time, a page
+  and a word every half second over connections of which many are stopped before their share
+  is used up: in every third half minute something was waited for for 4 to 25 s, and since
+  then in none of a thousand for 4 s: `TestNothingIsWaitedForLong`.)
 - *Where nothing comes at all.* Then the others that stand ready may be stopped too, as they
   are where a network lets each live for a second. They are in doubt until something comes on
   one of them: new ones are made, on which what is due goes first, and once one could be made
