@@ -51,9 +51,10 @@ const (
 	calmMovesOnce = 8
 	timeGrows     = 4
 	offAfter      = 256
-	// A connection that leaves more ports than this within a second is on a
-	// network that lets so much through that it counts nothing: they are
-	// left after twice as much at once.
+	// A connection that leaves more ports than this within a second sends fast.
+	// They are left after half of what the fewest let through at once, which stops
+	// none; and where it leaves as many still, the network lets so much through that
+	// it counts nothing, and they are left after twice as much.
 	movesASecond = 20
 	// learnedFor is how long what was learned stands.
 	learnedFor = 24 * time.Hour
@@ -404,7 +405,8 @@ func (l *Limits) left(now time.Time, fast bool) {
 	l.calm++
 	switch {
 	case fast && l.after.Load() > 0:
-		l.growLocked(now, false)
+		fewest, _ := l.leastLocked(now)
+		l.growLocked(now, int(l.after.Load()) < fewest/2)
 	case l.known == 1 && l.calm >= calmMovesOnce && l.after.Load() > 0:
 		l.growLocked(now, false)
 	case l.calm >= calmMoves:

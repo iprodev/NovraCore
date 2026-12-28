@@ -1199,8 +1199,9 @@ built:
   answer 932 (458 in AAAA records). So every packet has to be cut into 9 to
   23 pieces upstream and 2 or 3 downstream, and the loss of one piece is the
   loss of the packet.
-- quic-go's congestion control cannot be changed, and it takes every loss
-  for congestion, while losses on a DNS path are mostly not.
+- quic-go's congestion control takes every loss for congestion, while losses
+  on a DNS path are mostly not. (It could not be changed then; since core
+  v0.102.0 it can, §8.5.)
 
 Measured on one machine, QUIC over the real DNS wire and carrier, its
 packets cut into pieces that fit, against `noise-kcp` on the same path (30 ms
@@ -1721,9 +1722,9 @@ bytes:
   begins as a call does", §9.3). Where the
   QUIC way is to look like nothing, `obfs` gives a password: every packet is
   a random nonce and the packet XORed with ChaCha20 under a key from it, so
-  that no QUIC header or name is seen. A steady sending rate, as some tools
-  have, needs a congestion control quic-go does not let be changed, and is
-  not done.
+  that no QUIC header or name is seen. How much each end sends, and how fast,
+  is Novra's own to decide ("The way over QUIC sends by BBR", below); a steady
+  rate that the user names, as some tools have, is not done.
 - **One link, every way.** A user's link is one profile with a chain for
   each way the server has, in the server's order (`tls` first, `dns`
   after, as they were added; the operator puts them in another order with
@@ -3118,8 +3119,12 @@ the packets look like, are as they were.
 - *Off again by itself.* After 64 ports left and none stopped they are left
   after twice as many, though for an hour after the last was stopped not after
   more than half of L; after eight where a single port was ever stopped, which
-  may be chance; and at once where a connection leaves more than twenty in a
-  second, as a network that lets so much through counts nothing. Above 256
+  may be chance. Where a connection leaves more than twenty in a second it sends
+  fast, and they are left after half of L at once; and after twice as many where
+  it leaves as many still, as a network that lets so much through counts nothing.
+  (Until core v0.102.0 after twice as many at once: two thirds of L and more, and
+  most were stopped before. By quic-go's own control so many were not left in a
+  second where ports are stopped; by BBR they are, over 3 Mbit/s up.) Above 256
   nothing is counted any more, and ports are left every 30 s as before. On a
   network where no port was stopped nothing is ever counted.
 - *Known to the next.* What is learned is kept for a day, and between runs
@@ -4278,7 +4283,7 @@ In use:
 | `github.com/vishvananda/netlink`        | addresses, routes and rules for the TUN device on Linux | Apache-2.0 |
 | `golang.org/x/mobile`                   | gomobile: the engine bound for the Android app | BSD-3-Clause |
 | Flutter, `material_ui`                  | the app's screens         | BSD-3-Clause |
-| `github.com/quic-go/quic-go`            | QUIC                      | MIT        |
+| quic-go **v0.67.0**, a copy with changes of the core's own (`internal/quicgo`) | QUIC, HTTP/3 | MIT |
 | `github.com/quic-go/qpack`              | HTTP/3 header compression | MIT        |
 
 kcp-go is held at v5.7.3: from v5.7.4 it depends on `juju/ratelimit`, which is
@@ -4289,8 +4294,11 @@ uTLS is taken at v1.8.2 or later: earlier releases have published advisories
 about handshakes that could be told from the browser's. It brings
 `andybalholm/brotli` (MIT) and `klauspost/compress` (BSD-3, Apache-2.0, MIT).
 
-Of quic-go only QUIC itself is linked into Novra. Its HTTP/3 package is used
-in tests alone, as the server the MASQUE client is tested against. The
+quic-go is not a module the core takes, but a copy of a release in it, for the sake of
+the few changes it needs: which they are, and how the copy is kept (`scripts/quic-go.sh`),
+stands in its `README.md`. No tool tells of a newer release or of an advisory for a copy, so
+`scripts/quic-go.sh news` is run before every release of the core. Its HTTP/3 carries XHTTP
+(§9.3), and is the server the MASQUE client is tested against. The
 HTTP/2 of `golang.org/x/net` carries DNS over HTTPS and the MASQUE tunnel
 over HTTP/2.
 

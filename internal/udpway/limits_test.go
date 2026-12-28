@@ -241,9 +241,10 @@ func TestLimitsLoosen(t *testing.T) {
 	if n := left(l, calmMoves, now.Add(61*time.Minute)); n != 44 {
 		t.Errorf("an hour after the last: %d", n)
 	}
-	// Leaving them that fast is on a network that counts nothing.
+	// Leaving them that fast is what one does that sends fast: first half of what went
+	// through. If it is as many still, the network counts nothing.
 	l = stops(2)
-	for _, want := range []int{30, 60, 120, 240, 0, 0} {
+	for _, want := range []int{22, 44, 88, 176, 0, 0} {
 		l.left(now, true)
 		if n, _ := l.now(); n != want {
 			t.Errorf("left that fast: %d, want %d", n, want)
