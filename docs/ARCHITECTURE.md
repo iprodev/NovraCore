@@ -3347,7 +3347,9 @@ let one that hides it carry more, or the other way about.
   for 10, 20, 40 and 60 each time that they are again; and tried once sooner where, after the
   first time, a whole connection of the way was stopped after one and a half times as many
   packets as they had been judged by, or more. The way in use is left for another as soon as
-  that is found of it. A report says for how many minutes (`limit.no_short`).
+  that is found of it, but not for one of which it was found too: where it was of every way
+  the session stays on the one it is on, made again each time it is stopped, and the status
+  says that the ways do not hold. A report says for how many minutes (`limit.no_short`).
 - *In turn* (`limits.Turns`). Once those of three ways in a row were of no use, those of the
   next wait for a minute, then two, four, eight and ten: a network that lets all of a device's
   connections over TCP have so much together takes each try from the others. Once those of any

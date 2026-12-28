@@ -174,6 +174,38 @@ func TestAnotherAddressOfAKindThatIsStopped(t *testing.T) {
 	}
 }
 
+// A way whose connections the network stops, and whose short ones are of no use, is left at
+// once for one of which that is not known. Where it is known of all of them the session stays
+// where it is, and that is said: it does not go round from one to the next.
+func TestTheSessionDoesNotGoRoundWaysOfNoUse(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	ofNoUse := func(at int) {
+		lim := b.e.limitsOf("test", b.p.Chains[at])
+		lim.Stopped(time.Now().Add(-time.Second), 0, limits.Carried{Packets: 50, Bytes: 30 << 10, Lived: time.Second})
+		if lim.NoShort(); !lim.Useless() {
+			t.Fatalf("way %d is of use yet", at)
+		}
+	}
+	for at := range b.p.Chains {
+		if at != b.sshAt {
+			ofNoUse(at)
+		}
+	}
+	b.askBeside(20 * time.Second)
+	waitFor(t, 10*time.Second, "the session is on the one way that may be of use", func() bool { return b.on() == b.sshAt })
+	ofNoUse(b.sshAt)
+	waitFor(t, 5*time.Second, "it is said that no way holds", func() bool { return b.e.Status().Steadiness == SteadyNot })
+	before := b.made()
+	time.Sleep(5 * time.Second)
+	// One may be made to be ready beside it.
+	if n := b.made() - before; n > 2 || b.on() != b.sshAt {
+		t.Errorf("%d connections more, and the session is on way %d", n, b.on())
+	}
+}
+
 // Every way stopped after its first 20 KB, before it can be taken: the engine connects over
 // short connections from the start. And the next time, too, with nothing found out anew.
 func TestShortConnectionsFromTheStart(t *testing.T) {

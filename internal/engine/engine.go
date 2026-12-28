@@ -1621,6 +1621,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				e.settle(s.ctx, s, network, now, noted(o))
 				e.offDNSBy(s, byDNS.Index, o)
 			})
+			e.rememberOf(s, network, byDNS.Index)
 			e.keepPins(s.held().ID, byDNS.Chain)
 			inherit(ctx, byDNS.Chain)
 			return event{kind: EventValidated, chain: byDNS.Chain, index: byDNS.Index, net: network}
@@ -1690,11 +1691,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			r = again
 		}
 		if r.Chain != nil {
-			if e.cfg.Memory != nil {
-				if err := e.cfg.Memory.Remember(s.held().ID, network, s.held().Chains[r.Index].Digest()); err != nil {
-					e.log.Debug("which chain connected could not be noted", "err", err)
-				}
-			}
+			e.rememberOf(s, network, r.Index)
 			e.keepPins(s.held().ID, r.Chain)
 			inherit(ctx, r.Chain)
 			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
@@ -1727,6 +1724,16 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		case <-ctx.Done():
 			return stopped()
 		}
+	}
+}
+
+// rememberOf remembers chain i of s as the one that connected on network.
+func (e *Engine) rememberOf(s *session, network string, i int) {
+	if e.cfg.Memory == nil {
+		return
+	}
+	if err := e.cfg.Memory.Remember(s.held().ID, network, s.held().Chains[i].Digest()); err != nil {
+		e.log.Debug("which chain connected could not be noted", "err", err)
 	}
 }
 

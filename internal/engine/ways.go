@@ -300,7 +300,8 @@ func (e *Engine) keepWays(s *session) {
 		// The way in use is to be left (below), or in trouble otherwise: one over DNS is made
 		// beside it. (Each of its connections stopped, and short ones of no use: there is
 		// nothing to wait for.)
-		leave, dead := e.steady.leave(network, chosenChain, now) || e.limitsOf(network, chosenChain).Useless(), s.left.isLeft(chosen)
+		rests, useless := e.steady.leave(network, chosenChain, now), e.limitsOf(network, chosenChain).Useless()
+		leave, dead := rests || useless, s.left.isLeft(chosen)
 		trouble := leave || dead || silence >= dnsSilent || !chosenDown.IsZero()
 		if beside.tell(at, trouble && peer != "" && shares(chosen) && !chosenChain.OverDNS(), now); !trouble {
 			clear(tried)
@@ -391,6 +392,10 @@ func (e *Engine) keepWays(s *session) {
 				order = e.deadOrder(s, network, at.profile.Chains, at.index, extras, skip, now)
 			} else {
 				order = e.moveOrder(network, at.profile.Chains, at.index, skip, now)
+				if !rests && !stuck {
+					// It would do no better on one that is of as little use, nor stay there.
+					order = slices.DeleteFunc(order, func(i int) bool { return e.limitsOf(network, at.profile.Chains[i]).Useless() })
+				}
 			}
 			order = slices.DeleteFunc(order, skip)
 			left := slices.DeleteFunc(slices.Clone(order), func(i int) bool { return tried[i] || moving[i] })

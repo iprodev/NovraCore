@@ -303,11 +303,7 @@ func (e *Engine) offDNSBy(s *session, index int, r raced) {
 		s.triedAll.Store(r.ok) // each had its turn
 		return
 	}
-	if e.cfg.Memory != nil {
-		if err := e.cfg.Memory.Remember(s.held().ID, e.netNow(), s.held().Chains[r.Index].Digest()); err != nil {
-			e.log.Debug("which chain connected could not be noted", "err", err)
-		}
-	}
+	e.rememberOf(s, e.netNow(), r.Index)
 	for tick := time.NewTicker(20 * time.Millisecond); ; {
 		look := make(chan lookReply, 1)
 		if err := e.send(s.ctx, command{look: look}); err != nil {
