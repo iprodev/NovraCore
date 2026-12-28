@@ -52,12 +52,19 @@ func counts(n int) int { return max(frameHead+n+perFrame, frameMin) }
 const (
 	// Least is the least share that is worth a connection.
 	Least = 5 << 10
-	// A connection with less room than leastRoom takes no more, and is let go closesAfter
-	// later; what is said of what came may go a little beyond its share (ackBeyond), for
-	// where every connection is full the far end waits for that.
+	// A connection with less room than leastRoom takes no more, and is let go: by the client's
+	// end closesAfter later, once all that went on it is known to have come, and by the
+	// server's only where that did not, closesLate later, for closing it takes one packet
+	// where the client does it and several where both do. What is said of what came may go a
+	// little beyond its share (ackBeyond), for where every connection is full the far end
+	// waits for that.
 	leastRoom   = frameMin
 	ackBeyond   = 1300
-	closesAfter = 1500 * time.Millisecond
+	closesAfter = 900 * time.Millisecond
+	closesLate  = 4 * time.Second
+	// One that is late is let go lateFor later: something may come on it still, which tells
+	// whether the network stopped it.
+	lateFor = 1500 * time.Millisecond
 	// ackAfter is how long what came waits to be acknowledged, for what comes with it.
 	ackAfter = 120 * time.Millisecond
 	// A piece is late, and goes again, once lateLeast has passed since it went, or since
@@ -201,6 +208,36 @@ type Stats struct {
 	Again uint64
 }
 
+// numbers are those of a stream's connections that there were: each is for one alone.
+type numbers struct {
+	top uint32
+	// had are the last numbersKept up to top, a bit each: the one of n is n's own by its
+	// place in it.
+	had [numbersKept / 64]uint64
+}
+
+// numbersKept: one so far behind the last is taken for one there was. Those that are made at
+// the same time are a few apart.
+const numbersKept = 1024
+
+// take reports whether there was none of n's yet, and notes that there is.
+func (u *numbers) take(n uint32) bool {
+	if n > u.top {
+		if n-u.top >= numbersKept {
+			clear(u.had[:])
+		} else {
+			for k := u.top + 1; k <= n; k++ {
+				u.had[k%numbersKept/64] &^= 1 << (k % 64)
+			}
+		}
+		u.top = n
+	} else if u.top-n >= numbersKept || u.had[n%numbersKept/64]&(1<<(n%64)) != 0 {
+		return false
+	}
+	u.had[n%numbersKept/64] |= 1 << (n % 64)
+	return true
+}
+
 // ErrClosed is what a stream's reads and writes fail with once it is closed.
 var ErrClosed = net.ErrClosed
 
@@ -240,12 +277,15 @@ type Stream struct {
 	untold time.Time
 
 	conns []*Conn // the oldest first
-	late  []told
-	rtt   time.Duration
-	takes time.Duration // how long a piece lately took to be acknowledged, smoothed
-	used  []time.Time   // when connections were used up lately
-	busy  time.Time     // when more than a small word last went or came
-	heard time.Time     // when something last came
+	had   numbers
+	// reserved are the numbers of connections that are to come (Reserve).
+	reserved map[uint32]struct{}
+	late     []told
+	rtt      time.Duration
+	takes    time.Duration // how long a piece lately took to be acknowledged, smoothed
+	used     []time.Time   // when connections were used up lately
+	busy     time.Time     // when more than a small word last went or came
+	heard    time.Time     // when something last came
 	// back is when something came again after a while in which nothing did, and blind when a
 	// connection was last found late with nothing having come since; doubt is that, at the
 	// client's end, until something comes on one of those there were (sure).
@@ -317,13 +357,39 @@ func New(cfg Config) *Stream {
 	return s
 }
 
+// Reserve notes that the connection of number n is about to come (Add), whose hello came
+// ahead of it, from whoever that is, and may come again: it reports whether that is so for
+// the first time, and the stream there still.
+func (s *Stream) Reserve(n uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.closing || !s.had.take(n) {
+		return false
+	}
+	if s.reserved == nil {
+		s.reserved = map[uint32]struct{}{}
+	}
+	s.reserved[n] = struct{}{}
+	return true
+}
+
+// comesLocked reports whether a connection of number n may come: it was reserved, or there
+// was none yet. Under mu.
+func (s *Stream) comesLocked(n uint32) bool {
+	if _, ok := s.reserved[n]; ok {
+		delete(s.reserved, n)
+		return true
+	}
+	return s.had.take(n)
+}
+
 // Add has the stream go over rw too, a connection whose hello was said, as h says. meter,
 // if not nil, counts its packets.
 func (s *Stream) Add(rw io.ReadWriteCloser, h Hello, meter *wire.Meter) (*Conn, error) {
 	now := time.Now()
 	c := &Conn{s: s, rw: rw, meter: meter, n: h.N, share: int(h.Share), wake: make(chan struct{}, 1), done: make(chan struct{}), made: now, went: now, heard: now, progress: now}
 	s.mu.Lock()
-	if s.closed || s.closing || len(s.conns) >= connsMost || slices.ContainsFunc(s.conns, func(o *Conn) bool { return o.n == h.N }) {
+	if s.closed || s.closing || len(s.conns) >= connsMost || !s.comesLocked(h.N) {
 		s.mu.Unlock()
 		rw.Close()
 		return nil, ErrClosed
@@ -589,9 +655,18 @@ func (s *Stream) soonLate() time.Duration {
 	return min(s.lateAfter(), 3*s.rtt/2+2*ackAfter)
 }
 
-// closes is when c, which is used up, is let go: closesAfter later, or, where there is room
-// for few, as soon as what the far end put on it last must have come. Under mu.
+// closes is when c, which is used up, is let go: by the client's end as clientCloses says, and
+// by the server's, which leaves it to that, closesLate later. Under mu.
 func (s *Stream) closes(c *Conn) time.Time {
+	if s.cfg.Client {
+		return s.clientCloses(c)
+	}
+	return c.fullAt.Add(closesLate)
+}
+
+// clientCloses is when the client's end lets c go: closesAfter later, or, where there is room
+// for few, as soon as what the far end put on it last must have come. Under mu.
+func (s *Stream) clientCloses(c *Conn) time.Time {
 	at := c.fullAt.Add(closesAfter)
 	if s.tight() {
 		if soon := c.went.Add(3*s.rtt/2 + 2*ackAfter); soon.Before(at) {
@@ -1093,7 +1168,7 @@ func (s *Stream) due(now time.Time) (next time.Duration) {
 		case !c.lateAt.IsZero():
 			// It was the network that stopped it, and not the line, where others brought
 			// something since, and what went on it has not come still.
-			if in(c.lateAt.Add(closesAfter)) {
+			if in(c.lateAt.Add(lateFor)) {
 				if s.heard.After(c.lateAt) && (c.brought < c.toldPut || c.meter.Owes()) {
 					c.stopped = true
 					s.stats.Stopped++
@@ -1137,8 +1212,8 @@ func later(a, b time.Time) time.Time {
 }
 
 // forWords is the connection that what is said of the stream goes on: the oldest that has
-// room, and is not in doubt; else one just used up, which the far end lets go no sooner than
-// this one. Under mu.
+// room, and is not in doubt; else one just used up, which the client's end does not let go
+// yet. Under mu.
 func (s *Stream) forWords(now time.Time) *Conn {
 	for _, sure := range []bool{true, false} {
 		for _, c := range s.conns {
@@ -1148,7 +1223,7 @@ func (s *Stream) forWords(now time.Time) *Conn {
 		}
 	}
 	for _, c := range s.conns {
-		if c.lateAt.IsZero() && c.room() >= -ackBeyond && now.Sub(c.fullAt) < s.closes(c).Sub(c.fullAt)/2 {
+		if c.lateAt.IsZero() && c.room() >= -ackBeyond && now.Sub(c.fullAt) < s.clientCloses(c).Sub(c.fullAt)/2 {
 			return c
 		}
 	}

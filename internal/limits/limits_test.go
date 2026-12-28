@@ -323,3 +323,44 @@ func TestWhetherShortConnectionsWereSeenToCarry(t *testing.T) {
 		t.Error("new where nothing is learned")
 	}
 }
+
+// What making the next connection takes is as the last few did, those left out that had
+// nothing of an earlier one's to go on with; before any is known, as it is thought; and where
+// all are such after all, as they did.
+func TestWhatMakingAConnectionTakes(t *testing.T) {
+	l := New(Learned{}, nil, nil)
+	is := func(what string, mid, least, known int) {
+		t.Helper()
+		if m, f, n := l.Setup(); m != mid || f != least || n != known {
+			t.Errorf("%s: %d, %d at the least, by %d", what, m, f, n)
+		}
+	}
+	is("nothing is known", 0, 0, 0)
+	l.Made(22, 12)
+	is("thought", 12, 12, 0)
+	for _, n := range []int{11, 14, 10} {
+		l.Made(n, n)
+	}
+	is("made", 11, 10, 3)
+	l.Made(21, 11)
+	is("one that had nothing to go on with", 11, 10, 3)
+	if kept := New(l.Learned(), nil, nil); kept.setup != 0 {
+		t.Error("kept, though nothing was learned of when the network stops one")
+	}
+	l.Made(22, 12)
+	l.Made(23, 13)
+	is("three in a row had not", 23, 23, 1)
+	l.Made(24, 14)
+	is("nor another", 24, 23, 2)
+	l.Made(10, 10)
+	is("and one had again", 10, 10, 1)
+	for n := range 2 * setupsKept {
+		l.Made(10+n, 10+n)
+	}
+	is("the last of many", 10+2*setupsKept-setupsKept/2, 10+setupsKept, setupsKept)
+	l.Stopped(time.Now().Add(-time.Second), 0, few(40))
+	if kept := New(l.Learned(), nil, nil); kept.setup != 10+2*setupsKept-setupsKept/2 {
+		t.Errorf("%d is kept", kept.setup)
+	}
+	(*Limits)(nil).Made(1, 1)
+}

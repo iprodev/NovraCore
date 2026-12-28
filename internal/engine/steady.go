@@ -5,6 +5,7 @@ package engine
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,9 @@ type netSteady struct {
 	// unsteadyWithin; and guarded, until when the network is unsteady.
 	losses  []time.Time
 	guarded time.Time
+	// choked is when a way of each kind (limitKind) was last stopped within
+	// transport.YoungFor.
+	choked map[string]time.Time
 }
 
 // pairAt is how a kind of way fared at an address.
@@ -111,9 +115,6 @@ type pairAt struct {
 	triedResting time.Time
 	// carried is what the last of them lost young had brought.
 	carried uint64
-	// byDNS: it rests for having been stopped while a way over DNS
-	// answered (stoppedByDNS); it is not tried to leave DNS meanwhile.
-	byDNS bool
 }
 
 type youngLoss struct {
@@ -369,30 +370,8 @@ func (st *steady) youngLocked(ns *netSteady, key, kind, digest string, now time.
 func (p *pairAt) rest(key, kind string, now time.Time) rested {
 	d := min(restFirst<<min(p.rests, 8), restMax)
 	p.rests++
-	p.until, p.young, p.triedResting, p.byDNS = now.Add(d), nil, time.Time{}, false
+	p.until, p.young, p.triedResting = now.Add(d), nil, time.Time{}
 	return rested{key: key, kind: kind, until: p.until, for_: d}
-}
-
-// stoppedByDNS has c's kind of way rest at its address on network, as one
-// that the network stops a little after it is made: the session's way of
-// it went silent having carried little, no other way answered, and one over
-// DNS did. It rests from the first time: made again, it would connect,
-// carry as little, and leave the session waiting once more.
-func (st *steady) stoppedByDNS(network string, c config.Chain, now time.Time) (rested, bool) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	key := st.keyLocked(c)
-	if key == "" {
-		return rested{}, false
-	}
-	p := st.net(network).pair(key + " " + kindOf(c))
-	var r rested
-	fresh := !now.Before(p.until)
-	if fresh {
-		r = p.rest(key, kindOf(c), now)
-	}
-	p.byDNS = true
-	return r, fresh
 }
 
 // stoppedShort has c's kind of way rest at its address on network from the first
@@ -410,15 +389,6 @@ func (st *steady) stoppedShort(network string, c config.Chain, now time.Time) (r
 		return rested{}, false
 	}
 	return p.rest(key, kindOf(c), now), true
-}
-
-// restsByDNS reports whether c's kind rests at its address on network for
-// having been stopped while a way over DNS answered.
-func (st *steady) restsByDNS(network string, c config.Chain, now time.Time) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	p := st.pairAtLocked(network, c)
-	return p != nil && p.byDNS && now.Before(p.until)
 }
 
 // keyOfPair is the address of a pair.
@@ -556,6 +526,39 @@ func (st *steady) youngHere(network string, c config.Chain) bool {
 	return p != nil && !p.lastYoung.IsZero() && p.held.Before(p.lastYoung)
 }
 
+// chokedWithin is for how long it is known that ways of a kind were stopped within seconds
+// (chokedAt).
+const chokedWithin = time.Hour
+
+// noteChoked notes that a way of c's was stopped on network within seconds, now.
+func (st *steady) noteChoked(network string, c config.Chain, now time.Time) {
+	kind, _ := limitKind(c)
+	if kind == "" {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ns := st.net(network)
+	if ns.choked == nil {
+		ns.choked = map[string]time.Time{}
+	}
+	ns.choked[strings.TrimSuffix(kind, ownPorts)] = now
+}
+
+// chokedAt is when a way of c's kind, however it begins and to whatever server, was last so on
+// network, within chokedWithin; zero for never.
+func (st *steady) chokedAt(network string, c config.Chain, now time.Time) time.Time {
+	kind, _ := limitKind(c)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if ns := st.nets[network]; ns != nil {
+		if at := ns.choked[strings.TrimSuffix(kind, ownPorts)]; now.Sub(at) < chokedWithin {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
 // noteFew notes that a connection of c's kind to c's address was stopped after few packets on
 // network, now.
 func (st *steady) noteFew(network string, c config.Chain, now time.Time) {
@@ -665,6 +668,9 @@ func (e *Engine) wayNews(s *session, c config.Chain) func(transport.WayNews) {
 func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.WayNews) {
 	now := time.Now()
 	if n.Lost && n.Choked {
+		if n.Short == nil && n.Lived < transport.YoungFor {
+			e.steady.noteChoked(network, c, now)
+		}
 		e.limitStopped(network, c, n)
 		if e.shortable(network, c).Few() > 0 {
 			defer s.pokeWays() // it may have to go over short connections

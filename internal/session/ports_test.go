@@ -70,6 +70,12 @@ func (l *portsLine) InARow() int {
 
 func (l *portsLine) RTT() time.Duration { return l.rtt }
 
+func (l *portsLine) portsLeft() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.left)
+}
+
 func (l *portsLine) pass(from, to net.Conn, down bool) {
 	buf := make([]byte, 16<<10)
 	for {
@@ -102,6 +108,12 @@ func (l *portsLine) pass(from, to net.Conn, down bool) {
 // the way was said to be choked.
 func portsRig(t *testing.T, l *portsLine) (a, b *durable, choked chan time.Time) {
 	t.Helper()
+	return portsRigOf(t, l, false)
+}
+
+// portsRigOf is portsRig, the ports being the device's own (wayOptions.ownPorts) or the server's.
+func portsRigOf(t *testing.T, l *portsLine, own bool) (a, b *durable, choked chan time.Time) {
+	t.Helper()
 	a, b = newDurable(clientDurable, testLogger("client")), newDurable(serverDurable, nil)
 	t.Cleanup(func() {
 		l.setShut(func(int) bool { return false })
@@ -114,7 +126,7 @@ func portsRig(t *testing.T, l *portsLine) (a, b *durable, choked chan time.Time)
 	go l.pass(a2, b2, false)
 	go l.pass(b2, a2, true)
 	choked = make(chan time.Time, 4)
-	if _, err := a.attachWay(a1, 0, wayOptions{ports: l, onChoke: func(*way) { choked <- time.Now() }}); err != nil {
+	if _, err := a.attachWay(a1, 0, wayOptions{ports: l, ownPorts: own, onChoke: func(*way) { choked <- time.Now() }}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.attachWay(b1, 0, wayOptions{}); err != nil {
@@ -367,5 +379,40 @@ func TestAnIdleWayKeepsItsPort(t *testing.T) {
 	say(t, a, time.Second)
 	if len(l.left) != 0 || len(choked) != 0 {
 		t.Errorf("%d ports left, choked %d times", len(l.left), len(choked))
+	}
+}
+
+// A way over HTTP/3 goes on over another of the device's ports, which the network mostly does
+// not let it: another connection is asked for as the first port falls silent, and not after
+// three were tried. It goes on over the next port all the same, where it is let.
+func TestAnotherConnectionIsMadeAtTheFirstSilenceOfItsOwnPorts(t *testing.T) {
+	l := newPortsLine()
+	a, _, choked := portsRigOf(t, l, true)
+	l.setShut(func(int) bool { return true })
+	began := time.Now()
+	if _, err := a.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case at := <-choked:
+		if took := at.Sub(began); took > soonPingPorts*3/2+portSilent+300*time.Millisecond {
+			t.Errorf("another connection was asked for only after %v", took)
+		}
+		if n := l.portsLeft(); n != 1 {
+			t.Errorf("another connection was asked for after %d ports", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no other connection was asked for")
+	}
+	l.setShut(func(int) bool { return false })
+	got := make(chan error, 1)
+	go func() { _, err := a.Read(make([]byte, 1)); got <- err }()
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("it did not go on over the port that is let be")
 	}
 }

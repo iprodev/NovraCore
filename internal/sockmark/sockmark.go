@@ -25,7 +25,11 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
+	"syscall"
+
+	"github.com/iprodev/novracore/internal/wire"
 )
 
 var mark atomic.Uint32
@@ -65,8 +69,51 @@ func boundTo(address string) int {
 	return (*f)()
 }
 
-// Dialer returns a dialer whose sockets carry the mark.
-func Dialer() *net.Dialer { return &net.Dialer{Control: control} }
+// Dialer returns a dialer whose sockets carry the mark. Those over TCP are counted in the
+// wire.Meter of the context they are made in, as they begin; and are Sparing's, where it is
+// that.
+func Dialer() *net.Dialer {
+	return &net.Dialer{Control: control, ControlContext: func(ctx context.Context, network, address string, c syscall.RawConn) error {
+		if err := control(network, address, c); err != nil || !strings.HasPrefix(network, "tcp") {
+			return err
+		}
+		wire.Begins(ctx)
+		if isSparing(ctx) {
+			spare(c, true)
+		}
+		return nil
+	}}
+}
+
+type sparing struct{}
+
+// Sparing is ctx for making connections over TCP in that are to take few packets, as the
+// network stops each after few: what comes on one is not acknowledged packet by packet, where
+// the system can be told so (Linux).
+func Sparing(ctx context.Context) context.Context { return context.WithValue(ctx, sparing{}, true) }
+
+func isSparing(ctx context.Context) bool {
+	yes, _ := ctx.Value(sparing{}).(bool)
+	return yes
+}
+
+// SpareNoMore has the connections over TCP noted in m, made as Sparing's, be as any are from
+// here on: one that is to carry on does so faster with more of what comes acknowledged at
+// once.
+func SpareNoMore(m *wire.Meter) { m.EachTCP(func(c syscall.RawConn) { spare(c, false) }) }
+
+// Spare is said of a connection that was made in ctx: once it is there some systems forget
+// what was said of it before.
+func Spare(ctx context.Context, conn net.Conn) {
+	if !isSparing(ctx) {
+		return
+	}
+	if sc, ok := conn.(syscall.Conn); ok {
+		if raw, err := sc.SyscallConn(); err == nil {
+			spare(raw, true)
+		}
+	}
+}
 
 // DialUDP opens a datagram socket connected to addr.
 func DialUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {

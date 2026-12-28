@@ -338,8 +338,12 @@ func dialBoth(ctx context.Context, d *net.Dialer, network string, first, other [
 	}
 	results := make(chan result, 2)
 	start := func(addrs []netip.Addr, primary bool) {
+		d := *d
+		if !primary {
+			d.LocalAddr = nil // a port that was asked for is the first ones'
+		}
 		go func() {
-			c, err := dialEach(ctx, d, network, addrs, port)
+			c, err := dialEach(ctx, &d, network, addrs, port)
 			results <- result{c, err, primary}
 		}()
 	}

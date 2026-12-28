@@ -125,7 +125,7 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 	}
 
 	// The browser's handshake, with only the ALPN list changed if asked.
-	spec, err := specOf(fingerprint, name, o.NameWithin)
+	spec, err := specOf(fingerprint, name, o.NameWithin, o.Small)
 	if err != nil {
 		raw.Close()
 		return nil, "", err
@@ -138,12 +138,23 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		}
 	}
 	cfg := &utls.Config{ServerName: name, RootCAs: o.Roots, InsecureSkipVerify: skip, VerifyPeerCertificate: verify}
+	if o.Tickets != nil && ech == nil {
+		// The last of the extensions, as in a browser's; left out where there is no ticket. (One
+		// of a kind that the browser has no place for is not said.)
+		cfg.ClientSessionCache, cfg.OmitEmptyPsk, cfg.PreferSkipResumptionOnNilExtension = o.Tickets, true, true
+		spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{})
+	}
 	if ech != nil {
 		cfg.EncryptedClientHelloConfigList, cfg.MinVersion = ech, utls.VersionTLS13
 		// Of a server that refuses the encrypted hello, the library checks
 		// the certificate for the name asked for, which that server did
 		// not see: refusedBy checks it instead, below.
 		cfg.EncryptedClientHelloRejectionVerify = func(utls.ConnectionState) error { return nil }
+	}
+	var waits *together
+	if o.Together > 0 {
+		waits = newTogether(raw, o.Together)
+		raw = waits
 	}
 	conn := utls.UClient(raw, cfg, utls.HelloCustom)
 	if err := conn.ApplyPreset(&spec); err != nil {
@@ -157,8 +168,20 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		raw.Close()
 		return nil, "", err
 	}
+	if waits != nil {
+		waits.done()
+	}
 	phase.Mark(ctx, phase.Handshake)
-	return conn, conn.ConnectionState().NegotiatedProtocol, nil
+	state := conn.ConnectionState()
+	o.Tickets.went(state.DidResume)
+	return conn, state.NegotiatedProtocol, nil
+}
+
+// Resumed reports whether conn, which HandshakeTLS made, goes on with an earlier session
+// (Options.Tickets).
+func Resumed(conn net.Conn) bool {
+	c, ok := conn.(*utls.UConn)
+	return ok && c.ConnectionState().DidResume
 }
 
 // NotTLS reports whether err is that what answered on a connection was no TLS: not

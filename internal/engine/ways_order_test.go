@@ -174,12 +174,12 @@ func TestAnAddressThatRests(t *testing.T) {
 }
 
 // Off a kind of way that does not hold, the session moves to one of a kind
-// that held, then one not tried, then the others, then DNS, never to a way
+// that held, then one not tried, then the others, never to a way
 // lost young lately; and to tell a
 // stopped way from a stalling line, the way made beside silent ones is of a
 // kind none of them is, held first, then not tried; then their kinds at
-// other addresses; the chosen chain again, unless it is over DNS; and last
-// the ways over DNS, before that one where they carried on the network.
+// other addresses; and the chosen chain again, unless it is over DNS. None
+// over DNS: one is made beside them all.
 func TestMovingAndTrying(t *testing.T) {
 	b := newOrderBench(t,
 		steadyChain(t, "tls", "203.0.113.30:443", nil),                           // 0 chosen, stopped
@@ -192,16 +192,12 @@ func TestMovingAndTrying(t *testing.T) {
 	b.made(2)
 	b.held(2)
 	b.young(5)
-	if got := b.e.moveOrder(b.net, b.chains, 0, b.now); !slices.Equal(got, []int{2, 1, 4, 3}) {
+	if got := b.e.moveOrder(b.net, b.chains, 0, nil, b.now); !slices.Equal(got, []int{2, 1, 4}) {
 		t.Errorf("moved to, in order: %v", got)
 	}
 	silent := []string{"203.0.113.30 tls"}
-	if got := b.e.trialOrder(b.net, b.chains, 0, silent, b.now); !slices.Equal(got, []int{2, 1, 4, 0, 3}) {
+	if got := b.e.trialOrder(b.net, b.chains, 0, silent, b.now); !slices.Equal(got, []int{2, 1, 4, 0}) {
 		t.Errorf("tried beside the silent ways, in order: %v", got)
-	}
-	b.e.noteCarried(b.net, b.chains, b.chains[3], true, b.now)
-	if got := b.e.trialOrder(b.net, b.chains, 0, silent, b.now); !slices.Equal(got, []int{2, 1, 4, 3, 0}) {
-		t.Errorf("where DNS carried, tried beside the silent ways, in order: %v", got)
 	}
 	// On DNS, the ways not over DNS, but not the DNS chain again: its
 	// pool tells a stalled line from resolvers that stop, and a second
@@ -242,8 +238,8 @@ func TestKindsThatCarryLittleComeAfterDNS(t *testing.T) {
 	if !slices.Equal(first, []int{1, 2, 3}) || !slices.Equal(later, []int{0}) {
 		t.Errorf("connecting: first %v, later %v; want [1 2 3], [0]", first, later)
 	}
-	if got := b.e.moveOrder(b.net, b.chains, 1, b.now); !slices.Equal(got, []int{2, 3, 0}) {
-		t.Errorf("moving off 1: %v, want [2 3 0]", got)
+	if got := b.e.moveOrder(b.net, b.chains, 1, nil, b.now); !slices.Equal(got, []int{2, 0}) {
+		t.Errorf("moving off 1: %v, want [2 0]", got)
 	}
 	if got := b.e.exitOrder(b.net, b.chains, 3, b.now); slices.Contains(got, 0) {
 		t.Errorf("leaving DNS tries the kind that carried little lately: %v", got)
@@ -372,5 +368,67 @@ func TestThoseThatGoOverShortConnectionsComeBeforeDNS(t *testing.T) {
 		if !slices.Equal(first, one.first) || !slices.Equal(later, one.later) {
 			t.Errorf("%s: first %v, later %v; want %v, %v", one.what, first, later, one.first, one.later)
 		}
+	}
+}
+
+// Off a way that does not hold, those of use over short connections come right after the kinds
+// that held: one of each kind on the wire, the next form of it once that one was tried and
+// rests, though their ways were lost young before. One in pieces does not go so, and none does
+// while the short ones of others were of no use one after another. Off DNS it is the same, of
+// each server.
+func TestThoseOfUseOverShortConnectionsComeRightAfterThoseThatHeld(t *testing.T) {
+	cdn := func(kind, form string) config.Chain {
+		return steadyChain(t, kind, "cdn.example.org:443", map[string]any{"host": "cdn.example.org", "fragment": nil, "hello": map[string]any{"as": form}})
+	}
+	b := newOrderBench(t,
+		cdn("cdn", "whole"),                             // 0 chosen, each of its connections stopped
+		steadyChain(t, "quic", "203.0.113.30:443", nil), // 1 not tried here
+		cdn("cdn", "decoy"),                             // 2
+		cdn("cdn", "split"),                             // 3
+		cdn("xhttp", "whole"),                           // 4 stopped so too
+		cdn("xhttp", "split"),                           // 5
+		steadyChain(t, "ssh", "203.0.113.30:22", nil),   // 6 held here
+		steadyChain(t, "noise-kcp", "", map[string]any{"zone": "t.example.org"}), // 7 over DNS
+	)
+	b.made(6)
+	b.held(6)
+	stopped := func(i, packets int) {
+		b.e.limitStopped(b.net, b.chains[i], transport.WayNews{Made: time.Now(), Lived: time.Second, Received: uint64(packets) * 600, Count: wire.Count{Passed: packets}})
+	}
+	stopped(0, 126)
+	stopped(4, 140)
+	b.e.helloStopped(b.net, b.chains[0], "") // the forms that hide its name are in use from now on
+	b.e.helloStopped(b.net, b.chains[4], "")
+	b.young(2)
+	moves := func(resting ...int) []int {
+		return b.e.moveOrder(b.net, b.chains, 0, func(i int) bool { return slices.Contains(resting, i) }, b.now)
+	}
+	if got := moves(); !slices.Equal(got, []int{6, 4, 2, 1}) {
+		t.Errorf("moved to, in order: %v", got)
+	}
+	if got := moves(2); !slices.Equal(got, []int{6, 4, 3, 1}) {
+		t.Errorf("once one form came to nothing: %v", got)
+	}
+	if got := moves(2, 3, 4); !slices.Equal(got, []int{6, 5, 1}) {
+		t.Errorf("once every form of the one kind did, and one of the other: %v", got)
+	}
+	if got := b.e.exitOrder(b.net, b.chains, 7, b.now); !slices.Equal(got, []int{6, 0, 4, 1}) {
+		t.Errorf("off DNS: %v", got)
+	}
+	// What they were stopped after is the way's own: one that is stopped after too few packets
+	// is of no use, and says nothing of the others.
+	stopped(2, 20)
+	if got := moves(); !slices.Equal(got[:3], []int{6, 4, 3}) {
+		t.Errorf("one form stopped after 20 packets: %v", got)
+	}
+	for _, i := range []int{0, 3, 4} {
+		lim := b.e.shortable(b.net, b.chains[i])
+		if !lim.GoShort() {
+			t.Fatalf("%d does not go over short connections", i)
+		}
+		lim.NoShort()
+	}
+	if got := moves(); slices.Contains(got[:2], 5) || got[0] != 6 {
+		t.Errorf("three ways' were of no use, and the next is tried at once: %v", got)
 	}
 }

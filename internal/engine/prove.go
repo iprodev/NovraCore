@@ -63,10 +63,6 @@ var (
 // nothing of the way.
 const provesTaken = 32 << 10
 
-// dnsAlone is how long a way over DNS is tried before those that are for the end of
-// the round (round.late).
-const dnsAlone = 10 * time.Second
-
 // errChoked is a way that came up, and through which nothing more came after
 // the first bytes.
 var errChoked = errors.New("the network stopped the connection after its first packets")
@@ -407,6 +403,13 @@ func (r *round) connected(index int, a attempt) {
 	r.tries[index] = a
 }
 
+// how is how chain index connected.
+func (r *round) how(index int) attempt {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tries[index]
+}
+
 // didConnect reports whether chain index connected, in a turn of it.
 func (r *round) didConnect(index int) bool {
 	r.mu.Lock()
@@ -447,12 +450,12 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 	}
 }
 
-// didBegin reports whether chain index was tried, for d or longer.
-func (r *round) didBegin(index int, d time.Duration) bool {
+// didBegin reports whether chain index was tried.
+func (r *round) didBegin(index int) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	since, ok := r.begun[index]
-	return ok && time.Since(since) >= d
+	_, ok := r.begun[index]
+	return ok
 }
 
 // stopped notes that a way of c may have been stopped by the network as it began, if

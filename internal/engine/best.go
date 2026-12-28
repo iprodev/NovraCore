@@ -33,7 +33,7 @@ import (
 // Ways over DNS are not measured against the others: their queries are
 // small, so they are built soon, and they carry little. Where a profile has
 // other ways, a way over DNS is never taken for being fast, and while one
-// carries the session the others are tried every few minutes, one at a
+// carries the session the others are tried at once, and then every few minutes, one at a
 // time, each with one connection, in the order exitOrder gives: the first
 // that answers takes the session over, at once, a way of another server
 // too, though what is open through the tunnel is lost then. Nothing is
@@ -142,11 +142,22 @@ func (e *Engine) best(s *session) int {
 		return bestNotYet
 	}
 	at := <-look
-	if at.err != nil || at.gen != s.gen || time.Since(at.since) < knob(&bestFirst) {
+	if at.err != nil || at.gen != s.gen {
 		return bestNotYet
 	}
 	if at.profile.Chains[at.index].OverDNS() {
+		// At once: each of the others has its turn, and then again after a while. But where
+		// they had it before one over DNS was taken, or are having it.
+		switch {
+		case s.racing.Load():
+			return bestNotYet
+		case s.triedAll.Swap(false):
+			return bestOnDNS
+		}
 		return e.offDNS(s, at)
+	}
+	if time.Since(at.since) < knob(&bestFirst) {
+		return bestNotYet
 	}
 	// Not where ways keep being lost, nor soon after the session had to
 	// leave one, nor soon after the line stalled: changing a way that
@@ -313,7 +324,7 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 		return false
 	}
 	if same {
-		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, buildTimeout, knob(&provesMost))
+		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, bestBuild, knob(&provesMost))
 		switch {
 		case err == nil:
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err != nil {

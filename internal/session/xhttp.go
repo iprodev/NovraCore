@@ -308,6 +308,9 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s.logger = logger.With("component", XHTTPName)
+	if !s.plain && !s.http3 {
+		s.resumes(tlsOpts, []byte(opts.CA))
+	}
 	s.tunnel.part = xhttpPart
 	s.tunnel.setup(s.dial, env, s.keys, s.logger)
 	return s, nil
@@ -449,17 +452,19 @@ func (s *XHTTP) socketH3(ctx context.Context, at transport.Address, b beginning)
 
 // roundTripperH3 is one QUIC connection over UDP to the server, or the CDN,
 // for the leg's requests. on is what it goes on over another port with, once it is
-// made, and the name of what went ahead of it, where that was written for the network.
-func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() (ports, string), closeRT func()) {
+// made, the name of what went ahead of it, where that was written for the network, and
+// where it was made to.
+func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() (ports, string, cdnAt), closeRT func()) {
 	var mu sync.Mutex
 	var opened []io.Closer
 	var last ports
 	var first string
+	var where cdnAt
 	t := &http3.Transport{
 		TLSClientConfig: s.h3,
 		QUICConfig:      H3Config(),
 		Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
-			c, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (h3Connection, error) {
+			c, at, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (h3Connection, error) {
 				connect := func(ctx context.Context, b beginning) (h3Connection, error) {
 					return s.connectH3(ctx, at, tlsCfg, qcfg, b)
 				}
@@ -477,13 +482,13 @@ func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() (ports, string
 				return nil, err
 			}
 			mu.Lock()
-			opened, last, first = append(opened, c.under...), c.ports, c.first
+			opened, last, first, where = append(opened, c.under...), c.ports, c.first, at
 			mu.Unlock()
 			phase.Mark(ctx, phase.Handshake)
 			return c.conn, nil
 		},
 	}
-	on = func() (ports, string) { mu.Lock(); defer mu.Unlock(); return last, first }
+	on = func() (ports, string, cdnAt) { mu.Lock(); defer mu.Unlock(); return last, first, where }
 	return t, on, func() {
 		t.Close()
 		mu.Lock()
@@ -499,10 +504,13 @@ type xhttpRequests struct {
 	http.RoundTripper
 	h2    bool     // over HTTP/2 or HTTP/3, many at once on one connection
 	under net.Conn // the connection of HTTP/2
+	first net.Conn // that, or the first of HTTP/1.1's; nil, over HTTP/3
 	close func()
-	// ports, if set, is what goes on over another port of the device's, and the name of
-	// what went ahead, where that was written for the network.
-	ports func() (on ports, first string)
+	// ports, if set, is what goes on over another port of the device's, the name of
+	// what went ahead, where that was written for the network, and at; and at is which of
+	// the CDN's addresses they go to.
+	ports func() (on ports, first string, at cdnAt)
+	at    cdnAt
 	// settled is called once the leg is up: the connection it began on is
 	// waited for from then on as any is.
 	settled func()
@@ -516,7 +524,7 @@ func (s *XHTTP) requests(ctx context.Context) (rt *xhttpRequests, shown string, 
 		rt, on, closeRT := s.roundTripperH3()
 		return &xhttpRequests{RoundTripper: rt, h2: true, close: closeRT, ports: on, settled: func() {}}, "", nil
 	}
-	conn, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (*xhttpConnection, error) {
+	conn, where, err := reachCDN(ctx, s.places, s.logger, func(ctx context.Context, at transport.Address) (*xhttpConnection, error) {
 		return s.connect(ctx, at, []string{"h2", "http/1.1"})
 	}, func(c *xhttpConnection) { c.Close() })
 	if err != nil {
@@ -532,7 +540,7 @@ func (s *XHTTP) requests(ctx context.Context) (rt *xhttpRequests, shown string, 
 			begun.Close()
 			return nil, shown, fmt.Errorf("session xhttp: HTTP/2: %w", err)
 		}
-		return &xhttpRequests{RoundTripper: cc, h2: true, under: begun, close: func() { cc.Close() }, settled: settled}, shown, nil
+		return &xhttpRequests{RoundTripper: cc, h2: true, under: begun, first: begun, at: where, close: func() { cc.Close() }, settled: settled}, shown, nil
 	}
 	var first sync.Once
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -556,7 +564,7 @@ func (s *XHTTP) requests(ctx context.Context) (rt *xhttpRequests, shown string, 
 	} else {
 		t.DialTLSContext = dial
 	}
-	return &xhttpRequests{RoundTripper: t, settled: settled, close: func() {
+	return &xhttpRequests{RoundTripper: t, first: begun, at: where, settled: settled, close: func() {
 		first.Do(func() {})
 		if conn != nil {
 			conn.Close()
@@ -577,12 +585,33 @@ func (s *XHTTP) dial(ctx context.Context) (*leg, error) {
 // dialOnce opens a leg, and the session's own connection over it. shown is the
 // name a decoy showed on its connection, where one did, whatever became of it.
 func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) {
+	for tries := 1; ; tries++ {
+		l, shown, err = s.dialAt(ctx)
+		if !refusesName(err) || tries >= refusedMost || ctx.Err() != nil {
+			return l, shown, err
+		}
+	}
+}
+
+// dialAt is dialOnce at the address of a CDN's that is next: what came of that is noted for
+// those after.
+func (s *XHTTP) dialAt(ctx context.Context) (l *leg, shown string, err error) {
 	rt, shown, err := s.requests(ctx)
 	if err != nil {
 		return nil, shown, err
 	}
+	at := func() cdnAt {
+		if rt.ports != nil {
+			_, _, at := rt.ports()
+			return at
+		}
+		return rt.at
+	}
 	c, err := s.ask(ctx, rt)
 	if err != nil {
+		if status := (*statusError)(nil); ctx.Err() == nil && (!errors.As(err, &status) || refusesName(err)) {
+			at().failed(refusesName(err))
+		}
 		return nil, shown, err
 	}
 	mode := s.mode
@@ -610,18 +639,25 @@ func (s *XHTTP) dialOnce(ctx context.Context) (l *leg, shown string, err error) 
 	c.conn.SetDeadline(time.Time{})
 	if err != nil {
 		c.close()
-		return nil, shown, handshakeError(ctx, err)
+		if err = handshakeError(ctx, err); ctx.Err() == nil && stopped(err) {
+			at().failed(false)
+		}
+		return nil, shown, err
 	}
 	rt.settled()
+	at().answered()
 	l = &leg{conn: secure, raw: c.conn, under: rt.under, shown: shown, close: func() { c.close() }}
+	if rt.first != nil {
+		l.ticket, l.dear = resumed(rt.first), s.dear(rt.first)
+	}
 	if rt.h2 {
 		// Over the connection that brings the session's answers too.
 		l.news = c.news
 	}
 	if rt.ports != nil {
-		on, first := rt.ports()
+		on, first, _ := rt.ports()
 		if on != nil {
-			l.ports = on
+			l.ports, l.ownPorts = on, true
 		}
 		l.shown = cmp.Or(l.shown, first)
 	}
@@ -671,7 +707,7 @@ func (s *XHTTP) ask(ctx context.Context, rt *xhttpRequests) (*xhttpClient, error
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
 		c.close()
-		return nil, fmt.Errorf("session xhttp: the server answered %s (is the path right?)", resp.Status)
+		return nil, &statusError{resp.StatusCode, fmt.Errorf("session xhttp: the server answered %s (is the path right?)", resp.Status)}
 	}
 	c.down = resp.Body
 	return c, nil

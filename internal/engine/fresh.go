@@ -340,7 +340,8 @@ func (e *Engine) orderFresh(chains []config.Chain, remembered, network string, n
 // network: the one remembered first, unless it did badly lately; then by
 // what the device saw of them lately, believing the hints before that;
 // those nothing is known of in the link's order, the ways through a CDN in
-// that of their forms (byForms).
+// that of their forms (byForms); and those that go over short connections there by
+// the room each has (byRoom).
 func (e *Engine) orderAll(chains []config.Chain, remembered, network string, now time.Time) []int {
 	hints := e.hintsFor(chains, network)
 	first := e.byForms(network, chains, order(chains, ""))
@@ -380,7 +381,7 @@ func (e *Engine) orderAll(chains []config.Chain, remembered, network string, now
 		}
 		return 0
 	})
-	return append(slices.Clone(head), rest...)
+	return append(slices.Clone(head), e.byRoom(network, chains, rest)...)
 }
 
 // noteRace counts a race's ending: the chain that connected, and those

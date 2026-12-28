@@ -4,6 +4,7 @@ package udpway
 
 import (
 	"log/slog"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -81,11 +82,12 @@ const (
 	callsUseless
 )
 
-// Limits is what was learned, on one network, of how much a port lets
-// through before the network stops it: after how much a way leaves one for
-// the next. All the ways on the network have it together, as one that learned
-// for itself would be stopped once more after each new connection. A nil
-// Limits has learned nothing, and learns nothing.
+// Limits is what was learned, on one network and by one way, of how much a port lets
+// through before the network stops it: after how much the way leaves one for the next. All
+// the connections of the way have it together, as one that learned for itself would be
+// stopped once more after each new one. Until a port of its own was stopped a way goes by
+// what others of its kind know (Guess). A nil Limits has learned nothing, and learns
+// nothing.
 type Limits struct {
 	after  atomic.Int32 // packets, both ways together; 0: none are counted
 	within atomic.Int64 // and how long a port is used at the most; 0: not bounded by this
@@ -100,6 +102,7 @@ type Limits struct {
 	own  bool // OwnFirst
 
 	mu     sync.Mutex
+	mine   bool // something was learned by the way's own ports
 	stops  []Stop
 	known  int       // ports stopped, and counted by, since nothing was counted
 	calm   int       // ports left since the last of them, or since after last grew
@@ -133,11 +136,46 @@ type Learned struct {
 	Proved bool      `json:"proved,omitempty"`
 }
 
+// Last is when any of it was learned last.
+func (l Learned) Last() time.Time {
+	var last time.Time
+	if l.Calls != 0 {
+		last = l.Judged
+	}
+	if n := len(l.Stops); n > 0 && l.Stops[n-1].At.After(last) {
+		last = l.Stops[n-1].At
+	}
+	return last
+}
+
 // Stale reports whether so long has passed since a port was last stopped
 // that what was learned says nothing of now.
-func (l Learned) Stale(now time.Time) bool {
-	return (len(l.Stops) == 0 || now.Sub(l.Stops[len(l.Stops)-1].At) >= learnedFor) &&
-		(l.Calls == 0 || now.Sub(l.Judged) >= learnedFor)
+func (l Learned) Stale(now time.Time) bool { return now.Sub(l.Last()) >= learnedFor }
+
+// Most is that of all by which a port is let carry the most, those left out that are stale;
+// zero where none is left.
+func Most(all []Learned, now time.Time) (most Learned) {
+	lets := func(l Learned) (packets int, lived time.Duration) {
+		packets, lived = l.After, l.Within
+		if packets == 0 {
+			packets = math.MaxInt
+		}
+		if lived == 0 {
+			lived = math.MaxInt64
+		}
+		return packets, lived
+	}
+	found := false
+	for _, l := range all {
+		if l.Stale(now) {
+			continue
+		}
+		packets, lived := lets(l)
+		if had, for_ := lets(most); !found || packets > had || packets == had && lived > for_ {
+			found, most = true, l
+		}
+	}
+	return most
 }
 
 // asked is l with what a release before calls were known of left, which
@@ -162,12 +200,34 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 		kept = kept.asked()
 		l.after.Store(int32(min(max(kept.After, 0), offAfter)))
 		l.within.Store(int64(min(max(kept.Within, 0), withinMost)))
-		l.stops, l.known = kept.Stops, kept.Known
-		if c := calls(kept.Calls); c == callsGo && kept.Plain > 0 || c == callsUseless {
-			l.calls.Store(int32(c))
-			l.plain.Store(int32(kept.Plain))
-			l.judged, l.proved = kept.Judged, kept.Proved
-		}
+		l.stops, l.known, l.mine = kept.Stops, kept.Known, true
+		l.callsOf(kept)
+	}
+	return l
+}
+
+func (l *Limits) callsOf(kept Learned) {
+	if c := calls(kept.Calls); c == callsGo && kept.Plain > 0 || c == callsUseless {
+		l.calls.Store(int32(c))
+		l.plain.Store(int32(kept.Plain))
+		l.judged, l.proved = kept.Judged, kept.Proved
+	}
+}
+
+// Guess has l go by what was learned of another of its kind, until it learns by a port of its
+// own. It returns l.
+func (l *Limits) Guess(of Learned) *Limits {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.mine || of.Stale(time.Now()) {
+		return l
+	}
+	of = of.asked()
+	l.after.Store(int32(min(max(of.After, 0), offAfter)))
+	l.within.Store(int64(min(max(of.Within, 0), withinMost)))
+	l.known = of.Known
+	if !l.own {
+		l.callsOf(of)
 	}
 	return l
 }
@@ -190,12 +250,21 @@ func (l *Limits) OwnFirst() *Limits {
 	return l
 }
 
-// Learned returns what l has learned.
+// Learned returns what l has learned by its own ports.
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.mine {
+		return Learned{}
+	}
 	return Learned{After: int(l.after.Load()), Within: time.Duration(l.within.Load()), Stops: slices.Clone(l.stops), Known: l.known,
 		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged, Proved: l.proved}
+}
+
+// After is after how many packets a port is left; 0, not by that.
+func (l *Limits) After() int {
+	after, _ := l.now()
+	return after
 }
 
 // Least is the least that a port let through that was stopped within learnedFor, and the
@@ -254,7 +323,7 @@ func (l *Limits) helped() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.calling() == callsGo && !l.proved {
-		l.proved = true
+		l.proved, l.mine = true, true
 		l.log.Info("beginning as a call does helps on this network: one of the server's ports let more through", "than", l.plain.Load())
 		l.keepLocked()
 	}
@@ -288,7 +357,7 @@ func (l *Limits) unanswered(now time.Time) {
 // l.mu.
 func (l *Limits) judgeLocked(c calls, now time.Time) {
 	l.calls.Store(int32(c))
-	l.judged, l.proved = now, false
+	l.judged, l.proved, l.mine = now, false, true
 	switch c {
 	case callsGo:
 		l.log.Info("the network stopped one of the server's ports: from now on each begins as a call does, with STUN", "after packets", l.plain.Load())
@@ -347,7 +416,7 @@ func (l *Limits) left(now time.Time, fast bool) {
 // last was stopped not after more than half of what the fewest let through.
 // Under l.mu.
 func (l *Limits) growLocked(now time.Time, held bool) {
-	l.calm = 0
+	l.calm, l.mine = 0, true
 	fewest, shortest := l.leastLocked(now)
 	was, within := l.now()
 	after := 2 * was
@@ -426,6 +495,13 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 		if o != f && o.call == f.call && now.Sub(o.last()) < passedFor && o.passed() >= 3*packets {
 			return false
 		}
+	}
+	if !l.mine {
+		// By its own from now on: what others let through says nothing of it.
+		l.mine = true
+		l.after.Store(0)
+		l.within.Store(0)
+		l.stops, l.known = nil, 0
 	}
 	if !f.call && l.calling() == callsUseless && !l.own && now.Sub(l.judged) >= learnedFor {
 		// They are tried once more, and nothing counted meanwhile.

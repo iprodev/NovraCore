@@ -52,13 +52,16 @@ func parseKeys(server, user string) (keys, error) {
 	return ks, nil
 }
 
+// offers is what a client offers its server.
+const offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early
+
 // secure runs the client's handshake over rw, and says what the server
 // takes of what the client offers: sessions that can move and be carried
 // by several ways (noise.Ways), and ways let go (noise.Leave). A client
 // without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
-		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, noise.Ways|noise.Leave|noise.Pad|noise.Fill|noise.FillMore|noise.Short, deviceName())
+		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, offers, deviceName())
 		if agreed&noise.Ways == 0 {
 			agreed = 0
 		}
@@ -111,6 +114,12 @@ type leg struct {
 	fills  bool // and fills a way when asked (noise.Fill)
 	more   bool // and with more than transport.ProofSize (noise.FillMore)
 	shorts bool // and takes a way that is made of short connections (noise.Short)
+	early  bool // and what one is with the request that opens it (noise.Early)
+	// said: a short connection, of which that was said so. ticket: its TLS goes on with an
+	// earlier one's session; dear, that it does not, and the next one's to the same place may.
+	said, ticket, dear bool
+	// asked, of one that said it so, is how many packets had gone through as its request went.
+	asked int
 	// short is what it is made of, if it is; rtt, how long a word takes on it then.
 	short *bundle
 	rtt   time.Duration
@@ -122,8 +131,10 @@ type leg struct {
 	// news, if set, is when it last had an answer that says nothing of the
 	// session (wayOptions).
 	news func() time.Time
-	// ports, if set, is what goes on over another of the server's ports.
-	ports ports
+	// ports, if set, is what goes on over another of the server's ports; or, ownPorts, of
+	// the device's, the server having one (HTTP/3's).
+	ports    ports
+	ownPorts bool
 	// shown is the name a decoy showed on it (transport.Shows).
 	shown string
 }
@@ -152,6 +163,7 @@ func (l *leg) agreedOn(agreed noise.Features) *leg {
 	l.fills = l.resume && agreed&noise.Fill != 0
 	l.more = l.fills && agreed&noise.FillMore != 0
 	l.shorts = l.resume && agreed&noise.Short != 0
+	l.early = l.shorts && agreed&noise.Early != 0
 	return l
 }
 
@@ -421,6 +433,16 @@ func Handshake(rw io.ReadWriteCloser, cfg ServerConfig) (*Secured, error) {
 // HandshakeFrom is Handshake for a client at the address from, where rw
 // does not say it ("" where it is not known).
 func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secured, error) {
+	s, _, err := handshake(rw, cfg, from)
+	if err == nil {
+		s.conn.Cork(corkFor)
+	}
+	return s, err
+}
+
+// handshake is HandshakeFrom, what is written after not held; and returns what came with the
+// client's first message.
+func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured, more []byte, err error) {
 	way := Way{Kind: cfg.Way, Port: cfg.Port, From: from}
 	var pass *Pass
 	name := ""
@@ -445,18 +467,20 @@ func HandshakeFrom(rw io.ReadWriteCloser, cfg ServerConfig, from string) (*Secur
 		}
 		if ServerShorts {
 			offer |= noise.Short
+			if !ServerOfBefore.Load() {
+				offer |= noise.Early
+			}
 		}
 	}
-	conn, user, agreed, err := noise.AcceptOffering(rw, cfg.PrivateKey, admit, offer)
+	conn, user, agreed, more, err := noise.AcceptMore(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	conn.Cork(corkFor)
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, way: way, dev: deviceOf(user, name, from)}, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, way: way, dev: deviceOf(user, name, from)}, more, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

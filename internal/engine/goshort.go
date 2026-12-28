@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -49,10 +50,19 @@ var (
 )
 
 // earlyFew: where a connection is stopped after fewer packets than that, by what this end
-// counts, short ones may not do either: making each takes most of them, and the count may be
-// a few off, up to eight where the network stopped one after 22 to 28. One is made again over
-// them only once the others came to nothing, those over DNS among them.
+// counts, short ones may not do either: making each takes most of them, dearSetup, and the
+// count may be a few off, up to eight where the network stopped one after 22 to 28. One is
+// made again over them only once the others came to nothing, those over DNS among them. It is
+// as many fewer where making one is known to take fewer (enough).
 var earlyFew = 36
+
+const dearSetup = 21
+
+// enough reports whether short connections of a way may do well, where the network stops one
+// after packets, and making one takes setup; 0, that is not known.
+func enough(packets, setup int) bool {
+	return packets >= knob(&earlyFew)-max(dearSetup-cmp.Or(setup, dearSetup), 0)
+}
 
 // lastFirst: one of which each connection would carry no more than the least that is worth it
 // (short.Least), XHTTP's in most cases, has its turn after so many times lookFirst: another
@@ -71,14 +81,22 @@ const wholeTimes = 2
 // or comes on it: two bring some 1,300 each, and a third says so.
 const wholeFor = 850
 
-// shortable is what was learned on network of connections of c's kind, where the way may be
-// made of short ones: not in pieces, or with its name in pieces, as making each would take
-// most of what the network lets one carry. nil where it may not.
+// shortable is what was learned on network of the connections of c's way, where it may be
+// made of short ones; nil where it never is (staysWhole).
 func (e *Engine) shortable(network string, c config.Chain) *limits.Limits {
-	if inPieces(c) {
+	if staysWhole(c) {
 		return nil
 	}
 	return e.stoppedAfter(network, c)
+}
+
+// staysWhole reports whether c's way is never made of short connections. One over SSH is
+// not: making a connection takes 26 packets, of which nothing can be left out the next time,
+// and a device that makes a hundred of them in a minute looks like one that guesses
+// passwords. Nor is one that begins in pieces, or with its name in pieces, as making each
+// would take most of what the network lets one carry.
+func staysWhole(c config.Chain) bool {
+	return c.Session != nil && c.Session.Type == nsession.SSHName || inPieces(c)
 }
 
 // inPieces reports whether the first message of c, a way over TLS, goes in pieces, or its
@@ -231,14 +249,77 @@ func (e *Engine) mayGoShort(network string, c config.Chain) bool {
 }
 
 // goesWell reports whether a way of c's is of use on network over short connections, more
-// than one over DNS: each carries some, or the session goes over them there as it is.
+// than one over DNS: each carries some, or the session goes over them there as it is; and
+// they may be tried now, where those of other ways were of no use lately (limits.Turns).
 func (e *Engine) goesWell(network string, c config.Chain) bool {
 	if !e.mayGoShort(network, c) {
 		return false
 	}
 	lim := e.shortable(network, c)
 	_, on := lim.Short()
-	return on || lim.Few() >= knob(&earlyFew)
+	setup, _, _ := lim.Setup()
+	return on || enough(lim.Few(), setup) && lim.MayGoShort()
+}
+
+// formTakes is how many packets more than one whole making a connection in a form takes, for
+// where none was made yet: its first message goes in more of them, or one goes ahead of it.
+var formTakes = map[string]int{config.FormDisorder: 1, config.FormDecoy: 2, config.FormSplit: 5, config.FormRecords: 9}
+
+// roomFor is how many packets each short connection of c's way has on network for what the
+// session carries, as far as is known: those the network lets through, less what making it
+// takes; and whether the way comes up there: one of its own connections was stopped after a
+// few.
+func (e *Engine) roomFor(network string, c config.Chain) (packets int, comes bool) {
+	lim := e.shortable(network, c)
+	setup, _, _ := lim.Setup()
+	if setup == 0 {
+		setup = dearSetup + formTakes[formOf(c)]
+	}
+	_, on := lim.Short()
+	return lim.Few() - setup, on || lim.FewOwn() > 0
+}
+
+// byRoom has, of the ways of one kind to a server that are of use on network over short
+// connections (goesWell), those in a form that leaves each the most room go first, in the
+// places that they have in order: of those that come up there, and then of the others. Not
+// where the user put the forms in an order of their own.
+func (e *Engine) byRoom(network string, chains []config.Chain, order []int) []int {
+	places := map[string][]int{}
+	for at, i := range order {
+		c := chains[i]
+		kind, over3 := limitKind(c)
+		if kind == "" || over3 || !e.goesWell(network, c) {
+			continue
+		}
+		places[c.Peer()+" "+kind] = append(places[c.Peer()+" "+kind], at)
+	}
+	for _, at := range places {
+		if len(at) < 2 {
+			continue
+		}
+		if _, own := e.hellosOn(network, chains[order[at[0]]].Peer()); own {
+			continue
+		}
+		of := make([]int, len(at))
+		for k, p := range at {
+			of[k] = order[p]
+		}
+		slices.SortStableFunc(of, func(a, b int) int {
+			na, ca := e.roomFor(network, chains[a])
+			nb, cb := e.roomFor(network, chains[b])
+			if ca != cb {
+				if ca {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(nb, na)
+		})
+		for k, p := range at {
+			order[p] = of[k]
+		}
+	}
+	return order
 }
 
 // takenShort has the ways of c's go over short connections on network from now on, where they
@@ -247,19 +328,32 @@ func (e *Engine) takenShort(network string, c config.Chain) bool {
 	return e.mayGoShort(network, c) && e.shortable(network, c).GoShort()
 }
 
-// stoppedAfter is what was learned on network of connections of c's kind.
+// stoppedAfter is what was learned on network of the connections of c's way, where they may be
+// stopped after so many packets: over TCP. Over HTTP/3 it is after so long, and short is what
+// does not live long: that each is made anew before is seen to where they are made
+// (limits.Limits.ByTime).
 func (e *Engine) stoppedAfter(network string, c config.Chain) *limits.Limits {
-	kind, over3 := limitKind(c)
-	if over3 {
+	if _, over3 := limitKind(c); over3 {
 		return nil
 	}
-	return e.limitsOn(network, kind, c.Peer())
+	return e.limitsOf(network, c)
+}
+
+// renewedInTime reports whether the connections of c's way, which the network stops after so
+// long, are each made anew before: what its ways were lost for is seen to.
+func (e *Engine) renewedInTime(network string, c config.Chain) bool {
+	if _, over3 := limitKind(c); !over3 {
+		return false
+	}
+	after, _, _ := e.limitsOf(network, c).Renew()
+	return after > 0
 }
 
 // stoppedHere reports whether ways of c's kind, whose connections are stopped after few packets
-// on network, are known to be at c's address too. How much one carries is learned of the kind,
-// and a network may let those to another address of the server's through whole: one where none
-// was tried yet, or none came to nothing, is worth a whole connection.
+// on network, are known to be at c's address too. Of a way none of whose was stopped yet it is
+// known by others of its kind alone (limits.Kin), and a network may let those to another
+// address of the server's through whole: one where none was tried yet, or none came to nothing,
+// is worth a whole connection.
 func (e *Engine) stoppedHere(network string, chains []config.Chain, c config.Chain, now time.Time) bool {
 	if e.steady.fewHere(network, c, now) {
 		return true
@@ -357,7 +451,7 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 		if few := lim.Few(); few > 0 {
 			packets = min(packets, few)
 		}
-		if packets < knob(&earlyFew) && !last {
+		if setup, _, _ := lim.Setup(); !enough(packets, setup) && !last {
 			return 0
 		}
 		n := shortShare(w.ch, packets)
@@ -461,7 +555,8 @@ func inUse(ch *chain.Chain) {
 }
 
 // goShort has the session go over short connections where the network stops those of the
-// chosen chain, at.index, after few packets, and none of extras is known to carry more. It
+// chosen chain, at.index, after few packets, and none of extras is known to carry more. One
+// that was not stopped itself goes on as it is, whatever is known of others of its kind. It
 // reports whether the session goes so, and after how many packets one is stopped.
 func (e *Engine) goShort(network string, chains []config.Chain, index int, chosen *chain.Chain, extras []*extra) (few int, on bool) {
 	c := chains[index]
@@ -469,7 +564,7 @@ func (e *Engine) goShort(network string, chains []config.Chain, index int, chose
 	if few, on = lim.Short(); on {
 		return few, takesShorts(chosen)
 	}
-	if few = lim.Few(); few == 0 || !takesShorts(chosen) || carriesOn(chains, extras, few) != nil || !lim.GoShort() {
+	if few = lim.FewOwn(); few == 0 || !takesShorts(chosen) || e.carriesOn(network, chains, extras, few, time.Now()) != nil || !lim.GoShort() {
 		return 0, false
 	}
 	return few, true
@@ -555,9 +650,9 @@ func (e *Engine) shortFromNow(ctx context.Context, s *session, network string, c
 	return true
 }
 
-// carriedOn notes that a way of c's kind, x, carries on on network, and is about to have the
-// session: where connections of the kind were known to be stopped, to another address, that is
-// forgotten, or it would go over short ones.
+// carriedOn notes that a way of c's, x, carries on on network, and is about to have the
+// session: where its connections were known to be stopped, or others' of its kind, that is
+// forgotten of it, or it would go over short ones.
 func (e *Engine) carriedOn(network string, c config.Chain, x *extra) {
 	lim := e.stoppedAfter(network, c)
 	few := lim.Few()
@@ -566,18 +661,40 @@ func (e *Engine) carriedOn(network string, c config.Chain, x *extra) {
 	}
 }
 
-// carriesOn is the one of extras, not over DNS, whose connection has carried more than
-// wholeTimes few packets, or brought as much as takes so many; nil, none.
-func carriesOn(chains []config.Chain, extras []*extra, few int) *extra {
+// lastsFor is how long a way of a kind that was stopped within seconds on the network, less
+// than an hour ago (chokedWithin), has to have stood to take the session from short
+// connections. One over HTTP/3 may carry far more packets than one of those before it is
+// stopped, a second or two later: that it did says nothing there.
+const lastsFor = 20 * time.Second
+
+// carriesOn is the one of extras that carries on (hasCarried), and stood for long enough where
+// others of its kind did not on network; nil, none.
+func (e *Engine) carriesOn(network string, chains []config.Chain, extras []*extra, few int, now time.Time) *extra {
 	for _, x := range extras {
-		if x.index >= len(chains) || chains[x.index].OverDNS() || !standing(x.ch) {
+		if !hasCarried(chains, x, few) {
 			continue
 		}
-		if own, ok := ownOf(x.ch); ok && own.Short == nil && (x.whole && x.filled >= wholeSize(few) || packetsOf(own) > wholeTimes*few) {
+		since := x.made
+		if at := e.steady.chokedAt(network, chains[x.index], now); at.IsZero() {
+			return x
+		} else if at.After(since) {
+			since = at
+		}
+		if now.Sub(since) >= lastsFor {
 			return x
 		}
 	}
 	return nil
+}
+
+// hasCarried reports whether the connection of x, one not over DNS, has carried more than
+// wholeTimes few packets, or brought as much as takes so many.
+func hasCarried(chains []config.Chain, x *extra, few int) bool {
+	if x.index >= len(chains) || chains[x.index].OverDNS() || !standing(x.ch) {
+		return false
+	}
+	own, ok := ownOf(x.ch)
+	return ok && own.Short == nil && (x.whole && x.filled >= wholeSize(few) || packetsOf(own) > wholeTimes*few)
 }
 
 // packetsOf is how many packets went and came on own, by its bytes where that is not known.
@@ -603,22 +720,31 @@ func (st *steady) mended(network string, c config.Chain) {
 
 // tryWholes tries one whole connection beside the session that goes over short ones, on
 // network: of the chain in use, index of chains; and where that is stopped after few packets
-// still, one of each other kind that was found to be, one after another. It returns the
-// first that carries on, which may take the session from now on; -1, none does.
+// still, one of each other kind that was found to be, one after another, the way of each whose
+// turn was the longest ago. It returns the first that carries on, which may take the session
+// from now on; -1, none does.
 func (e *Engine) tryWholes(s *session, network string, chains []config.Chain, index int) int {
 	if !s.wholeTried.CompareAndSwap(false, true) {
 		return -1 // they are under way
 	}
 	defer s.wholeTried.Store(false)
-	var tried []*limits.Limits
-	for _, i := range append([]int{index}, e.orderFresh(chains, "", network, time.Now())...) {
+	kind, _ := limitKind(chains[index])
+	tried := map[string]bool{kind: true}
+	others := e.orderFresh(chains, "", network, time.Now())
+	slices.SortStableFunc(others, func(a, b int) int {
+		return s.wholes[chains[a].Digest()].Compare(s.wholes[chains[b].Digest()])
+	})
+	for n, i := range append([]int{index}, others...) {
 		c := chains[i]
-		lim := e.stoppedAfter(network, c)
-		few := lim.Few()
-		if few == 0 || c.Off || c.Peer() != chains[index].Peer() || slices.Contains(tried, lim) {
+		few, kind := e.stoppedAfter(network, c).Few(), ""
+		if kind, _ = limitKind(c); few == 0 || c.Off || c.Peer() != chains[index].Peer() || n > 0 && tried[kind] {
 			continue
 		}
-		tried = append(tried, lim)
+		tried[kind] = true
+		if s.wholes == nil {
+			s.wholes = map[string]time.Time{}
+		}
+		s.wholes[c.Digest()] = time.Now()
 		switch {
 		case e.tryWhole(s, network, chains, c, few):
 			return i
@@ -664,6 +790,9 @@ func (e *Engine) measureWhole(ctx context.Context, s *session, c config.Chain, s
 // stopped as it was filled while that one answered.
 func (e *Engine) limitProved(network string, c config.Chain, a attempt) {
 	if p := a.proof; errors.Is(a.err, errChoked) && p.asked {
+		if p.lived < transport.YoungFor {
+			e.steady.noteChoked(network, c, time.Now())
+		}
 		e.limitStopped(network, c, transport.WayNews{Made: p.heard.Add(-p.lived), Lived: p.lived, Received: p.came, Count: p.count})
 	}
 }

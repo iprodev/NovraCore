@@ -13,13 +13,15 @@ name: ech
 # Then a server on this runner is reached through a quick tunnel, over its
 # way through a CDN: as it is, encrypted, with an urgent byte in the name, behind
 # another name, and in two pieces.
+# And whether Cloudflare goes on with an earlier TLS session, by its ticket, and in how
+# many packets.
 # And where WARP is looked for is held against WARP itself: its endpoints are asked
 # for their key, with no device.
 on:
   workflow_dispatch:
     inputs:
       only:
-        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port; all without it"
+        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port, or tickets, TLS sessions gone on with; all without it"
         default: ""
 
 permissions:
@@ -61,7 +63,7 @@ jobs:
             echo "::add-mask::$name"
           done
       - name: names encrypted
-        if: ${{ inputs.only != 'h3' }}
+        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
         run: go test -count=1 -v -run 'TestHidden|TestLiveECH' ./server
@@ -70,14 +72,20 @@ jobs:
           curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
+      - name: TLS sessions gone on with, and a way of short connections
+        if: ${{ !cancelled() && inputs.only != 'h3' }}
+        env:
+          NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
+          NOVRA_CLOUDFLARED: /tmp/cloudflared
+        run: go test -count=1 -v -run 'TestLiveTickets|TestLiveShortConnections' ./server
       - name: a real server's ways
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.only != 'tickets' }}
         env:
           NOVRA_LINK: ${{ secrets.ECH_LINK }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
         run: go test -count=1 -v -timeout 20m -run "${{ inputs.only == 'h3' && 'TestLiveH3' || 'TestLiveLink|TestLiveH3' }}" ./server
       - name: a way through a quick tunnel
-        if: ${{ inputs.only != 'h3' }}
+        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' }}
         env:
           NOVRA_CLOUDFLARED: /tmp/cloudflared
         run: go test -count=1 -v -run TestLiveWaysThroughCloudflare ./server

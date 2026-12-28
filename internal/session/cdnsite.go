@@ -61,13 +61,14 @@ func (s Site) Dial(ctx context.Context) (net.Conn, error) {
 		}
 	}
 	places := cdnPlaces{host: s.Host, list: s.At, together: s.Together, own: s.Ways}
-	conn, err := reachCDN(ctx, places, h.logger, func(ctx context.Context, at transport.Address) (net.Conn, error) {
+	conn, at, err := reachCDN(ctx, places, h.logger, func(ctx context.Context, at transport.Address) (net.Conn, error) {
 		conn, _, err := h.handshake(ctx, at, []string{"http/1.1"})
 		return conn, err
 	}, func(c net.Conn) { c.Close() })
 	if err != nil {
 		return nil, err
 	}
+	at.answered()
 	if _, until := shownOn(conn); !until.IsZero() {
 		conn.SetDeadline(until)
 	}

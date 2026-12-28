@@ -294,8 +294,13 @@ type Try struct {
 	// none was stopped. Clients from 0.83 on.
 	STUN string `json:"stun,omitempty"`
 	// Limit is what the client learned there of how much the network lets a connection
-	// of the way's kind carry, where it stopped one lately. Clients from 0.90 on.
+	// of the way carry, where it stopped one lately; of the way itself, and not of its kind,
+	// from clients of core 0.99 on. Clients from 0.90 on.
 	Limit *Limit `json:"limit,omitempty"`
+	// TroubleMS is of a way over DNS that was made beside the others when they were in
+	// trouble, the one in use silent, lost or not holding: how long after that began it was
+	// up; or, one that did not connect, given up. Clients from 0.99 on.
+	TroubleMS int `json:"trouble_ms,omitempty"`
 	// Short is how it fared as a way of many short connections, where the network stops
 	// each of the kind's after a few packets: one row is of all of them. Clients from 0.91
 	// on.
@@ -330,12 +335,17 @@ type Limit struct {
 	MS      int `json:"ms,omitempty"`
 	Renewed int `json:"renewed,omitempty"`
 	Stopped int `json:"stopped,omitempty"`
+	// NoShort is for how many minutes the way is not to go over short connections, those
+	// having been stopped as well: they are of no use to it there. Clients from 0.99 on.
+	NoShort int `json:"no_short,omitempty"`
 }
 
 // Short is how a way fared that went over short connections: how many there were, on how
 // many something did not come in time, and how many of those the network had stopped; and
 // of the last, how many bytes it was to carry, Share, after how many packets the network
-// stops one, Packets, and how many making one took, Setup.
+// stops one, Packets, and how many making one took, Setup. Tickets is how many went on with
+// an earlier one's TLS session, for which the server sends no certificate; and Begun, how
+// many connections over TCP were begun for them all, 0 from a client that does not say.
 type Short struct {
 	Conns   int `json:"conns"`
 	Late    int `json:"late,omitempty"`
@@ -343,6 +353,8 @@ type Short struct {
 	Share   int `json:"share,omitempty"`
 	Packets int `json:"packets,omitempty"`
 	Setup   int `json:"setup,omitempty"`
+	Tickets int `json:"tickets,omitempty"`
+	Begun   int `json:"begun,omitempty"`
 }
 
 // NameTry is a name that was shown on a connection, and how it fared there.
@@ -454,9 +466,9 @@ func readReport(r io.Reader) (Report, error) {
 		if t.Fate != FateHealthy && t.Fate != FateChoked || !t.OK {
 			t.Fate = ""
 		}
-		t.LivedMS, t.Packets, t.KB = max(t.LivedMS, 0), both(t.Packets), both(t.KB)
+		t.LivedMS, t.Packets, t.KB, t.TroubleMS = max(t.LivedMS, 0), both(t.Packets), both(t.KB), max(t.TroubleMS, 0)
 		if l := t.Limit; l != nil {
-			*l = Limit{max(l.Packets, 0), max(l.KB, 0), max(l.MS, 0), max(l.Renewed, 0), max(l.Stopped, 0)}
+			*l = Limit{max(l.Packets, 0), max(l.KB, 0), max(l.MS, 0), max(l.Renewed, 0), max(l.Stopped, 0), max(l.NoShort, 0)}
 		}
 		own := t.ofOwn()
 		if !own || !textsDigest.MatchString(t.Texts) {
