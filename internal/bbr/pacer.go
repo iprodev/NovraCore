@@ -11,7 +11,8 @@ const (
 	atOnce        = 5 * time.Millisecond
 	atOncePackets = 4
 	// apart is how long there is between two times that packets leave: at a pace
-	// of many in that time, several leave together.
+	// of many in that time several leave together, whatever is acknowledged
+	// meanwhile, for each time costs the processor more than the packets do.
 	apart = time.Millisecond
 )
 
@@ -34,6 +35,12 @@ func (p *pacer) budget(now time.Duration, rate, packet float64) float64 {
 	return min(p.left+rate*max(0, now-p.at).Seconds(), most)
 }
 
+// may reports whether a full packet may leave now: with those that leave now, or
+// apart after the last.
+func (p *pacer) may(now time.Duration, rate, packet float64) bool {
+	return (now == p.at || now-p.at >= apart) && p.budget(now, rate, packet) >= packet
+}
+
 func (p *pacer) sent(now time.Duration, rate, packet, size float64) {
 	p.left = max(0, p.budget(now, rate, packet)-size)
 	p.at = now
@@ -41,7 +48,7 @@ func (p *pacer) sent(now time.Duration, rate, packet, size float64) {
 
 // next is when a full packet may leave; 0, at once.
 func (p *pacer) next(rate, packet float64) time.Duration {
-	if p.at == 0 || p.left >= packet {
+	if p.at == 0 {
 		return 0
 	}
 	return p.at + max(apart, time.Duration((packet-p.left)/rate*float64(time.Second))+1)

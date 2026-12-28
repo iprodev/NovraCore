@@ -286,9 +286,11 @@ func (s *QUIC) resolve(ctx context.Context) (netip.Addr, error) {
 }
 
 // H3Config is how both ends set QUIC up for HTTP/3: windows wide enough for a
-// fast path far away, kept alive.
+// fast path far away, kept alive, and what each sends, as package bbr has it.
+// (Behind a CDN that is what is uploaded, up to the CDN.)
 func H3Config() *quic.Config {
 	return &quic.Config{
+		NewCongestionController:        bbr.New,
 		KeepAlivePeriod:                quicKeepAlive,
 		MaxIdleTimeout:                 quicIdle,
 		HandshakeIdleTimeout:           10 * time.Second,
@@ -300,10 +302,9 @@ func H3Config() *quic.Config {
 }
 
 // QUICConfig is how both ends set QUIC up for the session over it: as for
-// HTTP/3, and each sends as package bbr has it.
+// HTTP/3.
 func QUICConfig(obfs bool) *quic.Config {
 	cfg := H3Config()
-	cfg.NewCongestionController = bbr.New
 	if obfs {
 		cfg.InitialPacketSize = 1252 // and the scrambling's nonce
 	}

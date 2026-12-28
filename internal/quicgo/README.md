@@ -7,8 +7,8 @@ few changes of Novra's. All of the core uses this one copy. It is under the MIT
 licence, which stands in `LICENSE` here; what was changed is Novra's.
 
 It is here because quic-go does not let the way it sends be changed from
-outside: the way over QUIC goes by a congestion control of Novra's
-(`internal/bbr`), and WARP by quic-go's own.
+outside: the way over QUIC and XHTTP over HTTP/3 go by a congestion control of
+Novra's (`internal/bbr`), and WARP by quic-go's own.
 
 Its tests, tools and examples are left out, and its import path is the core's.
 Nothing else is different from the version named above but what is in
@@ -20,7 +20,7 @@ Nothing else is different from the version named above but what is in
   nothing to send) and what it says (how much may be under way, and when the next
   packet may leave); and how the rest of quic-go has it as one of its own.
 - `interface.go`, `config.go`: `Config.NewCongestionController`, which makes one for
-  each path; without it nothing is different. HTTP/3 and WARP do not set it.
+  each path; without it nothing is different. WARP does not set it.
 - `connection.go`: a connection that has it uses it from its first packet on; tells
   it when a packet might have left and there was nothing to put into one; and keeps
   it, with what is under way, where the far end's port alone has changed. Where its

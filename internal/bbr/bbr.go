@@ -208,7 +208,7 @@ func (c *Control) SetPacketSize(size int) { c.packet = float64(size) }
 
 // MaySend reports whether a packet may leave now, as far as the pace goes.
 func (c *Control) MaySend(now time.Duration) bool {
-	return c.pacer.budget(now, c.rate(), c.packet) >= c.packet
+	return c.pacer.may(now, c.rate(), c.packet)
 }
 
 // NextSend is when the next may.
