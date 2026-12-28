@@ -431,6 +431,23 @@ func QUICStream(conn *quic.Conn, s *quic.Stream) net.Conn { return quicStream{s,
 func (s quicStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
 func (s quicStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 
+// sent implements sends.
+func (s quicStream) sent() []any {
+	return quicSent(s.conn, bbr.Name)
+}
+
+// quicSent is what the log says at the end of a way of what this end sent on its
+// connection: by what it was decided how much to send at a time, how many packets that
+// were, how many in a hundred of them the line lost, and how soon the far end answered.
+func quicSent(conn *quic.Conn, control string) []any {
+	st := conn.ConnectionStats()
+	lost := 0.0
+	if st.PacketsSent > 0 {
+		lost = 100 * float64(st.PacketsLost) / float64(st.PacketsSent)
+	}
+	return []any{"control", control, "packets sent", st.PacketsSent, "lost", strconv.FormatFloat(lost, 'f', 1, 64) + "%", "round trip", st.SmoothedRTT.Round(time.Millisecond)}
+}
+
 // Close ends both directions.
 func (s quicStream) Close() error {
 	s.Stream.CancelRead(0)

@@ -249,6 +249,20 @@ type WayLoss struct {
 	// Idle and Short are transport.WayNews'.
 	Idle  time.Duration
 	Short *transport.ShortWay
+	// sent is what the log says of what this end sent on it (sends).
+	sent []any
+}
+
+// sends is a connection that can say, for the log at its way's end, what this end sent on
+// it: over QUIC, whose packets are ours to send, and whose losses the system does not know.
+type sends interface{ sent() []any }
+
+// sentOn is what rw says so of itself, as the way's option; nil where it says nothing.
+func sentOn(rw any) func() []any {
+	if s, ok := rw.(sends); ok {
+		return s.sent
+	}
+	return nil
 }
 
 // attrs are what a log says of the loss: why the way was lost, how long it
@@ -256,7 +270,7 @@ type WayLoss struct {
 // network that stops ways soon after they are made, or once they carry,
 // from one that went away.
 func (l *WayLoss) attrs() []any {
-	return append([]any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}, shortAttrs(l.Short)...)
+	return append(append([]any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}, shortAttrs(l.Short)...), l.sent...)
 }
 
 func (l *WayLoss) Error() string { return l.Err.Error() }
@@ -445,6 +459,7 @@ type way struct {
 	// name and from say which way it is in the log (wayOptions).
 	name  string
 	from  string
+	sent  func() []any
 	began time.Time
 	// carried counts the bytes of the frames read and written on it;
 	// got, of those read: what came from the far end.
@@ -887,6 +902,9 @@ func (d *durable) closeWith(err error, bye bool) {
 			if bye {
 				w.bye()
 			}
+			if w.sent != nil {
+				d.log.Debug("a way ended with its session", w.said(append([]any{"lived", roundTime(time.Since(w.began)), "carried", w.carried.Load()}, w.sent()...)...)...)
+			}
 			w.end()
 			select {
 			case <-w.closed:
@@ -949,6 +967,9 @@ type wayOptions struct {
 	// client's address; "" where not known.
 	name string
 	from string
+	// sent, if not nil, is what the log says at the way's end of what this end sent on
+	// it (sends).
+	sent func() []any
 }
 
 // attach is attachWay with the options of a way that cannot be let go.
@@ -976,7 +997,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -1471,6 +1492,10 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 	left := len(d.ways)
 	d.mu.Unlock()
 	count, _ := w.meter.Count() // before it is closed
+	var sent []any
+	if w.sent != nil {
+		sent = w.sent()
+	}
 	w.end()
 	if closed {
 		return
@@ -1481,7 +1506,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		if errors.Is(err, errSilent) {
 			lived = max(lived-quiet, 0)
 		}
-		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle, Short: w.shorts()}
+		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle, Short: w.shorts(), sent: sent}
 		if w.onLost != nil {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
@@ -1489,7 +1514,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 			d.log.Debug("a way was lost", w.said(loss.attrs()...)...)
 		}
 	} else if errors.Is(err, errLeft) {
-		d.log.Debug("a way was let go", w.said("ways left", left)...)
+		d.log.Debug("a way was let go", w.said(append([]any{"ways left", left}, sent...)...)...)
 	}
 }
 

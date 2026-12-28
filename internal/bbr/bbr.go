@@ -25,6 +25,9 @@ import (
 	quic "github.com/iprodev/novracore/internal/quicgo"
 )
 
+// Name is what a log calls it.
+const Name = "bbr"
+
 const (
 	// The beginning sends this much faster than was delivered, so that what is
 	// delivered can double each round (2/ln 2), and drains what that queued.
