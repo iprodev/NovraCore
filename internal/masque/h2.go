@@ -16,12 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go/quicvarint"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 )
 
 // The tunnel over HTTP/2, for networks that do not let QUIC through: TLS

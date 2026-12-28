@@ -1,0 +1,770 @@
+--- unchanged/config.go
++++ changed/config.go
+@@ -119,6 +119,7 @@
+ 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
+ 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
+ 		CongestionControl:                config.CongestionControl,
++		NewCongestionController:          config.NewCongestionController,
+ 		Allow0RTT:                        config.Allow0RTT,
+ 		Tracer:                           config.Tracer,
+ 	}
+--- unchanged/config_test.go
++++ changed/config_test.go
+@@ -86,7 +86,7 @@
+ 		}
+ 
+ 		switch fn := typ.Field(i).Name; fn {
+-		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer":
++		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "NewCongestionController", "Tracer":
+ 			// Can't compare functions.
+ 		case "Versions":
+ 			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
+--- unchanged/connection.go
++++ changed/connection.go
+@@ -329,6 +329,9 @@
+ 		s.qlogger,
+ 		s.logger,
+ 	)
++	if s.config.NewCongestionController != nil {
++		ackhandler.UseController(s.sentPacketHandler, s.config.NewCongestionController, s.config.initialPacketSize())
++	}
+ 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+ 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
+ 	params := &wire.TransportParameters{
+@@ -469,6 +472,9 @@
+ 		s.qlogger,
+ 		s.logger,
+ 	)
++	if s.config.NewCongestionController != nil {
++		ackhandler.UseController(s.sentPacketHandler, s.config.NewCongestionController, s.config.initialPacketSize())
++	}
+ 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+ 	params := &wire.TransportParameters{
+ 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
+@@ -917,6 +923,12 @@
+ 	return startTime
+ }
+ 
++func onlyPortDiffers(a, b net.Addr) bool {
++	x, ok := a.(*net.UDPAddr)
++	y, ok2 := b.(*net.UDPAddr)
++	return ok && ok2 && x.IP.Equal(y.IP) && x.Zone == y.Zone && x.Port != y.Port
++}
++
+ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
+ 	// The connection is registered with the Transport, since it was probed before switching to it.
+ 	if h, ok := c.connIDGenerator.Handler((*packetHandlerMap)(tr)); ok {
+@@ -1326,6 +1338,16 @@
+ 		return true, err
+ 	}
+ 	c.framer.QueueNewToken(token)
++	if c.config.NewCongestionController != nil && onlyPortDiffers(c.conn.RemoteAddr(), p.remoteAddr) {
++		// A change of the port alone is most often a NAT's, and here one that Novra's client made
++		// itself: what is known of the path holds, and what is under way to the port before
++		// arrives (RFC 9000, section 9.4).
++		c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
++		if c.qlogger != nil {
++			c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
++		}
++		return true, nil
++	}
+ 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
+ 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize, c.conn.capabilities().ECN)
+ 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
+@@ -2693,6 +2715,9 @@
+ 	if !c.handshakeConfirmed {
+ 		packet, err := c.packer.PackCoalescedPacket(false, c.maxPacketSize(), now, c.version)
+ 		if err != nil || packet == nil {
++			if err == nil {
++				c.nothingToSend(now)
++			}
+ 			return err
+ 		}
+ 		if !c.sentFirstPacket && c.perspective == protocol.PerspectiveClient && c.qlogger != nil {
+@@ -2732,6 +2757,7 @@
+ 		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
+ 			if err == errNothingToPack {
+ 				buf.Release()
++				c.nothingToSend(now)
+ 				return nil
+ 			}
+ 			return err
+@@ -2772,6 +2798,7 @@
+ 			if err != errNothingToPack {
+ 				return err
+ 			}
++			c.nothingToSend(now)
+ 			if buf.Len() == 0 {
+ 				buf.Release()
+ 				return nil
+@@ -2823,6 +2850,14 @@
+ 	}
+ }
+ 
++// nothingToSend tells a congestion control from outside that a packet might have left and there
++// was nothing to put into one.
++func (c *Conn) nothingToSend(now monotime.Time) {
++	if h, ok := c.sentPacketHandler.(interface{ NothingToSend(monotime.Time) }); ok {
++		h.NothingToSend(now)
++	}
++}
++
+ func (c *Conn) resetPacingDeadline() {
+ 	deadline := c.sentPacketHandler.TimeUntilSend()
+ 	if deadline.IsZero() {
+--- unchanged/interface.go
++++ changed/interface.go
+@@ -27,6 +27,13 @@
+ 	Version2 = protocol.Version2
+ )
+ 
++// CongestionController is a congestion control from outside of this package, and PacketMark what
++// it keeps with a packet. (Novra's.)
++type (
++	CongestionController = congestion.Controller
++	PacketMark           = congestion.PacketMark
++)
++
+ // CongestionControlAlgorithm is a congestion control algorithm.
+ type CongestionControlAlgorithm = congestion.Algorithm
+ 
+@@ -209,6 +216,9 @@
+ 	// CongestionControl is the congestion control algorithm used for sending.
+ 	// The default is NewReno.
+ 	CongestionControl CongestionControlAlgorithm
++	// NewCongestionController, if set, makes the congestion control of each path in place of
++	// CongestionControl. (Novra's.)
++	NewCongestionController func() CongestionController
+ 
+ 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
+ }
+--- unchanged/internal/ackhandler/controller_test.go
++++ changed/internal/ackhandler/controller_test.go
+@@ -0,0 +1,169 @@
++package ackhandler
++
++import (
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/quic-go/quic-go/internal/congestion"
++	"github.com/quic-go/quic-go/internal/monotime"
++	"github.com/quic-go/quic-go/internal/protocol"
++	"github.com/quic-go/quic-go/internal/utils"
++	"github.com/quic-go/quic-go/internal/wire"
++)
++
++// (This file is Novra's.)
++
++// toldController notes what it is told.
++type toldController struct {
++	size           int
++	sent           []int // what was under way before each packet
++	acked, lost    []int // the packets, by the number they were given as they were sent
++	under          int   // what it was last said to be under way
++	rtt            time.Duration
++	ends, nothings int
++}
++
++func (c *toldController) Sent(now time.Duration, _, inFlight int) congestion.PacketMark {
++	c.sent = append(c.sent, inFlight)
++	return congestion.PacketMark{SentAt: now, Delivered: int64(len(c.sent) - 1)}
++}
++func (c *toldController) NothingToSend(time.Duration) { c.nothings++ }
++func (c *toldController) Acked(m congestion.PacketMark, _ int) {
++	c.acked = append(c.acked, int(m.Delivered))
++}
++func (c *toldController) Lost(m congestion.PacketMark, _ int) {
++	c.lost = append(c.lost, int(m.Delivered))
++}
++func (c *toldController) Told(_, rtt time.Duration, inFlight int) {
++	c.ends++
++	c.rtt, c.under = rtt, inFlight
++}
++func (c *toldController) Window() int                { return 10 * 1200 }
++func (c *toldController) MaySend(time.Duration) bool { return true }
++func (c *toldController) NextSend() time.Duration    { return 0 }
++func (c *toldController) SetPacketSize(size int)     { c.size = size }
++
++type controlledHandler struct {
++	SentPacketHandler
++	t    *testing.T
++	now  monotime.Time
++	made []*toldController
++}
++
++func newControlledHandler(t *testing.T) *controlledHandler {
++	h := &controlledHandler{t: t, now: monotime.Now()}
++	h.SentPacketHandler = NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, congestion.AlgorithmNewReno, func(protocol.PacketNumber) {}, protocol.PerspectiveClient, nil, utils.DefaultLogger)
++	UseController(h.SentPacketHandler, func() congestion.Controller {
++		h.made = append(h.made, &toldController{})
++		return h.made[len(h.made)-1]
++	}, 1200)
++	return h
++}
++
++func (h *controlledHandler) told() *toldController { return h.made[len(h.made)-1] }
++
++func (h *controlledHandler) send(n int, enc protocol.EncryptionLevel) (pns []protocol.PacketNumber) {
++	h.t.Helper()
++	for range n {
++		pn := h.PopPacketNumber(enc.PacketNumberSpace())
++		h.SentPacket(h.now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, enc, protocol.ECNNon, 1200, false, false)
++		pns = append(pns, pn)
++	}
++	return pns
++}
++
++func (h *controlledHandler) ack(enc protocol.EncryptionLevel, pns ...protocol.PacketNumber) {
++	h.t.Helper()
++	var ranges []wire.AckRange
++	for _, pn := range slices.Backward(pns) {
++		if n := len(ranges); n > 0 && ranges[n-1].Smallest == pn+1 {
++			ranges[n-1].Smallest = pn
++			continue
++		}
++		ranges = append(ranges, wire.AckRange{Smallest: pn, Largest: pn})
++	}
++	if _, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ranges}, enc, h.now); err != nil {
++		h.t.Fatal(err)
++	}
++}
++
++// A Controller is told of each packet that leaves, is acknowledged or is taken for lost, and
++// how many bytes are under way, by quic-go's own count.
++func TestWhatAControllerIsTold(t *testing.T) {
++	h := newControlledHandler(t)
++	c := h.told()
++	if c.size != 1200 {
++		t.Errorf("a packet is said to be of %d bytes", c.size)
++	}
++	pns := h.send(6, protocol.Encryption1RTT)
++	if !slices.Equal(c.sent, []int{0, 1200, 2400, 3600, 4800, 6000}) {
++		t.Errorf("under way before each packet: %v", c.sent)
++	}
++	h.now = h.now.Add(50 * time.Millisecond)
++	h.ack(protocol.Encryption1RTT, pns[:2]...)
++	if !slices.Equal(c.acked, []int{0, 1}) || len(c.lost) != 0 || c.under != 4*1200 || c.rtt != 50*time.Millisecond || c.ends != 1 {
++		t.Errorf("after two were acknowledged: %+v", c)
++	}
++	// The third is taken for lost, three after it having come.
++	h.ack(protocol.Encryption1RTT, pns[5])
++	if !slices.Equal(c.acked, []int{0, 1, 5}) || !slices.Equal(c.lost, []int{2}) || c.under != 2*1200 || c.ends != 2 {
++		t.Errorf("after one came before the others: %+v", c)
++	}
++	// The other two are, once enough time went by.
++	h.now = h.GetLossDetectionTimeout()
++	if err := h.OnLossDetectionTimeout(h.now); err != nil {
++		t.Fatal(err)
++	}
++	if !slices.Equal(c.lost, []int{2, 3, 4}) || c.under != 0 || c.rtt != 0 || c.ends != 3 {
++		t.Errorf("after the timer: %+v", c)
++	}
++	h.SentPacketHandler.(*sentPacketHandler).NothingToSend(h.now)
++	if c.nothings != 1 {
++		t.Error("it is not told that there is nothing to send")
++	}
++	if len(h.made) != 1 {
++		t.Errorf("%d were made for one path", len(h.made))
++	}
++	if h.ECNMode(true) != protocol.ECNUnsupported {
++		t.Error("packets are marked for ECN, of which it is not told")
++	}
++}
++
++// Keys that are dropped take their packets with them, and it is not told of those; but what is
++// under way is right the next time.
++func TestAControllerAndDroppedKeys(t *testing.T) {
++	h := newControlledHandler(t)
++	c := h.told()
++	h.send(3, protocol.EncryptionInitial)
++	h.send(2, protocol.EncryptionHandshake)
++	h.DropPackets(protocol.EncryptionInitial, h.now)
++	pns := h.send(1, protocol.EncryptionHandshake)
++	if got := c.sent[len(c.sent)-1]; got != 2*1200 {
++		t.Errorf("%d bytes were under way before the packet after the keys were dropped", got)
++	}
++	h.now = h.now.Add(20 * time.Millisecond)
++	h.ack(protocol.EncryptionHandshake, pns...)
++	if len(c.acked) != 1 || len(c.lost) != 0 || c.under != 2*1200 {
++		t.Errorf("after one was acknowledged: %+v", c)
++	}
++}
++
++// Another path is of another Controller, which knows nothing of the one before.
++func TestAControllerForEachPath(t *testing.T) {
++	h := newControlledHandler(t)
++	h.DropPackets(protocol.EncryptionInitial, h.now)
++	h.DropPackets(protocol.EncryptionHandshake, h.now)
++	h.send(4, protocol.Encryption1RTT)
++	h.MigratedPath(h.now, 1300, true)
++	if len(h.made) != 2 || h.told().size != 1300 {
++		t.Fatalf("%d were made for two paths, the last for packets of %d bytes", len(h.made), h.told().size)
++	}
++	h.send(1, protocol.Encryption1RTT)
++	if first, c := h.made[0], h.told(); len(first.sent) != 4 || !slices.Equal(c.sent, []int{0}) {
++		t.Errorf("the first was told of %v, the second of %v", first.sent, c.sent)
++	}
++	if h.ECNMode(true) != protocol.ECNUnsupported {
++		t.Error("packets are marked for ECN on the other path")
++	}
++}
+--- unchanged/internal/ackhandler/packet.go
++++ changed/internal/ackhandler/packet.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"sync"
+ 
++	"github.com/quic-go/quic-go/internal/congestion"
+ 	"github.com/quic-go/quic-go/internal/monotime"
+ 	"github.com/quic-go/quic-go/internal/protocol"
+ )
+@@ -25,6 +26,8 @@
+ 
+ 	IncludedInBytesInFlight bool
+ 	IsPathProbePacket       bool
++
++	mark congestion.PacketMark // what a congestion.Controller keeps with it
+ }
+ 
+ func (p *packet) Outstanding() bool {
+@@ -48,6 +51,7 @@
+ 	p.IsPathMTUProbePacket = false
+ 	p.IncludedInBytesInFlight = false
+ 	p.IsPathProbePacket = false
++	p.mark = congestion.PacketMark{}
+ 	return p
+ }
+ 
+--- unchanged/internal/ackhandler/sent_packet_handler.go
++++ changed/internal/ackhandler/sent_packet_handler.go
+@@ -113,8 +113,12 @@
+ 	bytesInFlight protocol.ByteCount
+ 
+ 	congestion congestion.SendAlgorithm
+-	rttStats   *utils.RTTStats
+-	connStats  *utils.ConnectionStats
++	// newController makes a congestion control from outside, controller, for
++	// each path; nil where quic-go's own is used.
++	newController func() congestion.Controller
++	controller    congestion.Controller
++	rttStats      *utils.RTTStats
++	connStats     *utils.ConnectionStats
+ 
+ 	// The number of times a PTO has been sent without receiving an ack.
+ 	ptoCount uint32
+@@ -196,6 +200,31 @@
+ 	return h
+ }
+ 
++// UseController has the congestion control that newController makes take the place
++// of quic-go's own, on this path and anew on each that the connection goes on to.
++// To be called before anything is sent. ECN is not used then: a Controller isn't
++// told of it.
++func UseController(sph SentPacketHandler, newController func() congestion.Controller, maxDatagramSize protocol.ByteCount) {
++	h := sph.(*sentPacketHandler)
++	h.newController = newController
++	h.enableECN, h.ecnTracker, h.prague = false, nil, false
++	h.useController(maxDatagramSize)
++}
++
++func (h *sentPacketHandler) useController(maxDatagramSize protocol.ByteCount) {
++	h.controller = h.newController()
++	h.congestion = congestion.NewControlled(h.controller, maxDatagramSize)
++	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
++}
++
++// NothingToSend is called when a packet may be sent and there is nothing to put
++// into one.
++func (h *sentPacketHandler) NothingToSend(now monotime.Time) {
++	if h.controller != nil {
++		h.controller.NothingToSend(time.Duration(now))
++	}
++}
++
+ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
+ 	if h.qlogger == nil {
+ 		return
+@@ -213,6 +242,9 @@
+ 		if h.prague && h.enableECN {
+ 			ev.CongestionController = "prague"
+ 		}
++		if h.controller != nil {
++			ev.CongestionController = "own"
++		}
+ 	}
+ 	h.qlogger.RecordEvent(ev)
+ }
+@@ -349,6 +381,9 @@
+ 	}
+ 	if isAckEliciting {
+ 		pnSpace.lastAckElicitingPacketTime = t
++		if h.controller != nil {
++			p.mark = h.controller.Sent(time.Duration(t), int(size), int(h.bytesInFlight))
++		}
+ 		h.bytesInFlight += size
+ 		p.IncludedInBytesInFlight = true
+ 		if h.numProbesToSend > 0 {
+@@ -467,6 +502,7 @@
+ 	if err != nil {
+ 		return false, err
+ 	}
++	var rtt time.Duration // measured by this frame, for the Controller
+ 	// update the RTT, if:
+ 	// * the largest acked is newly acknowledged, AND
+ 	// * at least one new ack-eliciting packet was acknowledged
+@@ -478,7 +514,8 @@
+ 				ackDelay = min(ack.DelayTime, h.rttStats.MaxAckDelay())
+ 			}
+ 			if h.largestAckedTime.IsZero() || !p.SendTime.Before(h.largestAckedTime) {
+-				h.rttStats.UpdateRTT(rcvTime.Sub(p.SendTime), ackDelay)
++				rtt = rcvTime.Sub(p.SendTime)
++				h.rttStats.UpdateRTT(rtt, ackDelay)
+ 				if h.logger.Debug() {
+ 					h.logger.Debugf("\tupdated RTT: %s (σ: %s)", h.rttStats.SmoothedRTT(), h.rttStats.MeanDeviation())
+ 				}
+@@ -526,6 +563,7 @@
+ 			h.qlogMetricsUpdated()
+ 		}
+ 		if timeThresholdIncreased {
++			h.told(rcvTime, 0)
+ 			h.setLossDetectionTimer(rcvTime)
+ 		}
+ 		return false, nil
+@@ -535,6 +573,9 @@
+ 	for _, p := range ackedPackets {
+ 		if p.IncludedInBytesInFlight {
+ 			h.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
++			if h.controller != nil {
++				h.controller.Acked(p.mark, int(p.Length))
++			}
+ 		}
+ 		if p.EncryptionLevel == protocol.Encryption1RTT {
+ 			acked1RTTPacket = true
+@@ -547,6 +588,7 @@
+ 
+ 	// After this point, we must not use ackedPackets any longer!
+ 	// We've already returned the buffers.
++	h.told(rcvTime, rtt)
+ 	ackedPackets = nil    //nolint:ineffassign // This is just to be on the safe side.
+ 	clear(h.ackedPackets) // make sure the memory is released
+ 	h.ackedPackets = h.ackedPackets[:0]
+@@ -568,6 +610,13 @@
+ 	return acked1RTTPacket, nil
+ }
+ 
++// told ends what an ACK frame or a timer had to tell the Controller.
++func (h *sentPacketHandler) told(now monotime.Time, rtt time.Duration) {
++	if h.controller != nil {
++		h.controller.Told(time.Duration(now), rtt, int(h.bytesInFlight))
++	}
++}
++
+ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime monotime.Time) (_ []protocol.PacketNumber, timeThresholdIncreased bool) {
+ 	var maxPacketReordering protocol.PacketNumber
+ 	var maxTimeReordering time.Duration
+@@ -1010,6 +1059,9 @@
+ 					h.connStats.PacketsLost.Add(1)
+ 					h.connStats.BytesLost.Add(int64(p.Length))
+ 					h.congestion.OnCongestionEvent(pn)
++					if h.controller != nil {
++						h.controller.Lost(p.mark, int(p.Length))
++					}
+ 				}
+ 			}
+ 			// ECN validation fails if all ECN-marked packets are lost, including ACK-only packets.
+@@ -1052,6 +1104,7 @@
+ 		}
+ 		// Early retransmit or time loss detection
+ 		h.detectLostPackets(now, encLevel)
++		h.told(now, 0)
+ 		if h.qlogger != nil {
+ 			h.qlogMetricsUpdated()
+ 		}
+@@ -1312,7 +1365,11 @@
+ 	for pn := range h.hist.PathProbes() {
+ 		h.hist.RemovePathProbe(pn)
+ 	}
+-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
++	if h.newController != nil {
++		h.useController(initialMaxDatagramSize)
++	} else {
++		h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
++	}
+ 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+ 	if h.ecnTracker != nil {
+ 		h.enableECN = enableECN
+--- unchanged/internal/congestion/controller.go
++++ changed/internal/congestion/controller.go
+@@ -0,0 +1,86 @@
++package congestion
++
++import (
++	"time"
++
++	"github.com/quic-go/quic-go/internal/monotime"
++	"github.com/quic-go/quic-go/internal/protocol"
++)
++
++// A Controller is a congestion control from outside of quic-go. (This file is
++// Novra's.)
++//
++// All that happens to a connection's packets is told to it from the connection's
++// own goroutine, one thing after another. Times are those of a clock that only
++// goes on, from a beginning of no meaning; never 0. How many bytes are under way
++// is told each time: a Controller is not to count them itself, as packets stop
++// being under way without being acknowledged or lost, too, and it isn't told so
++// (keys that are dropped, a retry, a packet sent again by a probe).
++type Controller interface {
++	// Sent is told of a packet that leaves now and is to be acknowledged,
++	// inFlight being the bytes under way before it. What it returns is kept
++	// with the packet.
++	Sent(now time.Duration, size, inFlight int) PacketMark
++	// NothingToSend is told whenever a packet might leave and there is none.
++	NothingToSend(now time.Duration)
++	// Acked and Lost are told of each packet that was acknowledged, or is taken
++	// for lost; a lost probe for the path's MTU is not told of.
++	Acked(mark PacketMark, size int)
++	Lost(mark PacketMark, size int)
++	// Told ends what one ACK frame, or one timer, had to tell with Acked and
++	// Lost. rtt is the round trip the frame measured, the far end's delay and
++	// all, 0 if none; inFlight, the bytes under way after it.
++	Told(now, rtt time.Duration, inFlight int)
++	// Window is how many bytes may be under way.
++	Window() int
++	// MaySend reports whether the pace lets a packet leave now, and NextSend
++	// when it lets the next; 0, at once.
++	MaySend(now time.Duration) bool
++	NextSend() time.Duration
++	// SetPacketSize is told how large the path takes packets.
++	SetPacketSize(size int)
++}
++
++// PacketMark is what a Controller keeps with a packet.
++type PacketMark struct {
++	// SentAt is when the packet left, and InFlight what was under way with it.
++	SentAt   time.Duration
++	InFlight int
++	// Delivered is how many bytes had been acknowledged then, DeliveredAt when
++	// the last of them were, and FirstSentAt when the newest packet of those
++	// had been sent.
++	Delivered                int64
++	DeliveredAt, FirstSentAt time.Duration
++}
++
++// controlled is a Controller as the rest of quic-go has a congestion control.
++type controlled struct{ Controller }
++
++var _ SendAlgorithm = controlled{}
++
++// NewControlled returns c as a SendAlgorithm. What SendAlgorithm has no words for
++// is told to c itself.
++func NewControlled(c Controller, maxDatagramSize protocol.ByteCount) SendAlgorithm {
++	c.SetPacketSize(int(maxDatagramSize))
++	return controlled{c}
++}
++
++func (c controlled) TimeUntilSend() monotime.Time { return monotime.Time(c.NextSend()) }
++
++func (c controlled) HasPacingBudget(now monotime.Time) bool { return c.MaySend(time.Duration(now)) }
++
++func (c controlled) CanSend(bytesInFlight protocol.ByteCount) bool {
++	return int(bytesInFlight) < c.Window()
++}
++
++func (c controlled) GetCongestionWindow() protocol.ByteCount { return protocol.ByteCount(c.Window()) }
++
++func (c controlled) SetMaxDatagramSize(s protocol.ByteCount) { c.SetPacketSize(int(s)) }
++
++func (controlled) OnPacketSent(monotime.Time, protocol.PacketNumber, protocol.ByteCount, bool) {}
++func (controlled) MaybeExitSlowStart()                                                         {}
++func (controlled) OnPacketAcked(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount, monotime.Time) {
++}
++func (controlled) OnCongestionEvent(protocol.PacketNumber)                          {}
++func (controlled) OnECNCongestionEvent(protocol.PacketNumber, int64, monotime.Time) {}
++func (controlled) OnSpuriousLoss(protocol.PacketNumber)                             {}
+--- unchanged/moved_test.go
++++ changed/moved_test.go
+@@ -0,0 +1,181 @@
++package quic
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"io"
++	"math/big"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// (This file is Novra's.)
++
++// openController lets everything go, and counts how many there were.
++type openController struct{ sent *atomic.Int64 }
++
++func (c openController) Sent(now time.Duration, _, _ int) PacketMark {
++	c.sent.Add(1)
++	return PacketMark{SentAt: now}
++}
++func (openController) NothingToSend(time.Duration)            {}
++func (openController) Acked(PacketMark, int)                  {}
++func (openController) Lost(PacketMark, int)                   {}
++func (openController) Told(time.Duration, time.Duration, int) {}
++func (openController) Window() int                            { return 64 << 10 }
++func (openController) MaySend(time.Duration) bool             { return true }
++func (openController) NextSend() time.Duration                { return 0 }
++func (openController) SetPacketSize(int)                      {}
++
++// nat passes one client's packets on to a server from a socket of its own, which can be
++// changed for another.
++type nat struct {
++	t      *testing.T
++	in     *net.UDPConn
++	server *net.UDPAddr
++
++	mu     sync.Mutex
++	client net.Addr
++	out    *net.UDPConn
++}
++
++func newNAT(t *testing.T, server net.Addr) *nat {
++	in, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	n := &nat{t: t, in: in, server: server.(*net.UDPAddr)}
++	n.from("127.0.0.1")
++	t.Cleanup(func() { in.Close(); n.out.Close() })
++	go func() {
++		buf := make([]byte, 2000)
++		for {
++			k, addr, err := in.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			n.mu.Lock()
++			n.client = addr
++			n.out.WriteTo(buf[:k], n.server)
++			n.mu.Unlock()
++		}
++	}()
++	return n
++}
++
++// from has what comes now go on from another port, of the address ip. What still comes to the
++// one before is passed on.
++func (n *nat) from(ip string) {
++	out, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip)})
++	if err != nil {
++		n.t.Skipf("no socket at %s: %v", ip, err)
++	}
++	n.mu.Lock()
++	n.out = out
++	n.mu.Unlock()
++	go func() {
++		buf := make([]byte, 2000)
++		for {
++			k, _, err := out.ReadFrom(buf)
++			if err != nil {
++				return
++			}
++			n.mu.Lock()
++			client := n.client
++			n.mu.Unlock()
++			n.in.WriteTo(buf[:k], client)
++		}
++	}()
++}
++
++func certificateFor(t *testing.T) tls.Certificate {
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "t.test"}, NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"t.test"}}
++	der, err := x509.CreateCertificate(rand.Reader, c, c, key.Public(), key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++}
++
++// A client behind another port of the same address is on the same path: its server's control
++// goes on, and so does what is under way. Behind another address it is on another path, and
++// one that knows nothing yet is made for it.
++func TestAPortAndAnAddressThatChange(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
++	defer cancel()
++	var made, sent atomic.Int64
++	conf := &Config{NewCongestionController: func() CongestionController {
++		made.Add(1)
++		return openController{&sent}
++	}}
++	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificateFor(t)}, NextProtos: []string{"t"}}, conf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		conn, err := ln.Accept(ctx)
++		if err != nil {
++			return
++		}
++		str, err := conn.AcceptStream(ctx)
++		if err != nil {
++			return
++		}
++		buf := make([]byte, 32<<10)
++		for {
++			if _, err := str.Write(buf); err != nil {
++				return
++			}
++		}
++	}()
++	n := newNAT(t, ln.Addr())
++	conn, err := DialAddr(ctx, n.in.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, ServerName: "t.test", NextProtos: []string{"t"}}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.CloseWithError(0, "")
++	str, err := conn.OpenStreamSync(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := str.Write([]byte("go")); err != nil {
++		t.Fatal(err)
++	}
++	take := func(what string) {
++		t.Helper()
++		str.SetReadDeadline(time.Now().Add(10 * time.Second))
++		if _, err := io.CopyN(io.Discard, str, 4<<20); err != nil {
++			t.Fatalf("%s: %v", what, err)
++		}
++	}
++	take("before anything changed")
++	for range 3 {
++		n.from("127.0.0.1")
++		take("from another port")
++	}
++	if got := made.Load(); got != 1 {
++		t.Errorf("%d were made, the port alone having changed", got)
++	}
++	before := sent.Load()
++	n.from("127.0.0.2")
++	take("from another address")
++	if got := made.Load(); got != 2 {
++		t.Errorf("%d were made, the address having changed", got)
++	}
++	if sent.Load() == before {
++		t.Error("the one made for the other path is told of nothing")
++	}
++}

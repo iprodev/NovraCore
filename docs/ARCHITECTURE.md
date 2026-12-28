@@ -1199,8 +1199,9 @@ built:
   answer 932 (458 in AAAA records). So every packet has to be cut into 9 to
   23 pieces upstream and 2 or 3 downstream, and the loss of one piece is the
   loss of the packet.
-- quic-go's congestion control cannot be changed, and it takes every loss
-  for congestion, while losses on a DNS path are mostly not.
+- quic-go's congestion control takes every loss for congestion, while losses
+  on a DNS path are mostly not. (It could not be changed then; since core
+  v0.102.0 it can, §8.5.)
 
 Measured on one machine, QUIC over the real DNS wire and carrier, its
 packets cut into pieces that fit, against `noise-kcp` on the same path (30 ms
@@ -1721,9 +1722,9 @@ bytes:
   begins as a call does", §9.3). Where the
   QUIC way is to look like nothing, `obfs` gives a password: every packet is
   a random nonce and the packet XORed with ChaCha20 under a key from it, so
-  that no QUIC header or name is seen. A steady sending rate, as some tools
-  have, needs a congestion control quic-go does not let be changed, and is
-  not done.
+  that no QUIC header or name is seen. How much each end sends, and how fast,
+  is Novra's own to decide ("The way over QUIC sends by BBR", below); a steady
+  rate that the user names, as some tools have, is not done.
 - **One link, every way.** A user's link is one profile with a chain for
   each way the server has, in the server's order (`tls` first, `dns`
   after, as they were added; the operator puts them in another order with
@@ -2295,9 +2296,76 @@ Noise channel:
   takes each loss for a full path; through the same link, a download over
   the TLS way carried 0.8 to 1.9 Mbit/s with CUBIC and 16.8 to 17.2 with
   BBR at 1 % loss and 100 ms, and 0.5 against 11.1 at 2 % and 150 ms. The
-  QUIC way's congestion control is quic-go's own, which does as CUBIC
-  does (1.5 to 2.2 Mbit/s at 1 % loss): QUIC is not the way for a network
-  that loses packets.
+  way over QUIC has a BBR of its own (below).
+- **The way over QUIC sends by BBR** (core v0.102.0), at both ends: what the
+  user downloads the server sends so, and what is uploaded the app. It is
+  always on, and nothing of the system's is needed for it. The control is the
+  core's (`internal/bbr`), after what is published of BBR: it measures what the
+  line delivers in a second and how soon an answer comes at the soonest, and
+  keeps about twice as much under way as the two together hold, and sends no
+  faster than was delivered but for a try now and then. quic-go's own (NewReno),
+  which it had until then, takes every lost packet for a sign that the line is
+  full. quic-go does not let its control be changed from outside; so the core
+  has a copy of it with that one door more (`internal/quicgo`, its `README.md`).
+  Measured with the real programs over a line made for it, one connection, the
+  medians of five runs of 40 to 60 s: what came through, KB/s, and how long an
+  answer to a small word took beside it.
+
+  | 100 ms there and back, 20 Mbit/s each way | down: NewReno | BBR | up: NewReno | BBR |
+  |---|---|---|---|---|
+  | nothing lost | 2,351, 0.33 s | 2,328, 0.34 s | 2,484, 0.32 s | 2,452, 0.28 s |
+  | 1 % lost | 213, 3.82 s | 2,289, 0.33 s | 225, 0.59 s | 2,362, 0.32 s |
+  | 2 % | 144, 5.63 s | 2,200, 0.34 s | 159, 0.71 s | 2,313, 0.34 s |
+  | 3 % | 123, 6.91 s | 2,119, 0.36 s | 120, 0.65 s | 2,224, 0.34 s |
+  | 3 %, 250 ms there and back | 48, none in time | 1,088, 0.57 s | 54, 0.89 s | 1,086, 0.61 s |
+  | 12 Mbit/s down, 0.72 up, 0.2 % lost | 483, 1.69 s | 1,400, 0.56 s | 90, 0.71 s | 88, 0.60 s |
+  | no queue in the line at all | 1,793, 0.43 s | 2,308, 0.33 s | 1,751, 0.31 s | 2,378, 0.28 s |
+  | 2 Mbit/s, what is over it thrown away | 9, none in time | 227, 3.41 s | 18, 1.61 s | 245, 0.50 s |
+  | 1 % lost, and the phone's address another every 20 s | 217, 3.79 s | 2,257, 0.34 s |  |  |
+  | each port stopped after 40 to 56 packets (140 ms, 12 and 3 Mbit/s) | 149, 5.41 s | 225, 3.57 s | 278, 0.54 s | 361, 0.51 s |
+  | the same, with 1 % lost | 124, 6.46 s | 216, 3.59 s | 150, 0.67 s | 361, 0.53 s |
+
+  A line that stands still for 4 s every 30 s does as before, and so does one of the
+  server's ports alone where each is stopped (108 down and 26 up; 119 and 26 by
+  NewReno). Beside a download over plain TCP on the same line it takes 26 % of
+  what comes, where NewReno took 10 %.
+  - *What is under way* is quic-go's count, asked for each time: it takes
+    packets off it that were neither acknowledged nor lost (a probe for the size
+    of packets, keys that were dropped), and a control that counts itself drifts
+    upwards until it takes the line for full for good.
+  - *Where there is nothing to send*, as in a chat, or where the app holds an
+    upload back, what was measured says nothing of the line, and the estimate
+    does not go down for it.
+  - *Where the app goes on over another of the server's ports* (§9.3) the path is
+    the same, and all stays as it was. Where the phone's address changes too, by a NAT
+    that gives a new socket another one, what was known says nothing of the new
+    path: both ends begin anew, and a second or two later the line is full again.
+  - *Where an operator slows a line by throwing away* what is over a rate, with
+    no queue, a loss does tell something: one of more than 15 % of a round ends
+    the beginning, and each try for more.
+  - Packets are as large as before, 1,252 bytes, and are acknowledged as before.
+  - The line in the log that says how a way over QUIC ended, at both ends, has
+    the control, how many packets this end sent, how many in a hundred of them
+    were lost, and how long an answer took (`control`, `packets sent`, `lost`,
+    `round trip`): until then nobody knew how many the lines of Iran lose.
+  - *What it costs.* A gigabyte takes as much of the processor as before, at both
+    ends, and as much memory. Packets leave together, a millisecond apart, whatever
+    is acknowledged meanwhile: each time costs more than the packets do, and
+    without that an upload took a tenth more of a phone's processor.
+- **HTTP/3 sends so too** (XHTTP over HTTP/3, core v0.102.0), at both ends: straight
+  to a server what is downloaded and what is uploaded; through a CDN what is
+  uploaded, up to the CDN, which sends what comes down by a control of its own.
+  Medians of three to five runs, KB/s, by NewReno and by BBR:
+
+  | | straight, down | straight, up | through a CDN, up |
+  |---|---|---|---|
+  | 1 % lost (100 ms, 20 Mbit/s) | 258, 2,295 | 218, 2,389 | 230, 1,748 |
+  | 3 % | 126, 2,124 | 122, 2,206 | 124, 1,653 |
+  | each connection stopped after 1.4 to 2.5 s (140 ms, 12 and 3 Mbit/s) | 716, 1,112 | 148, 211 | 143, 152 |
+  | after 40 to 56 packets | 23, 33 | 23, 28 | 9, 15 |
+
+  A page takes 9.2 s in place of 12 straight to a server that is stopped so, and
+  16.9 in place of 19.1 through a CDN. WARP goes by quic-go's own, as before.
 - **Ways let go, and connections renewed** (core v0.45.0). Where the
   handshake also agreed on `noise.Leave` (a client offers it with
   `noise.Ways`; a server from v0.45.0 takes it), either end can let one of
@@ -3118,8 +3186,12 @@ the packets look like, are as they were.
 - *Off again by itself.* After 64 ports left and none stopped they are left
   after twice as many, though for an hour after the last was stopped not after
   more than half of L; after eight where a single port was ever stopped, which
-  may be chance; and at once where a connection leaves more than twenty in a
-  second, as a network that lets so much through counts nothing. Above 256
+  may be chance. Where a connection leaves more than twenty in a second it sends
+  fast, and they are left after half of L at once; and after twice as many where
+  it leaves as many still, as a network that lets so much through counts nothing.
+  (Until core v0.102.0 after twice as many at once: two thirds of L and more, and
+  most were stopped before. By quic-go's own control so many were not left in a
+  second where ports are stopped; by BBR they are, over 3 Mbit/s up.) Above 256
   nothing is counted any more, and ports are left every 30 s as before. On a
   network where no port was stopped nothing is ever counted.
 - *Known to the next.* What is learned is kept for a day, and between runs
@@ -4278,7 +4350,7 @@ In use:
 | `github.com/vishvananda/netlink`        | addresses, routes and rules for the TUN device on Linux | Apache-2.0 |
 | `golang.org/x/mobile`                   | gomobile: the engine bound for the Android app | BSD-3-Clause |
 | Flutter, `material_ui`                  | the app's screens         | BSD-3-Clause |
-| `github.com/quic-go/quic-go`            | QUIC                      | MIT        |
+| quic-go **v0.67.0**, a copy with changes of the core's own (`internal/quicgo`) | QUIC, HTTP/3 | MIT |
 | `github.com/quic-go/qpack`              | HTTP/3 header compression | MIT        |
 
 kcp-go is held at v5.7.3: from v5.7.4 it depends on `juju/ratelimit`, which is
@@ -4289,8 +4361,11 @@ uTLS is taken at v1.8.2 or later: earlier releases have published advisories
 about handshakes that could be told from the browser's. It brings
 `andybalholm/brotli` (MIT) and `klauspost/compress` (BSD-3, Apache-2.0, MIT).
 
-Of quic-go only QUIC itself is linked into Novra. Its HTTP/3 package is used
-in tests alone, as the server the MASQUE client is tested against. The
+quic-go is not a module the core takes, but a copy of a release in it, for the sake of
+the few changes it needs: which they are, and how the copy is kept (`scripts/quic-go.sh`),
+stands in its `README.md`. No tool tells of a newer release or of an advisory for a copy, so
+`scripts/quic-go.sh news` is run before every release of the core. Its HTTP/3 carries XHTTP
+(§9.3), and is the server the MASQUE client is tested against. The
 HTTP/2 of `golang.org/x/net` carries DNS over HTTPS and the MASQUE tunnel
 over HTTP/2.
 

@@ -24,11 +24,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/quic-go/quicvarint"
-
 	"github.com/iprodev/novracore/internal/netstack"
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/http3"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 )
 
 // MASQUE is a stand-in for a WARP MASQUE endpoint, built from what

@@ -29,10 +29,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/quicvarint"
-
 	"github.com/iprodev/novracore/internal/phase"
+	quic "github.com/iprodev/novracore/internal/quicgo"
+	"github.com/iprodev/novracore/internal/quicgo/quicvarint"
 )
 
 const (

@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 )
 
 // QUICSite is a site over QUIC that sends Body on every stream, whatever name it is asked

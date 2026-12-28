@@ -17,11 +17,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
+	"github.com/iprodev/novracore/internal/bbr"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/phase"
+	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
@@ -285,10 +285,12 @@ func (s *QUIC) resolve(ctx context.Context) (netip.Addr, error) {
 	return ips[0], nil
 }
 
-// quicConfig is how both ends set QUIC up: windows wide enough for a fast
-// path far away, kept alive.
-func quicConfig(obfs bool) *quic.Config {
-	cfg := &quic.Config{
+// H3Config is how both ends set QUIC up for HTTP/3: windows wide enough for a
+// fast path far away, kept alive, and what each sends, as package bbr has it.
+// (Behind a CDN that is what is uploaded, up to the CDN.)
+func H3Config() *quic.Config {
+	return &quic.Config{
+		NewCongestionController:        bbr.New,
 		KeepAlivePeriod:                quicKeepAlive,
 		MaxIdleTimeout:                 quicIdle,
 		HandshakeIdleTimeout:           10 * time.Second,
@@ -297,14 +299,17 @@ func quicConfig(obfs bool) *quic.Config {
 		InitialConnectionReceiveWindow: 8 << 20,
 		MaxConnectionReceiveWindow:     32 << 20,
 	}
+}
+
+// QUICConfig is how both ends set QUIC up for the session over it: as for
+// HTTP/3.
+func QUICConfig(obfs bool) *quic.Config {
+	cfg := H3Config()
 	if obfs {
 		cfg.InitialPacketSize = 1252 // and the scrambling's nonce
 	}
 	return cfg
 }
-
-// QUICConfig is quicConfig for the server.
-func QUICConfig(obfs bool) *quic.Config { return quicConfig(obfs) }
 
 func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	if _, ok := ctx.Deadline(); !ok {
@@ -332,7 +337,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 	}
 	pc = answers(pc, b)
 	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, peer, s.tls, quicConfig(s.obfs != ""))
+	conn, err := tr.Dial(ctx, peer, s.tls, QUICConfig(s.obfs != ""))
 	if err != nil {
 		tr.Close()
 		pc.Close()
@@ -426,6 +431,23 @@ func QUICStream(conn *quic.Conn, s *quic.Stream) net.Conn { return quicStream{s,
 
 func (s quicStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
 func (s quicStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
+
+// sent implements sends.
+func (s quicStream) sent() []any {
+	return quicSent(s.conn, bbr.Name)
+}
+
+// quicSent is what the log says at the end of a way of what this end sent on its
+// connection: by what it was decided how much to send at a time, how many packets that
+// were, how many in a hundred of them the line lost, and how soon the far end answered.
+func quicSent(conn *quic.Conn, control string) []any {
+	st := conn.ConnectionStats()
+	lost := 0.0
+	if st.PacketsSent > 0 {
+		lost = 100 * float64(st.PacketsLost) / float64(st.PacketsSent)
+	}
+	return []any{"control", control, "packets sent", st.PacketsSent, "lost", strconv.FormatFloat(lost, 'f', 1, 64) + "%", "round trip", st.SmoothedRTT.Round(time.Millisecond)}
+}
 
 // Close ends both directions.
 func (s quicStream) Close() error {
