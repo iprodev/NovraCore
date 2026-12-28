@@ -1,0 +1,52 @@
+name: systems
+
+# By hand, on a branch of its own: what a short connection is on the wire as Android's
+# system sends it. Only addresses of the loopback are used.
+on:
+  push:
+    branches: [cheap-systems]
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: build
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o server.test ./server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o sockmark.test ./internal/sockmark
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o wire.test ./internal/wire
+      - name: an emulator
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-34;default;x86_64"
+          "$tools/sdkmanager" --install emulator platform-tools "$image" | grep -v "^\[" || true
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$tools/avdmanager" create avd --force -n novra -k "$image"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          nohup "$emulator" -avd novra -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          "$adb" start-server
+          for _ in $(seq 1 200); do
+            if [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          "$adb" root; sleep 3; "$adb" wait-for-device
+          echo "Android $("$adb" shell getprop ro.build.version.release), kernel $("$adb" shell uname -r)"
+      - name: short connections on the wire, on Android
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" push server.test sockmark.test wire.test /data/local/tmp/ > /dev/null
+          "$adb" shell 'cd /data/local/tmp && chmod 755 *.test && export TMPDIR=/data/local/tmp HOME=/data/local/tmp && id && ./sockmark.test -test.v -test.count=1 -test.run "TestSparing|TestEachFrom"; ./wire.test -test.v -test.count=1 -test.run "Abort|RST|OnePacket"; ./server.test -test.v -test.count=1 -test.run "TestShortConnections"' | tee android.log | cut -c1-1200
+          grep -q "^--- PASS: TestShortConnectionsOnTheWire" android.log
