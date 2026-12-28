@@ -362,13 +362,22 @@ func (e *Engine) keepWays(s *session) {
 		// lost; until then the chosen chain makes its way again each time
 		// it is stopped. Not to one over DNS from a kind that carries a
 		// good deal before each time it is stopped (steady.carries): that
-		// brings more. Or what is asked through it gets no answer
+		// brings more, unless it stays down. Or what is asked through it gets no answer
 		// (dead.go). Or it has been down for a while, and the way over DNS made
 		// beside it is the only one that answers: any other does better. That one
 		// has the session once each of the others was tried, and came to nothing.
 		over := beside.up()
 		if over != nil && over.index >= len(at.profile.Chains) {
 			over = nil
+		}
+		// Down having brought little, while another answers: its kind carries little here
+		// (small.go).
+		downWithLittle := func() {
+			if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
+				if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
+					e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
+				}
+			}
 		}
 		stuck := over != nil && !chosenDown.IsZero() && now.Sub(chosenDown) >= promoteAfter &&
 			!slices.ContainsFunc(extras, func(x *extra) bool { return standing(x.ch) })
@@ -392,7 +401,7 @@ func (e *Engine) keepWays(s *session) {
 				order = nil
 			default:
 				clear(tried)
-				if over != nil && (dead || stuck || !e.steady.carries(network, chosenChain)) {
+				if over != nil && (dead || !e.steady.carries(network, chosenChain) || stuck && now.Sub(chosenDown) >= moveBuild) {
 					order = []int{over.index}
 				}
 			}
@@ -464,6 +473,9 @@ func (e *Engine) keepWays(s *session) {
 				why = "the way before is down, and one over DNS alone carried the session"
 			}
 			before, had := ownOf(chosen)
+			if stuck && !dead {
+				downWithLittle()
+			}
 			extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x }) // closed, where it is not taken
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err == nil {
 				chosenDown, lastPromote = time.Time{}, now
@@ -532,13 +544,7 @@ func (e *Engine) keepWays(s *session) {
 				if !standing(x.ch) {
 					continue
 				}
-				// Down having brought little, while another answers:
-				// its kind carries little here (small.go).
-				if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
-					if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
-						e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
-					}
-				}
+				downWithLittle()
 				if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: x.index, chain: x.ch, why: "its way is down; another way carries the session"}); err == nil {
 					extras = slices.DeleteFunc(extras, func(o *extra) bool { return o == x })
 					resting[at.index] = now

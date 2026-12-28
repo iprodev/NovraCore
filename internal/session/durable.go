@@ -1346,10 +1346,11 @@ func (d *durable) chokeAfter(w *way, now time.Time) time.Duration {
 // takes to answer now, or what goes on it to come. An upload that fills the line
 // has some of what goes on w lost, too, and sent again one, two and four seconds
 // later: w is not stopped for that. 0 where w carries the session itself, or that
-// one is silent for so long that it may be stopped. Under mu.
+// one is silent for so long that it may be stopped; or is over DNS and w is not: what
+// waits there waits for queries to be asked, and the line is free. Under mu.
 func (d *durable) behind(w *way, now time.Time) time.Duration {
 	p := d.primary
-	if p == nil || p == w || d.split || p.stalled || p.silentFor(now) >= max(d.cfg.chokeAfter, 4*p.ownRTT()) {
+	if p == nil || p == w || d.split || p.stalled || p.last && !w.last || p.silentFor(now) >= max(d.cfg.chokeAfter, 4*p.ownRTT()) {
 		return 0
 	}
 	return max(p.takes(), p.silentFor(now), p.flow.takes(now))
