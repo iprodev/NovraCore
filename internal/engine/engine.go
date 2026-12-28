@@ -2116,10 +2116,12 @@ type watchNotes struct {
 // its own small words while what is asked gets no answer, and returns a
 // function that tells, once something was answered, whether it was that one
 // that answered, and has the way before counted. One that is silent the
-// stage itself makes again, and tells whether the line stalled.
+// stage itself makes again, and tells whether the line stalled. And one on which
+// nothing was heard for wokeAfter, though it is not known to owe anything, is that of a
+// device that slept: its connections are gone, and that says nothing of the network.
 func (n watchNotes) instead(ch *chain.Chain) (answered func()) {
 	before, had := ownOf(ch)
-	if n.stopped == nil || !had || before.Silent >= time.Second || !freshen(ch) {
+	if n.stopped == nil || !had || before.Silent >= time.Second || !freshen(ch) || time.Since(before.Heard) >= wokeAfter {
 		return func() {}
 	}
 	return func() {
@@ -2128,6 +2130,10 @@ func (n watchNotes) instead(ch *chain.Chain) (answered func()) {
 		}
 	}
 }
+
+// wokeAfter is longer than a way in use, through which something is asked, goes without a
+// word unless it is silent: it is pinged a second after what is asked went on it.
+const wokeAfter = 10 * time.Second
 
 // errCarriesLittle is why a chain whose kind carries little here is given
 // up.

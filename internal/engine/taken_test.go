@@ -23,6 +23,14 @@ type heardStage struct {
 	own    transport.OwnWay
 	gone   bool
 	filled bool // its way is (transport.Prover)
+	fresh  int  // how often another connection was asked for (transport.Freshener)
+}
+
+func (h *heardStage) Fresh() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.fresh++
+	return true
 }
 
 func (h *heardStage) Name() string                       { return "heard" }
@@ -179,4 +187,25 @@ func TestWhatMoved(t *testing.T) {
 	o.received.Add(50)
 	hb.say(transport.OwnWay{Taken: 300}, false)
 	is(2150)
+}
+
+// Another connection is made in the place of a way that says its own small words alone, and
+// once that one answers what the first did not the first was stopped by the network. Not
+// where nothing was heard on it for a while and it is not known to be silent: the device
+// slept, and wakes, and its connections are gone whatever the network does.
+func TestADeviceThatWakesSaysNothingOfTheNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		heard   time.Duration // how long before
+		counted int
+	}{{2 * time.Second, 1}, {4 * time.Minute, 0}} {
+		ch, h := heardChain(t)
+		now := time.Now()
+		h.say(transport.OwnWay{Made: now.Add(-5 * time.Minute), Heard: now.Add(-tc.heard)}, false)
+		counted := 0
+		answered := watchNotes{stopped: func(transport.OwnWay) { counted++ }}.instead(ch)
+		h.say(transport.OwnWay{Made: now, Heard: now}, false)
+		if answered(); counted != tc.counted || h.fresh != 1 {
+			t.Errorf("heard of %v before: counted as stopped %d times, another connection made %d times", tc.heard, counted, h.fresh)
+		}
+	}
 }
