@@ -132,6 +132,7 @@ func TestANetworkThatDoesOtherwise(t *testing.T) {
 	}{
 		{"three alike", false, 0, []Carried{few(50), few(44), few(60)}, -1, 3, 44},
 		{"three alike, the one before goes on", true, 0, []Carried{few(50), few(44), few(60)}, -1, 3, 44},
+		{"three of few packets, one of three times as many", true, 0, []Carried{few(27), carried(80, 60, 2*time.Second), few(35)}, -1, 3, 27},
 		{"one meanwhile went farther", true, 0, []Carried{few(50), few(44), carried(900, 700, 9*time.Second), few(60), few(50)}, 2, 0, 0},
 		{"and three since", true, 0, []Carried{few(50), carried(900, 700, 9*time.Second), few(60), few(52), few(50)}, 1, 5, 50},
 		{"one meanwhile went no farther", true, 0, []Carried{few(50), few(80), few(44), few(60)}, 1, 4, 44},
@@ -178,6 +179,29 @@ func TestANetworkThatDoesOtherwise(t *testing.T) {
 			time.Sleep(time.Second)
 			if !l.Stopped(time.Now(), 0, tc.does[tc.learn-1]) {
 				t.Errorf("%s: of the next it is not learned", tc.name)
+			}
+		})
+	}
+}
+
+// One that went farther and was stopped after few packets itself does not say that the next was
+// stopped by chance; one stopped after many does.
+func TestOneStoppedAfterFewIsNoEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		first Carried
+		want  bool
+	}{{carried(120, 90, 2*time.Second), true}, {carried(500, 400, 5*time.Second), false}} {
+		synctest.Test(t, func(t *testing.T) {
+			l := New(Learned{}, nil, nil)
+			c := l.Carries(time.Now(), func() Carried { return tc.first })
+			time.Sleep(tc.first.Lived)
+			if !l.Stopped(c.made, 0, tc.first) {
+				t.Fatal("of the first it is not learned")
+			}
+			c.End(tc.first)
+			time.Sleep(time.Second)
+			if got := l.Stopped(time.Now(), 0, carried(40, 30, 100*time.Millisecond)); got != tc.want {
+				t.Errorf("after one of %d packets: learned %v", tc.first.Packets, got)
 			}
 		})
 	}

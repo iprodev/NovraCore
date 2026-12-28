@@ -32,9 +32,10 @@ const (
 	// passedFor: whichever the network went by, that one was let go farther.
 	passedFor   = time.Hour
 	passedTimes = 2
-	// Where changedAfter are stopped so one after another, alike, and none of those made
-	// since was let go farther, the network does otherwise than it did, and it was not by
-	// chance: what it let through before says nothing any more.
+	// Where changedAfter are stopped so one after another, each after fewer packets than Few
+	// or none after far more than another, and none of those made since was let go farther,
+	// the network does otherwise than it did, and it was not by chance: what it let through
+	// before says nothing any more.
 	changedAfter = 3
 	// Where chancesMost are stopped so while others are made anew in time, with no more
 	// than calm of those between them, the network stops connections after no certain
@@ -517,14 +518,15 @@ func (l *Limits) carriedBy(now time.Time) []ended {
 }
 
 // farthest reports whether one of others was let go farther than s, one that was stopped, so
-// that s was by chance; and when the last of those was made. Under l.mu.
+// that s was by chance; and when the last of those was made. One that was stopped after few
+// packets itself does not say so. Under l.mu.
 func (l *Limits) farthest(others []ended, s ended) (last time.Time, chance bool) {
 	for _, o := range others {
-		if !o.made.Equal(s.made) && o.made.After(l.before) && o.far(s.Carried) {
-			chance = true
-			if o.made.After(last) {
-				last = o.made
-			}
+		if o.made.Equal(s.made) || !o.made.After(l.before) || !o.far(s.Carried) || o.packets() < Few && slices.ContainsFunc(l.told, o.made.Equal) {
+			continue
+		}
+		if chance = true; o.made.After(last) {
+			last = o.made
 		}
 	}
 	return last, chance
