@@ -81,15 +81,29 @@ func TestLiveTickets(t *testing.T) {
 	names := append([]string{host}, strings.Fields(os.Getenv("NOVRA_ECH_HOSTS"))...)
 	say := hidden(names)
 	for i, name := range names {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		at, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", name)
-		cancel()
+		at, err := addressesOf(name)
 		if err != nil || len(at) == 0 {
 			t.Error(say("name %d: %v", i+1, err))
 			continue
 		}
 		for _, f := range []carrier.Fingerprint{carrier.FingerprintChrome, carrier.FingerprintFirefox, carrier.FingerprintSafari} {
 			t.Run(fmt.Sprintf("name %d as %s", i+1, f), func(t *testing.T) { liveTickets(t, name, at, f, i == 0, say) })
+		}
+	}
+}
+
+// addressesOf are the IPv4 addresses of name, whose record may be a moment old: it is asked
+// for again for a while, and of a resolver that does not keep that there was none.
+func addressesOf(name string) (at []netip.Addr, err error) {
+	open := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, "1.1.1.1:53")
+	}}
+	for began := time.Now(); ; time.Sleep(3 * time.Second) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		at, err = open.LookupNetIP(ctx, "ip4", name)
+		cancel()
+		if err == nil && len(at) > 0 || time.Since(began) > 90*time.Second {
+			return at, err
 		}
 	}
 }
