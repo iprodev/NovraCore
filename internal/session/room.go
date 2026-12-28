@@ -108,14 +108,7 @@ func (d *durable) letOn() {
 	}
 	n, _, slow := d.ahead()
 	for len(d.queue) > 0 && (!slow || d.waiting() < n) {
-		next := 0
-		if p := d.primary; p == nil || !p.last && !p.short {
-			for i, t := range d.queue {
-				if t.from < d.queue[next].from {
-					next = i
-				}
-			}
-		}
+		next := d.nextTurn()
 		t := d.queue[next]
 		if d.queue = slices.Delete(d.queue, next, next+1); len(d.queue) == 0 {
 			d.queue = nil
@@ -126,6 +119,27 @@ func (d *durable) letOn() {
 		t.timer = time.AfterFunc(turnFor, func() { d.wrote(t) })
 		close(t.ok)
 	}
+}
+
+// nextTurn is whose turn it is, of those that wait: the first that came, over DNS or short
+// connections, or the one that was let write least. Under mu.
+func (d *durable) nextTurn() int {
+	next := 0
+	if p := d.primary; p != nil && (p.last || p.short) {
+		return next
+	}
+	for i, t := range d.queue {
+		if t.from < d.queue[next].from {
+			next = i
+		}
+	}
+	return next
+}
+
+// stands is where a stream that was let write had stands among the others (turn.from).
+// Under mu.
+func (d *durable) stands(had uint64) uint64 {
+	return max(had, d.turns-min(d.turns, turnLead))
 }
 
 // wrote gives up the room kept for t: it wrote, or did not in its time.
@@ -152,7 +166,7 @@ func (d *durable) await(p int, had *uint64, over, gone <-chan struct{}) (n int, 
 		return p, nil, nil
 	}
 	t = &turn{n: min(p, most), ok: make(chan struct{})}
-	t.from = max(*had, d.turns-min(d.turns, turnLead))
+	t.from = d.stands(*had)
 	*had = t.from + uint64(t.n)
 	d.queue = append(d.queue, t)
 	d.letOn()

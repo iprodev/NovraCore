@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -263,5 +264,41 @@ func TestStreamsNotReadStopNoOthers(t *testing.T) {
 	got := make([]byte, 4)
 	if _, err := io.ReadFull(s, got); err != nil || string(got) != "here" {
 		t.Errorf("beside %d streams that are not read: %q, %v", unread, got, err)
+	}
+}
+
+// Of the streams that wait to write, the one that was let write least goes first: one that
+// is new, or says little, before those that write on and on, but no more than a little
+// ahead of them. Over DNS, and over short connections, they go in the order they came.
+func TestTheStreamThatWroteLeastGoesFirst(t *testing.T) {
+	const much = 1 << 20
+	for _, c := range []struct {
+		name string
+		way  *way
+		want []uint64
+	}{
+		{"a slow way", &way{}, []uint64{0, 5000, much - 100, much, much + 2000}},
+		{"no way", nil, []uint64{0, 5000, much - 100, much, much + 2000}},
+		{"DNS", &way{last: true}, []uint64{much, much + 2000, 0, much - 100, 5000}},
+		{"short connections", &way{short: true}, []uint64{much, much + 2000, 0, much - 100, 5000}},
+	} {
+		d := newDurable(serverDurable, nil)
+		d.primary, d.turns = c.way, much
+		had := map[*turn]uint64{}
+		for _, n := range []uint64{much, much + 2000, 0, much - 100, 5000} {
+			w := &turn{from: d.stands(n)}
+			had[w], d.queue = n, append(d.queue, w)
+		}
+		var went []uint64
+		for len(d.queue) > 0 {
+			i := d.nextTurn()
+			went, d.queue = append(went, had[d.queue[i]]), slices.Delete(d.queue, i, i+1)
+		}
+		if !slices.Equal(went, c.want) {
+			t.Errorf("%s: those that wrote so much went in the order %v, not %v", c.name, went, c.want)
+		}
+		if from := d.stands(0); from != much-turnLead {
+			t.Errorf("a stream that is new stands at %d, the others at %d", from, much)
+		}
 	}
 }

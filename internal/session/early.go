@@ -41,8 +41,8 @@ const earlyMost = 512
 
 var earlyText = base64.RawURLEncoding
 
-// ServerOfBefore, set, has a server take nothing with the request (noise.Early), as one of
-// before: for tests, the server's too.
+// ServerOfBefore, set, has a server take nothing with the request (noise.Early), nor say
+// when what came did (noise.Times), as one of before: for tests, the server's too.
 var ServerOfBefore atomic.Bool
 
 // shortDial is one short connection of a way, as it is made: number and share are known

@@ -329,6 +329,95 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 	}
 }
 
+// How long this end's own queue is shows by the far end's clock, however far that is from
+// this end's, and however long its word waits there behind what it sends itself: beside an
+// upload a download has as much of the line under way as without, and no more.
+func TestAFlowKnowsItsOwnQueue(t *testing.T) {
+	const (
+		rate = 40_000 // bytes a second
+		path = 230 * time.Millisecond
+	)
+	for _, behind := range []time.Duration{0, time.Second} {
+		for _, clock := range []time.Duration{0, -time.Hour, 26 * time.Hour} {
+			type piece struct {
+				n           int
+				g           given
+				comes, told time.Time
+			}
+			var (
+				f     flow
+				under []piece
+			)
+			start := time.Now()
+			now, free, idle, longest := start, start, 0, time.Duration(0)
+			for ; now.Before(start.Add(50 * time.Second)); now = now.Add(5 * time.Millisecond) {
+				if len(under) > 0 && !under[0].told.After(now) {
+					p := under[0]
+					under = under[1:]
+					f.comes(p.n, p.g, p.comes.Add(clock), now)
+				}
+				for f.under < f.room(&serverDurable, now) {
+					n := step(f.room(&serverDurable, now))
+					free = later(free, now).Add(time.Duration(float64(n) / rate * 1e9))
+					comes := free.Add(path / 2)
+					told := comes.Add(path / 2)
+					if now.Sub(start) > 2*time.Second {
+						told = told.Add(behind) // the upload begins
+					}
+					under = append(under, piece{n, f.give(n, true, now), comes, told})
+				}
+				if now.Sub(start) < 10*time.Second {
+					continue
+				}
+				if longest = max(longest, free.Sub(now)); free.Before(now) {
+					idle++
+				}
+			}
+			if longest > 1200*time.Millisecond || longest < 400*time.Millisecond {
+				t.Errorf("its word %v behind, its clock %v from this one: up to %v waited", behind, clock, longest)
+			}
+			if idle > 8000/20 {
+				t.Errorf("its word %v behind, its clock %v from this one: the line was idle for %d of 8000", behind, clock, idle)
+			}
+		}
+	}
+}
+
+// What a way was given that had gone on another before may have come there: that the far
+// end has it says neither that there is room on this one nor how quick it is. A ping that
+// went after it says so, or something that went on this one alone.
+func TestWhatCameOnAnotherWaySaysNothingOfThisOne(t *testing.T) {
+	d := newDurable(serverDurable, nil)
+	w := &way{wake: make(chan struct{}, 1)}
+	start := time.Now()
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	w.goes(span{0, 8000}, true, true, at(0))
+	w.goes(span{8000, 16000}, true, true, at(0))
+	ping := w.flow.give(0, true, at(1))
+	put := w.put
+	if d.tells(w) {
+		t.Error("what went on another way before is waited for to tell that there is room")
+	}
+	w.has(16000, at(5), at(5))
+	if r, _ := w.flow.rate(); w.flow.under != 16000 || r != 0 || w.inflightLen != 0 {
+		t.Errorf("the far end has it by another way: %d bytes under way on this one, %.0f a second, %d still to be told of", w.flow.under, r, w.inflightLen)
+	}
+	w.goes(span{16000, 20000}, false, true, at(10))
+	if !d.tells(w) {
+		t.Error("what went on this way alone is not waited for")
+	}
+	w.passed(put, ping, at(400), at(500))
+	if r, _ := w.flow.rate(); w.flow.under != 4000 || r < 30_000 || r > 40_000 {
+		t.Errorf("a ping after it came: %d bytes under way, %.0f a second", w.flow.under, r)
+	}
+	w.goes(span{0, 1000}, true, true, at(510))
+	w.goes(span{20000, 21000}, false, true, at(510))
+	w.has(21000, at(700), at(800))
+	if w.flow.under != 0 || len(w.laid) != 0 {
+		t.Errorf("what went after it, on this way alone, came: %d bytes under way", w.flow.under)
+	}
+}
+
 // What little goes over a flow, before there is much to go, does not tell how
 // quick it is: of an upload that begins then there is as much under way at first
 // as where nothing went before. On a quick line it waits for no more than TCP has
