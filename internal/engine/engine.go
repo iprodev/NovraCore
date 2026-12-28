@@ -2205,6 +2205,11 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 			return nil
 		case <-asks:
 			now := time.Now()
+			trip := chainRTT(ch)
+			if out.overDNS() {
+				trip = 0 // that has times of its own
+			}
+			out.asks.over(trip)
 			since, dead := out.asks.dead(now, out.moved())
 			if !dead || out.overDNS() || now.Before(looked) || now.Before(notes.deadNot()) {
 				continue

@@ -32,6 +32,8 @@ const (
 	// is: about what TCP sends before it hears of any; and roomLeast, the least
 	// it ever has: some seconds of the slowest line, and as much as leaves a way
 	// that is found too slow, once, room to show how quick it is.
+	// Of a way whose making took more than a second, it is as much for each: on a long path
+	// it is a while until any of it is heard of.
 	roomFirst = 16 << 10
 	roomLeast = 8 << 10
 	// paceSpan is over how long it is found how quick a way is, at the most: over
@@ -77,6 +79,8 @@ type flow struct {
 	path time.Duration
 	// low: little goes in, so that least shows (leastFor).
 	low bool
+	// first is what may be under way before it is known how quick it is; 0, roomFirst.
+	first int
 }
 
 // stood is how much of a flow had come at a time, by the far end's clock, and when
@@ -205,7 +209,7 @@ func (f *flow) room(c *durableConfig, now time.Time) int {
 		f.low = false
 		return c.wayWindow
 	case !known:
-		return min(max(int(n), roomFirst), c.wayWindow)
+		return min(max(int(n), cmp.Or(f.first, roomFirst)), c.wayWindow)
 	case !f.low && float64(f.under) >= n:
 		f.low = now.Sub(f.leastAt) >= leastFor || f.lately[0]-f.least > 2*aim
 	}

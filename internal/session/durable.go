@@ -1060,6 +1060,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		}
 		w.limits, w.limited = o.limits, o.limits.Carries(now, w.usage)
 	}
+	w.flow.first = int(roomFirst * min(max(w.made.Seconds(), 1), 4))
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
@@ -2383,7 +2384,7 @@ func (d *durable) proof(w *way) (transport.Proof, bool) {
 	asked, now := max(w.askedFor, uint64(w.ask)), time.Now()
 	count, _ := w.meter.Count()
 	w.look(now)
-	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: w.rtt, Behind: d.behind(w, now), Gone: w.gone, Count: count}, true
+	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: w.trip(), Behind: d.behind(w, now), Gone: w.gone, Count: count}, true
 }
 
 // moving reports whether w is silent, an answer being due on it, and may yet

@@ -66,6 +66,24 @@ func TestWhatIsAskedInARow(t *testing.T) {
 			t.Errorf("%s: dead %v since %v", name, dead, since.Sub(start))
 		}
 	}
+	// Over a path on which a word takes two and a half seconds there and back, three that
+	// wait for four seconds say nothing yet; for eight, they do.
+	var far asks
+	far.over(2500 * time.Millisecond)
+	far.reset(at(-10), 0)
+	for i := range 3 {
+		far.begin(at(float64(i)), 0)
+	}
+	if _, dead := far.dead(at(6), 0); dead {
+		t.Error("three that wait for an answer that cannot be there long are taken for unanswered")
+	}
+	if _, dead := far.dead(at(8), 0); !dead {
+		t.Error("three that waited for three times what an answer takes are not taken for unanswered")
+	}
+	far.end(far.begin(at(8), 0), askAnswered, at(14), 0)
+	if _, dead := far.dead(at(14), 0); dead {
+		t.Error("an answer that came after six seconds is taken for none")
+	}
 	for err, want := range map[error]askEnd{
 		nil: askAnswered,
 		&transport.DialError{Code: transport.DialTimeout, Told: true}: askAnswered,
