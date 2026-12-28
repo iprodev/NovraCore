@@ -321,12 +321,13 @@ func soonClosed(polite func(), m *wire.Meter, over func()) func() {
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
 	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), sent: sentOn(l.raw)}
 	if !t.last {
+		o.made = tookOf(l)
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
 	if l.short != nil {
 		// Its connections are seen to by themselves. The first there is filled with what
 		// takes several of them, to see that short ones are of use.
-		o.short, o.bundle, o.rtt, o.limits = true, l.short, l.rtt, nil
+		o.short, o.bundle, o.rtt, o.made, o.limits = true, l.short, l.rtt, 0, nil
 		if ln.n == 0 && t.prove && t.learned().ShortNew() && t.proved.CompareAndSwap(false, true) {
 			o.ask = transport.ShortProofSize
 		}

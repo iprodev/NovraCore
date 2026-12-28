@@ -3,6 +3,7 @@
 package session
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -526,6 +527,8 @@ type way struct {
 	freeRTT  time.Duration
 	pingFree bool
 	rtt      time.Duration
+	// made is wayOptions': what a ping of it is waited for by until one was answered (trip).
+	made time.Duration
 	// minRTT is the shortest round trip seen within minRTTWindow, at
 	// minAt: what the way takes without the bytes queued on it.
 	minRTT    time.Duration
@@ -588,6 +591,14 @@ type way struct {
 	sayLeave bool
 	finish   bool
 }
+
+// madeMost is the most that is taken of how long a way's making took: its end may have had
+// something else to wait for.
+const madeMost = 3 * time.Second
+
+// trip is how long a word takes on w there and back: as its pings have it, or, where none
+// was answered yet, as its making had. 0 where neither is known.
+func (w *way) trip() time.Duration { return cmp.Or(w.rtt, w.made) }
 
 // base is how long the way takes for a round trip of its own, queues
 // left out as far as is known; 0 before it was measured.
@@ -1003,6 +1014,10 @@ type wayOptions struct {
 	short  bool
 	bundle *bundle
 	rtt    time.Duration
+	// made is how long a word took there and back as the way was made, 0 where that is not
+	// known. A way on a line that is slow to answer is not taken for a silent one before the
+	// first answer to a ping of it can be there.
+	made time.Duration
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -1037,7 +1052,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short && !last, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short && !last, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, made: min(o.made, madeMost), began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -2143,7 +2158,7 @@ func (d *durable) probeAfter(w *way) time.Duration {
 }
 
 func (d *durable) stallAfter(w *way) time.Duration {
-	return max(d.cfg.stallMin, 4*w.rtt)
+	return max(d.cfg.stallMin, 4*w.trip())
 }
 
 // quietAfter is how long w may be silent with a ping unanswered, another
@@ -2157,7 +2172,7 @@ func (d *durable) quietAfter(w *way, now time.Time) time.Duration {
 		return 0
 	}
 	if d.young(w, now) && d.cfg.youngQuiet > 0 {
-		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.rtt, 3*d.othersTake(w, now), (transport.BehindTimes+1)*d.behind(w, now))
+		return max(min(d.cfg.youngQuiet, d.cfg.quietDead), 6*w.trip(), 3*d.othersTake(w, now), (transport.BehindTimes+1)*d.behind(w, now))
 	}
 	return max(d.cfg.quietDead, 8*w.rtt)
 }

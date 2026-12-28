@@ -392,6 +392,10 @@ type Secured struct {
 	way   Way
 	// sent is wayOptions'.
 	sent func() []any
+	// answered is when the client's handshake was; made, how long after that its next word
+	// came, a round trip (wayOptions).
+	answered time.Time
+	made     time.Duration
 	// dev is the device it is of, and seat, its place among that's connections.
 	dev  deviceKey
 	seat *seat
@@ -488,7 +492,7 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 		return nil, nil, err
 	}
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, times: resume && agreed&noise.Times != 0, way: way, sent: sentOn(rw), dev: deviceOf(user, name, from)}, more, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, times: resume && agreed&noise.Times != 0, way: way, sent: sentOn(rw), answered: time.Now(), dev: deviceOf(user, name, from)}, more, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

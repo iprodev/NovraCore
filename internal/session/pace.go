@@ -2,7 +2,10 @@
 
 package session
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
 // How much waits below the session.
 //
@@ -401,13 +404,9 @@ func (w *way) lastWord() time.Time {
 }
 
 // ownRTT is how long w takes to answer with nothing of the session's queued on
-// it, as it last did; as it answers, where that is not known. Under mu.
-func (w *way) ownRTT() time.Duration {
-	if w.freeRTT > 0 {
-		return w.freeRTT
-	}
-	return w.rtt
-}
+// it, as it last did; as it answers, or did as it was made, where that is not known.
+// Under mu.
+func (w *way) ownRTT() time.Duration { return cmp.Or(w.freeRTT, w.trip()) }
 
 // taken is how many of the session's bytes the far end has said it has.
 func (d *durable) taken() uint64 {
