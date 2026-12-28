@@ -193,7 +193,7 @@ func TestTheShareOfAShortConnection(t *testing.T) {
 			t.Errorf("%+v: a share of %d", tc, got)
 		}
 		for range setupsMany {
-			l.Made(tc.setup, false)
+			l.Made(tc.setup, tc.setup)
 		}
 		b := &bundle{t: tn, lim: l}
 		if got := b.worthLocked(tc.packets); got != (tc.share > 0) {

@@ -47,7 +47,7 @@ func (Direct) Capabilities() transport.Capability {
 
 // DialStream connects to dst over TCP.
 func (d Direct) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
-	conn, err := d.names.Dial(ctx, sockmark.Dialer(), "tcp", dst.String())
+	conn, err := sockmark.Dial(ctx, func(from *net.Dialer) (net.Conn, error) { return d.names.Dial(ctx, from, "tcp", dst.String()) })
 	if err == nil {
 		sockmark.Spare(ctx, conn)
 	}

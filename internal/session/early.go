@@ -16,6 +16,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/short"
+	"github.com/iprodev/novracore/internal/sockmark"
 )
 
 // What a short connection inside a WebSocket is made with goes in the request that opens
@@ -38,9 +39,9 @@ const earlyMost = 512
 
 var earlyText = base64.RawURLEncoding
 
-// serverTakesEarly says that a server takes what comes with the request (noise.Early);
-// false only in tests, for a server from before.
-var serverTakesEarly = true
+// ServerOfBefore, set, has a server take nothing with the request (noise.Early), as one of
+// before: for tests, the server's too.
+var ServerOfBefore atomic.Bool
 
 // shortDial is one short connection of a way, as it is made: number and share are known
 // before (asShort).
@@ -56,9 +57,10 @@ type shortDial struct {
 
 type shortKey struct{}
 
-// asShort is ctx for making d in.
+// asShort is ctx for making d in: from a port of the device's that none of the others had
+// lately.
 func asShort(ctx context.Context, d *shortDial) context.Context {
-	return context.WithValue(ctx, shortKey{}, d)
+	return sockmark.InTurn(context.WithValue(ctx, shortKey{}, d))
 }
 
 // shortOf is the short connection that is made in ctx; nil, it is none.
@@ -168,7 +170,7 @@ type Early struct {
 // from a client at the address from: nil, nothing did, or it is not taken, and the
 // connection is gone on with as any other.
 func TakeEarly(r *http.Request, cfg ServerConfig, from string) *Early {
-	if cfg.Sessions == nil || !serverTakesEarly || !ServerShorts {
+	if cfg.Sessions == nil || ServerOfBefore.Load() || !ServerShorts {
 		return nil
 	}
 	c, err := r.Cookie(earlyCookie)

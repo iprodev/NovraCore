@@ -73,7 +73,7 @@ const (
 	shortMore    = 1.5
 	// What making a connection takes is known of the last setupsKept, but for those that were
 	// dear: made with nothing of an earlier one's to go on with, as the next one is. Where
-	// dearMost in a row were, so is the next.
+	// dearMost in a row were, so is the next, whatever was thought.
 	setupsKept = 8
 	dearMost   = 3
 	// stopsKept is how many of the connections stopped are kept, stopsLeft, how many of them
@@ -277,16 +277,19 @@ func (l *Limits) Learned() Learned {
 		Short: l.short, Fewer: l.fewer, NoShort: l.noShort, Rests: l.rests, Judged: l.judged, Sooner: l.sooner, Alone: l.alone, Setup: mid, At: l.at}
 }
 
-// Made notes that making a connection of the way took so many packets; dear, that the next
-// takes fewer, going on with what this one was given.
-func (l *Limits) Made(packets int, dear bool) {
+// Made notes that making a connection of the way took so many packets, and that the next is
+// thought to take next: fewer, where it goes on with what this one was given.
+func (l *Limits) Made(packets, next int) {
 	if l == nil || packets <= 0 {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if dear {
+	if next < packets {
 		if l.dears++; l.dears < dearMost {
+			if len(l.setups) == 0 && l.setup == 0 {
+				l.setup = max(next, 1)
+			}
 			return
 		}
 		if l.dears == dearMost {

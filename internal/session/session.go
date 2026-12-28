@@ -465,7 +465,7 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 		}
 		if ServerShorts {
 			offer |= noise.Short
-			if serverTakesEarly {
+			if !ServerOfBefore.Load() {
 				offer |= noise.Early
 			}
 		}

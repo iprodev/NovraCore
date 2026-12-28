@@ -139,8 +139,9 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 	}
 	cfg := &utls.Config{ServerName: name, RootCAs: o.Roots, InsecureSkipVerify: skip, VerifyPeerCertificate: verify}
 	if o.Tickets != nil && ech == nil {
-		// The last of the extensions, as in a browser's; left out where there is no ticket.
-		cfg.ClientSessionCache, cfg.OmitEmptyPsk = o.Tickets, true
+		// The last of the extensions, as in a browser's; left out where there is no ticket. (One
+		// of a kind that the browser has no place for is not said.)
+		cfg.ClientSessionCache, cfg.OmitEmptyPsk, cfg.PreferSkipResumptionOnNilExtension = o.Tickets, true, true
 		spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{})
 	}
 	if ech != nil {

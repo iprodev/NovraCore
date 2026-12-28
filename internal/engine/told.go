@@ -182,7 +182,7 @@ func tryOf(c config.Chain, a attempt) (try relay.Try, ok bool) {
 		return try, true
 	}
 	if s := a.short; s != nil {
-		try.Short = &relay.Short{Conns: s.Made, Late: s.Late, Stopped: s.Stopped, Share: s.Share, Packets: s.Packets, Setup: s.Setup}
+		try.Short = &relay.Short{Conns: s.Made, Late: s.Late, Stopped: s.Stopped, Share: s.Share, Packets: s.Packets, Setup: s.Setup, Tickets: s.Tickets, Begun: s.Begun}
 	}
 	try.LivedMS = int(a.proof.lived.Milliseconds())
 	if c := a.proof.count; c != (wire.Count{}) {

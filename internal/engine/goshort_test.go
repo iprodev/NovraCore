@@ -631,6 +631,68 @@ func TestWhenShortConnectionsHaveTheirTurn(t *testing.T) {
 	is(0, 1, 2, 3, 4, 5, 6)
 }
 
+// Of the forms of one kind that go over short connections the one that leaves each the most
+// room goes first, by what making one was seen to take, of those that come up there; then the
+// others, by what their form takes. Each kind keeps the places it had among the others, and
+// the user's own order stands.
+func TestTheFormThatLeavesTheMostRoomGoesFirst(t *testing.T) {
+	const network = "mobile 432-35"
+	const (
+		whole = iota
+		quic
+		urgent
+		split
+		disorder
+		records
+	)
+	all := cdnChains(t, nil)
+	chains := []config.Chain{all[1], all[2], all[3], all[7], all[8], all[9]}
+	m := &helloMemory{}
+	e := &Engine{log: quietLog(), cfg: Config{Memory: m}}
+	e.noteHellos("p", chains)
+	now := time.Now()
+	is := func(what string, want ...int) {
+		t.Helper()
+		want = slices.DeleteFunc(want, func(i int) bool { return !sendsForm(formOf(chains[i])) })
+		if got := e.orderFresh(chains, "", network, now); !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", what, got, want)
+		}
+	}
+	made := now.Add(-time.Minute)
+	stopped := func(i, after int) {
+		t.Helper()
+		made = made.Add(time.Second)
+		e.limitStopped(network, chains[i], transport.WayNews{Made: made, Lived: time.Second, Received: 30 << 10, Count: wire.Count{Passed: after}})
+	}
+	e.helloStopped(network, chains[whole], "") // it is by the name, as far as is known
+	is("as the forms are", whole, quic, urgent, split, disorder, records)
+	stopped(whole, 60)
+	is("one is stopped after few packets, and so may the others be", whole, quic, urgent, disorder, split, records)
+	stopped(split, 60)
+	is("another is too, which comes up there", whole, quic, split, urgent, disorder, records)
+	e.shortable(network, chains[whole]).Made(24, 24)
+	e.shortable(network, chains[split]).Made(12, 12)
+	is("that takes fewer packets to be made", split, quic, whole, urgent, disorder, records)
+	stopped(split, 45)
+	is("and is let carry fewer", whole, quic, split, urgent, disorder, records)
+	m.ordered = true
+	e.noteHellos("p", chains)
+	is("in the user's own order", whole, quic, urgent, split, disorder, records)
+}
+
+// Whether short connections may do well goes by what is left of each: where making one is
+// known to take few packets, they may where the network stops one far sooner.
+func TestWhereShortConnectionsMayDoWell(t *testing.T) {
+	for _, tc := range []struct {
+		packets, setup int
+		may            bool
+	}{{36, 0, true}, {35, 0, false}, {36, 21, true}, {36, 29, true}, {27, 11, true}, {26, 11, true}, {25, 11, false}, {20, 7, false}, {0, 11, false}} {
+		if got := enough(tc.packets, tc.setup); got != tc.may {
+			t.Errorf("stopped after %d packets, %d to make one: %v", tc.packets, tc.setup, got)
+		}
+	}
+}
+
 // With what is learned turned off nothing goes over short connections; nor does a way that
 // begins in pieces, or with its name in pieces, REALITY's too, as making each would take most
 // of what the network lets one carry.

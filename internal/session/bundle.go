@@ -122,8 +122,9 @@ func (t *tunnel) connect(ctx context.Context, what place) (*leg, error) {
 	// (Of a server of before, till it is brought up to date.)
 	t.noShorts.Store(!l.shorts)
 	lim := t.learned()
-	t.nextTakes.Store(int64(t.nextOf(l)))
-	lim.Made(setupOf(l), l.dear)
+	setup, next := setupOf(l), t.nextOf(l)
+	t.nextTakes.Store(int64(next))
+	lim.Made(setup, next)
 	if packets, on := t.overShort(lim); on {
 		return t.ofShort(l, lim, packets), nil
 	}
@@ -292,7 +293,7 @@ func (b *bundle) next() *shortDial {
 func (b *bundle) add(l *leg, h short.Hello) {
 	setup := setupOf(l)
 	if l != b.first {
-		b.lim.Made(setup, l.dear)
+		b.lim.Made(setup, b.t.nextOf(l))
 	}
 	b.mu.Lock()
 	if packets, on := b.lim.Short(); on {
@@ -321,9 +322,25 @@ func (b *bundle) add(l *leg, h short.Hello) {
 			return
 		}
 	}
-	if sc, err := b.st.Add(c, h, l.meter); err == nil { // it is closed where the stream is over
-		go b.watch(sc, again)
+	sc, err := b.st.Add(c, h, l.meter)
+	if err != nil {
+		return // the stream is over, and it is closed
 	}
+	go b.watch(sc, again)
+	if st := b.stats(); st.Made%shortSays == 0 {
+		b.t.log.Debug("short connections so far", shortAttrs(&st)...)
+	}
+}
+
+// shortSays is after how many connections the log says how they fared so far.
+const shortSays = 50
+
+// shortAttrs is what the log says of a way of short connections; nothing, of another.
+func shortAttrs(s *transport.ShortWay) []any {
+	if s == nil {
+		return nil
+	}
+	return []any{"short connections", s.Made, "late", s.Late, "stopped", s.Stopped, "stopped after packets", s.Packets, "making one takes", s.Setup, "share", s.Share, "with a ticket", s.Tickets, "TCP begun", s.Begun}
 }
 
 // usedLocked reports whether another of b's connections was made from l's port to the same

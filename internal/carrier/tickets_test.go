@@ -16,7 +16,7 @@ import (
 
 // ticketsServer is a TLS server that answers a byte with a byte, and says how many bytes of
 // each handshake it wrote.
-func ticketsServer(t *testing.T) (addr string, roots *x509.CertPool, wrote func() int, forget func()) {
+func ticketsServer(t *testing.T, most ...uint16) (addr string, roots *x509.CertPool, wrote func() int, forget func()) {
 	t.Helper()
 	s := httptest.NewUnstartedServer(http.NotFoundHandler())
 	s.StartTLS()
@@ -30,6 +30,9 @@ func ticketsServer(t *testing.T) (addr string, roots *x509.CertPool, wrote func(
 	}
 	t.Cleanup(func() { ln.Close() })
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	if len(most) > 0 {
+		cfg.MaxVersion = most[0]
+	}
 	key := func(b byte) { cfg.SetSessionTicketKeys([][32]byte{{b}}) }
 	key(1)
 	sizes := make(chan int, 16)
@@ -139,5 +142,30 @@ func TestTicketsLeaveTheCertificateOut(t *testing.T) {
 			t.Errorf("%s: and the next does not go on with the new one", f)
 		}
 		addr, roots, wrote, forget = ticketsServer(t)
+	}
+}
+
+// A server that speaks TLS 1.2 alone gives tickets of another kind, which a browser that has
+// no place for them does not say; every one connects all the same, the second time too.
+func TestTicketsOfTLS12(t *testing.T) {
+	addr, roots, wrote, _ := ticketsServer(t, tls.VersionTLS12)
+	for _, f := range []Fingerprint{FingerprintChrome, FingerprintFirefox, FingerprintSafari} {
+		keep := &Tickets{}
+		for n := range 3 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			conn, _, err := Options{Fingerprint: f, Roots: roots, Tickets: keep.At("here")}.DialTLS(ctx, "example.com", []string{"http/1.1"}, func(ctx context.Context) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			})
+			cancel()
+			if err != nil {
+				t.Fatalf("%s, connection %d: %v", f, n+1, err)
+			}
+			conn.Write([]byte{1})
+			if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+				t.Fatalf("%s, connection %d: %v", f, n+1, err)
+			}
+			t.Logf("%s, connection %d: gone on with an earlier session: %v, %d bytes", f, n+1, Resumed(conn), wrote())
+			conn.Close()
+		}
 	}
 }
