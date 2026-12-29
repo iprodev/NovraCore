@@ -1623,6 +1623,9 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 
 // said is what the log says of w: which way it is and whose, where known.
 func (w *way) said(attrs ...any) []any {
+	if w == nil {
+		return attrs
+	}
 	if w.name != "" {
 		attrs = append(attrs, "way", w.name)
 	}
