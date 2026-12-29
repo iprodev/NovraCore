@@ -383,8 +383,8 @@ type durable struct {
 
 	split bool // bytes go on all ways, not the best one
 
-	// Written and not yet read by the far end: out[0] is byte acked.
-	out     []byte
+	// Written and not yet read by the far end: the first of out is byte acked.
+	out     held
 	acked   uint64
 	written uint64
 	next    uint64 // the first byte not yet sent on any way
@@ -867,7 +867,7 @@ func (d *durable) Write(p []byte) (int, error) {
 	if d.closed {
 		return 0, d.err
 	}
-	d.out = append(d.out, p...)
+	d.out.add(p)
 	d.written += uint64(len(p))
 	d.kickCarriers()
 	return len(p), nil
@@ -2012,10 +2012,7 @@ func (d *durable) ackFrom(p []byte, at, now time.Time) bool {
 		return false
 	}
 	if read > d.acked {
-		d.out = d.out[read-d.acked:]
-		if len(d.out) == 0 {
-			d.out = nil
-		}
+		d.out.drop(int(read - d.acked))
 		d.acked = read
 		d.cond.Broadcast()
 	}
@@ -2677,7 +2674,7 @@ func (d *durable) writeLoop(w *way) {
 				if n := int(s.to - s.from); n > 0 {
 					frame = append(frame, frameData, byte((8+n)>>8), byte(8+n))
 					frame = binary.BigEndian.AppendUint64(frame, s.from)
-					frame = append(frame, d.out[s.from-d.acked:s.to-d.acked]...)
+					frame = d.out.appendTo(frame, int(s.from-d.acked), n)
 					w.goes(s, again, d.next < d.written || len(d.resend) > 0 || len(d.queue) > 0, now)
 					d.tallies(now)
 					sent = n
@@ -2851,8 +2848,8 @@ func (d *durable) nextWake(w *way) time.Duration {
 	}
 	if d.cfg.queued > 0 && !w.last && !w.short && d.waiting() > 0 && d.mayCarry(w) {
 		room := d.roomOn(w, now)
-		if in := w.flow.more(step(room)/4, room); in > 0 {
-			next = min(next, in)
+		if in := w.flow.more(max(room/32, dnsTurn/4), room); in > 0 {
+			next = min(next, in) // for a quarter of a step, and more on a quick way
 		}
 	}
 	if !d.since.IsZero() && d.ackWay() == w {

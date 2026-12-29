@@ -35,11 +35,12 @@ const (
 	// dnsTurn is the most a stream writes before the next has its turn.
 	dnsTurn = 4 << 10
 	// For any other way that has less under way than it might (roomOn), a
-	// session has one turn ahead, a part of that, no less than turnLeast and no
-	// more than turnMost.
+	// session has a part of that ahead, no less than turnLeast and no more than
+	// aheadMost, and that is a turn, which is no more than turnMost.
 	turnPart  = 16
 	turnLeast = 2 << 10
 	turnMost  = 32 << 10
+	aheadMost = 256 << 10
 	// Where there is no way it has aheadLeast; and there, and on one made of short
 	// connections, a turn is of slowTurn.
 	aheadLeast = 4 << 10
@@ -85,8 +86,8 @@ func (d *durable) ahead() (n, turn int, ok bool) {
 	if room >= d.cfg.wayWindow {
 		return 0, 0, false
 	}
-	n = min(max(room/turnPart, turnLeast), turnMost)
-	return n, n, true
+	n = min(max(room/turnPart, turnLeast), aheadMost)
+	return n, min(n, turnMost), true
 }
 
 // waiting is how many bytes wait in the session for a way, and are to: what
