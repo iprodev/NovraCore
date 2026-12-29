@@ -2165,10 +2165,11 @@ Noise channel:
 - Data frames carry their place in the session, so any way can carry any
   bytes: the far end puts them in order and drops what it had. Acks say how
   much was read (the sender frees it) and how much came in order (the sender
-  forgets it was under way). Each end keeps what it wrote until it is read,
-  up to 16 MiB, and each way has at most 4 MiB under way; on the client, from
-  core v0.85.0 on, no more than about a second of its line (§9.3, "Uploads over a
-  slow line").
+  forgets it was under way); and, where both ends have `noise.Times` (core v0.104.0),
+  when that came, by the clock of the end that says so, in 4 bytes more. Each end keeps
+  what it wrote until it is read, up to 16 MiB, and each way has at most 4 MiB under
+  way; no more than about a second of its line, on the client from core v0.85.0 on and
+  on the server from v0.104.0 (§9.3, "Downloads that leave room").
 - Each end pings each way (a token, answered with a pong that carries an
   ack): at once when it is added, after 10 s without a word, and when what
   it carries has not arrived after twice its round trip (at least 300 ms).
@@ -2277,7 +2278,8 @@ Noise channel:
   each over a connection of its own (`transport.Env.Lanes`,
   `settings.ways.lanes`, 1 to 4, 2 by default), and a new stream goes on
   the lane least busy: what it moved lately (smoothed over a second), what
-  it has written and not yet had read, and its streams. With two lanes, the
+  it has written and not yet had read, and its streams; since core v0.104.0 of
+  those lanes that answer as soon as any (§9.3). With two lanes, the
   same requests beside the download took 103 and 122 ms; beside two
   downloads they need three. The first lane is opened first; the others
   beside it, holding nothing up, and again after 10 s when one could not
@@ -2682,14 +2684,18 @@ other chains of the profile that reach a Novra server, one at a time, two
 seconds apart, one of each kind of way to each address, none that did not
 hold on this network lately (below): how long each takes to be built
 alone, from the first packet to the server's welcome, the chain in use
-measured the same way beside them. A chain that answers soon is not
+measured the same way before them. A chain that answers soon is not
 measured against: a device that tries every way of a server, again and
-again, is one a censor sees. The fastest, where it
-takes at most four fifths of the time of the one in use and 20 ms less, is
-remembered for the network, to be tried first the next time; when it
-reaches the same server, it joins the session and takes it over at once,
-with nothing open through the tunnel lost. A chain of another server is
-taken the next time the connection is made. Nothing is measured while a
+again, is one a censor sees. The first that carries what it is filled with and
+takes at most four fifths of the time of the one in use and 20 ms less (or, where
+that one could not be built, answers so much sooner) is taken, and those after it are not
+measured (core v0.104.0; the fastest of all until then): it joins the session and
+takes it over at once, with nothing open through the tunnel lost, and is
+remembered for the network, to be tried first the next time. A chain of another server is
+taken the next time the connection is made. Before each one it is looked at again whether
+the line has not stalled, no way had to be left and the session is on the way it
+was on, still slow; where not, the measuring stops, and goes on some two minutes later,
+or once it may, with those that were not measured within the half hour. Nothing is measured while a
 speed test or a look for a faster way to WARP runs. The chains over DNS are
 not measured against the others, since they are built soon and carry
 little; while one is in use, the others are tried at once, one after another (core
@@ -3713,8 +3719,10 @@ network, or by a user in their own app.
   from, and a filter goes by what came first. The next is tried where 2 s brought no answer to
   the connection itself: a text that is a whole packet of QUIC is answered as one by whoever
   gets it, which says nothing. The one behind which a connection was made last goes first the
-  next time on that network, kept between runs, and one that was answered with none made goes
-  last.
+  next time on that network, kept between runs; then those that were answered, one time in four at
+  the least, whether a connection was made or not; then those hardly tried; and last those left
+  without an answer three times and more (core v0.104.0; until then one that was answered with none
+  made went last, behind those that never were). Several addresses tried at once are one time.
 - *On each new socket and port* they go first, made anew, and again after 15 s in which
   nothing went, as a call's beginning does. They are never exchanged for that: neither where
   a port was stopped, nor where calls are known to be let through. What such ports carry is
@@ -3766,7 +3774,8 @@ What was wrong was shown by a test of v0.84.0 first, each time.
   CLOSE 400 ms on a way that takes nothing (`way.bye`), and then the sockets under
   it are closed (`wire.Meter.Cut`). A dial whose time is over is waited for 300 ms
   more, and the engine closes chains beside what it does next (`Engine.shut`).
-- *About a second of the line under way* (`internal/session/pace.go`). What a way
+- *About a second of the line under way* (`internal/session/pace.go`; in another form, and at
+  both ends, since core v0.104.0: "Downloads that leave room", below). What a way
   was given and its far end has not had waits below the session, in the order it
   was given: in the system's buffers, in the CDN's, on the line. Up to 4 MiB, it
   was 45 s of such a line, with the pings and each new request behind it, and a way
@@ -3904,6 +3913,58 @@ learned of a network, and in the reports (the form `uneven`). In China a port
 where one connection was stopped stayed shut to that client for two or three
 minutes, whatever came next: there the second form wants a way, and a port, of
 its own.
+
+**Downloads that leave room, and ways that are kept** (implemented, core v0.104.0). A log from a
+fixed line in Iran (28 December 2026) that carries some 40 KB a second showed a user who was
+connected for whom nothing worked beside a download: names were not found, no new connection
+began, and the app changed ways again and again, none of them better.
+
+- *About a second of the line under way, at both ends* (`internal/session/pace.go`). What the
+  server had given a way and the client had not had, up to 4 MiB, was over a minute of such a
+  line, and every answer, name and ping waited behind it. Both ends now have as much under way as
+  comes through in about a second (`queued`: 1 s at the server, 0.9 s at the client), counted by
+  the session's own acks and not by what the sockets say, for behind a CDN most of it waits in the
+  CDN. How quick a way is, is what came over the last round trip, or 1.5 s. How long something
+  waited is by how much longer it took to come *there* than the least that anything did, which an
+  ack that says when it came tells (`noise.Times`) though the two clocks have nothing in common:
+  how long the ack took back says how much the *other* end has under way, and with a download and
+  an upload at once neither could tell its own from the other's. Once a minute, or where nothing
+  came as soon any more for two round trips, less is under way for one, so that the path shows. A
+  way begins with 16 KiB, or as much for each second that making it took, to 64; has as much more
+  as its path is long (three quarters of that); and one over QUIC that carries over 100 KB a second
+  up to twice as much, for its packets go out in bursts where a network stops its ports. What goes
+  again over another way says nothing of how quick that one is, until something after it comes. Over
+  DNS and short connections all is as it was.
+- *Turns* (`internal/session/room.go`). While there is less than the 4 MiB, the streams write in
+  turn, a sixteenth of what may be under way each (2 to 32 KiB), and the next is the one that was
+  let write least: a stream that is new, or says little, goes before those that write on and on, by
+  up to 16 KiB. A client that has a download gives way to it: its upload waits less by as long as its
+  acks come late.
+- *A resolver's connection has a time of its own* (`carrier.Options.DialWithin`, `carrier/own.go`).
+  It takes three round trips before a name is answered over it, and was given up with the query that
+  asked for it, after 4 s: on a line where a word takes 2.5 s there and back it was never made. It has
+  20 s now, however long the queries may wait, which all share it; it is begun as soon as the client is
+  connected, and again when the session is moved to another chain; and an answer is taken for as long
+  as its query lives, 10 s, the second resolver being asked beside the first after 4 s. Resolvers that
+  carry a way over DNS are asked as before.
+- *Far is not dead.* How long a way's handshake took is what its first ping is judged by
+  (`way.trip`), at both ends: one that took longer to answer than a silent way is waited for (2.5 s)
+  was taken for one that the network had stopped, each time anew. So what is asked through the tunnel
+  is waited for by three round trips where these are longer than a second (`asks.over`).
+- *A way that is made anew keeps the session.* The connection made in the place of the one that
+  carried the session takes it at once (`durable.after`), at the server's end too, which knows it by
+  the way it came in by. Its round trip not being known yet, another was taken for the quickest, five
+  times as slow as it might be. And a way that carries much is compared with one that is idle without
+  what waits on it (`way.free`).
+- *A new stream goes where it is answered sooner* (`tunnel.pick`, `durable.answersIn`). A lane that
+  stood still carried nothing, and so was the least busy. Now a lane counts as answering later by as
+  long as an answer is due on it already, and only lanes within half as long again, and 100 ms, of the
+  quickest are looked at for the least busy.
+- *In the log*, at both ends and in debug: which way each line is of, as `scrambled:9443`, and the
+  lane; and once a minute in which a session carries something, how much went and came, how many
+  streams are open and how much waits (`session/minute.go`).
+
+MEASURED
 
 A typical ladder:
 
@@ -4440,6 +4501,8 @@ Novra is licensed under **AGPL-3.0-or-later**.
   log the engine and the programs write goes through `internal/redact`:
   addresses and names are replaced by a tag (`ip-3f2a`, `host-9c01`), the
   same within one run, so that a log can be shared and still be followed;
+  so is what comes after the host in the address of a page (`path-77b1`), where a
+  subscription has its token, and all of a link (core v0.104.0);
   ports stay, and so do the device's own loopback addresses and `0.0.0.0`.
   Nothing turns it off, debug logging included. How much is logged is a
   setting (`log.level`: debug, info, warn, error, none), changed while

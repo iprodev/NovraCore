@@ -191,7 +191,9 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 // the rules send directly, and the rules connections go by.
 func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 	r := &tunRoute{}
-	cfg := tundns.Config{Logger: e.log.With("component", "dns"), NoIPv6: s.settings.TUN.IPv4Only}
+	cfg := tundns.Config{Logger: e.log.With("component", "dns"), NoIPv6: s.settings.TUN.IPv4Only, Again: func(err error) bool {
+		return !e.out.overDNS() && !errors.Is(err, carrier.ErrNoAnswer)
+	}}
 	clients, err := e.tunnelResolvers(s.settings)
 	if err != nil {
 		return nil, err
