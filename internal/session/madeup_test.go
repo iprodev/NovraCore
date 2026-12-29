@@ -111,7 +111,7 @@ func (m *madeUp) over(l *thinLine, kind string, port int, from string, made *ato
 	client, server := net.TCPAddrFromAddrPort(netip.MustParseAddrPort(from)), &net.TCPAddr{IP: net.IPv4(203, 0, 113, 1), Port: port}
 	return func(ctx context.Context) (*leg, error) {
 		select {
-		case <-time.After(l.delay[0] + l.delay[1]):
+		case <-time.After(l.trip()):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -355,6 +355,13 @@ func (l *thinLine) stand(d time.Duration) {
 	for dir := range l.free {
 		l.free[dir] = later(l.free[dir], until)
 	}
+}
+
+// trip is how long a word takes over l there and back.
+func (l *thinLine) trip() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.delay[0] + l.delay[1]
 }
 
 // takes has a word take so long there and back over l from now on.
