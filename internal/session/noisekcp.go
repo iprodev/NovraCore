@@ -140,7 +140,8 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 	}
 	conn.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, agreed, err := s.keys.secure(conn)
+	// Each byte counts there, and how much is under way is not told by when it came.
+	secure, agreed, err := s.keys.offering(conn, offers&^noise.Times)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {

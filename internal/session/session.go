@@ -60,6 +60,11 @@ const offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMor
 // by several ways (noise.Ways), and ways let go (noise.Leave). A client
 // without a user key cannot ask.
 func (k keys) secure(rw io.ReadWriteCloser) (*noise.Conn, noise.Features, error) {
+	return k.offering(rw, offers)
+}
+
+// offering is secure, the client offering only so much.
+func (k keys) offering(rw io.ReadWriteCloser, offers noise.Features) (*noise.Conn, noise.Features, error) {
 	if k.user != nil {
 		conn, agreed, err := noise.ClientFrom(rw, k.server, k.user, offers, deviceName())
 		if agreed&noise.Ways == 0 {
@@ -471,7 +476,7 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 			offer |= noise.Leave
 		}
 		offer |= noise.Pad | noise.Fill
-		if !ServerOfBefore.Load() {
+		if !ServerOfBefore.Load() && !cfg.OverDNS {
 			offer |= noise.Times
 		}
 		if serverFillsMore {
