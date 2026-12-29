@@ -17,10 +17,9 @@ import (
 	"golang.org/x/sys/cpu"
 )
 
-// FastAES reports whether this machine's processor does AES-GCM itself. It is two and a half
-// times as quick as ChaCha20-Poly1305 there, on a server and on a phone alike; without that it
-// takes many times as long, and in a time that depends on what is sealed. So a channel goes by
-// it only where both ends have it (AES).
+// FastAES reports whether this machine's processor does AES-GCM itself, which is then more than
+// twice as quick as ChaCha20-Poly1305. Without that it takes many times as long, and in a time
+// that depends on what is sealed. So a channel goes by it only where both ends have it (AES).
 func FastAES() bool {
 	switch runtime.GOARCH {
 	case "amd64":

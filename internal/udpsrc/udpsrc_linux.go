@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -54,8 +55,12 @@ func sendFrom(at netip.Addr) []byte {
 }
 
 // canCut reports whether the system takes many packets at once (udp(7), UDP_SEGMENT). Linux
-// has it from 4.18 on; it is asked of 5 and later, as quic-go does.
+// has it from 4.18 on; it is asked of 5 and later, as quic-go does, and as there an operator
+// whose network does not get on with it says QUIC_GO_DISABLE_GSO=true.
 func canCut(fd uintptr) bool {
+	if off, err := strconv.ParseBool(os.Getenv("QUIC_GO_DISABLE_GSO")); err == nil && off {
+		return false
+	}
 	var u unix.Utsname
 	if err := unix.Uname(&u); err != nil {
 		return false

@@ -237,6 +237,13 @@ func TestManyAtOnce(t *testing.T) {
 	}
 }
 
+func TestManyAtOnceTurnedOff(t *testing.T) {
+	t.Setenv("QUIC_GO_DISABLE_GSO", "true")
+	if New(listen(t, "udp4", ":0")).TakesSegments() {
+		t.Error("they go at once")
+	}
+}
+
 func TestLately(t *testing.T) {
 	var l Lately[int]
 	at := time.Unix(1e9, 0)
