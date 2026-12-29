@@ -30,8 +30,9 @@ import (
 const (
 	// roomFirst is what a way has under way before it is known how quick it
 	// is: about what TCP sends before it hears of any; and roomLeast, the least
-	// it ever has: some seconds of the slowest line, and as much as leaves a way
-	// that is found too slow, once, room to show how quick it is.
+	// it ever has, but for the moments of flow.low: some seconds of the slowest
+	// line, and as much as leaves a way that is found too slow, once, room to show
+	// how quick it is.
 	// Of a way whose making took more than a second, it is as much for each: on a long path
 	// it is a while until any of it is heard of.
 	roomFirst = 16 << 10
@@ -41,16 +42,16 @@ const (
 	paceSpan = 1500 * time.Millisecond
 	// leastFor is for how long the least time anything took to come there stands
 	// though nothing comes in that any more, but for leastNear: the path may have
-	// got longer. Then less is under way for a moment (flow.low), lowPart of what
-	// the path holds, so that nothing waits, and it is found anew.
-	// But no longer than the least that anything took in the last longSpan and the one
-	// before. A connection made while another of its way in goes on, or did knownFor ago, begins
-	// with what is known of that, and it is looked at leastSoon after.
+	// got longer. Then, or once all that went in over about two round trips waited
+	// tooLong of what it was to (flow.aim), less is under way for a moment (flow.low),
+	// lowPart of what the path holds, so that nothing waits, and it is found anew.
+	// A connection made while another of its way in goes on, or did knownFor ago, begins with
+	// what is known of that; and what a connection begins with is looked at leastSoon after.
 	leastFor  = time.Minute
 	leastNear = 50 * time.Millisecond
 	leastSoon = 5 * time.Second
 	knownFor  = 2 * time.Second
-	longSpan  = 5 * time.Second
+	tooLong   = 1.5
 	lowPart   = 0.75
 	// pathPart is how long what goes in is to wait for what went before it at
 	// least, of what the path takes: where that is long, so is the time until
@@ -92,19 +93,17 @@ type flow struct {
 	grewAt time.Time
 	// took is how long what came last took until that was known here, knownAt; of
 	// that, queued is what it waited for this flow's own, as far as is known: what
-	// it took to come there less the least anything did, last at leastAt.
+	// it took to come there less the least anything did, last at leastAt. That is looked
+	// at anew at lookAt.
 	took, queued, least time.Duration
 	// rest is what is left of took, over the last few acks: what it takes there and back
 	// besides waiting for this flow's own.
-	rest             time.Duration
-	knownAt, leastAt time.Time
+	rest                     time.Duration
+	knownAt, leastAt, lookAt time.Time
 	// lately is the least that anything took to come there since latelyAt, in this
 	// round trip or two, and in those before.
 	lately   [2]time.Duration
 	latelyAt time.Time
-	// long is the same over the last longSpan, since longAt, and the one before.
-	long   [2]time.Duration
-	longAt time.Time
 	// path is what the way there and back takes with nothing waiting at either
 	// end: what the first of it took, and by how much least changed since.
 	path time.Duration
@@ -213,21 +212,19 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	if f.leastAt.IsZero() {
 		f.path, least = f.took, there
 	}
-	if f.longAt.IsZero() {
-		f.long[1] = there
-	}
-	if now.Sub(f.longAt) >= longSpan {
-		f.long, f.longAt = [2]time.Duration{f.long[1], there}, now
-	}
-	f.long[1] = min(f.long[1], there)
 	switch {
-	case f.leastAt.IsZero(), f.low && g.low:
-		// What is lost, and lost again as it goes again, holds up all that went after it for some
-		// seconds: that is no longer path. So nothing came sooner for a while either.
-		f.least, f.leastAt, f.low = min(there, f.long[0], f.long[1]), now, false
-		f.lately, f.latelyAt = [2]time.Duration{f.least, f.least}, now
+	case f.leastAt.IsZero():
+		f.least, f.leastAt, f.lookAt = there, now, now.Add(leastSoon)
+		f.lately, f.latelyAt = [2]time.Duration{there, there}, now
 	case there < f.least+leastNear:
-		f.least, f.leastAt, f.low = min(f.least, there), now, false
+		f.least, f.leastAt, f.lookAt, f.low = min(f.least, there), now, now.Add(leastFor), false
+	case f.low && g.low && !g.at.Before(f.leastAt):
+		// What is lost, and lost again as it goes again, holds up all that went after it for some
+		// seconds: that is no longer path. So it is taken for twice as long as it was at the most,
+		// and what goes in from now on tells whether it is, or longer yet.
+		most := f.least + max(f.path, leastNear)
+		f.least, f.leastAt, f.lookAt, f.low = min(there, most), now, now.Add(leastFor), there > most
+		f.lately, f.latelyAt = [2]time.Duration{f.least, f.least}, now
 	}
 	f.queued = min(max(there-f.least, 0), f.took)
 	if rest := f.took - f.queued; f.rest == 0 || rest < f.rest {
@@ -246,7 +243,7 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 // first may be what waits there of the connection before it, which goes on for a while. It is
 // looked at again before long, for the path may be another by now.
 func (f *flow) is(k known, now time.Time) {
-	f.least, f.leastAt, f.path = k.least, now.Add(leastSoon-leastFor), k.path
+	f.least, f.leastAt, f.lookAt, f.path = k.least, k.at, now.Add(leastSoon), k.path
 	f.lately, f.latelyAt = [2]time.Duration{k.least, k.least}, now
 }
 
@@ -295,12 +292,13 @@ func (f *flow) room(c *durableConfig, now time.Time) int {
 	case !known:
 		return min(max(int(n), cmp.Or(f.first, roomFirst)), c.wayWindow)
 	case !f.low && float64(f.under) >= n:
-		f.low = now.Sub(f.leastAt) >= leastFor || f.lately[0]-f.least > 2*aim
+		f.low = !now.Before(f.lookAt) || f.lately[0]-f.least > time.Duration(tooLong*float64(aim))
 	}
+	least := roomLeast
 	if f.low {
-		n = r * max(lowPart*rest.Seconds(), c.queued.Seconds()/8)
+		n, least = r*max(lowPart*rest.Seconds(), c.queued.Seconds()/8), dnsTurn
 	}
-	return min(max(int(n), roomLeast), c.wayWindow)
+	return min(max(int(n), least), c.wayWindow)
 }
 
 // more is in how long there is room for n more bytes, though nothing is heard until then; 0

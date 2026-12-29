@@ -460,14 +460,23 @@ func TestWhatGoesAgainIsTaken(t *testing.T) {
 // taken for a path that takes as long, not even as it is looked for how long that is, once a
 // minute: ten times as much would be under way for the next minute, all that is said behind it,
 // and another connection taken for much quicker. But a path that did get longer is known by it
-// before long.
+// before long, as it is looked at or between.
 func TestAStallIsNoLongPath(t *testing.T) {
 	const (
-		rate  = 20_000 // bytes a second
 		short = 230 * time.Millisecond
 		long  = 2200 * time.Millisecond
 	)
-	for _, longer := range []bool{false, true} {
+	for _, tc := range []struct {
+		name   string
+		rate   float64 // bytes a second
+		longer bool
+		at     time.Duration // 0: as it is looked at
+	}{
+		{"all held up as it is looked at", 20_000, false, 0},
+		{"longer as it is looked at", 20_000, true, 0},
+		{"longer between, 20 KB/s", 20_000, true, 20 * time.Second},
+		{"longer between, 40 KB/s", 40_000, true, 20 * time.Second},
+	} {
 		type piece struct {
 			n           int
 			g           given
@@ -482,7 +491,10 @@ func TestAStallIsNoLongPath(t *testing.T) {
 		var stood time.Time // since when all is held up, or the path is long
 		var most time.Duration
 		came := 0
-		for ; now.Before(start.Add(4 * time.Minute)); now = now.Add(5 * time.Millisecond) {
+		for ; stood.IsZero() || now.Sub(stood) < 100*time.Second; now = now.Add(5 * time.Millisecond) {
+			if now.Sub(start) > 3*time.Minute {
+				t.Fatalf("%s: it is not looked at", tc.name)
+			}
 			for len(under) > 0 && !under[0].told.After(now) {
 				p := under[0]
 				under = under[1:]
@@ -493,14 +505,14 @@ func TestAStallIsNoLongPath(t *testing.T) {
 			}
 			for f.under < f.room(&serverDurable, now) {
 				n := step(f.room(&serverDurable, now))
-				if f.low && stood.IsZero() {
-					if stood = now; longer {
+				if stood.IsZero() && (tc.at == 0 && f.low || tc.at > 0 && now.Sub(start) >= tc.at) {
+					if stood = now; tc.longer {
 						path = long
 					}
 				}
-				free = later(free, now).Add(time.Duration(float64(n) / rate * 1e9))
+				free = later(free, now).Add(time.Duration(float64(n) / tc.rate * 1e9))
 				comes := free.Add(path / 2)
-				if held := stood.Add(2600 * time.Millisecond); !longer && !stood.IsZero() && comes.Before(held) {
+				if held := stood.Add(2600 * time.Millisecond); !tc.longer && !stood.IsZero() && comes.Before(held) {
 					comes = held
 				}
 				last = later(last, comes)
@@ -510,14 +522,11 @@ func TestAStallIsNoLongPath(t *testing.T) {
 				most = max(most, free.Sub(now))
 			}
 		}
-		if stood.IsZero() {
-			t.Fatal("it was not looked for how long the path is")
+		if !tc.longer && most > 2*time.Second {
+			t.Errorf("%s: up to %v waited after that", tc.name, most.Round(10*time.Millisecond))
 		}
-		if !longer && most > 2*time.Second {
-			t.Errorf("after all was held up once, up to %v waited", most.Round(10*time.Millisecond))
-		}
-		if got := float64(came) / (4*time.Minute - stood.Sub(start) - 40*time.Second).Seconds() / rate; longer && got < 0.85 {
-			t.Errorf("once the path is long, %.0f %% of what the line carries came", 100*got)
+		if got := float64(came) / 60 / tc.rate; tc.longer && got < 0.85 {
+			t.Errorf("%s: %.0f %% of what the line carries came", tc.name, 100*got)
 		}
 	}
 }

@@ -3931,12 +3931,14 @@ began, and the app changed ways again and again, none of them better.
   waited is by how much longer it took to come *there* than the least that anything did, which an
   ack that says when it came tells (`noise.Times`) though the two clocks have nothing in common:
   how long the ack took back says how much the *other* end has under way, and with a download and
-  an upload at once neither could tell its own from the other's. Once a minute, or where nothing
-  came as soon any more for two round trips, less is under way for one, so that the path shows. What
+  an upload at once neither could tell its own from the other's. Once a minute, 5 s
+  after a way began, and once all that went in for two round trips waited half as long again as it was to,
+  less is under way for a moment, so that the path shows. What
   TCP loses, and loses again as it goes again, holds up all that went after it for two seconds and
   more: that is no longer path, nor is what comes all at once in the end quickly carried. So a path
-  is taken for twice as long as before at the most, how quick a way is by the whole of the time that
-  what came was under way for, and how late the acks come by a part of each. (Taken for a path of 1.5 s
+  is taken for twice as long as before at the most, and where that is not enough what goes in from then
+  on tells whether it is longer yet; how quick a way is, is judged by the whole of the time that what came
+  was under way for, and how late the acks come by a part of each. (Taken for a path of 1.5 s
   in place of a quarter of one, such a stop had the server put several times as much ahead of all that was
   said, and move the session to its other connection, which seemed much quicker, and back, each time
   sending all again.) A way begins with 16 KiB, or as much for each second that making it took, to 48; has as much more
