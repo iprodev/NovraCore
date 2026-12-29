@@ -25,6 +25,7 @@ Nothing else is different from the version named above but what is in
   it when a packet might have left and there was nothing to put into one; and keeps
   it, with what is under way, where the far end's port alone has changed. Where its
   address has too another is made, as quic-go makes its own anew.
+- `send_queue.go`: 64 packets may wait for the system to take them, not 8.
 - `internal/ackhandler/packet.go`, `sent_packet_handler.go`: what a `Controller`
   keeps with a packet, and the calls to it. ECN is off with one: it is not told of it.
 - `config_test.go`, and our own `moved_test.go` and
