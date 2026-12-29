@@ -31,6 +31,9 @@ type madeUp struct {
 	ks    keys
 	serve func(s net.Conn)
 	said  logged // what both ends log
+
+	mu    sync.Mutex
+	conns []net.Conn // all there were
 }
 
 // logged holds what is logged.
@@ -71,7 +74,15 @@ func newMadeUp(t *testing.T) *madeUp {
 	m.cfg.Logger = m.logger("server")
 	var cancel context.CancelFunc
 	m.ctx, cancel = context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	t.Cleanup(func() {
+		// One may be being made yet, or be read from: these have no deadlines.
+		cancel()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, c := range m.conns {
+			c.Close()
+		}
+	})
 	return m
 }
 
@@ -118,6 +129,9 @@ func (m *madeUp) over(l *thinLine, kind string, port int, from string, made *ato
 		made.Add(1)
 		up, down := l.pipe(0), l.pipe(1)
 		c, s := rawConn{thinConn{down, up}, client, server}, rawConn{thinConn{up, down}, server, client}
+		m.mu.Lock()
+		m.conns = append(m.conns, c, s)
+		m.mu.Unlock()
 		go func() {
 			defer s.Close()
 			if sec, err := HandshakeFrom(s, cfg, from); err == nil {
