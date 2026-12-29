@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,11 +82,14 @@ type testWriter struct{ t *testing.T }
 
 func (w testWriter) Write(p []byte) (int, error) { return w.t.Output().Write(p) }
 
-// rawConn is a thinConn as a net.Conn.
-type rawConn struct{ thinConn }
+// rawConn is a thinConn as a net.Conn, between two addresses.
+type rawConn struct {
+	thinConn
+	local, remote *net.TCPAddr
+}
 
-func (rawConn) LocalAddr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 40000} }
-func (rawConn) RemoteAddr() net.Addr             { return &net.TCPAddr{IP: net.IPv4(203, 0, 113, 1), Port: 443} }
+func (c rawConn) LocalAddr() net.Addr            { return c.local }
+func (c rawConn) RemoteAddr() net.Addr           { return c.remote }
 func (rawConn) SetDeadline(time.Time) error      { return nil }
 func (rawConn) SetReadDeadline(time.Time) error  { return nil }
 func (rawConn) SetWriteDeadline(time.Time) error { return nil }
@@ -97,8 +101,12 @@ func fairLine(rate float64, trip time.Duration) *thinLine {
 }
 
 // over is what makes a connection to the server over l, as TCP does: a word there and back
-// before anything goes. made counts them.
-func (m *madeUp) over(l *thinLine, made *atomic.Int32) func(ctx context.Context) (*leg, error) {
+// before anything goes. made counts them. The server sees the client at from, and knows the
+// way in by its kind and port.
+func (m *madeUp) over(l *thinLine, kind string, port int, from string, made *atomic.Int32) func(ctx context.Context) (*leg, error) {
+	cfg := m.cfg
+	cfg.Way, cfg.Port = kind, port
+	client, server := net.TCPAddrFromAddrPort(netip.MustParseAddrPort(from)), &net.TCPAddr{IP: net.IPv4(203, 0, 113, 1), Port: port}
 	return func(ctx context.Context) (*leg, error) {
 		select {
 		case <-time.After(l.delay[0] + l.delay[1]):
@@ -107,11 +115,11 @@ func (m *madeUp) over(l *thinLine, made *atomic.Int32) func(ctx context.Context)
 		}
 		made.Add(1)
 		up, down := l.pipe(0), l.pipe(1)
-		c, s := rawConn{thinConn{down, up}}, rawConn{thinConn{up, down}}
+		c, s := rawConn{thinConn{down, up}, client, server}, rawConn{thinConn{up, down}, server, client}
 		go func() {
 			defer s.Close()
-			if sec, err := Handshake(s, m.cfg); err == nil {
-				Run(m.ctx, sec, m.cfg, func(_ context.Context, s net.Conn) { io.Copy(s, s) })
+			if sec, err := HandshakeFrom(s, cfg, from); err == nil {
+				Run(m.ctx, sec, cfg, func(_ context.Context, s net.Conn) { io.Copy(s, s) })
 			}
 		}()
 		stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -157,7 +165,7 @@ func TestAFarWayIsNotTakenForStopped(t *testing.T) {
 		m := newMadeUp(t)
 		var made atomic.Int32
 		env := transport.Env{Trial: transport.NewGate(), Keep: transport.NewKeeper()}
-		far := m.over(fairLine(1e6, 3200*time.Millisecond), &made)
+		far := m.over(fairLine(1e6, 3200*time.Millisecond), "scrambled", 9443, "192.0.2.1:40000", &made)
 		first, second := m.tunnel(far, env), m.tunnel(far, env)
 		defer env.Keep.Close()
 		defer first.Close()
@@ -190,6 +198,148 @@ func TestAFarWayIsNotTakenForStopped(t *testing.T) {
 			if l := m.said.with(words); len(l) > 0 {
 				t.Errorf("%d times: %s", len(l), l[0])
 			}
+		}
+	})
+}
+
+// carriedBy is which way carries the session of d now, as says tells of it.
+func carriedBy(d *durable, says func(w *way) string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.primary == nil {
+		return "none"
+	}
+	return says(d.primary)
+}
+
+// The way that carries the session has its connection made anew every 28 seconds, before the
+// network stops it, and another beside it takes five times as long to answer. The new
+// connection has the session at once, though nothing was asked on it yet: at neither end is
+// it on the slow one for a moment.
+func TestARenewedWayKeepsTheSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMadeUp(t)
+		var made, madeFar atomic.Int32
+		env := transport.Env{Trial: transport.NewGate(), Keep: transport.NewKeeper()}
+		defer env.Keep.Close()
+		far := m.tunnel(m.over(fairLine(1e6, 1200*time.Millisecond), "cdn", 443, "192.0.2.2:40000", &madeFar), env)
+		env.Renew = transport.Renewal{After: [2]time.Duration{28 * time.Second, 28 * time.Second}}
+		near := m.tunnel(m.over(fairLine(1e6, 230*time.Millisecond), "scrambled", 9443, "192.0.2.1:40000", &made), env)
+		defer far.Close()
+		defer near.Close()
+		s, err := near.OpenStream(m.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := far.Warm(m.ctx); err != nil {
+			t.Fatal(err)
+		}
+		slow := func() *way {
+			far.mu.Lock()
+			defer far.mu.Unlock()
+			return far.lane0().own
+		}
+		d := near.current().d
+		server := func() *durable {
+			m.cfg.Sessions.mu.Lock()
+			defer m.cfg.Sessions.mu.Unlock()
+			for _, s := range m.cfg.Sessions.byName {
+				return s.d
+			}
+			return nil
+		}()
+		var most time.Duration
+		over := make(chan struct{})
+		go func() {
+			for {
+				most = max(most, asks(s, 200))
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-over:
+					over <- struct{}{}
+					return
+				}
+			}
+		}()
+		time.Sleep(3 * time.Second)
+		var looks, client, serves int
+		for made.Load() <= 20 {
+			time.Sleep(20 * time.Millisecond)
+			looks++
+			if own := slow(); carriedBy(d, func(w *way) string {
+				if w == own {
+					return "slow"
+				}
+				return ""
+			}) == "slow" {
+				client++
+			}
+			if carriedBy(server, func(w *way) string { return w.name }) == "cdn:443" {
+				serves++
+			}
+		}
+		over <- struct{}{}
+		<-over
+		if client > 0 || serves > 0 {
+			t.Errorf("in twenty renewals the session was on the slow way for %v at the client's end and %v at the server's", time.Duration(client)*20*time.Millisecond, time.Duration(serves)*20*time.Millisecond)
+		}
+		if most > 600*time.Millisecond {
+			t.Errorf("an answer took %v", most)
+		}
+		t.Logf("%d looks, most %v, %d and %d connections", looks, most, made.Load(), madeFar.Load())
+	})
+}
+
+// So it is at the server's end, which is not told that the one is made in the other's place,
+// where a word came on the slow way just as the client let the one before go.
+func TestTheServerKeepsToARenewedWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newDurable(clientDurable, testLogger("client")), newDurable(serverDurable, testLogger("server"))
+		defer a.Close()
+		defer b.Close()
+		open := streamsOver(t, a, b, func(s net.Conn) { io.Copy(s, s) })
+		join := func(l *thinLine, name string) (client, server *way) {
+			t.Helper()
+			up, down := l.pipe(0), l.pipe(1)
+			hasClient, hasServer := a.hasReceived(), b.hasReceived()
+			client, err := a.attachWay(thinConn{down, up}, hasServer, wayOptions{leaves: true, times: true, fills: true, pads: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, err = b.attachWay(thinConn{up, down}, hasClient, wayOptions{leaves: true, times: true, fills: true, pads: true, mayAsk: true, name: name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return client, server
+		}
+		near, far := fairLine(1e6, 230*time.Millisecond), fairLine(1e6, 1200*time.Millisecond)
+		old, _ := join(near, "scrambled:9443")
+		_, slow := join(far, "cdn:443")
+		s := open()
+		defer s.Close()
+		for range 10 {
+			if took := asks(s, 100); took > 300*time.Millisecond {
+				t.Fatalf("an answer took %v", took)
+			}
+			// Until a word came on the slow one a moment ago.
+			for since := time.Hour; since > 20*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+				b.mu.Lock()
+				since = time.Since(slow.heard)
+				b.mu.Unlock()
+			}
+			own, _ := join(near, "scrambled:9443")
+			a.tookPlace(own, old)
+			a.retire(old)
+			old = own
+			go asks(s, 100)
+			for range 60 {
+				time.Sleep(10 * time.Millisecond)
+				if on := carriedBy(b, func(w *way) string { return w.name }); on != "scrambled:9443" {
+					t.Fatalf("the server's end is on %s", on)
+				}
+			}
+			time.Sleep(3 * time.Second)
 		}
 	})
 }

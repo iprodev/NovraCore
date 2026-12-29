@@ -529,6 +529,8 @@ type way struct {
 	rtt      time.Duration
 	// made is wayOptions': what a ping of it is waited for by until one was answered (trip).
 	made time.Duration
+	// place is the way in whose place it was made (tookPlace).
+	place *way
 	// minRTT is the shortest round trip seen within minRTTWindow, at
 	// minAt: what the way takes without the bytes queued on it.
 	minRTT    time.Duration
@@ -1481,7 +1483,7 @@ func (w *way) owedSince() time.Time {
 func (d *durable) stopCarrying(w *way) {
 	w.leaving = true
 	if d.primary == w {
-		d.primary = d.best()
+		d.primary = d.after(w)
 	}
 	d.kickCarriers()
 	if a := d.ackWay(); a != nil && a != w {
@@ -1538,7 +1540,12 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 	d.ways = slices.DeleteFunc(d.ways, func(o *way) bool { return o == w })
 	d.addResend(w.spans())
 	if d.primary == w {
-		d.primary = d.best()
+		d.primary = d.after(w)
+	}
+	for _, o := range d.ways {
+		if o.place == w {
+			o.place = nil
+		}
 	}
 	if len(d.ways) == 0 {
 		d.waitForWay()
@@ -1651,6 +1658,34 @@ func (d *durable) best() *way {
 		}
 	}
 	return b
+}
+
+// anewFor is how long after it was made a connection counts as the one that was made in
+// another's place, at the server's end, which is not told.
+const anewFor = 15 * time.Second
+
+// tookPlace notes that w was made in old's place, over the same way.
+func (d *durable) tookPlace(w, old *way) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w.place = old
+}
+
+// after is what carries the session's bytes once w does no more: the connection that was
+// made in its place over the same way, though it has answered nothing yet, for it was just
+// made and takes as long as the one before; and where there is none, the best there is. The
+// server knows such a one by the way it came in by. Under mu.
+func (d *durable) after(w *way) (to *way) {
+	for _, o := range d.ways {
+		if o == w || o.leaving || o.stalled {
+			continue
+		}
+		anew := o.place == w || d.cfg.follows > 0 && w.name != "" && o.name == w.name && o.began.After(w.began) && time.Since(o.began) < anewFor
+		if anew && (to == nil || o.began.After(to.began)) {
+			to = o
+		}
+	}
+	return cmp.Or(to, d.best())
 }
 
 // reconsider moves the session's bytes off a way over DNS to any other

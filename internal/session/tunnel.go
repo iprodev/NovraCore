@@ -1409,6 +1409,7 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 	ln.own, ln.addr = own, addrOf(l)
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
+	cs.d.tookPlace(own, old)
 	if owed && !how.stale {
 		t.tell(transport.WayNews{Addr: addrOf(l), Lane: ln.n})
 		go t.judge(ln, cs, old, oldAddr, began, false)
@@ -1618,6 +1619,7 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 	ln.own, ln.addr = own, addrOf(l)
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
+	cs.d.tookPlace(own, old)
 	if !asked {
 		// Where the network stops each after so long it does so to the new one too, before
 		// it is known whether it stopped this one (judge).
