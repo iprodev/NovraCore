@@ -53,14 +53,17 @@ func shortKnobs(t *testing.T, whole time.Duration) {
 	setKnobs(func() { wholeEvery, carriesWithin, bestFirst, bestLook = whole, 4*time.Second, time.Hour, time.Hour })
 }
 
-// on is which of the profile's ways the session is on; -1, none.
+// on is which of the profile's ways the session is on; -1, none. XHTTP's does not say to
+// which address it goes: it is told by its stages.
 func (b *kindsBench) on() int {
 	ch, over := b.e.out.active(), b.e.Status().Chain
 	if ch == nil {
 		return -1
 	}
 	own, _ := ownOf(ch)
-	return slices.IndexFunc(b.p.Chains, func(c config.Chain) bool { return c.Stages() == over && c.Server() == own.Addr.String() })
+	return slices.IndexFunc(b.p.Chains, func(c config.Chain) bool {
+		return c.Stages() == over && (!own.Addr.IsValid() || c.Server() == own.Addr.String())
+	})
 }
 
 // Every connection of every way is stopped after 90 KB: more than a way is filled with, so
