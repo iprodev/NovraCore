@@ -4311,6 +4311,16 @@ those of the user's and the servers' that work, or a few others. The sockets go
 outside the tunnel. A page with a pin, one at an address and one over plain HTTP go
 over a plain connection, and one at a server of its own as well at first.
 
+A page may have a picture, which an app shows beside its name (core v0.105.0,
+`internal/control/icons.go`). The page's answer says only which (`Novra-Icon`, the
+first 32 digits of its SHA-256): on a network that stops each connection after 35 to
+51 packets the whole of that answer has to stay small. The picture, a PNG of 100 KB
+and 512 pixels a side at the most, is at the page's address with `/icon` at the end, and
+is fetched as the page is, once the page was fetched and taken up, where it is another
+than the one that is kept. Nothing waits for it, and nothing is said of one that does not
+come or is not the one named; where nothing was connected it is asked for again as soon
+as something is.
+
 A page that gives links (a subscription: a panel's page for a customer) can
 offer one that holds them all and says where they came from:
 `novra://A.B?sub=ADDRESS&name=TITLE`, the payloads of its links with a dot
