@@ -54,6 +54,7 @@ const (
 	MethodProfilesRefresh     = "profiles.refresh"
 	MethodSubscriptionsSet    = "subscriptions.set"
 	MethodSubscriptionsDelete = "subscriptions.delete"
+	MethodSubscriptionsIcon   = "subscriptions.icon"
 	MethodProfilesPing        = "profiles.ping"
 	MethodAddress             = "engine.address"
 	MethodGeoReset            = "geo.reset"

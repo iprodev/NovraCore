@@ -78,6 +78,8 @@ type Subscription struct {
 	// what the page has to tell them (Announce).
 	Support  string `json:"support,omitempty"`
 	Announce string `json:"announce,omitempty"`
+	// Icon is the picture the page shows for itself (Novra-Icon), by its name (IconName).
+	Icon string `json:"icon,omitempty"`
 }
 
 // Subscriptions returns the profiles' subscriptions, by profile ID.

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/config"
@@ -165,14 +166,22 @@ func TestWhatTheAppReads(t *testing.T) {
 	ask("settings.put, back", "settings.put", map[string]any{"settings": changed})
 
 	// A subscription of two servers, as the panel gives it: under the
-	// page's title, with what is left of the account and how often to
-	// fetch it again. Named by the user, and kept in a backup, which is
-	// taken back; then taken away whole.
+	// page's title and with its picture, with what is left of the account
+	// and how often to fetch it again. Named by the user, and kept in a
+	// backup, which is taken back; then taken away whole.
 	all := testpeer.ExitsProfile("novra-c1", "s1", "s2")
 	all.Name = "Ali"
 	de := testpeer.ExitsProfile("novra-c1-de", "s1")
 	de.Name = "Frankfurt"
+	icon := must(base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAE0lEQVR42mMQ2bLqPz7MMDIUAAA/2JxBDaZNxwAAAABJRU5ErkJggg=="))
+	iconSum := sha256.Sum256(icon)
+	iconName := hex.EncodeToString(iconSum[:16])
 	page := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/icon") {
+			w.Write(icon)
+			return
+		}
+		w.Header().Set("Novra-Icon", iconName)
 		w.Header().Set("Subscription-Userinfo", "upload=1073741824; download=3221225472; total=10737418240; expire=1798761600")
 		w.Header().Set("Profile-Update-Interval", "6")
 		w.Header().Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte("Novra")))
@@ -187,7 +196,13 @@ func TestWhatTheAppReads(t *testing.T) {
 	subURL := page.URL + "/sub/token#pin=" + hex.EncodeToString(pin[:])
 	named = []string{subURL, "https://panel.example/sub/token#pin=00"}
 	ask("profiles.import, subscription", "profiles.import", map[string]any{"url": subURL})
+	for until := time.Now().Add(20 * time.Second); !strings.Contains(must(s.Call("profiles.list", "")), iconName); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("the subscription's picture does not come")
+		}
+	}
 	ask("profiles.list, subscription", "profiles.list", nil)
+	ask("subscriptions.icon", "subscriptions.icon", map[string]any{"icon": iconName})
 	ask("subscriptions.set", "subscriptions.set", map[string]any{"url": subURL, "hours": 12, "name": "Mine"})
 	ask("profiles.list, subscription named", "profiles.list", nil)
 	ask("backup.export", "backup.export", nil)

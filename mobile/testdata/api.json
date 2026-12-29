@@ -63,6 +63,7 @@
           "expires": "2027-01-01T00:00:00Z",
           "fetched": "2026-01-02T03:04:05Z",
           "hours": 12,
+          "icon": "bb9149688cad02c94523370d1d3b027f",
           "name": "Mine",
           "origin": "novra-c1",
           "title": "Novra",
@@ -95,6 +96,7 @@
           "expires": "2027-01-01T00:00:00Z",
           "fetched": "2026-01-02T03:04:05Z",
           "hours": 12,
+          "icon": "bb9149688cad02c94523370d1d3b027f",
           "name": "Mine",
           "origin": "novra-c1-de",
           "title": "Novra",
@@ -809,6 +811,7 @@
         "every_h": 6,
         "expires": "2027-01-01T00:00:00Z",
         "fetched": "2026-01-02T03:04:05Z",
+        "icon": "bb9149688cad02c94523370d1d3b027f",
         "title": "Novra",
         "total": 10737418240,
         "up": 1073741824,
@@ -827,6 +830,7 @@
         "every_h": 6,
         "expires": "2027-01-01T00:00:00Z",
         "fetched": "2026-01-02T03:04:05Z",
+        "icon": "bb9149688cad02c94523370d1d3b027f",
         "title": "Novra",
         "total": 10737418240,
         "up": 1073741824,
@@ -864,6 +868,7 @@
         "expires": "2027-01-01T00:00:00Z",
         "fetched": "2026-01-02T03:04:05Z",
         "hours": 12,
+        "icon": "bb9149688cad02c94523370d1d3b027f",
         "name": "Mine",
         "title": "Novra",
         "total": 10737418240,
@@ -884,6 +889,7 @@
         "expires": "2027-01-01T00:00:00Z",
         "fetched": "2026-01-02T03:04:05Z",
         "hours": 12,
+        "icon": "bb9149688cad02c94523370d1d3b027f",
         "name": "Mine",
         "title": "Novra",
         "total": 10737418240,
@@ -1135,6 +1141,9 @@
   "settings.put": null,
   "settings.put, back": null,
   "subscriptions.delete": null,
+  "subscriptions.icon": {
+    "png": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAE0lEQVR42mMQ2bLqPz7MMDIUAAA/2JxBDaZNxwAAAABJRU5ErkJggg=="
+  },
   "subscriptions.set": null,
   "warp.now": {
     "api": [

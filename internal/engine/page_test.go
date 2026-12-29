@@ -4,6 +4,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -34,6 +35,8 @@ const (
 	pageHost  = "page.novra.test"
 	otherHost = "elsewhere.novra.test"
 	pageBody  = "novra://a-link\n"
+	// pictureBody is how large the page's picture is.
+	pictureBody = 80 << 10
 	// Where the CDN of these tests is, and an address on the local network.
 	pageAtCDN, pageNear = "127.0.0.2", "127.0.0.3"
 )
@@ -44,6 +47,7 @@ type webSite struct {
 	port  int
 	conf  *tls.Config
 	stops string // "reset", "page" or "silence" for a name that is stopped; "" for none
+	most  int    // how much each connection may bring down before it is stopped, as stops says; 0 all
 
 	mu    sync.Mutex
 	conns []string // each: where, and how much its first record had
@@ -87,6 +91,8 @@ func (s *webSite) at(t *testing.T, ip string) *webSite {
 		case "/sub":
 			w.Header().Set("Profile-Title", r.Header.Get("User-Agent"))
 			io.WriteString(w, pageBody)
+		case "/sub/icon":
+			w.Write(make([]byte, pictureBody))
 		case "/moved":
 			http.Redirect(w, r, fmt.Sprintf("https://%s:%d/sub", otherHost, s.port), http.StatusFound)
 		default:
@@ -117,6 +123,10 @@ func (s *webSite) at(t *testing.T, ip string) *webSite {
 				s.conns = append(s.conns, fmt.Sprint(ip, " ", n))
 				s.mu.Unlock()
 				// One that begins a name, whole or not, is stopped.
+				if s.most > 0 {
+					served.conns <- &stoppedConn{Conn: &begunConn{Conn: c, b: first}, left: s.most, silent: s.stops == "silence"}
+					return
+				}
 				if name := bytes.Contains(first, []byte(pageHost[:1])) && n > 64; !name || s.stops == "" {
 					served.conns <- &begunConn{Conn: c, b: first}
 					return
@@ -191,6 +201,28 @@ func (c *begunConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return c.Conn.Read(p)
+}
+
+// stoppedConn is a connection that is let through for so many bytes, and no further.
+type stoppedConn struct {
+	net.Conn
+	left   int
+	silent bool
+}
+
+func (c *stoppedConn) Write(p []byte) (int, error) {
+	if n := min(len(p), c.left); n > 0 {
+		c.left -= n
+		if _, err := c.Conn.Write(p[:n]); err != nil {
+			return 0, err
+		}
+	}
+	if c.left == 0 && !c.silent {
+		c.Conn.(*begunConn).Conn.(*net.TCPConn).SetLinger(0)
+		c.Close()
+		return 0, net.ErrClosed
+	}
+	return len(p), nil
 }
 
 // pageEngine is an engine that looks names up to at, or not at all.
@@ -294,6 +326,48 @@ func TestAPageThatIsStoppedByItsName(t *testing.T) {
 			}
 			if chains := cdnChains(t, nil); e.helloWaits("wifi home", chains[7]) {
 				t.Error("the ways through a CDN are not to go in the forms that hide their names")
+			}
+		})
+	}
+}
+
+// A picture that belongs to a page comes as the page does. Where the network stops every
+// connection after so much of it, it does not come; it is then not asked for again in each
+// form, nor is anything learned of them.
+func TestAPicture(t *testing.T) {
+	for _, stops := range []string{"", "reset", "silence"} {
+		t.Run(cmp.Or(stops, "nothing stops it"), func(t *testing.T) {
+			s := newWebSite(t, stops, pageHost).at(t, pageAtCDN)
+			if stops != "" {
+				s.most = 40 << 10
+			}
+			e := pageEngine(pageAtCDN)
+			if f, _, err := s.fetch(t, e, "/sub"); err != nil || string(f.Body) != pageBody {
+				t.Fatalf("the page: %q, %v", f.Body, err)
+			}
+			s.what()
+			ctx, cancel := context.WithTimeout(t.Context(), pageAsked+time.Second)
+			defer cancel()
+			began := time.Now()
+			b, err := e.FetchPicture(ctx, s.url("/sub/icon"), "", nil, pictureBody)
+			took := time.Since(began).Round(10 * time.Millisecond)
+			if (err == nil) != (stops == "") || err == nil && len(b) != pictureBody {
+				t.Errorf("%d bytes after %v, %v", len(b), took, err)
+			}
+			if stops == "reset" && took > time.Second {
+				t.Errorf("it was given up after %v", took)
+			}
+			if conns, _ := s.what(); len(conns) != 1 {
+				t.Errorf("it was asked for over %q", conns)
+			}
+			if known := e.knownOn("wifi home"); known.Stops() || known.Goes() != "" {
+				t.Errorf("known of the network: stops %v, goes %q", known.Stops(), known.Goes())
+			}
+			if stops != "" {
+				return
+			}
+			if _, err := e.FetchPicture(ctx, s.url("/sub/icon"), "", nil, pictureBody-1); !errors.Is(err, ErrLarge) {
+				t.Errorf("one that is too large: %v", err)
 			}
 		})
 	}

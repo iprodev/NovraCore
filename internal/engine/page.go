@@ -62,11 +62,26 @@ const (
 // as the ways through a CDN do. of are the ways the page gave before, whose servers
 // may say how those begin.
 func (e *Engine) FetchPage(ctx context.Context, raw, accept, agent string, of []config.Chain) (Fetched, error) {
+	return e.fetchPage(ctx, raw, accept, agent, of, false)
+}
+
+// FetchPicture gets a picture that belongs to a subscription's page, of most bytes at the
+// most, as FetchPage gets the page. It is many times as large as that, which came just before:
+// where the connection was let through and the picture does not come whole, it is stopped for
+// how much it is. It is then not asked for in another form, and nothing is learned from that.
+func (e *Engine) FetchPicture(ctx context.Context, raw, agent string, of []config.Chain, most int64) ([]byte, error) {
+	f, err := e.fetchPage(atMost(ctx, most), raw, "image/png", agent, of, true)
+	return f.Body, err
+}
+
+func (e *Engine) fetchPage(ctx context.Context, raw, accept, agent string, of []config.Chain, picture bool) (Fetched, error) {
 	return e.fetch(ctx, raw, accept, agent, func(ctx context.Context, u *url.URL, pin []byte) (Fetched, error) {
 		if u.Scheme != "https" || pin != nil || net.ParseIP(u.Hostname()) != nil {
 			return fetchWith(ctx, u.String(), accept, agent, &http.Transport{TLSClientConfig: pinnedTo(u.Hostname(), pin), DialContext: e.dialPlainly})
 		}
-		return e.newPage(ctx, u, accept, agent, of).get(ctx)
+		p := e.newPage(ctx, u, accept, agent, of)
+		p.picture = picture
+		return p.get(ctx)
 	})
 }
 
@@ -81,6 +96,7 @@ type page struct {
 	url           *url.URL
 	host          string
 	accept, agent string
+	picture       bool // that belongs to the page (FetchPicture)
 
 	ways  transport.CDNWays // as they go on the network
 	forms []string          // in the order they are tried in
@@ -266,7 +282,7 @@ func (p *page) get(ctx context.Context) (Fetched, error) {
 		case <-ctx.Done():
 			return Fetched{}, cmp.Or(failure, ctx.Err())
 		case <-tick.C:
-			due = due || last.stands(last == tries[0])
+			due = due || !(p.picture && last.asked()) && last.stands(last == tries[0])
 		case o := <-outcomes:
 			running--
 			o.over = true
@@ -275,7 +291,7 @@ func (p *page) get(ctx context.Context) (Fetched, error) {
 			case o.err == nil:
 				p.got(o.pageTry, tries)
 				return o.f, nil
-			case errors.As(o.err, &said):
+			case errors.As(o.err, &said), errors.Is(o.err, ErrLarge), p.picture && o.asked():
 				return Fetched{}, o.err
 			}
 			p.e.log.Debug("a page did not come", "form", o.form, "at the CDN", o.atCDN, "steps", o.steps.String(), "err", o.err)
@@ -289,6 +305,12 @@ func (p *page) get(ctx context.Context) (Fetched, error) {
 			failure, due = cmp.Or(failure, o.err), true
 		}
 	}
+}
+
+// asked reports whether the page itself was asked for: a connection was made, and TLS on it.
+func (t *pageTry) asked() bool {
+	_, ok := t.steps.Milliseconds()[phase.Handshake]
+	return ok
 }
 
 // stands reports whether the try gets no further, and the next is to begin beside it.
@@ -306,7 +328,7 @@ func (t *pageTry) stands(first bool) bool {
 	if first {
 		least = max(least, stillFor)
 	}
-	if _, asked := at[phase.Handshake]; asked {
+	if t.asked() {
 		least = pageAsked
 	}
 	return took-time.Duration(last)*time.Millisecond >= least
@@ -367,11 +389,11 @@ func (p *page) at(t *pageTry) (list []transport.Address, together bool) {
 }
 
 // try asks for the page as t says, and, behind a decoy that was let through and then
-// stopped, behind another again.
+// stopped, behind another again; not for a picture, which may be stopped for how much it is.
 func (p *page) try(ctx context.Context, t *pageTry) (Fetched, error) {
 	for tries := 1; ; tries++ {
 		f, shown, err := p.once(ctx, t)
-		if err == nil || shown == "" || ctx.Err() != nil || !nsession.Stopped(err) {
+		if err == nil || shown == "" || p.picture || ctx.Err() != nil || !nsession.Stopped(err) {
 			return f, err
 		}
 		p.ways.NameFailed(shown)

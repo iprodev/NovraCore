@@ -32,6 +32,17 @@ type Fetched struct {
 	Header http.Header
 }
 
+// ErrLarge is a page that gives more than is taken of it.
+var ErrLarge = errors.New("the page is too large")
+
+// mostKey is where a context has how many bytes are taken of a page at the most (atMost).
+type mostKey struct{}
+
+// atMost has a page fetched with ctx be n bytes long at the most, in the place of fetchMost.
+func atMost(ctx context.Context, n int64) context.Context {
+	return context.WithValue(ctx, mostKey{}, n)
+}
+
 // Fetch gets a page over HTTPS (or HTTP): through the tunnel while
 // connected, where a censor sees nothing of it, and else, or where that
 // fails, directly. A URL whose fragment is pin=HEX trusts the one
@@ -70,7 +81,7 @@ func (e *Engine) fetch(ctx context.Context, raw, accept, agent string, directly 
 			}
 			return e.out.DialStream(ctx, dst)
 		}})
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || errors.Is(err, ErrLarge) {
 			return f, err
 		}
 		e.log.Debug("a page could not be fetched through the tunnel: fetching it directly", "err", err)
@@ -170,12 +181,19 @@ func fetchWith(ctx context.Context, raw, accept, agent string, tr *http.Transpor
 	if resp.StatusCode != http.StatusOK {
 		return Fetched{}, &pageStatusError{resp.Status}
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, fetchMost+1))
+	most, ok := ctx.Value(mostKey{}).(int64)
+	if !ok {
+		most = fetchMost
+	}
+	if resp.ContentLength > most {
+		return Fetched{}, ErrLarge
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, most+1))
 	if err != nil {
 		return Fetched{}, err
 	}
-	if len(body) > fetchMost {
-		return Fetched{}, errors.New("the page is too large")
+	if int64(len(body)) > most {
+		return Fetched{}, ErrLarge
 	}
 	return Fetched{Body: body, Header: resp.Header}, nil
 }

@@ -101,6 +101,7 @@ func (s *Server) importBackup(access Access, p BackupImportParams) (BackupImport
 		}
 	}
 
+	defer s.lookForIcons()
 	if p.Replace {
 		kept, err := s.Store.Profiles()
 		if err != nil {

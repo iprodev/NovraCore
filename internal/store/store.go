@@ -428,6 +428,11 @@ func (s *Store) PutSettings(settings config.Settings) error {
 // write replaces the file at path with data, in one step. The new file is
 // made readable by its owner alone, as temporary files are.
 func (s *Store) write(path string, data []byte) error {
+	return s.writeAs(path, append(data, '\n'))
+}
+
+// writeAs is write for what is no text, and is kept as it is.
+func (s *Store) writeAs(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-*")
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -440,7 +445,7 @@ func (s *Store) write(path string, data []byte) error {
 			os.Remove(name)
 		}
 	}()
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		return fmt.Errorf("store: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
