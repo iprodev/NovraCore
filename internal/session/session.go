@@ -671,6 +671,18 @@ func (c *counted) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteBuffers is Write for what is in pieces (pieces).
+func (c *counted) WriteBuffers(v [][]byte) (int, error) {
+	if c.isCut() {
+		return 0, errCut
+	}
+	n, err := writePieces(c.rw, v)
+	if n > 0 && c.count != nil {
+		c.count(0, n)
+	}
+	return n, err
+}
+
 func (c *counted) Close() error { return c.rw.Close() }
 
 func smuxConfig() *smux.Config {
