@@ -1,72 +1,70 @@
 name: check
 
-# Every Go package of the core, checked and tested; and package mobile
-# bound for Android to see that it still can be. (The engine as Linux's
-# system service is tested by linux.yml, run by hand while only Android is
-# released.)
+# In the lab, one test by turns: of some branches or commits, as often as it takes to see
+# whether one fails more than the other, with the tests of other packages going on beside it
+# as they do where all are run.
 #
-# Once for a pull request, not again for main after it: a release sees that
-# its content was checked (release.yml), and has this run only where it was
-# not.
+#   gh api -X POST repos/OWNER/NovraCore/actions/workflows/check.yml/dispatches -f ref=lab \
+#     -f 'inputs[test]=TestWaysThatNeverHold' -f 'inputs[refs]=main BRANCH' -f 'inputs[times]=3'
 on:
-  pull_request:
   workflow_dispatch:
-  workflow_call:
+    inputs:
+      test:
+        description: The test, as -run has it
+        default: TestWaysThatNeverHold
+      package:
+        description: The package it is in
+        default: internal/e2e
+      beside:
+        description: Packages whose tests go on beside it (empty = none)
+        default: internal/engine internal/session
+      refs:
+        description: Branches or commits
+        default: main
+      times:
+        description: How often each, on each of eight machines
+        default: "3"
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  turns:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: gofmt
-        run: make fmt-check
-      - name: licences (headers and dependencies)
-        run: make license-check
-      - name: vet
-        run: make vet
-      - name: Pebble, Let's Encrypt's test authority, for package certs
-        run: go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
-      - name: test
-        run: PATH="$PATH:$(go env GOPATH)/bin" make race
-      - name: test as root (the tunnel device, on this runner's kernel)
-        # With the modules the steps before fetched: left to itself root
-        # keeps its own and fetches every one of them again.
-        run: sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" make test-root
-
-  bind:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: the engine as an Android app has it
-        run: make bind && unzip -l dist/novra.aar
-
-  # All of it passed: noted by the content that was checked, the commit's
-  # tree, which a release of the same content looks for.
-  tested:
-    needs: [check, bind]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - id: at
+      - name: the test, by turns
+        env:
+          TEST: ${{ inputs.test }}
+          PACKAGE: ${{ inputs.package }}
+          BESIDE: ${{ inputs.beside }}
+          REFS: ${{ inputs.refs }}
+          TIMES: ${{ inputs.times }}
         run: |
-          set -euo pipefail
-          tree=$(git rev-parse 'HEAD^{tree}')
-          mkdir -p "$RUNNER_TEMP/tested"
-          echo "$tree" | tee "$RUNNER_TEMP/tested/tested.txt"
-          echo "name=tested-$tree" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.at.outputs.name }}
-          path: ${{ runner.temp }}/tested/tested.txt
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
+          set -uo pipefail
+          w="$RUNNER_TEMP/turns"; mkdir -p "$w"
+          for r in $REFS; do
+            n=${r//\//_}
+            git worktree add -q --detach "$w/$n" "$(git rev-parse -q --verify "origin/$r" || git rev-parse "$r")"
+            (cd "$w/$n" && go test -race -c -o "$w/$n.test" "./$PACKAGE" && for b in $BESIDE; do go test -race -c -o "$w/$n.${b//\//_}" "./$b"; done)
+          done
+          for i in $(seq "$TIMES"); do for r in $REFS; do
+            n=${r//\//_}; others=()
+            for b in $BESIDE; do
+              (cd "$w/$n/$b" && exec "$w/$n.${b//\//_}" -test.timeout 30m >/dev/null 2>&1) & others+=($!)
+            done
+            sleep 5
+            if (cd "$w/$n/$PACKAGE" && "$w/$n.test" -test.run "$TEST" -test.timeout 15m -test.v > "$w/out.txt" 2>&1); then echo "TURN $r passed"; else echo "TURN $r FAILED"; fi
+            grep -E '^ +[a-z_]+_test\.go:' "$w/out.txt" | cut -c1-200 | sed "s/^/$n /" | tail -20
+            [ ${#others[@]} -gt 0 ] && kill "${others[@]}" 2>/dev/null; wait 2>/dev/null
+          done; done
