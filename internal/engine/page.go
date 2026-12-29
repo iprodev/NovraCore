@@ -70,6 +70,13 @@ func (e *Engine) FetchPage(ctx context.Context, raw, accept, agent string, of []
 	})
 }
 
+// FetchPicture gets a picture that belongs to a subscription's page as FetchPage gets the
+// page, of most bytes at the most.
+func (e *Engine) FetchPicture(ctx context.Context, raw, agent string, of []config.Chain, most int64) ([]byte, error) {
+	f, err := e.FetchPage(atMost(ctx, most), raw, "image/png", agent, of)
+	return f.Body, err
+}
+
 // dialPlainly makes a connection straight over the network, outside any tunnel.
 func (e *Engine) dialPlainly(ctx context.Context, _, address string) (net.Conn, error) {
 	return e.names.Dial(ctx, sockmark.Dialer(), "tcp", address)
@@ -275,7 +282,7 @@ func (p *page) get(ctx context.Context) (Fetched, error) {
 			case o.err == nil:
 				p.got(o.pageTry, tries)
 				return o.f, nil
-			case errors.As(o.err, &said):
+			case errors.As(o.err, &said), errors.Is(o.err, ErrLarge):
 				return Fetched{}, o.err
 			}
 			p.e.log.Debug("a page did not come", "form", o.form, "at the CDN", o.atCDN, "steps", o.steps.String(), "err", o.err)

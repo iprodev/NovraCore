@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -73,6 +74,9 @@ type SubscriptionView struct {
 	Hours int `json:"hours,omitempty"`
 	// EveryHours is how often the page asks to be fetched again.
 	EveryHours float64 `json:"every_h,omitempty"`
+	// Icon is the page's picture, by the name subscriptions.icon gives it for, once it
+	// was fetched (icons.go).
+	Icon string `json:"icon,omitempty"`
 }
 
 // RefreshResult is what profiles.refresh did.
@@ -83,11 +87,14 @@ type RefreshResult struct {
 	Changed bool `json:"changed"`
 }
 
-func viewOf(sub store.Subscription) *SubscriptionView {
+func (s *Server) viewOf(sub store.Subscription) *SubscriptionView {
 	if sub.URL == "" {
 		return nil
 	}
-	return &SubscriptionView{URL: sub.URL, Fetched: sub.Fetched, Up: sub.Up, Down: sub.Down, Total: sub.Total, Expires: sub.Expires,
+	if !s.Store.HasIcon(sub.Icon) {
+		sub.Icon = ""
+	}
+	return &SubscriptionView{Icon: sub.Icon, URL: sub.URL, Fetched: sub.Fetched, Up: sub.Up, Down: sub.Down, Total: sub.Total, Expires: sub.Expires,
 		Title: sub.Title, Name: sub.Name, Customer: sub.Customer, Support: sub.Support, Announce: sub.Announce, Hours: sub.Hours, EveryHours: sub.Every.Hours()}
 }
 
@@ -127,8 +134,8 @@ func (s *Server) fetchProfiles(ctx context.Context, url string) ([]config.Profil
 	return eachOnce(profiles), sub, nil
 }
 
-// userinfo reads Subscription-Userinfo, Profile-Update-Interval and
-// Profile-Title.
+// userinfo reads Subscription-Userinfo, Profile-Update-Interval,
+// Profile-Title and what else a panel says beside them.
 func userinfo(h http.Header, sub *store.Subscription) {
 	for part := range strings.SplitSeq(h.Get("Subscription-Userinfo"), ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
@@ -159,6 +166,7 @@ func userinfo(h http.Header, sub *store.Subscription) {
 	sub.Customer = titleOf(h.Get("Novra-Customer"))
 	sub.Support = supportOf(h.Get("Support-Url"))
 	sub.Announce = announceOf(h.Get("Announce"))
+	sub.Icon = iconOf(h.Get("Novra-Icon"))
 }
 
 // supportOf reads a Support-Url: an https, http or tg address, or a
@@ -251,6 +259,7 @@ func (s *Server) importURL(ctx context.Context, p ImportParams) (any, error) {
 
 // importAs stores one of a page's profiles, under the ID asked for.
 func (s *Server) importAs(profile config.Profile, sub store.Subscription, p ImportParams) (any, error) {
+	defer s.lookForIcons()
 	sub.Origin = profile.ID
 	profile.ID = p.ID
 	if err := s.Store.PutProfile(profile, p.Replace); err != nil {
@@ -328,6 +337,7 @@ func (s *Server) dueNow() chan struct{} {
 // gives are taken away. It returns the profiles' IDs, in the page's order,
 // and whether any profile is not what it was.
 func (s *Server) takeUp(url string, profiles []config.Profile, fresh store.Subscription) ([]string, bool, error) {
+	defer s.lookForIcons()
 	had := map[string]string{} // the page's ID: the stored one
 	hours, name := 0, ""
 	for id, sub := range s.Store.Subscriptions() {
@@ -536,6 +546,7 @@ func (s *Server) setSubscription(ctx context.Context, p SubscriptionParams) (any
 
 // deleteSubscription takes away every profile the page at URL gave.
 func (s *Server) deleteSubscription(p SubscriptionURLParams) error {
+	defer s.lookForIcons()
 	found := false
 	for id, sub := range s.Store.Subscriptions() {
 		if sub.URL != p.URL {
@@ -568,10 +579,13 @@ func dueEvery(sub store.Subscription) time.Duration {
 	return max(every, subscriptionLeast)
 }
 
-// KeepSubscriptions fetches every page again when it is due, until ctx is
-// done. A profile changed while connected over it is taken the next time
-// it connects.
+// KeepSubscriptions fetches every page again when it is due, and their
+// pictures (keepIcons), until ctx is done. A profile changed while
+// connected over it is taken the next time it connects.
 func (s *Server) KeepSubscriptions(ctx context.Context) {
+	var icons sync.WaitGroup
+	icons.Go(func() { s.keepIcons(ctx) })
+	defer icons.Wait()
 	for {
 		done := map[string]bool{}
 		for id, sub := range s.Store.Subscriptions() {
@@ -614,23 +628,7 @@ func (s *Server) KeepSubscriptions(ctx context.Context) {
 // fetchPage gets a subscription's page through the engine, or, where there is
 // none, as one would directly that knows what the store does.
 func (s *Server) fetchPage(ctx context.Context, url string) (engine.Fetched, error) {
-	eng := s.Engine
-	if eng == nil {
-		eng = engine.New(engine.Config{Memory: s.Store, Logger: s.logger()})
-		if settings, err := s.Store.Settings(); err == nil {
-			eng.ApplyCDN(settings.CDN)
-		}
-	}
-	// The ways it gave before say how those through a CDN begin.
-	var of []config.Chain
-	for id, sub := range s.Store.Subscriptions() {
-		if sub.URL != url {
-			continue
-		}
-		if p, err := s.Store.Profile(id); err == nil {
-			of = append(of, p.Chains...)
-		}
-	}
+	eng, of := s.fetcher(url)
 	return eng.FetchPage(ctx, url, "text/plain", s.agent(), of)
 }
 

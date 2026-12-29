@@ -57,6 +57,9 @@ type Server struct {
 	// due wakes KeepSubscriptions: a page is to be fetched now.
 	dueOnce sync.Once
 	due     chan struct{}
+	// icons wakes keepIcons.
+	iconsOnce sync.Once
+	icons     chan struct{}
 }
 
 // Access is what a connection may do.
@@ -377,7 +380,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		out := make([]ProfileSummary, 0, len(profiles))
 		for _, p := range profiles {
 			sum := Summary(p)
-			sum.Subscription = viewOf(subs[p.ID])
+			sum.Subscription = s.viewOf(subs[p.ID])
 			if s.Engine != nil {
 				sum.Unwritten = s.Engine.Unwritten(p.Chains)
 			}
@@ -436,6 +439,13 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		}
 		return s.importBackup(access, p)
 
+	case MethodSubscriptionsIcon:
+		var p IconParams
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		return s.icon(p)
+
 	case MethodSubscriptionsDelete:
 		var p SubscriptionURLParams
 		if err := decode(params, &p); err != nil {
@@ -465,6 +475,7 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		if err := decode(params, &p); err != nil {
 			return nil, err
 		}
+		defer s.lookForIcons()
 		return nil, s.Store.DeleteProfile(p.ID)
 
 	case MethodProfilesImport:
