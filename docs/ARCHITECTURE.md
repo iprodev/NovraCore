@@ -3974,7 +3974,34 @@ began, and the app changed ways again and again, none of them better.
   lane; and once a minute in which a session carries something, how much went and came, how many
   streams are open and how much waits (`session/minute.go`).
 
-MEASURED
+Measured with the real programs on a line of 40 KB a second each way, 230 ms there and back, that
+loses 2 % (three runs of each, a minute and a half; core v0.103.0 beside it), one, three and eight
+downloads going on:
+
+| | v0.103.0 | `ssh` | `scrambled` | `quic` | `cdn` |
+|---|---|---|---|---|---|
+| messages answered within 3 s | under 1 % | 99.5 to 100 % | 99.3 to 100 % | 99.8 to 100 % | 97.6 to 99 % |
+| names, asked by the tunnel device, within 3 s | 1 of 90 | 99.7 to 100 % | 99.7 to 100 % | 99.7 to 100 % | 96.9 to 99.3 % |
+| first byte over a new TLS connection within 8 s | none | 100 % | 100 % | 100 % | 100 % |
+| the downloads, KB/s (v0.103.0) | | 31 (30) | 31 (31) | 32 (35) | 29 (26) |
+
+What they lose over QUIC is what the rest has now, which had nothing before: with messages alone
+beside them they carry 34.7 KB a second (35.7). Over two lanes 98.4 % of the messages were in time,
+in 84 runs; in one it was 58 %, where one lane, the chat on it, had a fifth of the line. With an upload
+beside the download, that has 14 to 20 KB a second (5 to 15), and the download 25 to 29 (20 to 34): over
+QUIC some 8 % less than before, for the upload does not wait behind it any more.
+
+| names | v0.103.0 | now |
+|---|---|---|
+| 2.5 s there and back | none is ever found | all: the first after 2.5 to 7.6 s, half of the next in 2.5 s; over `cdn` and `quic` none takes 4.6 s, over `ssh` and `scrambled` one in five takes 4 to 9 s, most of them while another way is made and filled |
+| forty at once as it connects, beside three downloads: the slowest | 1.3 to 1.9 s | 0.9 to 1.9 s |
+| a line that stands still for 6 s of every 30 | 96.9 % over `ssh`, all over the others | 99.5 %, and 1 of 2,244 not |
+| a good line, the first | 0.2 s | 0.06 to 0.08 s |
+
+Every connection stopped for good amid a download: it goes on as soon as before, but over QUIC on the
+thin line 0.7 s later, for there each was taken for stopped before it was. Twenty phones that download
+from one server at 40 MB a second together: 9.7 s of a processor for each GB over QUIC (10.8), 5.2 over
+scrambled TCP (6.4), and 120 and 99 MB of memory (150 and 122).
 
 A typical ladder:
 
