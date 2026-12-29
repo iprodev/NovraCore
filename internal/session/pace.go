@@ -50,12 +50,18 @@ const (
 	// least, of what the path takes: where that is long, so is the time until
 	// what was lost comes again, and what came meanwhile is not known of before.
 	pathPart = 0.75
-	// burstsFrom: a way over QUIC (flow.bursts) that carries more than this a second may
-	// have more under way, to twice as much at twice this. It holds back by itself what the
-	// path has no room for, so that little of it waits there; and where the network stops
-	// one of its ports after the other, all that comes in a second does in some moments of
-	// it, for each of which there is to be enough.
+	// What the server sends on a way that carries more than quickFrom a second (flow.loose)
+	// may have more under way, to twice as much at twice this: on such a line it does not
+	// wait for long, and where that is far and loses much, more is held up behind what was
+	// lost. burstsFrom is that of a way over QUIC, which holds back by itself what the path
+	// has no room for, so that little of it waits there; and where the network stops one of
+	// its ports after the other, all that comes in a second does in some moments of it, for
+	// each of which there is to be enough.
+	quickFrom  = 400 << 10
 	burstsFrom = 100 << 10
+	// growsBy is how much quicker a way is found again and again while it is not known yet
+	// how quick it is (flow.grew).
+	growsBy = 1.25
 )
 
 // flow is what is under way somewhere, and how quickly it comes through. It is
@@ -71,6 +77,11 @@ type flow struct {
 	// went; what was found before says only how quick the flow is at the least.
 	quick float64
 	full  bool
+	// grew is how quick it was found, at grewAt, when that last was a quarter more than
+	// before: while it is, how quick it is is still being found, and anything that says it
+	// is quicker is believed at once. A zero grewAt: it is found.
+	grew   float64
+	grewAt time.Time
 	// took is how long what came last took until that was known here, knownAt; of
 	// that, queued is what it waited for this flow's own, as far as is known: what
 	// it took to come there less the least anything did, last at leastAt.
@@ -87,8 +98,9 @@ type flow struct {
 	low bool
 	// first is what may be under way before it is known how quick it is; 0, roomFirst.
 	first int
-	// bursts: it is over QUIC, at the server's end (burstsFrom).
-	bursts bool
+	// loose is how quick it has to be for more to be under way (quickFrom); 0, however
+	// quick it is there is not.
+	loose float64
 }
 
 // stood is how much of a flow had come at a time, by the far end's clock, and when
@@ -149,6 +161,13 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 		f.quick = max(f.quick, r) // it says only how little went in
 	case !f.full:
 		f.full, f.quick = true, max(f.quick, r)
+		f.grew, f.grewAt = f.quick, now
+	case !f.grewAt.IsZero():
+		if f.quick = max(f.quick, r); f.quick >= f.grew*growsBy {
+			f.grew, f.grewAt = f.quick, now
+		} else if g.at.Sub(f.grewAt) > f.took {
+			f.grewAt = time.Time{}
+		}
 	default:
 		f.quick += (min(r, 4*f.quick) - f.quick) * float64(n) / came
 	}
@@ -195,8 +214,8 @@ func (f *flow) takes(now time.Time) time.Duration {
 // as much as what the far end sends has its word of that wait there.
 func (f *flow) aim(c *durableConfig) time.Duration {
 	rest, queued := f.took-f.queued, c.queued
-	if f.bursts {
-		queued = time.Duration(float64(queued) * min(max(f.quick/burstsFrom, 1), 2))
+	if f.loose > 0 {
+		queued = time.Duration(float64(queued) * min(max(f.quick/f.loose, 1), 2))
 	}
 	left := queued - rest
 	if c.yields {
