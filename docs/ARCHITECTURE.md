@@ -4001,6 +4001,13 @@ eight downloads, 99.5 % of the messages were in time, and in none fewer than 95.
 beside the download, that has 13 to 17 KB a second (5 to 15), and the downloads 23 to 30 (20 to 34),
 for the upload does not wait behind them any more; 96.7 to 99.5 % of the messages are in time then.
 
+On the lines the BBR of core v0.102.0 was measured on, and on ones of 2 and of 60 Mbit/s, the downloads carry
+95 to 120 % of what they did, but for four: where 1 % is lost and the network stops each port of the
+QUIC way after some fifty packets 94 %, and over `cdn`, whose far end sends as TCP does by itself, 94 % with
+2 % lost, 90 % with 3 % and 84 % where that is a quarter of a second away. There TCP stands still for a second and more
+again and again, and has less to catch up with; 96 to 97 % of the messages are in time, where one in
+a hundred was.
+
 | names | v0.103.0 | now |
 |---|---|---|
 | 2.5 s there and back | none is ever found | all: the first after 4.0 to 4.8 s; of the next, over `cdn` and `quic` 93 % within 4 s and none in more than 4.8, over `ssh` and `scrambled` three in four within 4 s and none in more than 6.3, most of the slow ones while another way is made and filled |
