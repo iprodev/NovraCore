@@ -1105,7 +1105,9 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   key in the link (`user_key`), `Noise_IK_25519_ChaChaPoly_BLAKE2s` with the
   prologue `novra/2`, so the server knows the user (§8.5); without one, as
   in links made before users existed, `Noise_NK_25519_ChaChaPoly_BLAKE2s`
-  with `novra/1`.
+  with `novra/1`. What comes after the handshake is sealed with AES-256-GCM where
+  both ends' processors do that themselves (core v0.105.0, "What a phone costs a
+  server", §8.5).
 - **KCP** for reliability, tuned for tiny MTUs and long RTTs. Its send
   window is 64 KB of packets of the link's size (64 to 256 packets: 72 in
   TXT answers, 151 in AAAA, 256 in A), and each end receives up to 256, so
@@ -1721,8 +1723,10 @@ bytes:
   too each is left before ("A port left before it is stopped" and "A port that
   begins as a call does", §9.3). Where the
   QUIC way is to look like nothing, `obfs` gives a password: every packet is
-  a random nonce and the packet XORed with ChaCha20 under a key from it, so
-  that no QUIC header or name is seen. How much each end sends, and how fast,
+  a random nonce and the packet, over which ChaCha20's stream under a key from it is
+  XORed: all of one of the handshake's, and since core v0.105.0 the first 64 bytes of any
+  other, in which its header is, for the rest is random as QUIC seals it. So no QUIC
+  header or name is seen. How much each end sends, and how fast,
   is Novra's own to decide ("The way over QUIC sends by BBR", below); a steady
   rate that the user names, as some tools have, is not done.
 - **One link, every way.** A user's link is one profile with a chain for
@@ -2144,7 +2148,8 @@ a break. 4: one session over several ways at once; the panel's repository.
 **Moving between ways, and several at once (phases 3 and 4).** A session
 outlives the connection that carries it, and can be carried by several at
 once. A user's client offers `noise.Ways` in its handshake (one byte of
-flags in the first message's payload, which servers before it ignore); a
+flags in the first message's payload, which servers before it ignore, and since
+core v0.105.0 a second, the payload's last); a
 server that keeps sessions (`session.Sessions`, one for every way it has)
 answers with the features it takes after the refusal byte, which clients
 before it ignore. Links without a user key (NK) cannot ask. (`noise.Resume`
@@ -2351,9 +2356,11 @@ Noise channel:
     were lost, and how long an answer took (`control`, `packets sent`, `lost`,
     `round trip`): until then nobody knew how many the lines of Iran lose.
   - *What it costs.* A gigabyte takes as much of the processor as before, at both
-    ends, and as much memory. Packets leave together, a millisecond apart, whatever
+    ends, and as much memory. Packets leave together, some time apart, whatever
     is acknowledged meanwhile: each time costs more than the packets do, and
-    without that an upload took a tenth more of a phone's processor.
+    without that an upload took a tenth more of a phone's processor. It is as long as six
+    packets take at the pace, one to four milliseconds (core v0.105.0; one, until then), so
+    that on a slow line they leave one by one.
     Up to 64 may leave together (core v0.104.1). Until then it was 8, as many as
     wait in quic-go for the system to take them, and one phone got no more than
     some 57 Mbit/s over a line of a gigabit 20 ms away; now 280, as by NewReno.
@@ -2371,6 +2378,35 @@ Noise channel:
 
   A page takes 9.2 s in place of 12 straight to a server that is stopped so, and
   16.9 in place of 19.1 through a CDN. WARP goes by quic-go's own, as before.
+- **What a phone costs a server** (core v0.105.0). Much of a server's work for a phone over the
+  scrambled ways was to hide what was random already, and to hand the system one packet after
+  another; and each connection held its buffers for as long as it was there, quiet or not.
+  - *What is sealed is not hidden again.* After its first pieces scrambled TCP hides of each
+    message the length alone (§9.3), and scrambled QUIC of each packet the first 64 bytes, but for
+    the handshake's. The keys are made with another label than before, so an end from before gets
+    no answer, as one that does not hold the secret, and goes on to its other ways.
+  - *AES-256-GCM where both ends' processors do it* (`noise.AES`, `noise.FastAES`): each says so
+    in the handshake, and what comes after it is sealed so, with the keys the handshake made; with
+    ChaCha20-Poly1305 anywhere else, and with an end from before. It goes 1,180 MB a second in
+    place of 540.
+  - *Many packets at once* (`udpsrc.WriteSegments`, `udpway.Segments`). On Linux 5 and later what
+    leaves together of a QUIC connection, scrambled or not, is given to the system as one, which
+    cuts it into packets (`UDP_SEGMENT`). Where a card or a line does not take that they go one by
+    one from then on, and always do with `QUIC_GO_DISABLE_GSO=true` in the server's environment.
+  - *Buffers while they are of use.* What reads a way, what writes it, the channel and smux borrow
+    theirs once something has come, or is to go, and give them back.
+
+  Measured by turns on one machine of two processors, which twenty phones downloading together
+  kept busy (100 ms, half of them losing 1 %), and with a hundred phones that had each fetched a
+  page and were quiet for four minutes:
+
+  | | v0.104.0 | v0.105.0 |
+  |---|---|---|
+  | scrambled TCP, of a processor for each GB | 6.7 to 8.2 s | 3.5 to 3.7 s |
+  | scrambled QUIC | 12.9 to 14.7 s | 8.6 to 10.6 s |
+  | memory for each quiet phone, scrambled TCP | 1,544 KB | 328 KB |
+  | the same, scrambled QUIC | 1,467 KB | 602 KB |
+  | one phone over QUIC, 1 Gbit/s and 20 ms | 54 to 59 Mbit/s | 284 to 288 Mbit/s |
 - **Ways let go, and connections renewed** (core v0.45.0). Where the
   handshake also agreed on `noise.Leave` (a client offers it with
   `noise.Ways`; a server from v0.45.0 takes it), either end can let one of
@@ -3473,11 +3509,18 @@ three, or 7 with the smaller hello, and one to end.
   more connection of a way that is there, of each number one, and begins none. Where the
   response has no answer the client says the same inside, over the connection there is; after
   two of those in a row it does so from the start.
-- *One address at a time.* The address that answered last has a second to itself before the
-  next is tried beside it; before, 180 ms, and four connections over TCP were begun for each
-  that was of use. One counts as good only once the server itself answered there, not as soon
-  as TLS was made, and no more where it does not; one that refuses the name (403, an address
-  of some of the CDN's customers alone) is tried last for six hours, and the next at once.
+- *One address at a time.* The address that answered last is alone for twice as long as a
+  connection there takes, and 0.3 s, a second at the least and four at the most, before the next
+  is tried beside it (core v0.105.0; a second, whatever it takes, until then, and before core
+  v0.100.0 180 ms, when four connections over TCP were begun for each that was of use). How long
+  it takes is learned, a quarter of each told. One counts as good only once the server itself
+  answered there, not as soon as TLS was made, and no more where it does not; but one that
+  answered another connection in the last five seconds stays the good one (core v0.105.0), for
+  where a line stands still for a moment it says nothing of the address that one connection, of
+  many that are made, came to nothing. Nor do the others help there: as long as it is one of those,
+  they are begun 1.2 s apart, for any connection through the CDN, and not as many as there are
+  within 6 s. One that refuses the name (403, an address of some of the CDN's customers alone) is
+  tried last for six hours, and the next at once.
 - *What making one takes is learned apart* (`limits.Made`): a connection's number and share are
   said as it is begun, and so its share goes by those before it: the middle of the last eight,
   the first left out, which had the certificates sent, unless three in a row had; and without
@@ -3514,6 +3557,12 @@ said, each network two to five times:
 | 111 to 171: a download | 543 to 551 KB/s | 764 to 813 KB/s |
 | all together have 150 packets, and 35 more a second; every way, HTTP/3 closed | 69 to 75 %, a page in 11 to 14 s | 98 to 99 %, 1.4 to 1.5 s |
 | none is | a page in 1.4 to 1.5 s | the same |
+
+On a line that carries 40 KB a second each way, 230 ms there and back, that loses 2 % and stops
+each connection after 35 to 51 packets (core v0.105.0, v0.104.0 beside it): of the messages 84 to
+97 % are answered within 3 s (67 to 70), with 33 addresses of the CDN 89 to 96 (70); and for each
+connection that was of use 1.02 to 1.07 are begun (1.67). On the line of 110 ms, where it stands
+still for 4 s of every 20, 1.12 to 1.26 are (1.93).
 
 **Each way for itself** (implemented, core v0.99.0). What was learned of how much a connection
 carries, and that short ones were of no use, had been one for all the ways of a kind, whatever
@@ -3868,14 +3917,17 @@ XHTTP over HTTP/2 and HTTP/3, QUIC, WebRTC, REALITY, scrambled TCP, SSH.
 try whether a network leaves alone what it does not know: it does to TCP
 what the quic way's scrambling does to QUIC's packets, so that the two can be
 compared. From the first byte to the last each side is random: a nonce, and
-then what is sent XORed with ChaCha20's stream under a key from the way's
-secret, which the links carry. No header, no name and no length is seen that
+then what is sent, over which ChaCha20's stream under a key from the way's
+secret, which the links carry, is XORed. No header, no name and no length is seen that
 is always the same. The first eight pieces each side writes say, in the
 stream, how long they are and how many bytes after them are to be thrown
 away, both drawn at random (up to 1300 bytes in all), so that the sizes of
 its first packets are other ones each time; after them the stream is what is
-sent and nothing more. The session inside is secured as on any way (§8.1),
-and who a user is, is checked there.
+sent and nothing more. All of those pieces is XORed, for the handshake goes in them, whose
+keys are not random to look at. After them, since core v0.105.0, it is of each of the
+session's messages the two bytes that say how long it is, and no more: the rest is sealed,
+which is random, and XORing that too took a server more of its time than sealing it. The
+session inside is secured as on any way (§8.1), and who a user is, is checked there.
 
 Whoever does not hold the secret gets no answer. The client's stream begins
 with its clock and a proof of the clock and the nonce, made with the secret,
@@ -3949,7 +4001,13 @@ began, and the app changed ways again and again, none of them better.
   second, up to twice as much, for more is held up there behind what was lost: over 100 for one over
   QUIC, whose packets go out in bursts where a network stops its ports. What goes
   again over another way says nothing of how quick that one is, until something after it comes. Over
-  DNS and short connections all is as it was.
+  DNS all is as it was.
+- *Short connections have a second of the line too* (core v0.105.0). A way made of them had up to
+  1 MiB under way whatever the line carries, 25 s of one of 40 KB a second, and streams were let
+  write in the order they came. Now what is under way there is as much as on any other way, 1 MiB
+  at the most, the streams write in turn, and what came is said after 150 ms (400, until then),
+  for the other end to know how quick the way is; that is a word on connections that are there
+  anyhow.
 - *Turns* (`internal/session/room.go`). While there is less than the 4 MiB, the streams write in
   turn: ahead of the way there is a sixteenth of what may be under way (2 to 256 KiB), a turn being
   as much and no more than 32 KiB, and the next is the one that was

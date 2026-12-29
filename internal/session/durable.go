@@ -857,7 +857,10 @@ func (d *durable) Read(p []byte) (int, error) {
 
 // Write keeps p until the far end has read it, and sends it on the ways
 // there are, or the next. It waits while the window is full.
-func (d *durable) Write(p []byte) (int, error) {
+func (d *durable) Write(p []byte) (int, error) { return d.WriteBuffers([][]byte{p}) }
+
+// WriteBuffers is Write for what is in pieces (pieces).
+func (d *durable) WriteBuffers(v [][]byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.writing++
@@ -871,10 +874,14 @@ func (d *durable) Write(p []byte) (int, error) {
 	if d.closed {
 		return 0, d.err
 	}
-	d.out.add(p)
-	d.written += uint64(len(p))
+	n := 0
+	for _, p := range v {
+		d.out.add(p)
+		n += len(p)
+	}
+	d.written += uint64(n)
 	d.kickCarriers()
-	return len(p), nil
+	return n, nil
 }
 
 // Close ends the session, telling the far end on every way there is.
@@ -2048,9 +2055,10 @@ func (d *durable) waitForWay() {
 
 func (d *durable) readLoop(w *way) {
 	defer close(w.read)
-	buf := make([]byte, maxFrame)
+	in := frames{r: w.rw}
+	defer in.rest()
 	for {
-		typ, p, err := readFrame(w.rw, buf)
+		typ, p, err := in.next()
 		if err != nil {
 			d.lose(w, err)
 			return
@@ -2566,7 +2574,6 @@ func (d *durable) ack(b []byte, w *way, typ byte) []byte {
 }
 
 func (d *durable) writeLoop(w *way) {
-	frame := make([]byte, 0, 3+8+dataChunk+3+28+3+8)
 	// What is ready goes in one write, as many frames as there are up to
 	// writeBatch bytes: a way below that speaks TLS sends it in records
 	// of its own size, as a web server's answer goes, and not a small
@@ -2578,7 +2585,7 @@ func (d *durable) writeLoop(w *way) {
 	if w.last {
 		most, chunk = dataChunk, dnsTurn
 	}
-	batch := make([]byte, 0, most+cap(frame))
+	var batch []byte // borrowed, from when the way wakes until it waits again
 	flush := func() bool {
 		if len(batch) == 0 {
 			return true
@@ -2608,45 +2615,53 @@ func (d *durable) writeLoop(w *way) {
 		batch = batch[:0]
 		return true
 	}
+	var borrowed *[]byte
+	rest := func() {
+		*borrowed = batch[:0]
+		batches.Put(borrowed)
+		borrowed, batch = nil, nil
+	}
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
+		borrowed = batches.Get().(*[]byte)
+		batch = (*borrowed)[:0]
 		for {
 			d.mu.Lock()
 			if w.gone || d.closed {
 				d.mu.Unlock()
+				rest()
 				return
 			}
 			now := time.Now()
-			frame = frame[:0]
 			if w.finish {
 				// The far end has said all it will on the way: the last
 				// ack, so that it knows what arrived, then the way is
 				// closed.
-				frame = d.ack(frame, w, frameAck)
+				batch = d.ack(batch, w, frameAck)
 				d.mu.Unlock()
-				batch = append(batch, frame...)
 				if _, err := w.rw.Write(batch); err == nil {
 					w.carries(len(batch))
 				}
+				rest()
 				d.drop(w, errLeft, false, false)
 				return
 			}
 			if w.sayLeave {
-				frame = d.ack(frame, w, frameLeave)
+				batch = d.ack(batch, w, frameLeave)
 				w.sayLeave = false
 			}
 			if w.ask > 0 {
-				frame = append(frame, frameFill, 0, 4)
-				frame = binary.BigEndian.AppendUint32(frame, w.ask)
+				batch = append(batch, frameFill, 0, 4)
+				batch = binary.BigEndian.AppendUint32(batch, w.ask)
 				w.askedFor, w.ask, w.dataAt = uint64(w.ask), 0, now
 			}
 			if w.pong {
-				frame = d.ack(frame, w, framePong)
+				batch = d.ack(batch, w, framePong)
 				w.pong = false
 			} else if delay, step := d.ackAfter(w); (d.consumed > d.toldRead || d.received > d.toldHas) && d.ackWay() == w &&
 				(d.consumed-d.toldRead >= step || d.received-d.toldHas >= step || now.Sub(d.since) >= delay) {
-				frame = d.ack(frame, w, frameAck)
+				batch = d.ack(batch, w, frameAck)
 			}
 			sent := 0
 			// What is to go again goes first: the far end holds what came
@@ -2678,9 +2693,9 @@ func (d *durable) writeLoop(w *way) {
 					d.next = s.to
 				}
 				if n := int(s.to - s.from); n > 0 {
-					frame = append(frame, frameData, byte((8+n)>>8), byte(8+n))
-					frame = binary.BigEndian.AppendUint64(frame, s.from)
-					frame = d.out.appendTo(frame, int(s.from-d.acked), n)
+					batch = append(batch, frameData, byte((8+n)>>8), byte(8+n))
+					batch = binary.BigEndian.AppendUint64(batch, s.from)
+					batch = d.out.appendTo(batch, int(s.from-d.acked), n)
 					w.goes(s, again, d.next < d.written || len(d.resend) > 0 || len(d.queue) > 0, now)
 					d.tallies(now)
 					sent = n
@@ -2692,8 +2707,8 @@ func (d *durable) writeLoop(w *way) {
 				// is to be filled with.
 				n := min(w.fillLeft, dataChunk)
 				w.fillLeft -= n
-				frame = append(frame, framePad, byte(n>>8), byte(n))
-				frame = append(frame, make([]byte, n)...)
+				batch = append(batch, framePad, byte(n>>8), byte(n))
+				batch = append(batch, make([]byte, n)...)
 				sent = n
 			}
 			w.look(now)
@@ -2725,8 +2740,8 @@ func (d *durable) writeLoop(w *way) {
 				w.pingFree = w.flow.under <= dataChunk
 				w.pingPut, w.pingGiven = w.put, w.flow.give(0, w.flow.under > 0 && d.waiting() > 0, now)
 				d.spreadPing(w)
-				frame = append(frame, framePing, 0, 8)
-				frame = binary.BigEndian.AppendUint64(frame, w.pingToken)
+				batch = append(batch, framePing, 0, 8)
+				batch = binary.BigEndian.AppendUint64(batch, w.pingToken)
 			}
 			late := w.silentFor(now) >= d.stallAfter(w)
 			if late && !w.askedOthers {
@@ -2760,21 +2775,20 @@ func (d *durable) writeLoop(w *way) {
 			}
 			d.mu.Unlock()
 			if dead {
+				rest()
 				d.loseCounted(w, errSilent, counted)
 				return
 			}
-			if len(frame) == 0 {
-				break
-			}
-			batch = append(batch, frame...)
 			if sent == 0 {
 				break
 			}
 			if len(batch) >= most && !flush() {
+				rest()
 				return
 			}
 		}
-		if !flush() {
+		flushed := flush()
+		if rest(); !flushed {
 			return
 		}
 		timer.Reset(d.nextWake(w))
@@ -2852,7 +2866,7 @@ func (d *durable) nextWake(w *way) time.Duration {
 	case w.onChoke != nil && !w.chokeSaid && !w.leaving:
 		next = min(next, max(d.chokeAfter(w, now)-now.Sub(w.owedSince()), 0))
 	}
-	if d.cfg.queued > 0 && !w.last && !w.short && d.waiting() > 0 && d.mayCarry(w) {
+	if d.cfg.queued > 0 && !w.last && d.waiting() > 0 && d.mayCarry(w) {
 		room := d.roomOn(w, now)
 		if in := w.flow.more(max(room/32, dnsTurn/4), room); in > 0 {
 			next = min(next, in) // for a quarter of a step, and more on a quick way
@@ -2863,22 +2877,6 @@ func (d *durable) nextWake(w *way) time.Duration {
 		next = min(next, delay-now.Sub(d.since))
 	}
 	return max(next, time.Millisecond)
-}
-
-// readFrame reads one frame into buf, which must hold maxFrame bytes.
-func readFrame(r io.Reader, buf []byte) (byte, []byte, error) {
-	var hdr [3]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, nil, err
-	}
-	n := int(binary.BigEndian.Uint16(hdr[1:]))
-	if _, err := io.ReadFull(r, buf[:n]); err != nil {
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
-		}
-		return 0, nil, err
-	}
-	return hdr[0], buf[:n], nil
 }
 
 // writeFrame writes one frame in one write.
@@ -2931,13 +2929,14 @@ func readHello(r io.Reader) (hello, error) {
 // readFirst reads the client's first frame on a connection: a hello, or what one of the
 // many short ones of a way says (frameShort).
 func readFirst(r io.Reader) (h hello, short []byte, err error) {
-	buf := make([]byte, maxFrame)
-	typ, p, err := readFrame(r, buf)
+	in := frames{r: r}
+	defer in.rest()
+	typ, p, err := in.next()
 	if err != nil {
 		return hello{}, nil, err
 	}
 	if typ == frameShort {
-		return hello{}, p, nil
+		return hello{}, slices.Clone(p), nil
 	}
 	if typ != frameHello || len(p) != helloSize || p[0] != helloVersion {
 		return hello{}, nil, errProtocol
@@ -2970,8 +2969,9 @@ func writeWelcome(w io.Writer, a welcome) error {
 }
 
 func readWelcome(r io.Reader) (welcome, error) {
-	buf := make([]byte, maxFrame)
-	typ, p, err := readFrame(r, buf)
+	in := frames{r: r}
+	defer in.rest()
+	typ, p, err := in.next()
 	if err != nil {
 		return welcome{}, err
 	}

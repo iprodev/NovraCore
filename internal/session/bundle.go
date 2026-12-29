@@ -670,17 +670,16 @@ const (
 	// server's end after as long again: many of them may be silent in their turn.
 	shortPings = 25 * time.Second
 	shortDead  = 90 * time.Second
-	// What was read and had is said after shortAcks, or once it is shortAckStep more.
-	shortAcks    = 400 * time.Millisecond
+	// What was read and had is said after shortAcks, or once it is shortAckStep more: by
+	// that the far end knows how quick the way is (flow), and that there is room on it.
+	shortAcks    = 150 * time.Millisecond
 	shortAckStep = 256 << 10
 	// A word is due on it this long after something went; and it is taken for choked once
 	// one was due for shortChokes.
 	shortSoon   = 2500 * time.Millisecond
 	shortChokes = 6 * time.Second
-	// shortWindow is how much is under way on it at the most, and shortAhead how much waits
-	// for it in the session, for what comes after not to wait behind it.
+	// shortWindow is how much is under way on it at the most, however quick it is.
 	shortWindow = 1 << 20
-	shortAhead  = 32 << 10
 )
 
 // streamed is a server's end of a way that is made of short connections, as what a session

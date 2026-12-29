@@ -775,6 +775,9 @@ func (l *Limits) ShortOver(packets int, stopped bool) {
 	others := l.others(now)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if now.Before(l.noShort) {
+		return // one that was there yet when they were judged (NoShort): to be known anew then
+	}
 	l.lately = append(l.lately, shortOne{packets, stopped})
 	l.lately = l.lately[max(0, len(l.lately)-shortKept):]
 	if !stopped {

@@ -128,6 +128,14 @@ type basicConn struct {
 	supportsDF bool
 }
 
+// segments is a net.PacketConn from outside that takes several packets for one address at
+// once, each size bytes long but for the last (Novra's server: it changes them on their way
+// to a socket that does).
+type segments interface {
+	TakesSegments() bool
+	WriteSegments(b []byte, size int, addr net.Addr) error
+}
+
 var _ Conn = &basicConn{}
 
 func (c *basicConn) ReadPacket() (Packet, error) {
@@ -148,16 +156,26 @@ func (c *basicConn) ReadPacket() (Packet, error) {
 }
 
 func (c *basicConn) WritePacket(b []byte, addr net.Addr, _ []byte, gsoSize uint16, ecn protocol.ECN) (n int, err error) {
-	if gsoSize != 0 {
-		panic("cannot use GSO with a basicConn")
-	}
 	if ecn != protocol.ECNUnsupported {
 		panic("cannot use ECN with a basicConn")
+	}
+	if gsoSize != 0 {
+		s, ok := c.PacketConn.(segments)
+		if !ok {
+			panic("cannot use GSO with a basicConn")
+		}
+		if err := s.WriteSegments(b, int(gsoSize), addr); err != nil {
+			return 0, err
+		}
+		return len(b), nil
 	}
 	return c.WriteTo(b, addr)
 }
 
-func (c *basicConn) Capabilities() Capabilities { return Capabilities{DF: c.supportsDF} }
+func (c *basicConn) Capabilities() Capabilities {
+	s, ok := c.PacketConn.(segments)
+	return Capabilities{DF: c.supportsDF, GSO: ok && s.TakesSegments()}
+}
 
 // only print warnings about the UDP receive buffer size once
 var setBufferWarningOnce sync.Once

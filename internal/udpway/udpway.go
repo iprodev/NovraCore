@@ -12,9 +12,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,46 +31,97 @@ const nonceSize = chacha20.NonceSize
 // Overhead is how many bytes scrambling adds to a packet.
 const Overhead = nonceSize
 
-// Scramble returns pc with every packet scrambled under password, both
-// ways: a random nonce, then the packet XORed with ChaCha20's stream under
-// a key from the password. It hides what QUIC shows in the clear (its
-// header, and the handshake's names); it is not meant to keep the packets
-// secret, which QUIC does.
+// Scramble returns pc with every packet scrambled under password, both ways, so that all of
+// it looks random: a random nonce, and then the packet, of which ChaCha20's stream under a key
+// from the password is XORed over what QUIC shows in the clear. Of a packet of its handshake,
+// which has a long header, that is all of it: what is in the first of them is sealed with keys
+// that anybody can make. Of any other it is the header, which is at the front (headMost); the
+// rest is sealed by QUIC, and goes as it is. (Until core v0.105.0 all of every packet was
+// XORed.) It is not meant to keep the packets secret, which QUIC does.
 func Scramble(pc net.PacketConn, password string) net.PacketConn {
-	key := sha256.Sum256(append([]byte("novra/udpway "), password...))
-	return &scrambled{PacketConn: pc, key: key}
+	return &scrambled{PacketConn: pc, key: sha256.Sum256(append([]byte(label), password...))}
 }
+
+const (
+	// label goes into the key with the password. It is another than the one until core
+	// v0.105.0: an end from then and one from now would make a connection and carry nothing
+	// over it, and are strangers to each other instead.
+	label = "novra/udpway 2 "
+	// headMost is more than a short header is long: a byte of flags, a connection's name of
+	// at most 20 bytes, and the packet's number, of at most 4. It is a block of the stream.
+	headMost = 64
+	// longHeader is set in the first byte of a packet with a long one.
+	longHeader = 0x80
+)
 
 type scrambled struct {
 	net.PacketConn
 	key  [32]byte
-	pool sync.Pool
 	rbuf []byte // ReadFrom's: QUIC reads from one goroutine
 }
 
-func (s *scrambled) xor(nonce, dst, src []byte) {
-	c, err := chacha20.NewUnauthenticatedCipher(s.key[:], nonce)
+// outgoing is for what is sent: room for it, and what nonces come from.
+type outgoing struct {
+	b      []byte
+	nonces *mrand.ChaCha8
+}
+
+var outgoings = sync.Pool{New: func() any {
+	var seed [32]byte
+	rand.Read(seed[:])
+	return &outgoing{nonces: mrand.NewChaCha8(seed)}
+}}
+
+// xor hides the packet p, which goes with nonce; or shows it, if it came with it.
+func (s *scrambled) xor(nonce, p []byte, came bool) {
+	stream, err := chacha20.NewUnauthenticatedCipher(s.key[:], nonce)
 	if err != nil {
 		panic(err) // the key and nonce sizes are fixed
 	}
-	c.XORKeyStream(dst, src)
+	first, head := p[0], p[:min(len(p), headMost)]
+	stream.XORKeyStream(head, head)
+	if came {
+		first = p[0]
+	}
+	if rest := p[len(head):]; first&longHeader != 0 {
+		stream.XORKeyStream(rest, rest)
+	}
+}
+
+// hide appends p to o.b as it goes.
+func (s *scrambled) hide(o *outgoing, p []byte) {
+	at := len(o.b)
+	o.b = append(append(o.b, make([]byte, nonceSize)...), p...)
+	nonce := o.b[at : at+nonceSize]
+	o.nonces.Read(nonce)
+	s.xor(nonce, o.b[at+nonceSize:], false)
 }
 
 func (s *scrambled) WriteTo(p []byte, addr net.Addr) (int, error) {
-	buf, _ := s.pool.Get().(*[]byte)
-	if buf == nil || cap(*buf) < len(p)+nonceSize {
-		b := make([]byte, 0, max(len(p)+nonceSize, 2048))
-		buf = &b
-	}
-	out := (*buf)[:nonceSize+len(p)]
-	rand.Read(out[:nonceSize])
-	s.xor(out[:nonceSize], out[nonceSize:], p)
-	_, err := s.PacketConn.WriteTo(out, addr)
-	s.pool.Put(buf)
-	if err != nil {
+	o := outgoings.Get().(*outgoing)
+	defer outgoings.Put(o)
+	o.b = o.b[:0]
+	s.hide(o, p)
+	if _, err := s.PacketConn.WriteTo(o.b, addr); err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// TakesSegments and WriteSegments: see Segments.
+func (s *scrambled) TakesSegments() bool {
+	below, ok := s.PacketConn.(Segments)
+	return ok && below.TakesSegments()
+}
+
+func (s *scrambled) WriteSegments(b []byte, size int, addr net.Addr) error {
+	o := outgoings.Get().(*outgoing)
+	defer outgoings.Put(o)
+	o.b = o.b[:0]
+	for p := range slices.Chunk(b, size) {
+		s.hide(o, p)
+	}
+	return s.PacketConn.(Segments).WriteSegments(o.b, size+nonceSize, addr)
 }
 
 func (s *scrambled) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -84,8 +137,8 @@ func (s *scrambled) ReadFrom(p []byte) (int, net.Addr, error) {
 		if n <= nonceSize {
 			continue // not one of ours
 		}
-		s.xor(buf[:nonceSize], p, buf[nonceSize:n])
-		return n - nonceSize, addr, nil
+		s.xor(buf[:nonceSize], buf[nonceSize:n], true)
+		return copy(p, buf[nonceSize:n]), addr, nil
 	}
 }
 
@@ -106,6 +159,16 @@ func setWriteBuffer(pc net.PacketConn, n int) error {
 		c.SetWriteBuffer(n)
 	}
 	return nil
+}
+
+// Segments is a packet connection that takes many packets to one peer at once, which costs
+// the system about as much as one alone. QUIC gives a connection packets so if it has these.
+type Segments interface {
+	// TakesSegments reports whether it does.
+	TakesSegments() bool
+	// WriteSegments sends the packets in b to addr. Each is size bytes long, but for the
+	// last, which may be shorter.
+	WriteSegments(b []byte, size int, addr net.Addr) error
 }
 
 // Sockets is the server's end of a range of ports: many sockets, read as
@@ -130,7 +193,8 @@ type Sockets struct {
 }
 
 type packet struct {
-	b    []byte
+	b    *[2048]byte
+	size int
 	from netip.AddrPort
 	to   sentTo
 }
@@ -153,10 +217,13 @@ func NewSockets(conns []*net.UDPConn) *Sockets {
 	return s
 }
 
+// received are the buffers packets are read into.
+var received = sync.Pool{New: func() any { return new([2048]byte) }}
+
 func (s *Sockets) read(i int, c *udpsrc.Conn) {
 	for {
-		buf := make([]byte, 2048)
-		n, from, at, err := c.ReadPacket(buf)
+		buf := received.Get().(*[2048]byte)
+		n, from, at, err := c.ReadPacket(buf[:])
 		if err != nil {
 			s.errMu.Lock()
 			if s.err == nil {
@@ -167,7 +234,7 @@ func (s *Sockets) read(i int, c *udpsrc.Conn) {
 			return
 		}
 		select {
-		case s.in <- packet{b: buf[:n], from: from, to: sentTo{i, at}}:
+		case s.in <- packet{b: buf, size: n, from: from, to: sentTo{i, at}}:
 		case <-s.done:
 			return
 		}
@@ -183,7 +250,9 @@ func (s *Sockets) ReadFrom(p []byte) (int, net.Addr, error) {
 		return 0, nil, os.ErrDeadlineExceeded
 	case pk := <-s.in:
 		s.last.Put(pk.from, pk.to, time.Now())
-		return copy(p, pk.b), net.UDPAddrFromAddrPort(pk.from), nil
+		n := copy(p, pk.b[:pk.size])
+		received.Put(pk.b)
+		return n, net.UDPAddrFromAddrPort(pk.from), nil
 	case <-s.done:
 		s.errMu.Lock()
 		err := s.err
@@ -203,6 +272,19 @@ func (s *Sockets) WriteTo(p []byte, addr net.Addr) (int, error) {
 	to := ua.AddrPort()
 	last := s.last.Get(to)
 	return s.conns[last.socket].WritePacket(p, to, last.at)
+}
+
+// TakesSegments and WriteSegments: see Segments.
+func (s *Sockets) TakesSegments() bool { return s.conns[0].TakesSegments() }
+
+func (s *Sockets) WriteSegments(b []byte, size int, addr net.Addr) error {
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return errors.New("udpway: not a UDP address")
+	}
+	to := ua.AddrPort()
+	last := s.last.Get(to)
+	return s.conns[last.socket].WriteSegments(b, size, to, last.at)
 }
 
 func (s *Sockets) Close() error {

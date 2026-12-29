@@ -82,7 +82,14 @@ var cdnGood sync.Map
 type goodAt struct {
 	at       transport.Address
 	afterSix bool
+	// takes is how long a connection to it takes to be made, as a rule, and answered when
+	// the server last did there.
+	takes    time.Duration
+	answered time.Time
 }
+
+// noting is held while what cdnGood has is changed.
+var noting sync.Mutex
 
 // cdnNot is, by the same and the address, when one last answered that it does not
 // pass on what comes for the name: it goes behind the others for cdnNotFor.
@@ -97,14 +104,39 @@ const cdnNotFor = 6 * time.Hour
 
 // cdnStagger is how long an address is given alone before the next is
 // tried beside it; cdnSpread, within how long all are under way, however
-// many there are. cdnAlone is how long the one that answered last has alone
-// where a short connection is made (asShort): there are many, one after another, and
-// what is begun beside each is let go as soon as that one answers.
+// many there are.
 var (
 	cdnStagger = 1200 * time.Millisecond
 	cdnSpread  = 6 * time.Second
-	cdnAlone   = time.Second
 )
+
+// What is begun beside the address that answered last is let go as soon as that does. Where it
+// answered within goodFor, one connection that is not made there, of many that are, says nothing
+// of it, and it stays the first; and the others are begun cdnStagger apart, however many there
+// are: a line that stands still for a moment would have all of them tried in that. And where a
+// short connection is made (asShort) there are many, one after another: so it has twice as long
+// alone as it takes as a rule, and aloneMore, which on a slow line is some seconds; from
+// aloneLeast to aloneMost.
+const (
+	aloneMore  = 300 * time.Millisecond
+	aloneLeast = time.Second
+	aloneMost  = 4 * time.Second
+	goodFor    = 5 * time.Second
+)
+
+func (g goodAt) alone() time.Duration {
+	return min(max(2*g.takes+aloneMore, aloneLeast), aloneMost)
+}
+
+// goodLeft is for how long yet the address at, kept under key, is one that answered within
+// goodFor; 0, it is not.
+func goodLeft(key string, at transport.Address) time.Duration {
+	v, ok := cdnGood.Load(key)
+	if !ok || v.(goodAt).at != at {
+		return 0
+	}
+	return max(goodFor-time.Since(v.(goodAt).answered), 0)
+}
 
 // cdnAt is where a connection to a CDN was made, as cdnGood has it.
 type cdnAt struct {
@@ -114,20 +146,32 @@ type cdnAt struct {
 
 // answered notes that the server itself answered there.
 func (c cdnAt) answered() {
-	if c.key != "" {
-		cdnGood.Store(c.key, c.goodAt)
-		cdnNot.Delete(notAt{c.key, c.at})
+	if c.key == "" {
+		return
 	}
+	good := c.goodAt
+	good.answered = time.Now()
+	noting.Lock()
+	defer noting.Unlock()
+	if v, ok := cdnGood.Load(c.key); ok && v.(goodAt).at == c.at {
+		was := v.(goodAt).takes
+		good.takes = was + (good.takes-was)/4
+	}
+	cdnGood.Store(c.key, good)
+	cdnNot.Delete(notAt{c.key, c.at})
 }
 
-// failed notes that the server did not: it is not tried first any more; and refuses, that
-// the CDN said that it does not pass on what comes for the name there.
+// failed notes that the server did not: it is not tried first any more, unless it answered
+// another there a moment ago (goodFor); and refuses, that the CDN said that it does not pass
+// on what comes for the name there.
 func (c cdnAt) failed(refuses bool) {
 	if c.key == "" {
 		return
 	}
-	if v, ok := cdnGood.Load(c.key); ok && v.(goodAt).at == c.at {
-		cdnGood.CompareAndDelete(c.key, v)
+	noting.Lock()
+	defer noting.Unlock()
+	if v, ok := cdnGood.Load(c.key); ok && v.(goodAt).at == c.at && (refuses || time.Since(v.(goodAt).answered) >= goodFor) {
+		cdnGood.Delete(c.key)
 	}
 	if refuses {
 		cdnNot.Store(notAt{c.key, c.at}, time.Now())
@@ -296,10 +340,10 @@ func (p cdnPlaces) far(steps map[string]int, err error) string {
 
 // reachCDN makes a connection to the CDN with try, at one of its
 // addresses: each is given a while alone (cdnStagger, less when there are
-// many, so that all are under way within cdnSpread) before the next is
-// tried beside it, the first that is made taken, and its address
+// many, so that all are under way within cdnSpread, but for where the first answered a moment
+// ago, goodFor) before the next is tried beside it, the first that is made taken, and its address
 // returned, for what comes of it to be noted (cdnAt). For a short connection the one
-// that answered last has longer alone (cdnAlone). What the others make after all is
+// that answered last has longer alone (goodAt.alone). What the others make after all is
 // given to letGo. The context try is given ends once one is taken: what it makes must
 // outlive it.
 func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try func(context.Context, transport.Address) (T, error), letGo func(T)) (T, cdnAt, error) {
@@ -321,18 +365,26 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 		return made, cdnAt{}, err
 	}
 	stagger := min(cdnStagger, cdnSpread/time.Duration(len(list)))
-	if p.together {
-		stagger = 0
+	// apart is in how long the next is tried beside those that are.
+	apart := func() time.Duration {
+		switch left := goodLeft(key, list[0]); {
+		case p.together:
+			return 0
+		case left > 0:
+			return min(cdnStagger, left+stagger)
+		}
+		return stagger
 	}
-	alone := stagger
+	alone := apart()
 	if v, ok := cdnGood.Load(key); ok && v.(goodAt).at == list[0] && shortOf(ctx) != nil {
-		alone = max(stagger, cdnAlone)
+		alone = max(alone, v.(goodAt).alone())
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	type result struct {
 		made T
 		at   transport.Address
+		took time.Duration
 		err  error
 	}
 	results := make(chan result, len(list))
@@ -357,10 +409,11 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 				at := list[started]
 				started++
 				go func() {
+					began := time.Now()
 					made, err := said(ctx, at)
-					results <- result{made, at, err}
+					results <- result{made, at, time.Since(began), err}
 				}()
-				if next.Reset(stagger); started == 1 {
+				if next.Reset(apart()); started == 1 {
 					next.Reset(alone)
 				}
 			}
@@ -368,7 +421,7 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 			if r.err == nil {
 				cancel(errAnotherAnswered)
 				drain(started - failed - 1)
-				return r.made, cdnAt{key, goodAt{at: r.at, afterSix: !isSix(r.at) && slices.ContainsFunc(list[:started], isSix)}}, nil
+				return r.made, cdnAt{key, goodAt{at: r.at, afterSix: !isSix(r.at) && slices.ContainsFunc(list[:started], isSix), takes: r.took}}, nil
 			}
 			failed++
 			errs = append(errs, r.err)

@@ -53,7 +53,16 @@ func parseKeys(server, user string) (keys, error) {
 }
 
 // offers is what a client offers its server.
-const offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early | noise.Times
+var offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early | noise.Times | sealing
+
+// sealing is noise.AES on a machine whose processor does AES-GCM itself, and nothing on
+// another: what either end offers of it.
+var sealing = func() noise.Features {
+	if noise.FastAES() {
+		return noise.AES
+	}
+	return 0
+}()
 
 // secure runs the client's handshake over rw, and says what the server
 // takes of what the client offers: sessions that can move and be carried
@@ -470,8 +479,11 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 		return reason, known
 	}
 	var offer noise.Features
+	if !ServerOfBefore.Load() {
+		offer = sealing
+	}
 	if cfg.Sessions != nil {
-		offer = noise.Ways
+		offer |= noise.Ways
 		if serverLeaves {
 			offer |= noise.Leave
 		}
@@ -653,6 +665,18 @@ func (c *counted) Write(p []byte) (int, error) {
 		return 0, errCut
 	}
 	n, err := c.rw.Write(p)
+	if n > 0 && c.count != nil {
+		c.count(0, n)
+	}
+	return n, err
+}
+
+// WriteBuffers is Write for what is in pieces (pieces).
+func (c *counted) WriteBuffers(v [][]byte) (int, error) {
+	if c.isCut() {
+		return 0, errCut
+	}
+	n, err := writePieces(c.rw, v)
 	if n > 0 && c.count != nil {
 		c.count(0, n)
 	}

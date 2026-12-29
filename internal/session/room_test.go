@@ -269,7 +269,7 @@ func TestStreamsNotReadStopNoOthers(t *testing.T) {
 
 // Of the streams that wait to write, the one that was let write least goes first: one that
 // is new, or says little, before those that write on and on, but no more than a little
-// ahead of them. Over DNS, and over short connections, they go in the order they came.
+// ahead of them; over short connections too. Over DNS they go in the order they came.
 func TestTheStreamThatWroteLeastGoesFirst(t *testing.T) {
 	const much = 1 << 20
 	for _, c := range []struct {
@@ -280,7 +280,7 @@ func TestTheStreamThatWroteLeastGoesFirst(t *testing.T) {
 		{"a slow way", &way{}, []uint64{0, 5000, much - 100, much, much + 2000}},
 		{"no way", nil, []uint64{0, 5000, much - 100, much, much + 2000}},
 		{"DNS", &way{last: true}, []uint64{much, much + 2000, 0, much - 100, 5000}},
-		{"short connections", &way{short: true}, []uint64{much, much + 2000, 0, much - 100, 5000}},
+		{"short connections", &way{short: true}, []uint64{0, 5000, much - 100, much, much + 2000}},
 	} {
 		d := newDurable(serverDurable, nil)
 		d.primary, d.turns = c.way, much

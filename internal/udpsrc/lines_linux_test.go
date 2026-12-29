@@ -108,3 +108,38 @@ func TestAnswersFromEachAddress(t *testing.T) {
 		}
 	}
 }
+
+// Packets that are larger than what the line they leave by takes are not cut by the system,
+// and go one by one, in fragments, as they always did; those that are not go at once.
+func TestManyLargerThanTheLine(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root")
+	}
+	listen(t, "udp", ":0")
+	runtime.LockOSThread() // and the thread ends with the test
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip(err)
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMTU(lo, 1280); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(lo); err != nil {
+		t.Fatal(err)
+	}
+	s := New(listen(t, "udp4", ":0"))
+	c := client(t, "127.0.0.1", s.UDPConn)
+	to := c.LocalAddr().(*net.UDPAddr).AddrPort()
+	for _, size := range []int{1400, 1200, 1400} {
+		if err := s.WriteSegments(packetsOf(6, size, 50), size, to, netip.MustParseAddr("127.0.0.1")); err != nil {
+			t.Fatal(err)
+		}
+		comes(t, c, 6, size, 50)
+		if !s.TakesSegments() {
+			t.Errorf("after some of %d bytes none go at once any more", size)
+		}
+	}
+}

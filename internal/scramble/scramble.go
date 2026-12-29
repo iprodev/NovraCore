@@ -2,10 +2,18 @@
 
 // Package scramble does to a TCP connection what the quic way's scrambling
 // (udpway.Scramble) does to QUIC's packets: from the first byte to the last,
-// each side is a random nonce and then what it sends XORed with ChaCha20's
-// stream under a key from the password. Nothing of a protocol is seen, no
-// header and no name. It is not meant to keep what is sent secret, which the
-// session inside does.
+// all that is seen of it is random. Nothing of a protocol is seen, no header
+// and no name. It is not meant to keep what is sent secret, which the session
+// inside does.
+//
+// Each side is a random nonce and then what it sends, XORed with ChaCha20's
+// stream under a key from the password: all of the first pieces it writes, in
+// which the session's handshake goes, whose keys are not random to look at;
+// and after them no more than what is not random there. The session is a
+// stream of messages, from its first byte on, and each is sealed, which is
+// random, behind two bytes that say how long it is: those two are XORed, and
+// the rest goes as it is. (Until core v0.105.0 all of it was, which took a
+// server more of its time than the session's own seal.)
 //
 // A packet of QUIC's is as long as it is; what goes first over TCP would be
 // as long each time, too. So the first pieces each side writes, in the
@@ -51,7 +59,8 @@ const (
 	// least it carries of what is longer.
 	pieceMost = 1300
 	cutLeast  = 100
-	// writeMost is the most scrambled at once after them.
+	// writeMost is the most that is written at once after them of what is not to be
+	// changed (Write), for it is copied.
 	writeMost = 32 << 10
 	// A client's stream begins with its clock and the proof.
 	clockSize = 8
@@ -74,16 +83,57 @@ type Conn struct {
 	wmu   sync.Mutex
 	out   *chacha20.Cipher
 	wrote int // pieces written, to sized
-	wbuf  []byte
-	rng   *mrand.Rand
+	went  lengths
+	rng   *mrand.Rand // nil, once they are
 
 	rmu  sync.Mutex
-	r    *bufio.Reader
+	r    *bufio.Reader // of the first pieces; nil, once they were read
 	in   *chacha20.Cipher
 	read int // pieces read, to sized
 	left int // bytes left of the piece being read
 	pad  int // and to be thrown away after them
+	came lengths
 	ours error
+}
+
+// lengths is where a stream of messages is, each of them two bytes that say how long it is
+// and as many after them.
+type lengths struct {
+	left int  // bytes of the message that is on, still to come
+	half bool // the first of the two came, and said high
+	high byte
+}
+
+// over goes on over p, the next of the stream. each is given, one by one, the bytes of it
+// that say how long a message is, to be changed, and returns what they say.
+func (l *lengths) over(p []byte, each func(b []byte) byte) {
+	for len(p) > 0 {
+		if l.left > 0 {
+			n := min(l.left, len(p))
+			l.left, p = l.left-n, p[n:]
+			continue
+		}
+		said := each(p[:1])
+		if p = p[1:]; !l.half {
+			l.half, l.high = true, said
+			continue
+		}
+		l.half, l.left = false, int(l.high)<<8|int(said)
+	}
+}
+
+func asItIs(b []byte) byte { return b[0] }
+
+// hides changes a byte that goes, and shows one that came; both say what it is.
+func (c *Conn) hides(b []byte) byte {
+	said := b[0]
+	c.out.XORKeyStream(b, b)
+	return said
+}
+
+func (c *Conn) shows(b []byte) byte {
+	c.in.XORKeyStream(b, b)
+	return b[0]
 }
 
 // Client is the client's end of a connection scrambled under password, over
@@ -106,11 +156,16 @@ func Server(conn net.Conn, password string, fresh func(nonce []byte, clock time.
 	return c
 }
 
+// label goes into the key with the password. It is another than the one until core v0.105.0,
+// when all of a connection was XORed: an end from then and one from now would read each other's
+// first pieces and no more, and are strangers to each other instead.
+const label = "novra/scramble 2 "
+
 func over(conn net.Conn, password string) *Conn {
 	var seed [32]byte
 	rand.Read(seed[:])
 	return &Conn{
-		Conn: conn, key: sha256.Sum256(append([]byte("novra/scramble "), password...)),
+		Conn: conn, key: sha256.Sum256(append([]byte(label), password...)),
 		r: bufio.NewReaderSize(conn, 4<<10), rng: mrand.New(mrand.NewChaCha8(seed)),
 	}
 }
@@ -131,13 +186,30 @@ func (c *Conn) proof(nonce, clock []byte) []byte {
 	return h.Sum(nil)[:proofSize]
 }
 
-func (c *Conn) Write(p []byte) (int, error) {
+// buffers are for what is written: a piece, or as much as is copied at once.
+var buffers = sync.Pool{New: func() any { return new([writeMost]byte) }}
+
+// Write writes p, the next of a stream of messages: where it begins and ends among them is
+// all one.
+func (c *Conn) Write(p []byte) (int, error) { return c.write(p, false) }
+
+// WriteOwn is Write for whoever has no more use for p, which is changed: after the first
+// pieces nothing is copied, and all of it goes in one write.
+func (c *Conn) WriteOwn(p []byte) (int, error) { return c.write(p, true) }
+
+func (c *Conn) write(p []byte, own bool) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if own && c.wrote == sized {
+		c.went.over(p, c.hides)
+		return c.Conn.Write(p)
+	}
+	buf := buffers.Get().(*[writeMost]byte)
+	defer buffers.Put(buf)
 	written := 0
 	for len(p) > 0 {
 		var n int
-		b, plain := c.wbuf[:0], 0
+		b, plain := buf[:0], 0
 		if c.out == nil {
 			b = append(b, make([]byte, nonceSize)...)
 			rand.Read(b)
@@ -154,13 +226,16 @@ func (c *Conn) Write(p []byte) (int, error) {
 			b = binary.BigEndian.AppendUint16(b, uint16(n))
 			b = binary.BigEndian.AppendUint16(b, uint16(pad))
 			b = append(append(b, p[:n]...), make([]byte, pad)...)
-			c.wrote++
+			c.out.XORKeyStream(b[plain:], b[plain:])
+			c.went.over(p[:n], asItIs)
+			if c.wrote++; c.wrote == sized {
+				c.rng = nil
+			}
 		} else {
 			n = min(len(p), writeMost)
 			b = append(b, p[:n]...)
+			c.went.over(b, c.hides)
 		}
-		c.out.XORKeyStream(b[plain:], b[plain:])
-		c.wbuf = b
 		if _, err := c.Conn.Write(b); err != nil {
 			return written, err
 		}
@@ -218,20 +293,24 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if c.left > 0 {
 		n, err := c.take(p[:min(len(p), c.left)])
 		c.left -= n
+		c.came.over(p[:n], asItIs)
 		return n, err
 	}
-	return c.take(p)
-}
-
-// take reads some of the stream into p.
-func (c *Conn) take(p []byte) (int, error) {
 	var n int
 	var err error
-	if c.r.Buffered() > 0 || c.read < sized || c.left > 0 || c.pad > 0 {
+	if c.r != nil && c.r.Buffered() > 0 {
 		n, err = c.r.Read(p)
 	} else {
+		c.r = nil
 		n, err = c.Conn.Read(p)
 	}
+	c.came.over(p[:n], c.shows)
+	return n, err
+}
+
+// take reads some of the first pieces into p.
+func (c *Conn) take(p []byte) (int, error) {
+	n, err := c.r.Read(p)
 	c.in.XORKeyStream(p[:n], p[:n])
 	return n, err
 }

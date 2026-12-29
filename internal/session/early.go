@@ -42,7 +42,8 @@ const earlyMost = 512
 var earlyText = base64.RawURLEncoding
 
 // ServerOfBefore, set, has a server take nothing with the request (noise.Early), nor say
-// when what came did (noise.Times), as one of before: for tests, the server's too.
+// when what came did (noise.Times), nor seal with AES (noise.AES), as one of before: for
+// tests, the server's too.
 var ServerOfBefore atomic.Bool
 
 // shortDial is one short connection of a way, as it is made: number and share are known
@@ -86,6 +87,9 @@ func shortOf(ctx context.Context) *shortDial {
 	d, _ := ctx.Value(shortKey{}).(*shortDial)
 	return d
 }
+
+// What goes with a first message is a short connection's hello, of that size.
+var _ = [1]struct{}{}[noise.MoreSize-short.HelloSize]
 
 // begin begins the client's handshake with what d is in its first message; nil, that is not
 // for it.

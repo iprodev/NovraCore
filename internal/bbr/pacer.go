@@ -5,16 +5,24 @@ package bbr
 import "time"
 
 const (
-	// atOnce is what may leave in one go after a while in which nothing did, as
-	// the time it would have taken at the pace, and in packets at the least. A
-	// timer that comes late is made up for with it.
-	atOnce        = 5 * time.Millisecond
+	// together is how many packets leave at a time, where so many go at the pace in
+	// apartMost at the most; in apartLeast it may be more. Whatever is acknowledged
+	// meanwhile, none leaves between two times: each costs the processor more than the
+	// packets do, which a system may take together. On a slow line they leave one by one.
+	together   = 6
+	apartLeast = time.Millisecond
+	apartMost  = 4 * time.Millisecond
+	// tooLate is how late a timer may come and all that might have left meanwhile still
+	// leaves: with what goes at one time, it is what may leave in one go after a while in
+	// which nothing did; and that is so many packets at the least.
+	tooLate       = 4 * time.Millisecond
 	atOncePackets = 4
-	// apart is how long there is between two times that packets leave: at a pace
-	// of many in that time several leave together, whatever is acknowledged
-	// meanwhile, for each time costs the processor more than the packets do.
-	apart = time.Millisecond
 )
+
+// apart is how long there is between two times that packets leave.
+func apart(rate, packet float64) time.Duration {
+	return time.Duration(min(max(together*packet/rate*float64(time.Second), float64(apartLeast)), float64(apartMost)))
+}
 
 // pacer spreads packets out in time.
 type pacer struct {
@@ -23,7 +31,7 @@ type pacer struct {
 }
 
 func (p *pacer) most(rate, packet float64) float64 {
-	return max(rate*atOnce.Seconds(), atOncePackets*packet)
+	return max(rate*(apart(rate, packet)+tooLate).Seconds(), atOncePackets*packet)
 }
 
 // budget is how many bytes may leave now.
@@ -38,7 +46,7 @@ func (p *pacer) budget(now time.Duration, rate, packet float64) float64 {
 // may reports whether a full packet may leave now: with those that leave now, or
 // apart after the last.
 func (p *pacer) may(now time.Duration, rate, packet float64) bool {
-	return (now == p.at || now-p.at >= apart) && p.budget(now, rate, packet) >= packet
+	return (now == p.at || now-p.at >= apart(rate, packet)) && p.budget(now, rate, packet) >= packet
 }
 
 func (p *pacer) sent(now time.Duration, rate, packet, size float64) {
@@ -51,5 +59,5 @@ func (p *pacer) next(rate, packet float64) time.Duration {
 	if p.at == 0 {
 		return 0
 	}
-	return p.at + max(apart, time.Duration((packet-p.left)/rate*float64(time.Second))+1)
+	return p.at + max(apart(rate, packet), time.Duration((packet-p.left)/rate*float64(time.Second))+1)
 }

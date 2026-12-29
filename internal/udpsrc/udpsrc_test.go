@@ -165,6 +165,85 @@ func TestAnAddressThatIsGone(t *testing.T) {
 	}
 }
 
+// packetsOf are n packets of size bytes each, but for a shorter last one, one after another:
+// each says which it is.
+func packetsOf(n, size, last int) []byte {
+	b := make([]byte, 0, n*size)
+	for i := range n {
+		length := size
+		if i == n-1 {
+			length = last
+		}
+		b = append(append(b, byte(i)), make([]byte, length-1)...)
+	}
+	return b
+}
+
+// comes says that the packets of packetsOf came to c, each apart and in their order, from host.
+func comes(t *testing.T, c *net.UDPConn, n, size, last int) {
+	t.Helper()
+	b := make([]byte, 4000)
+	for i := range n {
+		c.SetReadDeadline(time.Now().Add(time.Second))
+		got, err := c.Read(b)
+		if want := size; err != nil || got != want && i < n-1 || got != last && i == n-1 || b[0] != byte(i) {
+			t.Fatalf("packet %d of %d: %d bytes, the %dth, %v", i, n, got, b[0], err)
+		}
+	}
+	c.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if got, err := c.Read(b); err == nil {
+		t.Fatalf("%d bytes more came", got)
+	}
+}
+
+// Many packets given to the system at once leave as they would one by one: each by itself,
+// from the address that was asked. Where the system does not take them so, they go one by one.
+func TestManyAtOnce(t *testing.T) {
+	for _, network := range []string{"udp", "udp4"} {
+		s := New(listen(t, network, ":0"))
+		takes := s.TakesSegments()
+		if runtime.GOOS == "linux" && !takes {
+			t.Error("they go one by one")
+		}
+		for _, host := range []string{"127.0.0.1", second} {
+			if runtime.GOOS != "linux" && host == second {
+				continue
+			}
+			c := client(t, host, s.UDPConn)
+			to, at := c.LocalAddr().(*net.UDPAddr).AddrPort(), netip.MustParseAddr(host)
+			for _, atOnce := range []bool{takes, false} {
+				s.cuts.Store(atOnce)
+				for _, w := range []struct{ n, size, last int }{{1, 1200, 700}, {1, 1200, 1200}, {6, 1200, 1200}, {14, 1300, 20}, {2, 1252, 1}} {
+					if err := s.WriteSegments(packetsOf(w.n, w.size, w.last), w.size, to, at); err != nil {
+						t.Fatal(err)
+					}
+					comes(t, c, w.n, w.size, w.last)
+				}
+			}
+		}
+	}
+	// From an address that is gone they leave from another.
+	s, c := New(listen(t, "udp4", ":0")), listen(t, "udp4", "127.0.0.1:0")
+	if err := s.WriteSegments(packetsOf(5, 1000, 10), 1000, c.LocalAddr().(*net.UDPAddr).AddrPort(), netip.MustParseAddr("192.0.2.7")); err != nil {
+		t.Fatal(err)
+	}
+	comes(t, c, 5, 1000, 10)
+	if runtime.GOOS == "linux" && !s.TakesSegments() {
+		t.Error("and no more go at once after them")
+	}
+	s.Close()
+	if err := s.WriteSegments(packetsOf(5, 1000, 10), 1000, c.LocalAddr().(*net.UDPAddr).AddrPort(), netip.Addr{}); err == nil {
+		t.Error("they leave from a closed socket")
+	}
+}
+
+func TestManyAtOnceTurnedOff(t *testing.T) {
+	t.Setenv("QUIC_GO_DISABLE_GSO", "true")
+	if New(listen(t, "udp4", ":0")).TakesSegments() {
+		t.Error("they go at once")
+	}
+}
+
 func TestLately(t *testing.T) {
 	var l Lately[int]
 	at := time.Unix(1e9, 0)
@@ -220,6 +299,27 @@ func BenchmarkSend(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				s.WritePacket(p, to, at)
+			}
+		})
+	}
+}
+
+func BenchmarkSendMany(b *testing.B) {
+	c := listen(b, "udp", "127.0.0.1:0")
+	go func() {
+		p := make([]byte, 2000)
+		for {
+			if _, _, err := c.ReadFromUDPAddrPort(p); err != nil {
+				return
+			}
+		}
+	}()
+	s, to, p := New(listen(b, "udp", ":0")), c.LocalAddr().(*net.UDPAddr).AddrPort(), packetsOf(6, 1264, 1264)
+	for name, at := range map[string]netip.Addr{"as the system has it": {}, "from an address": netip.MustParseAddr(second)} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				s.WriteSegments(p, 1264, to, at)
 			}
 		})
 	}

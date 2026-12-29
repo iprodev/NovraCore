@@ -22,6 +22,7 @@ import (
 type slowLine struct {
 	up    float64
 	delay time.Duration
+	short bool // its ways are of short connections
 	mu    sync.Mutex
 	free  time.Time // when the line has sent what it was given
 }
@@ -48,10 +49,10 @@ func (l *slowLine) way(t *testing.T, a, b *durable, instead bool, onChoke func(*
 	go w.pass(b2, a2, false)
 	ra, rb := a.hasReceived(), b.hasReceived()
 	var err error
-	if w.wayA, err = a.attachWay(a1, rb, wayOptions{instead: instead, onChoke: onChoke}); err != nil {
+	if w.wayA, err = a.attachWay(a1, rb, wayOptions{instead: instead, onChoke: onChoke, short: l.short}); err != nil {
 		t.Fatal(err)
 	}
-	if w.wayB, err = b.attachWay(b1, ra, wayOptions{instead: instead}); err != nil {
+	if w.wayB, err = b.attachWay(b1, ra, wayOptions{instead: instead, short: l.short}); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -197,10 +198,20 @@ func (b *slowBench) goesOn(d time.Duration) (longest time.Duration) {
 // An upload over a line that takes 90 KiB a second fills it, and neither the
 // messages beside it wait long nor is its way taken for one the network
 // stopped: about a second of the line is under way at a time, whatever the way
-// below would take.
+// below would take. So it is on a way of short connections.
 func TestAnUploadLeavesRoomOnASlowLine(t *testing.T) {
+	for name, short := range map[string]bool{"one connection": false, "short connections": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			leavesRoom(t, short)
+		})
+	}
+}
+
+func leavesRoom(t *testing.T, short bool) {
 	const up = 90 << 10
 	b, begin := newSlowBench(t, up, 70*time.Millisecond)
+	b.line.short = short
 	var choked atomic.Int32
 	b.line.way(t, b.a, b.b, false, func(*way) { choked.Add(1) })
 	time.Sleep(300 * time.Millisecond)

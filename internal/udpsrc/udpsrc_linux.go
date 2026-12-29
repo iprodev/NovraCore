@@ -3,7 +3,13 @@
 package udpsrc
 
 import (
+	"encoding/binary"
+	"errors"
 	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,3 +53,36 @@ func sendFrom(at netip.Addr) []byte {
 	}
 	return unix.PktInfo6(&unix.Inet6Pktinfo{Addr: at.As16()})
 }
+
+// canCut reports whether the system takes many packets at once (udp(7), UDP_SEGMENT). Linux
+// has it from 4.18 on; it is asked of 5 and later, as quic-go does, and as there an operator
+// whose network does not get on with it says QUIC_GO_DISABLE_GSO=true.
+func canCut(fd uintptr) bool {
+	if off, err := strconv.ParseBool(os.Getenv("QUIC_GO_DISABLE_GSO")); err == nil && off {
+		return false
+	}
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return false
+	}
+	major, _, _ := strings.Cut(unix.ByteSliceToString(u.Release[:]), ".")
+	if n, err := strconv.Atoi(major); err != nil || n < 5 {
+		return false
+	}
+	_, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
+	return err == nil
+}
+
+// cutInto is what the system is told to have it cut what it is given into packets of size.
+func cutInto(size int) []byte {
+	b := make([]byte, unix.CmsgSpace(2))
+	h := (*unix.Cmsghdr)(unsafe.Pointer(&b[0]))
+	h.Level, h.Type = unix.IPPROTO_UDP, unix.UDP_SEGMENT
+	h.SetLen(unix.CmsgLen(2))
+	binary.NativeEndian.PutUint16(b[unix.CmsgLen(0):], uint16(size))
+	return b
+}
+
+// cannotCut reports whether err is that what goes out by a line is not cut: the system says
+// so of one whose card makes no checksums.
+func cannotCut(err error) bool { return errors.Is(err, unix.EIO) }
