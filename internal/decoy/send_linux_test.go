@@ -30,6 +30,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/sockmark"
 )
 
 // road is a network of its own between two namespaces, through routers that
@@ -387,15 +388,17 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			}()
 		}
 	}()
-	n, err := decoy.DistanceWith(context.Background(), 40*time.Millisecond, func(ctx context.Context, ttl int) (c net.Conn, err error) {
-		r.near.in(t, func() {
-			c, err = (&net.Dialer{Control: decoy.TTLControl(ttl, nil)}).DialContext(ctx, "tcp4", farIP+":443")
+	// Measured as the engine does, with its own dialer; and with one that does nothing else.
+	for _, d := range []*net.Dialer{sockmark.Dialer(), {}} {
+		reach := decoy.ReachOf(d, "tcp4", farIP+":443")
+		n, err := decoy.DistanceWith(context.Background(), 40*time.Millisecond, func(ctx context.Context, ttl int) (c net.Conn, err error) {
+			r.near.in(t, func() { c, err = reach(ctx, ttl) })
+			return c, err
 		})
-		return c, err
-	})
-	if n != 13 || err != nil {
-		// Twelve take one each, and the far end is reached with one left.
-		t.Fatalf("the server is %d routers away, %v", n, err)
+		if n != 13 || err != nil {
+			// Twelve take one each, and the far end is reached with one left.
+			t.Fatalf("the server is %d routers away, %v", n, err)
+		}
 	}
 	fake := func(most int) ([]byte, error) { return carrier.HelloFor(seenName, most) }
 	for _, tc := range []struct {

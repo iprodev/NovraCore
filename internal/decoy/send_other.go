@@ -4,10 +4,7 @@
 
 package decoy
 
-import (
-	"net"
-	"syscall"
-)
+import "net"
 
 const supported = false
 
@@ -17,6 +14,4 @@ func again(*net.TCPConn) (n int, all, ok bool) { return 0, false, false }
 
 func standingOf(*net.TCPConn) (s standing, ok bool) { return s, false }
 
-func ttlControl(int, func(network, address string, c syscall.RawConn) error) func(network, address string, c syscall.RawConn) error {
-	return nil
-}
+func goesThrough(_ int, own before) before { return own }

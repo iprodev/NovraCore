@@ -34,12 +34,23 @@ var errTooFar = errors.New("decoy: how far the server is could not be told")
 // reach makes a connection to a server that goes through ttl routers at the most.
 type reach func(ctx context.Context, ttl int) (net.Conn, error)
 
-// reachOf is how d makes one to addr.
+// before is what is done to a socket before it is connected, as a net.Dialer's ControlContext.
+type before func(ctx context.Context, network, address string, c syscall.RawConn) error
+
+// reachOf is how d makes one to addr. What d does to its sockets itself is done first,
+// wherever it has it: a dialer with a ControlContext, as the engine's own is, is not asked for
+// its Control.
 func reachOf(d *net.Dialer, network, addr string) reach {
+	own := before(d.ControlContext)
+	if control := d.Control; own == nil && control != nil {
+		own = func(_ context.Context, network, address string, c syscall.RawConn) error {
+			return control(network, address, c)
+		}
+	}
 	return func(ctx context.Context, ttl int) (net.Conn, error) {
-		own := *d
-		own.Control = ttlControl(ttl, d.Control)
-		return own.DialContext(ctx, network, addr)
+		goes := *d
+		goes.ControlContext = goesThrough(ttl, own)
+		return goes.DialContext(ctx, network, addr)
 	}
 }
 
