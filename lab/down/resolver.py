@@ -3,7 +3,7 @@
 import json,os,re,shutil,subprocess,sys,threading,time
 from pathlib import Path
 D=Path('.'); OUT=D/'names.jsonl'
-BUILD,TIMES=sys.argv[1],int(sys.argv[2]); ONLY=re.compile(sys.argv[3] if len(sys.argv)>3 else '.*'); PAR=int(sys.argv[4]) if len(sys.argv)>4 else 6
+BUILD,TIMES=sys.argv[1],int(sys.argv[2]); MORE=sys.argv[2].startswith("+"); ONLY=re.compile(sys.argv[3] if len(sys.argv)>3 else '.*'); PAR=int(sys.argv[4]) if len(sys.argv)>4 else 6
 CL,_,SV=BUILD.partition(':')[0].partition('+'); SV=SV or CL
 SLOW='-rtt 230ms -down 0.32 -up 0.32 -loss 2'
 L={'rtt25':('-rtt 2500ms -down 8 -up 8 -loss 0 -names-every 3s',80),'atonce':(SLOW+' -names-at-once 40 -download 1000 -streams 3 -lanes 1',60),
@@ -12,6 +12,12 @@ done=set()
 if OUT.exists():
     for l in OUT.open(): j=json.loads(l); done.add((j['case'],j['build'],j['run']))
 jobs=[(f'{l}-{w}',i) for i in range(1,TIMES+1) for l in L for w in ('scrambled','quic','cdn','ssh') if ONLY.fullmatch(f'{l}-{w}') and (f'{l}-{w}',BUILD,i) not in done]
+ALL=[(f'{l}-{w}',i) for i in range(1,2) for l in L for w in ('scrambled','quic','cdn','ssh') if ONLY.fullmatch(f'{l}-{w}')]
+if MORE: # +N: so many runs more of each case than there are
+    had={}
+    for (c,b,r) in done:
+        if b==BUILD: had[c]=max(had.get(c,0),r)
+    names=list(dict.fromkeys(c for c,_ in ALL)); jobs=[(c,had.get(c,0)+k) for k in range(1,TIMES+1) for c in names]
 lock=threading.Lock(); t0=time.time(); print(len(jobs),'runs',flush=True)
 def one(c,i):
     line,w=c.split('-'); flags,secs=L[line]; tag=f'N-{c}-{BUILD.replace(":","_").replace("+","_")}-{i}'; d=D/'work'/tag; shutil.rmtree(d,ignore_errors=True); d.mkdir(parents=True)

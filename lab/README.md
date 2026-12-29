@@ -132,10 +132,21 @@ Mbit, and ports that the network stops after so many packets; `linestab.py` its 
 `resolver.py` asks for names on a line of 2.5 s there and back, forty at once beside downloads,
 on one that stands still, and on a good one; `cut.py` stops every connection for good amid a
 download, and says when that was found and when it went on; `hop.sh` runs many at once of the way
-over many ports, `hopavg.py` their mean. `share.sh` has a download over the way beside one over plain
-TCP on the same line, and `share.py` says what it got of that, `-phones 20 -half-loss 1` is what the
+over many ports, `hopavg.py` their mean. A mean over runs of a minute and a half hides what goes wrong once
+in a while: `long.py` runs five minutes over two lanes (`-long`) or one, sixty-four at once if
+you like, and `longsum.py` counts the half minutes in which under 95, 80 and 50 % of the messages were in time.
+`trace.patch` has each end write what every connection of a session stands at ten times a second
+(`NOVRA_TRACE`, which `long.py` sets; not to be released): `episodes.py BUILD` sorts the
+stretches in which messages were late by what happened, the session moved to another connection,
+a path taken for longer than it is, much under way, little coming through; `stretch.py TAG FROM TO`
+and `raw.py TAG 1 FROM TO` show one of them by the second and by the tenth of one, and `begins.py`
+how long messages take in the first seconds of downloads. `lines.py`, `cut.py` and `resolver.py`
+take `+N` for so many runs more than there are, to go on by turns with another build.
+`share.sh` has a download over the way beside one over plain TCP on the same line, and `share.py`
+says what it got of that, `-phones 20 -half-loss 1` is what the
 server's processor and memory were measured by, and `mdtab.py` puts the thin line's results into a
 table. `session_sim.go.txt` is the session on a line made up
 in memory, in no time (`testing/synctest`): put it into the core as
-`internal/session/sim_test.go`, and `simsum.py SEEDS` gives the medians of each case. `build.sh
-NAME CORE SERVER` builds both ends from the trees given.
+`internal/session/sim_test.go`, and `simsum.py SEEDS` gives the medians of each case; `SIMTAIL=0.05`
+has so many of the lost packets wait for TCP's timer, and the cases `stands-…` stop one connection
+now and then. `build.sh NAME CORE SERVER` builds both ends from the trees given.

@@ -3,7 +3,7 @@
 import json,os,re,shutil,subprocess,sys,threading,time
 from pathlib import Path
 D=Path('.'); OUT=D/'lines.jsonl'
-BUILD,TIMES=sys.argv[1],int(sys.argv[2]); ONLY=re.compile(sys.argv[3] if len(sys.argv)>3 else '.*'); PAR=int(sys.argv[4]) if len(sys.argv)>4 else 2
+BUILD,TIMES=sys.argv[1],int(sys.argv[2]); MORE=sys.argv[2].startswith("+"); ONLY=re.compile(sys.argv[3] if len(sys.argv)>3 else '.*'); PAR=int(sys.argv[4]) if len(sys.argv)>4 else 2
 CL,_,SV=BUILD.partition(':')[0].partition('+'); SV=SV or CL
 clean='-rtt 100ms -down 20 -up 20 -loss {}'
 L={'loss0':(clean.format(0),40),'loss1':(clean.format(1),40),'loss2':(clean.format(2),40),'loss3':(clean.format(3),40),'far3':('-rtt 250ms -down 20 -up 20 -loss 3',45),
@@ -18,6 +18,12 @@ done=set()
 if OUT.exists():
     for l in OUT.open(): j=json.loads(l); done.add((j['case'],j['build'],j['run']))
 jobs=[(f'{l}-{d}-{w}',i) for i in range(1,TIMES+1) for l in L for d in 'du' for w in KINDS if ONLY.fullmatch(f'{l}-{d}-{w}') and (f'{l}-{d}-{w}',BUILD,i) not in done]
+ALL=[(f'{l}-{d}-{w}',i) for i in range(1,2) for l in L for d in 'du' for w in KINDS if ONLY.fullmatch(f'{l}-{d}-{w}')]
+if MORE: # +N: so many runs more of each case than there are
+    had={}
+    for (c,b,r) in done:
+        if b==BUILD: had[c]=max(had.get(c,0),r)
+    names=list(dict.fromkeys(c for c,_ in ALL)); jobs=[(c,had.get(c,0)+k) for k in range(1,TIMES+1) for c in names]
 lock=threading.Lock(); t0=time.time(); print(len(jobs),'runs',flush=True)
 def one(c,i):
     line,d,w=c.split('-'); flags,secs=L[line]; n=f'{c}-{BUILD.replace(":","_").replace("+","_")}-{i}'

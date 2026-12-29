@@ -1,0 +1,58 @@
+--- a/internal/session/durable.go	2026-12-29 10:56:13.020689921 +0100
++++ b/internal/session/durable.go	2026-12-29 10:56:13.055773772 +0100
+@@ -11,8 +11,10 @@
+ 	"io"
+ 	"log/slog"
+ 	mrand "math/rand/v2"
++	"os"
+ 	"slices"
+ 	"sort"
++	"strconv"
+ 	"sync"
+ 	"sync/atomic"
+ 	"syscall"
+@@ -822,6 +824,12 @@
+ 	}
+ 	d := &durable{cfg: cfg, log: log, epoch: time.Now()}
+ 	d.cond = sync.NewCond(&d.mu)
++	if f := os.Getenv("NOVRA_TRACE"); f != "" {
++		if cfg.yields {
++			f += ".client"
++		}
++		go d.trace(f + "." + strconv.Itoa(int(traces.Add(1))))
++	}
+ 	return d
+ }
+ 
+@@ -2993,3 +3001,31 @@
+ 	}
+ 	return a, true
+ }
++
++var traces atomic.Int32
++
++func (d *durable) trace(name string) {
++	f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
++	if err != nil {
++		return
++	}
++	defer f.Close()
++	for range time.Tick(100 * time.Millisecond) {
++		d.mu.Lock()
++		if d.closed {
++			d.mu.Unlock()
++			return
++		}
++		now := time.Now()
++		fmt.Fprintf(f, "%s next-has %d written-next %d letting %d queue %d resend %d early %d received %d |", now.UTC().Format("15:04:05.00"), d.next-d.peerHas, d.written-d.next, d.letting, len(d.queue), len(d.resend), len(d.early), d.received)
++		for _, w := range d.ways {
++			p := " "
++			if w == d.primary {
++				p = "*"
++			}
++			fmt.Fprintf(f, " %s%s stalled %v leaving %v under %d infl %d room %d quick %.0f took %.2f q %.2f path %.2f least %.2f rtt %.2f min %.2f heard %.2f put %d;", p, w.began.UTC().Format("04:05.0"), w.stalled, w.leaving, w.flow.under, w.inflightLen, d.roomOn(w, now), w.flow.quick, w.flow.took.Seconds(), w.flow.queued.Seconds(), w.flow.path.Seconds(), w.flow.least.Seconds(), w.rtt.Seconds(), w.minRTT.Seconds(), now.Sub(w.heard).Seconds(), w.put)
++		}
++		fmt.Fprintln(f)
++		d.mu.Unlock()
++	}
++}

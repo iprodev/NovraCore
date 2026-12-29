@@ -28,9 +28,23 @@ type simLine struct {
 	loss  float64
 	rnd   *rand.Rand
 	stuck time.Time // nothing goes before it
+	pipes [][2]*simPipe
 }
 
 const simPacket = 1400
+
+// simTail is how many of what is lost TCP finds so by its timer alone, simTimer.
+var (
+	simTail, _ = strconv.ParseFloat(cmpOr(os.Getenv("SIMTAIL"), "0"), 64)
+	simTimer   = 1200 * time.Millisecond
+)
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
 
 // send says when what goes now has come; and has it take its time on the line.
 func (l *simLine) send(dir, n int) (gone, comes time.Time) {
@@ -47,10 +61,13 @@ func (l *simLine) send(dir, n int) (gone, comes time.Time) {
 	l.free[dir] = l.free[dir].Add(took)
 	gone = l.free[dir]
 	comes = gone.Add(l.delay[dir])
-	for l.rnd.Float64() < l.loss {
+	for n := 0; l.rnd.Float64() < l.loss; n++ {
 		// It is sent again a round trip after, and takes the line once more.
 		l.free[dir] = l.free[dir].Add(took)
 		comes = comes.Add(l.delay[0] + l.delay[1] + 10*time.Millisecond)
+		if n > 0 || l.rnd.Float64() < simTail {
+			comes = comes.Add(simTimer << min(n, 1)) // TCP's timer
+		}
 	}
 	return gone, comes
 }
@@ -70,6 +87,14 @@ type simPipe struct {
 	over  chan struct{}
 	once  sync.Once
 	left  []byte
+	holds time.Time // under l.mu: nothing comes before it, for something was lost, and lost again
+}
+
+// hold has nothing come out for so long from now on.
+func (p *simPipe) hold(d time.Duration) {
+	p.l.mu.Lock()
+	defer p.l.mu.Unlock()
+	p.holds = time.Now().Add(d)
 }
 
 func newSimPipe(l *simLine, dir int) *simPipe {
@@ -83,6 +108,11 @@ func newSimPipe(l *simLine, dir int) *simPipe {
 				if at.Before(last) {
 					at = last
 				}
+				l.mu.Lock()
+				if at.Before(p.holds) {
+					at = p.holds
+				}
+				l.mu.Unlock()
 				last = at
 				if d := time.Until(gone); d > 0 {
 					t := time.NewTimer(d)
@@ -153,6 +183,7 @@ func (c simConn) Close() error                { c.in.close(); c.out.close(); ret
 // way joins the two ends by a connection over the line.
 func (l *simLine) way(t *testing.T, client, server *durable) (a, b *way) {
 	up, down := newSimPipe(l, 0), newSimPipe(l, 1)
+	l.pipes = append(l.pipes, [2]*simPipe{up, down})
 	hasA, hasB := client.hasReceived(), server.hasReceived()
 	a, err := client.attachWay(simConn{down, up}, hasB, simOptions)
 	if err != nil {
@@ -354,6 +385,7 @@ type simCase struct {
 	during          func(l *simLine, client, server []*durable)
 	seed            uint64
 	trace           bool
+	beside          bool // each session has another connection, on which nothing goes
 }
 
 func simQ(v []float64, q float64) float64 {
@@ -391,6 +423,10 @@ func simRun(t *testing.T, c simCase) (r simResult) {
 			u.lanes = append(u.lanes, streamsOver(t, a, b, u.serve))
 			clients, servers = append(clients, a), append(servers, b)
 			l.way(t, a, b)
+			if c.beside {
+				time.Sleep(100 * time.Millisecond)
+				l.way(t, a, b)
+			}
 		}
 		time.Sleep(300 * time.Millisecond)
 		go u.chat()
@@ -433,7 +469,13 @@ func simRun(t *testing.T, c simCase) (r simResult) {
 							e.mu.Unlock()
 						}
 					}
-					fmt.Println(s)
+					u.mu.Lock()
+					w := ""
+					for i := max(len(u.messages)-14, 0); i < len(u.messages)-12; i++ {
+						w += fmt.Sprintf(" %5.2f", u.messages[i])
+					}
+					u.mu.Unlock()
+					fmt.Println(s, "| msg 6 s ago", w)
 				}
 			}()
 		}
@@ -490,6 +532,9 @@ func TestSimAll(t *testing.T) {
 			if o := os.Getenv("SIMONLY"); o != "" && o != c.name {
 				continue
 			}
+			if o := os.Getenv("SIMSEED"); o != "" && o != strconv.Itoa(s+1) {
+				continue
+			}
 			at := time.Now()
 			r := simRun(t, c)
 			fmt.Printf("%-14s %v (%.1f s)\n", c.name, r, time.Since(at).Seconds())
@@ -497,7 +542,25 @@ func TestSimAll(t *testing.T) {
 	}
 }
 
+// stands has the first connection stand still every so often, one direction of it or both.
+func stands(d time.Duration, dirs ...int) func(l *simLine, client, server []*durable) {
+	return func(l *simLine, _, _ []*durable) {
+		for n := range 6 {
+			time.Sleep(14*time.Second + time.Duration(n)*317*time.Millisecond)
+			for _, dir := range dirs {
+				l.pipes[0][dir].hold(d)
+			}
+		}
+	}
+}
+
 var simCases = []simCase{
+	{name: "stands-down", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.01, downs: 3, lanes: 2, beside: true, during: stands(2200*time.Millisecond, 1)},
+	{name: "stands-up", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.01, downs: 3, lanes: 2, beside: true, during: stands(2200*time.Millisecond, 0)},
+	{name: "stands-one", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.01, downs: 3, lanes: 1, during: stands(2200*time.Millisecond, 1)},
+	{name: "stands-oneup", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.01, downs: 3, lanes: 1, during: stands(2200*time.Millisecond, 0)},
+	{name: "two-beside", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 3, lanes: 2, beside: true},
+	{name: "two-eight", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 8, lanes: 2, beside: true},
 	{name: "one", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 1},
 	{name: "three", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 3},
 	{name: "eight", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 8},
