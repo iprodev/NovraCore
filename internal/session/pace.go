@@ -87,7 +87,10 @@ type flow struct {
 	// that, queued is what it waited for this flow's own, as far as is known: what
 	// it took to come there less the least anything did, last at leastAt.
 	took, queued, least time.Duration
-	knownAt, leastAt    time.Time
+	// rest is the rest of took, over about the last round trip: what it takes there and back
+	// beside this flow's own.
+	rest             time.Duration
+	knownAt, leastAt time.Time
 	// lately is the least that anything took to come there since latelyAt, in this
 	// round trip or two, and in those before.
 	lately   [2]time.Duration
@@ -145,19 +148,15 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	}
 	f.under = max(f.under-n, 0)
 	f.came += uint64(n)
-	// What came since it went in, or in the last paceSpan, in the time that took, or
-	// that it took to go in where that is longer: much of it may have come before,
-	// unknown, behind something that was lost.
-	since := g.stood
-	if w := f.was[0]; !w.cameAt.IsZero() && w.came > since.came {
-		since = w
+	// What came since it went in, in the time that took, or that it took to go in where that
+	// is longer: much of it may have come before, unknown, behind something that was lost. Or
+	// what came in the last paceSpan, where that is less.
+	came, r := f.since(g.stood, g, at)
+	if w := f.was[0]; !w.cameAt.IsZero() && w.came > g.came {
+		if c, l := f.since(w, g, at); l < r {
+			came, r = c, l
+		}
 	}
-	in := f.took
-	if !since.cameAt.IsZero() {
-		in = at.Sub(since.cameAt)
-	}
-	came := float64(f.came - since.came)
-	r := came / max(in, g.at.Sub(since.wentAt), time.Millisecond).Seconds()
 	if f.wentAt = g.at; at.After(f.cameAt) {
 		f.cameAt = at
 	}
@@ -182,6 +181,17 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	}
 }
 
+// since is how much came since the flow stood so, until what went in as g says did at at, and
+// how quick that is, in bytes a second.
+func (f *flow) since(so stood, g given, at time.Time) (came, r float64) {
+	in := f.took
+	if !so.cameAt.IsZero() {
+		in = at.Sub(so.cameAt)
+	}
+	came = float64(f.came - so.came)
+	return came, came / max(in, g.at.Sub(so.wentAt), time.Millisecond).Seconds()
+}
+
 // nears notes that what went in as g says took there to come, by the far end's clock and
 // this one's, however far apart they are.
 func (f *flow) nears(there time.Duration, g given, now time.Time) {
@@ -192,12 +202,23 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	}
 	switch {
 	case f.leastAt.IsZero(), f.low && g.low:
+		if !f.leastAt.IsZero() {
+			// What was lost, and lost again, holds up all that went after it for some seconds:
+			// that is no longer path. So it is taken for twice as long as it was at the most, and
+			// where that is not enough, for twice that before long.
+			there = min(there, f.least+max(f.path, leastNear))
+		}
 		f.least, f.leastAt, f.low = there, now, false
 		f.lately, f.latelyAt = [2]time.Duration{there, there}, now
 	case there < f.least+leastNear:
 		f.least, f.leastAt, f.low = min(f.least, there), now, false
 	}
 	f.queued = min(max(there-f.least, 0), f.took)
+	if rest := f.took - f.queued; f.rest == 0 || rest < f.rest {
+		f.rest = rest
+	} else {
+		f.rest += (rest - f.rest) / 4
+	}
 	f.path = min(max(f.path+f.least-least, 0), f.took)
 	if now.Sub(f.latelyAt) >= max(2*min(f.took, paceSpan), time.Second) {
 		f.lately, f.latelyAt = [2]time.Duration{f.lately[1], there}, now
@@ -230,7 +251,7 @@ func (f *flow) takes(now time.Time) time.Duration {
 // c.queued beside what it takes else until it is known to have come; where c.yields, less by
 // as much as what the far end sends has its word of that wait there.
 func (f *flow) aim(c *durableConfig) time.Duration {
-	rest, queued := f.took-f.queued, c.queued
+	rest, queued := f.rest, c.queued
 	if f.loose > 0 {
 		queued = time.Duration(float64(queued) * min(max(f.quick/f.loose, 1), 2))
 	}
@@ -245,7 +266,7 @@ func (f *flow) aim(c *durableConfig) time.Duration {
 // so long (aim) and is heard of; and in the time that nothing was heard, for a while.
 func (f *flow) room(c *durableConfig, now time.Time) int {
 	r, known := f.rate()
-	rest, aim := f.took-f.queued, f.aim(c)
+	rest, aim := f.rest, f.aim(c)
 	t := rest + aim
 	if !f.knownAt.IsZero() {
 		t += min(now.Sub(f.knownAt), max(c.waits, f.path))
@@ -364,6 +385,7 @@ func (w *way) has(has uint64, at, now time.Time) {
 			}
 			to := min(s.to, has)
 			w.inflightLen -= int(to - s.from)
+			w.acked += uint64(to - s.from)
 			s.from = to
 		}
 		if s.to > has {
@@ -393,7 +415,22 @@ func (w *way) through(put uint64) (n int, last given) {
 	if w.laid = w.laid[i:]; len(w.laid) == 0 {
 		w.laid = nil
 	}
+	w.come = max(w.come, put)
 	return n, last
+}
+
+// taken is how much of what was put on w the far end is known to have: of what had gone on
+// another way before too, which says nothing of how quick this one is (has), but where that
+// came on none, that this one carries. Under mu.
+func (w *way) taken() uint64 {
+	n := w.acked
+	for _, s := range w.inflight {
+		if s.put > w.come {
+			break // they are in the order they were put on it
+		}
+		n += uint64(s.to - s.from)
+	}
+	return n
 }
 
 // passed notes that a ping that went as g says, after all that was put on w up to put, has
@@ -425,6 +462,7 @@ func (w *way) spans() []span {
 	for _, s := range w.inflight {
 		out = append(out, s.span)
 	}
+	w.acked = w.taken()
 	w.inflight, w.inflightLen = nil, 0
 	return out
 }

@@ -284,21 +284,24 @@ func TestTheStreamThatWroteLeastGoesFirst(t *testing.T) {
 	} {
 		d := newDurable(serverDurable, nil)
 		d.primary, d.turns = c.way, much
-		had := map[*turn]uint64{}
+		now, wrote := time.Now(), map[*turn]uint64{}
 		for _, n := range []uint64{much, much + 2000, 0, much - 100, 5000} {
-			w := &turn{from: d.stands(n)}
-			had[w], d.queue = n, append(d.queue, w)
+			w := &turn{from: d.stands(&had{n: n, at: now}, now)}
+			wrote[w], d.queue = n, append(d.queue, w)
 		}
 		var went []uint64
 		for len(d.queue) > 0 {
 			i := d.nextTurn()
-			went, d.queue = append(went, had[d.queue[i]]), slices.Delete(d.queue, i, i+1)
+			went, d.queue = append(went, wrote[d.queue[i]]), slices.Delete(d.queue, i, i+1)
 		}
 		if !slices.Equal(went, c.want) {
 			t.Errorf("%s: those that wrote so much went in the order %v, not %v", c.name, went, c.want)
 		}
-		if from := d.stands(0); from != much-turnLead {
+		if from := d.stands(&had{}, now); from != much-turnLead {
 			t.Errorf("a stream that is new stands at %d, the others at %d", from, much)
+		}
+		if from := d.stands(&had{n: much, at: now.Add(-quietFor)}, now); from != much-turnLead {
+			t.Errorf("a stream that had nothing to write for a while stands at %d, the others at %d", from, much)
 		}
 	}
 }

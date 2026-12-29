@@ -48,6 +48,10 @@ const (
 	// turnLead is how much a stream that is new, or wrote little, may write before
 	// the others go on.
 	turnLead = 16 << 10
+	// quietFor is how long a stream had nothing to write to count as a new one when it
+	// has again: an answer in a chat goes before the first of a page's many streams too,
+	// however much was said there before.
+	quietFor = 100 * time.Millisecond
 	// turnFor is for how long room is kept for a stream that was let
 	// write: one whose far end reads no more does not write then either,
 	// and must not keep the others from it.
@@ -61,9 +65,17 @@ type turn struct {
 	// those was that write on and on, but for turnLead (durable.turns): the least goes
 	// first.
 	from  uint64
+	of    *had
 	ok    chan struct{} // closed once it may
 	kept  bool          // room is kept for it
 	timer *time.Timer
+}
+
+// had is how much a stream was let write (turn.from), and when it last wrote. Under the
+// durable's mu.
+type had struct {
+	n  uint64
+	at time.Time
 }
 
 // ahead is how much may wait in the session for a way, and the most a stream
@@ -137,16 +149,21 @@ func (d *durable) nextTurn() int {
 	return next
 }
 
-// stands is where a stream that was let write had stands among the others (turn.from).
-// Under mu.
-func (d *durable) stands(had uint64) uint64 {
-	return max(had, d.turns-min(d.turns, turnLead))
+// stands is where a stream that was let write h stands among the others (turn.from), as a new
+// one does where it had nothing to write for a while. Under mu.
+func (d *durable) stands(h *had, now time.Time) uint64 {
+	n := d.turns - min(d.turns, turnLead)
+	if now.Sub(h.at) < quietFor {
+		n = max(n, h.n)
+	}
+	return n
 }
 
 // wrote gives up the room kept for t: it wrote, or did not in its time.
 func (d *durable) wrote(t *turn) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	t.of.at = time.Now()
 	if t.kept {
 		t.kept = false
 		t.timer.Stop()
@@ -155,20 +172,20 @@ func (d *durable) wrote(t *turn) {
 	}
 }
 
-// await waits until a stream that was let write *had before may write p, or the
+// await waits until a stream that was let write h before may write p, or the
 // first bytes of it, and returns how many, and its turn, given back with wrote
 // once they are written; nil where it need not wait for one. It gives up when
 // over says so, or gone is closed.
-func (d *durable) await(p int, had *uint64, over, gone <-chan struct{}) (n int, t *turn, err error) {
+func (d *durable) await(p int, h *had, over, gone <-chan struct{}) (n int, t *turn, err error) {
 	d.mu.Lock()
 	_, most, slow := d.ahead()
 	if !slow {
 		d.mu.Unlock()
 		return p, nil, nil
 	}
-	t = &turn{n: min(p, most), ok: make(chan struct{})}
-	t.from = d.stands(*had)
-	*had = t.from + uint64(t.n)
+	t = &turn{n: min(p, most), of: h, ok: make(chan struct{})}
+	t.from = d.stands(h, time.Now())
+	h.n = t.from + uint64(t.n)
 	d.queue = append(d.queue, t)
 	d.letOn()
 	d.mu.Unlock()
@@ -189,7 +206,7 @@ func (d *durable) await(p int, had *uint64, over, gone <-chan struct{}) (n int, 
 	i := slices.Index(d.queue, t)
 	if i >= 0 {
 		d.queue = slices.Delete(d.queue, i, i+1)
-		*had = t.from
+		h.n = t.from
 	}
 	d.mu.Unlock()
 	if i < 0 {
@@ -203,7 +220,7 @@ func (d *durable) await(p int, had *uint64, over, gone <-chan struct{}) (n int, 
 type roomy struct {
 	net.Conn
 	d    *durable
-	had  uint64             // it was let write so much (turn.from)
+	had  had
 	over *deadline.Deadline // for writing
 	gone chan struct{}
 	once sync.Once

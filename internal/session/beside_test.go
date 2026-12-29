@@ -372,3 +372,32 @@ func TestWhatGoesBesideADownloadIsAnswered(t *testing.T) {
 		})
 	}
 }
+
+// A chat of before, in which little is said at a time, does not wait behind the first bytes of
+// all the streams that a page begins with: these go before those that write on and on, as it
+// does, but not each before it.
+func TestAChatDoesNotWaitForNewStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &thinLine{rate: [2]float64{40_000, 40_000}, delay: [2]time.Duration{115 * time.Millisecond, 115 * time.Millisecond}, random: rand.New(rand.NewPCG(1, 7))}
+		u := &thinUser{over: make(chan struct{})}
+		a, b := newDurable(clientDurable, nil), newDurable(serverDurable, nil)
+		u.lanes = append(u.lanes, streamsOver(t, a, b, u.serve))
+		l.join(t, a, b, wayOptions{leaves: true, times: true})
+		go u.chat()
+		time.Sleep(3 * time.Minute)
+		for i := range 8 {
+			go u.download(i)
+		}
+		u.mu.Lock()
+		before := len(u.messages)
+		u.mu.Unlock()
+		time.Sleep(12 * time.Second)
+		close(u.over)
+		time.Sleep(8 * time.Second)
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if longest := slices.Max(u.messages[before:]); longest > 2200*time.Millisecond {
+			t.Errorf("beside eight downloads that begin at once a message was answered after %v", longest.Round(10*time.Millisecond))
+		}
+	})
+}

@@ -512,10 +512,12 @@ type way struct {
 	inflightLen int
 	// flow is how quickly what is sent on it arrives, and how much of it is
 	// under way; put, how much was sent on it in all, and pingPut, how much
-	// before the ping not yet answered (pace.go).
-	// askedCame, how much had come when the first of those not answered went.
+	// before the ping not yet answered (pace.go). come, up to which place put on
+	// it all came; and acked, how much of what was on it the far end said it has
+	// (taken). askedCame, how much was taken when the first ping not answered went.
 	flow                    flow
 	put, pingPut, askedCame uint64
+	come, acked             uint64
 	// laid is what is under way on it, whether the session has it elsewhere or not;
 	// pingGiven, how the flow stood when the ping went.
 	laid      []laid
@@ -1831,7 +1833,7 @@ func (d *durable) slowBesides(w *way) bool {
 // Under mu.
 func (d *durable) moves(w *way, now time.Time) bool {
 	return !w.last && w.arrived.After(w.askedAt) && now.Sub(w.arrived) < d.stallAfter(w) &&
-		float64(w.flow.came-w.askedCame) >= movesLeast*now.Sub(w.askedAt).Seconds()
+		float64(w.taken()-w.askedCame) >= movesLeast*now.Sub(w.askedAt).Seconds()
 }
 
 // usable reports whether a way other than w answers. Under mu.
@@ -2468,7 +2470,7 @@ func (d *durable) wayState(w *way) (own transport.OwnWay, ok bool) {
 	if w == nil || w.gone {
 		return transport.OwnWay{}, false
 	}
-	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.flow.came, Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore(), Short: w.shorts()}, true
+	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.taken(), Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore(), Short: w.shorts()}, true
 }
 
 // proof is what is known of whether w carries more than its first bytes
@@ -2717,7 +2719,7 @@ func (d *durable) writeLoop(w *way) {
 					w.owedAt = due
 				}
 				if w.askedAt.IsZero() {
-					w.askedAt, w.askedCame = now, w.flow.came
+					w.askedAt, w.askedCame = now, w.taken()
 				}
 				w.pingAt, w.lastPing, w.pingToken, w.pingNow = now, now, uint64(now.UnixNano()), false
 				w.pingFree = w.flow.under <= dataChunk

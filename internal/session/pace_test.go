@@ -418,6 +418,110 @@ func TestWhatCameOnAnotherWaySaysNothingOfThisOne(t *testing.T) {
 	}
 }
 
+// What the far end has of what was put on a way counts as taken there at once, also where it
+// had gone on another before: where a network stops each connection after its first packets,
+// amid an upload, the engine knows by it that one carries, before anything that is asked
+// behind the upload could be answered (engine.provesTaken); and a way on which that comes is
+// slow, and not stopped.
+func TestWhatGoesAgainIsTaken(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	w := &way{wake: make(chan struct{}, 1)}
+	d.ways, d.primary = []*way{w}, w
+	start := time.Now()
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	taken := func(when string, want uint64) {
+		t.Helper()
+		if own, ok := d.wayState(w); !ok || own.Taken != want {
+			t.Errorf("%s: %d bytes taken, not %d", when, own.Taken, want)
+		}
+	}
+	w.askedAt, w.askedCame = at(0), w.taken()
+	w.goes(span{0, 16000}, true, true, at(0))
+	w.goes(span{16000, 32000}, true, true, at(0))
+	taken("nothing came yet", 0)
+	w.has(20000, at(900), at(1000))
+	taken("a part of what goes again came", 20000)
+	if !d.moves(w, at(1100)) {
+		t.Error("a way on which what goes again comes is taken for one that is stopped")
+	}
+	w.goes(span{50000, 54000}, false, true, at(1100))
+	ping := w.flow.give(0, true, at(1100))
+	put := w.put
+	w.goes(span{54000, 55000}, false, true, at(1200))
+	w.passed(put, ping, at(1500), at(1600))
+	taken("a ping after all but the last came", 36000)
+	w.has(51000, at(1700), at(1800))
+	taken("the far end has some of that in the session's order too", 36000)
+	w.spans()
+	taken("the rest goes on another way", 36000)
+}
+
+// What is lost, and lost again, holds up all that went after it for some seconds. It is not
+// taken for a path that takes as long, not even as it is looked for how long that is, once a
+// minute: ten times as much would be under way for the next minute, all that is said behind it,
+// and another connection taken for much quicker. But a path that did get longer is known by it
+// before long.
+func TestAStallIsNoLongPath(t *testing.T) {
+	const (
+		rate  = 20_000 // bytes a second
+		short = 230 * time.Millisecond
+		long  = 2200 * time.Millisecond
+	)
+	for _, longer := range []bool{false, true} {
+		type piece struct {
+			n           int
+			g           given
+			comes, told time.Time
+		}
+		var (
+			f     flow
+			under []piece
+		)
+		start := time.Now()
+		path, now, free, last := short, start, start, start
+		var stood time.Time // since when all is held up, or the path is long
+		var most time.Duration
+		came := 0
+		for ; now.Before(start.Add(4 * time.Minute)); now = now.Add(5 * time.Millisecond) {
+			for len(under) > 0 && !under[0].told.After(now) {
+				p := under[0]
+				under = under[1:]
+				f.comes(p.n, p.g, p.comes, now)
+				if !stood.IsZero() && now.Sub(stood) > 40*time.Second {
+					came += p.n
+				}
+			}
+			for f.under < f.room(&serverDurable, now) {
+				n := step(f.room(&serverDurable, now))
+				if f.low && stood.IsZero() {
+					if stood = now; longer {
+						path = long
+					}
+				}
+				free = later(free, now).Add(time.Duration(float64(n) / rate * 1e9))
+				comes := free.Add(path / 2)
+				if held := stood.Add(2600 * time.Millisecond); !longer && !stood.IsZero() && comes.Before(held) {
+					comes = held
+				}
+				last = later(last, comes)
+				under = append(under, piece{n, f.give(n, true, now), last, last.Add(path / 2)})
+			}
+			if !stood.IsZero() && now.Sub(stood) > 3*time.Second {
+				most = max(most, free.Sub(now))
+			}
+		}
+		if stood.IsZero() {
+			t.Fatal("it was not looked for how long the path is")
+		}
+		if !longer && most > 2*time.Second {
+			t.Errorf("after all was held up once, up to %v waited", most.Round(10*time.Millisecond))
+		}
+		if got := float64(came) / (4*time.Minute - stood.Sub(start) - 40*time.Second).Seconds() / rate; longer && got < 0.85 {
+			t.Errorf("once the path is long, %.0f %% of what the line carries came", 100*got)
+		}
+	}
+}
+
 // What little goes over a flow, before there is much to go, does not tell how
 // quick it is: of an upload that begins then there is as much under way at first
 // as where nothing went before. On a quick line it waits for no more than TCP has
