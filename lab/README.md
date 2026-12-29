@@ -132,7 +132,10 @@ Mbit, and ports that the network stops after so many packets; `linestab.py` its 
 `resolver.py` asks for names on a line of 2.5 s there and back, forty at once beside downloads,
 on one that stands still, and on a good one; `cut.py` stops every connection for good amid a
 download, and says when that was found and when it went on; `hop.sh` runs many at once of the way
-over many ports, `hopavg.py` their mean. `session_sim.go.txt` is the session on a line made up
+over many ports, `hopavg.py` their mean. `share.sh` has a download over the way beside one over plain
+TCP on the same line, and `share.py` says what it got of that, `-phones 20 -half-loss 1` is what the
+server's processor and memory were measured by, and `mdtab.py` puts the thin line's results into a
+table. `session_sim.go.txt` is the session on a line made up
 in memory, in no time (`testing/synctest`): put it into the core as
 `internal/session/sim_test.go`, and `simsum.py SEEDS` gives the medians of each case. `build.sh
 NAME CORE SERVER` builds both ends from the trees given.

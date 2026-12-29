@@ -164,7 +164,7 @@ func (l *simLine) way(t *testing.T, client, server *durable) (a, b *way) {
 	return a, b
 }
 
-var simOptions = wayOptions{leaves: true, times: os.Getenv("SIMFAR") != "0"}
+var simOptions = wayOptions{leaves: true, name: "sim:1", times: os.Getenv("SIMFAR") != "0"}
 
 // simUser is someone who downloads and uploads, sends a message every half second, and opens
 // connections, over one session after another of lanes.
@@ -376,8 +376,12 @@ type simResult struct {
 	lows                                                     [2]int
 }
 
+// simT is the test of the run under way.
+var simT *testing.T
+
 func simRun(t *testing.T, c simCase) (r simResult) {
 	synctest.Test(t, func(t *testing.T) {
+		simT = t
 		c.lanes, c.lasts = max(c.lanes, 1), max(c.lasts, 100*time.Second)
 		l := &simLine{rate: [2]float64{c.up * 1000, c.down * 1000}, delay: [2]time.Duration{c.rtt / 2, c.rtt / 2}, loss: c.loss, rnd: rand.New(rand.NewPCG(c.seed, 7))}
 		u := &simUser{began: time.Now(), over: make(chan struct{}), down: make([]atomic.Int64, max(c.downs, 1)), up: make([]atomic.Int64, max(c.ups, 1))}
@@ -502,6 +506,26 @@ var simCases = []simCase{
 	{name: "eight-up", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 8, ups: 1},
 	{name: "up-later", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 1, ups: 1, upFrom: 30 * time.Second},
 	{name: "two-lanes", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 3, lanes: 2},
+	{name: "anew", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 8, lanes: 2, during: func(l *simLine, client, server []*durable) {
+		// The first lane's connection is made anew, the line being full.
+		time.Sleep(20 * time.Second)
+		client[0].mu.Lock()
+		old := client[0].primary
+		client[0].mu.Unlock()
+		l.way(simT, client[0], server[0])
+		client[0].leave(old)
+	}},
+	{name: "renewed", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 3, during: func(l *simLine, client, server []*durable) {
+		// The connection is made anew again and again, as on a network that stops each.
+		for range 4 {
+			time.Sleep(18 * time.Second)
+			client[0].mu.Lock()
+			old := client[0].primary
+			client[0].mu.Unlock()
+			l.way(simT, client[0], server[0])
+			client[0].leave(old)
+		}
+	}},
 	{name: "two-lanes-up", up: 40, down: 40, rtt: 230 * time.Millisecond, loss: 0.02, downs: 3, ups: 1, lanes: 2},
 	{name: "clean-up", up: 40, down: 40, rtt: 230 * time.Millisecond, downs: 1, ups: 1},
 	{name: "slow2", up: 250, down: 250, rtt: 100 * time.Millisecond, downs: 1},
