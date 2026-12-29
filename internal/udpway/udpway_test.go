@@ -304,8 +304,13 @@ func TestAConnectionIsRandomOnTheWire(t *testing.T) {
 		if err != nil {
 			return
 		}
-		go io.Copy(io.Discard, st)
+		had := make(chan struct{})
+		go func() {
+			defer close(had)
+			io.Copy(io.Discard, st)
+		}()
 		st.Write(make([]byte, each))
+		<-had // all that the client sends too, before it is told that this is all
 		st.Close()
 	}()
 	dial := &quic.Transport{Conn: Scramble(&counted{client, up}, "pw")}
