@@ -612,6 +612,24 @@ func goesOver(f *flow, c *durableConfig, start time.Time, rate float64, path, lo
 	return full
 }
 
+// Over a line that carries much for the first second, and then a seventh of that, as one that
+// loses packets does for a TCP that began quick, it is found soon how quick it is then: how
+// quick it was found as it grew does not stand.
+func TestAWayThatSlowsDownAsItBegins(t *testing.T) {
+	const path = 250 * time.Millisecond
+	var f flow
+	start := time.Now()
+	goesOver(&f, &serverDurable, start, 420_000, path, 1200*time.Millisecond)
+	if f.grewAt.IsZero() || f.quick < 200_000 {
+		t.Fatalf("after 1.2 s it is found to be %.0f, and no longer being found: %v", f.quick, f.grewAt.IsZero())
+	}
+	f.under = 0
+	goesOver(&f, &serverDurable, start.Add(1200*time.Millisecond), 60_000, path, 3*time.Second)
+	if f.quick > 80_000 {
+		t.Errorf("3 s after the line got slow it is found to be %.0f", f.quick)
+	}
+}
+
 // A way that begins on a line where another program's download has its queue, so that a word
 // takes long, is as quick as it can be within some round trips: what is found is believed at
 // once as long as it grows. Once it is found it goes by what comes, up and down.

@@ -3924,9 +3924,10 @@ began, and the app changed ways again and again, none of them better.
   line, and every answer, name and ping waited behind it. Both ends now have as much under way as
   comes through in about a second (`queued`: 1 s at the server, 0.9 s at the client), counted by
   the session's own acks and not by what the sockets say, for behind a CDN most of it waits in the
-  CDN. How quick a way is, is what came over the last round trip, or 1.5 s; as it begins, and while
-  it is found quicker by a quarter from one round trip to the next, the most of that, or a way beside
-  another program's download would never get its share. How long something
+  CDN. How quick a way is, is what came over the last round trip, or 1.5 s, one such after the
+  other telling a part of it; but as it begins, and while it is found quicker by a quarter from one
+  round trip to the next, what says so is believed at once, or a way beside another program's
+  download would long not get its share. How long something
   waited is by how much longer it took to come *there* than the least that anything did, which an
   ack that says when it came tells (`noise.Times`) though the two clocks have nothing in common:
   how long the ack took back says how much the *other* end has under way, and with a download and

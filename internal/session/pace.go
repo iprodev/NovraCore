@@ -78,8 +78,9 @@ type flow struct {
 	quick float64
 	full  bool
 	// grew is how quick it was found, at grewAt, when that last was a quarter more than
-	// before: while it is, how quick it is is still being found, and anything that says it
-	// is quicker is believed at once. A zero grewAt: it is found.
+	// before: how quick it is is still being found then, and what says that it is quicker is
+	// believed at once, until what went in a round trip later, when there was more under way
+	// for it, has come and found it no quicker by a quarter. A zero grewAt: it is found.
 	grew   float64
 	grewAt time.Time
 	// took is how long what came last took until that was known here, knownAt; of
@@ -162,14 +163,15 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	case !f.full:
 		f.full, f.quick = true, max(f.quick, r)
 		f.grew, f.grewAt = f.quick, now
-	case !f.grewAt.IsZero():
-		if f.quick = max(f.quick, r); f.quick >= f.grew*growsBy {
-			f.grew, f.grewAt = f.quick, now
-		} else if g.at.Sub(f.grewAt) > f.took {
-			f.grewAt = time.Time{}
+	case r > f.quick && !f.grewAt.IsZero():
+		if f.quick = r; r >= f.grew*growsBy {
+			f.grew, f.grewAt = r, now
 		}
 	default:
 		f.quick += (min(r, 4*f.quick) - f.quick) * float64(n) / came
+	}
+	if !f.grewAt.IsZero() && g.at.Sub(f.grewAt) > f.took {
+		f.grewAt = time.Time{}
 	}
 }
 
