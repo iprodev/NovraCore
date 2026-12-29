@@ -2378,6 +2378,35 @@ Noise channel:
 
   A page takes 9.2 s in place of 12 straight to a server that is stopped so, and
   16.9 in place of 19.1 through a CDN. WARP goes by quic-go's own, as before.
+- **What a phone costs a server** (core v0.105.0). Much of a server's work for a phone over the
+  scrambled ways was to hide what was random already, and to hand the system one packet after
+  another; and each connection held its buffers for as long as it was there, quiet or not.
+  - *What is sealed is not hidden again.* After its first pieces scrambled TCP hides of each
+    message the length alone (§9.3), and scrambled QUIC of each packet the first 64 bytes, but for
+    the handshake's. The keys are made with another label than before, so an end from before gets
+    no answer, as one that does not hold the secret, and goes on to its other ways.
+  - *AES-256-GCM where both ends' processors do it* (`noise.AES`, `noise.FastAES`): each says so
+    in the handshake, and what comes after it is sealed so, with the keys the handshake made; with
+    ChaCha20-Poly1305 anywhere else, and with an end from before. It goes 1,180 MB a second in
+    place of 540.
+  - *Many packets at once* (`udpsrc.WriteSegments`, `udpway.Segments`). On Linux 5 and later what
+    leaves together of a QUIC connection, scrambled or not, is given to the system as one, which
+    cuts it into packets (`UDP_SEGMENT`). Where a card or a line does not take that they go one by
+    one from then on, and always do with `QUIC_GO_DISABLE_GSO=true` in the server's environment.
+  - *Buffers while they are of use.* What reads a way, what writes it, the channel and smux borrow
+    theirs once something has come, or is to go, and give them back.
+
+  Measured by turns on one machine of two processors, which twenty phones downloading together
+  kept busy (100 ms, half of them losing 1 %), and with a hundred phones that had each fetched a
+  page and were quiet for four minutes:
+
+  | | v0.104.0 | v0.105.0 |
+  |---|---|---|
+  | scrambled TCP, of a processor for each GB | 6.7 to 8.2 s | 3.5 to 3.7 s |
+  | scrambled QUIC | 12.9 to 14.7 s | 8.6 to 10.6 s |
+  | memory for each quiet phone, scrambled TCP | 1,544 KB | 328 KB |
+  | the same, scrambled QUIC | 1,467 KB | 602 KB |
+  | one phone over QUIC, 1 Gbit/s and 20 ms | 54 to 59 Mbit/s | 284 to 288 Mbit/s |
 - **Ways let go, and connections renewed** (core v0.45.0). Where the
   handshake also agreed on `noise.Leave` (a client offers it with
   `noise.Ways`; a server from v0.45.0 takes it), either end can let one of
@@ -3528,6 +3557,12 @@ said, each network two to five times:
 | 111 to 171: a download | 543 to 551 KB/s | 764 to 813 KB/s |
 | all together have 150 packets, and 35 more a second; every way, HTTP/3 closed | 69 to 75 %, a page in 11 to 14 s | 98 to 99 %, 1.4 to 1.5 s |
 | none is | a page in 1.4 to 1.5 s | the same |
+
+On a line that carries 40 KB a second each way, 230 ms there and back, that loses 2 % and stops
+each connection after 35 to 51 packets (core v0.105.0, v0.104.0 beside it): of the messages 84 to
+97 % are answered within 3 s (67 to 70), with 33 addresses of the CDN 89 to 96 (70); and for each
+connection that was of use 1.02 to 1.07 are begun (1.67). On the line of 110 ms, where it stands
+still for 4 s of every 20, 1.12 to 1.26 are (1.93).
 
 **Each way for itself** (implemented, core v0.99.0). What was learned of how much a connection
 carries, and that short ones were of no use, had been one for all the ways of a kind, whatever

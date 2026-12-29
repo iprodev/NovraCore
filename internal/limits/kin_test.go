@@ -153,6 +153,11 @@ func TestHowLongShortOnesAreLeft(t *testing.T) {
 				l.ShortOver(40, true)
 			}
 			l.NoShort()
+			// Those that were there yet are stopped too, all at once and sooner: that is
+			// not held against them the next time.
+			for range 3 {
+				l.ShortOver(8, true)
+			}
 		}
 		judged()
 		stop(l, few(59))

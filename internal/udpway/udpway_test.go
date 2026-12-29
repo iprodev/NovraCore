@@ -332,11 +332,12 @@ func TestAConnectionIsRandomOnTheWire(t *testing.T) {
 	}
 	for name, w := range map[string]*watched{"the server": down, "the client": up} {
 		w.mu.Lock()
+		t.Logf("%s: %d packets, %d of them with others", name, w.packets, w.together)
 		if w.packets < 5000 {
 			t.Errorf("%s sent %d packets", name, w.packets)
 		}
-		if w == down && runtime.GOOS == "linux" && w.packets < 3*w.calls {
-			t.Errorf("%d packets of the server's went in %d calls", w.packets, w.calls)
+		if w == down && runtime.GOOS == "linux" && w.together < w.packets/3 { // the rest are acknowledgements, and stragglers
+			t.Errorf("of %d packets of the server's %d went with others", w.packets, w.together)
 		}
 		for i := range w.at {
 			if chi := unlikely(&w.at[i]); chi > 400 {
@@ -351,15 +352,17 @@ func TestAConnectionIsRandomOnTheWire(t *testing.T) {
 // the packets that are sent.
 type watched struct {
 	*Sockets
-	mu             sync.Mutex
-	packets, calls int
-	at             [1200][256]int
+	mu                sync.Mutex
+	packets, together int // together, that others went with in one call
+	at                [1200][256]int
 }
 
 func (w *watched) watch(b []byte, size int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.calls++
+	if len(b) > size {
+		w.together += (len(b) + size - 1) / size
+	}
 	for p := range slices.Chunk(b, size) {
 		w.packets++
 		for i, x := range p[:min(len(p), len(w.at))] {
