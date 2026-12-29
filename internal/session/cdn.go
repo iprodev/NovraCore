@@ -176,7 +176,7 @@ func newCDN(ctx context.Context, env transport.Env, below transport.Stage, raw j
 	}
 	s.tunnel.asks = true
 	s.resumes(tlsOpts, []byte(opts.CA))
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(CDNName, s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

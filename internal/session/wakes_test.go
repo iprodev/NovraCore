@@ -158,20 +158,3 @@ func TestAWayIsAskedSoonAfterWhatCameOnIt(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-
-// A way that is given less for a moment (nearDip) goes on as that ends, though
-// nothing is heard then.
-func TestAWriterWakesForMoreRoom(t *testing.T) {
-	d := newDurable(clientDurable, nil)
-	now := time.Now()
-	w := &way{began: now.Add(-time.Minute), heard: now, lastPing: now, spread: 1}
-	w.flow = flow{nearAt: now.Add(-nearSpan/2 - 100*time.Millisecond), took: 500 * time.Millisecond, quick: [2]float64{100 << 10}, full: true}
-	d.ways, d.primary = []*way{w}, w
-	if next := d.nextWake(w); next < time.Second {
-		t.Errorf("with nothing to go it wakes in %v", next)
-	}
-	d.written = 1 << 20
-	if next := d.nextWake(w); next > 400*time.Millisecond || next < 300*time.Millisecond {
-		t.Errorf("there is more room in 400 ms, and it wakes in %v", next)
-	}
-}

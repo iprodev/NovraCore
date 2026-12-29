@@ -102,7 +102,7 @@ func newNoiseKCP(ctx context.Context, env transport.Env, below transport.Stage, 
 		keys:   ks,
 		logger: logger.With("component", NoiseKCPName),
 	}
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(NoiseKCPName, s.dial, env, s.keys, s.logger)
 	s.tunnel.last = true // the session Novra servers speak over DNS
 	return s, nil
 }
@@ -140,7 +140,8 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 	}
 	conn.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
-	secure, agreed, err := s.keys.secure(conn)
+	// Each byte counts there, and how much is under way is not told by when it came.
+	secure, agreed, err := s.keys.offering(conn, offers&^noise.Times)
 	stop()
 	conn.SetDeadline(time.Time{})
 	if err != nil {

@@ -273,7 +273,8 @@ func TestAnUploadGoesOnAfterItsWaysWereCut(t *testing.T) {
 // where a second of it is more than a way may have under way at all, as much as
 // that.
 func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
-	const most = 4 << 20
+	c := &serverDurable
+	most := float64(c.wayWindow)
 	for _, tc := range []struct {
 		rate float64 // bytes a second
 		path time.Duration
@@ -292,10 +293,10 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 			for len(under) > 0 && !under[0].at.After(now) {
 				p := under[0]
 				under = under[1:]
-				f.comes(p.n, p.g, p.at)
+				f.comes(p.n, p.g, p.at, p.at)
 			}
-			for f.under < f.room(time.Second, most, now) {
-				n := step(f.room(time.Second, most, now))
+			for f.under < f.room(c, now) {
+				n := step(f.room(c, now))
 				if free.Before(now) {
 					free = now
 				}
@@ -313,19 +314,219 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 		// But for a line so slow that the least there is under way takes long,
 		// or so quick that it is never without a queue.
 		queue := max(2*time.Second/5, time.Duration(roomLeast/tc.rate*1e9))
-		if least := f.least(); least < tc.path || least > tc.path+queue && tc.rate < most {
+		if least := f.least; least < tc.path || least > tc.path+queue && tc.rate < most {
 			t.Errorf("%.0f bytes a second, %v: its path found to take %v", tc.rate, tc.path, least)
 		}
 		want := min(tc.rate*max(1, 0.5+tc.path.Seconds()), most)
-		room := 0
-		for i := range 20 { // over a dip, which is a part of one span
-			room = max(room, f.room(time.Second, most, now.Add(time.Duration(i)*nearSpan/20)))
-		}
+		f.low = false
+		room := f.room(c, now)
 		if float64(room) < 0.8*want || float64(room) > 1.7*want {
 			t.Errorf("%.0f bytes a second, %v: %d bytes under way, not about %.0f", tc.rate, tc.path, room, want)
 		}
 		if share := float64(short) * 0.005 / 25; share > 0.1 {
 			t.Errorf("%.0f bytes a second, %v: the line had nothing to carry for %.0f %% of the time", tc.rate, tc.path, 100*share)
+		}
+	}
+}
+
+// How long this end's own queue is shows by the far end's clock, however far that is from
+// this end's, and however long its word waits there behind what it sends itself: beside an
+// upload a download has as much of the line under way as without, and no more.
+func TestAFlowKnowsItsOwnQueue(t *testing.T) {
+	const (
+		rate = 40_000 // bytes a second
+		path = 230 * time.Millisecond
+	)
+	for _, behind := range []time.Duration{0, time.Second} {
+		for _, clock := range []time.Duration{0, -time.Hour, 26 * time.Hour} {
+			type piece struct {
+				n           int
+				g           given
+				comes, told time.Time
+			}
+			var (
+				f     flow
+				under []piece
+			)
+			start := time.Now()
+			now, free, idle, longest := start, start, 0, time.Duration(0)
+			for ; now.Before(start.Add(50 * time.Second)); now = now.Add(5 * time.Millisecond) {
+				if len(under) > 0 && !under[0].told.After(now) {
+					p := under[0]
+					under = under[1:]
+					f.comes(p.n, p.g, p.comes.Add(clock), now)
+				}
+				for f.under < f.room(&serverDurable, now) {
+					n := step(f.room(&serverDurable, now))
+					free = later(free, now).Add(time.Duration(float64(n) / rate * 1e9))
+					comes := free.Add(path / 2)
+					told := comes.Add(path / 2)
+					if now.Sub(start) > 2*time.Second {
+						told = told.Add(behind) // the upload begins
+					}
+					under = append(under, piece{n, f.give(n, true, now), comes, told})
+				}
+				if now.Sub(start) < 10*time.Second {
+					continue
+				}
+				if longest = max(longest, free.Sub(now)); free.Before(now) {
+					idle++
+				}
+			}
+			if longest > 1200*time.Millisecond || longest < 400*time.Millisecond {
+				t.Errorf("its word %v behind, its clock %v from this one: up to %v waited", behind, clock, longest)
+			}
+			if idle > 8000/20 {
+				t.Errorf("its word %v behind, its clock %v from this one: the line was idle for %d of 8000", behind, clock, idle)
+			}
+		}
+	}
+}
+
+// What a way was given that had gone on another before may have come there: that the far
+// end has it says neither that there is room on this one nor how quick it is. A ping that
+// went after it says so, or something that went on this one alone.
+func TestWhatCameOnAnotherWaySaysNothingOfThisOne(t *testing.T) {
+	d := newDurable(serverDurable, nil)
+	w := &way{wake: make(chan struct{}, 1)}
+	start := time.Now()
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	w.goes(span{0, 8000}, true, true, at(0))
+	w.goes(span{8000, 16000}, true, true, at(0))
+	ping := w.flow.give(0, true, at(1))
+	put := w.put
+	if d.tells(w) {
+		t.Error("what went on another way before is waited for to tell that there is room")
+	}
+	w.has(16000, at(5), at(5))
+	if r, _ := w.flow.rate(); w.flow.under != 16000 || r != 0 || w.inflightLen != 0 {
+		t.Errorf("the far end has it by another way: %d bytes under way on this one, %.0f a second, %d still to be told of", w.flow.under, r, w.inflightLen)
+	}
+	w.goes(span{16000, 20000}, false, true, at(10))
+	if !d.tells(w) {
+		t.Error("what went on this way alone is not waited for")
+	}
+	w.passed(put, ping, at(400), at(500))
+	if r, _ := w.flow.rate(); w.flow.under != 4000 || r < 30_000 || r > 40_000 {
+		t.Errorf("a ping after it came: %d bytes under way, %.0f a second", w.flow.under, r)
+	}
+	w.goes(span{0, 1000}, true, true, at(510))
+	w.goes(span{20000, 21000}, false, true, at(510))
+	w.has(21000, at(700), at(800))
+	if w.flow.under != 0 || len(w.laid) != 0 {
+		t.Errorf("what went after it, on this way alone, came: %d bytes under way", w.flow.under)
+	}
+}
+
+// What the far end has of what was put on a way counts as taken there at once, also where it
+// had gone on another before: where a network stops each connection after its first packets,
+// amid an upload, the engine knows by it that one carries, before anything that is asked
+// behind the upload could be answered (engine.provesTaken); and a way on which that comes is
+// slow, and not stopped.
+func TestWhatGoesAgainIsTaken(t *testing.T) {
+	d := newDurable(clientDurable, nil)
+	w := &way{wake: make(chan struct{}, 1)}
+	d.ways, d.primary = []*way{w}, w
+	start := time.Now()
+	at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+	taken := func(when string, want uint64) {
+		t.Helper()
+		if own, ok := d.wayState(w); !ok || own.Taken != want {
+			t.Errorf("%s: %d bytes taken, not %d", when, own.Taken, want)
+		}
+	}
+	w.askedAt, w.askedCame = at(0), w.taken()
+	w.goes(span{0, 16000}, true, true, at(0))
+	w.goes(span{16000, 32000}, true, true, at(0))
+	taken("nothing came yet", 0)
+	w.has(20000, at(900), at(1000))
+	taken("a part of what goes again came", 20000)
+	if !d.moves(w, at(1100)) {
+		t.Error("a way on which what goes again comes is taken for one that is stopped")
+	}
+	w.goes(span{50000, 54000}, false, true, at(1100))
+	ping := w.flow.give(0, true, at(1100))
+	put := w.put
+	w.goes(span{54000, 55000}, false, true, at(1200))
+	w.passed(put, ping, at(1500), at(1600))
+	taken("a ping after all but the last came", 36000)
+	w.has(51000, at(1700), at(1800))
+	taken("the far end has some of that in the session's order too", 36000)
+	w.spans()
+	taken("the rest goes on another way", 36000)
+}
+
+// What is lost, and lost again, holds up all that went after it for some seconds. It is not
+// taken for a path that takes as long, not even as it is looked for how long that is, once a
+// minute: ten times as much would be under way for the next minute, all that is said behind it,
+// and another connection taken for much quicker. But a path that did get longer is known by it
+// before long, as it is looked at or between.
+func TestAStallIsNoLongPath(t *testing.T) {
+	const (
+		short = 230 * time.Millisecond
+		long  = 2200 * time.Millisecond
+	)
+	for _, tc := range []struct {
+		name   string
+		rate   float64 // bytes a second
+		longer bool
+		at     time.Duration // 0: as it is looked at
+	}{
+		{"all held up as it is looked at", 20_000, false, 0},
+		{"longer as it is looked at", 20_000, true, 0},
+		{"longer between, 20 KB/s", 20_000, true, 20 * time.Second},
+		{"longer between, 40 KB/s", 40_000, true, 20 * time.Second},
+	} {
+		type piece struct {
+			n           int
+			g           given
+			comes, told time.Time
+		}
+		var (
+			f     flow
+			under []piece
+		)
+		start := time.Now()
+		path, now, free, last := short, start, start, start
+		var stood time.Time // since when all is held up, or the path is long
+		var most time.Duration
+		came := 0
+		for ; stood.IsZero() || now.Sub(stood) < 100*time.Second; now = now.Add(5 * time.Millisecond) {
+			if now.Sub(start) > 3*time.Minute {
+				t.Fatalf("%s: it is not looked at", tc.name)
+			}
+			for len(under) > 0 && !under[0].told.After(now) {
+				p := under[0]
+				under = under[1:]
+				f.comes(p.n, p.g, p.comes, now)
+				if !stood.IsZero() && now.Sub(stood) > 40*time.Second {
+					came += p.n
+				}
+			}
+			for f.under < f.room(&serverDurable, now) {
+				n := step(f.room(&serverDurable, now))
+				if stood.IsZero() && (tc.at == 0 && f.low || tc.at > 0 && now.Sub(start) >= tc.at) {
+					if stood = now; tc.longer {
+						path = long
+					}
+				}
+				free = later(free, now).Add(time.Duration(float64(n) / tc.rate * 1e9))
+				comes := free.Add(path / 2)
+				if held := stood.Add(2600 * time.Millisecond); !tc.longer && !stood.IsZero() && comes.Before(held) {
+					comes = held
+				}
+				last = later(last, comes)
+				under = append(under, piece{n, f.give(n, true, now), last, last.Add(path / 2)})
+			}
+			if !stood.IsZero() && now.Sub(stood) > 3*time.Second {
+				most = max(most, free.Sub(now))
+			}
+		}
+		if !tc.longer && most > 2*time.Second {
+			t.Errorf("%s: up to %v waited after that", tc.name, most.Round(10*time.Millisecond))
+		}
+		if got := float64(came) / 60 / tc.rate; tc.longer && got < 0.85 {
+			t.Errorf("%s: %.0f %% of what the line carries came", tc.name, 100*got)
 		}
 	}
 }
@@ -336,18 +537,18 @@ func TestAFlowIsFoundAsQuickAsItsLine(t *testing.T) {
 // it wait: that lets twice as much out for each round trip, from ten packets on.
 func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 	const (
-		most  = 4 << 20
 		path  = 140 * time.Millisecond
 		acked = 20 * time.Millisecond // what the far end waits before it says so
 	)
 	upload := func(size int, before, paced bool) time.Duration {
 		var f flow
+		c := &clientDurable
 		now := time.Now()
 		if before {
 			for range 10 {
 				g := f.give(700, false, now)
 				now = now.Add(path + acked)
-				f.comes(700, g, now)
+				f.comes(700, g, now, now)
 				now = now.Add(500 * time.Millisecond)
 			}
 		}
@@ -358,7 +559,7 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 		start, given, came, window := now, 0, 0, 14_600
 		var under []piece
 		for came < size {
-			for room := f.room(time.Second, most, now); given < size && (!paced || f.under < room); {
+			for room := f.room(c, now); given < size && (!paced || f.under < room); {
 				n := min(step(room), size-given)
 				under = append(under, piece{n, f.give(n, given+n < size, now)})
 				given += n
@@ -369,11 +570,11 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 			at := now.Add(acked)
 			for came += out; len(under) > 0 && under[0].n <= out; under = under[1:] {
 				out -= under[0].n
-				f.comes(under[0].n, under[0].g, at)
+				f.comes(under[0].n, under[0].g, at, at)
 			}
 			if len(under) > 0 && out > 0 {
 				p := under[0]
-				f.comes(out, p.g, at)
+				f.comes(out, p.g, at, at)
 				under[0].n -= out
 			}
 			if paced {
@@ -393,7 +594,7 @@ func TestAnUploadBeginsAsQuickAfterALittle(t *testing.T) {
 	}
 	c := &xhttpClient{}
 	now := time.Now()
-	c.posts.comes(700, c.posts.give(700, false, now), now.Add(path))
+	c.posts.comes(700, c.posts.give(700, false, now), now.Add(path), now.Add(path))
 	if n := c.postSize(); n != xhttpFirstPost {
 		t.Errorf("a POST after a small one carries %d bytes", n)
 	}
@@ -415,7 +616,7 @@ func TestAPostIsAsLargeAsTheLineIsQuick(t *testing.T) {
 			n := c.postSize()
 			g := c.posts.give(n, true, now)
 			now = now.Add(time.Duration(float64(n) / float64(tc.rate) * 1e9))
-			c.posts.comes(n, g, now)
+			c.posts.comes(n, g, now, now)
 		}
 		if n := c.postSize(); float64(n) < 0.9*float64(tc.want) || float64(n) > 1.1*float64(tc.want) {
 			t.Errorf("on a line of %d bytes a second: %d bytes, not about %d", tc.rate, n, tc.want)
@@ -483,5 +684,151 @@ func TestAPostThatIsFullDoesNotWait(t *testing.T) {
 			t.Errorf("over one connection %v: once they are answered nothing more goes", one)
 		}
 		c.close()
+	}
+}
+
+// goesOver has f fill, for so long from start on, a line that takes rate bytes a second, path
+// there and back, and returns after how long it first carried nine tenths of what it can for a
+// whole path.
+func goesOver(f *flow, c *durableConfig, start time.Time, rate float64, path, long time.Duration) (full time.Duration) {
+	type piece struct {
+		n  int
+		g  given
+		at time.Time
+	}
+	var under []piece
+	now, free := start, start
+	came := map[time.Duration]int{} // in each hundredth of a second
+	for ; now.Before(start.Add(long)); now = now.Add(10 * time.Millisecond) {
+		for len(under) > 0 && !under[0].at.After(now) {
+			p := under[0]
+			under = under[1:]
+			f.comes(p.n, p.g, p.at, p.at)
+			came[now.Sub(start)] += p.n
+		}
+		for f.under < f.room(c, now) {
+			n := step(f.room(c, now))
+			free = later(free, now).Add(time.Duration(float64(n) / rate * 1e9))
+			under = append(under, piece{n, f.give(n, true, now), free.Add(path)})
+		}
+		if full > 0 || now.Sub(start) < path {
+			continue
+		}
+		n := 0
+		for at := now.Sub(start); at > now.Sub(start)-path; at -= 10 * time.Millisecond {
+			n += came[at]
+		}
+		if float64(n) > 0.9*rate*path.Seconds() {
+			full = now.Sub(start)
+		}
+	}
+	return full
+}
+
+// A connection that is made while the one before it over the same way in has much under way
+// begins with what is known of the path: its own first word waits behind the other's. So does
+// one that is made after that is gone. Of another way in nothing is known.
+func TestAConnectionMadeAnewKnowsItsPath(t *testing.T) {
+	const path, waited = 240 * time.Millisecond, 1700 * time.Millisecond
+	d := newDurable(serverDurable, nil)
+	attach := func(name string) *way {
+		a, b := net.Pipe()
+		go io.Copy(io.Discard, b)
+		t.Cleanup(func() { a.Close(); b.Close() })
+		w, err := d.attachWay(a, 0, wayOptions{name: name, times: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	answered := func(w *way, took time.Duration) (path time.Duration) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		now := time.Now()
+		g := w.flow.give(1000, true, now)
+		w.flow.comes(1000, g, now.Add(took-120*time.Millisecond), now.Add(took))
+		return w.flow.path
+	}
+	first := attach("scrambled:9443")
+	if got := answered(first, path); got != path {
+		t.Fatalf("the first way's path is found to take %v", got)
+	}
+	if got := answered(attach("scrambled:9443"), waited); got != path {
+		t.Errorf("beside the first: %v", got)
+	}
+	if got := answered(attach("quic:443"), waited); got != waited {
+		t.Errorf("another way in: %v", got)
+	}
+	d.mu.Lock()
+	ways := slices.Clone(d.ways)
+	d.mu.Unlock()
+	last := attach("ssh:22")
+	for _, w := range ways {
+		d.drop(w, errLeft, false, false)
+	}
+	if got := answered(attach("scrambled:9443"), waited); got != path {
+		t.Errorf("once all were gone: %v", got)
+	}
+	if got := answered(last, waited); got != waited {
+		t.Errorf("the last way in: %v", got)
+	}
+	d.Close()
+}
+
+// Over a line that carries much for the first second, and then a seventh of that, as one that
+// loses packets does for a TCP that began quick, it is found soon how quick it is then: how
+// quick it was found as it grew does not stand.
+func TestAWayThatSlowsDownAsItBegins(t *testing.T) {
+	const path = 250 * time.Millisecond
+	var f flow
+	start := time.Now()
+	goesOver(&f, &serverDurable, start, 420_000, path, 1200*time.Millisecond)
+	if f.grewAt.IsZero() || f.quick < 200_000 {
+		t.Fatalf("after 1.2 s it is found to be %.0f, and no longer being found: %v", f.quick, f.grewAt.IsZero())
+	}
+	f.under = 0
+	goesOver(&f, &serverDurable, start.Add(1200*time.Millisecond), 60_000, path, 3*time.Second)
+	if f.quick > 80_000 {
+		t.Errorf("3 s after the line got slow it is found to be %.0f", f.quick)
+	}
+}
+
+// A way that begins on a line where another program's download has its queue, so that a word
+// takes long, is as quick as it can be within some round trips: what is found is believed at
+// once as long as it grows. Once it is found it goes by what comes, up and down.
+func TestHowQuickAFlowIsIsFoundSoon(t *testing.T) {
+	for _, rate := range []float64{40_000, 400_000, 2_000_000} {
+		const path = 700 * time.Millisecond
+		var f flow
+		start := time.Now()
+		full := goesOver(&f, &serverDurable, start, rate, path, 20*time.Second)
+		if full == 0 || full > 10*path {
+			t.Errorf("%.0f bytes a second, %v there and back: as quick as it can be after %v", rate, path, full)
+		} else {
+			t.Logf("%.0f bytes a second, %v there and back: as quick as it can be after %v", rate, path, full)
+		}
+		if !f.grewAt.IsZero() {
+			t.Errorf("%.0f bytes a second: how quick it is is being found yet after 20 s", rate)
+		}
+		f.under = 0
+		if goesOver(&f, &serverDurable, start.Add(20*time.Second), rate/2, path, 10*time.Second); f.quick > 0.6*rate {
+			t.Errorf("%.0f bytes a second, then half of it: found to be %.0f", rate, f.quick)
+		}
+	}
+}
+
+// At the server, a way that is quick may have twice as much under way as is a second's, and
+// one that is not may not.
+func TestAQuickWayMayHaveMoreUnderWay(t *testing.T) {
+	const path = 100 * time.Millisecond
+	for _, tc := range []struct {
+		rate, loose, seconds float64
+	}{{100_000, quickFrom, 1}, {1_000_000, quickFrom, 2}, {1_000_000, 0, 1}, {100_000, burstsFrom, 1}, {250_000, burstsFrom, 2}} {
+		f := flow{loose: tc.loose}
+		goesOver(&f, &serverDurable, time.Now(), tc.rate, path, 20*time.Second)
+		f.low = false
+		if room := float64(f.room(&serverDurable, f.knownAt)) / tc.rate; room < 0.8*tc.seconds || room > 1.25*tc.seconds {
+			t.Errorf("%.0f bytes a second, more from %.0f on: %.1f s of it under way", tc.rate, tc.loose, room)
+		}
 	}
 }

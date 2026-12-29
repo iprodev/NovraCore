@@ -22,7 +22,8 @@ import (
 // (dead.go).
 var (
 	// deadAsks is how many must wait in a row, each for deadWaited at
-	// least, and the first for deadAfter.
+	// least, and the first for deadAfter; or one and a half times and three times what
+	// a word takes there and back, where that is longer.
 	deadAsks   = 3
 	deadWaited = 1500 * time.Millisecond
 	deadAfter  = 3 * time.Second
@@ -48,6 +49,9 @@ var (
 type asks struct {
 	mu      sync.Mutex
 	waiting map[*ask]struct{}
+	// trip is how long a word takes there and back over the way in use, where that is
+	// known (over): over one that takes seconds, nothing is answered sooner.
+	trip time.Duration
 	// answered is when one was last answered, or a chain set; came, the
 	// bytes received by then.
 	answered time.Time
@@ -94,19 +98,27 @@ func (a *asks) end(q *ask, how askEnd, now time.Time, came uint64) {
 	delete(a.waiting, q)
 	from, fromCame := a.from(q)
 	switch {
-	case how == askAnswered && now.Sub(q.at) < deadLate:
+	case how == askAnswered && now.Sub(q.at) < max(deadLate, 3*a.trip):
 		a.anew(now, came)
 		return
 	case how == askNeither:
 		return
 	}
-	if now.Sub(from) < deadWaited {
+	if now.Sub(from) < max(deadWaited, a.trip*3/2) {
 		return // given up on soon
 	}
 	if a.missed == 0 || from.Before(a.first) {
 		a.first, a.firstCame = from, fromCame
 	}
 	a.missed++
+}
+
+// over says how long a word takes there and back over the way in use; 0 where that is not
+// known.
+func (a *asks) over(trip time.Duration) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.trip = trip
 }
 
 // from is since when q waits: since it was asked, or since something was
@@ -150,7 +162,7 @@ func (a *asks) dead(now time.Time, came uint64) (since time.Time, dead bool) {
 	}
 	for q := range a.waiting {
 		from, fromCame := a.from(q)
-		if now.Sub(from) < deadWaited {
+		if now.Sub(from) < max(deadWaited, a.trip*3/2) {
 			continue
 		}
 		if n++; since.IsZero() || from.Before(since) {
@@ -161,7 +173,7 @@ func (a *asks) dead(now time.Time, came uint64) (since time.Time, dead bool) {
 		return time.Time{}, false
 	}
 	waited := now.Sub(since)
-	if waited < deadAfter || float64(came-least) > waited.Seconds()*float64(deadTrickle) {
+	if waited < max(deadAfter, 3*a.trip) || float64(came-least) > waited.Seconds()*float64(deadTrickle) {
 		return time.Time{}, false
 	}
 	return since, true
@@ -194,6 +206,9 @@ type askingClient struct {
 	carrier.Client
 	out *outbound
 }
+
+// Prepare is carrier.Prepare's: none of what an application asks, it is not counted.
+func (c askingClient) Prepare() { carrier.Prepare(c.Client) }
 
 func (c askingClient) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
 	if !c.out.carriesStreams() {

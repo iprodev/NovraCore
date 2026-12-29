@@ -121,6 +121,9 @@ func (ss *Sessions) dropLocked(s *serverSession) {
 	}
 }
 
+// wayQUIC is the kind of the ways over QUIC (ServerConfig.Way).
+const wayQUIC = "quic"
+
 // run serves a connection whose client can move its session: it starts a
 // session, or takes one up again, and returns when the connection ends.
 func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, handle func(context.Context, net.Conn)) {
@@ -137,6 +140,9 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	}
 	late := time.AfterFunc(handshakeTimeout, func() { conn.Close() })
 	h, one, err := readFirst(sec.conn)
+	if !cfg.OverDNS && !sec.short {
+		sec.made = time.Since(sec.answered)
+	}
 	if one != nil && !sec.short {
 		late.Stop()
 		ss.joinShort(ctx, sec, cfg, one, handle)
@@ -172,7 +178,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		// let go, so that the user has one session and not two.
 		sec.release()
 		s.d.setSplit(h.split)
-		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, mayAsk: sec.fills, short: sec.short, instead: h.instead, name: cfg.name(), from: sec.way.From, sent: sec.sent})
+		w, aerr := s.d.attachWay(cutBy(sec.conn, s.pass), h.received, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, times: sec.times, mayAsk: sec.fills, short: sec.short, instead: h.instead, made: sec.made, quic: sec.way.Kind == wayQUIC, name: cfg.name(), from: sec.way.From, sent: sec.sent})
 		if aerr != nil {
 			// This way is turned away; the session goes on over the
 			// ways it has.
@@ -213,7 +219,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 	late.Stop()
 	s.d.onClosed = func() { ss.remove(s) }
 	ss.add(s)
-	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, short: sec.short, name: cfg.name(), from: sec.way.From, sent: sec.sent})
+	w, err := s.d.attachWay(cutBy(sec.conn, pass), 0, wayOptions{last: cfg.OverDNS, leaves: sec.leaves, pads: sec.pads, fills: sec.fills, times: sec.times, short: sec.short, made: sec.made, quic: sec.way.Kind == wayQUIC, name: cfg.name(), from: sec.way.From, sent: sec.sent})
 	if err != nil {
 		if pass != nil && pass.Done != nil {
 			pass.Done()
@@ -233,6 +239,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		detach()
 		return
 	}
+	s.d.counts(mux.NumStreams)
 	go func() {
 		serve(ctx, mux, rw, pass, log, s.d.watch, cfg.mostStreams(), handle)
 		s.d.Close()

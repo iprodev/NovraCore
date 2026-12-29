@@ -178,7 +178,7 @@ func newWebRTC(ctx context.Context, env transport.Env, below transport.Stage, ra
 	if below.Name() == carrier.DirectName {
 		s.host = env.RTC
 	}
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(WebRTCName, s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

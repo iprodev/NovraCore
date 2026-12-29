@@ -52,7 +52,7 @@ type Exchanger interface {
 // Config is what a Resolver is made of.
 type Config struct {
 	// Tunnel are the resolvers reached through the tunnel, asked in
-	// order until one answers.
+	// order until one answers (ask).
 	Tunnel []Exchanger
 	// Local are the network's own resolvers, for names the rules send
 	// directly. With none, such names are asked through the tunnel.
@@ -65,15 +65,25 @@ type Config struct {
 	// there is none, so that applications use IPv4: the tunnel device
 	// takes no IPv6 then.
 	NoIPv6 bool
+	// Again says whether a query through the tunnel that failed with err after it had
+	// waited failed for its connection was lost, and is to be asked again (lostAfter). Nil,
+	// none is.
+	Again func(err error) bool
 	// Logger gets a line at debug level for each query that failed.
 	Logger *slog.Logger
 }
 
 const (
 	// attemptTime is how long one resolver has to answer before the
-	// next is asked, and queryTime how long a query may take in all.
+	// next is asked as well, and queryTime how long a query may take in all.
 	attemptTime = 4 * time.Second
 	queryTime   = 10 * time.Second
+	// A query that waited for longer than lostAfter, and then could not be answered for its
+	// connection was lost, is asked again every againAfter for as long as it may take: the
+	// tunnel that is made anew may be there in a moment. One that could not be asked to
+	// begin with fails at once.
+	lostAfter  = 500 * time.Millisecond
+	againAfter = 250 * time.Millisecond
 	// Answers are kept for as long as their records allow, within
 	// these bounds; an answer without records, for negativeTime.
 	minKeep      = 5 * time.Second
@@ -298,27 +308,65 @@ func (r *Resolver) evict(now time.Time) {
 	}
 }
 
-// ask asks the resolvers the action names, in order, until one answers.
+// errUnusable: a resolver answered, and that it could not find the name.
+var errUnusable = errors.New("the resolver could not answer")
+
+// ask asks the resolvers the action names, in order, until one answers: the next at once
+// where one could not, and beside it once it has had attemptTime. An answer is taken
+// however late it comes, whosever it is: over a slow tunnel each takes that long. One
+// that lost its connection is asked again (lostAfter).
 func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Action) []byte {
 	resolvers, where := r.cfg.Tunnel, "tunnel"
 	if action == Direct && len(r.cfg.Local) > 0 {
 		resolvers, where = r.cfg.Local, "local"
 	}
-	var last error = errors.New("no resolvers")
-	for _, resolver := range resolvers {
-		if ctx.Err() != nil {
-			break
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		response []byte
+		err      error
+	}
+	var (
+		answers       = make(chan answer, len(resolvers))
+		last    error = errors.New("no resolvers")
+		next          = time.NewTimer(0)
+		began         = time.Now()
+		lost    bool  // a connection was, with the query on it
+	)
+	defer next.Stop()
+	for asked, waiting := 0, 0; waiting > 0 || asked < len(resolvers); {
+		select {
+		case <-next.C:
+			if asked == len(resolvers) {
+				continue
+			}
+			resolver := resolvers[asked]
+			asked, waiting = asked+1, waiting+1
+			next.Reset(attemptTime)
+			go func() {
+				response, _, err := resolver.Exchange(ctx, query)
+				if err == nil && !usable(response) {
+					err = errUnusable
+				}
+				answers <- answer{response, err}
+			}()
+		case a := <-answers:
+			if a.err == nil {
+				return a.response
+			}
+			waiting, last = waiting-1, a.err
+			lost = lost || a.err != errUnusable && where == "tunnel" && time.Since(began) >= lostAfter && r.cfg.Again != nil && r.cfg.Again(a.err)
+			if waiting == 0 && asked == len(resolvers) && lost {
+				asked = 0
+				next.Reset(againAfter)
+				continue
+			}
+			next.Reset(0)
+		case <-ctx.Done():
+			// Those who were asked say so themselves, if they look at their time.
+			r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", ctx.Err())
+			return nil
 		}
-		attempt, cancel := context.WithTimeout(ctx, attemptTime)
-		response, _, err := resolver.Exchange(attempt, query)
-		cancel()
-		if err == nil && usable(response) {
-			return response
-		}
-		if err == nil {
-			err = errors.New("the resolver could not answer")
-		}
-		last = err
 	}
 	r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", last)
 	return nil

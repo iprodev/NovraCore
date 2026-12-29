@@ -23,8 +23,9 @@ import (
 // network the device is on such a way is none: it is not tried there, nor shown.
 //
 // Of several beginnings, the one behind which a connection was made last on the network goes
-// first. And what became of such a way counts for as long as the same is written there:
-// other packets are another matter.
+// first, then those that were answered there, then those that were not tried, and last those
+// that no answer came to again and again. And what became of such a way counts for as long as
+// the same is written there: other packets are another matter.
 type ownFirsts struct {
 	mu   sync.Mutex
 	user []firsts.Beginning
@@ -41,19 +42,74 @@ type ownFirsts struct {
 }
 
 // ownLast is what is known of the beginnings on a network, each by firsts.Digest: Good, the
-// one a connection was made behind last, and Bad, one that was answered last, and none made.
+// one a connection was made behind last, and Of, how each fared.
 type ownLast struct {
-	Good string    `json:"good,omitempty"`
-	Bad  string    `json:"bad,omitempty"`
-	At   time.Time `json:"at"`
+	Good string              `json:"good,omitempty"`
+	Of   map[string]ownFared `json:"of,omitempty"`
+	At   time.Time           `json:"at"`
+}
+
+// ownFared is how often what was sent behind a beginning was answered, whether a connection
+// was made or not, and how often it was not. What went within ownRound of the first, to
+// several addresses, is one try, answered where one of them was.
+type ownFared struct {
+	Answered int       `json:"answered,omitempty"`
+	Silent   int       `json:"silent,omitempty"`
+	At       time.Time `json:"at"`            // when the last try was
+	Was      bool      `json:"was,omitempty"` // it was answered
+}
+
+// ownRound is how long one try takes (ownFared); ownOften, how many without an answer are
+// many; and ownCounts, how many are kept count of: then both numbers are halved, for what was
+// long ago says less.
+var ownRound = 10 * time.Second
+
+const (
+	ownOften  = 3
+	ownCounts = 32
+)
+
+// told counts a try at now, and reports whether it changed anything.
+func (f *ownFared) told(answered bool, now time.Time) bool {
+	switch same := now.Sub(f.At) < knob(&ownRound); {
+	case same && (f.Was || !answered):
+		return false
+	case same:
+		f.Silent, f.Answered = max(f.Silent-1, 0), f.Answered+1
+	case answered:
+		f.Answered++
+	default:
+		f.Silent++
+	}
+	if f.Was = answered; now.Sub(f.At) >= knob(&ownRound) {
+		f.At = now
+	}
+	if f.Answered+f.Silent > ownCounts {
+		f.Answered, f.Silent = f.Answered/2, f.Silent/2
+	}
+	return true
+}
+
+// place is which of those tried on a network it goes with, the first being that behind which
+// a connection was made last: those that are answered, one of four times at the least; those
+// of which little is known; and those that are not.
+func (f ownFared) place() int {
+	switch {
+	case f.Answered > 0 && 3*f.Answered >= f.Silent:
+		return 1
+	case f.Silent < ownOften:
+		return 2
+	}
+	return 3
 }
 
 const (
 	// ownName is what ownFirsts.last is kept under between runs, ownKept how long one is,
-	// and ownMost how many are.
-	ownName = "firsts"
-	ownKept = 30 * 24 * time.Hour
-	ownMost = 64
+	// ownMost how many are, and ownBeginnings of how many beginnings each says how they fared.
+	ownName       = "firsts"
+	ownKept       = 30 * 24 * time.Hour
+	ownMost       = 64
+	ownBeginnings = 32
 )
 
 // applyFirsts takes what the user wrote.
@@ -185,13 +241,11 @@ func (e *Engine) inTurn(network string, c config.Chain, list []firsts.Beginning)
 		return list
 	}
 	place := func(b firsts.Beginning) int {
-		switch firsts.Digest([]firsts.Beginning{b}) {
-		case last.Good:
+		one := firsts.Digest([]firsts.Beginning{b})
+		if one == last.Good {
 			return 0
-		case last.Bad:
-			return 2
 		}
-		return 1
+		return last.Of[one].place()
 	}
 	return slices.SortedStableFunc(slices.Values(list), func(a, b firsts.Beginning) int { return cmp.Compare(place(a), place(b)) })
 }
@@ -204,7 +258,6 @@ func (e *Engine) firstFared(network string, c config.Chain, b firsts.Beginning, 
 	case transport.FirstSilent:
 		e.log.Info("no answer came to a connection behind packets written for this network", "beginning", b.Name, "way", kind)
 		e.untold.firstFared(network, c, relay.NameTry{Name: b.Name, Fate: relay.NameSilent})
-		return
 	case transport.FirstAnswered:
 		e.log.Info("a connection behind packets written for this network was answered, and not made", "beginning", b.Name, "way", kind)
 		e.untold.firstFared(network, c, relay.NameTry{Name: b.Name, Fate: relay.NameAnswered})
@@ -217,23 +270,32 @@ func (e *Engine) firstFared(network string, c config.Chain, b firsts.Beginning, 
 	o, one := &e.own, firsts.Digest([]firsts.Beginning{b})
 	o.mu.Lock()
 	e.loadOwnLocked()
-	key := network + "\x00" + kind
-	was := o.last[key]
-	now := was
-	if how == transport.FirstMade {
-		if now.Good = one; now.Bad == one {
-			now.Bad = ""
-		}
-	} else if now.Bad = one; now.Good == one {
-		now.Good = ""
+	key, now := network+"\x00"+kind, time.Now()
+	last := o.last[key]
+	fared := last.Of[one]
+	changed := fared.told(how != transport.FirstSilent, now)
+	if how == transport.FirstMade && last.Good != one {
+		last.Good, changed = one, true
 	}
 	var raw json.RawMessage
-	if now != was {
-		now.At = time.Now()
+	if changed {
+		if last.At = now; last.Of == nil {
+			last.Of = map[string]ownFared{}
+		}
+		last.Of[one] = fared
+		for len(last.Of) > ownBeginnings {
+			oldest := ""
+			for k, f := range last.Of {
+				if oldest == "" || f.At.Before(last.Of[oldest].At) {
+					oldest = k
+				}
+			}
+			delete(last.Of, oldest)
+		}
 		if o.last == nil {
 			o.last = map[string]ownLast{}
 		}
-		o.last[key] = now
+		o.last[key] = last
 		for len(o.last) > ownMost {
 			oldest := ""
 			for k, l := range o.last {

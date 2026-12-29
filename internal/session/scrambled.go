@@ -86,7 +86,7 @@ func newScrambled(ctx context.Context, env transport.Env, below transport.Stage,
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &Scrambled{below: dialer, server: server, secret: opts.Secret, client: client, keys: ks}
-	s.tunnel.setup(s.dial, env, s.keys, logger.With("component", ScrambledName))
+	s.tunnel.setup(ScrambledName, s.dial, env, s.keys, logger.With("component", ScrambledName))
 	return s, nil
 }
 

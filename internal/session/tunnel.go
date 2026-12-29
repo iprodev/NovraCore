@@ -3,6 +3,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -68,19 +69,21 @@ func (sh *shared) Close() error {
 // of its own: what one connection carries arrives in order, so a byte of
 // one stream waits behind every byte sent before it on the connection, a
 // download's among them, and behind any of them lost and sent again. Each
-// new stream goes on the lane least busy: what it moved lately and has
-// under way, and its streams. Lane 0 is opened first, the others beside
+// new stream goes on the lane least busy of those that answer as soon as any: what it
+// moved lately and has under way, and its streams. Lane 0 is opened first, the others beside
 // it, without holding anything up; each lane is shared with the other
 // stages' lane of the same place, and renewed and made again on its own.
 type tunnel struct {
+	kind      string // of the stage: "scrambled", "cdn"
 	dial      func(ctx context.Context) (*leg, error)
 	keep      *transport.Keeper
 	key       string
 	split     bool
 	last      bool // a way over DNS (way.last)
 	renew     transport.Renewal
-	wantLanes atomic.Int32 // lanes asked for, at least 1 (SetLanes raises it)
-	log       *slog.Logger
+	wantLanes atomic.Int32            // lanes asked for, at least 1 (SetLanes raises it)
+	log       *slog.Logger            // the stage's
+	sessions  *slog.Logger            // its sessions', which other stages' ways carry too
 	ways      func(transport.WayNews) // transport.Env.Ways
 	heldAfter time.Duration           // transport.Env.HeldAfter
 	prove     bool                    // transport.Env.Prove
@@ -163,8 +166,10 @@ func (t *tunnel) lanesWanted() int { return int(t.wantLanes.Load()) }
 // MaxLanes is the most lanes a tunnel has.
 const MaxLanes = 4
 
-// setup gives the tunnel what it dials with and what it is.
-func (t *tunnel) setup(dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
+// setup gives the tunnel what it dials with and what it is: the kind of its stage, and that
+// one's log.
+func (t *tunnel) setup(kind string, dial func(ctx context.Context) (*leg, error), env transport.Env, ks keys, log *slog.Logger) {
+	t.kind, t.sessions = kind, cmp.Or(env.Logger, log).With("component", "session")
 	t.dial, t.keep, t.key, t.split, t.renew, t.log, t.ways = dial, env.Keep, ks.id(), env.Split, env.Renew, log, env.Ways
 	t.heldAfter, t.prove, t.proveSize, t.trial, t.limits = env.HeldAfter, env.Prove, env.ProveSize, env.Trial, env.Limits
 	t.whole, t.seats = env.Whole, env.Seats
@@ -315,18 +320,30 @@ func soonClosed(polite func(), m *wire.Meter, over func()) func() {
 	}
 }
 
+// nameOf is what a log calls the stage's way over l, as the server's does: its kind, and the
+// port it goes to where there is one.
+func (t *tunnel) nameOf(l *leg) string {
+	if l.raw != nil && l.raw.RemoteAddr() != nil {
+		if ap, err := netip.ParseAddrPort(l.raw.RemoteAddr().String()); err == nil && ap.Port() > 0 {
+			return t.kind + ":" + strconv.Itoa(int(ap.Port()))
+		}
+	}
+	return t.kind
+}
+
 // optionsOf are the options of the lane's own way in cs, over l. The stage's
 // first way is filled by the server where that is asked for (Env.Prove), with
 // as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), sent: sentOn(l.raw)}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw)}
 	if !t.last {
+		o.made = tookOf(l)
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
 	}
 	if l.short != nil {
 		// Its connections are seen to by themselves. The first there is filled with what
 		// takes several of them, to see that short ones are of use.
-		o.short, o.bundle, o.rtt, o.limits = true, l.short, l.rtt, nil
+		o.short, o.bundle, o.rtt, o.made, o.limits = true, l.short, l.rtt, 0, nil
 		if ln.n == 0 && t.prove && t.learned().ShortNew() && t.proved.CompareAndSwap(false, true) {
 			o.ask = transport.ShortProofSize
 		}
@@ -512,7 +529,7 @@ func (t *tunnel) letGo(cs *clientSession, own *way, sh *shared) {
 	}
 	// Chosen once: it waits for the chain that takes over.
 	leave()
-	t.log.Debug("session left for the way that takes over")
+	t.log.Debug("session left for the way that takes over", own.said()...)
 	var timer *time.Timer
 	timer = time.AfterFunc(cs.d.cfg.linger, func() {
 		sh.mu.Lock()
@@ -597,21 +614,37 @@ func (cs *clientSession) openStream(ctx context.Context) (*smux.Stream, error) {
 // bytes a second: of lanes that moved alike, the one with fewer streams.
 const streamWeight = 16 << 10
 
+// laneAlike is how much later one lane may answer than another, besides half as long again,
+// for the two to be alike.
+const laneAlike = 100 * time.Millisecond
+
 // pick is the lane a new stream goes on: of the lanes whose session is up
-// and has a way, the least busy; the first lane while it is the only one.
+// and has a way, one that answers as soon as any, for one that stands still
+// carries nothing, and is not busy; of those the least busy. The first lane
+// while it is the only one.
 func (t *tunnel) pick() *lane {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
 	best, least := t.lane0(), math.Inf(1)
+	var in [MaxLanes]time.Duration // how soon each answers; 0, it is not to be taken
+	var soonest time.Duration
 	if own := best.own; own != nil && own.short && best.cs != nil && !best.cs.dead() && best.cs.d.waylessFor() == 0 {
 		return best
 	}
-	for _, ln := range t.lanes {
-		cs := ln.cs
-		if cs == nil || cs.dead() || cs.d == nil || cs.d.waylessFor() > 0 {
+	for i, ln := range t.lanes {
+		if cs := ln.cs; cs != nil && !cs.dead() && cs.d != nil && cs.d.waylessFor() == 0 {
+			in[i] = max(cs.d.answersIn(), 1)
+			if soonest == 0 || in[i] < soonest {
+				soonest = in[i]
+			}
+		}
+	}
+	for i, ln := range t.lanes {
+		if in[i] == 0 {
 			continue
 		}
+		cs := ln.cs
 		moved, backlog := cs.d.load()
 		if ln.movedAt.IsZero() || moved < ln.moved {
 			ln.moved, ln.movedAt = moved, now
@@ -621,7 +654,7 @@ func (t *tunnel) pick() *lane {
 			ln.moved, ln.movedAt = moved, now
 		}
 		busy := ln.rate + float64(backlog) + float64(cs.mux.NumStreams()*streamWeight)
-		if busy < least {
+		if in[i] <= soonest*3/2+laneAlike && busy < least {
 			best, least = ln, busy
 		}
 	}
@@ -733,7 +766,7 @@ func (t *tunnel) session(ctx context.Context, ln *lane) (*clientSession, error) 
 		}
 		// The server no longer has it: it ends for everyone, and a new
 		// one begins over this leg, which the server keeps listening on.
-		t.log.Info("the server no longer has the session; a new one begins", "err", err)
+		t.log.Info("the server no longer has the session; a new one begins", "lane", ln.n, "err", err)
 		sh.mu.Lock()
 		if sh.cs == cs {
 			sh.cs = nil
@@ -932,7 +965,7 @@ func (t *tunnel) open(ln *lane, l *leg) (*clientSession, *way, error) {
 		l.close()
 		return nil, nil, err
 	}
-	d := newDurable(clientDurable, t.log)
+	d := newDurable(clientDurable, t.sessions.With("lane", ln.n))
 	d.split = t.split
 	cs := &clientSession{d: d, id: id}
 	own, err := d.attachWay(legConn{l}, 0, t.optionsOf(ln, cs, l))
@@ -945,6 +978,7 @@ func (t *tunnel) open(ln *lane, l *leg) (*clientSession, *way, error) {
 		return nil, nil, err
 	}
 	cs.mux = mux
+	d.counts(mux.NumStreams)
 	cs.close = func() { closeMux(mux, d) }
 	t.log.Debug("session established; it can move", "lane", ln.n)
 	return cs, own, nil
@@ -1087,7 +1121,7 @@ func (t *tunnel) restore(ln *lane, cs *clientSession) {
 			}
 			if errors.Is(err, errGone) {
 				l.close()
-				t.log.Info("the server no longer has the session; it ends", "err", err)
+				t.log.Info("the server no longer has the session; it ends", "lane", ln.n, "err", err)
 				cs.close()
 				return
 			}
@@ -1096,7 +1130,7 @@ func (t *tunnel) restore(ln *lane, cs *clientSession) {
 		if errors.As(err, &refused) {
 			// The user's time or traffic ran out meanwhile, or they
 			// were turned off: there is nothing to come back to.
-			t.log.Info("the server turns the user away; the session ends", "err", err)
+			t.log.Info("the server turns the user away; the session ends", "lane", ln.n, "err", err)
 			cs.close()
 			return
 		}
@@ -1238,7 +1272,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 				failures++
 				not = now.Add(min(anewRetry<<min(failures-1, 7), time.Minute))
 				look.Reset(not.Sub(now))
-				t.log.Debug("the way could not be made anew over short connections, or one", "short", short, "err", err)
+				t.log.Debug("the way could not be made anew over short connections, or one", "short", short, "lane", ln.n, "err", err)
 				continue
 			}
 			look.Reset(0)
@@ -1321,7 +1355,7 @@ func (t *tunnel) renewing(ln *lane, cs *clientSession) {
 				carry = carried + 64<<20
 			}
 		}
-		t.log.Debug("the way's connection could not be made anew", "err", err, "again in", wait)
+		t.log.Debug("the way's connection could not be made anew", "lane", ln.n, "err", err, "again in", wait)
 	}
 }
 
@@ -1408,6 +1442,7 @@ func (t *tunnel) renewWay(ln *lane, cs *clientSession, old *way, how renewal) (s
 	ln.own, ln.addr = own, addrOf(l)
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
+	cs.d.tookPlace(own, old)
 	if owed && !how.stale {
 		t.tell(transport.WayNews{Addr: addrOf(l), Lane: ln.n})
 		go t.judge(ln, cs, old, oldAddr, began, false)
@@ -1492,10 +1527,10 @@ func (t *tunnel) choked(ln *lane, cs *clientSession, old *way, asked bool) {
 			return
 		}
 		if errors.Is(err, errAnswersAgain) {
-			t.log.Info("the connection answers again: the line had stalled; it is kept, and nothing is counted", "after", roundTime(time.Since(began)))
+			t.log.Info("the connection answers again: the line had stalled; it is kept, and nothing is counted", "after", roundTime(time.Since(began)), "connection", connectionOf(ln.n, t.lanesWanted()))
 			return
 		}
-		t.log.Info("the connection made beside it does not answer either: the line may be stalling; nothing is counted", "attempt", attempt, "err", err)
+		t.log.Info("the connection made beside it does not answer either: the line may be stalling; nothing is counted", "attempt", attempt, "connection", connectionOf(ln.n, t.lanesWanted()), "err", err)
 		if attempt == 1 && ln.n == 0 {
 			t.troubled()
 		}
@@ -1617,6 +1652,7 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 	ln.own, ln.addr = own, addrOf(l)
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
+	cs.d.tookPlace(own, old)
 	if !asked {
 		// Where the network stops each after so long it does so to the new one too, before
 		// it is known whether it stopped this one (judge).

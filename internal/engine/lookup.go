@@ -23,6 +23,11 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
+// resolverDial is how long a connection to a resolver may take to be made through the
+// tunnel: that is two round trips, which take seconds each on a slow line that carries
+// something else, and none of the names asked for meanwhile waits longer than it may.
+const resolverDial = 20 * time.Second
+
 // tunnelResolvers makes clients of the resolvers the settings name for
 // names asked through the tunnel (tun.dns), reached through it.
 //
@@ -36,6 +41,7 @@ import (
 func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, error) {
 	opts := carrier.Options{
 		Fingerprint: carrier.FingerprintGo,
+		DialWithin:  resolverDial,
 		Dial: func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
 			return e.out.dialStream(ctx, transport.AddressFromAddrPort(addr))
 		},
@@ -81,6 +87,13 @@ func (c *overDNSClient) Exchange(ctx context.Context, query []byte) ([]byte, tim
 		return c.plain.Exchange(ctx, query)
 	}
 	return c.usual.Exchange(ctx, query)
+}
+
+// Prepare is carrier.Prepare's: over DNS nothing is made before it is asked for.
+func (c *overDNSClient) Prepare() {
+	if !c.overDNS() {
+		carrier.Prepare(c.usual)
+	}
 }
 
 func (c *overDNSClient) Close() error {

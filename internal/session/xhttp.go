@@ -312,7 +312,7 @@ func newXHTTP(ctx context.Context, env transport.Env, below transport.Stage, raw
 		s.resumes(tlsOpts, []byte(opts.CA))
 	}
 	s.tunnel.part = xhttpPart
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(XHTTPName, s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 
@@ -866,7 +866,7 @@ func (c *xhttpClient) packetsUp() {
 			now := time.Now()
 			c.answered.Store(now.UnixNano())
 			c.mu.Lock()
-			c.posts.comes(len(chunk), as, now)
+			c.posts.comes(len(chunk), as, now, now)
 			c.mu.Unlock()
 		}()
 	}

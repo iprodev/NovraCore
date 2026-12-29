@@ -19,16 +19,21 @@ import (
 // connection is up soon. While connected, where the way in use is slow
 // (bestSlow), the engine measures the other ways of the profile to a Novra
 // server: how long each takes to be built, from the first packet to the
-// server's welcome, the way in use measured the same way beside them; of
+// server's welcome, the way in use measured the same way before them; of
 // the others only one of each kind of way to each address, one after the
 // other, and none that did not hold on this network lately (steady.go). The
-// fastest is remembered for the network, to be tried first the next time;
-// when it reaches the same server as the way in use and is faster by
-// enough, it takes the session over at once, with nothing that is open
-// through the tunnel lost. A way of another server is taken the next time
+// first that carries and is faster by enough than the way in use takes the
+// session over at once, with nothing that is open through the tunnel lost, is
+// remembered for the network, to be tried first the next time, and those after
+// it are not measured. A way of another server is taken the next time
 // the connection is made. A way that answers soon is not measured against:
 // a device that tries every way of a server, again and again, is one a
 // censor sees.
+//
+// Measuring many takes minutes. What has to be so for it to begin is looked at
+// again before each: the line may have stalled since, or the session have gone
+// to another way, against which nothing was measured. Then it stops, and goes
+// on some minutes later, where it may, with those that were not measured yet.
 //
 // Ways over DNS are not measured against the others: their queries are
 // small, so they are built soon, and they carry little. Where a profile has
@@ -80,7 +85,7 @@ const (
 	bestNotYet         // not connected, or not for long enough
 	bestBusyNow        // something else measures
 	bestOnDNS          // a way over DNS is still in use, beside others
-	bestNotSlow        // the way in use answers soon: nothing measured
+	bestNotSlow        // the way in use answers soon, or it is no time to measure
 )
 
 // pokeBest wakes keepBest.
@@ -114,7 +119,7 @@ func (e *Engine) keepBest(s *session) {
 		}
 		switch r {
 		case bestDone:
-			wait = bestEvery
+			wait = knob(&bestEvery)
 		case bestBusyNow:
 			wait = bestBusy
 		case bestOnDNS:
@@ -134,8 +139,45 @@ type measured struct {
 	took  time.Duration
 }
 
-// best measures the profile's ways once, remembers the fastest, and moves
-// the session to it where it can.
+// notNow says why the ways are not to be measured now, "" where they may be: not where ways
+// keep being lost, nor soon after the session had to leave one, nor soon after the line
+// stalled: changing a way that works for one that is a little faster is how a session goes
+// back and forth on such a network, and on a line that stalls every way is slow. Nor where
+// the way in use, which answers as rtt says, is not slow.
+func (e *Engine) notNow() (why string, rtt time.Duration) {
+	rtt = chainRTT(e.out.active())
+	switch {
+	case e.steady.unsteady(e.netNow(), time.Now()):
+		return "ways are being lost", rtt
+	case time.Since(time.Unix(0, e.forcedAt.Load())) < calmFor:
+		return "the session had to leave a way", rtt
+	case time.Since(time.Unix(0, e.stalledAt.Load())) < knob(&bestStalled):
+		return "the line stalled", rtt
+	case rtt == 0 || rtt < knob(&bestSlow):
+		return "the way in use answers soon", rtt
+	}
+	return "", rtt
+}
+
+// stopsBest says why the measuring of the ways, begun as at says, is not to go on; "" where
+// it is.
+func (e *Engine) stopsBest(s *session, at lookReply) string {
+	look := make(chan lookReply, 1)
+	if err := e.send(s.ctx, command{look: look}); err != nil {
+		return "the session is over"
+	}
+	if now := <-look; now.err != nil || now.gen != at.gen || now.index != at.index || !now.since.Equal(at.since) {
+		return "the session is on another way"
+	}
+	if e.busy.Load() {
+		return "something else is measured"
+	}
+	why, _ := e.notNow()
+	return why
+}
+
+// best measures the profile's ways, one after the other, until one is found that is faster
+// by enough than the way in use, and moves the session to it.
 func (e *Engine) best(s *session) int {
 	look := make(chan lookReply, 1)
 	if err := e.send(s.ctx, command{look: look}); err != nil {
@@ -159,124 +201,119 @@ func (e *Engine) best(s *session) int {
 	if time.Since(at.since) < knob(&bestFirst) {
 		return bestNotYet
 	}
-	// Not where ways keep being lost, nor soon after the session had to
-	// leave one, nor soon after the line stalled: changing a way that
-	// works for one that is a little faster is how a session goes back and
-	// forth on such a network, and on a line that stalls every way is
-	// slow.
-	if e.steady.unsteady(e.netNow(), time.Now()) || time.Since(time.Unix(0, e.forcedAt.Load())) < calmFor ||
-		time.Since(time.Unix(0, e.stalledAt.Load())) < bestStalled {
+	why, rtt := e.notNow()
+	if why != "" {
+		e.log.Debug("the ways are not measured now", "why", why, "rtt", rtt.String())
 		return bestNotSlow
 	}
 	// Measured: the way in use, and of the others one of each kind of
 	// way to each address, leaving out those that did not hold on this
-	// network lately: a device that tries every way of a server, one
-	// after the other, is one a censor sees.
+	// network lately, and those that were measured lately: a device that
+	// tries every way of a server, one after the other, is one a censor sees.
 	network := e.netNow()
 	now := time.Now()
-	var ways, others []int
+	var others, overDNS []int
 	seen, not := map[string]bool{}, e.notUsed(network, at.profile.Chains)
 	for i, c := range at.profile.Chains {
-		if c.Off || c.Peer() == "" {
+		if c.Off || c.Peer() == "" || i == at.index || not[i] || e.steady.restsFor(network, c, now) || e.steady.shaky(network, c, now) {
 			continue
 		}
-		if i != at.index {
-			if not[i] || e.steady.restsFor(network, c, now) || e.steady.shaky(network, c, now) {
-				continue
-			}
-			k := e.steady.key(c) + " " + kindOf(c)
-			if c.OverDNS() {
-				k = c.Digest()
-			}
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
+		k := e.steady.key(c) + " " + kindOf(c)
+		if c.OverDNS() {
+			k = c.Digest()
 		}
-		ways = append(ways, i)
-		if !c.OverDNS() {
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if on, ok := s.bestTried[network+" "+c.Digest()]; ok && now.Sub(on) < knob(&bestEvery) {
+			continue
+		}
+		if c.OverDNS() {
+			overDNS = append(overDNS, i)
+		} else {
 			others = append(others, i)
 		}
 	}
-	// Measured only where the way in use is slow; the ways over DNS are
-	// left out where there are others.
-	rtt := chainRTT(e.out.active())
-	if rtt == 0 || rtt < knob(&bestSlow) {
-		e.log.Debug("the way in use answers soon: the others are not measured", "rtt", rtt.String())
-		return bestNotSlow
+	// The ways over DNS are left out where there are others.
+	if len(others) == 0 {
+		others = overDNS
 	}
-	e.log.Info("the way in use is slow: the others are measured", "rtt", rtt.Round(time.Millisecond).String())
-	if len(others) > 0 {
-		ways = others
-	}
-	if len(ways) < 2 {
+	if len(others) == 0 {
 		return bestDone // nothing to choose from
 	}
+	e.log.Info("the way in use is slow: the others are measured", "rtt", rtt.Round(time.Millisecond).String())
 	if e.busy.Load() {
 		// A speed test, or a look for a faster way to WARP: measuring
 		// beside it would muddle both.
 		return bestBusyNow
 	}
 
-	var own time.Duration
-	fastest := measured{index: -1}
-	answered := 0
-	for k, i := range ways {
+	// The way in use first: the others are measured against it.
+	own := measured{index: at.index}
+	fastest, answered := measured{index: -1}, 0 // of those to another server
+	for k, i := range append([]int{at.index}, others...) {
 		if k > 0 {
 			select {
 			case <-time.After(knob(&bestSpaced)):
 			case <-s.ctx.Done():
 				return bestDone
 			}
+			if why := e.stopsBest(s, at); why != "" {
+				e.log.Info("the measuring of the ways stops, to go on later", "why", why, "measured", k-1, "of", len(others))
+				return bestNotSlow
+			}
 		}
-		did := e.measureWay(s.ctx, s, at.profile.Chains[i])
-		took, err := did.took, did.err
+		c := at.profile.Chains[i]
+		did := e.measureWay(s.ctx, s, c)
 		if s.ctx.Err() != nil {
 			return bestDone
 		}
 		e.checked(s, network, at.profile.Chains, i, did)
-		if err != nil {
-			e.log.Debug("a way could not be measured", "chain", i, "err", err)
+		if i != at.index {
+			if s.bestTried == nil {
+				s.bestTried = map[string]time.Time{}
+			}
+			s.bestTried[network+" "+c.Digest()] = time.Now()
+		}
+		if did.err != nil {
+			e.log.Debug("a way could not be measured", "chain", i, "err", did.err)
 			continue
 		}
 		answered++
 		if i == at.index {
-			own = took
+			own.took = did.took
+			continue
 		}
-		if i != at.index && !did.proof.counts() {
-			continue // not known to carry more than its first bytes
+		e.log.Debug("a way was measured", "chain", i, "took", did.took.Round(time.Millisecond).String(), "in use took", own.took.Round(time.Millisecond).String(), "carries", did.proof.said())
+		if !did.proof.counts() || !fasterThan(did, own.took, chainRTT(e.out.active())) {
+			continue // not known to carry more than its first bytes, or not faster
 		}
-		if fastest.index < 0 || took < fastest.took {
-			fastest = measured{index: i, took: took}
+		if c.Peer() != at.profile.Chains[at.index].Peer() {
+			if fastest.index < 0 || did.took < fastest.took {
+				fastest = measured{index: i, took: did.took}
+			}
+			continue // the session cannot go on over it
 		}
-	}
-	if fastest.index < 0 {
+		e.log.Info("a way that carries is faster than the one in use: it is taken, and those after it are not measured", "chain", i, "took", did.took.Round(time.Millisecond).String(),
+			"in use", at.index, "in use took", own.took.Round(time.Millisecond).String(), "measured", k, "of", len(others))
+		x, err := e.addWay(s, at, i, s.settings.Ways.Kind() == config.WaysSplit)
+		if err != nil {
+			e.log.Debug("the faster way could not carry the session", "chain", i, "err", err)
+			continue
+		}
+		if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: "it answers sooner"}); err != nil {
+			e.log.Debug("the faster way was not taken", "chain", i, "err", err)
+			return bestNotSlow
+		}
+		e.remember(at, i)
 		return bestDone
 	}
-	chosen := at.profile.Chains[at.index]
-	e.log.Info("the ways measured", "ways", len(ways), "answered", answered,
-		"in use", at.index, "in use took", own.Round(time.Millisecond).String(),
-		"fastest", fastest.index, "fastest took", fastest.took.Round(time.Millisecond).String())
-	if fastest.index == at.index || !fasterBy(fastest.took, own) {
-		return bestDone
-	}
-	network = e.Status().Network
-	if e.cfg.Memory != nil {
-		if err := e.cfg.Memory.Remember(at.profile.ID, network, at.profile.Chains[fastest.index].Digest()); err != nil {
-			e.log.Debug("the fastest way could not be noted", "err", err)
-		}
-	}
-	if at.profile.Chains[fastest.index].Peer() != chosen.Peer() {
-		e.log.Info("a way to another server is faster: it is tried first the next time", "chain", fastest.index)
-		return bestDone
-	}
-	x, err := e.addWay(s, at, fastest.index, s.settings.Ways.Kind() == config.WaysSplit)
-	if err != nil {
-		e.log.Debug("the faster way could not carry the session", "chain", fastest.index, "err", err)
-		return bestDone
-	}
-	if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: fastest.index, chain: x.ch, why: "it answers sooner"}); err != nil {
-		e.log.Debug("the faster way was not taken", "chain", fastest.index, "err", err)
+	e.log.Info("the ways measured", "ways", len(others)+1, "answered", answered,
+		"in use", at.index, "in use took", own.took.Round(time.Millisecond).String())
+	if fastest.index >= 0 {
+		e.remember(at, fastest.index)
+		e.log.Info("a way to another server is faster: it is tried first the next time", "chain", fastest.index, "took", fastest.took.Round(time.Millisecond).String())
 	}
 	return bestDone
 }
@@ -324,7 +361,7 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 		return false
 	}
 	if same {
-		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, bestBuild, knob(&provesMost))
+		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, knob(&bestBuild), knob(&provesMost))
 		switch {
 		case err == nil:
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err != nil {
@@ -411,13 +448,19 @@ func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error)
 	return ch, nil
 }
 
-// fasterBy reports whether a way that took took is faster by enough than
-// one that took own: own unknown (the way in use did not answer this
-// time) counts as slower.
-func fasterBy(took, own time.Duration) bool {
+// fasterThan reports whether a way that was measured is faster by enough than the one in
+// use, which took own to be built, and answers as rtt says now. Where it could not be
+// built, own being 0, how soon each answers tells.
+func fasterThan(did attempt, own, rtt time.Duration) bool {
 	if own <= 0 {
-		return true
+		return did.rtt > 0 && fasterBy(did.rtt, rtt)
 	}
+	return fasterBy(did.took, own)
+}
+
+// fasterBy reports whether a way that took took is faster by enough than
+// one that took own.
+func fasterBy(took, own time.Duration) bool {
 	return float64(took) <= fasterShare*float64(own) && own-took >= fasterMargin
 }
 
@@ -432,7 +475,7 @@ func (e *Engine) measureWay(ctx context.Context, s *session, c config.Chain) att
 
 // measureWith is measureWay, the chain built with env.
 func (e *Engine) measureWith(ctx context.Context, s *session, c config.Chain, env transport.Env) attempt {
-	bctx, cancel := context.WithTimeout(ctx, bestBuild)
+	bctx, cancel := context.WithTimeout(ctx, knob(&bestBuild))
 	defer cancel()
 	start, steps := time.Now(), phase.New()
 	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, env, c)
@@ -448,6 +491,7 @@ func (e *Engine) measureWith(ctx context.Context, s *session, c config.Chain, en
 		did.shown = shownOf(ch) // which of what was written for the network it was made behind
 	}
 	did.proof = prove(ctx, ch, knob(&provesMost), nil)
+	did.rtt = chainRTT(ch)
 	if did.proof.health == choked {
 		if e.surelyChoked(ctx, s, ch, did.proof) && !e.helloStopped(e.netNow(), c, shownOf(ch)) {
 			did.err = errChoked

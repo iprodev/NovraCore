@@ -200,9 +200,9 @@ func TestFeatures(t *testing.T) {
 		client, serve Features
 		want          Features
 	}{
-		{"both", Resume, Resume, Resume},
-		{"an older client", 0, Resume, 0},
-		{"an older server", Resume, 0, 0},
+		{"both", Ways | Times, Ways | Times, Ways | Times},
+		{"an older client", Ways, Ways | Times, Ways},
+		{"an older server", Ways | Times, Ways, Ways},
 		{"neither", 0, 0, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {

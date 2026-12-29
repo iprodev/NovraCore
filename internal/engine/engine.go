@@ -624,6 +624,8 @@ type session struct {
 	// to be taken off it in the time it takes, not in the time a look
 	// that took it off before left.
 	bestPoke chan struct{}
+	// bestTried, for keepBest, is when each way was last measured, by network and chain.
+	bestTried map[string]time.Time
 	// tell has the server told of what was tried (told.go): true at once.
 	tell chan bool
 	// itselfTold is, by network and chain, whether the server was told that
@@ -859,6 +861,7 @@ func (e *Engine) Run(ctx context.Context) {
 					s.pokeBest()
 				}
 				e.shut(old)
+				s.tun.connected()
 				e.keepPins(s.held().ID, sw.chain)
 				// The new chain is watched from now; what the watch of
 				// the old one may have said is of the old one.
@@ -940,6 +943,7 @@ func (e *Engine) Run(ctx context.Context) {
 					attrs = append(attrs, "tun", s.tun.name)
 				}
 				e.log.Info("connected", attrs...)
+				s.tun.connected()
 				e.monitorFor(s)
 				s.tellSoon(true)
 
@@ -2203,6 +2207,11 @@ func (e *Engine) watch(ctx context.Context, out *outbound, ch *chain.Chain, targ
 			return nil
 		case <-asks:
 			now := time.Now()
+			trip := chainRTT(ch)
+			if out.overDNS() {
+				trip = 0 // that has times of its own
+			}
+			out.asks.over(trip)
 			since, dead := out.asks.dead(now, out.moved())
 			if !dead || out.overDNS() || now.Before(looked) || now.Before(notes.deadNot()) {
 				continue

@@ -61,6 +61,7 @@ var errGivenUp = errors.New("the user did not wait for it")
 // it got through (phase), and how its way fared once made (prove.go).
 type attempt struct {
 	took   time.Duration
+	rtt    time.Duration // how soon it answers, where that was measured (measureWay)
 	err    error
 	phases map[string]int
 	proof  proof

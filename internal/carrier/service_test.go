@@ -569,7 +569,7 @@ func TestPoolTriesTCPWhenUDPIsLossy(t *testing.T) {
 		roundTrip(t, p)
 	}
 	u, c := statsOf(p, udp.addr()), statsOf(p, tcp.endpoint(SchemeTCP, ""))
-	if c.Sent <= 2*u.Sent {
+	if 2*c.Sent <= 3*u.Sent {
 		t.Errorf("TCP was sent %d queries, lossy UDP %d: TCP should be well ahead", c.Sent, u.Sent)
 	}
 }

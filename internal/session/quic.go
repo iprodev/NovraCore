@@ -175,7 +175,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 		below: below, server: server, ports: ports, every: every, first: opts.First, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(QUICName, s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

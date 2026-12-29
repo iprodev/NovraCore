@@ -12,6 +12,10 @@
 // of this machine itself (127.0.0.1, ::1) and 0.0.0.0 stay as they are:
 // they say nothing, and where the engine's own proxy listens is one. So does
 // a name that is no server's of anyone's and is there to be seen (Shown).
+//
+// Of the address of a page what comes after its host is replaced too: whoever has the
+// address of a subscription's page, the token in its path among it, has the subscription.
+// And of a link that carries a server's keys nothing stays but its kind.
 package redact
 
 import (
@@ -68,7 +72,90 @@ func String(s string) string {
 	if s == "" || !strings.ContainsAny(s, ".:") {
 		return s
 	}
-	return hosts(addrs(s))
+	return hosts(addrs(pages(s)))
+}
+
+// schemes are those after which a host comes.
+var schemes = map[string]bool{
+	"http": true, "https": true, "ws": true, "wss": true, "tcp": true, "udp": true, "tls": true, "quic": true,
+	"socks": true, "socks4": true, "socks5": true, "socks5h": true, "h2": true, "h3": true, "h2c": true, "unix": true,
+}
+
+// pages replaces, in each address with a scheme, who is named before its host and what
+// comes after it; and all of one whose scheme is not of those a host comes after, a link's.
+func pages(s string) string {
+	var b strings.Builder
+	last := 0
+	for from := 0; ; {
+		k := strings.Index(s[from:], "://")
+		if k < 0 {
+			break
+		}
+		k += from
+		from = k + 3
+		first := k
+		for first > last && (isName(s[first-1]) || s[first-1] == '+') {
+			first--
+		}
+		end := pageEnd(s, from)
+		if first == k || end == from {
+			continue
+		}
+		if !schemes[strings.ToLower(s[first:k])] {
+			if !tagged(s[from:end], "link") {
+				b.WriteString(s[last:from])
+				b.WriteString(tag("link", s[from:end]))
+				last = end
+			}
+			from = end
+			continue
+		}
+		host := from
+		for host < end && !strings.ContainsRune("/?#", rune(s[host])) {
+			host++
+		}
+		if at := strings.LastIndexByte(s[from:host], '@'); at > 0 && !tagged(s[from:from+at], "user") {
+			b.WriteString(s[last:from])
+			b.WriteString(tag("user", s[from:from+at]))
+			last = from + at
+		}
+		if t := after(s[host:end]); t != "" {
+			b.WriteString(s[last:host])
+			b.WriteString(t)
+			last = end
+		}
+		from = end
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// after is what stands for rest, what comes after the host of an address, from its slash on;
+// "" for rest itself, which says nothing.
+func after(rest string) string {
+	if rest == "" || rest == "/" || tagged(strings.TrimPrefix(rest, "/"), "path") {
+		return ""
+	}
+	return "/" + tag("path", rest)
+}
+
+// tagged reports whether s is a tag of the kind: it went through here before.
+func tagged(s, kind string) bool {
+	hash, ok := strings.CutPrefix(s, kind+"-")
+	return ok && len(hash) == 4 && strings.Trim(hash, "0123456789abcdef") == ""
+}
+
+// pageEnd is where the address that goes on at i ends: before a space or a quote, what ends
+// a sentence there left out.
+func pageEnd(s string, i int) int {
+	end := i
+	for end < len(s) && s[end] > ' ' && !strings.ContainsRune("\"'`<>\\", rune(s[end])) {
+		end++
+	}
+	return i + len(strings.TrimRight(s[i:end], ".,:;!)]}"))
 }
 
 // addrs replaces IP addresses: runs of hex digits, colons and dots that
@@ -159,6 +246,21 @@ func hosts(s string) string {
 		b.WriteString(s[last:i0])
 		b.WriteString(tag("host", strings.ToLower(run)))
 		last = i0 + len(run)
+		// What comes after it, or after its port, where it has no scheme.
+		rest := last
+		if rest < len(s) && s[rest] == ':' {
+			for rest++; rest < len(s) && s[rest] >= '0' && s[rest] <= '9'; rest++ {
+			}
+		}
+		if rest < len(s) && s[rest] == '/' {
+			end := pageEnd(s, rest)
+			if t := after(s[rest:end]); t != "" {
+				b.WriteString(s[last:rest])
+				b.WriteString(t)
+				last = end
+			}
+			i = max(i, end)
+		}
 	}
 	if last == 0 {
 		return s

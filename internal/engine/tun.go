@@ -73,6 +73,17 @@ func (r *tunRoute) close() {
 	}
 }
 
+// connected has the resolver that names are asked of first be connected to now: a chain is
+// up, or another took its place, and every application asks for its names at once.
+func (t *tunnelDevice) connected() {
+	if t == nil {
+		return
+	}
+	if r := t.route.Load(); r != nil && len(r.clients) > 0 {
+		carrier.Prepare(r.clients[0])
+	}
+}
+
 // deviceRoute is what the device's ingress dials and resolves with: the
 // route in place.
 type deviceRoute struct{ t *tunnelDevice }
@@ -180,7 +191,9 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 // the rules send directly, and the rules connections go by.
 func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 	r := &tunRoute{}
-	cfg := tundns.Config{Logger: e.log.With("component", "dns"), NoIPv6: s.settings.TUN.IPv4Only}
+	cfg := tundns.Config{Logger: e.log.With("component", "dns"), NoIPv6: s.settings.TUN.IPv4Only, Again: func(err error) bool {
+		return !e.out.overDNS() && !errors.Is(err, carrier.ErrNoAnswer)
+	}}
 	clients, err := e.tunnelResolvers(s.settings)
 	if err != nil {
 		return nil, err
