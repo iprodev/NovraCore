@@ -212,35 +212,65 @@ func TestARoundTripThatBecomesLonger(t *testing.T) {
 
 // How much leaves at once, and when the next does.
 func TestThePace(t *testing.T) {
-	const rate, packet = 1e6, 1000.0 // a packet a millisecond
-	var p pacer
-	now := time.Hour
-	burst := func() (n int) {
-		for ; p.budget(now, rate, packet) >= packet; n++ {
-			p.sent(now, rate, packet, packet)
+	const packet = 1000.0
+	for _, line := range []struct {
+		rate          float64
+		first         int // packets at once after a while
+		apart         time.Duration
+		least, most   int // packets at each time after them
+		perSecond     int
+		withinPercent int
+	}{
+		{100e3, 4, 10 * ms, 1, 1, 100, 1},  // slow: one by one, as each is due
+		{400e3, 4, 4 * ms, 1, 2, 400, 1},   // 1.6 packets each 4 ms
+		{1e6, 8, 4 * ms, 4, 4, 1000, 1},    // no more than 4 ms apart
+		{2e6, 14, 3 * ms, 6, 6, 2000, 1},   // six together
+		{30e6, 150, ms, 30, 30, 30_000, 1}, // and no less than 1 ms
+	} {
+		var p pacer
+		now := time.Hour
+		burst := func() (n int) {
+			for ; p.may(now, line.rate, packet); n++ {
+				p.sent(now, line.rate, packet, packet)
+			}
+			return n
 		}
-		return n
-	}
-	if n := burst(); n != 5 {
-		t.Errorf("%d packets at once at the beginning, 5 ms of them being 5", n)
-	}
-	sent := 0
-	for end := now + time.Second; now < end; {
-		at := p.next(rate, packet)
-		if at <= now || at > now+2*ms {
-			t.Fatalf("the next after %v", at-now)
+		if n := burst(); n != line.first {
+			t.Errorf("%.0f bytes a second: %d packets at once at the beginning, not %d", line.rate, n, line.first)
 		}
-		now = at
-		sent += burst()
+		sent, times := 0, 0
+		for end := now + time.Second; now < end; times++ {
+			at := p.next(line.rate, packet)
+			if off := at - now - line.apart; off < -ms/2 || off > ms/2 {
+				t.Fatalf("%.0f bytes a second: the next after %v, not %v", line.rate, at-now, line.apart)
+			}
+			if p.may(at-10*time.Microsecond, line.rate, packet) {
+				t.Fatalf("%.0f bytes a second: one may leave before", line.rate)
+			}
+			now = at
+			n := burst()
+			if n < line.least || n > line.most {
+				t.Fatalf("%.0f bytes a second: %d packets at a time, not %d to %d", line.rate, n, line.least, line.most)
+			}
+			sent += n
+		}
+		if off := 100 * (sent - line.perSecond); off < -line.withinPercent*line.perSecond || off > line.withinPercent*line.perSecond {
+			t.Errorf("%.0f bytes a second: %d packets in a second, at %d times", line.rate, sent, times)
+		}
+		now += time.Minute
+		if n := burst(); n != line.first {
+			t.Errorf("%.0f bytes a second: %d packets at once after a minute in which none left", line.rate, n)
+		}
+		// A timer that is late takes nothing from the pace.
+		sent = 0
+		for end := now + time.Second; now < end; {
+			now = p.next(line.rate, packet) + 3*ms
+			sent += burst()
+		}
+		if off := 100 * (sent - line.perSecond); off < -2*line.perSecond || off > 2*line.perSecond {
+			t.Errorf("%.0f bytes a second: %d packets in a second where each timer is 3 ms late", line.rate, sent)
+		}
 	}
-	if sent < 990 || sent > 1010 {
-		t.Errorf("%d packets in a second", sent)
-	}
-	now += time.Minute
-	if n := burst(); n != 5 {
-		t.Errorf("%d packets at once after a minute in which none left", n)
-	}
-	now += 5 * ms
 	if n := (&pacer{}).most(1000, packet); n != 4*packet {
 		t.Errorf("%.0f bytes at once at a slow pace", n)
 	}
