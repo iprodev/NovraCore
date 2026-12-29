@@ -25,12 +25,12 @@ import (
 // madeUp is a server, whose streams echo unless serve does something else with them, and
 // tunnels to it over lines, in made-up time: in a bubble of synctest's.
 type madeUp struct {
-	t     *testing.T
 	ctx   context.Context
 	cfg   ServerConfig
 	ks    keys
 	serve func(s net.Conn)
 	said  logged // what both ends log
+	out   *testWriter
 
 	mu    sync.Mutex
 	conns []net.Conn // all there were
@@ -70,7 +70,7 @@ func newMadeUp(t *testing.T) *madeUp {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &madeUp{t: t, cfg: ServerConfig{PrivateKey: priv, Sessions: NewSessions()}, ks: userKeys(t, pub), serve: func(s net.Conn) { io.Copy(s, s) }}
+	m := &madeUp{out: &testWriter{t: t}, cfg: ServerConfig{PrivateKey: priv, Sessions: NewSessions()}, ks: userKeys(t, pub), serve: func(s net.Conn) { io.Copy(s, s) }}
 	m.cfg.Logger = m.logger("server")
 	var cancel context.CancelFunc
 	m.ctx, cancel = context.WithCancel(context.Background())
@@ -82,18 +82,36 @@ func newMadeUp(t *testing.T) *madeUp {
 		for _, c := range m.conns {
 			c.Close()
 		}
+		m.out.ends()
 	})
 	return m
 }
 
 func (m *madeUp) logger(who string) *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.MultiWriter(&m.said, testWriter{m.t}), &slog.HandlerOptions{Level: slog.LevelDebug})).With("who", who)
+	return slog.New(slog.NewTextHandler(io.MultiWriter(&m.said, m.out), &slog.HandlerOptions{Level: slog.LevelDebug})).With("who", who)
 }
 
-// testWriter has what is written in a test's own output, said where it fails or is told to.
-type testWriter struct{ t *testing.T }
+// testWriter has what is written in a test's own output, said where it fails or is told to,
+// until that ends: some of what was going on in it says so only then.
+type testWriter struct {
+	mu sync.Mutex
+	t  *testing.T // nil, once it ended
+}
 
-func (w testWriter) Write(p []byte) (int, error) { return w.t.Output().Write(p) }
+func (w *testWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.t == nil {
+		return len(p), nil
+	}
+	return w.t.Output().Write(p)
+}
+
+func (w *testWriter) ends() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.t = nil
+}
 
 // rawConn is a thinConn as a net.Conn, between two addresses.
 type rawConn struct {
