@@ -4319,7 +4319,9 @@ and 512 pixels a side at the most, is at the page's address with `/icon` at the 
 is fetched as the page is, once the page was fetched and taken up, where it is another
 than the one that is kept. Nothing waits for it, and nothing is said of one that does not
 come or is not the one named; where nothing was connected it is asked for again as soon
-as something is.
+as something is. A picture whose connection was let through and then stopped is not asked
+for in another form, and nothing is learned of the network from it: it was stopped for how
+much it is.
 
 A page that gives links (a subscription: a panel's page for a customer) can
 offer one that holds them all and says where they came from:
