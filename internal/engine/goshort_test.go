@@ -283,7 +283,8 @@ func TestANetworkThatBeginsToStopEach(t *testing.T) {
 				}
 				time.Sleep(400 * time.Millisecond)
 			}
-			at := b.on()
+			at := -1 // it may just be going to another
+			waitFor(t, 5*time.Second, "the session is on one of the ways", func() bool { at = b.on(); return at >= 0 })
 			if few, short := b.fewOf(at); !short {
 				t.Errorf("on way %d, over short connections: %v; one is stopped after %d packets", at, short, few)
 			}

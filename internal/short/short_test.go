@@ -253,6 +253,13 @@ func (p *pair) dial() {
 	}()
 }
 
+// told is how many the client was told of that they were stopped.
+func (p *pair) told() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopped
+}
+
 func (p *pair) close() {
 	p.a.Close()
 	p.b.Close()
@@ -316,8 +323,8 @@ func TestNoneIsStopped(t *testing.T) {
 			if l.cut > 2 || st.Late+other.Late > 0 {
 				t.Errorf("after %d packets: %d were stopped, %d and %d late", limit, l.cut, st.Late, other.Late)
 			}
-			if p.close(); p.stopped > 0 {
-				t.Errorf("%d were told to be stopped", p.stopped)
+			if p.close(); p.told() > 0 {
+				t.Errorf("%d were told to be stopped", p.told())
 			}
 		})
 	}
@@ -332,9 +339,9 @@ func TestStoppedBeforeTheirShare(t *testing.T) {
 		took := p.carries(t, 300<<10)
 		st := p.a.Stats()
 		p.close()
-		t.Logf("300 KB each way in %v; client %+v, %d told", took, st, p.stopped)
-		if p.stopped < 3 || p.stopped > l.cut {
-			t.Errorf("told of %d stopped, of %d", p.stopped, l.cut)
+		t.Logf("300 KB each way in %v; client %+v, %d told", took, st, p.told())
+		if told := p.told(); told < 3 || told > l.cut {
+			t.Errorf("told of %d stopped, of %d", told, l.cut)
 		}
 	})
 }
@@ -392,8 +399,8 @@ func TestTheLineStandsStill(t *testing.T) {
 		took := p.carries(t, 1<<20)
 		p.close()
 		t.Logf("in %v; client %+v", took, p.a.Stats())
-		if p.stopped > 0 {
-			t.Errorf("%d were told to be stopped", p.stopped)
+		if told := p.told(); told > 0 {
+			t.Errorf("%d were told to be stopped", told)
 		}
 		if took > 12*time.Second {
 			t.Errorf("it took %v", took)
