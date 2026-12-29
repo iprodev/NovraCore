@@ -111,6 +111,13 @@ type stood struct {
 	cameAt, wentAt time.Time
 }
 
+// known is what is known of a way in (way.name) with nothing waiting on it: the least time
+// anything took to come there, last at at, and what the path takes there and back.
+type known struct {
+	least, path time.Duration
+	at          time.Time
+}
+
 // given says how a flow stood when something went into it.
 type given struct {
 	at time.Time
@@ -198,6 +205,14 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	f.lately[1] = min(f.lately[1], there)
 }
 
+// is has the flow, which begins, go by what is known of its way in: what it takes itself at
+// first may be what waits there of the connection before it, which goes on for a while. It is
+// looked at again before long, for the path may be another by now.
+func (f *flow) is(k known, now time.Time) {
+	f.least, f.leastAt, f.path = k.least, later(k.at, now.Add(-leastFor/2)), k.path
+	f.lately, f.latelyAt = [2]time.Duration{k.least, k.least}, now
+}
+
 // rate is how quick the flow is, in bytes a second, or, where that is not known,
 // how quick at the least, perhaps 0.
 func (f *flow) rate() (r float64, known bool) { return f.quick, f.full }
@@ -270,6 +285,34 @@ func (d *durable) roomOn(w *way, now time.Time) int {
 		return d.cfg.wayWindow
 	}
 	return w.flow.room(&d.cfg, now)
+}
+
+// notes keeps what w, which is over or has another beside it now, knows of its way in: the
+// shortest path of those there were, but for one that was long ago. Under mu.
+func (d *durable) notes(w *way) {
+	f := &w.flow
+	if w.name == "" || w.short || w.last || f.leastAt.IsZero() {
+		return
+	}
+	if k, ok := d.known[w.name]; ok && k.path < f.path && k.at.After(f.leastAt.Add(-leastFor)) {
+		return
+	}
+	if d.known == nil {
+		d.known = map[string]known{}
+	}
+	d.known[w.name] = known{f.least, f.path, f.leastAt}
+}
+
+// asBefore has w, which was made now, begin with what is known of its way in. Under mu.
+func (d *durable) asBefore(w *way, now time.Time) {
+	for _, o := range d.ways {
+		if o.name == w.name {
+			d.notes(o)
+		}
+	}
+	if k, ok := d.known[w.name]; ok && !w.short && !w.last {
+		w.flow.is(k, now)
+	}
 }
 
 // step is how many bytes go on a way at a time that may have room under way: a

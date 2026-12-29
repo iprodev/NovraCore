@@ -612,6 +612,56 @@ func goesOver(f *flow, c *durableConfig, start time.Time, rate float64, path, lo
 	return full
 }
 
+// A connection that is made while the one before it over the same way in has much under way
+// begins with what is known of the path: its own first word waits behind the other's. So does
+// one that is made after that is gone. Of another way in nothing is known.
+func TestAConnectionMadeAnewKnowsItsPath(t *testing.T) {
+	const path, waited = 240 * time.Millisecond, 1700 * time.Millisecond
+	d := newDurable(serverDurable, nil)
+	attach := func(name string) *way {
+		a, b := net.Pipe()
+		go io.Copy(io.Discard, b)
+		t.Cleanup(func() { a.Close(); b.Close() })
+		w, err := d.attachWay(a, 0, wayOptions{name: name, times: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	answered := func(w *way, took time.Duration) (path time.Duration) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		now := time.Now()
+		g := w.flow.give(1000, true, now)
+		w.flow.comes(1000, g, now.Add(took-120*time.Millisecond), now.Add(took))
+		return w.flow.path
+	}
+	first := attach("scrambled:9443")
+	if got := answered(first, path); got != path {
+		t.Fatalf("the first way's path is found to take %v", got)
+	}
+	if got := answered(attach("scrambled:9443"), waited); got != path {
+		t.Errorf("beside the first: %v", got)
+	}
+	if got := answered(attach("quic:443"), waited); got != waited {
+		t.Errorf("another way in: %v", got)
+	}
+	d.mu.Lock()
+	ways := slices.Clone(d.ways)
+	d.mu.Unlock()
+	last := attach("ssh:22")
+	for _, w := range ways {
+		d.drop(w, errLeft, false, false)
+	}
+	if got := answered(attach("scrambled:9443"), waited); got != path {
+		t.Errorf("once all were gone: %v", got)
+	}
+	if got := answered(last, waited); got != waited {
+		t.Errorf("the last way in: %v", got)
+	}
+	d.Close()
+}
+
 // Over a line that carries much for the first second, and then a seventh of that, as one that
 // loses packets does for a TCP that began quick, it is found soon how quick it is then: how
 // quick it was found as it grew does not stand.

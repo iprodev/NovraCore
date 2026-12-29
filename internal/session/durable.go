@@ -422,6 +422,8 @@ type durable struct {
 	epoch, cameAt time.Time
 	far           int64
 	lag           time.Duration
+	// known is what is known of each way in, by its name.
+	known map[string]known
 	// tally is what the log is told of what the session carries (minute.go).
 	tally tally
 }
@@ -1087,6 +1089,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	default:
 		w.flow.loose = quickFrom
 	}
+	d.asBefore(w, now)
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
@@ -1595,6 +1598,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 	w.gone = true
 	quiet, idle := time.Since(w.heard), w.idleBefore()
 	d.ways = slices.DeleteFunc(d.ways, func(o *way) bool { return o == w })
+	d.notes(w)
 	d.addResend(w.spans())
 	if d.primary == w {
 		d.primary = d.after(w)

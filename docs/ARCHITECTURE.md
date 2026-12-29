@@ -3940,10 +3940,14 @@ began, and the app changed ways again and again, none of them better.
   again over another way says nothing of how quick that one is, until something after it comes. Over
   DNS and short connections all is as it was.
 - *Turns* (`internal/session/room.go`). While there is less than the 4 MiB, the streams write in
-  turn, a sixteenth of what may be under way each (2 to 32 KiB), and the next is the one that was
+  turn: ahead of the way there is a sixteenth of what may be under way (2 to 256 KiB), a turn being
+  as much and no more than 32 KiB, and the next is the one that was
   let write least: a stream that is new, or says little, goes before those that write on and on, by
   up to 16 KiB. A client that has a download gives way to it: its upload waits less by as long as its
   acks come late.
+- *What waits is kept in blocks* (`internal/session/held.go`), of 16 KiB. What an end wrote and the
+  other has not read was one piece of memory, all of which was copied into a larger one again and
+  again as more came: a twelfth of the processor's time of a server that many download from.
 - *A resolver's connection has a time of its own* (`carrier.Options.DialWithin`, `carrier/own.go`).
   It takes three round trips before a name is answered over it, and was given up with the query that
   asked for it, after 4 s: on a line where a word takes 2.5 s there and back it was never made. It has
@@ -3959,8 +3963,9 @@ began, and the app changed ways again and again, none of them better.
 - *A way that is made anew keeps the session.* The connection made in the place of the one that
   carried the session takes it at once (`durable.after`), at the server's end too, which knows it by
   the way it came in by. Its round trip not being known yet, another was taken for the quickest, five
-  times as slow as it might be. And a way that carries much is compared with one that is idle without
-  what waits on it (`way.free`).
+  times as slow as it might be. It begins with what is known of the path (`durable.known`), for its
+  own first word waits behind what the one before has under way yet. And a way that carries much is
+  compared with one that is idle without what waits on it (`way.free`).
 - *A new stream goes where it is answered sooner* (`tunnel.pick`, `durable.answersIn`). A lane that
   stood still carried nothing, and so was the least busy. Now a lane counts as answering later by as
   long as an answer is due on it already, and only lanes within half as long again, and 100 ms, of the
