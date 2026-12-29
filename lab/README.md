@@ -116,3 +116,23 @@ processor's time and the memory for each GB). `VARS` names the builds they run b
 network that was well before. `later.py` runs core v0.103.0 and what it is held against so:
 what is learned of a network that stops each connection from the beginning says nothing of one
 that begins to.
+
+What core v0.104.0 was measured by is in `down/`: downloads on a line of 40 KB a second, and what
+else is asked for beside them. `-tun` has the client's tunnel device on, so that names can be
+asked for as an app does: one so often (`-names-every`, each another), or so many at once as soon
+as it is connected (`-names-at-once`), and a run says how soon they were answered. `-tls-every`
+opens a connection over TLS so often and counts to its first byte; `-lanes` is how many
+connections to the server the client has at once, `-streams` over how many the user downloads,
+and with `-upload` beside `-download` there is an upload over one more; `-seconds` says what came
+in each second, and `-stands 30s/6s` has the line stand still for 6 s in every 30.
+`beside.py` runs one, three and eight downloads with all that beside them, on each way, with an
+upload too (`-up`), or once the second connection is there (`-two`); `besidetab.py` and `bare.py`
+give the medians. `lines.py` has a download or an upload over the lines of `quic.py`, one of 60
+Mbit, and ports that the network stops after so many packets; `linestab.py` its medians.
+`resolver.py` asks for names on a line of 2.5 s there and back, forty at once beside downloads,
+on one that stands still, and on a good one; `cut.py` stops every connection for good amid a
+download, and says when that was found and when it went on; `hop.sh` runs many at once of the way
+over many ports, `hopavg.py` their mean. `session_sim.go.txt` is the session on a line made up
+in memory, in no time (`testing/synctest`): put it into the core as
+`internal/session/sim_test.go`, and `simsum.py SEEDS` gives the medians of each case. `build.sh
+NAME CORE SERVER` builds both ends from the trees given.
