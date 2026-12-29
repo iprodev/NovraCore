@@ -147,7 +147,11 @@ func newKnown(kept Kept, all *names, full chan struct{}, log *slog.Logger, keep 
 		kept.Roads = map[string]Road{}
 	}
 	for r, road := range kept.Roads {
-		if road.Less < lessLeast || road.Less > lessMost {
+		// That a server is too near for a decoy stands for one run alone. It takes one
+		// measuring to know again, and from v0.100.0 to v0.105.0 every server was found to be
+		// a router away: a phone would have sent none for as long as that stood.
+		near := road.Far < nearest && road.Rests.IsZero()
+		if near || road.Less < lessLeast || road.Less > lessMost {
 			delete(kept.Roads, r)
 		}
 	}

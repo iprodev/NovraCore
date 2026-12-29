@@ -97,8 +97,28 @@ func TestHowFarADecoyGoes(t *testing.T) {
 		if _, err := ttl(k, at); !errors.Is(err, errRests) {
 			t.Error(err)
 		}
-		if _, err := ttl(known(nearest-1), at); !errors.Is(err, errNear) {
-			t.Errorf("to a server %d routers away: %v", nearest-1, err)
+		// That a server is too near is known for as long as the program runs, and measured
+		// again the next time: one kept from before may be wrong of all there are.
+		w.moves(nearest - 1)
+		k = NewKnown(Kept{}, nil, nil)
+		for i := range 2 {
+			before := w.count()
+			if _, err := ttl(k, at); !errors.Is(err, errNear) || i > 0 && w.count() > before {
+				t.Errorf("to a server %d routers away: %v, by %d connections", nearest-1, err, w.count()-before)
+			}
+		}
+		w.moves(14)
+		for _, kept := range []Kept{k.Kept(), {Roads: map[string]Road{"203.0.113.0/24": {Far: 1, At: time.Now(), Less: lessFirst}}}} {
+			if len(kept.Roads) != 1 {
+				t.Fatalf("kept %+v", kept)
+			}
+			if n, err := ttl(NewKnown(kept, nil, nil), at); n != 12 || err != nil {
+				t.Errorf("one that was found to be %d away, in the next run: %d, %v", kept.Roads["203.0.113.0/24"].Far, n, err)
+			}
+		}
+		rests := Kept{Roads: map[string]Road{"203.0.113.0/24": {At: time.Now(), Less: lessFirst, Rests: time.Now().Add(restsFor)}}}
+		if _, err := ttl(NewKnown(rests, nil, nil), at); !errors.Is(err, ErrArrives) {
+			t.Errorf("one where they arrive, in the next run: %v", err)
 		}
 		if n, err := ttl(known(nearest), at); n != nearest-lessFirst || err != nil {
 			t.Errorf("to one %d away: %d, %v", nearest, n, err)
