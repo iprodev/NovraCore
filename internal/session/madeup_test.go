@@ -21,14 +21,15 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// madeUp is a server whose streams echo, and tunnels to it over lines, in made-up time:
-// in a bubble of synctest's.
+// madeUp is a server, whose streams echo unless serve does something else with them, and
+// tunnels to it over lines, in made-up time: in a bubble of synctest's.
 type madeUp struct {
-	t    *testing.T
-	ctx  context.Context
-	cfg  ServerConfig
-	ks   keys
-	said logged // what both ends log
+	t     *testing.T
+	ctx   context.Context
+	cfg   ServerConfig
+	ks    keys
+	serve func(s net.Conn)
+	said  logged // what both ends log
 }
 
 // logged holds what is logged.
@@ -65,7 +66,7 @@ func newMadeUp(t *testing.T) *madeUp {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &madeUp{t: t, cfg: ServerConfig{PrivateKey: priv, Sessions: NewSessions()}, ks: userKeys(t, pub)}
+	m := &madeUp{t: t, cfg: ServerConfig{PrivateKey: priv, Sessions: NewSessions()}, ks: userKeys(t, pub), serve: func(s net.Conn) { io.Copy(s, s) }}
 	m.cfg.Logger = m.logger("server")
 	var cancel context.CancelFunc
 	m.ctx, cancel = context.WithCancel(context.Background())
@@ -119,7 +120,7 @@ func (m *madeUp) over(l *thinLine, kind string, port int, from string, made *ato
 		go func() {
 			defer s.Close()
 			if sec, err := HandshakeFrom(s, cfg, from); err == nil {
-				Run(m.ctx, sec, cfg, func(_ context.Context, s net.Conn) { io.Copy(s, s) })
+				Run(m.ctx, sec, cfg, func(_ context.Context, s net.Conn) { m.serve(s) })
 			}
 		}()
 		stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -342,4 +343,134 @@ func TestTheServerKeepsToARenewedWay(t *testing.T) {
 			time.Sleep(3 * time.Second)
 		}
 	})
+}
+
+// stand has nothing get through l for so long, what is under way on it neither.
+func (l *thinLine) stand(d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	until := time.Now().Add(d)
+	for dir := range l.free {
+		l.free[dir] = later(l.free[dir], until)
+	}
+}
+
+// takes has a word take so long there and back over l from now on.
+func (l *thinLine) takes(trip time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.delay = [2]time.Duration{trip / 2, trip / 2}
+}
+
+// A new stream goes on the lane that answers sooner: not on one that stands still, which
+// carries nothing and so is the least busy, nor on one that has got six times as slow. And
+// on two that are alike they spread.
+func TestANewStreamGoesWhereItIsAnsweredSooner(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		beside bool          // a download on either lane
+		soon   time.Duration // within which nearly all are answered
+		does   func(slow *thinLine)
+	}{
+		{"one stands", false, 500 * time.Millisecond, func(l *thinLine) {
+			for range 6 {
+				time.Sleep(20 * time.Second)
+				l.stand(10 * time.Second)
+			}
+		}},
+		{"one stands beside downloads", true, 3 * time.Second, func(l *thinLine) {
+			for range 6 {
+				time.Sleep(20 * time.Second)
+				l.stand(10 * time.Second)
+			}
+		}},
+		{"one gets slow", false, 500 * time.Millisecond, func(l *thinLine) {
+			for range 3 {
+				time.Sleep(20 * time.Second)
+				l.takes(6 * 230 * time.Millisecond)
+				time.Sleep(20 * time.Second)
+				l.takes(230 * time.Millisecond)
+			}
+		}},
+		{"one gets slow beside downloads", true, 3 * time.Second, func(l *thinLine) {
+			for range 3 {
+				time.Sleep(20 * time.Second)
+				l.takes(6 * 230 * time.Millisecond)
+				time.Sleep(20 * time.Second)
+				l.takes(230 * time.Millisecond)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMadeUp(t)
+				m.serve = (&thinUser{}).serve
+				lines := [2]*thinLine{fairLine(250e3, 230*time.Millisecond), fairLine(250e3, 230*time.Millisecond)}
+				var made [2]atomic.Int32
+				var begun atomic.Int32
+				tn := m.tunnel(func(ctx context.Context) (*leg, error) {
+					on := 0
+					if begun.Add(1) == 2 {
+						on = 1 // the second lane's; what is made anew is the first's
+					}
+					return m.over(lines[on], "scrambled", 9443, "192.0.2.1:4000"+string(rune('0'+on)), &made[on])(ctx)
+				}, transport.Env{Trial: transport.NewGate(), Lanes: 2})
+				defer tn.Close()
+				if err := tn.Warm(m.ctx); err != nil {
+					t.Fatal(err)
+				}
+				css := laneSessions(t, tn, 2)
+				time.Sleep(5 * time.Second)
+				over := make(chan struct{})
+				var all sync.WaitGroup
+				if c.beside {
+					for _, cs := range css {
+						s, err := cs.openStream(m.ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						s.Write([]byte("d"))
+						all.Go(func() { io.Copy(io.Discard, s) })
+						all.Go(func() { <-over; s.Close() })
+					}
+				}
+				var mu sync.Mutex
+				var took []time.Duration
+				done := make(chan struct{})
+				go func() { c.does(lines[0]); close(done) }()
+				for more := true; more; {
+					all.Go(func() {
+						s, err := tn.OpenStream(m.ctx)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						defer s.Close()
+						began := time.Now()
+						s.Write([]byte("t"))
+						d := noAnswer
+						if ask(s, 300, 300) == nil {
+							if _, err := io.ReadFull(s, make([]byte, 300)); err == nil {
+								d = time.Since(began)
+							}
+						}
+						mu.Lock()
+						defer mu.Unlock()
+						took = append(took, d)
+					})
+					select {
+					case <-time.After(500 * time.Millisecond):
+					case <-done:
+						more = false
+					}
+				}
+				close(over)
+				all.Wait()
+				if s := share(took, c.soon); s < 95 || len(took) < 200 {
+					t.Errorf("%.1f %% of %d new streams were answered within %v", s, len(took), c.soon)
+				}
+				t.Logf("%d connections over the one line, %d over the other", made[0].Load(), made[1].Load())
+			})
+		})
+	}
 }

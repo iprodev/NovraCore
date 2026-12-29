@@ -598,21 +598,37 @@ func (cs *clientSession) openStream(ctx context.Context) (*smux.Stream, error) {
 // bytes a second: of lanes that moved alike, the one with fewer streams.
 const streamWeight = 16 << 10
 
+// laneAlike is how much later one lane may answer than another, besides half as long again,
+// for the two to be alike.
+const laneAlike = 100 * time.Millisecond
+
 // pick is the lane a new stream goes on: of the lanes whose session is up
-// and has a way, the least busy; the first lane while it is the only one.
+// and has a way, one that answers as soon as any, for one that stands still
+// carries nothing, and is not busy; of those the least busy. The first lane
+// while it is the only one.
 func (t *tunnel) pick() *lane {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
 	best, least := t.lane0(), math.Inf(1)
+	var in [MaxLanes]time.Duration // how soon each answers; 0, it is not to be taken
+	var soonest time.Duration
 	if own := best.own; own != nil && own.short && best.cs != nil && !best.cs.dead() && best.cs.d.waylessFor() == 0 {
 		return best
 	}
-	for _, ln := range t.lanes {
-		cs := ln.cs
-		if cs == nil || cs.dead() || cs.d == nil || cs.d.waylessFor() > 0 {
+	for i, ln := range t.lanes {
+		if cs := ln.cs; cs != nil && !cs.dead() && cs.d != nil && cs.d.waylessFor() == 0 {
+			in[i] = max(cs.d.answersIn(), 1)
+			if soonest == 0 || in[i] < soonest {
+				soonest = in[i]
+			}
+		}
+	}
+	for i, ln := range t.lanes {
+		if in[i] == 0 {
 			continue
 		}
+		cs := ln.cs
 		moved, backlog := cs.d.load()
 		if ln.movedAt.IsZero() || moved < ln.moved {
 			ln.moved, ln.movedAt = moved, now
@@ -622,7 +638,7 @@ func (t *tunnel) pick() *lane {
 			ln.moved, ln.movedAt = moved, now
 		}
 		busy := ln.rate + float64(backlog) + float64(cs.mux.NumStreams()*streamWeight)
-		if busy < least {
+		if in[i] <= soonest*3/2+laneAlike && busy < least {
 			best, least = ln, busy
 		}
 	}

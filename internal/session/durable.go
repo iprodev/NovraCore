@@ -1499,6 +1499,39 @@ func (d *durable) load() (moved, backlog uint64) {
 	return d.received + d.written, d.written - d.acked
 }
 
+// answersIn is how soon what goes on the session now is answered, as far as is known: as soon
+// as the last was that did, and later by as long as an answer is due already and nothing
+// came. 0 where nothing is known.
+func (d *durable) answersIn() time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	w, now := d.primary, time.Now()
+	if w == nil {
+		return 0
+	}
+	in := cmp.Or(w.flow.took, w.trip())
+	if s := d.quietFor(w, now); s > max(quietUsual, cmp.Or(w.flow.path, w.trip())*3/2) {
+		in += s
+	}
+	return in
+}
+
+// quietUsual is for how long nothing comes now and then on a way that carries something.
+const quietUsual = 300 * time.Millisecond
+
+// quietFor is for how long an answer is due on w, or more of what it brought, and nothing
+// came; 0 where none is. Under mu.
+func (d *durable) quietFor(w *way, now time.Time) time.Duration {
+	since := d.dueSince(w)
+	if !w.pingAt.IsZero() {
+		since = w.owedSince()
+	}
+	if since.IsZero() {
+		return 0
+	}
+	return max(now.Sub(since), 0)
+}
+
 // wayUse is how long w has carried the session, the bytes of the frames read and
 // written on it, and when something of the session's last went on it: when it was made,
 // for nothing yet.
