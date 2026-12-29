@@ -375,14 +375,14 @@ func TestANewStreamGoesWhereItIsAnsweredSooner(t *testing.T) {
 		does   func(slow *thinLine)
 	}{
 		{"one stands", false, 500 * time.Millisecond, func(l *thinLine) {
-			for range 6 {
-				time.Sleep(20 * time.Second)
+			for range 4 {
+				time.Sleep(35 * time.Second)
 				l.stand(10 * time.Second)
 			}
 		}},
 		{"one stands beside downloads", true, 3 * time.Second, func(l *thinLine) {
-			for range 6 {
-				time.Sleep(20 * time.Second)
+			for range 4 {
+				time.Sleep(35 * time.Second)
 				l.stand(10 * time.Second)
 			}
 		}},

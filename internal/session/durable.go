@@ -613,6 +613,16 @@ func (w *way) base() time.Duration {
 	return w.rtt
 }
 
+// free is how long w takes there and back with nothing waiting on it that either end put
+// there, as far as is known (flow.path); 0 before it was measured. A way that carries much
+// has about a second of it waiting all the while, and none that is idle does.
+func (w *way) free() time.Duration {
+	if p := w.flow.path; p > 0 && p < w.base() {
+		return p
+	}
+	return w.base()
+}
+
 // How long a way that was passed over must have answered again before the
 // session's bytes go back to it from one that carries them: settleFirst, and
 // twice as long for each time more in a row, to stallForgotten; answering
@@ -1696,7 +1706,7 @@ func (d *durable) best() *way {
 			if w.heard.After(b.heard) {
 				b = w
 			}
-		case w.base() > 0 && (b.base() == 0 || w.base() < b.base()):
+		case w.free() > 0 && (b.free() == 0 || w.free() < b.free()):
 			b = w
 		}
 	}
@@ -1737,7 +1747,8 @@ func (d *durable) after(w *way) (to *way) {
 // over, but never to a way over DNS. Not to one that stopped lately, until
 // it has answered for a while (settled), nor off DNS to one that stopped
 // again and again; and by how long that takes now, not how long it took
-// once; nor to one not heard of just now, which may have stopped since: it is
+// once, against what the one in use takes without what waits on it (free);
+// nor to one not heard of just now, which may have stopped since: it is
 // asked first (answersNow). Ways alike stay as they are, and so does one that is
 // made of short connections. Under mu.
 func (d *durable) reconsider(now time.Time) {
@@ -1767,7 +1778,7 @@ func (d *durable) reconsider(now time.Time) {
 	}
 	var to *way
 	for _, w := range d.ways {
-		if w == p || w.last || w.isTried(now) || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.base()) || !w.answersNow(now) {
+		if w == p || w.last || w.isTried(now) || w.stalled || w.gone || w.leaving || !w.settled() || !muchSooner(w.takes(), p.free()) || !w.answersNow(now) {
 			continue
 		}
 		if to == nil || w.takes() < to.takes() {
@@ -1776,7 +1787,7 @@ func (d *durable) reconsider(now time.Time) {
 	}
 	if to != nil {
 		d.primary = to
-		d.log.Debug("a way that answers much sooner carries the session", to.said("rtt", to.takes(), "before", p.base(), "the way before", p.name)...)
+		d.log.Debug("a way that answers much sooner carries the session", to.said("rtt", to.takes(), "before", p.free(), "the way before", p.name)...)
 	}
 }
 
