@@ -53,7 +53,16 @@ func parseKeys(server, user string) (keys, error) {
 }
 
 // offers is what a client offers its server.
-const offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early | noise.Times
+var offers = noise.Ways | noise.Leave | noise.Pad | noise.Fill | noise.FillMore | noise.Short | noise.Early | noise.Times | sealing
+
+// sealing is noise.AES on a machine whose processor does AES-GCM itself, and nothing on
+// another: what either end offers of it.
+var sealing = func() noise.Features {
+	if noise.FastAES() {
+		return noise.AES
+	}
+	return 0
+}()
 
 // secure runs the client's handshake over rw, and says what the server
 // takes of what the client offers: sessions that can move and be carried
@@ -470,8 +479,11 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 		return reason, known
 	}
 	var offer noise.Features
+	if !ServerOfBefore.Load() {
+		offer = sealing
+	}
 	if cfg.Sessions != nil {
-		offer = noise.Ways
+		offer |= noise.Ways
 		if serverLeaves {
 			offer |= noise.Leave
 		}

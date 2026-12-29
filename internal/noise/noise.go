@@ -22,6 +22,10 @@
 // said that it reads it (Early).
 //
 // Every Noise message travels with a two-byte big-endian length prefix.
+//
+// The handshake is always sealed with ChaCha20-Poly1305. What comes after it is sealed with
+// AES-256-GCM where both ends said in it that their processors do that themselves (AES), as
+// Noise has it for that cipher, with the keys that the handshake made.
 package noise
 
 import (
@@ -61,8 +65,11 @@ const (
 )
 
 // Features are what the two ends of a user's handshake agree to speak
-// beyond the session itself: flags, one bit each.
-type Features byte
+// beyond the session itself: flags, one bit each. The first eight are a byte
+// of their own in the messages; the others are in a second one, which is the
+// last of the first message, and behind the first one in the answer to it. One
+// that knows of none of them reads past it.
+type Features uint16
 
 // Features.
 const (
@@ -97,9 +104,16 @@ const (
 	Short Features = 1 << 6
 	// Early: with Short, the first message of a short connection may come with what opens
 	// what it is made in, a WebSocket's request, and with it what the connection is
-	// (see the session package). (The last of the flags there is room for.)
+	// (see the session package).
 	Early Features = 1 << 7
+	// AES: what comes after the handshake is sealed with AES-256-GCM. To be offered where
+	// the processor does that itself alone (FastAES).
+	AES Features = 1 << 8
 )
+
+// MoreSize is how long what goes with a first message behind the device's name is, if
+// anything does (Begin).
+const MoreSize = 27
 
 // Refusal is what a server answers a user it knows but does not let in, in
 // the first byte of its handshake message's payload. Admitted (0) lets the
@@ -192,10 +206,11 @@ func FormatKey(k []byte) string { return hex.EncodeToString(k) }
 type Conn struct {
 	took time.Duration // how soon the server answered the client's handshake
 	rw   io.ReadWriteCloser
-	send *noise.CipherState
-	recv *noise.CipherState
+	send *box
+	recv *box
 
 	rmu     sync.Mutex
+	in      messages
 	pending []byte // decrypted bytes not yet returned by Read
 
 	wmu sync.Mutex
@@ -206,6 +221,12 @@ type Conn struct {
 	corkN  uint64 // which cork is on: a later one outlasts an earlier one's end
 	held   []byte
 	werr   error
+}
+
+func newConn(rw io.ReadWriteCloser, send, recv *noise.CipherState, agreed Features) *Conn {
+	c := &Conn{rw: rw, send: newBox(send, agreed&AES != 0), recv: newBox(recv, agreed&AES != 0)}
+	c.in.r = rw
+	return c
 }
 
 // corkMax is the most a cork holds before it lets what it holds go.
@@ -291,7 +312,7 @@ func Client(rw io.ReadWriteCloser, serverPublic []byte) (*Conn, error) {
 	if len(payload) != 0 {
 		return nil, errors.New("noise: unexpected handshake payload")
 	}
-	return &Conn{rw: rw, send: toServer, recv: toClient}, nil
+	return newConn(rw, toServer, toClient, 0), nil
 }
 
 // ClientUser runs the initiator side of the handshake with the user's key
@@ -329,15 +350,18 @@ type Begun struct {
 	offer Features
 }
 
-// Begin begins ClientFrom's handshake. more, if given, goes with the first message, behind
-// the device's name, for the server to read (AcceptMore): sealed for it, but with nothing
-// that says that it is not one sent before.
+// Begin begins ClientFrom's handshake. more, if given, is MoreSize bytes that go with the
+// first message, behind the device's name, for the server to read (AcceptMore): sealed for
+// it, but with nothing that says that it is not one sent before.
 func Begin(serverPublic, userPrivate []byte, offer Features, device, more []byte) (*Begun, error) {
 	if device != nil && len(device) != DeviceSize || device == nil && more != nil {
 		return nil, fmt.Errorf("noise: a device is named in %d bytes", DeviceSize)
 	}
-	if 1+DeviceSize+len(more) > maxFirstPayload {
-		return nil, errors.New("noise: too much for the first message")
+	if more != nil && len(more) != MoreSize {
+		return nil, fmt.Errorf("noise: no more than %d bytes go with the first message", MoreSize)
+	}
+	if device == nil {
+		offer &= 0xff // there is no room for the others
 	}
 	if len(serverPublic) != KeySize {
 		return nil, ErrBadKey
@@ -360,6 +384,9 @@ func Begin(serverPublic, userPrivate []byte, offer Features, device, more []byte
 	var first []byte
 	if offer != 0 || device != nil {
 		first = append(append([]byte{byte(offer)}, device...), more...)
+		if offer > 0xff {
+			first = append(first, byte(offer>>8))
+		}
 	}
 	msg, _, _, err := hs.WriteMessage(nil, first)
 	if err != nil {
@@ -390,9 +417,15 @@ func (b *Begun) Finish(rw io.ReadWriteCloser, asked time.Time) (*Conn, Features,
 	}
 	var agreed Features
 	if len(payload) > 1 {
-		agreed = Features(payload[1]) & b.offer
+		agreed = Features(payload[1])
 	}
-	return &Conn{rw: rw, send: toServer, recv: toClient, took: took}, agreed, nil
+	if len(payload) > 2 {
+		agreed |= Features(payload[2]) << 8
+	}
+	agreed &= b.offer
+	c := newConn(rw, toServer, toClient, agreed)
+	c.took = took
+	return c, agreed, nil
 }
 
 // Admit decides whether a client may open a session. user is the client's
@@ -461,10 +494,19 @@ func AcceptMore(rw io.ReadWriteCloser, private []byte, admit Admit, offer Featur
 		return nil, nil, 0, nil, ErrNotHandshake
 	}
 	var device []byte
+	var offered Features
+	second := false
 	if pattern.Name == noise.HandshakeIK.Name {
 		user = hs.PeerStatic()
+		if len(first) > 0 {
+			offered = Features(first[0])
+		}
 		if len(first) >= 1+DeviceSize {
 			device, more = first[1:1+DeviceSize], first[1+DeviceSize:]
+		}
+		if n := len(more); n == 1 || n == MoreSize+1 {
+			offered |= Features(more[n-1]) << 8
+			more, second = more[:n-1], true
 		}
 	}
 	reason, known := admit(user, device)
@@ -479,8 +521,11 @@ func AcceptMore(rw io.ReadWriteCloser, private []byte, admit Admit, offer Featur
 		if len(first) > 0 {
 			// The client offered: it is told what is taken, if only
 			// that nothing is.
-			agreed = Features(first[0]) & offer
+			agreed = offered & offer
 			payload = append(payload, byte(agreed))
+			if second {
+				payload = append(payload, byte(agreed>>8))
+			}
 		}
 	}
 	msg, toServer, toClient, err := hs.WriteMessage(nil, payload)
@@ -493,7 +538,7 @@ func AcceptMore(rw io.ReadWriteCloser, private []byte, admit Admit, offer Featur
 	if reason != Admitted {
 		return nil, user, 0, nil, &RefusedError{Reason: reason}
 	}
-	return &Conn{rw: rw, send: toClient, recv: toServer}, user, agreed, more, nil
+	return newConn(rw, toClient, toServer, agreed), user, agreed, more, nil
 }
 
 // Read returns decrypted bytes.
@@ -501,11 +546,14 @@ func (c *Conn) Read(p []byte) (int, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	for len(c.pending) == 0 {
-		msg, err := readFrame(c.rw)
+		msg, err := c.in.next()
 		if err != nil {
 			return 0, err
 		}
-		c.pending, err = c.recv.Decrypt(msg[:0], nil, msg)
+		nonce, err := c.recv.next()
+		if err == nil {
+			c.pending, err = c.recv.Open(msg[:0], nonce, msg, nil)
+		}
 		if err != nil {
 			return 0, fmt.Errorf("noise: %w", err)
 		}
@@ -542,6 +590,10 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// owner is a stream that may be given what it is to write for its own, to be changed on its
+// way: it copies nothing then.
+type owner interface{ WriteOwn(p []byte) (int, error) }
+
 // sealLocked encrypts each of parts by itself, and writes them in one piece: the first can
 // be read before all of the next is there, which a network may stop on its way. Under c.wmu.
 func (c *Conn) sealLocked(parts ...[]byte) error {
@@ -549,26 +601,31 @@ func (c *Conn) sealLocked(parts ...[]byte) error {
 	for _, p := range parts {
 		size += len(p) + (len(p)/maxPlaintext+1)*(2+16)
 	}
-	out := make([]byte, 0, size)
+	pool := &largeWrites
+	if size <= smallWrite {
+		pool = &smallWrites
+	}
+	b := pool.Get().(*[]byte)
+	defer pool.Put(b)
+	out := (*b)[:0]
 	for _, rest := range parts {
 		for len(rest) > 0 {
 			n := min(len(rest), maxPlaintext)
-			at := len(out)
-			out = append(out, 0, 0)
-			var err error
-			out, err = c.send.Encrypt(out, nil, rest[:n])
+			nonce, err := c.send.next()
 			if err != nil {
 				return err
 			}
-			size := len(out) - at - 2
-			if size > 0xffff {
-				return errors.New("noise: message too long")
-			}
-			binary.BigEndian.PutUint16(out[at:], uint16(size))
+			out = binary.BigEndian.AppendUint16(out, uint16(n+c.send.Overhead()))
+			out = c.send.Seal(out, nonce, rest[:n], nil)
 			rest = rest[n:]
 		}
 	}
-	_, err := c.rw.Write(out)
+	var err error
+	if o, ok := c.rw.(owner); ok {
+		_, err = o.WriteOwn(out)
+	} else {
+		_, err = c.rw.Write(out)
+	}
 	return err
 }
 

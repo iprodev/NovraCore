@@ -453,7 +453,7 @@ func TestTheFirstOfAPieceIsReadByItself(t *testing.T) {
 func TestTheFirstMessageTakesMoreAlong(t *testing.T) {
 	serverPriv, serverPub, _ := GenerateKey()
 	userPriv, userPub, _ := GenerateKey()
-	device, more := bytes.Repeat([]byte{7}, DeviceSize), []byte("what the connection is")
+	device, more := bytes.Repeat([]byte{7}, DeviceSize), []byte("this is what it all is for.")
 	b, err := Begin(serverPub, userPriv, Ways|Early, device, more)
 	if err != nil {
 		t.Fatal(err)
@@ -499,8 +499,8 @@ func TestTheFirstMessageTakesMoreAlong(t *testing.T) {
 		}
 		traffic(t, conn, a.conn)
 	}
-	if _, err := Begin(serverPub, userPriv, 0, device, make([]byte, maxFirstPayload-DeviceSize)); err == nil {
-		t.Error("more than there is room for goes along")
+	if _, err := Begin(serverPub, userPriv, 0, device, make([]byte, MoreSize+1)); err == nil {
+		t.Error("what goes along may be of another size")
 	}
 	if _, err := Begin(serverPub, userPriv, 0, nil, more); err == nil {
 		t.Error("it goes along where no device is named")
