@@ -422,6 +422,8 @@ type durable struct {
 	epoch, cameAt time.Time
 	far           int64
 	lag           time.Duration
+	// tally is what the log is told of what the session carries (minute.go).
+	tally tally
 }
 
 // tick is what a time is said in (frameAck).
@@ -938,6 +940,9 @@ func (d *durable) closeWith(err error, bye bool) {
 		d.lost.Stop()
 		d.lost = nil
 	}
+	if d.tally.timer != nil {
+		d.tally.timer.Stop()
+	}
 	bye = bye && !d.peerEnd
 	onClosed := d.onClosed
 	d.cond.Broadcast()
@@ -1115,7 +1120,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		// works, unless it is being tried yet (proving). Should it stall, they go
 		// back. So does a newer way over DNS from the one before.
 		if d.primary != nil && !last {
-			d.log.Debug("a way not over DNS carries the session")
+			d.log.Debug("a way not over DNS carries the session", w.said()...)
 		}
 		d.primary = w
 	}
@@ -1194,7 +1199,7 @@ func (d *durable) retire(w *way) {
 		late = !w.gone
 		d.mu.Unlock()
 		if late {
-			d.log.Debug("the far end did not answer in time; the way is let go all the same")
+			d.log.Debug("the far end did not answer in time; the way is let go all the same", w.said()...)
 			d.leave(w)
 		}
 	})
@@ -1750,7 +1755,7 @@ func (d *durable) reconsider(now time.Time) {
 		if to != nil {
 			d.primary = to
 			d.letOn()
-			d.log.Debug("a way not over DNS answers again and carries the session", "rtt", to.base())
+			d.log.Debug("a way not over DNS answers again and carries the session", to.said("rtt", to.base())...)
 		}
 		return
 	}
@@ -2047,6 +2052,7 @@ func (d *durable) readLoop(w *way) {
 		ok := true
 		switch typ {
 		case frameData:
+			d.tallies(now)
 			d.brought(w, now)
 			d.follow(w, now)
 			ok = len(p) > 8 && d.take(binary.BigEndian.Uint64(p), p[8:])
@@ -2201,7 +2207,7 @@ func (d *durable) proved(w *way) {
 	if p := d.primary; p == nil || !p.last || w.last || w.gone || w.leaving || w.stalled {
 		return
 	}
-	d.log.Debug("a way not over DNS carries the session")
+	d.log.Debug("a way not over DNS carries the session", w.said()...)
 	d.primary = w
 	d.kickCarriers()
 }
@@ -2652,6 +2658,7 @@ func (d *durable) writeLoop(w *way) {
 					frame = binary.BigEndian.AppendUint64(frame, s.from)
 					frame = append(frame, d.out[s.from-d.acked:s.to-d.acked]...)
 					w.goes(s, again, d.next < d.written || len(d.resend) > 0 || len(d.queue) > 0, now)
+					d.tallies(now)
 					sent = n
 					d.letOn()
 				}

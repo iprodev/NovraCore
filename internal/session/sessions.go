@@ -239,6 +239,7 @@ func (ss *Sessions) run(ctx context.Context, sec *Secured, cfg ServerConfig, han
 		detach()
 		return
 	}
+	s.d.counts(mux.NumStreams)
 	go func() {
 		serve(ctx, mux, rw, pass, log, s.d.watch, cfg.mostStreams(), handle)
 		s.d.Close()

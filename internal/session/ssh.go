@@ -142,7 +142,7 @@ func newSSH(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s.logger = logger.With("component", SSHName)
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(SSHName, s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

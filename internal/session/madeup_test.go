@@ -5,6 +5,7 @@ package session
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -106,7 +107,7 @@ func fairLine(rate float64, trip time.Duration) *thinLine {
 // way in by its kind and port.
 func (m *madeUp) over(l *thinLine, kind string, port int, from string, made *atomic.Int32) func(ctx context.Context) (*leg, error) {
 	cfg := m.cfg
-	cfg.Way, cfg.Port = kind, port
+	cfg.Way, cfg.Port, cfg.Name = kind, port, fmt.Sprintf("%s:%d", kind, port)
 	client, server := net.TCPAddrFromAddrPort(netip.MustParseAddrPort(from)), &net.TCPAddr{IP: net.IPv4(203, 0, 113, 1), Port: port}
 	return func(ctx context.Context) (*leg, error) {
 		select {
@@ -136,10 +137,11 @@ func (m *madeUp) over(l *thinLine, kind string, port int, from string, made *ato
 	}
 }
 
-// tunnel is a client stage's to the server, whose connections dial makes.
-func (m *madeUp) tunnel(dial func(ctx context.Context) (*leg, error), env transport.Env) *tunnel {
+// tunnel is a client stage's of a kind to the server, whose connections dial makes.
+func (m *madeUp) tunnel(kind string, dial func(ctx context.Context) (*leg, error), env transport.Env) *tunnel {
 	tn := &tunnel{}
-	tn.setup(dial, env, m.ks, m.logger("client"))
+	env.Logger = m.logger("client")
+	tn.setup(kind, dial, env, m.ks, env.Logger.With("component", kind))
 	return tn
 }
 
@@ -167,7 +169,7 @@ func TestAFarWayIsNotTakenForStopped(t *testing.T) {
 		var made atomic.Int32
 		env := transport.Env{Trial: transport.NewGate(), Keep: transport.NewKeeper()}
 		far := m.over(fairLine(1e6, 3200*time.Millisecond), "scrambled", 9443, "192.0.2.1:40000", &made)
-		first, second := m.tunnel(far, env), m.tunnel(far, env)
+		first, second := m.tunnel("scrambled", far, env), m.tunnel("scrambled", far, env)
 		defer env.Keep.Close()
 		defer first.Close()
 		defer second.Close()
@@ -223,9 +225,9 @@ func TestARenewedWayKeepsTheSession(t *testing.T) {
 		var made, madeFar atomic.Int32
 		env := transport.Env{Trial: transport.NewGate(), Keep: transport.NewKeeper()}
 		defer env.Keep.Close()
-		far := m.tunnel(m.over(fairLine(1e6, 1200*time.Millisecond), "cdn", 443, "192.0.2.2:40000", &madeFar), env)
+		far := m.tunnel("cdn", m.over(fairLine(1e6, 1200*time.Millisecond), "cdn", 443, "192.0.2.2:40000", &madeFar), env)
 		env.Renew = transport.Renewal{After: [2]time.Duration{28 * time.Second, 28 * time.Second}}
-		near := m.tunnel(m.over(fairLine(1e6, 230*time.Millisecond), "scrambled", 9443, "192.0.2.1:40000", &made), env)
+		near := m.tunnel("scrambled", m.over(fairLine(1e6, 230*time.Millisecond), "scrambled", 9443, "192.0.2.1:40000", &made), env)
 		defer far.Close()
 		defer near.Close()
 		s, err := near.OpenStream(m.ctx)
@@ -408,7 +410,7 @@ func TestANewStreamGoesWhereItIsAnsweredSooner(t *testing.T) {
 				lines := [2]*thinLine{fairLine(250e3, 230*time.Millisecond), fairLine(250e3, 230*time.Millisecond)}
 				var made [2]atomic.Int32
 				var begun atomic.Int32
-				tn := m.tunnel(func(ctx context.Context) (*leg, error) {
+				tn := m.tunnel("scrambled", func(ctx context.Context) (*leg, error) {
 					on := 0
 					if begun.Add(1) == 2 {
 						on = 1 // the second lane's; what is made anew is the first's
@@ -473,4 +475,66 @@ func TestANewStreamGoesWhereItIsAnsweredSooner(t *testing.T) {
 			})
 		})
 	}
+}
+
+// What the application logs of the ways of a session says which way each is of, as the
+// server's log does, whichever stage began the session; and which lane. And each minute in
+// which a session carries something either end says over which way, how much, how many
+// streams are open and how much waits.
+func TestTheLogSaysWhichWayAndLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMadeUp(t)
+		var made, madeFar atomic.Int32
+		env := transport.Env{Trial: transport.NewGate(), Keep: transport.NewKeeper()}
+		defer env.Keep.Close()
+		line := fairLine(1e6, 1200*time.Millisecond)
+		far := m.tunnel("cdn", m.over(line, "cdn", 443, "192.0.2.2:40000", &madeFar), env)
+		near := m.tunnel("scrambled", m.over(fairLine(1e6, 200*time.Millisecond), "scrambled", 9443, "192.0.2.1:40000", &made), env)
+		defer far.Close()
+		defer near.Close()
+		// It begins on the slow way, and goes on over the other.
+		s, err := far.OpenStream(m.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		asks(s, 100) // the server knows of the session then
+		if err := near.Warm(m.ctx); err != nil {
+			t.Fatal(err)
+		}
+		idle, err := far.OpenStream(m.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idle.Close()
+		for range 200 {
+			if took := asks(s, 10<<10); took > 2*time.Second {
+				t.Fatalf("an answer took %v", took)
+			}
+			time.Sleep(time.Second)
+		}
+		moved := []string{"a way that answers much sooner carries the session", "way=scrambled:9443", `"the way before"=cdn:443`}
+		if l := m.said.with(append(moved, "who=client", "lane=0", "component=session")...); len(l) != 1 {
+			t.Errorf("the client says %d times that it goes on over the other way", len(l))
+		}
+		for _, who := range []string{"who=client", "who=server"} {
+			lines := m.said.with(who, "what the session carried", "way=scrambled:9443", "streams=2", `"KB waiting"=0`)
+			if len(lines) < 2 || len(lines) > 4 {
+				t.Errorf("%s: %d lines in some three minutes and a half", who, len(lines))
+				continue
+			}
+			var up, down int
+			last := lines[len(lines)-1]
+			if _, err := fmt.Sscanf(last[strings.Index(last, `"KB up"`):], `"KB up"=%d "KB down"=%d`, &up, &down); err != nil || up < 400 || up > 620 || down < 400 || down > 620 {
+				t.Errorf("%s: %d KB up and %d KB down in a minute: %s", who, up, down, last)
+			}
+		}
+		// One that carries nothing says nothing.
+		time.Sleep(2 * time.Minute)
+		before := len(m.said.with("what the session carried"))
+		time.Sleep(10 * time.Minute)
+		if n := len(m.said.with("what the session carried")); n != before {
+			t.Errorf("%d lines of a session that carried nothing", n-before)
+		}
+	})
 }

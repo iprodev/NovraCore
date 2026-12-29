@@ -132,7 +132,7 @@ func newTLS(ctx context.Context, env transport.Env, below transport.Stage, raw j
 		keys:   ks,
 	}
 	s.resumes(s.tls, nil)
-	s.tunnel.setup(s.dial, env, s.keys, s.logger)
+	s.tunnel.setup(TLSName, s.dial, env, s.keys, s.logger)
 	return s, nil
 }
 

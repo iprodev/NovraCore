@@ -203,7 +203,7 @@ func testLogger(who string) *slog.Logger {
 func newTestTunnel(t *testing.T, way string, ks keys, env transport.Env) *tunnel {
 	t.Helper()
 	tn := &tunnel{}
-	tn.setup(func(ctx context.Context) (*leg, error) {
+	tn.setup("test", func(ctx context.Context) (*leg, error) {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "tcp", way)
 		if err != nil {
