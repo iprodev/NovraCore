@@ -2354,6 +2354,9 @@ Noise channel:
     ends, and as much memory. Packets leave together, a millisecond apart, whatever
     is acknowledged meanwhile: each time costs more than the packets do, and
     without that an upload took a tenth more of a phone's processor.
+    Up to 64 may leave together (core v0.104.1). Until then it was 8, as many as
+    wait in quic-go for the system to take them, and one phone got no more than
+    some 57 Mbit/s over a line of a gigabit 20 ms away; now 280, as by NewReno.
 - **HTTP/3 sends so too** (XHTTP over HTTP/3, core v0.102.0), at both ends: straight
   to a server what is downloaded and what is uploaded; through a CDN what is
   uploaded, up to the CDN, which sends what comes down by a control of its own.

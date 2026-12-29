@@ -32,7 +32,10 @@ type sendQueue struct {
 
 var _ sender = &sendQueue{}
 
-const sendQueueCapacity = 8
+// A congestion control from outside may let many packets leave at once and none for a
+// moment after (Novra's: every millisecond). With 8 here, as quic-go has it, 8 left in a
+// millisecond, whatever the line carries.
+const sendQueueCapacity = 64
 
 func newSendQueue(conn sendConn) sender {
 	return &sendQueue{
