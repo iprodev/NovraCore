@@ -28,6 +28,8 @@ N={
  'c120d':(f'{line} {whole} {c}111-171 -download 60',60),
  'shut': (f'{line} {whole} {c}35-51 -cdns 3 -dark-at 203.0.113.3@30s',60),
 }
+thin='-rtt 230ms -loss 2 -down 0.32 -up 0.32'; m1='-rtt 230ms -loss 2 -down 1 -up 1'  # 40 KB a second, and a megabit
+N.update({'th35':(f'{thin} {whole} {c}35-51',80),'th35d':(f'{thin} {whole} {c}35-51 -download 80',80),'m35':(f'{m1} {whole} {c}35-51',80),'m35d':(f'{m1} {whole} {c}35-51 -download 80',80),'th35l':(f'{thin} {whole} {c}35-51 -cdns 33',80),'st35l':(f'{line} {whole} {c}35-51 -stands 20s/4s -cdns 33',110),'st35k':(f'{line} {whole} {c}35-51 -stands 20s/4s -cdn-list 33',110),'d26':(f'{line} {whole} {c}35-51 -cdns 33 -dark-at 203.0.113.3@30s,203.0.113.4@30s,203.0.113.5@30s,203.0.113.6@30s,203.0.113.7@30s,203.0.113.8@30s,203.0.113.9@30s,203.0.113.10@30s,203.0.113.11@30s,203.0.113.12@30s,203.0.113.13@30s,203.0.113.14@30s,203.0.113.15@30s,203.0.113.16@30s,203.0.113.17@30s,203.0.113.18@30s,203.0.113.19@30s,203.0.113.20@30s,203.0.113.21@30s,203.0.113.22@30s,203.0.113.23@30s,203.0.113.24@30s,203.0.113.25@30s,203.0.113.26@30s,203.0.113.27@30s,203.0.113.28@30s',80),'tha':(f'{thin} -way real-true-dns {c}35-51',80)})
 for f in ('split','records','disorder','oob','decoy'): N['f-'+f]=(f'{line} -kinds cdn -forms {f} -dark server,cdn-udp {c}35-51',60)
 direct='-kinds tls -forms whole'  # the way over TLS straight to the server
 for k,v in {'t35':'35-51','t24':'24-30','t27':'27-68','t120':'111-171'}.items(): N[k]=(f'{line} {direct} {c}{v}',60)
@@ -61,9 +63,15 @@ def one(n,i):
     else: j['said']=s[-500:]
     m=re.search(r'(\d+) KB/s',s[s.find('download'):]) if 'download' in s else None
     j['events']=s
+    try:
+        log=(D/f'logs/{tag}.log').read_text(errors='replace'); so=[l for l in log.split('\n') if 'short connections so far' in l]
+        tried=log.count('msg="an address of the CDN was tried"'); made=len(re.findall(r'an address of the CDN was tried.*? far="it answered"',log))
+        j['tried']=tried; j['made']=made
+        if so: z=re.search(r'"short connections"=(\d+).*"TCP begun"=(\d+)',so[-1]); j['begun']=round(int(z[2])/int(z[1]),2)
+    except Exception as e: j['begunerr']=str(e)
     with lock:
         with OUT.open('a') as f: f.write(json.dumps(j)+'\n')
-        print(f"{time.time()-t0:6.0f} {tag:16} {j.get('share',-1):5.1f} % gap {j.get('gap','-')} at {j.get('gap_at','-')} connected {j.get('connected',-1):.1f} page {j.get('page') or -1:.2f} x{j.get('pages','-')} KB {j.get('kb',-1):.0f} packets {j.get('packets','-')} stopped {j.get('stopped','-')}/{j.get('conns','-')}",flush=True)
+        print(f"{time.time()-t0:6.0f} {tag:16} {j.get('share',-1):5.1f} % gap {j.get('gap','-')} at {j.get('gap_at','-')} connected {j.get('connected',-1):.1f} page {j.get('page') or -1:.2f} x{j.get('pages','-')} KB {j.get('kb',-1):.0f} packets {j.get('packets','-')} stopped {j.get('stopped','-')}/{j.get('conns','-')} begun for each {j.get('begun','-')}, tried {j.get('tried','-')} made {j.get('made','-')}",flush=True)
     shutil.rmtree(w,ignore_errors=True)
 def work():
     while True:
