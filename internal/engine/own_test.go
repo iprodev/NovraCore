@@ -161,7 +161,7 @@ func TestWaysOfItsOwnWaitForWhatIsWritten(t *testing.T) {
 
 // Of what is written for a network, that behind which a connection was made goes first the
 // next time, also once the application was started again, for ways that go the same road;
-// and that which was answered with none made goes last.
+// and that which was answered with none made goes after it, before what was not tried.
 func TestWhatGotThroughGoesFirst(t *testing.T) {
 	chains := ownChains(t)
 	peer := chains[0].Peer()
@@ -186,7 +186,7 @@ func TestWhatGotThroughGoesFirst(t *testing.T) {
 	f.Tell("c", transport.FirstMade)
 	f.Tell("nobody", transport.FirstMade)
 	for range 2 { // and by an engine that was started anew
-		if _, names := begin(e, chains[2]); !slices.Equal(names, []string{"c", "a", "d", "b"}) {
+		if _, names := begin(e, chains[2]); !slices.Equal(names, []string{"c", "b", "a", "d"}) {
 			t.Errorf("the next time: %q", names)
 		}
 		for _, other := range chains[3:5] {
@@ -205,7 +205,7 @@ func TestWhatGotThroughGoesFirst(t *testing.T) {
 	list := written("a", "b", "c", "d")
 	list[2].Packets = []string{"<b 00>"}
 	m.hints[peer] = relay.Hints{Firsts: &firsts.Given{All: list}}
-	if _, names := begin(e, chains[2]); !slices.Equal(names, []string{"a", "c", "d", "b"}) {
+	if _, names := begin(e, chains[2]); !slices.Equal(names, []string{"b", "a", "c", "d"}) {
 		t.Errorf("with other packets: %q", names)
 	}
 
@@ -235,6 +235,67 @@ func TestWhatGotThroughGoesFirst(t *testing.T) {
 			t.Errorf("told %+v, want %+v", u.Try, want[i])
 		}
 	}
+}
+
+// What was answered goes before what was not tried, though no connection was made behind it,
+// and what was left unanswered again and again goes last; that behind which one was made last
+// goes first whatever came after. Several addresses tried at once are one try, and it was
+// answered where one of them was.
+func TestTheOrderOfWhatWasWritten(t *testing.T) {
+	was := ownRound
+	t.Cleanup(func() { setKnobs(func() { ownRound = was }) })
+	round := func(d time.Duration) { setKnobs(func() { ownRound = d }) }
+	chains := ownChains(t)
+	m := newOwnMemory()
+	m.hints[chains[0].Peer()] = relay.Hints{Firsts: &firsts.Given{All: written("a", "b", "c", "turn", "new")}}
+	var e *Engine
+	begin := func() transport.Firsts { return e.learns(transport.Env{}, chains[2]).Firsts() }
+	start := func() {
+		e = m.engine()
+		e.cfg.Network = func() string { return "mobile 432-11" }
+	}
+	in := func(when string, want ...string) {
+		t.Helper()
+		var names []string
+		for _, r := range begin().List {
+			names = append(names, r.Name)
+		}
+		if !slices.Equal(names, want) {
+			t.Errorf("%s: %q, want %q", when, names, want)
+		}
+	}
+	start()
+	for n := range ownOften + 1 {
+		f := begin()
+		round(0) // each is another try than the one before
+		for _, name := range []string{"a", "b", "c", "turn"} {
+			f.Tell(name, transport.FirstSilent)
+		}
+		round(time.Hour) // the same one, to other addresses
+		for _, name := range []string{"a", "b", "c", "a", "b", "c"} {
+			f.Tell(name, transport.FirstSilent)
+		}
+		f.Tell("turn", transport.FirstAnswered)
+		if n+1 < ownOften {
+			in("tried a few times", "turn", "a", "b", "c", "new")
+		} else {
+			in("tried often", "turn", "new", "a", "b", "c")
+		}
+	}
+	round(0)
+	begin().Tell("b", transport.FirstMade)
+	for range 10 {
+		begin().Tell("b", transport.FirstSilent)
+	}
+	in("after a connection was made behind one", "b", "turn", "new", "a", "c")
+	start()
+	in("the application started anew", "b", "turn", "new", "a", "c")
+	// Answered once, and not for long: that is not one that is answered.
+	for range 100 {
+		begin().Tell("turn", transport.FirstSilent)
+	}
+	start()
+	in("after a hundred with no answer", "b", "new", "a", "c", "turn")
 }
 
 // What a way did with other packets does not hold it back once the owner wrote new ones:
