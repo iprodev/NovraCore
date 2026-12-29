@@ -43,8 +43,14 @@ const (
 	// though nothing comes in that any more, but for leastNear: the path may have
 	// got longer. Then less is under way for a moment (flow.low), lowPart of what
 	// the path holds, so that nothing waits, and it is found anew.
+	// But no longer than the least that anything took in the last longSpan and the one
+	// before. A connection made while another of its way in goes on, or did knownFor ago, begins
+	// with what is known of that, and it is looked at leastSoon after.
 	leastFor  = time.Minute
 	leastNear = 50 * time.Millisecond
+	leastSoon = 5 * time.Second
+	knownFor  = 2 * time.Second
+	longSpan  = 5 * time.Second
 	lowPart   = 0.75
 	// pathPart is how long what goes in is to wait for what went before it at
 	// least, of what the path takes: where that is long, so is the time until
@@ -96,6 +102,9 @@ type flow struct {
 	// round trip or two, and in those before.
 	lately   [2]time.Duration
 	latelyAt time.Time
+	// long is the same over the last longSpan, since longAt, and the one before.
+	long   [2]time.Duration
+	longAt time.Time
 	// path is what the way there and back takes with nothing waiting at either
 	// end: what the first of it took, and by how much least changed since.
 	path time.Duration
@@ -120,6 +129,8 @@ type stood struct {
 type known struct {
 	least, path time.Duration
 	at          time.Time
+	// heard is when something last came on a connection of it.
+	heard time.Time
 }
 
 // given says how a flow stood when something went into it.
@@ -202,16 +213,19 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	if f.leastAt.IsZero() {
 		f.path, least = f.took, there
 	}
+	if f.longAt.IsZero() {
+		f.long[1] = there
+	}
+	if now.Sub(f.longAt) >= longSpan {
+		f.long, f.longAt = [2]time.Duration{f.long[1], there}, now
+	}
+	f.long[1] = min(f.long[1], there)
 	switch {
 	case f.leastAt.IsZero(), f.low && g.low:
-		if !f.leastAt.IsZero() {
-			// What was lost, and lost again, holds up all that went after it for some seconds:
-			// that is no longer path. So it is taken for twice as long as it was at the most, and
-			// where that is not enough, for twice that before long.
-			there = min(there, f.least+max(f.path, leastNear))
-		}
-		f.least, f.leastAt, f.low = there, now, false
-		f.lately, f.latelyAt = [2]time.Duration{there, there}, now
+		// What is lost, and lost again as it goes again, holds up all that went after it for some
+		// seconds: that is no longer path. So nothing came sooner for a while either.
+		f.least, f.leastAt, f.low = min(there, f.long[0], f.long[1]), now, false
+		f.lately, f.latelyAt = [2]time.Duration{f.least, f.least}, now
 	case there < f.least+leastNear:
 		f.least, f.leastAt, f.low = min(f.least, there), now, false
 	}
@@ -232,7 +246,7 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 // first may be what waits there of the connection before it, which goes on for a while. It is
 // looked at again before long, for the path may be another by now.
 func (f *flow) is(k known, now time.Time) {
-	f.least, f.leastAt, f.path = k.least, later(k.at, now.Add(-leastFor/2)), k.path
+	f.least, f.leastAt, f.path = k.least, now.Add(leastSoon-leastFor), k.path
 	f.lately, f.latelyAt = [2]time.Duration{k.least, k.least}, now
 }
 
@@ -317,23 +331,28 @@ func (d *durable) notes(w *way) {
 	if w.name == "" || w.short || w.last || f.leastAt.IsZero() {
 		return
 	}
-	if k, ok := d.known[w.name]; ok && k.path < f.path && k.at.After(f.leastAt.Add(-leastFor)) {
-		return
+	k, ok := d.known[w.name]
+	if ok && k.path < f.path && k.at.After(f.leastAt.Add(-leastFor)) {
+		k.heard = later(k.heard, w.heard)
+	} else {
+		k = known{f.least, f.path, f.leastAt, later(k.heard, w.heard)}
 	}
 	if d.known == nil {
 		d.known = map[string]known{}
 	}
-	d.known[w.name] = known{f.least, f.path, f.leastAt}
+	d.known[w.name] = k
 }
 
-// asBefore has w, which was made now, begin with what is known of its way in. Under mu.
+// asBefore has w, which was made now, begin with what is known of its way in where a
+// connection of that came on until now. What is known of one that is silent may be another
+// network's, and nothing of that one waits on the line. Under mu.
 func (d *durable) asBefore(w *way, now time.Time) {
 	for _, o := range d.ways {
 		if o.name == w.name {
 			d.notes(o)
 		}
 	}
-	if k, ok := d.known[w.name]; ok && !w.short && !w.last {
+	if k, ok := d.known[w.name]; ok && now.Sub(k.heard) < knownFor && !w.short && !w.last {
 		w.flow.is(k, now)
 	}
 }
