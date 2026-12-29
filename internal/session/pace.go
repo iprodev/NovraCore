@@ -36,8 +36,8 @@ const (
 	// it is a while until any of it is heard of.
 	roomFirst = 16 << 10
 	roomLeast = 8 << 10
-	// paceSpan is over how long it is found how quick a way is, at the most: over
-	// a round trip where that is less.
+	// paceSpan is over how long it is found how quick a way is, beside over the last round
+	// trip, where that takes longer: a way that got slower is known by it sooner.
 	paceSpan = 1500 * time.Millisecond
 	// leastFor is for how long the least time anything took to come there stands
 	// though nothing comes in that any more, but for leastNear: the path may have
@@ -73,8 +73,9 @@ type flow struct {
 	// was is how it stood half a paceSpan to a whole one ago, and since then.
 	was [2]stood
 	// quick is how quick it is, in bytes a second, over about the last round
-	// trip, or paceSpan. full: it was found so while there was more to go in than
-	// went; what was found before says only how quick the flow is at the least.
+	// trip, or paceSpan where that says less. full: it was found so while there was
+	// more to go in than went; what was found before says only how quick the flow is
+	// at the least.
 	quick float64
 	full  bool
 	// grew is how quick it was found, at grewAt, when that last was a quarter more than
@@ -87,8 +88,8 @@ type flow struct {
 	// that, queued is what it waited for this flow's own, as far as is known: what
 	// it took to come there less the least anything did, last at leastAt.
 	took, queued, least time.Duration
-	// rest is the rest of took, over about the last round trip: what it takes there and back
-	// beside this flow's own.
+	// rest is what is left of took, over the last few acks: what it takes there and back
+	// besides waiting for this flow's own.
 	rest             time.Duration
 	knownAt, leastAt time.Time
 	// lately is the least that anything took to come there since latelyAt, in this
@@ -150,7 +151,8 @@ func (f *flow) comes(n int, g given, at, now time.Time) {
 	f.came += uint64(n)
 	// What came since it went in, in the time that took, or that it took to go in where that
 	// is longer: much of it may have come before, unknown, behind something that was lost. Or
-	// what came in the last paceSpan, where that is less.
+	// what came in the last paceSpan, but only where that is less: what was held up comes all
+	// at once in the end.
 	came, r := f.since(g.stood, g, at)
 	if w := f.was[0]; !w.cameAt.IsZero() && w.came > g.came {
 		if c, l := f.since(w, g, at); l < r {
@@ -217,7 +219,7 @@ func (f *flow) nears(there time.Duration, g given, now time.Time) {
 	if rest := f.took - f.queued; f.rest == 0 || rest < f.rest {
 		f.rest = rest
 	} else {
-		f.rest += (rest - f.rest) / 4
+		f.rest += (rest - f.rest) / 4 // one ack that was held up says little
 	}
 	f.path = min(max(f.path+f.least-least, 0), f.took)
 	if now.Sub(f.latelyAt) >= max(2*min(f.took, paceSpan), time.Second) {

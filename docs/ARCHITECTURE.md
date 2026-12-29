@@ -3924,16 +3924,22 @@ began, and the app changed ways again and again, none of them better.
   line, and every answer, name and ping waited behind it. Both ends now have as much under way as
   comes through in about a second (`queued`: 1 s at the server, 0.9 s at the client), counted by
   the session's own acks and not by what the sockets say, for behind a CDN most of it waits in the
-  CDN. How quick a way is, is what came over the last round trip, or 1.5 s, one such after the
-  other telling a part of it; but as it begins, and while it is found quicker by a quarter from one
+  CDN. How quick a way is, is what came over the last round trip, or over the last 1.5 s where that
+  says less, one such after the other telling a part of it; but as it begins, and while it is found quicker by a quarter from one
   round trip to the next, what says so is believed at once, or a way beside another program's
   download would long not get its share. How long something
   waited is by how much longer it took to come *there* than the least that anything did, which an
   ack that says when it came tells (`noise.Times`) though the two clocks have nothing in common:
   how long the ack took back says how much the *other* end has under way, and with a download and
   an upload at once neither could tell its own from the other's. Once a minute, or where nothing
-  came as soon any more for two round trips, less is under way for one, so that the path shows. A
-  way begins with 16 KiB, or as much for each second that making it took, to 48; has as much more
+  came as soon any more for two round trips, less is under way for one, so that the path shows. What
+  TCP loses, and loses again as it goes again, holds up all that went after it for two seconds and
+  more: that is no longer path, nor is what comes all at once in the end quickly carried. So a path
+  is taken for twice as long as before at the most, how quick a way is by the whole of the time that
+  what came was under way for, and how late the acks come by a part of each. (Taken for a path of 1.5 s
+  in place of a quarter of one, such a stop had the server put several times as much ahead of all that was
+  said, and move the session to its other connection, which seemed much quicker, and back, each time
+  sending all again.) A way begins with 16 KiB, or as much for each second that making it took, to 48; has as much more
   as its path is long (three quarters of that); and at the server, where it carries over 400 KB a
   second, up to twice as much, for more is held up there behind what was lost: over 100 for one over
   QUIC, whose packets go out in bursts where a network stops its ports. What goes
@@ -3943,8 +3949,10 @@ began, and the app changed ways again and again, none of them better.
   turn: ahead of the way there is a sixteenth of what may be under way (2 to 256 KiB), a turn being
   as much and no more than 32 KiB, and the next is the one that was
   let write least: a stream that is new, or says little, goes before those that write on and on, by
-  up to 16 KiB. A client that has a download gives way to it: its upload waits less by as long as its
-  acks come late.
+  up to 16 KiB. One that had nothing to write for a tenth of a second counts as new again: else a
+  chat, the only one to write for a while, waited behind the first 16 KiB of each stream that a page,
+  or eight downloads at once, begin with. A client that has a download gives way to it: its upload
+  waits less by as long as its acks come late.
 - *What waits is kept in blocks* (`internal/session/held.go`), of 16 KiB. What an end wrote and the
   other has not read was one piece of memory, all of which was copied into a larger one again and
   again as more came: a twelfth of the processor's time of a server that many download from.
@@ -3986,8 +3994,8 @@ downloads going on:
 | the downloads, KB/s (v0.103.0) | | 31 (30) | 31 (31) | 32 (35) | 29 (26) |
 
 What they lose over QUIC is what the rest has now, which had nothing before: with messages alone
-beside them they carry 34.7 KB a second (35.7). Over two lanes 98.4 % of the messages were in time,
-in 84 runs; in one it was 58 %, where one lane, the chat on it, had a fifth of the line. With an upload
+beside them they carry 34.7 KB a second (35.7). Over two lanes, 64 runs of five minutes, 99.5 % of the
+messages were in time, and in none fewer than 97.8 %. With an upload
 beside the download, that has 14 to 20 KB a second (5 to 15), and the download 25 to 29 (20 to 34): over
 QUIC some 8 % less than before, for the upload does not wait behind it any more.
 
