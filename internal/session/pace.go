@@ -50,6 +50,12 @@ const (
 	// least, of what the path takes: where that is long, so is the time until
 	// what was lost comes again, and what came meanwhile is not known of before.
 	pathPart = 0.75
+	// burstsFrom: a way over QUIC (flow.bursts) that carries more than this a second may
+	// have more under way, to twice as much at twice this. It holds back by itself what the
+	// path has no room for, so that little of it waits there; and where the network stops
+	// one of its ports after the other, all that comes in a second does in some moments of
+	// it, for each of which there is to be enough.
+	burstsFrom = 100 << 10
 )
 
 // flow is what is under way somewhere, and how quickly it comes through. It is
@@ -81,6 +87,8 @@ type flow struct {
 	low bool
 	// first is what may be under way before it is known how quick it is; 0, roomFirst.
 	first int
+	// bursts: it is over QUIC, at the server's end (burstsFrom).
+	bursts bool
 }
 
 // stood is how much of a flow had come at a time, by the far end's clock, and when
@@ -186,8 +194,11 @@ func (f *flow) takes(now time.Time) time.Duration {
 // c.queued beside what it takes else until it is known to have come; where c.yields, less by
 // as much as what the far end sends has its word of that wait there.
 func (f *flow) aim(c *durableConfig) time.Duration {
-	rest := f.took - f.queued
-	left := c.queued - rest
+	rest, queued := f.took-f.queued, c.queued
+	if f.bursts {
+		queued = time.Duration(float64(queued) * min(max(f.quick/burstsFrom, 1), 2))
+	}
+	left := queued - rest
 	if c.yields {
 		left -= max(rest-f.path, 0)
 	}

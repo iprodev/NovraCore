@@ -5,8 +5,10 @@ package redact
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -45,6 +47,49 @@ func TestString(t *testing.T) {
 	}
 }
 
+// Of the address of a page, all that comes after its host is hidden, wherever it stands: a
+// subscription's token is there. What is said beside it stays, and one page has one tag.
+func TestWhatComesAfterAHostIsHidden(t *testing.T) {
+	const token = "feb6vhkagg7f"
+	for _, in := range []string{
+		`Get "https://panel.example.com/feb6vhkagg7f/AbCd-0123_xyz": tls: failed to verify certificate`,
+		`Get "https://203.0.113.7:2053/s/feb6vhkagg7f?format=novra": EOF`,
+		"https://[2001:db8::7]:8443/feb6vhkagg7f#top",
+		"https://panel.example.com?token=feb6vhkagg7f",
+		"https://panel.example.com#feb6vhkagg7f",
+		"https://feb6vhkagg7f:secret@panel.example.com/",
+		"http://127.0.0.1:9090/feb6vhkagg7f",
+		"panel.example.com/feb6vhkagg7f: no such page",
+		"panel.example.com:2053/sub/feb6vhkagg7f.",
+		"see (https://panel.example.com/feb6vhkagg7f), or HTTPS://PANEL.EXAMPLE.COM/feb6vhkagg7f",
+		"parse \"novra://feb6vhkagg7f\": invalid",
+		"vless://feb6vhkagg7f@panel.example.com:443?security=tls",
+		"https://panel.example.com/a/b https://other.example.com/feb6vhkagg7f/c",
+	} {
+		out := String(in)
+		if strings.Contains(out, token) || strings.Contains(strings.ToLower(out), "example.com") || strings.Contains(out, "AbCd") || strings.Contains(out, "secret") {
+			t.Errorf("%q stays in %q", in, out)
+		}
+		if again := String(out); again != out {
+			t.Errorf("%q through another handler is %q", out, again)
+		}
+	}
+	out := String(`Get "https://panel.example.com/feb6vhkagg7f/x": tls: failed to verify certificate: x509: no IP SANs`)
+	if !regexp.MustCompile(`^Get "https://host-[0-9a-f]{4}/path-[0-9a-f]{4}": tls: failed to verify certificate: x509: no IP SANs$`).MatchString(out) {
+		t.Errorf("what is said beside it: %s", out)
+	}
+	if a, b := String("https://a.example.com/x"), String("got https://a.example.com/x."); !strings.Contains(b, a) || String("https://a.example.com/y") == a {
+		t.Errorf("one page, one tag: %q, %q", a, b)
+	}
+	for in, want := range map[string]string{
+		"http://127.0.0.1:1080": "http://127.0.0.1:1080", "http://127.0.0.1:1080/": "http://127.0.0.1:1080/", "socks5://127.0.0.1:1080": "socks5://127.0.0.1:1080",
+	} {
+		if out := String(in); out != want {
+			t.Errorf("%q became %q", in, out)
+		}
+	}
+}
+
 func TestHandler(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(NewHandler(slog.NewTextHandler(&buf, nil)))
@@ -59,6 +104,14 @@ func TestHandler(t *testing.T) {
 	}
 	if !strings.Contains(out, "n=3") || !strings.Contains(out, ":443") {
 		t.Errorf("too much went: %s", out)
+	}
+
+	// The text of an error of a page that could not be fetched has all of its address.
+	buf.Reset()
+	log.Debug("a page could not be fetched", "err", &url.Error{Op: "Get", URL: "https://s1.example.org/feb6vhkagg7f/token", Err: err})
+	log.Info("a page could not be fetched", "err", fmt.Errorf("the page: %w", &url.Error{Op: "Get", URL: "https://s1.example.org/feb6vhkagg7f/token", Err: err}))
+	if out := buf.String(); strings.Contains(out, "feb6") || strings.Contains(out, "token") || !strings.Contains(out, "i/o timeout") {
+		t.Errorf("a page's address: %s", out)
 	}
 
 	// A name that is there to be seen stays, through a handler in another too;

@@ -1016,6 +1016,8 @@ type wayOptions struct {
 	short  bool
 	bundle *bundle
 	rtt    time.Duration
+	// quic, at the server's end: it is over QUIC (flow.bursts).
+	quic bool
 	// made is how long a word took there and back as the way was made, 0 where that is not
 	// known. A way on a line that is slow to answer is not taken for a silent one before the
 	// first answer to a ping of it can be there.
@@ -1062,7 +1064,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		}
 		w.limits, w.limited = o.limits, o.limits.Carries(now, w.usage)
 	}
-	w.flow.first = int(roomFirst * min(max(w.made.Seconds(), 1), 4))
+	w.flow.first, w.flow.bursts = int(roomFirst*min(max(w.made.Seconds(), 1), 4)), o.quic
 	if w.pads && (!w.last || padOverDNS) {
 		w.padFirst = padFirst
 	}
