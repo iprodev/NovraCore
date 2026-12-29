@@ -14,6 +14,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"syscall"
 )
@@ -28,22 +29,28 @@ type Conn struct {
 	// on one address, which sends from that.
 	asks bool
 	rbuf [128]byte
-	// ready is what the system was told with the packet sent last (told).
-	ready atomic.Pointer[ready]
+	// ready is what the system was told with the packet sent last, and cut, with the last
+	// ones sent together.
+	ready, cut atomic.Pointer[ready]
+	// cuts says that the system takes many packets at once.
+	cuts atomic.Bool
 }
 
 type ready struct {
 	at   netip.Addr
+	size int // of each packet, where many are sent
 	told []byte
 }
 
 // New returns c as one.
 func New(c *net.UDPConn) *Conn {
 	s := &Conn{UDPConn: c}
-	if a, ok := c.LocalAddr().(*net.UDPAddr); ok && a.IP.IsUnspecified() {
-		if raw, err := c.SyscallConn(); err == nil {
-			raw.Control(func(fd uintptr) { s.asks = ask(fd) })
-		}
+	a, ok := c.LocalAddr().(*net.UDPAddr)
+	if raw, err := c.SyscallConn(); err == nil {
+		raw.Control(func(fd uintptr) {
+			s.asks = ok && a.IP.IsUnspecified() && ask(fd)
+			s.cuts.Store(canCut(fd))
+		})
 	}
 	return s
 }
@@ -77,6 +84,40 @@ func (c *Conn) WritePacket(b []byte, to netip.AddrPort, at netip.Addr) (int, err
 		return c.UDPConn.WriteToUDPAddrPort(b, to)
 	}
 	return n, err
+}
+
+// TakesSegments reports whether WriteSegments is one call to the system.
+func (c *Conn) TakesSegments() bool { return c.cuts.Load() }
+
+// WriteSegments sends the packets in b to to, from at: each is size bytes long, but for the
+// last, which may be shorter. The system is given all of them at once, and cuts them as they
+// leave, or has the network card do it.
+func (c *Conn) WriteSegments(b []byte, size int, to netip.AddrPort, at netip.Addr) error {
+	if len(b) > size && c.cuts.Load() {
+		r := c.cut.Load()
+		if r == nil || r.at != at || r.size != size {
+			r = &ready{at: at, size: size, told: cutInto(size)}
+			if at.IsValid() {
+				r.told = append(r.told, sendFrom(at)...)
+			}
+			c.cut.Store(r)
+		}
+		_, _, err := c.UDPConn.WriteMsgUDPAddrPort(b, r.told, to)
+		if err == nil {
+			return nil
+		}
+		if cannotCut(err) {
+			c.cuts.Store(false)
+		}
+		// One by one, then, which says what is wrong if it is not that they are many:
+		// larger than the line takes, they may be let through in fragments.
+	}
+	for p := range slices.Chunk(b, size) {
+		if _, err := c.WritePacket(p, to, at); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // notOurs reports whether err is what a system says of an address to send from that it does
