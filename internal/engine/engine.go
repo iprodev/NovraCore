@@ -624,6 +624,8 @@ type session struct {
 	// to be taken off it in the time it takes, not in the time a look
 	// that took it off before left.
 	bestPoke chan struct{}
+	// bestTried, for keepBest, is when each way was last measured, by network and chain.
+	bestTried map[string]time.Time
 	// tell has the server told of what was tried (told.go): true at once.
 	tell chan bool
 	// itselfTold is, by network and chain, whether the server was told that

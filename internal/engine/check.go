@@ -70,7 +70,7 @@ func (e *Engine) checkOthers(s *session) int {
 	}
 	network := e.netNow()
 	now := time.Now()
-	if e.steady.unsteady(network, now) || at.profile.Chains[at.index].OverDNS() || now.Sub(time.Unix(0, e.stalledAt.Load())) < bestStalled {
+	if e.steady.unsteady(network, now) || at.profile.Chains[at.index].OverDNS() || now.Sub(time.Unix(0, e.stalledAt.Load())) < knob(&bestStalled) {
 		return 0
 	}
 	// One of each kind of way to each address, not the one in use, nor
