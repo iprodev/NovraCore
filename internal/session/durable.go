@@ -1079,7 +1079,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 		}
 		w.limits, w.limited = o.limits, o.limits.Carries(now, w.usage)
 	}
-	w.flow.first = int(roomFirst * min(max(w.made.Seconds(), 1), 4))
+	w.flow.first = int(roomFirst * max(w.made.Seconds(), 1))
 	switch {
 	case d.cfg.yields: // the client's end
 	case o.quic:

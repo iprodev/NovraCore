@@ -3924,15 +3924,18 @@ began, and the app changed ways again and again, none of them better.
   line, and every answer, name and ping waited behind it. Both ends now have as much under way as
   comes through in about a second (`queued`: 1 s at the server, 0.9 s at the client), counted by
   the session's own acks and not by what the sockets say, for behind a CDN most of it waits in the
-  CDN. How quick a way is, is what came over the last round trip, or 1.5 s. How long something
+  CDN. How quick a way is, is what came over the last round trip, or 1.5 s; as it begins, and while
+  it is found quicker by a quarter from one round trip to the next, the most of that, or a way beside
+  another program's download would never get its share. How long something
   waited is by how much longer it took to come *there* than the least that anything did, which an
   ack that says when it came tells (`noise.Times`) though the two clocks have nothing in common:
   how long the ack took back says how much the *other* end has under way, and with a download and
   an upload at once neither could tell its own from the other's. Once a minute, or where nothing
   came as soon any more for two round trips, less is under way for one, so that the path shows. A
-  way begins with 16 KiB, or as much for each second that making it took, to 64; has as much more
-  as its path is long (three quarters of that); and one over QUIC that carries over 100 KB a second
-  up to twice as much, for its packets go out in bursts where a network stops its ports. What goes
+  way begins with 16 KiB, or as much for each second that making it took, to 48; has as much more
+  as its path is long (three quarters of that); and at the server, where it carries over 400 KB a
+  second, up to twice as much, for more is held up there behind what was lost: over 100 for one over
+  QUIC, whose packets go out in bursts where a network stops its ports. What goes
   again over another way says nothing of how quick that one is, until something after it comes. Over
   DNS and short connections all is as it was.
 - *Turns* (`internal/session/room.go`). While there is less than the 4 MiB, the streams write in
@@ -3945,8 +3948,9 @@ began, and the app changed ways again and again, none of them better.
   asked for it, after 4 s: on a line where a word takes 2.5 s there and back it was never made. It has
   20 s now, however long the queries may wait, which all share it; it is begun as soon as the client is
   connected, and again when the session is moved to another chain; and an answer is taken for as long
-  as its query lives, 10 s, the second resolver being asked beside the first after 4 s. Resolvers that
-  carry a way over DNS are asked as before.
+  as its query lives, 10 s, the second resolver being asked beside the first after 4 s. A name that
+  had waited when the connection to the server was lost is asked again over the next, in what is left
+  of its time (`tundns.Config.Again`). Resolvers that carry a way over DNS are asked as before.
 - *Far is not dead.* How long a way's handshake took is what its first ping is judged by
   (`way.trip`), at both ends: one that took longer to answer than a silent way is waited for (2.5 s)
   was taken for one that the network had stopped, each time anew. So what is asked through the tunnel

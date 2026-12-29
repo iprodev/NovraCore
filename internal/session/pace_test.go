@@ -573,3 +573,81 @@ func TestAPostThatIsFullDoesNotWait(t *testing.T) {
 		c.close()
 	}
 }
+
+// goesOver has f fill, for so long from start on, a line that takes rate bytes a second, path
+// there and back, and returns after how long it first carried nine tenths of what it can for a
+// whole path.
+func goesOver(f *flow, c *durableConfig, start time.Time, rate float64, path, long time.Duration) (full time.Duration) {
+	type piece struct {
+		n  int
+		g  given
+		at time.Time
+	}
+	var under []piece
+	now, free := start, start
+	came := map[time.Duration]int{} // in each hundredth of a second
+	for ; now.Before(start.Add(long)); now = now.Add(10 * time.Millisecond) {
+		for len(under) > 0 && !under[0].at.After(now) {
+			p := under[0]
+			under = under[1:]
+			f.comes(p.n, p.g, p.at, p.at)
+			came[now.Sub(start)] += p.n
+		}
+		for f.under < f.room(c, now) {
+			n := step(f.room(c, now))
+			free = later(free, now).Add(time.Duration(float64(n) / rate * 1e9))
+			under = append(under, piece{n, f.give(n, true, now), free.Add(path)})
+		}
+		if full > 0 || now.Sub(start) < path {
+			continue
+		}
+		n := 0
+		for at := now.Sub(start); at > now.Sub(start)-path; at -= 10 * time.Millisecond {
+			n += came[at]
+		}
+		if float64(n) > 0.9*rate*path.Seconds() {
+			full = now.Sub(start)
+		}
+	}
+	return full
+}
+
+// A way that begins on a line where another program's download has its queue, so that a word
+// takes long, is as quick as it can be within some round trips: what is found is believed at
+// once as long as it grows. Once it is found it goes by what comes, up and down.
+func TestHowQuickAFlowIsIsFoundSoon(t *testing.T) {
+	for _, rate := range []float64{40_000, 400_000, 2_000_000} {
+		const path = 700 * time.Millisecond
+		var f flow
+		start := time.Now()
+		full := goesOver(&f, &serverDurable, start, rate, path, 20*time.Second)
+		if full == 0 || full > 10*path {
+			t.Errorf("%.0f bytes a second, %v there and back: as quick as it can be after %v", rate, path, full)
+		} else {
+			t.Logf("%.0f bytes a second, %v there and back: as quick as it can be after %v", rate, path, full)
+		}
+		if !f.grewAt.IsZero() {
+			t.Errorf("%.0f bytes a second: how quick it is is being found yet after 20 s", rate)
+		}
+		f.under = 0
+		if goesOver(&f, &serverDurable, start.Add(20*time.Second), rate/2, path, 10*time.Second); f.quick > 0.6*rate {
+			t.Errorf("%.0f bytes a second, then half of it: found to be %.0f", rate, f.quick)
+		}
+	}
+}
+
+// At the server, a way that is quick may have twice as much under way as is a second's, and
+// one that is not may not.
+func TestAQuickWayMayHaveMoreUnderWay(t *testing.T) {
+	const path = 100 * time.Millisecond
+	for _, tc := range []struct {
+		rate, loose, seconds float64
+	}{{100_000, quickFrom, 1}, {1_000_000, quickFrom, 2}, {1_000_000, 0, 1}, {100_000, burstsFrom, 1}, {250_000, burstsFrom, 2}} {
+		f := flow{loose: tc.loose}
+		goesOver(&f, &serverDurable, time.Now(), tc.rate, path, 20*time.Second)
+		f.low = false
+		if room := float64(f.room(&serverDurable, f.knownAt)) / tc.rate; room < 0.8*tc.seconds || room > 1.25*tc.seconds {
+			t.Errorf("%.0f bytes a second, more from %.0f on: %.1f s of it under way", tc.rate, tc.loose, room)
+		}
+	}
+}
