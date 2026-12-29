@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -37,15 +38,17 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// freePort finds a port free on the loopback, for TCP and, if udp, UDP too.
+// freePort finds a port free on the loopback, for TCP and, if udp, UDP too. It is none that
+// the system gives a connection for its own end (from 32768 on, on Linux): one made
+// meanwhile might have it before the server does.
 func freePort(t *testing.T, udp bool) int {
 	t.Helper()
-	for range 20 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	for range 400 {
+		port := 10000 + rand.IntN(20000)
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
 		// A port given once is not given again: a TCP port and a UDP
 		// one may otherwise be the same, and two ways then clash.
 		portsGiven.Lock()

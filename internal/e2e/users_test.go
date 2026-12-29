@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -30,15 +31,17 @@ import (
 // ways of a server might be on the same.
 var portsGiven sync.Map
 
-// loopbackPort finds a port free on the loopback for both TCP and UDP.
+// loopbackPort finds a port free on the loopback for both TCP and UDP. It is none that the
+// system gives a connection for its own end (from 32768 on, on Linux): one made meanwhile
+// might have it before the server does.
 func loopbackPort(t *testing.T) int {
 	t.Helper()
-	for range 40 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	for range 400 {
+		port := 10000 + rand.IntN(20000)
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		port := ln.Addr().(*net.TCPAddr).Port
 		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
 		ln.Close()
 		if err != nil {
