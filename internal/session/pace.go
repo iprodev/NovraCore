@@ -313,13 +313,14 @@ func (f *flow) more(n, room int) time.Duration {
 
 // roomOn is how many bytes w may have under way. Under mu.
 func (d *durable) roomOn(w *way, now time.Time) int {
+	n := d.cfg.wayWindow
+	if d.cfg.queued > 0 && !w.last {
+		n = w.flow.room(&d.cfg, now)
+	}
 	if w.short {
-		return shortWindow
+		n = min(n, shortWindow)
 	}
-	if d.cfg.queued <= 0 || w.last {
-		return d.cfg.wayWindow
-	}
-	return w.flow.room(&d.cfg, now)
+	return n
 }
 
 // notes keeps what w, which is over or has another beside it now, knows of its way in: the
@@ -363,7 +364,7 @@ func step(room int) int {
 
 // sent is some of the session's bytes that went on a way, at a time: from the place put on
 // it. again: they had gone on another before, so that the far end may have them from there,
-// and how quick this one is does not show; no matter over DNS, nor over short connections.
+// and how quick this one is does not show; no matter over DNS.
 type sent struct {
 	span
 	at    time.Time
@@ -385,7 +386,7 @@ func (w *way) goes(s span, again, more bool, now time.Time) {
 		w.progress = now
 	}
 	w.put += uint64(n)
-	w.inflight = append(w.inflight, sent{span: s, at: now, put: w.put, again: again && !w.short && !w.last})
+	w.inflight = append(w.inflight, sent{span: s, at: now, put: w.put, again: again && !w.last})
 	w.inflightLen += n
 	w.laid = append(w.laid, laid{given: w.flow.give(n, more, now), n: n, put: w.put})
 	w.used(now)

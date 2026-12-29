@@ -25,8 +25,7 @@ import (
 // a time, in turn, as the way takes what was written. A turn goes to the stream
 // that was let write least: so one that is new, or writes little, a name's answer,
 // a connection's beginning, a message, goes before those that write on and on.
-// Over DNS, and on a way made of short connections, they have their turns in the
-// order they came.
+// Over DNS they have their turns in the order they came.
 
 const (
 	// dnsAhead is how much may wait in the session for a way over DNS:
@@ -41,8 +40,7 @@ const (
 	turnLeast = 2 << 10
 	turnMost  = 32 << 10
 	aheadMost = 256 << 10
-	// Where there is no way it has aheadLeast; and there, and on one made of short
-	// connections, a turn is of slowTurn.
+	// Where there is no way it has aheadLeast, and a turn is of slowTurn.
 	aheadLeast = 4 << 10
 	slowTurn   = 8 << 10
 	// turnLead is how much a stream that is new, or wrote little, may write before
@@ -87,8 +85,6 @@ func (d *durable) ahead() (n, turn int, ok bool) {
 		return 0, 0, false
 	case p != nil && p.last:
 		return dnsAhead, dnsTurn, true
-	case p != nil && p.short:
-		return shortAhead, slowTurn, true
 	case d.cfg.queued <= 0:
 		return 0, 0, false
 	case p == nil:
@@ -134,11 +130,11 @@ func (d *durable) letOn() {
 	}
 }
 
-// nextTurn is whose turn it is, of those that wait: the first that came, over DNS or short
-// connections, or the one that was let write least. Under mu.
+// nextTurn is whose turn it is, of those that wait: the first that came, over DNS, or the one
+// that was let write least. Under mu.
 func (d *durable) nextTurn() int {
 	next := 0
-	if p := d.primary; p != nil && (p.last || p.short) {
+	if p := d.primary; p != nil && p.last {
 		return next
 	}
 	for i, t := range d.queue {

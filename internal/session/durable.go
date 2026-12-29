@@ -2866,7 +2866,7 @@ func (d *durable) nextWake(w *way) time.Duration {
 	case w.onChoke != nil && !w.chokeSaid && !w.leaving:
 		next = min(next, max(d.chokeAfter(w, now)-now.Sub(w.owedSince()), 0))
 	}
-	if d.cfg.queued > 0 && !w.last && !w.short && d.waiting() > 0 && d.mayCarry(w) {
+	if d.cfg.queued > 0 && !w.last && d.waiting() > 0 && d.mayCarry(w) {
 		room := d.roomOn(w, now)
 		if in := w.flow.more(max(room/32, dnsTurn/4), room); in > 0 {
 			next = min(next, in) // for a quarter of a step, and more on a quick way
