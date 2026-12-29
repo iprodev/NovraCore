@@ -3990,26 +3990,26 @@ downloads going on:
 
 | | v0.103.0 | `ssh` | `scrambled` | `quic` | `cdn` |
 |---|---|---|---|---|---|
-| messages answered within 3 s | under 1 % | 99.5 to 100 % | 99.3 to 100 % | 99.8 to 100 % | 97.6 to 99 % |
-| names, asked by the tunnel device, within 3 s | 1 of 90 | 99.7 to 100 % | 99.7 to 100 % | 99.7 to 100 % | 96.9 to 99.3 % |
-| first byte over a new TLS connection within 8 s | none | 100 % | 100 % | 100 % | 100 % |
+| messages answered within 3 s | under 1 % | 99.5 to 99.7 % | 98.6 to 100 % | 99.8 to 100 % | 97.3 to 99.5 % |
+| names, asked by the tunnel device, within 3 s | 1 of 90 | 99.3 to 99.7 % | 98.3 to 100 % | 100 % | 97.3 to 99.3 % |
+| first byte over a new TLS connection within 8 s | none | 100 % | 100 % | 100 % | 98.3 to 100 % |
 | the downloads, KB/s (v0.103.0) | | 31 (30) | 31 (31) | 32 (35) | 29 (26) |
 
 What they lose over QUIC is what the rest has now, which had nothing before: with messages alone
-beside them they carry 34.7 KB a second (35.7). Over two lanes, 64 runs of five minutes, 99.5 % of the
-messages were in time, and in none fewer than 97.8 %. With an upload
-beside the download, that has 14 to 20 KB a second (5 to 15), and the download 25 to 29 (20 to 34): over
-QUIC some 8 % less than before, for the upload does not wait behind it any more.
+beside them they carry 34.9 KB a second (35.7). Over two lanes, 64 runs of five minutes with three or
+eight downloads, 99.5 % of the messages were in time, and in none fewer than 95.8 %. With an upload
+beside the download, that has 13 to 17 KB a second (5 to 15), and the downloads 23 to 30 (20 to 34),
+for the upload does not wait behind them any more; 96.7 to 99.5 % of the messages are in time then.
 
 | names | v0.103.0 | now |
 |---|---|---|
-| 2.5 s there and back | none is ever found | all: the first after 2.5 to 7.6 s, half of the next in 2.5 s; over `cdn` and `quic` none takes 4.6 s, over `ssh` and `scrambled` one in five takes 4 to 9 s, most of them while another way is made and filled |
-| forty at once as it connects, beside three downloads: the slowest | 1.3 to 1.9 s | 0.9 to 1.9 s |
-| a line that stands still for 6 s of every 30 | 96.9 % over `ssh`, all over the others | 99.5 %, and 1 of 2,244 not |
-| a good line, the first | 0.2 s | 0.06 to 0.08 s |
+| 2.5 s there and back | none is ever found | all: the first after 4.0 to 4.8 s; of the next, over `cdn` and `quic` 93 % within 4 s and none in more than 4.8, over `ssh` and `scrambled` three in four within 4 s and none in more than 6.3, most of the slow ones while another way is made and filled |
+| forty at once as it connects, beside three downloads: the slowest | 1.3 to 1.9 s | 0.5 to 1.4 s |
+| a line that stands still for 6 s of every 30 | 96.9 % over `ssh`, all over the others | all but 1 of 1,196 |
+| a good line, the first | 0.2 s | 0.06 s |
 
 Every connection stopped for good amid a download: it goes on as soon as before, but over QUIC on the
-thin line 0.7 s later, for there each was taken for stopped before it was. Twenty phones that download
+thin line a second later, for there each was taken for stopped before it was. Twenty phones that download
 from one server at 40 MB a second together: 9.7 s of a processor for each GB over QUIC (10.8), 5.2 over
 scrambled TCP (6.4), and 120 and 99 MB of memory (150 and 122).
 
