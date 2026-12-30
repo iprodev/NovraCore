@@ -150,7 +150,9 @@ func Run(ctx context.Context, o Options) error {
 		defer wg.Done()
 		eng.Run(ctx)
 	}()
-	cs := &control.Server{Engine: eng, Store: st, Version: o.Version, Logger: o.Logger, Admit: admit,
+	// What the control API has to tell goes to the engine's log, which is the one that an app
+	// shows and its user sends to whoever helps, and from there to the service's own.
+	cs := &control.Server{Engine: eng, Store: st, Version: o.Version, Logger: eng.Logger(), Admit: admit,
 		Agent: "Novra/" + strings.TrimPrefix(version.Version, "v") + " (" + runtime.GOOS + ")"}
 	go func() {
 		defer wg.Done()

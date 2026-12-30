@@ -20,7 +20,13 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/control"
+	"github.com/iprodev/novracore/internal/engine"
+	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/testpeer"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // peerVariable tells this test program, run again as another user, to
@@ -158,5 +164,80 @@ func TestNoSuchGroup(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "no-such-group-here") {
 		t.Fatalf("a service for a group that is not there: %v", err)
+	}
+}
+
+// The log that an app connected to the service shows, and that its user sends to whoever helps,
+// is the engine's: who asked to disconnect is in it.
+func TestTheLogSaysWhoDisconnected(t *testing.T) {
+	exits := testpeer.NewExits()
+	registry := transport.NewRegistry()
+	for _, spec := range []transport.Spec{carrier.DirectSpec, exits.Spec()} {
+		if err := registry.Register(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.MkdirTemp("", "nvs") // short, for the socket's path
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen, settings.Health.Targets = "127.0.0.1:0", []string{"health.test:443"}
+	if err := errors.Join(st.PutSettings(settings), st.PutProfile(testpeer.ExitsProfile("home", "a"), false)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ready, done := make(chan string, 1), make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{Dir: dir, Registry: registry, Version: "novrad test", Ready: func(socket string) { ready <- socket }})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	var socket string
+	select {
+	case socket = <-ready:
+	case err := <-done:
+		done <- nil
+		t.Fatal(err)
+	}
+	c, err := control.Dial(ctx, socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Subscribe(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Call(ctx, control.MethodConnect, map[string]string{"profile": "home"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	asked := false
+	for {
+		select {
+		case u := <-c.Events():
+			if u.Status != nil && u.Status.State == engine.StateConnected && !asked {
+				asked = true
+				if err := c.Call(ctx, control.MethodDisconnect, control.DisconnectParams{By: "app"}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Contains(string(u.Log), `"msg":"disconnecting"`) {
+				if !strings.Contains(string(u.Log), "the app's button") {
+					t.Errorf("the log has %s", u.Log)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("the log does not say who disconnected (asked to: %v)", asked)
+		}
 	}
 }

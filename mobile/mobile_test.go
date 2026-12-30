@@ -17,6 +17,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/store"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"
 	"golang.org/x/sys/unix"
@@ -301,5 +302,58 @@ func TestService(t *testing.T) {
 	}
 	if !strings.HasPrefix(Version(), "novra ") {
 		t.Errorf("the version: %q", Version())
+	}
+}
+
+// The log that an app shows, and that its user sends to whoever helps, is the engine's: what
+// the control API tells its log is in it too, who asked to disconnect above all, and that a
+// subscription could not be fetched, with what is secret of it hidden as in all of it.
+func TestTheLogOfTheAppHasWhatTheControlAPITells(t *testing.T) {
+	exits := testpeer.NewExits()
+	registry := transport.NewRegistry()
+	for _, spec := range []transport.Spec{carrier.DirectSpec, exits.Spec()} {
+		if err := registry.Register(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := config.DefaultSettings()
+	settings.SOCKS5.Listen, settings.Log.Level = "127.0.0.1:0", "debug"
+	settings.Health.Targets = []string{"health.test:443"}
+	for _, err := range []error{
+		st.PutSettings(settings),
+		st.PutProfile(testpeer.ExitsProfile("home", "a"), false),
+		// Nobody is there; it is due, never having been fetched.
+		st.PutSubscription("home", store.Subscription{URL: "http://127.0.0.1:1/sub/a-secret-token"}),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := &phone{t: t}
+	s, err := start(dir, host, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	host.awaitEvent("a subscription could not be fetched again")
+	if _, err := s.Call("engine.connect", `{"profile":"home"}`); err != nil {
+		t.Fatal(err)
+	}
+	host.await("connected")
+	if _, err := s.Call("engine.disconnect", `{"by":"notification"}`); err != nil {
+		t.Fatal(err)
+	}
+	host.awaitEvent(`"asked by":"the notification`)
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	for _, e := range host.events {
+		if strings.Contains(e, "a-secret-token") {
+			t.Errorf("the log gives the subscription away: %s", e)
+		}
 	}
 }
