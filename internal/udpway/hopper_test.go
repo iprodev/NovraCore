@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/stunmsg"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -444,6 +445,56 @@ func TestAStallTeachesNothing(t *testing.T) {
 	}
 	if c, _ := m.Count(); len(l.Learned().Stops) != 0 || l.calling() != callsUnknown || c.Ports.Stops != 0 || c.Ports.Moves != 4 || c.Ports.Calls != 0 {
 		t.Errorf("learned %+v, told %+v, of a port that answered late", l.Learned(), c.Ports)
+	}
+}
+
+// A port that the device slept through is silent for that: the connection goes on over the next,
+// and nothing is learned, neither of what came on it nor of how it began. One that goes silent
+// on a device that is awake teaches as ever, though it slept a moment before.
+func TestAPortThatWasSleptThroughTeachesNothing(t *testing.T) {
+	const most = 24
+	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
+	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
+	h := s.hopper(t, HopperConfig{Every: time.Hour, Limits: l, Meter: m})
+	stopped := func(slept time.Duration) {
+		t.Helper()
+		for i := 0; ask(h, string(rune('a'+i))) == nil; i++ {
+			if i > most {
+				t.Fatal("answered after as many as the network lets through")
+			}
+		}
+		if slept > 0 {
+			awake.Pretend(slept)
+		}
+		h.Stopped()
+		if err := ask(h, "on the next"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopped(100 * time.Second)
+	if c, _ := m.Count(); len(l.Learned().Stops) != 0 || l.calling() != callsUnknown || c.Ports.Stops != 0 || c.Ports.Calls != 0 || c.Ports.Moves != 1 {
+		t.Errorf("the device slept: learned %+v, told %+v", l.Learned(), c.Ports)
+	}
+	stopped(0)
+	if c, _ := m.Count(); len(l.Learned().Stops) != 1 || c.Ports.Stops != 1 {
+		t.Errorf("the device was awake: learned %+v, told %+v", l.Learned(), c.Ports)
+	}
+
+	// Nor that what begins as a call does is not answered: the next begins so too.
+	mute := newServerOf(t, 4, func(_ int, call bool) bool { return call })
+	for slept, mutes := range map[time.Duration]int{0: 1, 100 * time.Second: 0} {
+		l = NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil)
+		h = mute.hopper(t, HopperConfig{Every: time.Hour, Limits: l})
+		if err := ask(h, "one"); err == nil || !h.on.Load().lent {
+			t.Fatalf("%v; %+v", err, h.on.Load())
+		}
+		if slept > 0 {
+			awake.Pretend(slept)
+		}
+		h.Stopped()
+		if err := ask(h, "two"); h.mutes != mutes || h.on.Load().call != (mutes == 0) || (err == nil) != (mutes == 1) {
+			t.Errorf("slept for %v: counted as not answered %d times, want %d; the next began as a call does: %v, %v", slept, h.mutes, mutes, h.on.Load().call, err)
+		}
 	}
 }
 
