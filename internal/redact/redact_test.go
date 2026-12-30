@@ -47,6 +47,42 @@ func TestString(t *testing.T) {
 	}
 }
 
+// An address that ends in two colons is hidden with them, whatever comes after it: a port, what
+// went wrong, how long a network's is, the end of a sentence. It has one tag in all of those. None
+// at all, which is two colons, stays.
+func TestAnAddressThatEndsInColons(t *testing.T) {
+	const tag = "ip-[0-9a-f]{4}"
+	tags := map[string]bool{}
+	for in, want := range map[string]string{
+		"[2001:db8:1::]:443":              `\[` + tag + `\]:443`,
+		"dial 2001:db8:1::: i/o timeout":  "dial " + tag + ": i/o timeout",
+		"2001:db8:1::/48":                 tag + "/48",
+		"2001:db8:1::":                    tag,
+		"no way to 2001:db8:1::.":         "no way to " + tag + `\.`,
+		"https://[2001:db8:1::]/":         `https://\[` + tag + `\]/`,
+		"2001:db8:1::, and 2001:db8:1:::": tag + ", and " + tag + ":",
+	} {
+		out := String(in)
+		if !regexp.MustCompile("^" + want + "$").MatchString(out) {
+			t.Errorf("%q became %q", in, out)
+		}
+		for _, one := range regexp.MustCompile(tag).FindAllString(out, -1) {
+			tags[one] = true
+		}
+		if again := String(out); again != out {
+			t.Errorf("%q through another handler is %q", out, again)
+		}
+	}
+	if len(tags) != 1 {
+		t.Errorf("one address, the tags %v", tags)
+	}
+	for _, s := range []string{"::", "[::]:443", "listen tcp [::]:443: bind: address already in use", "on :::"} {
+		if out := String(s); out != s {
+			t.Errorf("%q became %q", s, out)
+		}
+	}
+}
+
 // Of the address of a page, all that comes after its host is hidden, wherever it stands: a
 // subscription's token is there. What is said beside it stays, and one page has one tag.
 func TestWhatComesAfterAHostIsHidden(t *testing.T) {
