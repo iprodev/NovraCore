@@ -274,7 +274,7 @@ func (t *tunnel) connectOne(ctx context.Context, what place) (*leg, error) {
 			}
 		}
 		if l != nil {
-			l.meter, l.close = m, soonClosed(l.close, m, t.seats.Leave)
+			l.meter, l.close, l.begun = m, soonClosed(l.close, m, t.seats.Leave), began
 			t.makes.Store(int64(time.Since(began)))
 		} else {
 			t.seats.Leave()
@@ -335,7 +335,7 @@ func (t *tunnel) nameOf(l *leg) string {
 // first way is filled by the server where that is asked for (Env.Prove), with
 // as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw)}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw), begun: l.begun}
 	if !t.last {
 		o.made = tookOf(l)
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }
@@ -1487,7 +1487,9 @@ const (
 // had stalled; where neither does, the line stalls, and nothing is counted
 // against the way. Until one of the two, or the way is lost, or left by the
 // engine. One connection at a time is made so for the whole session
-// (transport.Env.Trial).
+// (transport.Env.Trial); but where old is no more, the machine having slept
+// (durable.overslept): that is known, no line stalls, and each lane has another
+// at once.
 func (t *tunnel) choked(ln *lane, cs *clientSession, old *way, asked bool) {
 	if !ln.freshening.CompareAndSwap(false, true) {
 		return
@@ -1505,24 +1507,30 @@ func (t *tunnel) choked(ln *lane, cs *clientSession, old *way, asked bool) {
 		cancel()
 	}()
 	lived, _, _, count := cs.d.state(old)
-	t.log.Info("nothing comes on the connection any more though an answer is due: another is made beside it", append(countAttrs(count),
-		"lived", roundTime(lived), "connection", connectionOf(ln.n, t.lanesWanted()))...)
+	attrs := append(countAttrs(count), "lived", roundTime(lived), "connection", connectionOf(ln.n, t.lanesWanted()))
+	trial := t.trial
+	if slept := cs.d.lapseOf(old); slept > 0 {
+		asked, trial = true, nil
+		t.log.Info("the device slept, and the connection is no more: another is made in its place", append(attrs, "slept", roundTime(slept))...)
+	} else {
+		t.log.Info("nothing comes on the connection any more though an answer is due: another is made beside it", attrs...)
+	}
 	for attempt := 1; ; attempt++ {
-		if !t.trial.Enter(ctx) {
+		if !trial.Enter(ctx) {
 			return
 		}
 		t.mu.Lock()
 		mine := ln.cs == cs && ln.own == old && !t.closed
 		t.mu.Unlock()
 		if !mine || cs.dead() || !cs.d.carries(old) || t.quiet.Load() {
-			t.trial.Leave()
+			trial.Leave()
 			return
 		}
 		err := errAnswersAgain
 		if asked || !cs.d.heardSince(old, began) {
 			err = t.freshWays(ctx, ln, cs, old, began, asked)
 		}
-		t.trial.Leave()
+		trial.Leave()
 		if err == nil {
 			return
 		}
@@ -1629,10 +1637,15 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 		cs.d.leave(own)
 		err = context.Cause(ctx)
 	}
+	if errors.Is(err, errGone) {
+		// It let the session go meanwhile, as where the device slept for minutes: there is
+		// nothing for a connection to come to, and the next stream begins another.
+		l.close()
+		t.log.Info("the server no longer has the session; it ends", "lane", ln.n, "err", err)
+		cs.close()
+		return nil
+	}
 	if err != nil {
-		if errors.Is(err, errGone) {
-			l.close()
-		}
 		if answers.Load() {
 			return errAnswersAgain
 		}
@@ -1653,7 +1666,7 @@ func (t *tunnel) freshWay(ctx context.Context, ln *lane, cs *clientSession, old 
 	t.heldLocked(ln, cs, own)
 	t.mu.Unlock()
 	cs.d.tookPlace(own, old)
-	if !asked {
+	if !asked && cs.d.sleptOn(old) == 0 {
 		// Where the network stops each after so long it does so to the new one too, before
 		// it is known whether it stopped this one (judge).
 		lived, _, _, _ := cs.d.state(old)
@@ -1674,11 +1687,16 @@ const judgeMost = 10 * time.Second
 // stall ends a new connection may be the first to answer: what was sent on
 // an old one is sent again less and less often, and comes through within as
 // long again as it was silent. Where a word comes on old by then, nothing is
-// counted. Asked, the engine found what is asked through it to get no
-// answer, though it may say its own small words: the engine tells whether
-// the new one answers that (Fresh), and nothing is told of old here.
+// counted; nor where the machine slept since the last did (durable.slept): the
+// network, or the far end, may have let old go for that. Asked, the engine found
+// what is asked through it to get no answer, though it may say its own small words:
+// the engine tells whether the new one answers that (Fresh), and nothing is told of
+// old here; or old is no more, the machine having slept (choked).
 func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, began time.Time, asked bool) {
 	if asked {
+		if cs.d.lapseOf(old) > 0 {
+			t.tellLeft(cs, old, addr, ln.n)
+		}
 		old.told.Store(true)
 		cs.d.leave(old)
 		return
@@ -1717,6 +1735,12 @@ func (t *tunnel) judge(ln *lane, cs *clientSession, old *way, addr netip.Addr, b
 	}
 	if !cs.d.carries(old) {
 		return // lost meanwhile, and told so
+	}
+	if slept := cs.d.sleptOn(old); slept > 0 {
+		t.log.Info("nothing came on the connection before since the device slept: nothing is counted", "slept", roundTime(slept), "connection", connectionOf(ln.n, t.lanesWanted()))
+		t.tellLeft(cs, old, addr, ln.n)
+		cs.d.leave(old)
+		return
 	}
 	lived, carried, got, count := cs.d.state(old)
 	idle := cs.d.idleBefore(old)

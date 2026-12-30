@@ -38,6 +38,7 @@ type lineWay struct {
 	off    atomic.Bool
 	drip   atomic.Pointer[time.Time] // the connections made before it carry 100 bytes a second
 	most   atomic.Int64              // each connection carries so many bytes, and then nothing; 0: all
+	mute   atomic.Pointer[time.Time] // the connections made before it carry nothing
 	mu     sync.Mutex
 	stall  chan struct{} // closed when the stall ends; nil while none
 	closed []net.Conn
@@ -100,7 +101,7 @@ func (w *lineWay) pass(from, to net.Conn, began time.Time, passed *atomic.Int64)
 		if stall != nil {
 			<-stall
 		}
-		if w.off.Load() || w.fade > 0 && time.Since(began) >= w.fade {
+		if before := w.mute.Load(); before != nil && began.Before(*before) || w.off.Load() || w.fade > 0 && time.Since(began) >= w.fade {
 			continue
 		}
 		if most := w.most.Load(); most > 0 && passed.Add(int64(n)) > most {
@@ -126,6 +127,13 @@ func (w *lineWay) pass(from, to net.Conn, began time.Time, passed *atomic.Int64)
 func (w *lineWay) dripNow() {
 	now := time.Now()
 	w.drip.Store(&now)
+}
+
+// muteNow has the connections made so far carry nothing any more, without a word: as where a
+// device slept, and their far end or a NAT let them go meanwhile.
+func (w *lineWay) muteNow() {
+	now := time.Now()
+	w.mute.Store(&now)
 }
 
 func (w *lineWay) addr() string { return w.ln.Addr().String() }

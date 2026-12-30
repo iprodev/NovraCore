@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/phase"
@@ -374,7 +375,7 @@ func (e *Engine) keepWays(s *session) {
 		// Down having brought little, while another answers: its kind carries little here
 		// (small.go).
 		downWithLittle := func() {
-			if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() {
+			if own, ok := ownOf(chosen); ok && !chosenChain.OverDNS() && !s.carriedBig.Load() && !sleptThrough(own) {
 				if need, _ := e.mustCarry(network, at.profile.Chains, chosenChain, now); own.Received < need {
 					e.noteCarried(network, at.profile.Chains, chosenChain, false, now)
 				}
@@ -494,7 +495,7 @@ func (e *Engine) keepWays(s *session) {
 				if dead {
 					// The way before is to blame only where this one
 					// brings the answers it did not.
-					if e.askAll(s.ctx, x.ch, at.settings.Health.Targets, knob(&deadProbe)) == nil && had {
+					if e.askAll(s.ctx, x.ch, at.settings.Health.Targets, knob(&deadProbe)) == nil && had && !sleptThrough(before) {
 						resting[at.index] = now.Add(knob(&deadRest))
 						e.wayStopped(s, network, chosenChain, before)
 						e.blame(s, at.index, e.steady.didWellUntil(network, chosenChain, time.Now()), now)
@@ -722,7 +723,7 @@ func (e *Engine) trial(s *session, at lookReply, chosen *chain.Chain, extras []*
 		named := e.nameLeft(network, c, w.own.Shown)
 		// One that carried little since it was taken, stopped while
 		// another answered, carries little here (small.go).
-		if w.x == nil && !c.OverDNS() && !named && !s.carriedBig.Load() {
+		if w.x == nil && !c.OverDNS() && !named && !s.carriedBig.Load() && !sleptThrough(w.own) {
 			e.noteCarried(network, chains, c, false, now)
 		}
 		if w.x != nil {
@@ -1013,6 +1014,16 @@ func ownOf(ch *chain.Chain) (transport.OwnWay, bool) {
 		return h.Own()
 	}
 	return transport.OwnWay{}, false
+}
+
+// sleptThrough reports whether the device slept since a word last came on own: it is silent, or
+// gone, for that, and nothing is held against its kind of way.
+func sleptThrough(own transport.OwnWay) bool {
+	begun := own.Begun
+	if begun.IsZero() {
+		begun = own.Made
+	}
+	return awake.Through(begun, own.Heard, time.Now()) > 0
 }
 
 // heardOf is when a word last came on any way of ch's session; zero where

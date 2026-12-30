@@ -113,8 +113,9 @@ type Hearing interface {
 type OwnWay struct {
 	// Addr is where it reached; zero where the stage cannot tell.
 	Addr netip.Addr
-	// Made is when it was made, Heard when a word last came on it.
-	Made, Heard time.Time
+	// Made is when it was made, Heard when a word last came on it; Begun, when its making was
+	// begun, zero where the stage cannot tell.
+	Made, Heard, Begun time.Time
 	// Silent is how long it has owed an answer and had none: 0 while it
 	// owes nothing.
 	Silent time.Duration
@@ -199,10 +200,10 @@ const BehindTimes = 8
 type Proof struct {
 	// Asked is how many bytes were asked for, Came how many came.
 	Asked, Came uint64
-	// Made is when the way was made, Heard when a word last came on it,
-	// RTT how soon it answers.
-	Made, Heard time.Time
-	RTT         time.Duration
+	// Made is when the way was made, Heard when a word last came on it, Begun
+	// when its making was; RTT how soon it answers.
+	Made, Heard, Begun time.Time
+	RTT                time.Duration
 	// Behind is how long what goes on it may wait behind what the way in use has
 	// on the line: only one silent for BehindTimes as long is stopped.
 	Behind time.Duration

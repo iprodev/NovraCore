@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/phase"
@@ -67,19 +68,29 @@ const provesTaken = 32 << 10
 // the first bytes.
 var errChoked = errors.New("the network stopped the connection after its first packets")
 
+// errSlept is a way that came up, and went silent as the device slept: that says nothing of it,
+// and counts for nothing.
+var errSlept = errors.New("the device slept meanwhile")
+
 // proof is how a way fared, and what went and came on it by then.
 type proof struct {
 	health health
 	asked  bool          // the way was filled
 	lived  time.Duration // from when it was made until it was last heard
 	heard  time.Time
+	begun  time.Time // when its making was
 	count  wire.Count
 	came   uint64 // of what it was filled with
+	over   bool   // it went silent, or was lost, as the device slept (slept)
 }
 
 // counts reports whether the way counts as one that worked, having
 // connected: it carried what it was filled with, or was not filled.
 func (p proof) counts() bool { return p.health == healthy || p.health == healthUnknown && !p.asked }
+
+// slept reports whether the device slept since the way was last heard of: whether the network
+// stopped it is not known then.
+func (p proof) slept() bool { return awake.Through(p.begun, p.heard, time.Now()) > 0 }
 
 // said is what a log says of whether the way carries.
 func (p proof) said() string {
@@ -137,14 +148,16 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 		if !ok {
 			return proof{}
 		}
-		out := proof{asked: true, lived: max(p.Heard.Sub(p.Made), 0), heard: p.Heard, count: p.Count, came: p.Came}
+		out := proof{asked: true, lived: max(p.Heard.Sub(p.Made), 0), heard: p.Heard, begun: p.Begun, count: p.Count, came: p.Came}
 		own, _ := ownOf(ch)
 		switch {
 		case p.Came >= p.Asked:
 			out.health = healthy
 			return out
 		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= silentMost(p) && !movingOf(ch):
-			out.health = choked
+			if out.over = out.slept(); !out.over {
+				out.health = choked
+			}
 			return out
 		case doubt != nil && (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT, 3*p.Behind):
 			doubt()
@@ -189,15 +202,21 @@ func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets [
 		}
 	}()
 	p := prove(pctx, ch, most, doubt)
-	if p.health == choked {
+	if p.health == choked || p.over {
 		cancel()
 		<-probed
+		if p.over {
+			return p, errSlept
+		}
 		return p, errChoked
 	}
 	// Silent after all, before what was asked was answered, or since.
 	wentSilent := func() (proof, error) {
 		if now, ok := provesOf(ch); ok {
-			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+			p.lived, p.heard, p.begun, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Begun, now.Count, now.Came
+		}
+		if p.slept() {
+			return p, errSlept
 		}
 		p.health = choked
 		return p, errChoked
@@ -207,6 +226,8 @@ func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets [
 		cancel()
 		<-probed
 		return wentSilent()
+	case err != nil && p.slept():
+		return p, errSlept
 	case err != nil:
 		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}
@@ -664,11 +685,11 @@ func (e *Engine) settle(ctx context.Context, s *session, network string, r *roun
 				return
 			}
 			own, ok := ownOf(w.ch)
-			if !silentSince(ctx, w.ch, w.p.heard) {
+			if !silentSince(ctx, w.ch, w.p.heard) || w.p.slept() {
 				return
 			}
 			if !ok {
-				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count, Shown: shownOf(w.ch)}
+				own = transport.OwnWay{Begun: w.p.begun, Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count, Shown: shownOf(w.ch)}
 			}
 			c := s.held().Chains[w.index]
 			e.log.Info("the network stopped a way after its first packets while another answered", append([]any{"chain", c.Stages()}, w.p.attrs()...)...)

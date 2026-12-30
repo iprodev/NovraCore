@@ -360,7 +360,7 @@ func (u *untold) withMade() []untoldTry {
 // keepTry keeps a try of chain c on network until c's server is told of it.
 func (e *Engine) keepTry(s *session, network string, c config.Chain, a attempt) {
 	a.names, a.texts = e.untold.takeNames(network, c, a.names), cmp.Or(a.texts, e.textsOn(network, c))
-	if s.settings.NoReport {
+	if s.settings.NoReport || errors.Is(a.err, errSlept) {
 		return
 	}
 	if try, ok := tryOf(c, a); ok {

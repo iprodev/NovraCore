@@ -23,7 +23,8 @@ type heardStage struct {
 	own    transport.OwnWay
 	gone   bool
 	filled bool // its way is (transport.Prover)
-	fresh  int  // how often another connection was asked for (transport.Freshener)
+	proof  transport.Proof
+	fresh  int // how often another connection was asked for (transport.Freshener)
 }
 
 func (h *heardStage) Fresh() bool {
@@ -68,7 +69,14 @@ func (h *heardStage) Taken() uint64 { own, _ := h.Own(); return own.Taken }
 func (h *heardStage) Proof() (transport.Proof, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return transport.Proof{}, h.filled
+	return h.proof, h.filled
+}
+
+// prove has its way be filled, which stands as p says.
+func (h *heardStage) prove(p transport.Proof) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.proof, h.filled = p, true
 }
 
 // heardChain is a chain of such a stage.

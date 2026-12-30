@@ -238,7 +238,9 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	agent.Lock()
 	name := agent.name
 	agent.Unlock()
-	s.server = &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: log, Agent: name}
+	// What the control API has to tell goes to the engine's log, which is the one that the app
+	// shows and its user sends to whoever helps, and from there to the app's own.
+	s.server = &control.Server{Engine: eng, Store: st, Version: version.String("novra"), Logger: eng.Logger(), Agent: name}
 	s.engine, s.cancel = eng, cancel
 	events := eng.Subscribe()
 	s.done.Add(3)
