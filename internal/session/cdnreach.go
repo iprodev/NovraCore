@@ -138,6 +138,12 @@ func goodLeft(key string, at transport.Address) time.Duration {
 	return max(goodFor-time.Since(v.(goodAt).answered), 0)
 }
 
+// A network that cuts a connection for the name in its first message says so at once, and one such
+// word in so many is lost. Where most of the addresses were cut so, one that hears nothing for
+// unheardFor, or for four times as long as any of those took, was cut as well: once each had its
+// turn it is waited for no longer.
+const unheardFor = 3 * time.Second
+
 // cdnAt is where a connection to a CDN was made, as cdnGood has it.
 type cdnAt struct {
 	key string // "": there is no other
@@ -282,6 +288,10 @@ func (p cdnPlaces) inTurn(ctx context.Context) (list []transport.Address, key st
 // called off once one answered.
 var errAnotherAnswered = errors.New("another address answered")
 
+// errUnheard is why the tries of the last addresses are called off once most of the others were
+// cut.
+var errUnheard = errors.New("most addresses were cut at the hello, and nothing was heard of the others")
+
 // say says in the log how far a try of the address at got, by the steps
 // it went through (phase), and how it ended: where a network stops a way
 // through a CDN, whether by the address, by the hello or by what follows,
@@ -301,6 +311,8 @@ func (p cdnPlaces) say(ctx context.Context, log *slog.Logger, at transport.Addre
 	case err == nil:
 	case errors.Is(context.Cause(ctx), errAnotherAnswered):
 		attrs = append(attrs, "ended", "another address answered")
+	case errors.Is(context.Cause(ctx), errUnheard):
+		attrs = append(attrs, "ended", "most of the others were cut")
 	case errors.Is(ctx.Err(), context.Canceled):
 		attrs = append(attrs, "ended", "called off")
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -349,19 +361,18 @@ func (p cdnPlaces) far(steps map[string]int, err error) string {
 func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try func(context.Context, transport.Address) (T, error), letGo func(T)) (T, cdnAt, error) {
 	var none T
 	list, key := p.addresses(ctx)
-	// Each try is said in the log with how far it got.
-	said := func(ctx context.Context, at transport.Address) (T, error) {
-		if p.host == "" {
-			return try(ctx, at)
-		}
+	// Each try is said in the log with how far it got, by its steps, which ctx carries.
+	said := func(ctx context.Context, steps *phase.Phases, at transport.Address) (T, error) {
 		start := time.Now()
-		ctx, steps := phase.Branch(ctx)
 		made, err := try(ctx, at)
-		p.say(ctx, log, at, steps.Milliseconds(), time.Since(start), err)
+		if p.host != "" {
+			p.say(ctx, log, at, steps.Milliseconds(), time.Since(start), err)
+		}
 		return made, err
 	}
 	if len(list) == 1 {
-		made, err := said(ctx, list[0])
+		ctx, steps := phase.Branch(ctx)
+		made, err := said(ctx, steps, list[0])
 		return made, cdnAt{}, err
 	}
 	stagger := min(cdnStagger, cdnSpread/time.Duration(len(list)))
@@ -383,12 +394,32 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 	defer cancel(nil)
 	type result struct {
 		made T
-		at   transport.Address
+		n    int // whose, in list
 		took time.Duration
 		err  error
 	}
 	results := make(chan result, len(list))
 	started, failed := 0, 0
+	// under are the steps of those under way; cuts, how many were cut at the hello, which took
+	// slowest at the longest; and unheard is due once the rest are waited for no longer.
+	under, cuts, slowest := make([]*phase.Phases, len(list)), 0, time.Duration(0)
+	unheard := time.NewTimer(time.Hour)
+	defer unheard.Stop()
+	waits := func() (left time.Duration, till bool) {
+		if started < len(list) || 2*cuts < len(list) {
+			return time.Hour, false
+		}
+		for _, steps := range under {
+			switch {
+			case steps == nil:
+			case steps.Done(phase.Answer):
+				return time.Hour, false
+			default:
+				left = max(left, max(unheardFor, 4*slowest)-steps.Still())
+			}
+		}
+		return left, true
+	}
 	// The others that finish anyway are let go.
 	drain := func(left int) {
 		go func() {
@@ -403,30 +434,39 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 	next := time.NewTimer(0)
 	defer next.Stop()
 	for {
+		left, _ := waits()
+		unheard.Reset(left)
 		select {
 		case <-next.C:
 			if started < len(list) {
-				at := list[started]
+				n := started
+				ctx, steps := phase.Branch(ctx)
+				under[n] = steps
 				started++
 				go func() {
 					began := time.Now()
-					made, err := said(ctx, at)
-					results <- result{made, at, time.Since(began), err}
+					made, err := said(ctx, steps, list[n])
+					results <- result{made, n, time.Since(began), err}
 				}()
 				if next.Reset(apart()); started == 1 {
 					next.Reset(alone)
 				}
 			}
 		case r := <-results:
+			at := list[r.n]
 			if r.err == nil {
 				cancel(errAnotherAnswered)
 				drain(started - failed - 1)
-				return r.made, cdnAt{key, goodAt{at: r.at, afterSix: !isSix(r.at) && slices.ContainsFunc(list[:started], isSix), takes: r.took}}, nil
+				return r.made, cdnAt{key, goodAt{at: at, afterSix: !isSix(at) && slices.ContainsFunc(list[:started], isSix), takes: r.took}}, nil
 			}
+			if steps := under[r.n]; cut(r.err) && steps.Done(phase.Connect) && (!steps.Done(phase.Answer) || carrier.NotTLS(r.err)) {
+				cuts, slowest = cuts+1, max(slowest, r.took)
+			}
+			under[r.n] = nil
 			failed++
 			errs = append(errs, r.err)
 			if ctx.Err() == nil {
-				cdnAt{key, goodAt{at: r.at}}.failed(false)
+				cdnAt{key, goodAt{at: at}}.failed(false)
 			}
 			if failed == len(list) {
 				if ctx.Err() != nil {
@@ -438,6 +478,18 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 				// None is on its way: the next at once.
 				next.Reset(0)
 			}
+		case <-unheard.C:
+			if left, till := waits(); !till || left > 0 || ctx.Err() != nil {
+				continue
+			}
+			for n, steps := range under {
+				if steps != nil {
+					cdnAt{key, goodAt{at: list[n]}}.failed(false)
+				}
+			}
+			cancel(errUnheard)
+			drain(started - failed)
+			return none, cdnAt{}, errors.Join(append(errs, errUnheard)...)
 		case <-ctx.Done():
 			drain(started - failed)
 			return none, cdnAt{}, ctx.Err()
