@@ -25,6 +25,7 @@ type chokingWay struct {
 	within atomic.Int64
 	slow   atomic.Int64 // how long the server's first word on each takes more
 	mute   atomic.Int32 // nothing goes through each so-manieth from its start; 0, none
+	alone  atomic.Bool  // one end does not hear that the other was closed
 	made   atomic.Int32
 
 	mu    sync.Mutex
@@ -88,7 +89,11 @@ func newChokingWay(t *testing.T, target string) *chokingWay {
 }
 
 func (w *chokingWay) pass(from, to net.Conn, choked *atomic.Bool, after int64, server bool) {
-	defer to.Close()
+	defer func() {
+		if !w.alone.Load() {
+			to.Close()
+		}
+	}()
 	buf := make([]byte, 16<<10)
 	var came int64
 	for {

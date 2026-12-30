@@ -36,7 +36,7 @@ func (o *newsOf) of(is func(n transport.WayNews) bool) []transport.WayNews {
 }
 
 func against(n transport.WayNews) bool { return n.Counted || n.Choked } // the way
-func leftSo(n transport.WayNews) bool  { return n.Left }
+func ended(n transport.WayNews) bool   { return n.Lost || n.Left }
 
 // sleptRig is a tunnel over w on which something was asked and answered.
 func sleptRig(t *testing.T, w *chokingWay, srv testServer) (tn *tunnel, stream net.Conn, news *newsOf) {
@@ -49,7 +49,25 @@ func sleptRig(t *testing.T, w *chokingWay, srv testServer) (tn *tunnel, stream n
 	}
 	t.Cleanup(func() { stream.Close() })
 	askEcho(t, stream, 2<<10)
+	settle(t, tn.current().d)
 	return tn, stream, news
+}
+
+// settle waits until nothing was under way on d's ways for a moment, nor due on them, as before
+// a device sleeps.
+func settle(t *testing.T, d *durable) {
+	t.Helper()
+	busy := time.Now()
+	for end := busy.Add(5 * time.Second); time.Since(busy) < 100*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+		d.mu.Lock()
+		if slices.ContainsFunc(d.ways, func(w *way) bool { return w.inflightLen > 0 || !w.pingAt.IsZero() || !d.dueSince(w).IsZero() }) {
+			busy = time.Now()
+		}
+		d.mu.Unlock()
+		if busy.After(end) {
+			t.Fatal("something is under way still")
+		}
+	}
 }
 
 // The device slept, and its connection does not answer once it is awake. That is held against
@@ -93,14 +111,11 @@ func TestAConnectionThatWasSleptThrough(t *testing.T) {
 				t.Errorf("%d connections, want 2", n)
 			}
 			// The one before is waited for as long again as it was silent, where it may yet answer.
-			for end := time.Now().Add(8 * time.Second); time.Now().Before(end) && len(news.of(against))+len(news.of(leftSo)) == 0; {
+			for end := time.Now().Add(8 * time.Second); time.Now().Before(end) && len(news.of(ended)) == 0; {
 				time.Sleep(20 * time.Millisecond)
 			}
-			if got := news.of(against); len(got) != tc.counted {
-				t.Errorf("%d held against the way, want %d: %+v", len(got), tc.counted, got)
-			}
-			if got := news.of(leftSo); len(got) != 1-tc.counted {
-				t.Errorf("told of %d connections let go, want %d: %+v", len(got), 1-tc.counted, got)
+			if got := news.of(ended); len(got) != 1 || len(news.of(against)) != tc.counted {
+				t.Errorf("the engine was told of %d connections that ended, want one, and held against the way or not: %v, %+v", len(got), tc.counted > 0, got)
 			}
 			tn.mu.Lock()
 			young := tn.lane0().young
@@ -150,7 +165,7 @@ func TestNoConnectionIsMadeForWakingAlone(t *testing.T) {
 	_, stream, _ := sleptRig(t, w, srv)
 	w.stopAll()
 	awake.Pretend(100 * time.Second)
-	time.Sleep(time.Second)
+	time.Sleep(600 * time.Millisecond) // it is pinged after 1.2 s at the soonest
 	if n := w.made.Load(); n != 1 {
 		t.Errorf("%d connections, nothing having been asked", n)
 	}
@@ -169,6 +184,7 @@ func TestASessionThatIsGoneWhenTheDeviceWakes(t *testing.T) {
 	w := newChokingWay(t, srv.addr)
 	tn, stream, news := sleptRig(t, w, srv)
 	w.stopAll()
+	w.alone.Store(true)
 	srv.sessions.mu.Lock()
 	var kept []*durable
 	for _, s := range srv.sessions.byName {
