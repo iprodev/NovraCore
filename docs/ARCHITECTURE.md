@@ -1459,7 +1459,11 @@ bytes:
   that answered last, then the user's, then the link's, then the CDN's
   name, each given 1.2 s alone before the next is tried beside it (less
   when there are many: all are under way within 6 s), the name it asks
-  for always the server's. `cdn.scan` looks for such
+  for always the server's. Where at least half of them are cut as they show
+  it, one that hears nothing was cut as well, the word of it being lost: once
+  each had its turn it is waited for three seconds, or four times as long as
+  those took, and not for the minute that making a way is given (core
+  v0.107.0). `cdn.scan` looks for such
   addresses in the CDN's ranges (Cloudflare's by default): a handshake
   for the name at each of a few hundred, in as many /24s, then the way
   itself carried through the soonest. An XHTTP way through a CDN takes
@@ -3162,7 +3166,11 @@ connection that stopped is not to be waited for.
   not blamed. A way over DNS is not filled: that alone would take it long.
   Connecting, a choked way is not taken, and the next is tried; where every
   way that connects is choked and no other does, the one that brought the
-  most is taken all the same. A ping says `choked` of such a way, and gives
+  most is taken all the same. What is tried last may hang then, a connection
+  that was stopped without a word or to an address that does not answer: once
+  nothing was done in any of them for ten seconds they are called off, and not
+  waited for until their minute is over (core v0.107.0,
+  `internal/engine/hangs.go`). A ping says `choked` of such a way, and gives
   it no time.
 - *A stopped connection is made again.* The session's stage finds that its
   way stopped by what is due on it: an answer to a stream's bytes, or to a
@@ -3368,25 +3376,25 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   packets the session goes to another way. What the release before remembered of short ones
   over SSH is forgotten (`staysWhole`, `limits.Whole`).
 - *In connecting.* Where one way after another comes up and is stopped so, of two kinds or
-  forms, and one of them with no name of its own to be seen, a way that carries on is looked
-  for for ten seconds; then the one of those stopped whose connections would carry the most
-  each is made again over short ones, beside the others, which go on: some of them come to
-  nothing after a minute only, with UDP closed. As it may hang the next of them is begun
-  after three seconds, or as it fails. The first that connects has the session, and
-  the others are tried beside it. The first of a kind has to show that short connections
-  carry there: it is filled with 24 KB, which takes several of them, and is not taken where
-  that takes longer than three seconds; the way goes over none for a while then (*Each way
-  for itself*, below). So it is
-  wherever one is about to have the session, and not again once they were seen to carry; and
-  where nothing else connects one is taken whatever it brings, as a whole connection is. One
-  each of whose connections would carry no more than the least that is worth it, XHTTP's in
-  most cases, has its turn ten seconds after the others: a CDN's or another that is stopped
-  a little later does better. (With them, since core v0.106.0, where nothing is left to try
-  but the next names of ways behind a decoy: these go on beside it.) Not where so little
-  would be left for each that it is not worth it; and where fewer than 36 packets get through only once the others came to
-  nothing, those over DNS among them, as short ones may not do there either. The next time
-  such a way has its turn after the others that worked on that network lately and one that
-  was not tried on it, and before those that failed.
+  forms, or behind two names of a decoy (core v0.107.0), and one of them with no name of its own
+  to be seen, a way that carries on is looked for for ten seconds; then the one of those stopped
+  whose connections would carry the most each is made again over short ones, beside the others,
+  which go on: some of them come to nothing after a minute only, with UDP closed. As it may hang
+  the next of them is begun after three seconds, or as it fails. The first that connects has the
+  session, and the others are tried beside it. The first of a kind has to show that short
+  connections carry there: it is filled with 24 KB, which takes several of them, and is not
+  taken where that takes longer than three seconds; the way goes over none for a while then
+  (*Each way for itself*, below). So it is wherever one is about to have the session, and not
+  again once they were seen to carry; and where nothing else connects one is taken whatever it
+  brings, as a whole connection is. One each of whose connections would carry no more than the
+  least that is worth it, XHTTP's in most cases, has its turn ten seconds after the others: a
+  CDN's or another that is stopped a little later does better. (With them, since core v0.106.0,
+  where nothing is left to try but the next names of ways behind a decoy: these go on beside
+  it.) Not where so little would be left for each that it is not worth it; and where fewer than
+  36 packets get through only once the others came to nothing, those over DNS among them, as
+  short ones may not do there either. The next time such a way has its turn after the others
+  that worked on that network lately and one that was not tried on it, and before those that
+  failed.
 - *Ahead of DNS.* Each connection of such a kind brings little, so where a way over DNS
   carried on the network too it would come after those (*Kinds that carry little*, above).
   Not where 36 packets or more get through and its server takes short ones: one way of each

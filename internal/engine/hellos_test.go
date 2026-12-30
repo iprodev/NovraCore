@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -806,6 +807,104 @@ func TestWhereOnlyNamesAreLeft(t *testing.T) {
 	is("nothing at all is left", false)
 	if told != 1 {
 		t.Errorf("told %d times of one that is made again behind another name", told)
+	}
+}
+
+// What is left of a round is called off where each of it hangs, once a way came up in it, to be
+// stopped: not before one did, nor while anything is done in one of them, or one is up and it is
+// yet to be told whether it carries, or goes by a time of its own.
+func TestWhatIsLeftIsCalledOffWhereItHangs(t *testing.T) {
+	const most = 10 * time.Second
+	c := novraChain(t, "tls", map[string]any{"server": "203.0.113.2:443", "hello": map[string]any{"as": config.FormSplit}})
+	dns := config.Chain{Carrier: config.Stage{Type: "dns"}}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRound()
+		type one struct {
+			ctx         context.Context
+			steps       *phase.Phases
+			made, ended func()
+		}
+		begin := func(index int, c config.Chain) (o one) {
+			o.steps = phase.New()
+			o.ended = r.begins(index, c, o.steps)
+			o.ctx, o.made = r.making(t.Context(), o.steps)
+			return o
+		}
+		is := func(when string, want int) {
+			t.Helper()
+			if got := r.callOff(most); got != want {
+				t.Errorf("%s: %d were called off, not %d", when, got, want)
+			}
+		}
+		a, b := begin(1, c), begin(2, c)
+		over := begin(3, dns)
+		over.steps.Mark(phase.Connect)
+		time.Sleep(time.Minute)
+		is("nothing came up", 0)
+		r.went(0, nil, proof{})
+		up := begin(4, c)
+		is("one has just begun", 0)
+		up.made()
+		time.Sleep(most)
+		is("and is up, not told of yet", 0)
+		up.ended()
+		b.steps.Mark(phase.Connect)
+		time.Sleep(most - time.Second)
+		is("something was done in one nine seconds ago", 0)
+		time.Sleep(time.Second)
+		is("nothing was in either for ten", 2)
+		for _, o := range []one{a, b} {
+			if !errors.Is(context.Cause(o.ctx), errHangs) || why(errHangs) != "timeout" {
+				t.Errorf("called off for %v", context.Cause(o.ctx))
+			}
+			o.made()
+			o.ended()
+		}
+		if over.ctx.Err() != nil {
+			t.Error("one over DNS, which has a race of its own, was called off")
+		}
+		is("nothing is left", 0)
+	})
+}
+
+// Short connections are looked for beside the other ways once those of two were stopped after few
+// packets, one of them with no name of its own to be seen; and a way behind a decoy that showed
+// one name after another says as much, not one that showed the same again.
+func TestWhatSaysThatConnectionsAreStoppedAfterFew(t *testing.T) {
+	way := func(kind, form string) config.Chain {
+		o := map[string]any{"server": "192.0.2.1:443", "host": "cdn.example.test", "path": "/x", "fragment": false}
+		if hellos.Hides(form) {
+			o["hello"] = map[string]any{"as": form}
+		}
+		return novraChain(t, kind, o)
+	}
+	type stop struct {
+		kind, form, shown string
+		packets           int
+	}
+	for _, tc := range []struct {
+		what  string
+		stops []stop
+		ok    bool
+	}{
+		{"one way", []stop{{"cdn", config.FormWhole, "", 45}}, false},
+		{"two that show their name", []stop{{"cdn", config.FormWhole, "", 45}, {"xhttp", config.FormWhole, "", 45}}, false},
+		{"and one that does not", []stop{{"cdn", config.FormWhole, "", 45}, {"cdn", config.FormSplit, "", 45}}, true},
+		{"a decoy", []stop{{"cdn", config.FormDecoy, "a.test", 45}}, false},
+		{"the same again", []stop{{"cdn", config.FormDecoy, "a.test", 45}, {"cdn", config.FormDecoy, "a.test", 41}}, false},
+		{"that showed another name", []stop{{"cdn", config.FormDecoy, "a.test", 45}, {"cdn", config.FormDecoy, "b.test", 41}}, true},
+		{"after many packets", []stop{{"cdn", config.FormDecoy, "a.test", 45}, {"cdn", config.FormDecoy, "b.test", 700}}, false},
+	} {
+		r := newRound()
+		for i, s := range tc.stops {
+			c, p := way(s.kind, s.form), proof{}
+			p.count.Passed = s.packets
+			r.stoppedSoon(c, s.shown, p)
+			r.went(i, nil, p)
+		}
+		if _, ok := r.takeShort(func(silentWay) int { return 1 }); ok != tc.ok {
+			t.Errorf("%s: %v", tc.what, ok)
+		}
 	}
 }
 
