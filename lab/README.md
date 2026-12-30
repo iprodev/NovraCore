@@ -150,3 +150,13 @@ in memory, in no time (`testing/synctest`): put it into the core as
 `internal/session/sim_test.go`, and `simsum.py SEEDS` gives the medians of each case; `SIMTAIL=0.05`
 has so many of the lost packets wait for TCP's timer, and the cases `stands-…` stop one connection
 now and then. `build.sh NAME CORE SERVER` builds both ends from the trees given.
+
+For core v0.106.0, in which decoys go again (from v0.100.0 on none did, and nothing here told):
+`onlydecoys.sh RUNS CLIENT:SERVER…` is a network that resets the CDN's own name and leaves nothing
+open but TCP to it, with a link in the forms `whole`, `decoy` and `split`: how soon each is
+connected, over what, and how far each address was found to be, which is 14 there (13 routers
+and the server) and never 1. `updated.sh` puts a phone on it whose app is an older one, and then
+updates it, with all that the older one left in its memory. `cheap.py` has the three forms as
+well on networks that stop nothing or stop each connection after few packets (`l35`, `lok`, …),
+and with the CDN's name stopped too (`n35`, `nok`, …); the nets that end in `s` are for how soon
+the first connection is there, those that begin with `r` with all the ways of our own servers.

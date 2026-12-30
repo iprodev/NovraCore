@@ -39,6 +39,20 @@ signed=direct+' -own-chain 2800'  # the same, its certificate from an authority,
 for k,v in {'a35':'35-51','a24':'24-30','a27':'27-68','a120':'111-171'}.items(): N[k]=(f'{line} {signed} {c}{v}',60)
 N['a35d']=(f'{line} {signed} {c}35-51 -download 60',60); N['aok']=(f'{line} {signed}',60); N['a35r']=(f'{bad} {signed} {c}35-51',60); N['aokd']=(f'{line} {signed} -download 60',60); N['a120d']=(f'{line} {signed} {c}111-171 -download 60',60)
 for f in ('split','records','disorder','oob','decoy'): N['af-'+f]=(f'{line} -kinds tls -own-chain 2800 -forms {f} {c}35-51',60)
+three='-forms whole,decoy,split'  # as the links have them since 28 December
+N.update({'l35':(f'{line} -kinds cdn {three} -dark server,cdn-udp {c}35-51',60),'lx35':(f'{line} -kinds xhttp {three} -dark server,cdn-udp {c}35-51',60),'lt35':(f'{line} -kinds tls {three} {c}35-51',60),
+ 'lok':(f'{line} -kinds cdn {three} -dark server,cdn-udp',60),'lxok':(f'{line} -kinds xhttp {three} -dark server,cdn-udp',60),'ltok':(f'{line} -kinds tls {three}',60),
+ # and where the CDN's name is stopped as well, so that behind a decoy alone does one get through
+ 'n35':(f'{line} -kinds cdn {three} -dark server,cdn-udp {c}35-51 -resets cdn.lab.test -hops 13 -cdns 33',60),'nx35':(f'{line} -kinds xhttp {three} -dark server,cdn-udp {c}35-51 -resets cdn.lab.test -hops 13 -cdns 33',60),
+ 'nok':(f'{line} -kinds cdn {three} -dark server,cdn-udp -resets cdn.lab.test -hops 13 -cdns 33',60),'nxok':(f'{line} -kinds xhttp {three} -dark server,cdn-udp -resets cdn.lab.test -hops 13 -cdns 33',60)})
+# how soon it is connected the first time, there and where each connection is let through longer
+for k in ('l35','lx35','lt35'): N[k+'s']=(N[k][0],4)
+N['l120s']=(f'{line} -kinds cdn {three} -dark server,cdn-udp {c}111-171',4); N['l24s']=(f'{line} -kinds cdn {three} -dark server,cdn-udp {c}24-30',4)
+N['l35ms']=(f'{line} -kinds cdn {three} -dark server,cdn-udp {c}35-51 -cdns 33 -hops 13',4)
+# the same with all the ways of the project's own servers: through the CDN alone, and with the server's own address open
+N['r35s']=(f'{line} -way real-true-dns -dark server,cdn-udp {c}35-51 -shut {itself}',4); N['ro35s']=(f'{line} -way real-true-dns {c}35-51 -dark cdn-udp,udp',4)
+N['r35ms']=(f'{line} -way real-true-dns -dark server,cdn-udp {c}35-51 -shut {itself} -cdns 33 -hops 13',4); N['rok']=(f'{line} -way real-true-dns',4); N['rcdn']=(f'{line} -way real-true-dns -dark server,cdn-udp',4)
+N['rn']=(f'{line} -way real-true-dns -dark server,cdn-udp -shut {itself} -resets cdn.lab.test -cdns 33 -hops 13',4)
 done=set()
 if OUT.exists():
     for l in OUT.open(): j=json.loads(l); done.add((j['net'],j['build'],j['run']))
