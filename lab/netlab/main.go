@@ -62,6 +62,8 @@ type options struct {
 	openAt, spareAt, darkFor        time.Duration
 	ruleAt                          time.Duration
 	sleep                           string
+	clockGoesOn                     bool
+	quietFrom                       time.Duration
 	idle                            bool
 	ran                             *exec.Cmd // the server
 	verbose                         bool
@@ -191,7 +193,9 @@ func main() {
 	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
 	flag.DurationVar(&o.openAt, "open-at", 0, "when the rule ends")
 	flag.DurationVar(&o.ruleAt, "rule-at", 0, "when, after the user is there, the rule begins, counting from then on; from the beginning, if not given")
-	flag.StringVar(&o.sleep, "sleep", "", "`at/for`: when the client's machine sleeps, and how long")
+	flag.StringVar(&o.sleep, "sleep", "", "`at/for`: when the client's machine sleeps, and how long; several with commas")
+	flag.BoolVar(&o.clockGoesOn, "clock-goes-on", false, "with -sleep: the client's own clock goes on meanwhile, as of a program that is stopped on a machine that is not; or it is not built with the lab's overlay")
+	flag.DurationVar(&o.quietFrom, "quiet-from", 0, "the user is silent from then on till the client's machine woke, with -sleep")
 	flag.BoolVar(&o.idle, "idle", false, "the user does nothing, but for a message a second in the last ten")
 	flag.BoolVar(&o.verbose, "v", false, "")
 	flag.StringVar(&o.name, "name", "", "what the run is called")
@@ -433,7 +437,12 @@ func run(o *options) error {
 	}
 	log := filepath.Join(work, "client.log")
 	began := time.Now()
-	c, err := cl.start(log, []string{"SSL_CERT_FILE=" + ca, "HOME=" + o.home, "XDG_CONFIG_HOME=" + o.home, "XDG_STATE_HOME=" + o.home, "XDG_CACHE_HOME=" + o.home},
+	naps, held, err := newSleeps(o)
+	if err != nil {
+		return err
+	}
+	l.down.asleep = &l.asleep
+	c, err := cl.start(log, append([]string{"SSL_CERT_FILE=" + ca, "HOME=" + o.home, "XDG_CONFIG_HOME=" + o.home, "XDG_STATE_HOME=" + o.home, "XDG_CACHE_HOME=" + o.home}, held...),
 		o.client, "connect", "-v", "-listen", "127.0.0.1:1080", link)
 	if err != nil {
 		return err
@@ -495,7 +504,7 @@ func run(o *options) error {
 			l.open.Store(false)
 		})
 	}
-	u := &user{cl: cl, began: since, took: map[int]time.Duration{}}
+	u := &user{cl: cl, began: since, took: map[int]time.Duration{}, woken: make(chan struct{}, 1), quietFrom: o.quietFrom}
 	ctx, cancel := context.WithTimeout(context.Background(), o.lasts)
 	defer cancel()
 	if o.natAt != "" {
@@ -542,18 +551,7 @@ func run(o *options) error {
 	if o.upload > 0 || o.download > 0 {
 		u.moves(ctx, cancel, o)
 	}
-	var slept string
-	if o.sleep != "" {
-		at, long := span(o.sleep, "/")
-		time.AfterFunc(at, func() {
-			before := u.count()
-			c.Process.Signal(syscall.SIGSTOP)
-			time.Sleep(long)
-			c.Process.Signal(syscall.SIGCONT)
-			woke := time.Now()
-			slept = u.afterSleep(before, woke)
-		})
-	}
+	naps.begin(c, l, u)
 	before, serverBefore := cpuOf(c.Process.Pid), cpuOf(o.ran.Process.Pid)
 	if o.cpu && o.idle {
 		// Once what comes with connecting is over, and before the last ten
@@ -593,7 +591,7 @@ func run(o *options) error {
 	if o.keptServer != "" {
 		os.WriteFile(o.keptServer, sb, 0o644)
 	}
-	report(o, u, l, b, connected, since, slept, turnedAway(sb))
+	report(o, u, l, b, connected, since, naps.told(), turnedAway(sb))
 	if len(o.resolvers) > 0 {
 		fmt.Printf("%-34s %s\n", "", o.port53.told(o.resolvers))
 	}
@@ -1016,6 +1014,16 @@ type user struct {
 	// big is what is downloaded, or uploaded; upBeside, what is uploaded beside a download.
 	big, upBeside  move
 	names, overTLS asked
+	// asleep: the phone is, and the user does nothing on it; woken is told once it woke.
+	// quietFrom is from when, till then, the user does nothing either; awake, that it woke.
+	asleep, awake atomic.Bool
+	woken         chan struct{}
+	quietFrom     time.Duration
+}
+
+// away reports whether the user leaves the phone alone.
+func (u *user) away() bool {
+	return u.asleep.Load() || u.quietFrom > 0 && !u.awake.Load() && time.Since(u.began) >= u.quietFrom
 }
 
 // pagePause is how long the user looks at a page before the next; pageWhole, that it is one
@@ -1093,8 +1101,11 @@ func (u *user) chat(ctx context.Context, idle bool) {
 			}
 			return
 		case <-tick.C:
+		case <-u.woken:
+			u.awake.Store(true)
+			tick.Reset(messageEvery)
 		}
-		if idle && time.Until(end) > 10*time.Second {
+		if idle && !u.awake.Load() && time.Until(end) > 10*time.Second || u.away() {
 			continue
 		}
 		o := conn.Load()
@@ -1133,6 +1144,13 @@ func (u *user) chat(ctx context.Context, idle bool) {
 
 func (u *user) browse(ctx context.Context) {
 	for ctx.Err() == nil {
+		if u.away() {
+			select {
+			case <-ctx.Done():
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
 		began := time.Now()
 		ok := u.page(ctx)
 		if ctx.Err() != nil && !ok {
@@ -1213,24 +1231,6 @@ func (u *user) page(ctx context.Context) bool {
 }
 
 func (u *user) count() int { u.mu.Lock(); defer u.mu.Unlock(); return len(u.sent) }
-
-// afterSleep waits for the first message answered of those sent after the
-// machine woke, and says how long that was.
-func (u *user) afterSleep(before int, woke time.Time) string {
-	for time.Since(woke) < 60*time.Second {
-		u.mu.Lock()
-		for i := before; i < len(u.sent); i++ {
-			if d, ok := u.took[i]; ok && u.sent[i].After(woke) {
-				s := fmt.Sprintf("answered again %.1f s after it woke", u.sent[i].Add(d).Sub(woke).Seconds())
-				u.mu.Unlock()
-				return s
-			}
-		}
-		u.mu.Unlock()
-		time.Sleep(20 * time.Millisecond)
-	}
-	return "no answer within a minute after it woke"
-}
 
 // turnedAway is how many connections the server says it turned away, for their device had as
 // many as it may. It says so some time after the first of them (seatSays in the core; the

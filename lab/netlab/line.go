@@ -29,6 +29,8 @@ type line struct {
 	standsEvery, standsFor time.Duration
 	began                  time.Time
 	open                   atomic.Bool // the rule holds no more
+	// asleep: the client's machine sleeps (sleep.go), and nothing goes or comes.
+	asleep atomic.Bool
 	// hops is how many routers there are to the server's end, the filter at the
 	// filterAt'th; each takes one off what a packet of the client's may go
 	// through, and, says, tells of one that ended there.
@@ -125,6 +127,8 @@ type pipe struct {
 	loss  float64
 	free  time.Time // when the line has sent what it was given
 	bytes atomic.Int64
+	// asleep, if not nil, says that nobody takes what comes.
+	asleep *atomic.Bool
 }
 
 // backlog is how much a line holds back before it drops.
@@ -176,6 +180,9 @@ func (p *pipe) run() {
 		if d := time.Until(it.at); d > 0 {
 			time.Sleep(d)
 		}
+		if p.asleep != nil && p.asleep.Load() {
+			continue
+		}
 		p.bytes.Add(int64(len(it.b)))
 		p.out.Write(it.b)
 	}
@@ -190,6 +197,9 @@ func (l *line) read(from *os.File, up bool) {
 		}
 		now := time.Now()
 		if l.standsEvery > 0 && now.Sub(l.began)%l.standsEvery > l.standsEvery-l.standsFor {
+			continue
+		}
+		if up && l.asleep.Load() {
 			continue
 		}
 		if !l.port53.passes(b[:n], up) {
