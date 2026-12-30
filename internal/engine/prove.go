@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/phase"
@@ -67,6 +68,10 @@ const provesTaken = 32 << 10
 // the first bytes.
 var errChoked = errors.New("the network stopped the connection after its first packets")
 
+// errSlept is a way that came up, and went silent as the device slept: that says nothing of it,
+// and counts for nothing.
+var errSlept = errors.New("the device slept meanwhile")
+
 // proof is how a way fared, and what went and came on it by then.
 type proof struct {
 	health health
@@ -80,6 +85,10 @@ type proof struct {
 // counts reports whether the way counts as one that worked, having
 // connected: it carried what it was filled with, or was not filled.
 func (p proof) counts() bool { return p.health == healthy || p.health == healthUnknown && !p.asked }
+
+// slept reports whether the device slept since the way was last heard of: whether the network
+// stopped it is not known then.
+func (p proof) slept() bool { return awake.Through(p.heard.Add(-p.lived), p.heard, time.Now()) > 0 }
 
 // said is what a log says of whether the way carries.
 func (p proof) said() string {
@@ -144,7 +153,9 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 			out.health = healthy
 			return out
 		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= silentMost(p) && !movingOf(ch):
-			out.health = choked
+			if !out.slept() {
+				out.health = choked
+			}
 			return out
 		case doubt != nil && (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= max(knob(&provesDoubt), 3*p.RTT, 3*p.Behind):
 			doubt()
@@ -198,6 +209,9 @@ func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets [
 	wentSilent := func() (proof, error) {
 		if now, ok := provesOf(ch); ok {
 			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+		}
+		if p.slept() {
+			return p, errSlept
 		}
 		p.health = choked
 		return p, errChoked
@@ -664,7 +678,7 @@ func (e *Engine) settle(ctx context.Context, s *session, network string, r *roun
 				return
 			}
 			own, ok := ownOf(w.ch)
-			if !silentSince(ctx, w.ch, w.p.heard) {
+			if !silentSince(ctx, w.ch, w.p.heard) || w.p.slept() {
 				return
 			}
 			if !ok {

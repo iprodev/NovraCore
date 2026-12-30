@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/wire"
 )
 
@@ -121,9 +122,6 @@ const (
 	// tellsFor is for how long the far end is told, with each acknowledgement, that a
 	// connection was late.
 	tellsFor = 2 * time.Second
-	// slept: a clock on the wall that went on so much longer than the machine's own says
-	// that it slept.
-	slept = 5 * time.Second
 )
 
 // The frames: a type byte, a two-byte big-endian length, the payload.
@@ -1119,7 +1117,7 @@ func (s *Stream) tend() {
 			s.mu.Unlock()
 			return
 		}
-		if now.Round(0).Sub(last.Round(0))-now.Sub(last) >= slept {
+		if awake.Slept(last, now) >= awake.Nap {
 			// The machine slept, and what it had is not what it left.
 			for _, c := range slices.Clone(s.conns) {
 				s.drop(c)

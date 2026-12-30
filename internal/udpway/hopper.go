@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/deadline"
 	"github.com/iprodev/novracore/internal/wire"
 )
@@ -156,6 +157,12 @@ func (f *flow) passed() int { return int(f.passedUp.Load() + f.down.Load()) }
 // last is when a packet last came on f, or went first.
 func (f *flow) last() time.Time { return time.Unix(0, max(f.heard.Load(), f.began.Load())) }
 
+// slept reports whether the device slept since a packet last came on f: that none comes is for
+// that then, and says nothing of the network.
+func (f *flow) slept(now time.Time) bool {
+	return awake.Through(time.Unix(0, f.began.Load()), f.last(), now) > 0
+}
+
 // silent is a port on which nothing came any more, though an answer was due.
 type silent struct {
 	f       *flow
@@ -233,7 +240,7 @@ func (h *Hopper) moveLocked(stopped bool) *flow {
 	}
 	f := h.flowTo(s, h.take())
 	switch {
-	case was.lent && was.heard.Load() == 0:
+	case was.lent && was.heard.Load() == 0 && !was.slept(time.Now()):
 		f.after = leftMute
 	case stopped && !was.call:
 		f.after = leftStopped
@@ -374,7 +381,8 @@ func (h *Hopper) InARow() int { return int(h.inARow.Load()) }
 // Stopped has the next packet go to another port: nothing comes on this one
 // any more, though an answer is due. Whether the network stopped it is known
 // once the next answers: where that is silent too the line may be stalling,
-// and nothing is learned; nor where something comes on this one after all.
+// and nothing is learned; nor where something comes on this one after all, or the
+// device slept since something did.
 func (h *Hopper) Stopped() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -385,7 +393,7 @@ func (h *Hopper) Stopped() {
 	h.inARow.Add(1)
 	f := h.on.Load()
 	h.silent = nil
-	if heard := f.heard.Load(); heard > 0 {
+	if heard := f.heard.Load(); heard > 0 && !f.slept(time.Now()) {
 		h.silent = &silent{f: f, packets: f.passed(), lived: time.Duration(heard - f.began.Load())}
 	}
 	next := h.moveLocked(true)

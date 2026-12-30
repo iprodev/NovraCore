@@ -386,15 +386,16 @@ func (e *Engine) orderAll(chains []config.Chain, remembered, network string, now
 
 // noteRace counts a race's ending: the chain that connected, and those
 // that failed (not those called off because another connected, nor those
-// whose server refused the user: that is the account, not the way; those
-// that went silent once up are counted apart: settle).
+// whose server refused the user: that is the account, not the way; nor those
+// that went silent as the device slept; those that did so by themselves once
+// up are counted apart: settle).
 func (e *Engine) noteRace(network string, chains []config.Chain, won int, failures []failureOf, now time.Time) {
 	if won >= 0 {
 		e.note(network, chains[won], connectedOnce, now)
 	}
 	for _, f := range failures {
 		var refused *noise.RefusedError
-		if f.err == nil || errors.Is(f.err, context.Canceled) || errors.Is(f.err, errChoked) || errors.As(f.err, &refused) {
+		if f.err == nil || errors.Is(f.err, context.Canceled) || errors.Is(f.err, errChoked) || errors.Is(f.err, errSlept) || errors.As(f.err, &refused) {
 			continue
 		}
 		e.note(network, chains[f.index], failedOnce, now)

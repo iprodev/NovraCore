@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/iprodev/novracore/internal/awake"
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
@@ -179,6 +180,9 @@ type durableConfig struct {
 	// but where the network stops each connection after a second or two, this end is not told
 	// of each, and what it has to say went on one after another of those. 0: neither.
 	follows time.Duration
+	// sleeps: this end's machine may sleep, a phone or a laptop, and what is silent then
+	// was not stopped by the network (slept).
+	sleeps bool
 }
 
 // The client gives a way up sooner than the server, which waits longer
@@ -188,7 +192,7 @@ var (
 		window: 16 << 20, wayWindow: 4 << 20, queued: 900 * time.Millisecond, waits: 150 * time.Millisecond, yields: true, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
 		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
 		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second, pingJitter: 0.4,
-		soonPing: 800 * time.Millisecond, chokeAfter: 2500 * time.Millisecond,
+		soonPing: 800 * time.Millisecond, chokeAfter: 2500 * time.Millisecond, sleeps: true,
 	}
 	serverDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, queued: time.Second, waits: 500 * time.Millisecond, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
@@ -223,6 +227,7 @@ var (
 	errGone     = errors.New("session: the server no longer has this session")
 	errReplaced = errors.New("session: ended for a newer one of the same user")
 	errLeft     = errors.New("session: the way was let go")
+	errLapsed   = errors.New("session: the machine slept, and the far end gave the way up meanwhile")
 )
 
 // YoungFor is how long a way is young after it is made (durableConfig): a
@@ -254,6 +259,9 @@ type WayLoss struct {
 	// Idle and Short are transport.WayNews'.
 	Idle  time.Duration
 	Short *transport.ShortWay
+	// Slept is for how long the machine slept since the way was last heard of: it is lost for
+	// that, and not counted.
+	Slept time.Duration
 	// sent is what the log says of what this end sent on it (sends).
 	sent []any
 }
@@ -275,7 +283,11 @@ func sentOn(rw any) func() []any {
 // network that stops ways soon after they are made, or once they carry,
 // from one that went away.
 func (l *WayLoss) attrs() []any {
-	return append(append([]any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}, shortAttrs(l.Short)...), l.sent...)
+	attrs := []any{"why", lossOf(l.Err), "lived", roundTime(l.Lived), "carried", l.Carried, "silent for", roundTime(l.Silent), "ways left", l.Left}
+	if l.Slept > 0 {
+		attrs = append(attrs, "the device slept", roundTime(l.Slept))
+	}
+	return append(append(attrs, shortAttrs(l.Short)...), l.sent...)
 }
 
 func (l *WayLoss) Error() string { return l.Err.Error() }
@@ -332,6 +344,8 @@ func lossOf(err error) string {
 	switch {
 	case errors.Is(err, errSilent):
 		return "it went silent: a ping was not answered and nothing came"
+	case errors.Is(err, errLapsed):
+		return "the device slept, and the server gave it up meanwhile"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return "the other end closed it (or something on the way did)"
 	case errors.Is(err, syscall.ECONNRESET):
@@ -476,6 +490,9 @@ type way struct {
 	onChoke        func(*way)
 	chokeSaid      bool
 	dataAt, owedAt time.Time
+	// lapsed is for how long the machine slept where the connection is no more for that, and
+	// another is being made in its place (overslept); 0 where not.
+	lapsed time.Duration
 	// ports is wayOptions'; movedAt, when it last went on over another for
 	// nothing having come on the one it was on.
 	ports    ports
@@ -1082,6 +1099,9 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	// another way that it had read more: it has at least that.
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
+	if d.cfg.sleeps {
+		awake.Since(now) // it is made since the machine woke
+	}
 	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, made: min(o.made, madeMost), began: now, heard: now, progress: now}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
@@ -1220,7 +1240,7 @@ func (d *durable) retire(w *way) {
 		late := !w.gone && w.lastWord().Before(asked)
 		heard := d.lastWordSince(asked)
 		d.mu.Unlock()
-		if late && heard && w.limits != nil {
+		if late && heard && w.limits != nil && d.sleptOn(w) == 0 {
 			// Another answered, and it did not: the network stopped it as it was let go.
 			w.limits.Stopped(w.began, idle, w.usage())
 		}
@@ -1303,9 +1323,9 @@ func (d *durable) watchWrite(w *way) (stop func()) {
 		if over {
 			return
 		}
-		if d.blocked(w, began, time.Now()) {
+		if why := d.blocked(w, began, time.Now()); why != nil {
 			over = true
-			go d.loseCounted(w, errSilent, false)
+			go d.loseCounted(w, why, false)
 			return
 		}
 		t.Reset(every)
@@ -1323,12 +1343,12 @@ func (d *durable) watchWrite(w *way) (stop func()) {
 
 // blocked looks at w, a write to which has waited since began: it passes
 // it over where nothing has come on it since while another way answered,
-// and reports whether it is to be given up.
-func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
+// and returns why it is to be given up, where it is.
+func (d *durable) blocked(w *way, began, now time.Time) (why error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if w.gone || d.closed {
-		return false
+		return nil
 	}
 	w.look(now)
 	since := began
@@ -1347,11 +1367,15 @@ func (d *durable) blocked(w *way, began, now time.Time) (dead bool) {
 	if d.portStopped(w, since, now) {
 		d.nextPort(w, now)
 	}
-	if w.onChoke != nil && !w.chokeSaid && now.Sub(since) >= d.chokeAfter(w, now) && !d.trying(w, since, now) {
+	over := d.overslept(w, now)
+	if w.onChoke != nil && !w.chokeSaid && (over || now.Sub(since) >= d.chokeAfter(w, now) && !d.trying(w, since, now)) {
 		w.chokeSaid = true
 		go w.onChoke(w)
 	}
-	return now.Sub(w.heard) >= d.deadAfter(w)
+	if over && w.onChoke == nil || now.Sub(w.heard) >= d.deadAfter(w) {
+		return w.silentWhy()
+	}
+	return nil
 }
 
 // deadAfter is how long nothing is heard on w before it is given up.
@@ -1391,7 +1415,7 @@ func (d *durable) portSilentAfter(w *way) time.Duration {
 // ports: an answer is due on it since asked, and nothing at all comes on the
 // one it is on. Under mu.
 func (d *durable) portStopped(w *way, asked, now time.Time) bool {
-	return w.ports != nil && !w.leaving && w.ports.InARow() < portsInARow && now.Sub(asked) < portsWithin &&
+	return w.ports != nil && !w.leaving && w.lapsed == 0 && w.ports.InARow() < portsInARow && now.Sub(asked) < portsWithin &&
 		now.Sub(w.portQuiet(asked)) >= d.portSilentAfter(w)
 }
 
@@ -1422,7 +1446,7 @@ func (d *durable) nextPort(w *way, now time.Time) {
 // answer: on the port it is on, where packets came lately, or on another of its
 // server's. It is not taken for silent meanwhile. Under mu.
 func (d *durable) trying(w *way, asked, now time.Time) bool {
-	return w.ports != nil && !w.leaving && !asked.IsZero() && now.Sub(asked) < portsWithin &&
+	return w.ports != nil && !w.leaving && w.lapsed == 0 && !asked.IsZero() && now.Sub(asked) < portsWithin &&
 		(w.ports.InARow() < portsInARow || now.Sub(w.portQuiet(asked)) < d.portSilentAfter(w))
 }
 
@@ -1494,6 +1518,66 @@ func (d *durable) choked(w *way, now time.Time) bool {
 		return false
 	}
 	return w.movedAt.After(w.silentSince()) || now.Sub(w.owedSince()) >= d.chokeAfter(w, now)
+}
+
+// slept is for how long this end's machine slept since anything came on w; 0 where it did not.
+// That w is silent is for that then, and says nothing of the network. Under mu.
+func (d *durable) slept(w *way, now time.Time) time.Duration {
+	if !d.cfg.sleeps {
+		return 0
+	}
+	return awake.Through(w.began, w.lastWord(), now)
+}
+
+// sleptOn is slept, now.
+func (d *durable) sleptOn(w *way) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.slept(w, time.Now())
+}
+
+// lapseOf is for how long the machine slept where w's connection is no more for that (overslept);
+// 0 where not.
+func (d *durable) lapseOf(w *way) time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return w.lapsed
+}
+
+// lapsesAfter is for how long nothing is said on w before it is no more: the far end's QUIC ends
+// it then. Where TCP is below it is there for longer, but as good as gone: what the far end
+// sent meanwhile its system sends again only after as long again as it was not answered. One over
+// DNS the far end has for as long as any.
+func (w *way) lapsesAfter() time.Duration {
+	if w.last {
+		return serverDurable.deadAfter
+	}
+	return quicIdle
+}
+
+// overslept reports whether the machine slept for so long that w's connection is no more, or not
+// for long (lapsesAfter), and something is to go on it: another is made in its place at once
+// then, and not once it was silent for a while, nor after its server's other ports, none of which
+// knows it any more. Until something is to go it is left as it is: a phone in a pocket wakes for a
+// moment now and then, and makes no connection for that. It is told once. Under mu.
+func (d *durable) overslept(w *way, now time.Time) bool {
+	if w.lapsed > 0 || w.chokeSaid || w.leaving || w.short || w.pingAt.IsZero() && w.inflightLen == 0 {
+		return false
+	}
+	slept := d.slept(w, now)
+	if slept == 0 || slept+now.Sub(w.lastWord()) < w.lapsesAfter() {
+		return false
+	}
+	w.lapsed = slept
+	return true
+}
+
+// silentWhy is why w is lost, nothing having come on it for too long. Under mu.
+func (w *way) silentWhy() error {
+	if w.lapsed > 0 {
+		return errLapsed
+	}
+	return errSilent
 }
 
 // silentSince is since when w owes an answer to a ping and nothing has come:
@@ -1605,7 +1689,7 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 		return
 	}
 	w.gone = true
-	quiet, idle := time.Since(w.heard), w.idleBefore()
+	quiet, idle, slept := time.Since(w.heard), w.idleBefore(), d.slept(w, time.Now())
 	d.ways = slices.DeleteFunc(d.ways, func(o *way) bool { return o == w })
 	d.notes(w)
 	d.addResend(w.spans())
@@ -1636,10 +1720,10 @@ func (d *durable) drop(w *way, err error, lost, counted bool) {
 	if lost {
 		// A way that went silent lived until it was last heard.
 		lived := time.Since(w.began)
-		if errors.Is(err, errSilent) {
+		if errors.Is(err, errSilent) || errors.Is(err, errLapsed) {
 			lived = max(lived-quiet, 0)
 		}
-		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle, Short: w.shorts(), sent: sent}
+		loss := &WayLoss{Err: err, Lived: lived, Carried: w.carried.Load(), Received: w.got.Load(), Silent: quiet, Left: left, Counted: counted && slept == 0, Slept: slept, Count: count, Told: w.told.Load(), Made: w.began, Idle: idle, Short: w.shorts(), sent: sent}
 		if w.onLost != nil {
 			// Whose way it was says it was lost, as the user reads it.
 			go w.onLost(loss)
@@ -2765,18 +2849,21 @@ func (d *durable) writeLoop(w *way) {
 			// stalling. As a stall ends, every way answers again within a
 			// moment of the first, or a few seconds where that is over DNS
 			// (answeredForDNS).
-			if d.choked(w, now) {
+			over := d.overslept(w, now)
+			if w.onChoke != nil && over || d.choked(w, now) {
 				w.chokeSaid = true
 				go w.onChoke(w)
 			}
-			dead, counted := now.Sub(w.heard) >= d.deadAfter(w), false
+			// One over DNS is made again as any that is lost.
+			dead, counted := now.Sub(w.heard) >= d.deadAfter(w) || w.onChoke == nil && over, false
 			if q := d.quietAfter(w, now); q > 0 && !w.pingAt.IsZero() && now.Sub(w.askedAt) >= q && now.Sub(w.lastWord()) >= q && !d.trying(w, w.silentSince(), now) && d.answeredEnough(w, now) {
 				dead, counted = true, true
 			}
+			why := w.silentWhy()
 			d.mu.Unlock()
 			if dead {
 				rest()
-				d.loseCounted(w, errSilent, counted)
+				d.loseCounted(w, why, counted)
 				return
 			}
 			if sent == 0 {

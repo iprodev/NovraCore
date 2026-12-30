@@ -2135,12 +2135,13 @@ type watchNotes struct {
 // its own small words while what is asked gets no answer, and returns a
 // function that tells, once something was answered, whether it was that one
 // that answered, and has the way before counted. One that is silent the
-// stage itself makes again, and tells whether the line stalled. And one on which
-// nothing was heard for wokeAfter, though it is not known to owe anything, is that of a
-// device that slept: its connections are gone, and that says nothing of the network.
+// stage itself makes again, and tells whether the line stalled. And one that a device
+// slept through is gone for that, which says nothing of the network (sleptThrough); so is
+// one on which nothing was heard for wokeAfter, though it is not known to owe anything,
+// where the device's own clock went on meanwhile.
 func (n watchNotes) instead(ch *chain.Chain) (answered func()) {
 	before, had := ownOf(ch)
-	if n.stopped == nil || !had || before.Silent >= time.Second || !freshen(ch) || time.Since(before.Heard) >= wokeAfter {
+	if n.stopped == nil || !had || before.Silent >= time.Second || !freshen(ch) || sleptThrough(before) || time.Since(before.Heard) >= wokeAfter {
 		return func() {}
 	}
 	return func() {

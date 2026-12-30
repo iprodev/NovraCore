@@ -705,8 +705,13 @@ func (e *Engine) newsOf(s *session, network string, c config.Chain, n transport.
 
 // wayStopped counts own, a way of chain c on network, as one the network
 // stopped: nothing came on it, or only its own small words, while another
-// connection answered what it did not; and has the server told so.
+// connection answered what it did not; and has the server told so. Not one that the
+// device slept through.
 func (e *Engine) wayStopped(s *session, network string, c config.Chain, own transport.OwnWay) {
+	if sleptThrough(own) {
+		e.log.Debug("a way went silent, and the device had slept: nothing is counted", "chain", c.Stages())
+		return
+	}
 	e.newsOf(s, network, c, transport.WayNews{
 		Lost: true, Counted: true, Choked: true, Err: errChoked,
 		Addr: own.Addr, Made: own.Made, Lived: max(own.Heard.Sub(own.Made), 0), Carried: own.Carried, Received: own.Received, Count: own.Count, Shown: own.Shown, Idle: own.Idle, Short: own.Short,
