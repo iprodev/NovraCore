@@ -37,7 +37,8 @@ import (
 // that carries on is looked for for lookFirst; then one of those that were stopped is made
 // again over short ones, beside the others, which go on (shortBeside). Some of them would
 // come to nothing after a minute. The first that connects has the session, and the others are
-// tried beside it.
+// tried beside it. (Where too little was stopped so to say that of the network, or not after few
+// packets, what hangs is called off in the end: hangs.go.)
 //
 // And the next time there such a way is tried before those that failed there lately, and
 // those not tried there but for one (shortLast).
@@ -376,16 +377,16 @@ func (e *Engine) overShort(network string, c config.Chain) (few int, on bool) {
 	return few, on && !e.saidNoShorts(c.Peer())
 }
 
-// stoppedSoon notes that a way of c came up in the round and was stopped, having done p, if
-// that was after few packets.
-func (r *round) stoppedSoon(c config.Chain, p proof) {
+// stoppedSoon notes that a way of c, which a decoy that showed shown went ahead of, if one did,
+// came up in the round and was stopped, having done p, if that was after few packets.
+func (r *round) stoppedSoon(c config.Chain, shown string, p proof) {
 	kind, over3 := limitKind(c)
 	if kind == "" || over3 || (limits.Carried{Packets: p.count.Passed, Bytes: p.came}).Many() >= limits.Few {
 		return
 	}
 	shows := false
 	if roadOf(c) != none {
-		kind, shows = kind+" "+formOf(c), showsItself(c)
+		kind, shows = kind+" "+formOf(c)+" "+shown, showsItself(c)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -397,9 +398,9 @@ func (r *round) stoppedSoon(c config.Chain, p proof) {
 
 // takeShort takes the one of the round's ways that came up and were stopped whose short
 // connections would carry the most each, as share says, 0 for one that is not to go over
-// such; where enough was seen for that: ways of two kinds, or begun in two forms, were
-// stopped so, after few packets, one of them with no name of its own to be seen, so that it
-// is not for that.
+// such; where enough was seen for that: ways of two kinds, or begun in two forms, or behind
+// decoys that showed two names, were stopped so, after few packets, one of them with no name of
+// its own to be seen, so that it is not for that.
 func (r *round) takeShort(share func(silentWay) int) (w silentWay, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

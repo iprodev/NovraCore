@@ -1350,7 +1350,12 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// soon as any, and would be found to carry little again.
 			little, _ := e.broughtLittle(network, s.held().Chains, this, time.Now())
 			little = little && e.goesWell(network, this)
-			ch, err = chain.Build(bctx, e.cfg.Registry, env, c)
+			mctx, made := now.making(bctx, steps)
+			ch, err = chain.Build(mctx, e.cfg.Registry, env, c)
+			if err != nil && errors.Is(context.Cause(mctx), errHangs) {
+				err = errHangs
+			}
+			made()
 			cancel()
 			if err == nil {
 				steps.Mark(phase.Up)
@@ -1388,7 +1393,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			if errors.Is(err, errChoked) {
 				now.silentAfter(i, this, true)
-				now.stoppedSoon(this, did)
+				now.stoppedSoon(this, shownOf(ch), did)
 			}
 			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
 				break
@@ -1518,6 +1523,8 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			close(shortUp)
 			enough()
 		})
+		this := now
+		s.work.Go(func() { e.callOffWhatHangs(rctx, this) })
 		little := func(i int) bool {
 			little, _ := e.carriesLittle(network, s.held().Chains, of(i), time.Now())
 			return little

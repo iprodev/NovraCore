@@ -33,10 +33,13 @@ import (
 // stopping is a filter that stops a connection for the name it shows: it puts together what
 // each to port 443 begins with, what it saw first of each byte standing, however that was cut
 // up. Of one that shows name nothing passes from there on, and its far end is cut off (Accept),
-// which has the client told that it is over.
+// which has the client told that it is over; or, mute, not. And of any no more than most packets
+// pass, both ways together, if that is not 0.
 type stopping struct {
 	net.Listener
 	name string
+	mute bool
+	most int
 
 	mu    sync.Mutex
 	conns map[netip.AddrPort]*beginning
@@ -44,29 +47,43 @@ type stopping struct {
 }
 
 type beginning struct {
-	first uint32
-	got   []byte
-	have  []bool
-	name  string
-	far   *net.TCPConn
+	first  uint32
+	got    []byte
+	have   []bool
+	name   string
+	far    *net.TCPConn
+	passed int
 }
 
-func (f *stopping) pass(p packet) bool {
+func (f *stopping) pass(p packet) (passes bool) {
 	const syn = 2
-	if !p.up || p.dst.Port() != 443 {
+	of, port := p.src, p.dst.Port()
+	if !p.up {
+		of, port = p.dst, p.src.Port()
+	}
+	if port != 443 {
 		return true
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := f.conns[p.src]
-	if p.flags&syn != 0 {
-		if c == nil || c.first != p.seq+1 {
-			f.conns[p.src] = &beginning{first: p.seq + 1}
-		}
+	c := f.conns[of]
+	if p.up && p.flags&syn != 0 && (c == nil || c.first != p.seq+1) {
+		c = &beginning{first: p.seq + 1}
+		f.conns[of] = c
+	}
+	if c == nil {
 		return true
 	}
-	if c == nil || c.name != "" {
-		return c == nil || c.name != f.name
+	if f.most > 0 && c.passed >= f.most {
+		return false
+	}
+	defer func() {
+		if passes {
+			c.passed++
+		}
+	}()
+	if !p.up || p.flags&syn != 0 || c.name != "" {
+		return c.name != f.name
 	}
 	at := int(p.seq - c.first)
 	for len(c.got) < at+len(p.payload) {
@@ -88,7 +105,7 @@ func (f *stopping) pass(p packet) bool {
 	if c.name != f.name {
 		return true
 	}
-	if c.far != nil {
+	if c.far != nil && !f.mute {
 		cutOff(c.far)
 	}
 	return false
@@ -115,7 +132,7 @@ func (f *stopping) Accept() (net.Conn, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c := f.conns[conn.RemoteAddr().(*net.TCPAddr).AddrPort()]; c != nil {
-		if c.far = conn.(*net.TCPConn); c.name == f.name {
+		if c.far = conn.(*net.TCPConn); c.name == f.name && !f.mute {
 			cutOff(c.far)
 		}
 	}
@@ -145,6 +162,10 @@ func (s *said) String() string {
 // decoy alone does one get through, and it does. That takes all there is to a decoy: how far
 // the CDN is, measured as the engine measures it, another's name on the way there, and what is
 // meant in its place.
+//
+// And where the network says nothing of what it stops, and stops every connection after few
+// packets besides: whatever else the client tries hangs, for a minute if it is let, and that is
+// not waited for.
 func TestTheProgramConnectsWhereOnlyADecoyGetsThrough(t *testing.T) {
 	const name = "hidden.example.test"
 	if os.Geteuid() != 0 {
@@ -169,8 +190,18 @@ func TestTheProgramConnectsWhereOnlyADecoyGetsThrough(t *testing.T) {
 	defer site.Close()
 	at := site.Listener.Addr().String()
 
-	for _, kind := range []string{server.InboundCDN, server.InboundXHTTP} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		what, kind string
+		mute       bool
+		most       int // packets of each connection
+		within     time.Duration
+	}{
+		{"cdn", server.InboundCDN, false, 0, time.Minute},
+		{"xhttp", server.InboundXHTTP, false, 0, time.Minute},
+		{"cdn, nothing said, and few packets of each", server.InboundCDN, true, 48, 40 * time.Second},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			kind := tc.kind
 			start := func(what string, cmd *exec.Cmd, start func() error) *said {
 				t.Helper()
 				out := &said{}
@@ -221,7 +252,7 @@ func TestTheProgramConnectsWhereOnlyADecoyGetsThrough(t *testing.T) {
 
 			// The CDN, twelve routers away, which passes on what it is asked by name.
 			r := newRoad(t, 12, 5)
-			filter := &stopping{name: name, conns: map[netip.AddrPort]*beginning{}, shown: map[string]int{}}
+			filter := &stopping{name: name, mute: tc.mute, most: tc.most, conns: map[netip.AddrPort]*beginning{}, shown: map[string]int{}}
 			r.far.in(t, func() { filter.Listener, err = net.Listen("tcp4", farIP+":443") })
 			must(t, err)
 			quiet := log.New(io.Discard, "", 0)
@@ -260,7 +291,7 @@ func TestTheProgramConnectsWhereOnlyADecoyGetsThrough(t *testing.T) {
 			connected := regexp.MustCompile(`msg=connected .*chain="?relay > ([^ "]+)`)
 			var over []string
 			for ; over == nil; time.Sleep(20 * time.Millisecond) {
-				if over = connected.FindStringSubmatch(says.String()); over == nil && time.Since(began) > time.Minute {
+				if over = connected.FindStringSubmatch(says.String()); over == nil && time.Since(began) > tc.within {
 					t.Fatalf("not connected in %v; the names that were shown: %v", time.Since(began).Round(time.Second), filter.read())
 				}
 			}

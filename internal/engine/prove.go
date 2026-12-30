@@ -329,12 +329,14 @@ type round struct {
 	mute     map[string]bool
 	under    map[int]formTry
 	gone     []formTry
-	// going are the tries under way of whatever kind but over DNS, by their chain: true of
-	// one behind a decoy that was stopped so, and is made again behind another name.
-	going map[int]bool
+	// going are the tries under way of whatever kind but over DNS, by the steps that each gets
+	// through; and cameUp, that a way came up in the round, to be stopped after its first packets.
+	going  map[*phase.Phases]*goingTry
+	cameUp bool
 	// few are the kinds and forms of those that came up and were stopped after few packets,
-	// and nameless, that one of them had no name of its own to be seen; oneMore, if set, is
-	// called as one more is noted, or is made again behind another name (goshort.go).
+	// with what a decoy ahead of them showed; and nameless, that one of them had no name of its
+	// own to be seen; oneMore, if set, is called as one more is noted, or is made again behind
+	// another name (goshort.go).
 	few      map[string]bool
 	nameless bool
 	oneMore  func()
@@ -353,6 +355,15 @@ type formTry struct {
 	began            time.Time
 	steps            *phase.Phases
 	shows, untold    bool
+}
+
+// goingTry is a try under way: of which chain; again, that it is one behind a decoy that was
+// stopped after its first packets, and is made again behind another name; and stop, while its way
+// is being made, calls that off.
+type goingTry struct {
+	index int
+	again bool
+	stop  context.CancelCauseFunc
 }
 
 func formTryOf(c config.Chain) formTry {
@@ -376,7 +387,7 @@ type silentWay struct {
 }
 
 func newRound() *round {
-	return &round{begun: map[int]time.Time{}, suspects: map[road]bool{}, mute: map[string]bool{}, under: map[int]formTry{}, going: map[int]bool{}}
+	return &round{begun: map[int]time.Time{}, suspects: map[road]bool{}, mute: map[string]bool{}, under: map[int]formTry{}, going: map[*phase.Phases]*goingTry{}}
 }
 
 // answers notes that chain index answered now.
@@ -441,7 +452,7 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 	defer r.mu.Unlock()
 	r.begun[index] = time.Now()
 	if !c.OverDNS() {
-		r.going[index] = false
+		r.going[steps] = &goingTry{index: index}
 	}
 	if roadOf(c) != none {
 		t := formTryOf(c)
@@ -452,7 +463,7 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		delete(r.under, index)
-		delete(r.going, index)
+		delete(r.going, steps)
 	}
 }
 
@@ -460,8 +471,8 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 // another name.
 func (r *round) renamed(index int) {
 	r.mu.Lock()
-	if _, ok := r.going[index]; ok {
-		r.going[index] = true
+	for _, t := range r.going {
+		t.again = t.again || t.index == index
 	}
 	r.mu.Unlock()
 	if r.oneMore != nil {
@@ -474,8 +485,8 @@ func (r *round) renamed(index int) {
 func (r *round) namesLeft(tries []int) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, again := range r.going {
-		if !again {
+	for _, t := range r.going {
+		if !t.again {
 			return false
 		}
 	}
@@ -597,7 +608,7 @@ func (r *round) went(index int, ch *chain.Chain, p proof) {
 		go ch.Close()
 		return
 	}
-	r.silent = append(r.silent, silentWay{index, ch, p})
+	r.silent, r.cameUp = append(r.silent, silentWay{index, ch, p}), true
 	r.mu.Unlock()
 	if r.oneMore != nil {
 		r.oneMore()

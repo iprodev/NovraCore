@@ -9,10 +9,12 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -253,5 +255,86 @@ func TestAnAddressThatRefusesTheName(t *testing.T) {
 		if refusesName(err) != refuses {
 			t.Errorf("%v refuses the name: %v", err, !refuses)
 		}
+	}
+}
+
+// A network that cuts connections for the name they show: the word of one cut is lost, and the
+// connection hears nothing for as long as it is let. Most of the others having been cut, it is
+// waited for for three seconds and no longer; not so one that was answered, or where few were
+// cut, and an address that answers meanwhile is taken.
+func TestOneThatWasCutUnheardIsNotWaitedFor(t *testing.T) {
+	for _, tc := range []struct {
+		what     string
+		of       int            // addresses
+		unheard  []int          // which hear nothing once TCP is made
+		dark     []int          // to which TCP is not made
+		answered []int          // whose hello is answered, and no more comes
+		well     map[int]string // which answer, and how soon
+		cut      string         // how soon the others are cut after TCP is made
+		most     string         // when it is over, at the latest
+		taken    int
+	}{
+		{what: "all are cut", of: 33, cut: "60ms", most: "7s"},
+		{what: "one is unheard, the first", of: 33, unheard: []int{0}, cut: "60ms", most: "7s"},
+		{what: "one is, the last", of: 33, unheard: []int{32}, cut: "60ms", most: "9.2s"},
+		{what: "a few are, and one is dark", of: 33, unheard: []int{4, 17, 30}, dark: []int{20}, cut: "60ms", most: "9.2s"},
+		{what: "the other of two", of: 2, unheard: []int{1}, cut: "60ms", most: "5s"},
+		{what: "on a line where it takes a second to be cut", of: 33, unheard: []int{32}, cut: "1s", most: "12s"},
+		{what: "one answers after two seconds", of: 33, unheard: []int{3}, well: map[int]string{32: "2s"}, cut: "60ms", most: "9s", taken: 32},
+		{what: "one was answered", of: 33, answered: []int{9}, cut: "60ms", most: "1m"},
+		{what: "most are unheard", of: 9, unheard: []int{1, 2, 3, 5, 7}, cut: "60ms", most: "1m"},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newTries(t, "unheard.test", tc.of)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				in := func(d string) time.Duration { v, _ := time.ParseDuration(d); return v }
+				since := time.Now()
+				_, at, err := reachCDN(ctx, c.places, slog.New(slog.DiscardHandler), func(ctx context.Context, at transport.Address) (string, error) {
+					i := slices.Index(c.places.list, at)
+					wait := func(d time.Duration) error {
+						select {
+						case <-time.After(d):
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					if slices.Contains(tc.dark, i) {
+						return "", wait(time.Hour)
+					}
+					if err := wait(110 * time.Millisecond); err != nil {
+						return "", err
+					}
+					phase.Mark(ctx, phase.Connect)
+					if soon, ok := tc.well[i]; ok {
+						return at.String(), wait(in(soon))
+					}
+					if slices.Contains(tc.answered, i) {
+						phase.Mark(ctx, phase.Answer)
+						return "", wait(time.Hour)
+					}
+					if slices.Contains(tc.unheard, i) {
+						return "", wait(time.Hour)
+					}
+					if err := wait(in(tc.cut)); err != nil {
+						return "", err
+					}
+					return "", fmt.Errorf("TLS at %s: %w", at.String(), syscall.ECONNRESET)
+				}, func(string) {})
+				took := time.Since(since)
+				switch most := in(tc.most); {
+				case took > most || most == time.Minute && took < most:
+					t.Errorf("over after %v, %v", took, err)
+				case tc.taken > 0 && (err != nil || at.at != c.places.list[tc.taken]):
+					t.Errorf("%v was taken after %v, %v", at.at, took, err)
+				case tc.taken == 0 && most < time.Minute && !errors.Is(err, syscall.ECONNRESET):
+					t.Errorf("after %v: %v", took, err)
+				}
+				t.Logf("over after %v", took)
+				synctest.Wait()
+			})
+		})
 	}
 }

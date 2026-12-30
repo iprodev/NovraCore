@@ -40,6 +40,7 @@ type Phases struct {
 	above *Phases // told each step too (Branch)
 	mu    sync.Mutex
 	at    map[string]time.Duration
+	moved time.Duration // when something was last done (Still)
 }
 
 // New starts the clock of a way's steps.
@@ -58,7 +59,29 @@ func With(ctx context.Context, p *Phases) context.Context {
 func Branch(ctx context.Context) (context.Context, *Phases) {
 	p := New()
 	p.above, _ = ctx.Value(key{}).(*Phases)
+	p.above.moves()
 	return With(ctx, p), p
+}
+
+// moves notes that something was done now.
+func (p *Phases) moves() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.moved = time.Since(p.start)
+	p.mu.Unlock()
+}
+
+// Still is for how long nothing was done: no step, one that was done before too, as by another
+// of several tries that are under way at once, and none of those begun.
+func (p *Phases) Still() time.Duration {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Since(p.start) - p.moved
 }
 
 // Mark notes that step was done now, in the Phases ctx carries, if it was
@@ -83,6 +106,7 @@ func (p *Phases) Mark(step string) {
 	if _, done := p.at[step]; !done {
 		p.at[step] = took
 	}
+	p.moved = took
 	p.mu.Unlock()
 }
 
