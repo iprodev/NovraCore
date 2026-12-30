@@ -3381,8 +3381,9 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   where nothing else connects one is taken whatever it brings, as a whole connection is. One
   each of whose connections would carry no more than the least that is worth it, XHTTP's in
   most cases, has its turn ten seconds after the others: a CDN's or another that is stopped
-  a little later does better. Not where so little would be left for each that it is not
-  worth it; and where fewer than 36 packets get through only once the others came to
+  a little later does better. (With them, since core v0.106.0, where nothing is left to try
+  but the next names of ways behind a decoy: these go on beside it.) Not where so little
+  would be left for each that it is not worth it; and where fewer than 36 packets get through only once the others came to
   nothing, those over DNS among them, as short ones may not do there either. The next time
   such a way has its turn after the others that worked on that network lately and one that
   was not tried on it, and before those that failed.

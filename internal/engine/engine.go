@@ -1394,6 +1394,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				break
 			}
 			e.shut(ch)
+			now.renamed(i)
 			ch, err = nil, nil
 		}
 		if ch != nil {
@@ -1513,7 +1514,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		rctx, enough := context.WithCancel(s.ctx)
 		withConnecting := context.AfterFunc(ctx, enough)
 		shortUp := make(chan struct{})
-		short := e.shortBeside(rctx, s, now, network, s.held().Chains, &before, try, func() {
+		short := e.shortBeside(rctx, s, now, network, s.held().Chains, slices.Concat(first, later), &before, try, func() {
 			close(shortUp)
 			enough()
 		})

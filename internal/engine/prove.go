@@ -329,9 +329,12 @@ type round struct {
 	mute     map[string]bool
 	under    map[int]formTry
 	gone     []formTry
+	// going are the tries under way of whatever kind but over DNS, by their chain: true of
+	// one behind a decoy that was stopped so, and is made again behind another name.
+	going map[int]bool
 	// few are the kinds and forms of those that came up and were stopped after few packets,
 	// and nameless, that one of them had no name of its own to be seen; oneMore, if set, is
-	// called as one more is noted (goshort.go).
+	// called as one more is noted, or is made again behind another name (goshort.go).
 	few      map[string]bool
 	nameless bool
 	oneMore  func()
@@ -373,7 +376,7 @@ type silentWay struct {
 }
 
 func newRound() *round {
-	return &round{begun: map[int]time.Time{}, suspects: map[road]bool{}, mute: map[string]bool{}, under: map[int]formTry{}}
+	return &round{begun: map[int]time.Time{}, suspects: map[road]bool{}, mute: map[string]bool{}, under: map[int]formTry{}, going: map[int]bool{}}
 }
 
 // answers notes that chain index answered now.
@@ -437,17 +440,46 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.begun[index] = time.Now()
-	if roadOf(c) == none {
-		return func() {}
+	if !c.OverDNS() {
+		r.going[index] = false
 	}
-	t := formTryOf(c)
-	t.began, t.steps, t.shows = time.Now(), steps, showsItself(c)
-	r.under[index] = t
+	if roadOf(c) != none {
+		t := formTryOf(c)
+		t.began, t.steps, t.shows = time.Now(), steps, showsItself(c)
+		r.under[index] = t
+	}
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		delete(r.under, index)
+		delete(r.going, index)
 	}
+}
+
+// renamed notes that chain index, behind a decoy, was stopped, and is made again behind
+// another name.
+func (r *round) renamed(index int) {
+	r.mu.Lock()
+	if _, ok := r.going[index]; ok {
+		r.going[index] = true
+	}
+	r.mu.Unlock()
+	if r.oneMore != nil {
+		r.oneMore()
+	}
+}
+
+// namesLeft reports whether the round has nothing left to try but such names: each of tries,
+// chains by their index, was begun, and those that are under way are made again so.
+func (r *round) namesLeft(tries []int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, again := range r.going {
+		if !again {
+			return false
+		}
+	}
+	return len(r.going) > 0 && !slices.ContainsFunc(tries, func(i int) bool { return r.begun[i].IsZero() })
 }
 
 // didBegin reports whether chain index was tried.

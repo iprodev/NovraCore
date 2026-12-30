@@ -768,6 +768,47 @@ func TestWhatARoundKnowsOfTheForms(t *testing.T) {
 	}
 }
 
+// A round has nothing left but the next names of ways behind a decoy once each of its ways was
+// tried, and no other but one over DNS is under way.
+func TestWhereOnlyNamesAreLeft(t *testing.T) {
+	form := func(as string) config.Chain {
+		return novraChain(t, "xhttp", map[string]any{"server": "192.0.2.1:443", "host": "cdn.example.test", "path": "/x", "hello": map[string]any{"as": as}})
+	}
+	quic := novraChain(t, "quic", map[string]any{"server": "203.0.113.2:443"})
+	dns := config.Chain{Carrier: config.Stage{Type: "dns"}}
+	tries := []int{0, 1, 2}
+	r, told := newRound(), 0
+	r.oneMore = func() { told++ }
+	is := func(when string, want bool) {
+		t.Helper()
+		if got := r.namesLeft(tries); got != want {
+			t.Errorf("%s: %v", when, got)
+		}
+	}
+	is("before any is tried", false)
+	r.begins(0, form(config.FormWhole), phase.New())()
+	is("one came to nothing", false)
+	over := r.begins(1, form(config.FormDecoy), phase.New())
+	is("one is behind its first name", false)
+	r.renamed(1)
+	is("behind its second, and another was not tried yet", false)
+	split := r.begins(2, form(config.FormSplit), phase.New())
+	is("that is tried", false)
+	split()
+	is("and came to nothing", true)
+	r.begins(4, dns, phase.New())
+	is("one over DNS is tried as well", true)
+	other := r.begins(3, quic, phase.New())
+	is("one of another kind is", false)
+	other()
+	is("and came to nothing", true)
+	over()
+	is("nothing at all is left", false)
+	if told != 1 {
+		t.Errorf("told %d times of one that is made again behind another name", told)
+	}
+}
+
 // Once a way whose own name was not to be seen came up and went silent after its
 // first packets, those in two pieces are for the end of the round, over a WebSocket
 // and XHTTP alike, and no others; one cut as it began, or one that showed its name,
