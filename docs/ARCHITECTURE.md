@@ -1534,7 +1534,12 @@ bytes:
   the way. On a network one is measured so at a time, and the others are compared with
   it by three connections: two that go as far as a decoy would, and do not arrive, and
   one that goes a router farther than the CDN is, and does. It is kept six hours for
-  each /24 or /48.
+  each /24 or /48; but that a server is too near for a decoy stands for that run of the
+  program alone. (From core v0.100.0 to v0.105.0 every server was found to be so, and no
+  decoy went: the engine's dialer had come to have a `ControlContext`, Go does not ask one
+  that has for its `Control`, and it was there that those connections were kept from going
+  farther. `TestTheProgramConnectsWhereOnlyADecoyGetsThrough` has the program itself
+  connect where nothing else gets through.)
   The decoy goes through two routers fewer, and through one fewer each time it was found
   to have arrived (nothing had to be sent again, and the server answers, or has
   acknowledged all of it), the distance being measured anew. Through eight fewer, or one
