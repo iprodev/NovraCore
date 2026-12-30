@@ -192,6 +192,12 @@ func addrs(s string) string {
 		run := s[i:end]
 		// "2606::1: i/o timeout", "1.1.1.1." at a sentence's end.
 		trim := strings.TrimRight(run, ":.")
+		// An address may end in two colons itself: "2001:db8:1::: i/o timeout".
+		if strings.HasPrefix(run[len(trim):], "::") {
+			if _, err := netip.ParseAddr(trim + "::"); err == nil {
+				trim += "::"
+			}
+		}
 		if a, err := netip.ParseAddr(trim); err == nil && (a.Is4() || strings.Count(trim, ":") >= 2) && !kept(a) {
 			b.WriteString(s[last:i])
 			b.WriteString(tag("ip", trim))
