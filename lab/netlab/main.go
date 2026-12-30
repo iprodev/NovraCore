@@ -129,8 +129,9 @@ func main() {
 	flag.StringVar(&resets, "resets", "", "those it cuts at once")
 	flag.StringVar(&o.rule.reads, "reads", "", "how much it puts together to read a name: all if not given; first, record or packet (names.go)")
 	flag.StringVar(&o.rule.answers, "answers", "reset", "what a client that is cut gets: reset, or page, ahead of that")
+	flag.Float64Var(&o.rule.unheard, "unheard", 0, "how many per cent of those that are cut get no word of it: it was lost; or, 100, the filter says nothing")
 	flag.StringVar(&o.serverDir, "server-dir", "", "the server's own directory, kept between runs; one of the run's own if not given")
-	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its way through the CDN in, with commas; with -kinds, of all that are over TLS, or all for those that it gives by itself")
+	flag.StringVar(&o.forms, "forms", "", "the forms the server gives its ways through the CDN in, with commas; with -kinds, of all that are over TLS, or all for those that it gives by itself")
 	flag.StringVar(&o.given, "given", "", "what the server gives for how it begins, as JSON")
 	flag.StringVar(&o.settings, "settings", "", "the client's settings, as JSON")
 	flag.StringVar(&o.kept, "keep", "", "a `file` to keep the client's log in")
@@ -698,6 +699,13 @@ func startServer(o *options, sv *space) (string, error) {
 	ways := []any{in}
 	if oneOfEach(o.way) {
 		ways = everyWay(o.way)
+		if o.forms != "" { // those of its ways through the CDN
+			for _, w := range ways {
+				if in := w.(map[string]any); in["host"] == cdnName {
+					in["forms"] = split(o.forms)
+				}
+			}
+		}
 	}
 	if o.kinds == "" && o.way == "xhttp" {
 		x := map[string]any{"type": "xhttp", "listen": serverAddr + ":80", "address": cdnAddr, "host": cdnName, "path": "/a-path-of-the-labs", "http3": o.over3}

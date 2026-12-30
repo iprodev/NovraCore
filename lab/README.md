@@ -160,3 +160,10 @@ updates it, with all that the older one left in its memory. `cheap.py` has the t
 well on networks that stop nothing or stop each connection after few packets (`l35`, `lok`, …),
 and with the CDN's name stopped too (`n35`, `nok`, …); the nets that end in `s` are for how soon
 the first connection is there, those that begin with `r` with all the ways of our own servers.
+
+`minute.py CLIENT[:SERVER] TIMES [NETS]` is that network where each connection is stopped after few
+packets as well: how soon the first connection is there, by how many of the words that a connection
+was cut are lost (`netlab -unheard PER CENT`; 100, the filter says nothing). A connection that hangs
+is what is measured: core v0.106.0 waited for one until its minute was over. `off.py` has all the
+ways of a server on it, and says when the session leaves the one over DNS. (`-forms` is for the ways
+through the CDN of `-way real…` too, since.)

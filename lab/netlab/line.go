@@ -385,6 +385,9 @@ type rule struct {
 	// answers what the client gets where one is cut: "reset", or "page", a page of
 	// the filter's own ahead of that.
 	reads, answers string
+	// unheard is how many per cent of those that are cut get none: it was lost, or, 100, the
+	// filter says nothing.
+	unheard float64
 
 	seen  sawNames
 	came  map[flowKey]*stream // what comes to the CDN
@@ -590,6 +593,10 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 					f.cut, f.stoppedAt = true, now
 					r.seen.resets++
 					end := s.seq + uint32(len(s.payload))
+					if rand.Float64()*100 < r.unheard {
+						r.seen.unheard++
+						return nil, forged(src, dst, s.seq, s.ack, 0x14, nil), false
+					}
 					if r.answers == "page" {
 						page := []byte("HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 						back = append(back, forged(dst, src, s.ack, end, 0x18, page), forged(dst, src, s.ack+uint32(len(page)), end, 0x14, nil))
@@ -748,7 +755,7 @@ func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 		s += fmt.Sprintf(", %d over a port used before, %d of those ports stopped", again, both)
 	}
 	if len(r.seen.read) > 0 {
-		s += fmt.Sprintf("; names read %v, %d cut, %d decoys arrived", r.seen.read, r.seen.resets, r.seen.arrived)
+		s += fmt.Sprintf("; names read %v, %d cut, %d of them without a word, %d decoys arrived", r.seen.read, r.seen.resets, r.seen.unheard, r.seen.arrived)
 	}
 	return s, n, stopped, white
 }

@@ -244,6 +244,7 @@ type sawNames struct {
 	read    map[string]int // by the name a connection's hello showed
 	arrived int            // decoys that reached the CDN
 	resets  int
+	unheard int // of those, how many the client heard nothing of
 }
 
 func (r *rule) saw(name string) {
