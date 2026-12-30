@@ -167,3 +167,15 @@ was cut are lost (`netlab -unheard PER CENT`; 100, the filter says nothing). A c
 is what is measured: core v0.106.0 waited for one until its minute was over. `off.py` has all the
 ways of a server on it, and says when the session leaves the one over DNS. (`-forms` is for the ways
 through the CDN of `-way real…` too, since.)
+
+For core v0.107.0, `sleep/` has a phone that sleeps: `netlab -sleep 28s/100s` stops the client for so
+long, and its user, and nothing reaches it meanwhile but what is on its way as it falls asleep. The
+clock that a program measures time by stands still while a phone sleeps, and the client's timers with
+it, which stopping a program (SIGSTOP) does not do: to a client built as any it is as if it had been
+late. So `sleep/build.py NAME CORE` builds one whose clock is held: Go's own runtime, changed for that
+build alone, takes off it what the file says that `NOVRA_LAB_HELD` names, and netlab writes there for
+how long the phone slept. (`-clock-goes-on` leaves it out, as on Windows.) `-quiet-from` is when the
+user last did anything before that. `sleep/naps.py CLIENT[,CLIENT] KINDS NAPS TIMES` puts each kind of
+way through each sleep, and says how soon the user was answered after, how many connections were held
+against the network for it, and what the client took itself to have learned; a rule (`-rule count …`)
+goes after those, for a network that does stop connections.
