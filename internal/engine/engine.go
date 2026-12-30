@@ -1393,7 +1393,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			if errors.Is(err, errChoked) {
 				now.silentAfter(i, this, true)
-				now.stoppedSoon(this, did)
+				now.stoppedSoon(this, shownOf(ch), did)
 			}
 			if !errors.Is(err, errChoked) || anyWay || tries == helloTries || !e.anotherName(network, this, ch) {
 				break

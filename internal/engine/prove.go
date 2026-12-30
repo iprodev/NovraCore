@@ -334,8 +334,9 @@ type round struct {
 	going  map[*phase.Phases]*goingTry
 	cameUp bool
 	// few are the kinds and forms of those that came up and were stopped after few packets,
-	// and nameless, that one of them had no name of its own to be seen; oneMore, if set, is
-	// called as one more is noted, or is made again behind another name (goshort.go).
+	// with what a decoy ahead of them showed; and nameless, that one of them had no name of its
+	// own to be seen; oneMore, if set, is called as one more is noted, or is made again behind
+	// another name (goshort.go).
 	few      map[string]bool
 	nameless bool
 	oneMore  func()
