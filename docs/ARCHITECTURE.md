@@ -2803,12 +2803,12 @@ name, or each connection after a while, and that a kind of way does not hold the
 the clock on the wall is looked at, which goes on: where it went on for 5 s longer than
 the program's own, the device slept.
 
-- *What is silent for that says nothing of the network.* A connection made before the
-  device slept, on which nothing came since it woke, is let go and counted for nothing,
-  neither as choked nor as one that did not hold; and nothing is learned from it, of what
-  a network lets through, of a server's ports, of names, or of a way that was being
-  proven. What is read within 3 s of waking is no word since: it may have come before the
-  device slept, and be read only now.
+- *What is silent for that says nothing of the network.* A connection whose making was
+  begun before the device slept, on which nothing came since it woke, is let go and counted
+  for nothing, neither as choked nor as one that did not hold; and nothing is learned from
+  it, of what a network lets through, of a server's ports, of names, or of a way that was
+  being proven. What is read within 3 s of waking is no word since: it may have come before
+  the device slept, and be read only now.
 - *One that is no more is not waited for.* Where the device slept for longer than the
   server keeps a QUIC connection without a word (45 s, and for ways over TCP as well,
   whose far end sends again only after as long again as it was not answered; 70 s over
@@ -2840,8 +2840,12 @@ many of the connections were held against the network for it.
 
 After 30 s of sleep, which is less than the server waits, the first answer comes as
 before, within 0.2 to 3.8 s; nothing is counted there either, where v0.106.0 counted 26 of
-some 56 connections. A network that does stop connections is counted as it was, with a
-sleep in the middle and without.
+some 56 connections. After five minutes the session is no more at the server, and another
+answers within 1.2 to 3.1 s, where QUIC took 9 s and DNS 21. A phone in a pocket, four
+sleeps of 36 s with a second and a half awake between them, had 17 of its connections
+counted in ten runs, and has none in fourteen. Five networks that do stop connections, by
+packets, by time or by how a flow begins, are counted and learned as they were, with a
+sleep in the middle but for what was slept through, and the same without one.
 
 **False addresses** (implemented, core v0.49.0). A connection of the
 tunnel device's to an address of the local network, whose application sent
