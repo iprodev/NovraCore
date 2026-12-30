@@ -78,7 +78,8 @@ func TestThrough(t *testing.T) {
 		{"twice, for longer the first time", []reading{{20, 20}, {21, 121}, {22, 132}}, made, reading{20, 20}, reading{23, 133}, 110 * s},
 		{"the clock on the wall set back", []reading{{20, 20}}, made, reading{20, 20}, reading{30, -970}, 0},
 	} {
-		seen.looked, seen.woke, seen.slept = time.Time{}, time.Time{}, 0
+		Pretend(0)
+		seen.looked = time.Time{}
 		for _, r := range tc.looked {
 			Since(r.on(t))
 		}
@@ -90,7 +91,8 @@ func TestThrough(t *testing.T) {
 
 // Who asks a moment later than another, and with the time of before, changes nothing.
 func TestSinceIsAskedByMany(t *testing.T) {
-	seen.looked, seen.woke, seen.slept = time.Time{}, time.Time{}, 0
+	Pretend(0)
+	seen.looked = time.Time{}
 	Since(at(t, 20*s, 20*s))
 	woke, slept := Since(at(t, 21*s, 121*s))
 	if slept != 100*s || !woke.Equal(at(t, 21*s, 121*s)) {
@@ -104,10 +106,25 @@ func TestSinceIsAskedByMany(t *testing.T) {
 	}
 }
 
+// Of a connection of which nothing is known it says nothing, however long the machine slept.
+func TestThroughOfNone(t *testing.T) {
+	Pretend(100 * s)
+	if got := Through(time.Time{}, time.Time{}, time.Now()); got != 0 {
+		t.Errorf("slept for %v", got)
+	}
+	if got := Through(began, time.Time{}, time.Now()); got != 100*s {
+		t.Errorf("on one that never said a word: slept for %v", got)
+	}
+}
+
 func TestPretend(t *testing.T) {
 	before := time.Now()
 	Pretend(100 * s)
 	if got := Through(before, before, time.Now()); got != 100*s {
 		t.Errorf("slept for %v", got)
+	}
+	Pretend(0)
+	if got := Through(before, before, time.Now()); got != 0 {
+		t.Errorf("never: slept for %v", got)
 	}
 }

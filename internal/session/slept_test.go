@@ -16,6 +16,12 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
+// asleep has the device sleep for d, for this test alone, and wake now; 0: it does not.
+func asleep(t *testing.T, d time.Duration) {
+	awake.Pretend(d)
+	t.Cleanup(func() { awake.Pretend(0) })
+}
+
 // newsOf is what the engine is told of a tunnel's ways.
 type newsOf struct {
 	mu   sync.Mutex
@@ -94,9 +100,7 @@ func TestAConnectionThatWasSleptThrough(t *testing.T) {
 			tn, stream, news := sleptRig(t, w, srv)
 			own := tn.lane0().own
 			w.stopAll()
-			if tc.slept > 0 {
-				awake.Pretend(tc.slept)
-			}
+			asleep(t, tc.slept)
 			if tc.before {
 				d := tn.current().d
 				d.mu.Lock()
@@ -144,9 +148,7 @@ func TestAConnectionThatIsCutAsTheDeviceWakes(t *testing.T) {
 		}
 		defer stream.Close()
 		askEcho(t, stream, 2<<10)
-		if slept > 0 {
-			awake.Pretend(slept)
-		}
+		asleep(t, slept)
 		w.cut()
 		if took := askEcho(t, stream, 2<<10); took > 2*time.Second {
 			t.Errorf("slept for %v: answered after %v", slept, took)
@@ -164,7 +166,7 @@ func TestNoConnectionIsMadeForWakingAlone(t *testing.T) {
 	w := newChokingWay(t, srv.addr)
 	_, stream, _ := sleptRig(t, w, srv)
 	w.stopAll()
-	awake.Pretend(100 * time.Second)
+	asleep(t, 100*time.Second)
 	time.Sleep(600 * time.Millisecond) // it is pinged after 1.2 s at the soonest
 	if n := w.made.Load(); n != 1 {
 		t.Errorf("%d connections, nothing having been asked", n)
@@ -204,7 +206,7 @@ func TestASessionThatIsGoneWhenTheDeviceWakes(t *testing.T) {
 			t.Fatal("the server has the session still")
 		}
 	}
-	awake.Pretend(10 * time.Minute)
+	asleep(t, 10*time.Minute)
 	began := time.Now()
 	stream.SetDeadline(began.Add(10 * time.Second))
 	stream.Write([]byte("x"))
@@ -239,7 +241,7 @@ func TestPortsAreNotTriedOfAConnectionThatIsNoMore(t *testing.T) {
 		l := newPortsLine()
 		a, _, choked := portsRig(t, l)
 		l.setShut(func(int) bool { return true })
-		awake.Pretend(tc.slept)
+		asleep(t, tc.slept)
 		began := time.Now()
 		a.Write([]byte("x"))
 		select {
@@ -270,7 +272,7 @@ func TestAWriteThatWaitedAsTheDeviceSlept(t *testing.T) {
 	}
 	a.Write([]byte("x")) // nobody reads it: the way's writer waits
 	time.Sleep(100 * time.Millisecond)
-	awake.Pretend(100 * time.Second)
+	asleep(t, 100*time.Second)
 	began := time.Now()
 	select {
 	case at := <-choked:
@@ -300,7 +302,7 @@ func TestAWayOverDNSThatWasSleptThrough(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(50 * time.Millisecond)
-		awake.Pretend(tc.slept)
+		asleep(t, tc.slept)
 		a.Write([]byte("x"))
 		select {
 		case err := <-lost:

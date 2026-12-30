@@ -80,6 +80,7 @@ type proof struct {
 	heard  time.Time
 	count  wire.Count
 	came   uint64 // of what it was filled with
+	over   bool   // it went silent, or was lost, as the device slept (slept)
 }
 
 // counts reports whether the way counts as one that worked, having
@@ -153,7 +154,7 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 			out.health = healthy
 			return out
 		case p.Gone, (own.Silent > 0 || p.Due) && time.Since(p.Heard) >= silentMost(p) && !movingOf(ch):
-			if !out.slept() {
+			if out.over = out.slept(); !out.over {
 				out.health = choked
 			}
 			return out
@@ -200,9 +201,12 @@ func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets [
 		}
 	}()
 	p := prove(pctx, ch, most, doubt)
-	if p.health == choked {
+	if p.health == choked || p.over {
 		cancel()
 		<-probed
+		if p.over {
+			return p, errSlept
+		}
 		return p, errChoked
 	}
 	// Silent after all, before what was asked was answered, or since.
@@ -221,6 +225,8 @@ func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets [
 		cancel()
 		<-probed
 		return wentSilent()
+	case err != nil && p.slept():
+		return p, errSlept
 	case err != nil:
 		return p, fmt.Errorf("%s is up and %w: %w", ch.String(), errCarriesNothing, err)
 	}

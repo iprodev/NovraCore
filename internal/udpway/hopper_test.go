@@ -452,6 +452,7 @@ func TestAStallTeachesNothing(t *testing.T) {
 // and nothing is learned, neither of what came on it nor of how it began. One that goes silent
 // on a device that is awake teaches as ever, though it slept a moment before.
 func TestAPortThatWasSleptThroughTeachesNothing(t *testing.T) {
+	defer awake.Pretend(0)
 	const most = 24
 	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
 	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
@@ -463,9 +464,7 @@ func TestAPortThatWasSleptThroughTeachesNothing(t *testing.T) {
 				t.Fatal("answered after as many as the network lets through")
 			}
 		}
-		if slept > 0 {
-			awake.Pretend(slept)
-		}
+		awake.Pretend(slept)
 		h.Stopped()
 		if err := ask(h, "on the next"); err != nil {
 			t.Fatal(err)
@@ -488,9 +487,7 @@ func TestAPortThatWasSleptThroughTeachesNothing(t *testing.T) {
 		if err := ask(h, "one"); err == nil || !h.on.Load().lent {
 			t.Fatalf("%v; %+v", err, h.on.Load())
 		}
-		if slept > 0 {
-			awake.Pretend(slept)
-		}
+		awake.Pretend(slept)
 		h.Stopped()
 		if err := ask(h, "two"); h.mutes != mutes || h.on.Load().call != (mutes == 0) || (err == nil) != (mutes == 1) {
 			t.Errorf("slept for %v: counted as not answered %d times, want %d; the next began as a call does: %v, %v", slept, h.mutes, mutes, h.on.Load().call, err)

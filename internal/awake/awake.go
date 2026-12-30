@@ -58,11 +58,12 @@ func Since(now time.Time) (woke time.Time, slept time.Duration) {
 }
 
 // Through is for how long the machine slept since a word last came, at heard, on a connection
-// made at made; 0 where it did not. It is told by when the machine woke, and not by heard alone:
-// what came before it slept is heard once it is awake.
+// made at made; 0 where it did not, nor where the connection is not known (a zero made). It is
+// told by when the machine woke, and not by heard alone: what came before it slept is heard once
+// it is awake.
 func Through(made, heard, now time.Time) time.Duration {
 	woke, slept := Since(now)
-	if !made.Before(woke) || heard.Sub(woke) >= moment {
+	if made.IsZero() || !made.Before(woke) || heard.Sub(woke) >= moment {
 		slept = 0
 	}
 	if d := Slept(heard, now); d >= Nap {
@@ -71,10 +72,13 @@ func Through(made, heard, now time.Time) time.Duration {
 	return slept
 }
 
-// Pretend is for tests: the machine is seen to have slept for d, and to have woken now.
+// Pretend is for tests: the machine is seen to have slept for d, and to have woken now; for 0,
+// never to have slept.
 func Pretend(d time.Duration) {
 	seen.Lock()
 	defer seen.Unlock()
 	now := time.Now()
-	seen.looked, seen.woke, seen.slept = now, now, d
+	if seen.looked, seen.woke, seen.slept = now, now, d; d == 0 {
+		seen.woke = time.Time{}
+	}
 }
