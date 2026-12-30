@@ -306,6 +306,9 @@ func TestLiveLink(t *testing.T) {
 				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %s", made, came, resp.Status))
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
+			if form == config.FormDecoy && !wentAhead(saidOf()) {
+				t.Error("no decoy went, and what is said of it here has why")
+			}
 		}
 		if !c.BeginsWithOwn() {
 			t.Run(c.Session.Type+" "+form, func(t *testing.T) { carries(t, transport.Env{}) })
@@ -452,6 +455,12 @@ func decoysSaid() (*slog.Logger, func() []string) {
 		}
 		return lines
 	}
+}
+
+// wentAhead reports whether lines, as decoysSaid has them, say that a decoy went. Cloudflare is
+// some thirteen routers from GitHub's machines: where none does, the program sends none.
+func wentAhead(lines []string) bool {
+	return slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, "a decoy went ahead") })
 }
 
 var quickTunnel = regexp.MustCompile(`https://([a-z0-9-]+\.trycloudflare\.com)`)
@@ -602,6 +611,9 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 			t.Logf("up in %v, 1 MiB in %v more", made.Round(time.Millisecond), (time.Since(start) - made).Round(time.Millisecond))
 			for _, line := range saidOf() {
 				t.Log(hidden([]string{host})("%s", line))
+			}
+			if way == "cdn:decoy" && !wentAhead(saidOf()) {
+				t.Error("no decoy went, and what is said of it here has why")
 			}
 		})
 	}

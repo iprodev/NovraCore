@@ -1534,7 +1534,12 @@ bytes:
   the way. On a network one is measured so at a time, and the others are compared with
   it by three connections: two that go as far as a decoy would, and do not arrive, and
   one that goes a router farther than the CDN is, and does. It is kept six hours for
-  each /24 or /48.
+  each /24 or /48; but that a server is too near for a decoy stands for that run of the
+  program alone. (From core v0.100.0 to v0.105.0 every server was found to be so, and no
+  decoy went: the engine's dialer had come to have a `ControlContext`, Go does not ask one
+  that has for its `Control`, and it was there that those connections were kept from going
+  farther. `TestTheProgramConnectsWhereOnlyADecoyGetsThrough` has the program itself
+  connect where nothing else gets through.)
   The decoy goes through two routers fewer, and through one fewer each time it was found
   to have arrived (nothing had to be sent again, and the server answers, or has
   acknowledged all of it), the distance being measured anew. Through eight fewer, or one
@@ -3376,8 +3381,9 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   where nothing else connects one is taken whatever it brings, as a whole connection is. One
   each of whose connections would carry no more than the least that is worth it, XHTTP's in
   most cases, has its turn ten seconds after the others: a CDN's or another that is stopped
-  a little later does better. Not where so little would be left for each that it is not
-  worth it; and where fewer than 36 packets get through only once the others came to
+  a little later does better. (With them, since core v0.106.0, where nothing is left to try
+  but the next names of ways behind a decoy: these go on beside it.) Not where so little
+  would be left for each that it is not worth it; and where fewer than 36 packets get through only once the others came to
   nothing, those over DNS among them, as short ones may not do there either. The next time
   such a way has its turn after the others that worked on that network lately and one that
   was not tried on it, and before those that failed.

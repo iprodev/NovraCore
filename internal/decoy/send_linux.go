@@ -3,6 +3,7 @@
 package decoy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -197,11 +198,12 @@ func standingOf(c *net.TCPConn) (s standing, ok bool) {
 	return s, ok
 }
 
-// ttlControl sets the TTL of a socket about to be connected.
-func ttlControl(ttl int, before func(network, address string, c syscall.RawConn) error) func(network, address string, c syscall.RawConn) error {
-	return func(network, address string, c syscall.RawConn) error {
-		if before != nil {
-			if err := before(network, address, c); err != nil {
+// goesThrough has a socket about to be connected go through ttl routers at the most, once own,
+// if not nil, did what it does to it.
+func goesThrough(ttl int, own before) before {
+	return func(ctx context.Context, network, address string, c syscall.RawConn) error {
+		if own != nil {
+			if err := own(ctx, network, address, c); err != nil {
 				return err
 			}
 		}

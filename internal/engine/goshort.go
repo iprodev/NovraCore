@@ -66,7 +66,8 @@ func enough(packets, setup int) bool {
 
 // lastFirst: one of which each connection would carry no more than the least that is worth it
 // (short.Least), XHTTP's in most cases, has its turn after so many times lookFirst: another
-// that is stopped a few seconds later may do better.
+// that is stopped a few seconds later may do better. Not where there is none: where nothing is
+// left but the next names of ways behind a decoy, which go on beside it.
 const lastFirst = 2
 
 // fewFor is for how long it is known at which address connections were stopped after few
@@ -432,7 +433,7 @@ type shortWay struct {
 // start, or came to nothing: it may hang as it is made. The first that connects ends the
 // round, by won. It goes on until ctx is done, or the others all came to nothing (last), and
 // then what is left of them had its turn.
-func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network string, chains []config.Chain, before *stoppedWays, try chain.Try, won func()) *shortWay {
+func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network string, chains []config.Chain, tries []int, before *stoppedWays, try chain.Try, won func()) *shortWay {
 	b := &shortWay{last: make(chan struct{}), ended: make(chan chain.Result, 1)}
 	began, more := time.Now(), make(chan struct{}, 1)
 	r.oneMore = func() {
@@ -441,7 +442,7 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 		default:
 		}
 	}
-	tried, last := map[int]bool{}, false
+	tried, last, names := map[int]bool{}, false, false
 	share := func(w silentWay) int {
 		lim := e.shortable(network, chains[w.index])
 		if lim == nil || tried[w.index] {
@@ -455,7 +456,7 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 			return 0
 		}
 		n := shortShare(w.ch, packets)
-		if n <= short.Least && !last && time.Since(began) < lastFirst*knob(&lookFirst) {
+		if n <= short.Least && !last && !names && time.Since(began) < lastFirst*knob(&lookFirst) {
 			return 0
 		}
 		return n
@@ -495,6 +496,7 @@ func (e *Engine) shortBeside(ctx context.Context, s *session, r *round, network 
 			if !due || !last && time.Since(began) < knob(&lookFirst) {
 				continue
 			}
+			names = r.namesLeft(tries)
 			w, ok := r.takeShort(share)
 			switch {
 			case ok:
