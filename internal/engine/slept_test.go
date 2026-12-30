@@ -94,10 +94,13 @@ func TestADeviceThatSleptBlamesNoWay(t *testing.T) {
 // nothing of the network where the device slept since, however lately the last of them came by
 // its own clock.
 func TestAWayThatWasSleptThroughIsNotTheNetworks(t *testing.T) {
-	for _, slept := range []time.Duration{0, 10 * time.Second} {
+	for _, tc := range []struct {
+		slept       time.Duration
+		begun, made time.Duration // before it went to sleep; less than 0, after it woke
+	}{{0, 5 * time.Minute, 5 * time.Minute}, {10 * time.Second, 5 * time.Minute, 5 * time.Minute}, {10 * time.Second, time.Second, -time.Second}} {
 		ch, h := heardChain(t)
-		now := time.Now()
-		h.say(transport.OwnWay{Made: now.Add(-5 * time.Minute), Heard: now.Add(-2 * time.Second)}, false)
+		slept, now := tc.slept, time.Now()
+		h.say(transport.OwnWay{Begun: now.Add(-tc.begun), Made: now.Add(-tc.made), Heard: now.Add(max(-2*time.Second, -tc.made))}, false)
 		asleep(t, slept)
 		counted := 0
 		answered := watchNotes{stopped: func(transport.OwnWay) { counted++ }}.instead(ch)
@@ -115,7 +118,7 @@ func TestAWayBeingProvedAsTheDeviceSleeps(t *testing.T) {
 	for _, slept := range []time.Duration{0, 10 * time.Second} {
 		ch, h := heardChain(t)
 		now := time.Now()
-		h.prove(transport.Proof{Asked: transport.ProofSize, Came: 9 << 10, Made: now.Add(-time.Second), Heard: now, Due: true, Count: wire.Count{PacketsDown: 8}})
+		h.prove(transport.Proof{Asked: transport.ProofSize, Came: 9 << 10, Begun: now.Add(-2 * time.Second), Made: now.Add(-time.Second), Heard: now, Due: true, Count: wire.Count{PacketsDown: 8}})
 		h.say(transport.OwnWay{Made: now.Add(-time.Second), Heard: now, Silent: time.Second}, false)
 		asleep(t, slept)
 		e := New(Config{Memory: &keptMemory{}})

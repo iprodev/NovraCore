@@ -78,6 +78,7 @@ type proof struct {
 	asked  bool          // the way was filled
 	lived  time.Duration // from when it was made until it was last heard
 	heard  time.Time
+	begun  time.Time // when its making was
 	count  wire.Count
 	came   uint64 // of what it was filled with
 	over   bool   // it went silent, or was lost, as the device slept (slept)
@@ -89,7 +90,7 @@ func (p proof) counts() bool { return p.health == healthy || p.health == healthU
 
 // slept reports whether the device slept since the way was last heard of: whether the network
 // stopped it is not known then.
-func (p proof) slept() bool { return awake.Through(p.heard.Add(-p.lived), p.heard, time.Now()) > 0 }
+func (p proof) slept() bool { return awake.Through(p.begun, p.heard, time.Now()) > 0 }
 
 // said is what a log says of whether the way carries.
 func (p proof) said() string {
@@ -147,7 +148,7 @@ func prove(ctx context.Context, ch *chain.Chain, most time.Duration, doubt func(
 		if !ok {
 			return proof{}
 		}
-		out := proof{asked: true, lived: max(p.Heard.Sub(p.Made), 0), heard: p.Heard, count: p.Count, came: p.Came}
+		out := proof{asked: true, lived: max(p.Heard.Sub(p.Made), 0), heard: p.Heard, begun: p.Begun, count: p.Count, came: p.Came}
 		own, _ := ownOf(ch)
 		switch {
 		case p.Came >= p.Asked:
@@ -212,7 +213,7 @@ func (e *Engine) probeAndProveIn(ctx context.Context, ch *chain.Chain, targets [
 	// Silent after all, before what was asked was answered, or since.
 	wentSilent := func() (proof, error) {
 		if now, ok := provesOf(ch); ok {
-			p.lived, p.heard, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Count, now.Came
+			p.lived, p.heard, p.begun, p.count, p.came = max(now.Heard.Sub(now.Made), 0), now.Heard, now.Begun, now.Count, now.Came
 		}
 		if p.slept() {
 			return p, errSlept
@@ -688,7 +689,7 @@ func (e *Engine) settle(ctx context.Context, s *session, network string, r *roun
 				return
 			}
 			if !ok {
-				own = transport.OwnWay{Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count, Shown: shownOf(w.ch)}
+				own = transport.OwnWay{Begun: w.p.begun, Made: w.p.heard.Add(-w.p.lived), Heard: w.p.heard, Received: w.p.came, Count: w.p.count, Shown: shownOf(w.ch)}
 			}
 			c := s.held().Chains[w.index]
 			e.log.Info("the network stopped a way after its first packets while another answered", append([]any{"chain", c.Stages()}, w.p.attrs()...)...)

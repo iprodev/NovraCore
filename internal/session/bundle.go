@@ -206,7 +206,7 @@ func (t *tunnel) ofShort(l *leg, lim *limits.Limits, packets int) *leg {
 	b.begun = l.meter.Begun()
 	b.add(l, b.next().hello)
 	go b.keep()
-	return &leg{conn: b.st, raw: bundledRaw{l.raw, b.st}, close: b.close, resume: true, leaves: l.leaves, fills: l.fills, shorts: true,
+	return &leg{conn: b.st, raw: bundledRaw{l.raw, b.st}, close: b.close, resume: true, leaves: l.leaves, fills: l.fills, shorts: true, begun: l.begun,
 		short: b, rtt: tookOf(l), meter: b.meter, news: b.st.Heard, shown: l.shown}
 }
 

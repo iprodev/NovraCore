@@ -2791,6 +2791,58 @@ found in passing is planned (`nextWake`) or told by what brings it about
 that a late way is looked at as another answers, that there is more room on a
 way, and whether its connection carries.
 
+**A device that sleeps** (implemented, core v0.107.0; package `awake`). A phone that
+nobody uses sleeps, and the clock its programs measure time by stands still meanwhile,
+their timers with it, on Android and Linux as on Apple's systems. To the client no time
+has passed. To the server it has: it ends a QUIC connection on which it hears nothing for
+45 s, and gives up any way after 70. Up to core v0.106.0 a client that woke asked over
+its connections, heard nothing, and took the network to have stopped them. Others were
+made after 2.5 to 4 s, those before were told as choked, and with a few of them the client
+learned what was not so of a network that had done nothing: that it stops what shows its
+name, or each connection after a while, and that a kind of way does not hold there. Now
+the clock on the wall is looked at, which goes on: where it went on for 5 s longer than
+the program's own, the device slept.
+
+- *What is silent for that says nothing of the network.* A connection made before the
+  device slept, on which nothing came since it woke, is let go and counted for nothing,
+  neither as choked nor as one that did not hold; and nothing is learned from it, of what
+  a network lets through, of a server's ports, of names, or of a way that was being
+  proven. What is read within 3 s of waking is no word since: it may have come before the
+  device slept, and be read only now.
+- *One that is no more is not waited for.* Where the device slept for longer than the
+  server keeps a QUIC connection without a word (45 s, and for ways over TCP as well,
+  whose far end sends again only after as long again as it was not answered; 70 s over
+  DNS), another is made in its place as soon as something is to go: with nothing asked
+  first, no other port of the server's tried, and each of two connections side by side by
+  itself. Not before something is to go: a phone in a pocket wakes for a moment again and
+  again, and makes no connection for that.
+- *A session the server no longer has* (it keeps one for three minutes without a way) ends
+  as soon as the server says so, and the next stream begins another.
+- *Where the program's clock goes on in the sleep*, as on Windows, a way was silent for
+  longer than 25 s once the device wakes, and is given up uncounted, as before.
+
+Measured with a client whose own clock is held while it is stopped (`lab/sleep` on the
+branch `lab`), over a line of 140 ms that stops nothing: how soon the user was answered
+once the phone woke, three to eleven runs of v0.106.0 and two to ten of v0.107.0, and how
+many of the connections were held against the network for it.
+
+| | 60 s of sleep, v0.106.0 | v0.107.0 | 100 s, v0.106.0 | v0.107.0 |
+|---|---|---|---|---|
+| QUIC | 3.5 to 3.7 s, all | 0.6 s, none | 3.7 to 4.2 s, all | 0.6 s, none |
+| the CDN over HTTP/3 | 1.9 s, all | 0.8 s, none | 1.9 to 2.1 s, all | 0.8 s, none |
+| the CDN over TCP | 3.2 to 3.4 s, all | 0.7 s, none | 1.0 s, 1 of 6 | 1.0 s, none |
+| TLS | 3.1 s, all | 0.6 s, none | 0.9 s, 1 of 6 | 0.9 s, none |
+| reality | 3.1 s, all | 0.6 s, none | 0.9 s, 2 of 6 | 0.9 s, none |
+| XHTTP | 3.2 s, all | 0.7 s, none | 3.4 s, all | 0.9 s, none |
+| SSH | 3.8 s, all | 1.3 s, none | 1.6 s, 1 of 6 | 1.7 s, none |
+| WebRTC | 2.1 to 3.2 s, none | 1.3 s, none | 2.1 to 3.1 s, none | 1.3 to 1.9 s, none |
+| DNS alone | 0.2 s, none | 0.2 s, none | 26 to 30 s, none | 0.6 to 0.9 s, none |
+
+After 30 s of sleep, which is less than the server waits, the first answer comes as
+before, within 0.2 to 3.8 s; nothing is counted there either, where v0.106.0 counted 26 of
+some 56 connections. A network that does stop connections is counted as it was, with a
+sleep in the middle and without.
+
 **False addresses** (implemented, core v0.49.0). A connection of the
 tunnel device's to an address of the local network, whose application sent
 a name the internet knows (one with a public suffix, which the rules send

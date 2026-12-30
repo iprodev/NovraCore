@@ -518,6 +518,8 @@ type way struct {
 	from  string
 	sent  func() []any
 	began time.Time
+	// begun is wayOptions'; began, where that is not known.
+	begun time.Time
 	// carried counts the bytes of the frames read and written on it;
 	// got, of those read: what came from the far end.
 	carried atomic.Uint64
@@ -1065,6 +1067,9 @@ type wayOptions struct {
 	// known. A way on a line that is slow to answer is not taken for a silent one before the
 	// first answer to a ping of it can be there.
 	made time.Duration
+	// begun is when its making was begun, at the client's end; zero where that is not known.
+	// The machine may have slept in the middle of it (durable.slept).
+	begun time.Time
 	// name and from, for the log: the way in, as "reality:8443", and the
 	// client's address; "" where not known.
 	name string
@@ -1100,9 +1105,12 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	peerHas = max(peerHas, d.acked)
 	now := time.Now()
 	if d.cfg.sleeps {
-		awake.Since(now) // it is made since the machine woke
+		awake.Since(now) // a look at the clocks, for a later sleep to be told by
 	}
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, made: min(o.made, madeMost), began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, made: min(o.made, madeMost), begun: o.begun, began: now, heard: now, progress: now}
+	if w.begun.IsZero() {
+		w.begun = now
+	}
 	if o.limits != nil {
 		w.usage = func() limits.Carried {
 			lived, carried, _, count := d.state(w)
@@ -1521,12 +1529,14 @@ func (d *durable) choked(w *way, now time.Time) bool {
 }
 
 // slept is for how long this end's machine slept since anything came on w; 0 where it did not.
-// That w is silent is for that then, and says nothing of the network. Under mu.
+// That w is silent is for that then, and says nothing of the network. So it is of one that was
+// being made as the machine fell asleep, and was there once it woke: the far end had it before,
+// and may have given it up. Under mu.
 func (d *durable) slept(w *way, now time.Time) time.Duration {
 	if !d.cfg.sleeps {
 		return 0
 	}
-	return awake.Through(w.began, w.lastWord(), now)
+	return awake.Through(w.begun, w.lastWord(), now)
 }
 
 // sleptOn is slept, now.
@@ -2562,7 +2572,7 @@ func (d *durable) wayState(w *way) (own transport.OwnWay, ok bool) {
 	if w == nil || w.gone {
 		return transport.OwnWay{}, false
 	}
-	return transport.OwnWay{Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.taken(), Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore(), Short: w.shorts()}, true
+	return transport.OwnWay{Begun: w.begun, Made: w.began, Heard: w.heard, Silent: w.silentFor(time.Now()), Received: w.got.Load(), Taken: w.taken(), Carried: w.carried.Load(), Shown: w.shown, Idle: w.idleBefore(), Short: w.shorts()}, true
 }
 
 // proof is what is known of whether w carries more than its first bytes
@@ -2576,7 +2586,7 @@ func (d *durable) proof(w *way) (transport.Proof, bool) {
 	asked, now := max(w.askedFor, uint64(w.ask)), time.Now()
 	count, _ := w.meter.Count()
 	w.look(now)
-	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Made: w.began, Heard: w.lastWord(), RTT: w.trip(), Behind: d.behind(w, now), Gone: w.gone, Count: count}, true
+	return transport.Proof{Asked: asked, Came: min(w.got.Load(), asked), Begun: w.begun, Made: w.began, Heard: w.lastWord(), RTT: w.trip(), Behind: d.behind(w, now), Gone: w.gone, Count: count}, true
 }
 
 // moving reports whether w is silent, an answer being due on it, and may yet

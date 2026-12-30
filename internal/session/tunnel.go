@@ -274,7 +274,7 @@ func (t *tunnel) connectOne(ctx context.Context, what place) (*leg, error) {
 			}
 		}
 		if l != nil {
-			l.meter, l.close = m, soonClosed(l.close, m, t.seats.Leave)
+			l.meter, l.close, l.begun = m, soonClosed(l.close, m, t.seats.Leave), began
 			t.makes.Store(int64(time.Since(began)))
 		} else {
 			t.seats.Leave()
@@ -335,7 +335,7 @@ func (t *tunnel) nameOf(l *leg) string {
 // first way is filled by the server where that is asked for (Env.Prove), with
 // as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw)}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw), begun: l.begun}
 	if !t.last {
 		o.made = tookOf(l)
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }

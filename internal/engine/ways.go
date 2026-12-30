@@ -1019,7 +1019,11 @@ func ownOf(ch *chain.Chain) (transport.OwnWay, bool) {
 // sleptThrough reports whether the device slept since a word last came on own: it is silent, or
 // gone, for that, and nothing is held against its kind of way.
 func sleptThrough(own transport.OwnWay) bool {
-	return awake.Through(own.Made, own.Heard, time.Now()) > 0
+	begun := own.Begun
+	if begun.IsZero() {
+		begun = own.Made
+	}
+	return awake.Through(begun, own.Heard, time.Now()) > 0
 }
 
 // heardOf is when a word last came on any way of ch's session; zero where

@@ -134,6 +134,46 @@ func TestAConnectionThatWasSleptThrough(t *testing.T) {
 	}
 }
 
+// So it is with one that was being made as the device fell asleep, and is there once it woke:
+// what the server had answered by then is read only now, and it may have given up the connection
+// since. One whose making was begun after counts as ever.
+func TestAConnectionThatWasBeingMadeAsTheDeviceSlept(t *testing.T) {
+	for _, during := range []bool{true, false} {
+		srv := startEchoServer(t, true)
+		w := newChokingWay(t, srv.addr)
+		w.slow.Store(int64(300 * time.Millisecond))
+		news := &newsOf{}
+		tn := newTestTunnel(t, w.ln.Addr().String(), userKeys(t, srv.public), transport.Env{Trial: transport.NewGate(), Ways: news.take})
+		if during {
+			time.AfterFunc(100*time.Millisecond, func() { awake.Pretend(30 * time.Second) })
+			t.Cleanup(func() { awake.Pretend(0) })
+		} else {
+			asleep(t, 30*time.Second)
+		}
+		stream, err := tn.OpenStream(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		askEcho(t, stream, 2<<10) // the server has the session
+		w.slow.Store(0)
+		w.stopAll()
+		if took := askEcho(t, stream, 2<<10); took > 5*time.Second {
+			t.Errorf("answered after %v", took)
+		}
+		for end := time.Now().Add(8 * time.Second); time.Now().Before(end) && len(news.of(ended)) == 0; {
+			time.Sleep(20 * time.Millisecond)
+		}
+		want := 1
+		if during {
+			want = 0
+		}
+		if got := news.of(ended); len(got) != 1 || len(news.of(against)) != want {
+			t.Errorf("slept in the middle of its making: %v; the engine was told %+v", during, got)
+		}
+	}
+}
+
 // One that is cut as the device wakes, the server having ended it, was not cut by the network
 // either; and one that is cut while it is awake may have been.
 func TestAConnectionThatIsCutAsTheDeviceWakes(t *testing.T) {

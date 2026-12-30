@@ -152,6 +152,8 @@ type leg struct {
 	ownPorts bool
 	// shown is the name a decoy showed on it (transport.Shows).
 	shown string
+	// begun is when its making was.
+	begun time.Time
 }
 
 // ports is a connection that can go on over another of its server's ports,
