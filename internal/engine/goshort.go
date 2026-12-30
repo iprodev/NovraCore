@@ -37,7 +37,8 @@ import (
 // that carries on is looked for for lookFirst; then one of those that were stopped is made
 // again over short ones, beside the others, which go on (shortBeside). Some of them would
 // come to nothing after a minute. The first that connects has the session, and the others are
-// tried beside it.
+// tried beside it. (Where too little was stopped so to say that of the network, or not after few
+// packets, what hangs is called off in the end: hangs.go.)
 //
 // And the next time there such a way is tried before those that failed there lately, and
 // those not tried there but for one (shortLast).
