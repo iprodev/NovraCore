@@ -359,6 +359,43 @@ func TestAWayThatHangsIsNotWaitedFor(t *testing.T) {
 	}
 }
 
+// One way comes up, to be stopped after its first 60 KB, and all that is left hangs, which comes
+// to nothing after a minute. That says too little of the network for short connections beside
+// them; but they are not waited for either, once nothing was done in any for as long as another
+// way is looked for: the one that came up is taken.
+func TestTheLastThatHangAreNotWaitedFor(t *testing.T) {
+	shortKnobs(t, time.Hour)
+	was := lookFirst
+	t.Cleanup(func() { setKnobs(func() { lookFirst = was }) })
+	setKnobs(func() { lookFirst = 2 * time.Second })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b := newKindsBench(t, ctx, 0, false)
+	if err := b.e.Disconnect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.tls.most.Store(60 << 10)
+	mute, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mute.Close()
+	tls := b.p.Chains[b.tlsAt]
+	b.p.ID = "another" // nothing is remembered of it
+	b.p.Chains = []config.Chain{through(t, b.p.Chains[b.xAt], mute.Addr().String()), tls, through(t, b.p.Chains[b.sshAt], mute.Addr().String())}
+	b.e.raceAfter = time.Second
+	began := time.Now()
+	b.connect(t)
+	took := time.Since(began).Round(10 * time.Millisecond)
+	t.Logf("connected over %s after %v", b.e.Status().Chain, took)
+	if b.e.Status().Chain != b.tlsStages || took > 15*time.Second {
+		t.Errorf("connected over %s after %v", b.e.Status().Chain, took)
+	}
+	if longest, answered, asked := b.slowest(3 * time.Second); answered < asked {
+		t.Errorf("%d of %d asked were answered, the slowest after %v", answered, asked, longest)
+	}
+}
+
 // Where the network stops each connection after so few packets that short ones are not worth
 // it, none is taken for that: the others go on, and a way over DNS, tried last, has the
 // session.
