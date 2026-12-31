@@ -27,8 +27,13 @@ def dig(n):
     t=time.time(); s=sh('dig','+time=12','+tries=1','@'+OURS,n,'A'); st=re.search(r'status: (\w+)',s)
     return '%s %s %.2f s'%(n,st[1] if st else 'none',time.time()-t)
 def page(u='https://www.cloudflare.com/cdn-cgi/trace'):
-    t=time.time(); p=subprocess.run(['curl','-s','-o','/dev/null','-w','%{http_code}','-m','12','--noproxy','*',u],capture_output=True,text=True)
-    return 'page through the device %s (curl %d) %.2f s'%(p.stdout,p.returncode,time.time()-t)
+    def one(u,what):
+        t=time.time(); p=subprocess.run(['curl','-s','-o','/dev/null','-w','%{http_code}','-m','12','--noproxy','*',u],capture_output=True,text=True)
+        return '%s: %s (curl %d) %.2f s'%(what,p.stdout,p.returncode,time.time()-t)
+    return 'PAGES  '+one(u,'through the tunnel')+'   '+one('http://www.example.com/','of a site that goes directly')
+def leak(why):
+    file=[l.split()[1] for l in open('/etc/resolv.conf') if l.startswith('nameserver')] if os.path.exists('/etc/resolv.conf') else None
+    say('RESOLVERS of the system,',why+':',file)
 NAMES=iter(['www.example.com','www.example.net','example.com','example.org','www.iana.org','a.iana-servers.net','data.iana.org','b.iana-servers.net','c.iana-servers.net','rdap.iana.org','example.net','ns.iana-servers.net']*9)
 for v in VERSIONS:
     d='/tmp/nvdown-'+v; shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
@@ -56,6 +61,16 @@ for v in VERSIONS:
         for wait in (0,3,6,10):
             time.sleep(wait); say('bound to',iface,bound()); say(dig(next(NAMES))); say(page())
         routes('and later')
+    # A service that was not there when the device was opened, as of an adapter plugged in for the first time.
+    leak('with the device up')
+    port=re.search(r'Hardware Port: (.+)\nDevice: %s'%iface,sh('networksetup','-listallhardwareports'))[1]
+    say('a new service on',port,sh('networksetup','-createnetworkservice','Extra',port).strip())
+    others=[l for l in sh('networksetup','-listallnetworkservices').splitlines()[1:] if l!='Extra']
+    say('it is put first',sh('networksetup','-ordernetworkservices','Extra',*others).strip())
+    for w in (3,7,10): time.sleep(w); leak('%d s after a new service came'%w); say(dig(next(NAMES))); say(page())
+    say('the primary service:',re.sub(r'[0-9A-F]{8}-[0-9A-F-]{27}','UUID',' '.join(scutil('show State:/Network/Global/IPv4').split())))
+    say(sh('networksetup','-getdnsservers','Extra').strip())
+    say('and away',sh('networksetup','-removenetworkservice','Extra').strip()); time.sleep(6); leak('once it is gone')
     print(mask('\n'.join('    '+l[l.index('level='):][:210] for l in read().splitlines() if 'level=' in l and not re.search('_dns|stream|a name was not',l) and re.search('level=(WARN|INFO)|others now|do not answer',l))[-6000:]))
     client.send_signal(signal.SIGINT)
     try: client.wait(20)

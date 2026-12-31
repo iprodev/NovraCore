@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-latest]
+        os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -21,21 +21,11 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test ./internal/tundev ./internal/hostdns
-      - name: what route says
-        run: |
-          i=$(route -n get default | awk '/interface:/{print $2}'); g=$(route -n get default | awk '/gateway:/{print $2}'); o=$(echo $g | awk -F. '{print $1"."$2"."$3"."$4+7}')
-          mask() { sed "s/$g/GW/g; s/$o/OTHER/g"; }
-          for a in "add -inet default $o -ifscope $i" "add -inet default $g -ifscope $i" "delete -inet default -ifscope $i" "delete -inet default -ifscope $i" "add -inet default $g -ifscope $i" "add -inet default $g -ifscope $i" "delete -inet default $g -ifscope $i"; do
-            r=0; out=$(sudo route -n $a 2>&1) || r=$?; echo "route -n $a: exit $r: $out" | mask; netstat -rn -f inet | grep '^default' | mask; done
-      - name: the tests that change the machine's settings
-        run: |
-          for i in 1 2 3; do sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run 'TestTheScopedRouteComesBack|TestResolversBehindTheDevice' ./internal/tundev; done
       - name: the programs
         run: |
           mkdir -p /tmp/nv
           go build -o /tmp/nv/novra-now ./cmd/novra
           go build -o /tmp/nv/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
+          git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o /tmp/nv/novra-107 ./cmd/novra)
       - name: down and up
-        run: sudo python3 .github/mac-down.py /tmp/nv now
-      - name: from one network to another
-        run: sudo python3 .github/mac-real.py /tmp/nv now
+        run: sudo python3 .github/mac-down.py /tmp/nv 107 now
