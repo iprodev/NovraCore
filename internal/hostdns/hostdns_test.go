@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -150,42 +149,33 @@ func TestFromFile(t *testing.T) {
 
 // A laptop goes from one network to another while a tunnel device is up: from then on the
 // engine's own lookups are asked of the resolvers of the network it is on.
-func TestUse(t *testing.T) {
+func TestResolverFollowsTheNetwork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	home, askedHome := serve(t, [4]byte{192, 0, 2, 1})
 	office, _ := serve(t, [4]byte{192, 0, 2, 2})
-	on, listed := home, 0
-	var mu sync.Mutex
-	before := net.DefaultResolver
-	restore := Use(func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		listed++
-		return []string{on}
+	var on atomic.Pointer[string]
+	on.Store(&home)
+	var listed atomic.Int64
+	r := resolver(func() []string {
+		listed.Add(1)
+		return []string{*on.Load()}
 	})
-	defer restore()
-	if listed != 1 {
-		t.Errorf("the servers were asked for %d times before the device is up, want once", listed)
+	if n := listed.Load(); n != 1 {
+		t.Errorf("the servers were asked for %d times before the device is up, want once", n)
 	}
 	look := func(want string) {
 		t.Helper()
-		if got, err := net.DefaultResolver.LookupIP(ctx, "ip4", "api.example.org"); err != nil || len(got) != 1 || got[0].String() != want {
+		if got, err := r.LookupIP(ctx, "ip4", "api.example.org"); err != nil || len(got) != 1 || got[0].String() != want {
 			t.Errorf("lookup: %v, %v, want %s", got, err, want)
 		}
 	}
 	look("192.0.2.1")
 	asked := askedHome.Load()
-	mu.Lock()
-	on = office
-	mu.Unlock()
+	on.Store(&office)
 	look("192.0.2.2")
 	if n := askedHome.Load(); n != asked {
 		t.Errorf("on the other network the first one's was asked %d times more", n-asked)
-	}
-	restore()
-	if net.DefaultResolver != before {
-		t.Error("the resolver is not what it was before")
 	}
 }
 

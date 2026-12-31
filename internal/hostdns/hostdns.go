@@ -107,11 +107,8 @@ func upstreams(files []string) []string {
 // returns, as host:port, until the function it returns is called. An engine
 // with a tunnel device up uses it so that its own lookups, of an endpoint or
 // an API it needs in order to connect, do not wait for the tunnel they are
-// for. They are asked for anew with each lookup, as the machine may be on
-// another network by then; and here, before the device is up, as the system
-// may name the device's own from then on (Upstreams).
+// for. It is called before the device is up.
 func Use(servers func() []string) (restore func()) {
-	servers()
 	before := net.DefaultResolver
 	net.DefaultResolver = resolver(servers)
 	return func() { net.DefaultResolver = before }
@@ -137,11 +134,14 @@ func fromFile(path string) []string {
 	return servers
 }
 
-// resolver returns a resolver that asks what servers returns at the time.
-// Go's own resolver does the asking, and believes it is talking to its
-// default; what it is given to talk to asks all of them at once, and the
-// first answer is the answer.
+// resolver returns a resolver that asks what servers returns. That is asked
+// for anew with each lookup, as the machine may be on another network by
+// then; and here, as the system may name the tunnel device's own once that
+// is up (Upstreams). Go's own resolver does the asking, and believes it is
+// talking to its default; what it is given to talk to asks all of them at
+// once, and the first answer is the answer.
 func resolver(servers func() []string) *net.Resolver {
+	servers()
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
