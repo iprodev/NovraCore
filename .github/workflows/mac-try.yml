@@ -23,5 +23,5 @@ jobs:
           go build -o /tmp/nv/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
           git worktree add -q ../w129 origin/main && (cd ../w129 && go build -o /tmp/nv/novra-129 ./cmd/novra)
           git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o /tmp/nv/novra-107 ./cmd/novra)
-      - name: from one network to another
-        run: sudo python3 .github/mac-real.py /tmp/nv 107 129 now
+      - name: down and up
+        run: sudo python3 .github/mac-down.py /tmp/nv now 107
