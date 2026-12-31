@@ -15,17 +15,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test ./internal/tundev ./internal/hostdns
-      - name: the programs
+      - name: the tests that change the machine's settings
         run: |
-          mkdir -p /tmp/nv
-          go build -o /tmp/nv/novra-now ./cmd/novra
-          go build -o /tmp/nv/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
-          git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o /tmp/nv/novra-107 ./cmd/novra)
-      - name: down and up
-        run: sudo python3 .github/mac-down.py /tmp/nv 107 now
+          go test -c -race -o /tmp/tundev.test ./internal/tundev
+          for i in 1 2 3 4 5; do sudo NOVRA_SYSTEM_TEST=1 /tmp/tundev.test -test.v -test.run 'TestTheScopedRouteComesBack|TestResolversBehindTheDevice' || exit 1; done
