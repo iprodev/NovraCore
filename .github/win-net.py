@@ -56,17 +56,18 @@ for v in VERSIONS:
     while 'msg=connected' not in read() and time.time()-t<60 and client.poll() is None: time.sleep(.1)
     say('connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+read()[-2000:]); time.sleep(2)
     routes('with the device up'); look('on the first network')
-    network(False); time.sleep(4); look('on another network'); look('on another network, again')
-    network(True); time.sleep(4); look('back on the first')
-    for turn in (1,2):
-        say('OFF',turn,ps("Disable-NetAdapter -Name '%s' -Confirm:$false"%alias)); time.sleep(4); routes('while it is off'); say(dig(next(NAMES)))
-        say('ON',turn,ps("Enable-NetAdapter -Name '%s'"%alias))
-        for _ in range(60):
-            if ps("(Get-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '%s' -ErrorAction SilentlyContinue).NextHop"%alias): break
-            time.sleep(1)
-        routes('it has its route again')
-        for wait in (0,3,6,10): time.sleep(wait); look('%d s on'%wait)
-    print(mask('\n'.join('    '+l[l.index('level='):][:230] for l in read().splitlines() if 'level=' in l and not re.search('_dns|stream|a name was not',l) and re.search('level=(WARN|INFO|ERROR)|others now|do not answer',l))[-7000:]))
+    say('curl:',sh('where.exe','curl.exe').splitlines(),sh('curl.exe','--version').splitlines()[0])
+    say(ps("netsh interface ipv6 show prefixpolicies | Out-String -Width 200"))
+    say(ps("Get-NetIPAddress -AddressFamily IPv6 | ForEach-Object { '{0} {1} {2}' -f $_.IPAddress,$_.InterfaceAlias,$_.PrefixOrigin }"))
+    for u in ('http://www.example.com/','https://www.cloudflare.com/cdn-cgi/trace'):
+        for f in ('','-4','-6'):
+            for i in range(3):
+                at=len(read()); t=time.time()
+                p=subprocess.run(['curl.exe','-sv','-o','NUL','-w','%{http_code} %{remote_ip}','-m','12','--noproxy','*']+([f] if f else [])+[u],capture_output=True,text=True)
+                say('CURL %-3s %s: %s (curl %d) %.2f s'%(f,u,p.stdout,p.returncode,time.time()-t))
+                if i==0:
+                    print(mask('\n'.join('          '+l[:170] for l in p.stderr.splitlines() if re.search('Trying|onnect|rror|ailed|reset|IPv',l))[:900]),flush=True); time.sleep(.3)
+                    print(mask('\n'.join('        > '+l[l.index('level='):][:230] for l in read()[at:].splitlines() if 'level=' in l and not re.search('_dns|KCP|_ldap|carrier',l))[:1500]),flush=True)
     client.send_signal(signal.CTRL_BREAK_EVENT)
     try: client.wait(20)
     except Exception: client.kill(); say('killed')

@@ -33,4 +33,4 @@ jobs:
           git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o "$RUNNER_TEMP/b/107/" ./cmd/novra)
           cp wintun/bin/amd64/wintun.dll "$RUNNER_TEMP/b/now/"; cp wintun/bin/amd64/wintun.dll "$RUNNER_TEMP/b/107/"
       - name: from one network to another, and off and on
-        run: python .github/win-net.py "$(cygpath -w "$RUNNER_TEMP/b")" 107 now
+        run: python .github/win-net.py "$(cygpath -w "$RUNNER_TEMP/b")" now
