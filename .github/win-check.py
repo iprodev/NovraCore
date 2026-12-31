@@ -124,6 +124,10 @@ for v in VERSIONS:
                            ('port 53 blocked on the adapter',"New-NetFirewallRule -DisplayName nv53u -Direction Outbound -Action Block -Protocol UDP -RemotePort 53 -InterfaceAlias '%s' | Out-Null; New-NetFirewallRule -DisplayName nv53t -Direction Outbound -Action Block -Protocol TCP -RemotePort 53 -InterfaceAlias '%s' | Out-Null"%(alias,alias),"Remove-NetFirewallRule -DisplayName nv53u,nv53t")):
             say('-----',way,ps(on)); time.sleep(2); names(d,way); speed(way); ncsi(way); again(way); say('away',ps(off)); time.sleep(2)
         again('as it was')
+    if 'policy' in PARTS:
+        k="HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient\\DnsPolicyConfig\\{11111111-1111-1111-1111-111111111111}"
+        say('a rule of the administrator:',ps("New-Item -Force '%s' | Out-Null; New-ItemProperty '%s' Version -Value 2 -PropertyType DWord | Out-Null; New-ItemProperty '%s' Name -Value @('.corp.test') -PropertyType MultiString | Out-Null; New-ItemProperty '%s' GenericDNSServers -Value '192.0.2.53' -PropertyType String | Out-Null; New-ItemProperty '%s' ConfigOptions -Value 8 -PropertyType DWord | Out-Null; gpupdate /force | Out-Null; sc.exe control dnscache paramchange | Out-Null; (Get-DnsClientNrptPolicy | ForEach-Object { $_.Namespace }) -join ' '"%((k,)*5)))
+        time.sleep(3); names(d,'with a rule of the administrator'); ps("Remove-Item -Recurse -Force 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient\\DnsPolicyConfig'; gpupdate /force | Out-Null; sc.exe control dnscache paramchange | Out-Null"); time.sleep(3); names(d,'without it again')
     if 'other' in PARTS:
         network(False); time.sleep(4); look('on another network'); look('on another network, again')
         if 'names' in PARTS: names(d,'on another network')

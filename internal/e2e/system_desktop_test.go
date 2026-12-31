@@ -192,6 +192,9 @@ func TestSystemDesktop(t *testing.T) {
 		t.Cleanup(func() { run("down") })
 		status := run("status")
 		t.Logf("status:\n%s", status)
+		if systemSettings(t) == before {
+			t.Error("with the device up the system asks for names as it did before")
+		}
 		for url, want := range map[string]string{
 			// Through the device, the tunnel and the server here, and
 			// by name, so through the device's resolver too.
@@ -264,7 +267,8 @@ func TestSystemDesktop(t *testing.T) {
 
 // systemSettings returns the system's settings the engine changes, as
 // text to compare: the resolvers and proxies of each network service on
-// macOS, the user's Internet settings on Windows.
+// macOS, the user's Internet settings on Windows and whom the system asks
+// for which names there.
 func systemSettings(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
@@ -273,6 +277,12 @@ func systemSettings(t *testing.T) string {
 		for _, line := range strings.Split(string(out), "\n") {
 			if f := strings.Fields(line); len(f) >= 3 && strings.HasPrefix(f[0], "Proxy") {
 				b.WriteString(strings.Join(f, " ") + "\n")
+			}
+		}
+		rules, _ := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`).Output()
+		for _, line := range strings.Fields(string(rules)) {
+			if strings.HasSuffix(line, "}") {
+				b.WriteString("a rule for names " + line + "\n")
 			}
 		}
 		return b.String()
