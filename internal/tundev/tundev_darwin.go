@@ -413,13 +413,13 @@ func (s *scopedRoutes) add(index int, gateway netip.Addr) {
 	}
 	args = append(args, scope...)
 	key := family + " " + iface.Name
-	out, err := exec.Command("route", append([]string{"-n", "add"}, args...)...).CombinedOutput()
-	if err != nil && strings.Contains(string(out), "File exists") {
-		exec.Command("route", append([]string{"-n", "delete", family, "default"}, scope...)...).Run()
-		out, err = exec.Command("route", append([]string{"-n", "add"}, args...)...).CombinedOutput()
+	said, ok := changeRoute("add", args...)
+	if strings.Contains(said, "File exists") {
+		changeRoute("delete", append([]string{family, "default"}, scope...)...)
+		said, ok = changeRoute("add", args...)
 	}
 	switch {
-	case err == nil:
+	case ok:
 		if s.added == nil {
 			s.added = map[string][]string{}
 		}
@@ -430,8 +430,17 @@ func (s *scopedRoutes) add(index int, gateway netip.Addr) {
 			s.said = map[string]bool{}
 		}
 		s.said[key] = true
-		s.log.Warn("no default route scoped to the engine's interface: its own traffic may not get out", "interface", iface.Name, "err", strings.TrimSpace(string(out)))
+		s.log.Warn("no default route scoped to the engine's interface: its own traffic may not get out", "interface", iface.Name, "err", said)
 	}
+}
+
+// changeRoute has the system's route program add or delete a route, and
+// returns what it said and whether that was done: it may end as if it were
+// where it was not.
+func changeRoute(what string, args ...string) (said string, ok bool) {
+	out, err := exec.Command("route", append([]string{"-n", what}, args...)...).CombinedOutput()
+	said = strings.TrimSpace(string(out))
+	return said, err == nil && !strings.Contains(said, "writing to routing socket")
 }
 
 // remove takes away the routes add added.
@@ -439,7 +448,7 @@ func (s *scopedRoutes) remove() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, args := range s.added {
-		exec.Command("route", append([]string{"-n", "delete"}, args...)...).Run()
+		changeRoute("delete", args...)
 	}
 	s.added, s.said = nil, nil
 }
