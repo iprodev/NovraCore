@@ -51,13 +51,14 @@ type linkBind struct {
 	link   net.PacketConn
 	ctx    context.Context // of the current Open
 	cancel context.CancelFunc
-	// asked is the last handshake begun, as it went, until it is answered, and
-	// askedAt when. took is how long the last answer took, and shaken when it
-	// came.
-	asked   []byte
-	askedAt time.Time
-	took    time.Duration
-	shaken  time.Time
+	// asked is the last handshake begun, as it went, until it is answered, begun
+	// when it was, and repeated whether it went more than once. took is how long the
+	// last that did not took to be answered, and shaken when the last was.
+	asked    []byte
+	begun    time.Time
+	repeated bool
+	took     time.Duration
+	shaken   time.Time
 }
 
 func newLinkBind(dial func(context.Context) (net.PacketConn, error), peer string, reserved [3]byte, noise warp.Noise, log *slog.Logger) *linkBind {
@@ -163,7 +164,6 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 		if b.tagged != nil {
 			msg, again := b.tagged.Receive(packets[0][:n])
 			if again != nil {
-				b.begun(again)
 				link.WriteTo(again, nil)
 			}
 			if msg == nil && again == nil {
@@ -181,7 +181,9 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 		}
 		if packets[0][0] == wgResponse {
 			b.mu.Lock()
-			b.took, b.shaken, b.asked = time.Since(b.askedAt), time.Now(), nil
+			if b.shaken, b.asked = time.Now(), nil; !b.repeated {
+				b.took = b.shaken.Sub(b.begun)
+			}
 			b.mu.Unlock()
 		}
 		sizes[0], eps[0] = n, b.endpoint
@@ -214,7 +216,9 @@ func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 			buf[1], buf[2], buf[3] = b.reserved[0], b.reserved[1], b.reserved[2]
 		}
 		if begins {
-			b.begun(buf)
+			b.mu.Lock()
+			b.asked, b.begun, b.repeated = append(b.asked[:0], buf...), time.Now(), false
+			b.mu.Unlock()
 		}
 		if _, err := link.WriteTo(buf, nil); err != nil {
 			b.drop(link)
@@ -224,33 +228,33 @@ func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 	return nil
 }
 
-// begun notes that a handshake goes, as msg.
-func (b *linkBind) begun(msg []byte) {
+// again has the handshake that was begun within the last within, and was not answered,
+// go once more, over the path as it is now: in the tagged form as the first of a
+// connection. It reports whether there was one.
+func (b *linkBind) again(within time.Duration) bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.asked, b.askedAt = append(b.asked[:0], msg...), time.Now()
-}
-
-// greet has the last handshake begun go once more, over the path as it is now, where
-// it was not answered: in the tagged form as the first of a connection. It reports
-// whether there was one.
-func (b *linkBind) greet() bool {
-	b.mu.Lock()
-	link, again := b.link, bytes.Clone(b.asked)
+	link, msg, recent := b.link, bytes.Clone(b.asked), time.Since(b.begun) < within
+	b.repeated = b.repeated || recent
 	b.mu.Unlock()
 	if b.tagged != nil {
-		again = b.tagged.Again()
+		msg = b.tagged.Again() // and what is begun next goes so too
 	}
-	if again == nil || link == nil {
+	if msg == nil || !recent || link == nil {
 		return false
 	}
-	b.begun(again)
-	link.WriteTo(again, nil)
+	link.WriteTo(msg, nil)
 	return true
 }
 
-// answers is how long the endpoint took to answer the last handshake, and when it
-// did.
+// asks is how long ago the last handshake was begun.
+func (b *linkBind) asks() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return time.Since(b.begun)
+}
+
+// answers is how long the endpoint took to answer a handshake, and when it last
+// answered one.
 func (b *linkBind) answers() (took time.Duration, at time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

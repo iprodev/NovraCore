@@ -58,6 +58,11 @@ const (
 	// when the link names the device. A handshake that is going to come
 	// is there in less.
 	wireGuardFirstWait = 3 * time.Second
+	// greetAnew is for how long after a handshake was begun that one goes again
+	// where the tunnel is greeted on another port (goesOn): its answer may be late.
+	// Then another is begun, as an endpoint takes each but once, and its answer may
+	// be lost.
+	greetAnew = 1500 * time.Millisecond
 	// handshakePoll is how often Warm looks for the first handshake, and
 	// wireGuardHandshakeTimeout how long it waits for it: WireGuard tries
 	// again every five seconds, so this is three tries.
@@ -321,9 +326,13 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 		w.goesOn = newGoesOn(way, stack, w.asker, func() time.Duration { took, _ := bind.answers(); return took }, log)
 		peer := dev.LookupPeer(device.NoisePublicKey(public))
 		w.greet = func() {
-			if !bind.greet() {
-				peer.SendHandshakeInitiation(false)
+			if bind.again(greetAnew) {
+				return
 			}
+			if bind.asks() < device.RekeyTimeout {
+				peer.ExpireCurrentKeypairs() // the library begins none so soon after the last else
+			}
+			peer.SendHandshakeInitiation(false)
 		}
 		w.greeted = func() time.Time { _, at := bind.answers(); return at }
 	}

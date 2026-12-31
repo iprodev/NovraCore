@@ -77,8 +77,12 @@ type Hopper struct {
 }
 
 // oldKept is how long a socket that was left is still read, for what was
-// under way.
-const oldKept = 3 * time.Second
+// under way; and socksMost, how many are read at the most: a program may have no more
+// than some hundreds open.
+const (
+	oldKept   = 3 * time.Second
+	socksMost = 128
+)
 
 // HopperConfig is what a Hopper goes by.
 type HopperConfig struct {
@@ -132,6 +136,12 @@ type flow struct {
 	// yet whether that helps.
 	call, lent bool
 	tells      atomic.Bool
+	// planned: the one before it was left before it was stopped. ahead is after
+	// how many packets it is left where it goes ahead of the others (OneAhead),
+	// and 0 for one that does not. Both are under Hopper.mu, but for ahead once
+	// it was left, which is under Limits.mu.
+	planned bool
+	ahead   int
 	// sent is when a packet last went, by the clock on the wall. Under
 	// Hopper.mu.
 	sent int64
@@ -247,6 +257,7 @@ func (h *Hopper) moveLocked(stopped bool) *flow {
 		}
 	}
 	f := h.flowTo(s, h.take())
+	f.planned = !stopped
 	switch {
 	case was.lent && was.heard.Load() == 0 && !was.slept(time.Now()):
 		f.after = leftMute
@@ -262,6 +273,10 @@ func (h *Hopper) moveLocked(stopped bool) *flow {
 // h.mu.
 func (h *Hopper) replaceLocked(old, fresh *socket) {
 	h.socks = append(h.socks, fresh)
+	for len(h.socks) > socksMost {
+		h.socks[0].conn.Close()
+		h.socks = slices.Delete(h.socks, 0, 1)
+	}
 	if !h.many.Swap(true) {
 		// Whoever reads the first is woken, to read them all.
 		h.only.conn.SetReadDeadline(time.Now())
@@ -295,7 +310,7 @@ func (h *Hopper) due(f *flow, now time.Time) bool {
 		every = 0 // let through as it is, where the next has to be taken for a call again
 	}
 	after, within := h.limits.now()
-	if after > 0 && int(f.up.Load()+f.down.Load()) >= after {
+	if after > 0 && int(f.up.Load()+f.down.Load()) >= max(after, f.ahead) {
 		return true
 	}
 	if within == 0 || every > 0 && every < within {
@@ -355,6 +370,10 @@ func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
 	}
 	f := h.on.Load()
 	if h.due(f, now) {
+		if was := f; was.ahead > 0 {
+			defer h.limits.aheadLeft(was, false, now)
+			time.AfterFunc(oldKept, func() { h.limits.aheadLeft(was, true, time.Now()) })
+		}
 		f = h.moveLocked(false)
 		h.moves[h.moved%len(h.moves)] = now
 		h.moved++
@@ -407,10 +426,14 @@ func (h *Hopper) Stopped() {
 	}
 	h.said++
 	h.inARow.Add(1)
-	f := h.on.Load()
+	f, now := h.on.Load(), time.Now()
 	h.silent = nil
-	if heard := f.heard.Load(); heard > 0 && !f.slept(time.Now()) {
+	switch heard := f.heard.Load(); {
+	case f.slept(now):
+	case heard > 0:
 		h.silent = &silent{f: f, packets: f.passed(), lived: time.Duration(heard - f.began.Load())}
+	case f.planned && f.began.Load() > 0:
+		h.limits.strayed(now)
 	}
 	next := h.moveLocked(true)
 	if h.silent != nil {
@@ -474,6 +497,9 @@ func (h *Hopper) answers(f *flow, first bool, now time.Time) {
 	h.mu.Unlock()
 	if mute && h.limits != nil {
 		h.limits.unanswered(now)
+	}
+	if first && f.planned {
+		h.limits.followed()
 	}
 	if s == nil || f != s.next {
 		return

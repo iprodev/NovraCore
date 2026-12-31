@@ -68,6 +68,19 @@ const (
 	// was, tell the same.
 	callsHelp = 2
 	callsFail = 2
+	// The one that goes ahead (OneAhead) is left after a quarter more than what
+	// the fewest let through, but no fewer than aheadLeast more: what goes over it
+	// is lost from there on where the network stops it. No other goes ahead for
+	// aheadNot after one that was.
+	aheadLeast = 6
+	aheadNot   = 10 * time.Minute
+	// A port left before it was stopped, on whose next nothing ever came, counts
+	// strayCosts, and one on whose next something did takes one of that off. At
+	// strayMost none is left so for strayLasts: the far end does not follow, or
+	// not from one to the next as often as that.
+	strayCosts = 4
+	strayMost  = 7
+	strayLasts = time.Hour
 )
 
 // calls is what is known, on a network, of ports that begin as a call does.
@@ -101,6 +114,7 @@ type Limits struct {
 	keep func()
 	many bool // ManyTell
 	own  bool // OwnFirst
+	one  bool // OneAhead
 
 	mu     sync.Mutex
 	mine   bool // something was learned by the way's own ports
@@ -110,6 +124,13 @@ type Limits struct {
 	judged time.Time // when calls was last learned
 	proved bool      // a port that began as a call does told that it helps
 	flows  []*flow
+	// ahead: the next port goes ahead, which none does before notAhead. stray is
+	// as strayCosts has it, and stays, until when a port is left only once it was
+	// stopped.
+	ahead    bool
+	notAhead time.Time
+	stray    int
+	stays    time.Time
 }
 
 // Stop is a port the network stopped: when, after how many packets, both
@@ -135,6 +156,9 @@ type Learned struct {
 	Plain  int       `json:"plain,omitempty"`
 	Judged time.Time `json:"judged,omitzero"`
 	Proved bool      `json:"proved,omitempty"`
+	// Stays is until when no port is left before it was stopped, as the far end
+	// did not follow.
+	Stays time.Time `json:"stays,omitzero"`
 }
 
 // Last is when any of it was learned last.
@@ -201,7 +225,7 @@ func NewLimits(kept Learned, log *slog.Logger, keep func()) *Limits {
 		kept = kept.asked()
 		l.after.Store(int32(min(max(kept.After, 0), offAfter)))
 		l.within.Store(int64(min(max(kept.Within, 0), withinMost)))
-		l.stops, l.known, l.mine = kept.Stops, kept.Known, true
+		l.stops, l.known, l.mine, l.stays = kept.Stops, kept.Known, true, kept.Stays
 		l.callsOf(kept)
 	}
 	return l
@@ -251,6 +275,17 @@ func (l *Limits) OwnFirst() *Limits {
 	return l
 }
 
+// OneAhead has it found out by one port alone, that goes ahead of the others, whether the
+// network lets more through than what the ports are left after: only what goes over that one
+// is lost, where they would all lose what is beyond it, each so soon left that none is found
+// silent. And it has it noted whether the far end follows from one port to the next. It is
+// for a way whose ports are said to be stopped only once that was asked, and before the way
+// has l; it returns l.
+func (l *Limits) OneAhead() *Limits {
+	l.one = true
+	return l
+}
+
 // Learned returns what l has learned by its own ports.
 func (l *Limits) Learned() Learned {
 	l.mu.Lock()
@@ -259,7 +294,7 @@ func (l *Limits) Learned() Learned {
 		return Learned{}
 	}
 	return Learned{After: int(l.after.Load()), Within: time.Duration(l.within.Load()), Stops: slices.Clone(l.stops), Known: l.known,
-		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged, Proved: l.proved}
+		Calls: int(l.calls.Load()), Plain: int(l.plain.Load()), Judged: l.judged, Proved: l.proved, Stays: l.stays}
 }
 
 // After is after how many packets a port is left; 0, not by that.
@@ -392,6 +427,103 @@ func (l *Limits) began(f *flow, now time.Time) {
 	defer l.mu.Unlock()
 	l.flows = slices.DeleteFunc(l.flows, func(f *flow) bool { return now.Sub(f.last()) >= passedFor })
 	l.flows = append(l.flows, f)
+	if fewest := l.fewestLocked(); l.ahead && fewest > 0 {
+		l.ahead, f.ahead = false, fewest+max(fewest/4, aheadLeast)
+	}
+}
+
+// fewestLocked is what the fewest packets were that a port let through that was stopped,
+// however long ago; 0 where none tells. Under l.mu.
+func (l *Limits) fewestLocked() (packets int) {
+	for _, s := range l.stops {
+		if s.Packets < stopMost && (packets == 0 || s.Packets < packets) {
+			packets = s.Packets
+		}
+	}
+	return packets
+}
+
+// aheadLeft judges f, the port that went ahead, which was left: final, once nothing can come
+// on it any more.
+func (l *Limits) aheadLeft(f *flow, final bool, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	after, within := l.now()
+	fewest, passed := l.fewestLocked(), f.passed()
+	switch {
+	case f.ahead == 0 || after == 0 || f.slept(now):
+		return
+	case int(f.up.Load()+f.down.Load()) < f.ahead:
+		// Left by time: it tells nothing.
+		l.ahead = true
+	case passed > (fewest+f.ahead)/2:
+		// Those before were stopped for something else, or by chance.
+		l.notAhead = now.Add(aheadNot)
+		for i := range l.stops {
+			if l.stops[i].Packets < passed {
+				l.stops[i].Packets = stopMost
+			}
+		}
+		if fewest = l.fewestLocked(); fewest > 0 {
+			after = min(max(fewest/3, afterLeast), afterMost)
+		} else {
+			after = 0
+		}
+		l.setLocked(after, within)
+	case !final:
+		return
+	default:
+		l.known = max(l.known, 2)
+		l.notAhead = now.Add(aheadNot)
+		l.log.Debug("one of the ports went ahead, and was stopped as others were", "after packets", passed)
+	}
+	f.ahead = 0
+}
+
+// leftOneLocked notes that a port was left where one goes ahead of the others: they are left
+// after no more than half of what the fewest let through. Under l.mu.
+func (l *Limits) leftOneLocked(now time.Time, fast bool) {
+	after, within := l.now()
+	switch half := l.fewestLocked() / 2; {
+	case after == 0:
+		if l.calm >= calmMoves {
+			l.growLocked(now, l.known > 1)
+		}
+	case after < half && (fast || l.calm >= calmMoves):
+		l.calm = 0
+		l.setLocked(min(2*after, half), within)
+	case !l.ahead && !now.Before(l.notAhead) && (l.calm >= calmMoves || l.known == 1 && l.calm >= calmMovesOnce):
+		l.calm, l.ahead = 0, true
+	}
+}
+
+// strayed notes that nothing ever came on a port gone on to before the one before it was
+// stopped: the far end did not follow, or the network did not let it begin.
+func (l *Limits) strayed(now time.Time) {
+	if l == nil || !l.one {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stray += strayCosts; l.stray < strayMost {
+		return
+	}
+	l.stray, l.stays, l.mine = 0, now.Add(strayLasts), true
+	l.after.Store(0)
+	l.within.Store(0)
+	l.known = 0
+	l.log.Info("the far end does not go on with what comes from another port: for a while each is left only once nothing comes on it any more")
+	l.keepLocked()
+}
+
+// followed notes that something came on a port that was gone on to so.
+func (l *Limits) followed() {
+	if l == nil || !l.one {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stray = max(l.stray-1, 0)
 }
 
 // left notes that a port was left, not having been stopped; fast, that the
@@ -404,6 +536,8 @@ func (l *Limits) left(now time.Time, fast bool) {
 	defer l.mu.Unlock()
 	l.calm++
 	switch {
+	case l.one:
+		l.leftOneLocked(now, fast)
 	case fast && l.after.Load() > 0:
 		fewest, _ := l.leastLocked(now)
 		l.growLocked(now, int(l.after.Load()) < fewest/2)
@@ -544,6 +678,9 @@ func (l *Limits) stopped(f *flow, packets int, lived time.Duration, now time.Tim
 func (l *Limits) countLocked(s Stop, now time.Time) {
 	l.known++
 	l.calm = 0
+	if l.known > 1 {
+		l.notAhead = now.Add(aheadNot)
+	}
 	fewest, shortest := l.leastLocked(now)
 	after, within := l.now()
 	if s.Packets < stopMost {
@@ -556,6 +693,9 @@ func (l *Limits) countLocked(s Stop, now time.Time) {
 		if within = max(shortest/2, withinLeast); within >= withinMost {
 			within = 0
 		}
+	}
+	if now.Before(l.stays) {
+		after, within = 0, 0
 	}
 	if after == 0 && within == 0 {
 		// Nothing to count by.

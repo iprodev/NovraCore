@@ -125,8 +125,9 @@ const (
 	silentAsked = 1250 * time.Millisecond
 	silentPort  = 550 * time.Millisecond
 	// portsSoon ports are tried so, one after another, and portsLate more for
-	// portSlower times as long each: the network may be gone.
-	portsSoon, portsLate, portSlower = 6, 4, 4
+	// portSlower times as long each: the network may be gone. Until portsDoubt of
+	// them were silent too, the tunnel is not known to be stopped (Moving).
+	portsSoon, portsLate, portSlower, portsDoubt = 6, 4, 4, 2
 	// tookLasts is how long a line is taken to be as slow as a resolver's answer
 	// was.
 	tookLasts = time.Minute
@@ -140,8 +141,8 @@ type goesOn struct {
 	net  *netstack.Stack
 	ask  func() *asker
 	// line is how long the endpoint takes to answer. greet, if set, begins the
-	// tunnel anew on the port that it is on, and greeted is when that was last
-	// answered.
+	// tunnel anew on the port that it is on, as the endpoint may know it no more,
+	// and greeted is when that was last answered.
 	line    func() time.Duration
 	greet   func()
 	greeted func() time.Time
@@ -149,6 +150,7 @@ type goesOn struct {
 
 	poke   chan struct{}
 	moving atomic.Bool
+	lost   bool // nothing came from any port the last time; run's own
 
 	mu      sync.Mutex
 	took    time.Duration // what a resolver took to answer, at tookAt
@@ -191,6 +193,10 @@ func (g *goesOn) look(ctx context.Context) bool {
 	if since.IsZero() || ctx.Err() != nil {
 		return false
 	}
+	if g.lost && g.greet != nil {
+		g.greet() // the network may be back, and the endpoint know the tunnel no more
+	}
+	g.lost = false
 	if left := g.least(silentFirst) - time.Since(since); left > 0 {
 		pause(ctx, left)
 		return true
@@ -234,38 +240,51 @@ func (g *goesOn) goOn(ctx context.Context, since time.Time) {
 		g.net.WaitAnew()
 		return
 	}
-	g.moving.Store(true)
 	defer g.moving.Store(false)
 	for tried := 1; tried <= portsSoon+portsLate; tried++ {
 		each := g.least(silentPort)
 		if tried > portsSoon {
 			each *= portSlower
-			g.moving.Store(false)
 		}
+		g.moving.Store(tried <= portsDoubt)
 		h.Stopped()
 		ask.ask(ctx)
-		came := g.comes(ctx, since, each/2)
-		if !came && g.greet != nil {
-			// The endpoint may know the tunnel no more.
-			begun := time.Now()
-			g.greet()
-			if came = g.comes(ctx, since, each/2); !came && g.greeted().After(begun) {
-				ask.ask(ctx)
-				came = g.comes(ctx, since, each)
+		if g.greet == nil {
+			if g.comes(ctx, since, each) {
+				g.wentOn(tried, since)
+				return
 			}
-		} else if !came {
-			came = g.comes(ctx, since, each/2)
+			continue
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		if came {
+		// What goes as it went before comes first, on the first port alone.
+		if tried == 1 && g.comes(ctx, since, each/2) || g.greets(ctx, since, each, ask) {
 			g.wentOn(tried, since)
 			return
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	g.log.Info("nothing comes out of the tunnel any more, from whatever port of the device's", "tried", portsSoon+portsLate, "silent for", seconds(time.Since(since)))
+	g.lost = true
 	g.net.WaitAnew() // until something goes into it again
+}
+
+// greets has the tunnel begin anew on the port that it is on, and reports whether
+// something comes out of it, the greeting being answered within each.
+func (g *goesOn) greets(ctx context.Context, since time.Time, each time.Duration, ask *asker) bool {
+	begun := time.Now()
+	g.greet()
+	for end := begun.Add(each); time.Now().Before(end) && ctx.Err() == nil; {
+		if g.comes(ctx, since, 10*time.Millisecond) {
+			return true
+		}
+		if g.greeted().After(begun) {
+			ask.ask(ctx)
+			return g.comes(ctx, since, each)
+		}
+	}
+	return false
 }
 
 // comes waits up to d for something to come out of the tunnel, silent since since,
@@ -300,8 +319,12 @@ func (g *goesOn) learn(ask *asker) {
 	})
 }
 
-// wentOn notes that the tunnel goes on after so many ports tried.
+// wentOn notes that the tunnel goes on after so many ports tried, unless it was the
+// device that slept.
 func (g *goesOn) wentOn(tried int, since time.Time) {
+	if woke, slept := awake.Since(time.Now()); slept > 0 && since.Before(woke) {
+		return
+	}
 	silent := time.Since(since)
 	g.mu.Lock()
 	g.stops++
