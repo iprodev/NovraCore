@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,6 +57,9 @@ func serve(t *testing.T, addr [4]byte) (string, *atomic.Int64) {
 	return conn.LocalAddr().String(), &asked
 }
 
+// always returns a function that says these are the servers.
+func always(servers ...string) func() []string { return func() []string { return servers } }
+
 func TestResolver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -64,7 +68,7 @@ func TestResolver(t *testing.T) {
 
 	// Names are looked up at the servers given, all of them, not at the
 	// ones Go would ask on its own.
-	got, err := resolver([]string{first, second}).LookupIP(ctx, "ip4", "api.example.org")
+	got, err := resolver(always(first, second)).LookupIP(ctx, "ip4", "api.example.org")
 	if err != nil || len(got) != 1 || (got[0].String() != "192.0.2.1" && got[0].String() != "192.0.2.2") {
 		t.Fatalf("lookup: %v, %v", got, err)
 	}
@@ -92,7 +96,7 @@ func TestResolver(t *testing.T) {
 		{second},
 	} {
 		start := time.Now()
-		got, err = resolver(servers).LookupIP(ctx, "ip4", "api.example.org")
+		got, err = resolver(always(servers...)).LookupIP(ctx, "ip4", "api.example.org")
 		if err != nil || len(got) != 1 || got[0].String() != "192.0.2.2" {
 			t.Fatalf("lookup at %v: %v, %v", servers, got, err)
 		}
@@ -104,7 +108,7 @@ func TestResolver(t *testing.T) {
 	// With no server that answers, the lookup fails; it does not hang.
 	short, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer stop()
-	if got, err := resolver([]string{silent.LocalAddr().String()}).LookupIP(short, "ip4", "api.example.org"); err == nil {
+	if got, err := resolver(always(silent.LocalAddr().String())).LookupIP(short, "ip4", "api.example.org"); err == nil {
 		t.Errorf("lookup at a silent server: %v", got)
 	}
 }
@@ -140,6 +144,70 @@ func TestFromFile(t *testing.T) {
 	}
 	if got := fromFile(filepath.Join(t.TempDir(), "missing")); got != nil {
 		t.Errorf("servers of a file that is not there: %v", got)
+	}
+}
+
+// A laptop goes from one network to another while a tunnel device is up: from then on the
+// engine's own lookups are asked of the resolvers of the network it is on.
+func TestResolverFollowsTheNetwork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	home, askedHome := serve(t, [4]byte{192, 0, 2, 1})
+	office, _ := serve(t, [4]byte{192, 0, 2, 2})
+	var on atomic.Pointer[string]
+	on.Store(&home)
+	var listed atomic.Int64
+	r := resolver(func() []string {
+		listed.Add(1)
+		return []string{*on.Load()}
+	})
+	if n := listed.Load(); n != 1 {
+		t.Errorf("the servers were asked for %d times before the device is up, want once", n)
+	}
+	look := func(want string) {
+		t.Helper()
+		if got, err := r.LookupIP(ctx, "ip4", "api.example.org"); err != nil || len(got) != 1 || got[0].String() != want {
+			t.Errorf("lookup: %v, %v, want %s", got, err, want)
+		}
+	}
+	look("192.0.2.1")
+	asked := askedHome.Load()
+	on.Store(&office)
+	look("192.0.2.2")
+	if n := askedHome.Load(); n != asked {
+		t.Errorf("on the other network the first one's was asked %d times more", n-asked)
+	}
+}
+
+// What the system names are the resolvers of the network it is on now. With the tunnel device
+// up macOS names the device's own alone, by which the engine would ask through its own tunnel:
+// those named before it are the network's, as far as anyone can tell.
+func TestUpstreams(t *testing.T) {
+	was := named.Load()
+	t.Cleanup(func() { named.Store(was) })
+	named.Store(nil)
+	missing, path := filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "resolv.conf")
+	otherwise := upstreams([]string{missing})
+	if len(otherwise) == 0 {
+		t.Fatal("no resolvers where no file names any")
+	}
+	for _, c := range []struct {
+		file string
+		want []string
+	}{
+		{"nameserver 198.18.110.2\n", otherwise}, // left behind by a run that was killed
+		{"nameserver 127.0.0.53\nnameserver 192.0.2.1\nnameserver 2001:db8::1\n", []string{"192.0.2.1:53", "[2001:db8::1]:53"}},
+		{"nameserver 198.18.110.2\n", []string{"192.0.2.1:53", "[2001:db8::1]:53"}},
+		{"nameserver 192.0.2.2\n", []string{"192.0.2.2:53"}},
+		{"nameserver 198.18.110.2\n", []string{"192.0.2.2:53"}},
+		{"# no network\n", otherwise},
+	} {
+		if err := os.WriteFile(path, []byte(c.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := upstreams([]string{missing, path}); !slices.Equal(got, c.want) {
+			t.Errorf("%q: %v, want %v", c.file, got, c.want)
+		}
 	}
 }
 

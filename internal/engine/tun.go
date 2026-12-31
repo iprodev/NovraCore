@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/netip"
 	"sync"
 	"sync/atomic"
 
@@ -64,12 +63,16 @@ type tunnelDevice struct {
 type tunRoute struct {
 	dial    tunDialer
 	dns     *tundns.Resolver
-	clients []carrier.Client
+	clients []carrier.Client  // of the resolvers through the tunnel
+	network *networkResolvers // nil where no name goes directly
 }
 
 func (r *tunRoute) close() {
 	for _, c := range r.clients {
 		c.Close()
+	}
+	if r.network != nil {
+		r.network.close()
 	}
 }
 
@@ -153,12 +156,12 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 	log := e.log.With("component", "tun")
 
 	// From here on the engine's own sockets carry the mark, and its own
-	// lookups go to the network's resolvers: both must be so before the
-	// system starts sending everything into the device, the engine's own
-	// traffic included if nothing told it apart.
+	// lookups go to the resolvers of the network the machine is on: both
+	// must be so before the system starts sending everything into the
+	// device, the engine's own traffic included if nothing told it apart.
 	if e.cfg.Mark != 0 {
 		sockmark.Set(e.cfg.Mark)
-		restore := hostdns.Use(hostdns.Upstreams())
+		restore := hostdns.Use(hostdns.Upstreams)
 		t.undo = append(t.undo, func() {
 			restore()
 			sockmark.Set(0)
@@ -204,17 +207,8 @@ func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 		cfg.Tunnel = append(cfg.Tunnel, client)
 	}
 	if s.router != nil {
-		resolvers := hostdns.Upstreams
-		if e.cfg.Resolvers != nil {
-			resolvers = e.cfg.Resolvers
-		}
-		for _, server := range resolvers() {
-			if addr, err := netip.ParseAddrPort(server); err == nil {
-				client := carrier.NewClient(carrier.Endpoint{Scheme: carrier.SchemeUDP, Addr: addr}, carrier.Options{Resend: true})
-				r.clients = append(r.clients, client)
-				cfg.Local = append(cfg.Local, client)
-			}
-		}
+		r.network = &networkResolvers{list: e.systemResolvers, log: cfg.Logger}
+		cfg.Local = r.network.now
 		// A name is asked where a connection to it would go.
 		cfg.Route = func(name string) tundns.Action {
 			dst, err := transport.ParseAddress(net.JoinHostPort(name, "443"))

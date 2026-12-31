@@ -54,10 +54,11 @@ type Config struct {
 	// Tunnel are the resolvers reached through the tunnel, asked in
 	// order until one answers (ask).
 	Tunnel []Exchanger
-	// Local are the network's own resolvers, for names the rules send
-	// directly. With none, such names are asked through the tunnel, as
-	// they are where these do not answer (askNetwork).
-	Local []Exchanger
+	// Local, if set, returns the network's own resolvers, for names the
+	// rules send directly: those of the network the device is on as such
+	// a name is asked for. With none, such names are asked through the
+	// tunnel, as they are where these do not answer (askNetwork).
+	Local func() []Exchanger
 	// Route says what the routing rules make of a name, given in lower
 	// case without a dot at its end. Nil, every name goes through the
 	// tunnel.
@@ -325,12 +326,16 @@ func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Act
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
+		local    []Exchanger
 		response []byte
 		where    = "tunnel"
 		err      error
 	)
-	if action == Direct && len(r.cfg.Local) > 0 {
-		response, where, err = r.askNetwork(ctx, q, query)
+	if action == Direct && r.cfg.Local != nil {
+		local = r.cfg.Local()
+	}
+	if len(local) > 0 {
+		response, where, err = r.askNetwork(ctx, q, query, local)
 	} else {
 		response, err = askEach(ctx, query, r.cfg.Tunnel, r.cfg.Again)
 	}
@@ -340,20 +345,20 @@ func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Act
 	return response
 }
 
-// askNetwork asks the network's own resolvers. Where none of them has answered in
+// askNetwork asks local, the network's own resolvers. Where none of them has answered in
 // attemptTime, or sooner where none of them can, those through the tunnel are asked as well,
 // beside them, and the first answer is taken, whosever it is: the network's may be silent for
 // a while, or for good. That there is no such name is taken from the network's own alone: a
 // modem's page, or a service of the country's, may be known to no one else, and a system may
 // remember for a day that there is none. It says where was asked, too.
-func (r *Resolver) askNetwork(ctx context.Context, q question, query []byte) (response []byte, where string, err error) {
+func (r *Resolver) askNetwork(ctx context.Context, q question, query []byte, local []Exchanger) (response []byte, where string, err error) {
 	type answer struct {
 		response []byte
 		err      error
 	}
 	answers := make(chan answer, 2)
 	go func() {
-		response, err := askEach(ctx, query, r.cfg.Local, nil)
+		response, err := askEach(ctx, query, local, nil)
 		answers <- answer{response, err}
 	}()
 	through := func() {

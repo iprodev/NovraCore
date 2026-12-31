@@ -289,9 +289,19 @@ answer`, once every 10 s). That there is no such name is taken from the
 network's own alone: one that is only inside is not known through the tunnel. A
 name for the tunnel never goes the other way.
 
+They are the resolvers of the network the device is on as the name is asked
+for: the system is asked which they are, once a second at the most. A phone
+goes from Wi-Fi to its mobile network while the tunnel stays up, a laptop from
+one Wi-Fi to another, and a router's program may start before its line is up.
+Read once, as the tunnel device was opened, they stayed those of the network
+before, which do not answer on another. The log says it when they change (`the
+network's own resolvers are others now`). On macOS the system names the
+device's own resolver alone while the device is up, so those it named before
+stay until the device is opened again.
+
 The engine's own lookups — an endpoint or an API it needs in order to
-connect — go to the network's resolvers too, never into the device they are
-for.
+connect — go to the network's resolvers too, the same way, never into the
+device they are for.
 
 A name not resolved, and a destination not reached, again and again, is
 said in the log once at first and then once every 10 s with how many more
