@@ -279,6 +279,16 @@ so that a service inside the country gives the answer it gives there and is
 found even while the tunnel is down; and a name they refuse does not exist.
 A name is judged as a connection to it on port 443 would be.
 
+The network's own resolvers are asked over UDP, and again every second until
+one answers. Asked once, a name whose packet was lost had no answer for the
+10 s a query may take, since the query an application sends again waits for the
+first. Where none of them has answered in 4 s, however many there are, or none
+of them can, the name is asked through the tunnel as well, beside them, and the
+first answer is taken; the log says so (`the network's own resolvers do not
+answer`, once every 10 s). That there is no such name is taken from the
+network's own alone: one that is only inside is not known through the tunnel. A
+name for the tunnel never goes the other way.
+
 The engine's own lookups — an endpoint or an API it needs in order to
 connect — go to the network's resolvers too, never into the device they are
 for.
@@ -4369,17 +4379,19 @@ code), `novra-server user show`, and the panel's. A subscription's page, a page'
 (below), the server's management API and what a server gives a client that is
 connected to it keep to the older packing, which every version reads.
 
-A subscription's page is fetched through the tunnel while there is one. With
-none, as the first time there never is, it is asked for as the ways through a CDN
-begin (`internal/engine/page.go`, core v0.86.0): whole, and where that is stopped
-in the next of their forms, with the user's or its servers' names, order and
-numbers, and by what is known of the network, which its tries teach as the ways'
-do. Its address comes from `internal/names`, which puts the last good one in the
-place of one that no server on the internet has. Behind the CDN, or where its name
-is looked up falsely or not at all, it is asked for at addresses of the CDN too:
-those of the user's and the servers' that work, or a few others. The sockets go
-outside the tunnel. A page with a pin, one at an address and one over plain HTTP go
-over a plain connection, and one at a server of its own as well at first.
+A subscription's page is fetched through the tunnel while there is one, and directly
+where that fails; but not where its certificate was not taken, which is the same one
+from anywhere: to ask for it directly would only show the network where the page is.
+With no tunnel, as the first time there never is one, it is asked for as the ways
+through a CDN begin (`internal/engine/page.go`, core v0.86.0): whole, and where that
+is stopped in the next of their forms, with the user's or its servers' names, order
+and numbers, and by what is known of the network, which its tries teach as the ways'
+do. Its address comes from `internal/names`, which puts the last good one in the place
+of one that no server on the internet has. Behind the CDN, or where its name is looked
+up falsely or not at all, it is asked for at addresses of the CDN too: those of the
+user's and the servers' that work, or a few others. The sockets go outside the tunnel.
+A page with a pin, one at an address and one over plain HTTP go over a plain
+connection, and one at a server of its own as well at first.
 
 A page may have a picture, which an app shows beside its name (core v0.105.0,
 `internal/control/icons.go`). The page's answer says only which (`Novra-Icon`, the

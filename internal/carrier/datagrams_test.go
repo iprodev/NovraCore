@@ -140,3 +140,43 @@ func TestUDPThroughAGivenWay(t *testing.T) {
 		t.Errorf("through a broken way: %v", err)
 	}
 }
+
+// A resolver is asked from this device again every second where the caller wants it
+// (Options.Resend), so that a packet that is lost costs a second and not the answer. Without
+// that it is asked once: those of the tunnel over DNS, and those a search looks at.
+func TestAQueryFromThisDeviceGoesAgain(t *testing.T) {
+	r := newFakeResolver(t, 0)
+	ask := func(o Options, within time.Duration) (time.Duration, error) {
+		t.Helper()
+		client := NewClient(r.addr(), o)
+		defer client.Close()
+		msg, id := query(t)
+		ctx, cancel := context.WithTimeout(context.Background(), within)
+		defer cancel()
+		r.seen.Store(0)
+		began := time.Now()
+		resp, _, err := client.Exchange(ctx, msg)
+		if err == nil && binary.BigEndian.Uint16(resp) != id {
+			t.Errorf("the answer to another query")
+		}
+		return time.Since(began), err
+	}
+
+	r.dropFirst.Store(1)
+	if took, err := ask(Options{Resend: true}, 5*time.Second); err != nil || took < udpResend*9/10 || r.seen.Load() < 2 {
+		t.Errorf("answered after %v, asked %d times: %v", took, r.seen.Load(), err)
+	}
+	r.silent.Store(true)
+	if _, err := ask(Options{Resend: true}, 5*udpResend/2); !errors.Is(err, ErrNoAnswer) || r.seen.Load() < 2 {
+		t.Errorf("a silent one was asked %d times in %v: %v", r.seen.Load(), 5*udpResend/2, err)
+	}
+	if _, err := ask(Options{}, 5*udpResend/2); !errors.Is(err, ErrNoAnswer) || r.seen.Load() != 1 {
+		t.Errorf("without Resend a silent one was asked %d times: %v", r.seen.Load(), err)
+	}
+
+	// One that is not there says so at once.
+	r.conn.Close()
+	if took, err := ask(Options{Resend: true}, 5*time.Second); err == nil || errors.Is(err, ErrNoAnswer) {
+		t.Errorf("where nothing is: %v after %v", err, took)
+	}
+}

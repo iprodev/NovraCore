@@ -11,8 +11,8 @@
 // send the name directly, in which case it is asked where a direct
 // connection would have asked, at the network's own resolvers, so that a
 // service inside the country gives the answer it gives inside the country
-// and is found even while there is no tunnel. A name the rules refuse does
-// not exist.
+// and is found even while there is no tunnel; and where those do not answer,
+// through the tunnel as well. A name the rules refuse does not exist.
 //
 // Answers are remembered for as long as they say they may be, within
 // bounds, so that the tunnel is not asked twice.
@@ -55,7 +55,8 @@ type Config struct {
 	// order until one answers (ask).
 	Tunnel []Exchanger
 	// Local are the network's own resolvers, for names the rules send
-	// directly. With none, such names are asked through the tunnel.
+	// directly. With none, such names are asked through the tunnel, as
+	// they are where these do not answer (askNetwork).
 	Local []Exchanger
 	// Route says what the routing rules make of a name, given in lower
 	// case without a dot at its end. Nil, every name goes through the
@@ -75,7 +76,9 @@ type Config struct {
 
 const (
 	// attemptTime is how long one resolver has to answer before the
-	// next is asked as well, and queryTime how long a query may take in all.
+	// next is asked as well, and the network's own, all of them, before
+	// those through the tunnel are; and queryTime how long a query may
+	// take in all.
 	attemptTime = 4 * time.Second
 	queryTime   = 10 * time.Second
 	// A query that waited for longer than lostAfter, and then could not be answered for its
@@ -105,8 +108,9 @@ type Resolver struct {
 	mu       sync.Mutex
 	cache    map[key]entry
 	inflight map[key]*call
-	// unresolved folds "a name was not resolved" by name.
-	unresolved *logsum.Folder
+	// unresolved folds "a name was not resolved" by name, and silent, of
+	// all names together, that the network's own resolvers did not answer.
+	unresolved, silent *logsum.Folder
 }
 
 // sayEvery is how often a name that is not resolved, again and again, is
@@ -141,6 +145,7 @@ func New(cfg Config) *Resolver {
 		r.log = slog.New(slog.DiscardHandler)
 	}
 	r.unresolved = logsum.New(r.log, slog.LevelDebug, "a name was not resolved", sayEvery)
+	r.silent = logsum.New(r.log, slog.LevelDebug, "the network's own resolvers do not answer: a name is asked through the tunnel too", sayEvery)
 	return r
 }
 
@@ -308,20 +313,86 @@ func (r *Resolver) evict(now time.Time) {
 	}
 }
 
-// errUnusable: a resolver answered, and that it could not find the name.
-var errUnusable = errors.New("the resolver could not answer")
+// errUnusable: a resolver answered, and that it could not find the name; errNotOutside: that
+// there is no such name, which one outside the network may say of a name that is only inside.
+var (
+	errUnusable   = errors.New("the resolver could not answer")
+	errNotOutside = errors.New("no such name outside the network")
+)
 
-// ask asks the resolvers the action names, in order, until one answers: the next at once
-// where one could not, and beside it once it has had attemptTime. An answer is taken
-// however late it comes, whosever it is: over a slow tunnel each takes that long. One
-// that lost its connection is asked again (lostAfter).
+// ask asks for a name where the action says, and returns nil where it was not resolved.
 func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Action) []byte {
-	resolvers, where := r.cfg.Tunnel, "tunnel"
-	if action == Direct && len(r.cfg.Local) > 0 {
-		resolvers, where = r.cfg.Local, "local"
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var (
+		response []byte
+		where    = "tunnel"
+		err      error
+	)
+	if action == Direct && len(r.cfg.Local) > 0 {
+		response, where, err = r.askNetwork(ctx, q, query)
+	} else {
+		response, err = askEach(ctx, query, r.cfg.Tunnel, r.cfg.Again)
+	}
+	if err != nil {
+		r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", err)
+	}
+	return response
+}
+
+// askNetwork asks the network's own resolvers. Where none of them has answered in
+// attemptTime, or sooner where none of them can, those through the tunnel are asked as well,
+// beside them, and the first answer is taken, whosever it is: the network's may be silent for
+// a while, or for good. That there is no such name is taken from the network's own alone: a
+// modem's page, or a service of the country's, may be known to no one else, and a system may
+// remember for a day that there is none. It says where was asked, too.
+func (r *Resolver) askNetwork(ctx context.Context, q question, query []byte) (response []byte, where string, err error) {
+	type answer struct {
+		response []byte
+		err      error
+	}
+	answers := make(chan answer, 2)
+	go func() {
+		response, err := askEach(ctx, query, r.cfg.Local, nil)
+		answers <- answer{response, err}
+	}()
+	through := func() {
+		response, err := askEach(ctx, query, r.cfg.Tunnel, r.cfg.Again)
+		if err == nil && rcodeOf(response) == dnsmessage.RCodeNameError {
+			err = errNotOutside
+		}
+		answers <- answer{response, err}
+	}
+	where = "local"
+	waited := time.NewTimer(attemptTime)
+	defer waited.Stop()
+	for waiting := 1; waiting > 0; {
+		select {
+		case a := <-answers:
+			if a.err == nil {
+				return a.response, where, nil
+			}
+			waiting, err = waiting-1, a.err
+		case <-waited.C:
+		}
+		if where == "local" && len(r.cfg.Tunnel) > 0 && ctx.Err() == nil {
+			why := "no answer"
+			if err != nil {
+				why = err.Error()
+			}
+			r.silent.Add("", "name", q.key.name, "type", q.key.typ.String(), "why", why)
+			where, waiting = "local and tunnel", waiting+1
+			go through()
+		}
+	}
+	return nil, where, err
+}
+
+// askEach asks resolvers, in order, until one answers: the next at once where one could not,
+// and beside it once it has had attemptTime. An answer is taken however late it comes,
+// whosever it is: over a slow tunnel each takes that long. One that lost its connection, as
+// again says, is asked again (lostAfter).
+func askEach(ctx context.Context, query []byte, resolvers []Exchanger, again func(error) bool) ([]byte, error) {
 	type answer struct {
 		response []byte
 		err      error
@@ -352,10 +423,10 @@ func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Act
 			}()
 		case a := <-answers:
 			if a.err == nil {
-				return a.response
+				return a.response, nil
 			}
 			waiting, last = waiting-1, a.err
-			lost = lost || a.err != errUnusable && where == "tunnel" && time.Since(began) >= lostAfter && r.cfg.Again != nil && r.cfg.Again(a.err)
+			lost = lost || a.err != errUnusable && time.Since(began) >= lostAfter && again != nil && again(a.err)
 			if waiting == 0 && asked == len(resolvers) && lost {
 				asked = 0
 				next.Reset(againAfter)
@@ -364,12 +435,10 @@ func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Act
 			next.Reset(0)
 		case <-ctx.Done():
 			// Those who were asked say so themselves, if they look at their time.
-			r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", ctx.Err())
-			return nil
+			return nil, ctx.Err()
 		}
 	}
-	r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", last)
-	return nil
+	return nil, last
 }
 
 // usable reports whether a response is an answer: the name exists or it
@@ -380,6 +449,9 @@ func usable(response []byte) bool {
 	h, err := p.Start(response)
 	return err == nil && h.Response && (h.RCode == dnsmessage.RCodeSuccess || h.RCode == dnsmessage.RCodeNameError)
 }
+
+// rcodeOf is what a response says of the name.
+func rcodeOf(response []byte) dnsmessage.RCode { return dnsmessage.RCode(response[3] & 0x0f) }
 
 // keepFor returns how long a response may be remembered: as long as the
 // record that expires first, within bounds.
@@ -444,7 +516,7 @@ func (q question) empty(rcode dnsmessage.RCode) []byte {
 // truncated returns the response cut down to its header and question, and
 // marked as cut.
 func (q question) truncated(response []byte) []byte {
-	out := q.empty(dnsmessage.RCode(response[3] & 0x0f))
+	out := q.empty(rcodeOf(response))
 	out[2] |= 0x02
 	return out
 }
