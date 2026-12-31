@@ -1,0 +1,44 @@
+name: win-try
+# Only while the branch is worked on.
+on:
+  push:
+    branches: [windows-check]
+permissions:
+  contents: read
+env:
+  WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, arch: amd64}
+          - {os: windows-11-arm, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          architecture: ${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}
+      - name: the programs
+        run: |
+          curl -sSfLo wintun.zip "$WINTUN_URL"
+          got=$(sha256sum wintun.zip | cut -d' ' -f1); [ "$got" = "$WINTUN_SHA256" ]
+          python -m zipfile -e wintun.zip .
+          go env GOARCH
+          mkdir -p "$RUNNER_TEMP/b/now" "$RUNNER_TEMP/b/107"
+          go build -o "$RUNNER_TEMP/b/now/" ./cmd/novra
+          go build -o "$RUNNER_TEMP/b/" ./internal/e2e/tunnelserver ./internal/e2e/zzlink
+          git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o "$RUNNER_TEMP/b/107/" ./cmd/novra)
+          for v in now 107; do cp wintun/bin/${{ matrix.arch }}/wintun.dll "$RUNNER_TEMP/b/$v/"; done
+      - name: from one network to another, off and on, and what leaves
+        run: python .github/win-check.py "$(cygpath -w "$RUNNER_TEMP/b")" 107,now other,off,names
