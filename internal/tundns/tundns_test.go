@@ -388,9 +388,11 @@ func TestTheNetworksOwnAreNotWaitedForAlone(t *testing.T) {
 					Route:  func(string) Action { return Direct },
 					Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})),
 				}
+				var network []Exchanger
 				for _, s := range c.network {
-					cfg.Local = append(cfg.Local, s)
+					network = append(network, s)
 				}
+				cfg.Local = func() []Exchanger { return network }
 				r := New(cfg)
 				at := time.Now()
 				h, _, addrs := read(t, r.Exchange(context.Background(), query(t, 1, "bank.example", dnsmessage.TypeA, 0), true))
@@ -421,7 +423,7 @@ func TestANameForTheTunnelIsNotAskedOfTheNetwork(t *testing.T) {
 		t.Run(what, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				network := &server{addr: netip.MustParseAddr("10.0.0.1"), ttl: 60}
-				r := New(Config{Tunnel: []Exchanger{tunnel}, Local: []Exchanger{network}, Route: func(string) Action { return Tunnel }})
+				r := New(Config{Tunnel: []Exchanger{tunnel}, Local: func() []Exchanger { return []Exchanger{network} }, Route: func(string) Action { return Tunnel }})
 				if h, _, _ := read(t, r.Exchange(context.Background(), query(t, 1, "example.com", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeServerFailure {
 					t.Errorf("%+v", h)
 				}
@@ -447,7 +449,8 @@ func TestRouted(t *testing.T) {
 		}
 		return Tunnel
 	}
-	r := New(Config{Tunnel: []Exchanger{tunnel}, Local: []Exchanger{local}, Route: route})
+	network := []Exchanger{local}
+	r := New(Config{Tunnel: []Exchanger{tunnel}, Local: func() []Exchanger { return network }, Route: route})
 	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 1, "Bank.IR", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != local.addr {
 		t.Errorf("a name the rules send directly: %v", addrs)
 	}
@@ -461,11 +464,19 @@ func TestRouted(t *testing.T) {
 	if tunnel.asked.Load() != 1 || local.asked.Load() != 1 {
 		t.Errorf("asked: tunnel %d, local %d", tunnel.asked.Load(), local.asked.Load())
 	}
+	// The network is another by now, and has its own.
+	elsewhere := &server{addr: netip.MustParseAddr("10.0.0.2"), ttl: 60}
+	network = []Exchanger{elsewhere}
+	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 4, "shop.ir", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != elsewhere.addr || local.asked.Load() != 1 {
+		t.Errorf("on another network: %v", addrs)
+	}
 	// Without resolvers of the network's own, such names go through the
 	// tunnel like the rest.
-	r = New(Config{Tunnel: []Exchanger{tunnel}, Route: route})
-	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 4, "bank.ir", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != tunnel.addr {
-		t.Errorf("a direct name without local resolvers: %v", addrs)
+	network = nil
+	for _, r := range []*Resolver{r, New(Config{Tunnel: []Exchanger{tunnel}, Route: route})} {
+		if _, _, addrs := read(t, r.Exchange(ctx, query(t, 4, "news.ir", dnsmessage.TypeA, 0), true)); len(addrs) != 1 || addrs[0] != tunnel.addr {
+			t.Errorf("a direct name without local resolvers: %v", addrs)
+		}
 	}
 }
 

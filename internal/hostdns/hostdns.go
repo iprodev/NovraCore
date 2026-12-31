@@ -20,7 +20,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/sockmark"
@@ -28,6 +30,14 @@ import (
 
 // public are the resolvers asked when nothing says which to ask.
 var public = []string{"1.1.1.1:53", "8.8.8.8:53"}
+
+// device is the network of Novra's own tunnel device (tundev), whose other
+// address macOS is told to ask, and names alone, while the device is up.
+var device = netip.MustParsePrefix("198.18.110.0/30")
+
+// named are the resolvers a file named last, for as long as it names the
+// tunnel device's own in their place.
+var named atomic.Pointer[[]string]
 
 // Install makes lookups work on Android, and changes nothing elsewhere. It
 // is called once, before anything is dialled.
@@ -43,45 +53,65 @@ func Install() {
 	if len(servers) == 0 {
 		servers = public
 	}
-	net.DefaultResolver = resolver(servers)
+	net.DefaultResolver = resolver(func() []string { return servers })
 }
 
 // Upstreams returns the resolvers of the network this device is on, as
 // host:port: the ones the system was told to ask, without any on this
 // device itself. A resolver on this device is a go-between that asks
 // others in its turn, and with a tunnel device up it would ask through
-// the tunnel. Where nothing says which resolvers the network has, the
-// public ones are returned.
+// the tunnel; so would the device's own, and where that is all the system
+// names, those it named before are returned. Where nothing says which
+// resolvers the network has, the public ones are.
 func Upstreams() []string {
-	for _, path := range []string{
+	return upstreams([]string{
 		"/run/systemd/resolve/resolv.conf",    // what systemd's go-between asks
 		"/tmp/resolv.conf.d/resolv.conf.auto", // what OpenWrt's dnsmasq asks
 		"/tmp/resolv.conf.auto",               // the same, before OpenWrt 21.02
 		"/etc/resolv.conf",
 		filepath.Join(os.Getenv("PREFIX"), "etc", "resolv.conf"), // Termux
-	} {
+	})
+}
+
+// upstreams is Upstreams where these are the files that may name them.
+func upstreams(files []string) []string {
+	ours := false
+	for _, path := range files {
 		var servers []string
 		for _, server := range fromFile(path) {
-			if addr, err := netip.ParseAddrPort(server); err == nil && !addr.Addr().IsLoopback() && !addr.Addr().IsUnspecified() {
+			addr, err := netip.ParseAddrPort(server)
+			switch {
+			case err != nil || addr.Addr().IsLoopback() || addr.Addr().IsUnspecified():
+			case device.Contains(addr.Addr()):
+				ours = true
+			default:
 				servers = append(servers, server)
 			}
 		}
 		if len(servers) > 0 {
-			return servers
+			named.Store(&servers)
+			return slices.Clone(servers)
 		}
+	}
+	if before := named.Load(); ours && before != nil {
+		return slices.Clone(*before)
 	}
 	// Windows keeps them with each network interface.
 	if servers := systemResolvers(); len(servers) > 0 {
 		return servers
 	}
-	return append([]string(nil), public...)
+	return slices.Clone(public)
 }
 
-// Use makes the process look names up at servers, given as host:port,
-// until the function it returns is called. An engine with a tunnel device
-// up uses it so that its own lookups, of an endpoint or an API it needs in
-// order to connect, do not wait for the tunnel they are for.
-func Use(servers []string) (restore func()) {
+// Use makes the process look names up at the resolvers that servers
+// returns, as host:port, until the function it returns is called. An engine
+// with a tunnel device up uses it so that its own lookups, of an endpoint or
+// an API it needs in order to connect, do not wait for the tunnel they are
+// for. They are asked for anew with each lookup, as the machine may be on
+// another network by then; and here, before the device is up, as the system
+// may name the device's own from then on (Upstreams).
+func Use(servers func() []string) (restore func()) {
+	servers()
 	before := net.DefaultResolver
 	net.DefaultResolver = resolver(servers)
 	return func() { net.DefaultResolver = before }
@@ -107,15 +137,15 @@ func fromFile(path string) []string {
 	return servers
 }
 
-// resolver returns a resolver that asks servers. Go's own resolver does
-// the asking, and believes it is talking to its default; what it is given
-// to talk to asks all of servers at once, and the first answer is the
-// answer.
-func resolver(servers []string) *net.Resolver {
+// resolver returns a resolver that asks what servers returns at the time.
+// Go's own resolver does the asking, and believes it is talking to its
+// default; what it is given to talk to asks all of them at once, and the
+// first answer is the answer.
+func resolver(servers func() []string) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dial(ctx, network, servers)
+			return dial(ctx, network, servers())
 		},
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -21,6 +22,7 @@ import (
 	"github.com/iprodev/novracore/internal/geo"
 	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/tundns"
 )
 
 // resolverDial is how long a connection to a resolver may take to be made through the
@@ -73,6 +75,77 @@ func (e *Engine) tunnelResolvers(settings config.Settings) ([]carrier.Client, er
 		clients = append(clients, askingClient{client, e.out})
 	}
 	return clients, nil
+}
+
+// networkEvery is how long the network's own resolvers are taken to be what they were.
+const networkEvery = time.Second
+
+// networkResolvers are the resolvers of the network the device is on, for the names the rules
+// send directly. A device goes from one network to another while the tunnel stays up, as a
+// phone does from Wi-Fi to its mobile network, and the resolvers of the one do not answer on
+// the other: so the system is asked which they are as a name is asked for, once every
+// networkEvery at the most.
+type networkResolvers struct {
+	list func() []string // the system's word, as host:port
+	log  *slog.Logger
+
+	mu      sync.Mutex
+	closed  bool
+	asked   time.Time // the system was, by the clock on the wall: a phone sleeps, and wakes elsewhere
+	servers []netip.AddrPort
+	clients []carrier.Client // of servers
+}
+
+// now returns those of the network the device is on now.
+func (n *networkResolvers) now() []tundns.Exchanger {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if now := time.Now().Round(0); !n.closed && now.Sub(n.asked).Abs() >= networkEvery {
+		n.asked = now
+		n.take(n.list())
+	}
+	var out []tundns.Exchanger
+	for _, c := range n.clients {
+		out = append(out, c)
+	}
+	return out
+}
+
+// take has the resolvers be those of list from now on, where they are others. Called with n.mu
+// held.
+func (n *networkResolvers) take(list []string) {
+	var servers []netip.AddrPort
+	for _, server := range list {
+		if addr, err := netip.ParseAddrPort(server); err == nil {
+			servers = append(servers, addr)
+		}
+	}
+	if slices.Equal(servers, n.servers) {
+		return
+	}
+	if len(n.servers) > 0 {
+		n.log.Debug("the network's own resolvers are others now", "were", fmt.Sprint(n.servers), "are", fmt.Sprint(servers))
+	}
+	n.drop()
+	n.servers = servers
+	for _, addr := range servers {
+		n.clients = append(n.clients, carrier.NewClient(carrier.Endpoint{Scheme: carrier.SchemeUDP, Addr: addr}, carrier.Options{Resend: true}))
+	}
+}
+
+// drop closes the clients there are. Called with n.mu held.
+func (n *networkResolvers) drop() {
+	for _, c := range n.clients {
+		c.Close()
+	}
+	n.servers, n.clients = nil, nil
+}
+
+func (n *networkResolvers) close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.closed = true
+	n.drop()
 }
 
 // overDNSClient asks plain while the way in use rides on DNS, and usual
