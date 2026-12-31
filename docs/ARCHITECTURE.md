@@ -3051,6 +3051,19 @@ is bound; the allocation, the permission and the channel kept up; TLS as
 Chrome's), trying each URL for a few seconds, and opens the channel
 through it.
 
+A client of the `turn` way keeps its allocation and its channel for as long
+as it sends (core v0.108.0). TURN gives both for ten minutes, and a browser
+asks for them anew after nine, by a clock that stands still while the phone
+sleeps: one that had slept for more than a minute meanwhile asked too late,
+and its way fell silent ten minutes after it was made, as 19 of the 23 did
+that a server of ours saw end in two hours. pion counts from the client's
+last Refresh and has no setting for it, so the relay asks in the place of a
+client that sends, every half a minute at most: a Refresh goes to pion among
+what the client sends, and its answer to no one (`server/turn_keep.go`); a
+channel lasts as long as its allocation. The client is told 600 seconds as
+before, and one that is gone is let go within ten minutes of its last packet,
+as is one whose credentials are over.
+
 **Ways that hold, by kind; a stalling line; fewer connections** (implemented,
 core v0.69.0). A tester's line in Iran stopped some kinds of way a second
 after they were made (through a CDN, XHTTP, REALITY, plain QUIC and QUIC
