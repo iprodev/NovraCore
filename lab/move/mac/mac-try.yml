@@ -1,0 +1,33 @@
+name: mac-try
+# Put this into .github/workflows on a branch named mac-try, beside other.py and down.py in .github
+# and link.go.txt as internal/e2e/zzlink/main.go, and push: it runs there alone.
+on:
+  push:
+    branches: [mac-try]
+permissions:
+  contents: read
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: the programs
+        run: |
+          mkdir -p /tmp/nv
+          go build -o /tmp/nv/novra-now ./cmd/novra
+          go build -o /tmp/nv/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
+          git worktree add -q ../before v0.107.0 && (cd ../before && go build -o /tmp/nv/novra-107 ./cmd/novra)
+      - name: down and up
+        run: sudo python3 .github/down.py /tmp/nv 107 now
+      - name: from one network to another
+        run: sudo python3 .github/other.py /tmp/nv 107 now

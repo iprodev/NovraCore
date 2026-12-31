@@ -182,3 +182,14 @@ the phone is in a pocket, and wakes for a second and a half between four sleeps.
 CLIENT[,CLIENT] TIMES` has five networks that do stop connections, with a sleep in the middle and without:
 what is counted there has to stay as it was. They look for `netlab`, `bin/` and `logs/` in the folder that
 `LAB` names.
+
+For what goes with the next release after v0.107.0, `move/` has a machine that changes its network
+while it is connected, with the program itself on the system's own tunnel device. On Linux, as root:
+`move/names.py VERSION…` has a resolver of the network's that loses packets or is silent, and
+`move/change.py VERSION…` goes from one network to another and back, each with a resolver of its own
+that is out of reach on the other (`LATE=1`: the line comes up after the program). They look for
+`bin/novra-VERSION` and `bin/tunnelserver` in the folder that `LAB` names, and leave `/etc/netns/nclient`
+to be taken away. On a Mac, which GitHub has: `move/mac/other.py` for another network's resolver,
+`move/mac/down.py` for an interface that goes down and comes back, and for a network service that comes
+meanwhile; `move/mac/mac-try.yml` says how to run them there. `ifconfig en0 down` does what sleep and
+Wi-Fi do to the routes, and the machine outlives it.
