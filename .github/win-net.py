@@ -56,18 +56,20 @@ for v in VERSIONS:
     while 'msg=connected' not in read() and time.time()-t<60 and client.poll() is None: time.sleep(.1)
     say('connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+read()[-2000:]); time.sleep(2)
     routes('with the device up'); look('on the first network')
-    say('curl:',sh('where.exe','curl.exe').splitlines(),sh('curl.exe','--version').splitlines()[0])
-    say(ps("netsh interface ipv6 show prefixpolicies | Out-String -Width 200"))
-    say(ps("Get-NetIPAddress -AddressFamily IPv6 | ForEach-Object { '{0} {1} {2}' -f $_.IPAddress,$_.InterfaceAlias,$_.PrefixOrigin }"))
-    for u in ('http://www.example.com/','https://www.cloudflare.com/cdn-cgi/trace'):
-        for f in ('','-4','-6'):
+    exe={'chrome':r'C:\Program Files\Google\Chrome\Application\chrome.exe','edge':r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'}
+    ff=r'C:\Program Files\Mozilla Firefox\firefox.exe'
+    for b,x in exe.items():
+        for u,word in (('http://www.example.com/','Example Domain'),('https://www.cloudflare.com/cdn-cgi/trace','colo='),('https://www.iana.org/','Internet Assigned')):
             for i in range(3):
-                at=len(read()); t=time.time()
-                p=subprocess.run(['curl.exe','-sv','-o','NUL','-w','%{http_code} %{remote_ip}','-m','12','--noproxy','*']+([f] if f else [])+[u],capture_output=True,text=True)
-                say('CURL %-3s %s: %s (curl %d) %.2f s'%(f,u,p.stdout,p.returncode,time.time()-t))
+                at=len(read()); t=time.time(); prof=os.path.join(d,'%s-%d-%d'%(b,i,int(t*1000)))
+                r=sh(x,'--headless=new','--disable-gpu','--no-first-run','--user-data-dir='+prof,'--timeout=15000','--dump-dom',u,timeout=60)
+                err=re.search('ERR_[A-Z_]+',r)
+                say('%-7s %s: %s %.2f s'%(b,u,'the page' if word in r else 'NOT THE PAGE '+(err[0] if err else mask(r[-150:]).replace('\n',' ')),time.time()-t))
                 if i==0:
-                    print(mask('\n'.join('          '+l[:170] for l in p.stderr.splitlines() if re.search('Trying|onnect|rror|ailed|reset|IPv',l))[:900]),flush=True); time.sleep(.3)
-                    print(mask('\n'.join('        > '+l[l.index('level='):][:230] for l in read()[at:].splitlines() if 'level=' in l and not re.search('_dns|KCP|_ldap|carrier',l))[:1500]),flush=True)
+                    time.sleep(.3); six=len(re.findall(r'network=tcp dst=\[',read()[at:])); four=len(re.findall(r'network=tcp dst=ip-',read()[at:])); print('            connections of the machine meanwhile: %d over IPv6, %d over IPv4'%(six,four),flush=True)
+    # .NET and Python, as programs that take the order the system gives
+    say('python order:',[('6' if f==socket.AF_INET6 else '4') for f,*_ in socket.getaddrinfo('www.example.com',80,type=socket.SOCK_STREAM)])
+    say('.NET:',ps("try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 http://www.example.com/).StatusCode } catch { $_.Exception.Message }"))
     client.send_signal(signal.CTRL_BREAK_EVENT)
     try: client.wait(20)
     except Exception: client.kill(); say('killed')
