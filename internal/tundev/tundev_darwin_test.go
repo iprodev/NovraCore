@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,17 +175,18 @@ func TestResolversBehindTheDevice(t *testing.T) {
 		if err := d.takeDNS(peer(d.cfg.Addr4)); err != nil {
 			t.Fatal(err)
 		}
-		asks("with the device up", true)
-		return func() {
+		giveBack = sync.OnceFunc(func() {
 			for _, f := range slices.Backward(d.restore) {
 				f()
 			}
-		}
+		})
+		t.Cleanup(giveBack)
+		asks("with the device up", true)
+		return giveBack
 	}
 
 	await("before the device", was...)
 	giveBack := take()
-	defer giveBack()
 	await("with the device up", was...)
 	gives("192.0.2.53", "192.0.2.54")
 	await("on another network", "192.0.2.53", "192.0.2.54")
