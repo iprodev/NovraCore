@@ -26,8 +26,8 @@ type fakeResolver struct {
 	forge  atomic.Bool
 	seen   atomic.Int64
 	// dropEvery, if set, drops every so many queries, as a lossy line
-	// does.
-	dropEvery atomic.Int64
+	// does, and dropFirst so many at the start.
+	dropEvery, dropFirst atomic.Int64
 }
 
 func newFakeResolver(t *testing.T, delay time.Duration) *fakeResolver {
@@ -54,7 +54,7 @@ func (f *fakeResolver) serve() {
 			return
 		}
 		seen := f.seen.Add(1)
-		if every := f.dropEvery.Load(); f.silent.Load() || every > 0 && seen%every == 0 {
+		if every := f.dropEvery.Load(); f.silent.Load() || seen <= f.dropFirst.Load() || every > 0 && seen%every == 0 {
 			continue
 		}
 		resp := answer(buf[:n], 0)

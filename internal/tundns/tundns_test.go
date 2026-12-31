@@ -336,6 +336,103 @@ func TestANameThatLostItsConnectionIsAskedAgain(t *testing.T) {
 	}
 }
 
+// A name the rules send directly is asked of the network's own resolvers. Where none of them
+// has answered in attemptTime, however many there are, those through the tunnel are asked as
+// well, and at once where none of them can; the first answer is taken, whosever it is.
+func TestTheNetworksOwnAreNotWaitedForAlone(t *testing.T) {
+	const never = time.Hour
+	own := func(waits ...time.Duration) (list []*server) {
+		for i, wait := range waits {
+			list = append(list, &server{addr: netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}), ttl: 60, wait: wait})
+		}
+		return list
+	}
+	down := func(list []*server) []*server {
+		for _, s := range list {
+			s.err = errors.New("down")
+		}
+		return list
+	}
+	knowsNone := func(list []*server) []*server {
+		for _, s := range list {
+			s.rcode = dnsmessage.RCodeNameError
+		}
+		return list
+	}
+	for _, c := range []struct {
+		name    string
+		network []*server
+		tunnel  *server
+		want    string
+		took    time.Duration
+		beside  bool // those through the tunnel are asked
+	}{
+		{"in time", own(3500 * time.Millisecond), own(300 * time.Millisecond)[0], "10.0.0.1", 3500 * time.Millisecond, false},
+		{"silent", own(never), own(300 * time.Millisecond)[0], "192.0.2.1", 4300 * time.Millisecond, true},
+		{"two that are silent", own(never, never), own(300 * time.Millisecond)[0], "192.0.2.1", 4300 * time.Millisecond, true},
+		{"the second answers", own(never, 100*time.Millisecond), own(300 * time.Millisecond)[0], "10.0.0.2", 4100 * time.Millisecond, true},
+		{"late, and the tunnel later", own(6 * time.Second), own(never)[0], "10.0.0.1", 6 * time.Second, true},
+		{"late, and no tunnel", own(6 * time.Second), down(own(0))[0], "10.0.0.1", 6 * time.Second, true},
+		{"none can", down(own(0, 200*time.Millisecond)), own(300 * time.Millisecond)[0], "192.0.2.1", 500 * time.Millisecond, true},
+		{"nor can the tunnel's", down(own(0)), down(own(time.Second))[0], "", time.Second, true},
+		{"no one answers", own(never), own(never)[0], "", queryTime, true},
+		{"a name that is only inside", own(6 * time.Second), knowsNone(own(300 * time.Millisecond))[0], "10.0.0.1", 6 * time.Second, true},
+		{"one that no one knows, or only inside", own(never), knowsNone(own(300 * time.Millisecond))[0], "", queryTime, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c.tunnel.addr = netip.MustParseAddr("192.0.2.1")
+				var log bytes.Buffer
+				cfg := Config{
+					Tunnel: []Exchanger{c.tunnel},
+					Route:  func(string) Action { return Direct },
+					Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})),
+				}
+				for _, s := range c.network {
+					cfg.Local = append(cfg.Local, s)
+				}
+				r := New(cfg)
+				at := time.Now()
+				h, _, addrs := read(t, r.Exchange(context.Background(), query(t, 1, "bank.example", dnsmessage.TypeA, 0), true))
+				if took := time.Since(at); took != c.took {
+					t.Errorf("it took %v, not %v", took, c.took)
+				}
+				if c.want == "" && h.RCode != dnsmessage.RCodeServerFailure || c.want != "" && (len(addrs) != 1 || addrs[0].String() != c.want) {
+					t.Errorf("%+v %v, want %s", h, addrs, c.want)
+				}
+				if beside := c.tunnel.asked.Load() == 1; beside != c.beside || c.tunnel.asked.Load() > 1 {
+					t.Errorf("the tunnel's were asked %d times", c.tunnel.asked.Load())
+				}
+				if said := strings.Contains(log.String(), "the network's own resolvers do not answer"); said != c.beside {
+					t.Errorf("that the tunnel's are asked is said: %v\n%s", said, log.String())
+				}
+				if said := strings.Contains(log.String(), `a name was not resolved" name=bank.example type=TypeA through="local and tunnel"`); said != (c.want == "") {
+					t.Errorf("that no one answered is said: %v\n%s", said, log.String())
+				}
+			})
+		})
+	}
+}
+
+// A name for the tunnel is never asked of the network, whatever becomes of it there: the
+// network would see which it is.
+func TestANameForTheTunnelIsNotAskedOfTheNetwork(t *testing.T) {
+	for what, tunnel := range map[string]*server{"silent": {wait: time.Hour}, "down": {err: errors.New("down")}, "refuses": {rcode: dnsmessage.RCodeRefused}} {
+		t.Run(what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				network := &server{addr: netip.MustParseAddr("10.0.0.1"), ttl: 60}
+				r := New(Config{Tunnel: []Exchanger{tunnel}, Local: []Exchanger{network}, Route: func(string) Action { return Tunnel }})
+				if h, _, _ := read(t, r.Exchange(context.Background(), query(t, 1, "example.com", dnsmessage.TypeA, 0), true)); h.RCode != dnsmessage.RCodeServerFailure {
+					t.Errorf("%+v", h)
+				}
+				if n := network.asked.Load(); n != 0 {
+					t.Errorf("the network was asked %d times", n)
+				}
+			})
+		})
+	}
+}
+
 // The routing rules decide where a name is asked.
 func TestRouted(t *testing.T) {
 	ctx := context.Background()

@@ -45,7 +45,8 @@ func atMost(ctx context.Context, n int64) context.Context {
 
 // Fetch gets a page over HTTPS (or HTTP): through the tunnel while
 // connected, where a censor sees nothing of it, and else, or where that
-// fails, directly. A URL whose fragment is pin=HEX trusts the one
+// fails, directly; but not where it failed for the page's certificate
+// (notTaken). A URL whose fragment is pin=HEX trusts the one
 // certificate whose SHA-256 that is, as a panel with a certificate of its
 // own gives its customers' pages; any other is checked as browsers do.
 func (e *Engine) Fetch(ctx context.Context, raw string) (Fetched, error) {
@@ -81,12 +82,19 @@ func (e *Engine) fetch(ctx context.Context, raw, accept, agent string, directly 
 			}
 			return e.out.DialStream(ctx, dst)
 		}})
-		if err == nil || ctx.Err() != nil || errors.Is(err, ErrLarge) {
+		if err == nil || ctx.Err() != nil || errors.Is(err, ErrLarge) || notTaken(err) {
 			return f, err
 		}
 		e.log.Debug("a page could not be fetched through the tunnel: fetching it directly", "err", err)
 	}
 	return directly(ctx, u, pin)
+}
+
+// notTaken reports whether err is that a page's certificate was not taken. It shows the same
+// one directly: to ask for it there would only show the network where the page is.
+func notTaken(err error) bool {
+	var refused *tls.CertificateVerificationError
+	return errors.As(err, &refused)
 }
 
 // FetchDirect is FetchAs with no engine: directly.
@@ -146,7 +154,7 @@ func pinnedTo(host string, pin []byte) *tls.Config {
 				inter.AddCert(c)
 			}
 			if _, err := certs[0].Verify(x509.VerifyOptions{DNSName: host, Intermediates: inter}); err != nil {
-				return errors.New("the certificate is not the one pinned, and no one vouches for it")
+				return &tls.CertificateVerificationError{UnverifiedCertificates: certs, Err: errors.New("it is not the one pinned, and no one vouches for it")}
 			}
 			return nil
 		}

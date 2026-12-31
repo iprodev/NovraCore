@@ -4,11 +4,16 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/testpeer"
@@ -108,4 +113,145 @@ func TestTheResolverIsConnectedToAtOnce(t *testing.T) {
 			t.Fatal("nothing is made to the first resolver before a name is asked for")
 		}
 	}
+}
+
+// networkResolver is a resolver of the network the device is on. The first query for each
+// name is lost on its way there, and to a name under silent nothing is ever answered.
+type networkResolver struct {
+	net.PacketConn
+
+	mu    sync.Mutex
+	asked map[string]int
+}
+
+// insideAddress is where every name is, as far as the network's own resolver knows.
+var insideAddress = netip.MustParseAddr("198.51.100.7")
+
+func newNetworkResolver(t *testing.T, silent string) *networkResolver {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	r := &networkResolver{PacketConn: conn, asked: map[string]int{}}
+	go func() {
+		knows := &zone{}
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var q dnsmessage.Message
+			if q.Unpack(buf[:n]) != nil {
+				continue
+			}
+			name := q.Questions[0].Name.String()
+			r.mu.Lock()
+			r.asked[name]++
+			times := r.asked[name]
+			r.mu.Unlock()
+			if times == 1 || strings.HasSuffix(name, silent+".") {
+				continue
+			}
+			knows.names = map[string][]netip.Addr{name: {insideAddress}}
+			if response, _, err := knows.Exchange(context.Background(), buf[:n]); err == nil {
+				conn.WriteTo(response, from)
+			}
+		}
+	}()
+	return r
+}
+
+func (r *networkResolver) times(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.asked[name+"."]
+}
+
+// A name the rules send directly is asked of the network's own resolver. A query that is lost
+// is sent again, and where that resolver is silent the name is asked through the tunnel too:
+// neither leaves the application without an answer. No other name is asked of the network.
+func TestANameTheNetworkDoesNotAnswer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	apps, err := testpeer.NewApps(netip.MustParseAddr("192.168.1.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer apps.Close()
+	network := newNetworkResolver(t, "silent.inside.test")
+	e := running(t, testpeer.NewExits(), func(cfg *Config) {
+		cfg.OpenTUN = func(TUNOptions) (TUNDevice, error) { return named{apps.Device(), "test0"}, nil }
+		cfg.Resolvers = func() []string { return []string{network.LocalAddr().String()} }
+	})
+	e.healthInterval = time.Hour
+	settings := settingsFor()
+	settings.SOCKS5.Listen = config.SOCKS5Off
+	settings.TUN = config.TUNSettings{Enabled: true, Name: "wanted0", MTU: 1400, DNS: []string{"tcp://198.51.100.99"}}
+	if err := json.Unmarshal([]byte(`{"rules": [{"domain_suffix": ["inside.test"], "action": "direct"}]}`), &settings.Routing); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Connect(ctx, profileOf("a"), settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, e, StateConnected)
+
+	// As an application's resolver asks, of a resolver of its network's.
+	ask := func(name string) ([]netip.Addr, time.Duration, error) {
+		conn, err := apps.DialContext(ctx, "udp", "192.168.1.1:53")
+		if err != nil {
+			return nil, 0, err
+		}
+		defer conn.Close()
+		query := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 7, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name + "."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+		}
+		msg, err := query.Pack()
+		if err != nil {
+			return nil, 0, err
+		}
+		began := time.Now()
+		if _, err := conn.Write(msg); err != nil {
+			return nil, 0, err
+		}
+		conn.SetReadDeadline(began.Add(15 * time.Second))
+		buf := make([]byte, 4096)
+		n, err := conn.Read(buf)
+		if err != nil {
+			return nil, time.Since(began), err
+		}
+		addrs, _, err := addrsOf(buf[:n], dnsmessage.TypeA)
+		return addrs, time.Since(began), err
+	}
+	var wg sync.WaitGroup
+	for _, c := range []struct {
+		name        string
+		want        netip.Addr
+		least, most time.Duration
+		network     bool // it is asked of the network, more than once
+	}{
+		// A second later, and before it would be asked through the tunnel.
+		{"lost.inside.test", insideAddress, 900 * time.Millisecond, 3900 * time.Millisecond, true},
+		// After four seconds, and before a query is given up.
+		{"silent.inside.test", testpeer.ExitsAddress, 3900 * time.Millisecond, 9900 * time.Millisecond, true},
+		{"elsewhere.test", testpeer.ExitsAddress, 0, 9900 * time.Millisecond, false},
+	} {
+		wg.Go(func() {
+			addrs, took, err := ask(c.name)
+			t.Logf("%s: %v after %v, %v; the network was asked %d times", c.name, addrs, took.Round(10*time.Millisecond), err, network.times(c.name))
+			if err != nil || len(addrs) != 1 || addrs[0] != c.want {
+				t.Errorf("%s: %v, %v, want %v", c.name, addrs, err, c.want)
+			}
+			if took < c.least || took > c.most {
+				t.Errorf("%s: answered after %v", c.name, took)
+			}
+			if n := network.times(c.name); c.network && n < 2 || !c.network && n > 0 {
+				t.Errorf("%s: the network was asked %d times", c.name, n)
+			}
+		})
+	}
+	wg.Wait()
 }

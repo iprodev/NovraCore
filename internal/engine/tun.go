@@ -188,7 +188,8 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 
 // tunRoute makes the session's route for the device: the resolvers,
 // through the tunnel for most names and the network's own for the names
-// the rules send directly, and the rules connections go by.
+// the rules send directly (and the others beside them where those are
+// silent), and the rules connections go by.
 func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 	r := &tunRoute{}
 	cfg := tundns.Config{Logger: e.log.With("component", "dns"), NoIPv6: s.settings.TUN.IPv4Only, Again: func(err error) bool {
@@ -209,7 +210,7 @@ func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 		}
 		for _, server := range resolvers() {
 			if addr, err := netip.ParseAddrPort(server); err == nil {
-				client := carrier.NewClient(carrier.Endpoint{Scheme: carrier.SchemeUDP, Addr: addr}, carrier.Options{})
+				client := carrier.NewClient(carrier.Endpoint{Scheme: carrier.SchemeUDP, Addr: addr}, carrier.Options{Resend: true})
 				r.clients = append(r.clients, client)
 				cfg.Local = append(cfg.Local, client)
 			}

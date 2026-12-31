@@ -67,6 +67,11 @@ type Options struct {
 	// tunnel that carries no datagrams) has the resolver asked over TCP,
 	// through Dial. Nil means from this device.
 	DialPacket func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error)
+	// Resend, if set, has a UDP resolver that is asked from this device be asked again every
+	// udpResend until it answers, as one through a tunnel is (DialPacket): for a query that
+	// nothing else sends again. The tunnel over DNS does that itself, and a search for
+	// resolvers counts what each of them loses.
+	Resend bool
 	// Fragment, if set, cuts the ClientHello to TLS and HTTPS resolvers
 	// into pieces (internal/tlsfrag), where they are reached from this
 	// device: a censor that reads the name a resolver is asked by from
@@ -128,7 +133,7 @@ func NewClient(e Endpoint, o Options) Client {
 	case SchemeHTTPS:
 		return newHTTPSClient(e, o)
 	}
-	return &udpClient{addr: e.Addr, packet: o.DialPacket, tcp: newStreamClient(func(ctx context.Context) (net.Conn, error) {
+	return &udpClient{addr: e.Addr, packet: o.DialPacket, resend: o.Resend || o.DialPacket != nil, tcp: newStreamClient(func(ctx context.Context) (net.Conn, error) {
 		return o.dial(ctx, e.Addr)
 	})}
 }
@@ -211,9 +216,11 @@ func contextError(ctx context.Context) error {
 type udpClient struct {
 	addr netip.AddrPort
 	// packet, if set, opens the datagram socket a query goes over: through
-	// a tunnel, where a packet may be lost, so the query is sent again
-	// every udpResend until an answer comes.
+	// a tunnel.
 	packet func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, error)
+	// resend has a query be sent again every udpResend until an answer
+	// comes, as a packet may be lost.
+	resend bool
 	// tcp asks the same resolver over TCP, for an answer that came cut
 	// short over UDP (RFC 7766): the resolver takes less over UDP than
 	// the answer needs.
@@ -265,7 +272,7 @@ func (c *udpClient) exchangeUDP(ctx context.Context, query []byte) ([]byte, time
 	}
 	buf := make([]byte, udpBufferSize)
 	for {
-		if c.packet != nil {
+		if c.resend {
 			mu.Lock()
 			if !done {
 				conn.SetReadDeadline(sent.Add(udpResend))
@@ -277,7 +284,7 @@ func (c *udpClient) exchangeUDP(ctx context.Context, query []byte) ([]byte, time
 			if ctx.Err() != nil {
 				return nil, 0, contextError(ctx)
 			}
-			if c.packet != nil && timedOut(err) {
+			if c.resend && timedOut(err) {
 				sent = time.Now()
 				if err := write(query); err != nil {
 					return nil, 0, err
@@ -298,8 +305,8 @@ func timedOut(err error) bool {
 	return errors.Is(err, os.ErrDeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
 }
 
-// udpResend is how long a query sent through a tunnel is waited on before
-// it is sent again.
+// udpResend is how long a query is waited on before it is sent again, where
+// it is (Options.Resend).
 const udpResend = time.Second
 
 // open opens the datagram socket a query goes over, and says how a packet
