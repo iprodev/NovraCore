@@ -1,0 +1,37 @@
+name: win-try
+# Put this into .github/workflows on a branch named win-try, beside move.py in .github and
+# ../mac/link.go.txt as internal/e2e/zzlink/main.go, and push: it runs there alone.
+on:
+  push:
+    branches: [win-try]
+permissions:
+  contents: read
+env:
+  WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: the programs
+        run: |
+          curl -sSfLo wintun.zip "$WINTUN_URL"
+          got=$(sha256sum wintun.zip | cut -d' ' -f1); [ "$got" = "$WINTUN_SHA256" ]
+          python -m zipfile -e wintun.zip .
+          mkdir -p "$RUNNER_TEMP/b/now" "$RUNNER_TEMP/b/107"
+          go build -o "$RUNNER_TEMP/b/now/" ./cmd/novra
+          go build -o "$RUNNER_TEMP/b/" ./internal/e2e/tunnelserver ./internal/e2e/zzlink
+          git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o "$RUNNER_TEMP/b/107/" ./cmd/novra)
+          cp wintun/bin/amd64/wintun.dll "$RUNNER_TEMP/b/now/"; cp wintun/bin/amd64/wintun.dll "$RUNNER_TEMP/b/107/"
+      - name: from one network to another, and off and on
+        run: python .github/move.py "$(cygpath -w "$RUNNER_TEMP/b")" 107 now

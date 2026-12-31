@@ -193,3 +193,7 @@ to be taken away. On a Mac, which GitHub has: `move/mac/other.py` for another ne
 `move/mac/down.py` for an interface that goes down and comes back, and for a network service that comes
 meanwhile; `move/mac/mac-try.yml` says how to run them there. `ifconfig en0 down` does what sleep and
 Wi-Fi do to the routes, and the machine outlives it.
+`move/windows/move.py` does both on GitHub's Windows machine, whose adapter it turns off and on
+(`windows/win-try.yml`). Its pages through the device fail for want of IPv6, there and at the server
+beside it, where the program that asks tries that first, as curl 8.21 does: go by those through the
+proxy.
