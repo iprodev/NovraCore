@@ -64,6 +64,7 @@ type options struct {
 	sleep                           string
 	clockGoesOn                     bool
 	quietFrom                       time.Duration
+	dozes                           bool
 	idle                            bool
 	ran                             *exec.Cmd // the server
 	verbose                         bool
@@ -196,6 +197,7 @@ func main() {
 	flag.StringVar(&o.sleep, "sleep", "", "`at/for`: when the client's machine sleeps, and how long; several with commas")
 	flag.BoolVar(&o.clockGoesOn, "clock-goes-on", false, "with -sleep: the client's own clock goes on meanwhile, as of a program that is stopped on a machine that is not; or it is not built with the lab's overlay")
 	flag.DurationVar(&o.quietFrom, "quiet-from", 0, "the user is silent from then on till the client's machine woke, with -sleep")
+	flag.BoolVar(&o.dozes, "dozes", false, "with several sleeps: the user comes back after the last of them alone, and between them the machine wakes by itself")
 	flag.BoolVar(&o.idle, "idle", false, "the user does nothing, but for a message a second in the last ten")
 	flag.BoolVar(&o.verbose, "v", false, "")
 	flag.StringVar(&o.name, "name", "", "what the run is called")

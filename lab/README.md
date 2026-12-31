@@ -177,5 +177,8 @@ build alone, takes off it what the file says that `NOVRA_LAB_HELD` names, and ne
 how long the phone slept. (`-clock-goes-on` leaves it out, as on Windows.) `-quiet-from` is when the
 user last did anything before that. `sleep/naps.py CLIENT[,CLIENT] KINDS NAPS TIMES` puts each kind of
 way through each sleep, and says how soon the user was answered after, how many connections were held
-against the network for it, and what the client took itself to have learned; a rule (`-rule count …`)
-goes after those, for a network that does stop connections.
+against the network for it, and what the client took itself to have learned; with `-dozes` after those,
+the phone is in a pocket, and wakes for a second and a half between four sleeps. `sleep/truly.py
+CLIENT[,CLIENT] TIMES` has five networks that do stop connections, with a sleep in the middle and without:
+what is counted there has to stay as it was. They look for `netlab`, `bin/` and `logs/` in the folder that
+`LAB` names.

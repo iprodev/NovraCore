@@ -26,11 +26,14 @@ const fallsAsleep = 150 * time.Millisecond
 // sleeps are when the client's machine sleeps, and how long, since the user is there.
 type sleeps struct {
 	naps []nap
-	held *os.File
-	sum  time.Duration
-	wg   sync.WaitGroup
-	mu   sync.Mutex
-	said []string
+	// dozes: the user comes back after the last of them alone; between them the machine wakes for a
+	// moment by itself, as a phone in a pocket does.
+	dozes bool
+	held  *os.File
+	sum   time.Duration
+	wg    sync.WaitGroup
+	mu    sync.Mutex
+	said  []string
 }
 
 type nap struct{ at, long time.Duration }
@@ -41,7 +44,7 @@ func newSleeps(o *options) (s *sleeps, env []string, err error) {
 	if o.sleep == "" {
 		return nil, nil, nil
 	}
-	s = &sleeps{}
+	s = &sleeps{dozes: o.dozes}
 	for _, one := range split(o.sleep) {
 		at, long := span(one, "/")
 		s.naps = append(s.naps, nap{at, long})
@@ -64,16 +67,16 @@ func (s *sleeps) begin(c *exec.Cmd, l *line, u *user) {
 	if s == nil {
 		return
 	}
-	for _, n := range s.naps {
+	for i, n := range s.naps {
 		s.wg.Add(1)
 		time.AfterFunc(n.at, func() {
 			defer s.wg.Done()
-			s.sleep(c, l, u, n.long)
+			s.sleep(c, l, u, n.long, !s.dozes || i == len(s.naps)-1)
 		})
 	}
 }
 
-func (s *sleeps) sleep(c *exec.Cmd, l *line, u *user, long time.Duration) {
+func (s *sleeps) sleep(c *exec.Cmd, l *line, u *user, long time.Duration, wakes bool) {
 	u.asleep.Store(true)
 	c.Process.Signal(syscall.SIGSTOP)
 	began := time.Now()
@@ -85,6 +88,9 @@ func (s *sleeps) sleep(c *exec.Cmd, l *line, u *user, long time.Duration) {
 	s.held.WriteAt(binary.LittleEndian.AppendUint64(nil, uint64(s.sum)), 0)
 	l.asleep.Store(false)
 	c.Process.Signal(syscall.SIGCONT)
+	if !wakes {
+		return
+	}
 	woke := time.Now()
 	before := u.count()
 	u.asleep.Store(false)

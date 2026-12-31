@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""naps.py CLIENT[,CLIENT] KINDS[;KINDS] NAPS[,NAPS] TIMES [PARALLEL]: the phone sleeps so long once, 20 s after it
-connected and 8 s after it was last used; what it took until the user was answered, and what was held against the
-network. One line of JSON for each run goes to runs.jsonl."""
+"""naps.py CLIENT[,CLIENT] KINDS[;KINDS] NAPS[,NAPS] TIMES [PARALLEL [netlab's options]]: the phone sleeps so long once,
+20 s after it connected and 8 s after it was last used; what it took until the user was answered, and what was held
+against the network. With -dozes it sleeps so long four times, as in a pocket: a second and a half awake between them,
+and nobody uses it till the last is over. One line of JSON for each run goes to runs.jsonl."""
 import json, os, re, subprocess, sys, tempfile, shutil, itertools
 from concurrent.futures import ThreadPoolExecutor
 L = os.environ.get('LAB', '/tmp/sleep')
@@ -15,8 +16,9 @@ def one(job):
     home = tempfile.mkdtemp(prefix='slp')
     log, slog = f"{L}/logs/{tag}.log", f"{L}/logs/{tag}.server.log"
     at = 70 if '-lanes' in extra else 28
+    sleeps = [(at + i * (nap + 1.5), nap) for i in range(4 if '-dozes' in extra else 1)]
     cmd = [L + '/netlab', '-client', f"{L}/bin/client-{c}", '-server', L + '/bin/server', '-kinds', k, '-name', tag, '-keep', log, '-keep-server', slog,
-           '-home', home, '-sleep', f"{at}s/{nap}s", '-quiet-from', f"{at-8}s", '-for', f"{at+nap+35}s", *extra]
+           '-home', home, '-sleep', ','.join(f"{a}s/{n}s" for a, n in sleeps), '-quiet-from', f"{at-8}s", '-for', f"{sum(sleeps[-1])+35:.0f}s", *extra]
     out = subprocess.run(cmd, capture_output=True, text=True).stdout
     r = {'client': c, 'kinds': k, 'nap': nap, 'n': n}
     m = re.search(r'answered again ([\d.]+) s', out)
