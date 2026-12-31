@@ -52,13 +52,13 @@ func TestScutilIsRead(t *testing.T) {
 	}
 }
 
-// awaitRoute waits for the machine to have a default route, and returns it: a change of its
-// network services takes it away for some seconds.
-func awaitRoute(t *testing.T) (index int, gateway netip.Addr, kept bool) {
+// awaitRoute waits for the machine to have a default route, and returns the interface it goes
+// out of: a change of its network services takes it away for some seconds.
+func awaitRoute(t *testing.T) *net.Interface {
 	t.Helper()
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
-		if index, gateway, kept = defaultRoute(unix.AF_INET, ""); index != 0 {
-			return index, gateway, kept
+		if iface, err := net.InterfaceByIndex(defaultIndex(unix.AF_INET, "")); err == nil {
+			return iface
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("this machine has no default route")
@@ -76,45 +76,55 @@ func TestTheScopedRouteComesBack(t *testing.T) {
 	if os.Getenv("NOVRA_SYSTEM_TEST") != "1" {
 		t.Skip("changes the machine's routes: NOVRA_SYSTEM_TEST=1 to run it")
 	}
-	index, gateway, kept := awaitRoute(t)
-	if !gateway.Is4() || kept {
-		t.Skipf("not a machine with a router on the interface its traffic goes out of, or with a route of its own there: %v, %v", gateway, kept)
-	}
-	iface, err := net.InterfaceByIndex(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &scopedRoutes{log: slog.New(slog.DiscardHandler)}
-	defer s.remove()
-	there := func(what string, want bool) {
-		t.Helper()
-		if i, g, kept := defaultRoute(unix.AF_INET, ""); i != index || g != gateway || kept != want {
-			t.Fatalf("%s: interface %d (of %d), the same router %v, a route of its own %v, want %v", what, i, index, g == gateway, kept, want)
-		}
-	}
-	s.add(index, gateway)
-	there("at first", true)
-	// As the system does when the interface goes down.
-	gone := func() {
-		t.Helper()
-		if err := run("route", "-n", "delete", "-inet", "default", "-ifscope", iface.Name); err != nil {
+	iface := awaitRoute(t)
+	// Where the network has no IPv6, a router that is not there does: nothing is sent to it.
+	if defaultIndex(unix.AF_INET6, "") == 0 {
+		router := "fe80::5%" + iface.Name
+		if err := run("route", "-n", "add", "-inet6", "default", router); err != nil {
 			t.Fatal(err)
 		}
-		there("once it is gone", false)
+		t.Cleanup(func() { run("route", "-n", "delete", "-inet6", "default", router) })
 	}
-	gone()
-	s.add(index, gateway)
-	there("again", true)
-	// One to the router of another network is in its place.
-	gone()
-	if err := run("route", "-n", "add", "-inet", "default", gateway.Next().String(), "-ifscope", iface.Name); err != nil {
-		t.Fatal(err)
+	for family, name := range map[int]string{unix.AF_INET: "-inet", unix.AF_INET6: "-inet6"} {
+		t.Run(name, func(t *testing.T) {
+			index, gateway, kept := defaultRoute(family, "")
+			iface, err := net.InterfaceByIndex(index)
+			if err != nil || !gateway.IsValid() || kept {
+				t.Skipf("no router on an interface without a route of its own there: %d, %v, %v", index, gateway, kept)
+			}
+			s := &scopedRoutes{log: slog.New(slog.DiscardHandler)}
+			defer s.remove()
+			there := func(what string, want bool) {
+				t.Helper()
+				if i, g, kept := defaultRoute(family, ""); i != index || g != gateway || kept != want {
+					t.Fatalf("%s: interface %d (of %d), the same router %v, a route of its own %v, want %v", what, i, index, g == gateway, kept, want)
+				}
+			}
+			s.add(index, gateway)
+			there("at first", true)
+			// As the system does when the interface goes down.
+			gone := func() {
+				t.Helper()
+				if err := run("route", "-n", "delete", name, "default", "-ifscope", iface.Name); err != nil {
+					t.Fatal(err)
+				}
+				there("once it is gone", false)
+			}
+			gone()
+			s.add(index, gateway)
+			there("again", true)
+			// One to the router of another network is in its place.
+			gone()
+			if err := run("route", "-n", "add", name, "default", gateway.Next().String(), "-ifscope", iface.Name); err != nil {
+				t.Fatal(err)
+			}
+			there("to another router", false)
+			s.add(index, gateway)
+			there("to the right one", true)
+			s.remove()
+			there("after the device", false)
+		})
 	}
-	there("to another router", false)
-	s.add(index, gateway)
-	there("to the right one", true)
-	s.remove()
-	there("after the device", false)
 }
 
 // With the device's own resolver set on every network service, the resolvers of the network are
