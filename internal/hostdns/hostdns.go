@@ -95,11 +95,11 @@ func Upstreams() []string {
 func upstreams(files []string) []string {
 	ours := false
 	for _, path := range files {
-		servers, device := others(fromFile(path))
+		servers, own := others(fromFile(path))
 		if len(servers) > 0 {
 			return servers
 		}
-		ours = ours || device
+		ours = ours || own
 	}
 	if ours {
 		if ask := behind.Load(); ask != nil {
