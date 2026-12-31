@@ -52,6 +52,20 @@ func TestScutilIsRead(t *testing.T) {
 	}
 }
 
+// awaitRoute waits for the machine to have a default route, and returns it: a change of its
+// network services takes it away for some seconds.
+func awaitRoute(t *testing.T) (index int, gateway netip.Addr, kept bool) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		if index, gateway, kept = defaultRoute(unix.AF_INET, ""); index != 0 {
+			return index, gateway, kept
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("this machine has no default route")
+		}
+	}
+}
+
 // The engine's own sockets go by a default route scoped to their interface, which goes with it
 // when it goes down, as Wi-Fi does when a laptop sleeps or goes to another network. It is there
 // again once the way out has been looked at, and to the router of the network the machine is on.
@@ -62,9 +76,9 @@ func TestTheScopedRouteComesBack(t *testing.T) {
 	if os.Getenv("NOVRA_SYSTEM_TEST") != "1" {
 		t.Skip("changes the machine's routes: NOVRA_SYSTEM_TEST=1 to run it")
 	}
-	index, gateway, kept := defaultRoute(unix.AF_INET, "")
-	if index == 0 || !gateway.Is4() || kept {
-		t.Skipf("not a machine with a router on the interface its traffic goes out of: %d, %v, %v", index, gateway, kept)
+	index, gateway, kept := awaitRoute(t)
+	if !gateway.Is4() || kept {
+		t.Skipf("not a machine with a router on the interface its traffic goes out of, or with a route of its own there: %v, %v", gateway, kept)
 	}
 	iface, err := net.InterfaceByIndex(index)
 	if err != nil {
@@ -114,6 +128,7 @@ func TestResolversBehindTheDevice(t *testing.T) {
 	if os.Getenv("NOVRA_SYSTEM_TEST") != "1" {
 		t.Skip("changes the machine's network settings: NOVRA_SYSTEM_TEST=1 to run it")
 	}
+	awaitRoute(t)
 	service := entry(scutil("State:/Network/Global/IPv4"), "PrimaryService")
 	name := entry(scutil("Setup:/Network/Service/"+service), "UserDefinedName")
 	key := "State:/Network/Service/" + service + "/DNS"
@@ -139,8 +154,14 @@ func TestResolversBehindTheDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { byHand(); gives(was...) })
-	await := func(what string, addrs ...string) {
+	var await func(what string, addrs ...string)
+	t.Cleanup(func() {
+		byHand()
+		gives(was...)
+		awaitRoute(t) // for the tests after this one
+		await("after the test", was...)
+	})
+	await = func(what string, addrs ...string) {
 		t.Helper()
 		var want, got []string
 		for _, a := range addrs {

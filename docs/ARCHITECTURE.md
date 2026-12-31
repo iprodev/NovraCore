@@ -214,6 +214,25 @@ stages up, validates the chain, builds it bottom-up and warms it.
   Close puts everything back, and a run that was killed is cleaned up after
   by the next. `novra settings set tun.enabled true`.
 
+  *On macOS* two routes, each half of all addresses, lead into the device: they
+  are narrower than the system's default route, which stays. The engine's own
+  sockets are bound to the interface that one goes out of. A bound socket goes by
+  the routes scoped to its interface, and for this one the system keeps none, so
+  the device adds a default route of its own there. It goes when the interface goes
+  down, as Wi-Fi does while a laptop sleeps or changes networks, and nothing
+  brings it back. So it is looked for each time the way out is, every 2 s at the
+  most as sockets are opened, and added again, to the router of the network the
+  machine is on. Up to core v0.107.0 the device remembered that it had added it:
+  after such a change nothing of the engine's got out any more, until the user
+  connected anew. That the system's `route` failed is told by what it says, as it
+  ends as if it had not.
+
+  The device's other address is made the resolver of every network service there,
+  and what was set on each is put back. A service that comes while the device is
+  up, as that of an adapter plugged in for the first time, is given it within 5 s
+  of the system asking another; until core v0.107.0 its names were asked around the
+  tunnel.
+
   *Packets to and from the device* (implemented). The device's MTU is 1500,
   and it is to stay that: it is what applications see. The engine carries a
   datagram of any size whole, inside its connection to the server, so with an
@@ -296,8 +315,9 @@ one Wi-Fi to another, and a router's program may start before its line is up.
 Read once, as the tunnel device was opened, they stayed those of the network
 before, which do not answer on another. The log says it when they change (`the
 network's own resolvers are others now`). On macOS the system names the
-device's own resolver alone while the device is up, so those it named before
-stay until the device is opened again.
+device's own resolver alone while the device is up. There they are those someone
+has set by hand on the network service the machine's traffic goes by, or else
+those the network gave that service, which the system keeps apart (`scutil`).
 
 The engine's own lookups — an endpoint or an API it needs in order to
 connect — go to the network's resolvers too, the same way, never into the
@@ -508,7 +528,7 @@ On Android the router will also match on the app (planned).
 
 Plain UDP and TCP sockets (implemented): streams, and datagram sockets
 connected to one destination. Loop prevention, needed once a TUN interface
-exists (implemented on Linux, planned elsewhere):
+exists:
 
 - Linux: every socket the engine opens towards the network carries a mark
   while a device is up (`internal/sockmark`), and the routing rules send
@@ -517,7 +537,7 @@ exists (implemented on Linux, planned elsewhere):
 - Android: the app excludes itself from its own VPN
   (`addDisallowedApplication`), so the engine's sockets bypass the tunnel
   without per-socket `protect()` calls.
-- Windows/macOS: bind to the physical interface.
+- Windows/macOS: bind to the physical interface (implemented, §5.1).
 
 ### 6.2 `dns`
 
