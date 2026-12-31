@@ -92,19 +92,20 @@ func answer(query []byte, shiftID uint16) []byte {
 
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
-var queryID uint16
+// queryID is that of the last query: some tests ask from a goroutine that outlives them.
+var queryID atomic.Uint32
 
 func query(t *testing.T) ([]byte, uint16) {
 	t.Helper()
-	queryID++
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: queryID, RecursionDesired: true})
+	id := uint16(queryID.Add(1))
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, RecursionDesired: true})
 	b.StartQuestions()
 	b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("x.t.example.com."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
 	msg, err := b.Finish()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return msg, queryID
+	return msg, id
 }
 
 func testPool(resolvers []Endpoint, fanout int) *pool {
