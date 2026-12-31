@@ -735,6 +735,9 @@ func startServer(o *options, sv *space) (string, error) {
 				}
 			}
 			ways = append(ways, in)
+			if k == "webrtc-relay" {
+				ways = append(ways, inboundOf("turn"))
+			}
 		}
 	}
 	if o.most > 0 {

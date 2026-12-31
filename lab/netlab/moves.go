@@ -27,8 +27,8 @@ import (
 // kindsKnown are the kinds of way -kinds takes.
 //
 // Those with own begin with what is written for the client's network; hop is quic over the
-// server's many ports, scrambled.
-var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "h3-dns", "h3", "h3-own", "quic", "quic-own", "hop", "hop-own", "webrtc", "reality", "scrambled", "ssh", "tls", "web", "web-h3-stun", "web-h3-dns", "web-h3", "web-h3-own", "dns", "true-dns"}
+// server's many ports, scrambled; webrtc-relay is webrtc through the server's own relay.
+var kindsKnown = []string{"cdn", "xhttp", "h3-stun", "h3-dns", "h3", "h3-own", "quic", "quic-own", "hop", "hop-own", "webrtc", "webrtc-relay", "reality", "scrambled", "ssh", "tls", "web", "web-h3-stun", "web-h3-dns", "web-h3", "web-h3-own", "dns", "true-dns"}
 
 func oneOfEach(way string) bool {
 	way = strings.Replace(strings.Replace(way, "real3r", "real3", 1), "real3", "real", 1)
@@ -116,6 +116,10 @@ func inboundOf(kind string) map[string]any {
 		return map[string]any{"type": "quic", "listen": ":443", "address": serverAddr, "name": "lab.test"}
 	case "webrtc":
 		return map[string]any{"type": "webrtc", "listen": ":3478", "address": serverAddr, "user": "abcd", "secret": "aLongEnoughIcePassword24"}
+	case "webrtc-relay":
+		return map[string]any{"type": "webrtc", "listen": ":3479", "address": serverAddr, "user": "abcd", "secret": "aLongEnoughIcePassword24", "relays": []any{map[string]any{"own": true}}}
+	case "turn":
+		return map[string]any{"type": "turn", "listen": ":3478", "address": serverAddr, "secret": "what-the-relay-goes-by"}
 	case "reality":
 		return map[string]any{"type": "reality", "listen": ":8443", "address": serverAddr, "target": siteAddr + ":443", "server_names": []string{realName}, "forms": []string{"whole"}}
 	case "scrambled":
@@ -152,6 +156,8 @@ func isOf(kind string, s map[string]any) bool {
 		return s["type"] == "quic" && s["first"] == "own"
 	case "dns", "true-dns":
 		return s["type"] == "noise-kcp"
+	case "webrtc", "webrtc-relay":
+		return s["type"] == "webrtc" && (s["relays"] != nil) == (kind == "webrtc-relay")
 	}
 	return s["type"] == kind
 }

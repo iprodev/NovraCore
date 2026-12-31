@@ -181,7 +181,10 @@ against the network for it, and what the client took itself to have learned; wit
 the phone is in a pocket, and wakes for a second and a half between four sleeps. `sleep/truly.py
 CLIENT[,CLIENT] TIMES` has five networks that do stop connections, with a sleep in the middle and without:
 what is counted there has to stay as it was. They look for `netlab`, `bin/` and `logs/` in the folder that
-`LAB` names.
+`LAB` names. `sleep/relay.sh CLIENT SERVER TAG` is a phone that sleeps for 20 s of each minute, for 17
+minutes, on a way through the server's own TURN relay (`-kinds webrtc-relay`): up to core v0.107.0 that
+fell silent ten minutes after it was made. With `-dark udp` it goes over TCP, where each sleep costs the
+line some seconds by itself, as nothing reaches a phone that sleeps here.
 
 For what goes with the next release after v0.107.0, `move/` has a machine that changes its network
 while it is connected, with the program itself on the system's own tunnel device. On Linux, as root:
@@ -197,3 +200,6 @@ Wi-Fi do to the routes, and the machine outlives it.
 (`windows/win-try.yml`). Its pages through the device fail for want of IPv6, there and at the server
 beside it, where the program that asks tries that first, as curl 8.21 does: go by those through the
 proxy.
+Whose resolver the system asks while the device is up is counted on the physical adapter:
+`move/windows/names.py FOLDER now names` with `pktmon`, by .NET, `Resolve-DnsName`, curl and Edge, and
+`move/mac/names.py` with tcpdump. `move/windows/names.yml` says how to run both on GitHub's machines.
