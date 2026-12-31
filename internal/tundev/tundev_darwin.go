@@ -14,14 +14,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/tun"
 
+	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/sockmark"
 )
 
@@ -56,11 +59,13 @@ func Open(cfg Config) (*Device, error) {
 	scoped := &scopedRoutes{log: cfg.Logger}
 	d.restore = append(d.restore, scoped.remove)
 	out.find = func() int {
-		index, gateway := defaultRoute(unix.AF_INET, name)
+		index, gateway, kept := defaultRoute(unix.AF_INET, name)
 		if index != 0 {
-			scoped.ensure(index, gateway)
-			if index6, gateway6 := defaultRoute(unix.AF_INET6, name); index6 == index {
-				scoped.ensure(index6, gateway6)
+			if !kept {
+				scoped.add(index, gateway)
+			}
+			if index6, gateway6, kept := defaultRoute(unix.AF_INET6, name); index6 == index && !kept {
+				scoped.add(index6, gateway6)
 			}
 		}
 		return index
@@ -110,29 +115,180 @@ func (d *Device) route() error {
 // takeDNS makes server the resolver of every network service, and puts
 // back what each had when the device closes.
 func (d *Device) takeDNS(server netip.Addr) error {
-	services, err := networkServices()
-	if err != nil {
+	t := &takenDNS{cfg: d.cfg, server: server, stop: make(chan struct{}), stopped: make(chan struct{}), before: map[string][]string{}}
+	if _, err := t.take(); err != nil {
 		d.cfg.Logger.Warn("the network services could not be listed: names are asked of the network's resolvers, around the tunnel", "err", err)
 		return nil
 	}
-	before := map[string][]string{}
-	for _, svc := range services {
-		before[svc] = serviceDNS(svc)
+	hostdns.SetNetwork(t.network)
+	d.restore = append(d.restore, func() { hostdns.SetNetwork(nil) }, t.giveBack)
+	go t.watch()
+	d.cfg.Logger.Info("the system's resolver is the tunnel's while the device is up", "resolver", server)
+	return nil
+}
+
+// takenDNS are the network services whose resolver is the device's while it
+// is up.
+type takenDNS struct {
+	cfg           Config
+	server        netip.Addr // the device's
+	stop, stopped chan struct{}
+
+	mu     sync.Mutex
+	before map[string][]string // what was set by hand on each
+	// The network's own resolvers as the system said last (network), and
+	// when, by the clock on the wall: a laptop sleeps, and wakes elsewhere.
+	said []string
+	at   time.Time
+}
+
+// take makes the device's the resolver of every service that has it not yet,
+// and returns those.
+func (t *takenDNS) take() ([]string, error) {
+	services, err := networkServices()
+	if err != nil {
+		return nil, err
 	}
-	if d.cfg.StateDir != "" {
-		if b, err := json.Marshal(before); err == nil {
-			os.WriteFile(filepath.Join(d.cfg.StateDir, dnsState), b, 0o600)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	services = slices.DeleteFunc(services, func(svc string) bool { _, ok := t.before[svc]; return ok })
+	if len(services) == 0 {
+		return nil, nil
+	}
+	for _, svc := range services {
+		t.before[svc] = serviceDNS(svc)
+	}
+	if t.cfg.StateDir != "" {
+		if b, err := json.Marshal(t.before); err == nil {
+			os.WriteFile(filepath.Join(t.cfg.StateDir, dnsState), b, 0o600)
 		}
 	}
-	d.restore = append(d.restore, func() { putDNS(d.cfg, before) })
 	for _, svc := range services {
-		if err := run("networksetup", "-setdnsservers", svc, server.String()); err != nil {
-			d.cfg.Logger.Warn("a network service's resolver could not be changed: its names are asked around the tunnel", "service", svc, "err", err)
+		if err := run("networksetup", "-setdnsservers", svc, t.server.String()); err != nil {
+			t.cfg.Logger.Warn("a network service's resolver could not be changed: its names are asked around the tunnel", "service", svc, "err", err)
 		}
 	}
 	flushDNS()
-	d.cfg.Logger.Info("the system's resolver is the tunnel's while the device is up", "resolver", server)
-	return nil
+	return services, nil
+}
+
+// watchEvery is how often it is looked at whom the system asks.
+const watchEvery = 5 * time.Second
+
+// watch takes over the services that come while the device is up, as that of
+// an adapter does that is plugged in for the first time: until then the
+// system asks the resolver of its network, around the tunnel. They are
+// looked for once for each other resolver the system comes to name, which
+// may as well be one that someone sets by hand meanwhile: that stays.
+func (t *takenDNS) watch() {
+	defer close(t.stopped)
+	tick := time.NewTicker(watchEvery)
+	defer tick.Stop()
+	looked := ""
+	for {
+		select {
+		case <-t.stop:
+			return
+		case <-tick.C:
+		}
+		file, _ := os.ReadFile("/etc/resolv.conf")
+		names := string(file)
+		if !strings.Contains(names, "nameserver ") || strings.Contains(names, "nameserver "+t.server.String()) {
+			looked = ""
+			continue
+		}
+		if names == looked {
+			continue
+		}
+		looked = names
+		if services, err := t.take(); err != nil {
+			t.cfg.Logger.Warn("the network services could not be listed: names are asked of the network's resolvers, around the tunnel", "err", err)
+		} else if len(services) > 0 {
+			t.cfg.Logger.Info("a network service has come: its resolver is the tunnel's too", "services", services)
+		}
+	}
+}
+
+// giveBack puts back what was set on each service.
+func (t *takenDNS) giveBack() {
+	close(t.stop)
+	<-t.stopped
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	putDNS(t.cfg, t.before)
+}
+
+// network returns the resolvers of the network the machine is on, as
+// host:port, none where it is on none: those that were set by hand on the
+// service its traffic goes by, or else those the network gave that service,
+// which the system keeps apart from what is set. It is asked at most once in
+// a while, as outward asks.
+func (t *takenDNS) network() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now := time.Now().Round(0); now.Sub(t.at).Abs() >= 2*time.Second {
+		t.at, t.said = now, t.ask()
+	}
+	return t.said
+}
+
+// ask is network, asking. Called with t.mu held.
+func (t *takenDNS) ask() []string {
+	service := entry(scutil("State:/Network/Global/IPv4", "State:/Network/Global/IPv6"), "PrimaryService")
+	if service == "" {
+		return nil
+	}
+	said := scutil("Setup:/Network/Service/"+service, "State:/Network/Service/"+service+"/DNS")
+	addrs := t.before[entry(said, "UserDefinedName")]
+	if len(addrs) == 0 {
+		addrs = entries(said, "ServerAddresses")
+	}
+	var servers []string
+	for _, text := range addrs {
+		if addr, err := netip.ParseAddr(text); err == nil {
+			servers = append(servers, netip.AddrPortFrom(addr, 53).String())
+		}
+	}
+	return servers
+}
+
+// scutil returns what the system's configuration has under each of keys,
+// one after the other, as the program of that name writes it.
+func scutil(keys ...string) []byte {
+	cmd := exec.Command("scutil")
+	cmd.Stdin = strings.NewReader("open\nshow " + strings.Join(keys, "\nshow ") + "\nquit\n")
+	out, _ := cmd.Output()
+	return out
+}
+
+// entry returns the first value of name in what scutil wrote, a line
+// "name : value"; none if there is none.
+func entry(out []byte, name string) string {
+	for _, line := range strings.Split(string(out), "\n") {
+		if key, value, ok := strings.Cut(strings.TrimSpace(line), " : "); ok && key == name {
+			return value
+		}
+	}
+	return ""
+}
+
+// entries returns the values of the first list under name, which stands
+// over several lines: "name : <array> {", "0 : value", "1 : value", "}".
+func entries(out []byte, name string) []string {
+	var values []string
+	within := false
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, _ := strings.Cut(strings.TrimSpace(line), " : ")
+		switch {
+		case within && key == "}":
+			return values
+		case within:
+			values = append(values, value)
+		case key == name && value == "<array> {":
+			within = true
+		}
+	}
+	return values
 }
 
 // recoverState puts back the resolvers a run that was killed took over.
@@ -233,25 +389,27 @@ func flushDNS() {
 // route of a family goes out of, leaving out the device named skip and
 // routes scoped to one interface; zero if there is none.
 func defaultIndex(family int, skip string) int {
-	index, _ := defaultRoute(family, skip)
+	index, _, _ := defaultRoute(family, skip)
 	return index
 }
 
 // defaultRoute returns the interface the system's default route of a
 // family goes out of, as defaultIndex, and the router it goes to; no
-// address for a route to the link itself.
-func defaultRoute(family int, skip string) (int, netip.Addr) {
+// address for a route to the link itself. kept is whether there is one to
+// that router that is scoped to the interface, too (scopedRoutes).
+func defaultRoute(family int, skip string) (index int, gateway netip.Addr, kept bool) {
 	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
 	if err != nil {
-		return 0, netip.Addr{}
+		return 0, netip.Addr{}, false
 	}
 	msgs, err := route.ParseRIB(route.RIBTypeRoute, rib)
 	if err != nil {
-		return 0, netip.Addr{}
+		return 0, netip.Addr{}, false
 	}
+	scoped := map[int]netip.Addr{} // the router of each interface's own
 	for _, m := range msgs {
 		rm, ok := m.(*route.RouteMessage)
-		if !ok || rm.Flags&unix.RTF_UP == 0 || rm.Flags&unix.RTF_GATEWAY == 0 || rm.Flags&unix.RTF_IFSCOPE != 0 {
+		if !ok || rm.Flags&unix.RTF_UP == 0 || rm.Flags&unix.RTF_GATEWAY == 0 {
 			continue
 		}
 		if len(rm.Addrs) <= unix.RTAX_NETMASK || !isZero(rm.Addrs[unix.RTAX_DST]) {
@@ -264,19 +422,24 @@ func defaultRoute(family int, skip string) (int, netip.Addr) {
 		if err != nil || iface.Name == skip || strings.HasPrefix(iface.Name, "utun") && skip == "" {
 			continue
 		}
-		var gateway netip.Addr
+		var router netip.Addr
 		switch a := rm.Addrs[unix.RTAX_GATEWAY].(type) {
 		case *route.Inet4Addr:
-			gateway = netip.AddrFrom4(a.IP)
+			router = netip.AddrFrom4(a.IP)
 		case *route.Inet6Addr:
-			gateway = netip.AddrFrom16(a.IP)
-			if gateway.IsLinkLocalUnicast() {
-				gateway = gateway.WithZone(iface.Name)
+			router = netip.AddrFrom16(a.IP)
+			if router.IsLinkLocalUnicast() {
+				router = router.WithZone(iface.Name)
 			}
 		}
-		return rm.Index, gateway
+		if rm.Flags&unix.RTF_IFSCOPE != 0 {
+			scoped[rm.Index] = router
+		} else if index == 0 {
+			index, gateway = rm.Index, router
+		}
 	}
-	return 0, netip.Addr{}
+	own, there := scoped[index]
+	return index, gateway, there && own == gateway
 }
 
 // scopedRoutes are the default routes scoped to an interface the device
@@ -285,16 +448,22 @@ func defaultRoute(family int, skip string) (int, netip.Addr) {
 // unscoped default route goes out of, and for that one a bound socket
 // would find the device's routes, which are not its interface's, and
 // fail. So the device gives it one, and takes it away again.
+//
+// An interface that goes down takes its routes with it, as Wi-Fi does when
+// a laptop sleeps or goes to another network, and the system brings back
+// none but its own. So whether the route is there is looked at each time
+// the way out is (outward), and not remembered.
 type scopedRoutes struct {
 	log   *slog.Logger
 	mu    sync.Mutex
-	tried map[string]bool
-	added [][]string
+	added map[string][]string // by family and interface
+	said  map[string]bool     // that one could not be added
 }
 
-// ensure adds a default route scoped to the interface index names, to
-// gateway, or to the link itself without one; once each.
-func (s *scopedRoutes) ensure(index int, gateway netip.Addr) {
+// add adds a default route scoped to the interface index names, to
+// gateway, or to the link itself without one, in the place of one to the
+// router of a network before.
+func (s *scopedRoutes) add(index int, gateway netip.Addr) {
 	iface, err := net.InterfaceByIndex(index)
 	if err != nil {
 		return
@@ -303,43 +472,55 @@ func (s *scopedRoutes) ensure(index int, gateway netip.Addr) {
 	if gateway.Is6() {
 		family = "-inet6"
 	}
-	key := family + " " + iface.Name + " " + gateway.String()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.tried[key] {
-		return
-	}
-	if s.tried == nil {
-		s.tried = map[string]bool{}
-	}
-	s.tried[key] = true
+	scope := []string{"-ifscope", iface.Name}
 	args := []string{family, "default"}
 	if gateway.IsValid() {
 		args = append(args, gateway.String())
 	} else {
 		args = append(args, "-interface", iface.Name)
 	}
-	args = append(args, "-ifscope", iface.Name)
-	out, err := exec.Command("route", append([]string{"-n", "add"}, args...)...).CombinedOutput()
+	args = append(args, scope...)
+	key := family + " " + iface.Name
+	said, ok := changeRoute("add", args...)
+	if strings.Contains(said, "File exists") {
+		changeRoute("delete", append([]string{family, "default"}, scope...)...)
+		said, ok = changeRoute("add", args...)
+	}
 	switch {
-	case err == nil:
-		s.added = append(s.added, args)
+	case ok:
+		if s.added == nil {
+			s.added = map[string][]string{}
+		}
+		s.added[key] = args
 		s.log.Info("the engine's own traffic has a default route of its interface", "interface", iface.Name)
-	case strings.Contains(string(out), "File exists"):
-		// The system keeps one already.
-	default:
-		s.log.Warn("no default route scoped to the engine's interface: its own traffic may not get out", "interface", iface.Name, "err", strings.TrimSpace(string(out)))
+	case !s.said[key]:
+		if s.said == nil {
+			s.said = map[string]bool{}
+		}
+		s.said[key] = true
+		s.log.Warn("no default route scoped to the engine's interface: its own traffic may not get out", "interface", iface.Name, "err", said)
 	}
 }
 
-// remove takes away the routes ensure added.
+// changeRoute has the system's route program add or delete a route, and
+// returns what it said and whether that was done: it may end as if it were
+// where it was not.
+func changeRoute(what string, args ...string) (said string, ok bool) {
+	out, err := exec.Command("route", append([]string{"-n", what}, args...)...).CombinedOutput()
+	said = strings.TrimSpace(string(out))
+	return said, err == nil && !strings.Contains(said, "writing to routing socket")
+}
+
+// remove takes away the routes add added.
 func (s *scopedRoutes) remove() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, args := range s.added {
-		exec.Command("route", append([]string{"-n", "delete"}, args...)...).Run()
+		changeRoute("delete", args...)
 	}
-	s.added, s.tried = nil, nil
+	s.added, s.said = nil, nil
 }
 
 func isZero(a route.Addr) bool {

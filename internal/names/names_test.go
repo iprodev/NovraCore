@@ -104,6 +104,19 @@ func TestTheLastAddressesStandIn(t *testing.T) {
 		return f()
 	}
 	notFound := &net.DNSError{Err: "no such host", Name: "server.example", IsNotFound: true}
+	// kept waits for the first of the addresses that are kept: who asked is answered before.
+	kept := func(what string, count int, first string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			got := m.RecallNames("server.example")
+			if len(got) == count && got[0].String() == first {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %v", what, got)
+			}
+		}
+	}
 
 	r := &Resolver{Memory: m, Ask: lookup}
 	set(func() ([]netip.Addr, error) { return nil, notFound })
@@ -116,9 +129,7 @@ func TestTheLastAddressesStandIn(t *testing.T) {
 	if got, err := r.Lookup(context.Background(), "server.example"); err != nil || len(got) != 3 {
 		t.Fatalf("%v %v", got, err)
 	}
-	if kept := m.RecallNames("server.example"); len(kept) != 2 || kept[0].String() != "203.0.113.7" {
-		t.Errorf("kept: %v", kept)
-	}
+	kept("kept", 2, "203.0.113.7")
 
 	// The next run: the lookup fails.
 	r = &Resolver{Memory: m, Ask: lookup}
@@ -153,9 +164,7 @@ func TestTheLastAddressesStandIn(t *testing.T) {
 	if got, _ := r.Lookup(context.Background(), "server.example"); got[0].String() != "203.0.113.8" {
 		t.Errorf("after the slow lookup: %v", got)
 	}
-	if kept := m.RecallNames("server.example"); kept[0].String() != "203.0.113.8" {
-		t.Errorf("kept after: %v", kept)
-	}
+	kept("kept after", 1, "203.0.113.8")
 	writes := m.writes
 	r.Forget()
 	r.Lookup(context.Background(), "server.example")

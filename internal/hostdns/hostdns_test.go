@@ -181,32 +181,47 @@ func TestResolverFollowsTheNetwork(t *testing.T) {
 
 // What the system names are the resolvers of the network it is on now. With the tunnel device
 // up macOS names the device's own alone, by which the engine would ask through its own tunnel:
-// those named before it are the network's, as far as anyone can tell.
+// the network's are then those the device says are behind it, or else those known last.
 func TestUpstreams(t *testing.T) {
-	was := named.Load()
-	t.Cleanup(func() { named.Store(was) })
+	was, before := named.Load(), behind.Load()
+	t.Cleanup(func() { named.Store(was); behind.Store(before) })
 	named.Store(nil)
+	SetNetwork(nil)
 	missing, path := filepath.Join(t.TempDir(), "missing"), filepath.Join(t.TempDir(), "resolv.conf")
 	otherwise := upstreams([]string{missing})
 	if len(otherwise) == 0 {
 		t.Fatal("no resolvers where no file names any")
 	}
+	const ours = "nameserver 198.18.110.2\n"
 	for _, c := range []struct {
-		file string
-		want []string
+		file   string
+		behind []string // as the device says, where it says
+		want   []string
 	}{
-		{"nameserver 198.18.110.2\n", otherwise}, // left behind by a run that was killed
-		{"nameserver 127.0.0.53\nnameserver 192.0.2.1\nnameserver 2001:db8::1\n", []string{"192.0.2.1:53", "[2001:db8::1]:53"}},
-		{"nameserver 198.18.110.2\n", []string{"192.0.2.1:53", "[2001:db8::1]:53"}},
-		{"nameserver 192.0.2.2\n", []string{"192.0.2.2:53"}},
-		{"nameserver 198.18.110.2\n", []string{"192.0.2.2:53"}},
-		{"# no network\n", otherwise},
+		{ours, nil, otherwise}, // left behind by a run that was killed
+		{"nameserver 127.0.0.53\nnameserver 192.0.2.1\nnameserver 2001:db8::1\n", nil, []string{"192.0.2.1:53", "[2001:db8::1]:53"}},
+		{ours, nil, []string{"192.0.2.1:53", "[2001:db8::1]:53"}},
+		{"nameserver 192.0.2.2\n", nil, []string{"192.0.2.2:53"}},
+		{ours, nil, []string{"192.0.2.2:53"}},
+		// The device is up, and the machine goes to another network, to none, and to one
+		// where someone has a resolver of this machine's set by hand.
+		{ours, []string{"192.0.2.3:53"}, []string{"192.0.2.3:53"}},
+		{ours, []string{"192.0.2.4:53", "192.0.2.5:53"}, []string{"192.0.2.4:53", "192.0.2.5:53"}},
+		{ours, []string{}, []string{"192.0.2.4:53", "192.0.2.5:53"}},
+		{ours, []string{"127.0.0.1:53"}, []string{"192.0.2.4:53", "192.0.2.5:53"}},
+		// What the system names comes first: someone has set another by hand meanwhile.
+		{"nameserver 192.0.2.6\n", []string{"192.0.2.3:53"}, []string{"192.0.2.6:53"}},
+		{"# no network\n", nil, otherwise},
 	} {
 		if err := os.WriteFile(path, []byte(c.file), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		SetNetwork(nil)
+		if c.behind != nil {
+			SetNetwork(always(c.behind...))
+		}
 		if got := upstreams([]string{missing, path}); !slices.Equal(got, c.want) {
-			t.Errorf("%q: %v, want %v", c.file, got, c.want)
+			t.Errorf("%q, and behind it %v: %v, want %v", c.file, c.behind, got, c.want)
 		}
 	}
 }
