@@ -17,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/tun"
 
+	"github.com/iprodev/novracore/internal/hostdns"
 	"github.com/iprodev/novracore/internal/sockmark"
 )
 
@@ -124,7 +126,8 @@ func (d *Device) takeDNS(server netip.Addr) error {
 			os.WriteFile(filepath.Join(d.cfg.StateDir, dnsState), b, 0o600)
 		}
 	}
-	d.restore = append(d.restore, func() { putDNS(d.cfg, before) })
+	hostdns.SetNetwork((&networkDNS{before: before}).servers)
+	d.restore = append(d.restore, func() { hostdns.SetNetwork(nil) }, func() { putDNS(d.cfg, before) })
 	for _, svc := range services {
 		if err := run("networksetup", "-setdnsservers", svc, server.String()); err != nil {
 			d.cfg.Logger.Warn("a network service's resolver could not be changed: its names are asked around the tunnel", "service", svc, "err", err)
@@ -133,6 +136,87 @@ func (d *Device) takeDNS(server netip.Addr) error {
 	flushDNS()
 	d.cfg.Logger.Info("the system's resolver is the tunnel's while the device is up", "resolver", server)
 	return nil
+}
+
+// networkDNS says which resolvers the network has that the machine is on,
+// while the device's own is set on every network service: those that were
+// set by hand on the service its traffic goes by, or else those the network
+// gave that service, which the system keeps apart from what is set.
+type networkDNS struct {
+	before map[string][]string // by hand, of each service
+
+	mu   sync.Mutex
+	at   time.Time // by the clock on the wall: a laptop sleeps, and wakes elsewhere
+	last []string
+}
+
+// servers returns them as host:port, none where the machine is on no
+// network. The system is asked at most once in a while, as outward asks.
+func (n *networkDNS) servers() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if now := time.Now().Round(0); now.Sub(n.at).Abs() >= 2*time.Second {
+		n.at, n.last = now, n.ask()
+	}
+	return n.last
+}
+
+func (n *networkDNS) ask() []string {
+	service := entry(scutil("State:/Network/Global/IPv4", "State:/Network/Global/IPv6"), "PrimaryService")
+	if service == "" {
+		return nil
+	}
+	said := scutil("Setup:/Network/Service/"+service, "State:/Network/Service/"+service+"/DNS")
+	addrs := n.before[entry(said, "UserDefinedName")]
+	if len(addrs) == 0 {
+		addrs = entries(said, "ServerAddresses")
+	}
+	var servers []string
+	for _, text := range addrs {
+		if addr, err := netip.ParseAddr(text); err == nil {
+			servers = append(servers, netip.AddrPortFrom(addr, 53).String())
+		}
+	}
+	return servers
+}
+
+// scutil returns what the system's configuration has under each of keys,
+// one after the other, as the program of that name writes it.
+func scutil(keys ...string) []byte {
+	cmd := exec.Command("scutil")
+	cmd.Stdin = strings.NewReader("open\nshow " + strings.Join(keys, "\nshow ") + "\nquit\n")
+	out, _ := cmd.Output()
+	return out
+}
+
+// entry returns the first value of name in what scutil wrote, a line
+// "name : value"; none if there is none.
+func entry(out []byte, name string) string {
+	for _, line := range strings.Split(string(out), "\n") {
+		if key, value, ok := strings.Cut(strings.TrimSpace(line), " : "); ok && key == name {
+			return value
+		}
+	}
+	return ""
+}
+
+// entries returns the values of the first list under name, which stands
+// over several lines: "name : <array> {", "0 : value", "1 : value", "}".
+func entries(out []byte, name string) []string {
+	var values []string
+	within := false
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, _ := strings.Cut(strings.TrimSpace(line), " : ")
+		switch {
+		case within && key == "}":
+			return values
+		case within:
+			values = append(values, value)
+		case key == name && value == "<array> {":
+			within = true
+		}
+	}
+	return values
 }
 
 // recoverState puts back the resolvers a run that was killed took over.

@@ -7,12 +7,23 @@ permissions:
   contents: read
 jobs:
   look:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    runs-on: macos-15-intel
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - run: sudo python3 .github/mac-try.py
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test ./internal/tundev ./internal/hostdns
+      - name: before the change
+        run: |
+          git worktree add -q ../before origin/main
+          cp internal/tundev/tundev_darwin_test.go ../before/internal/tundev/
+          # what the test uses of the change: how scutil is read
+          python3 .github/mac-try.py internal/tundev/tundev_darwin.go ../before/internal/tundev/zz_scutil_test.go
+          cd ../before && sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run 'TestResolversBehindTheDevice' ./internal/tundev && exit 1 || echo "it fails there, as it should"
+      - name: with it
+        run: |
+          for i in 1 2 3; do sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run 'TestResolversBehindTheDevice' ./internal/tundev; done

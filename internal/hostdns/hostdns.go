@@ -35,9 +35,26 @@ var public = []string{"1.1.1.1:53", "8.8.8.8:53"}
 // address macOS is told to ask, and names alone, while the device is up.
 var device = netip.MustParsePrefix("198.18.110.0/30")
 
-// named are the resolvers a file named last, for as long as it names the
-// tunnel device's own in their place.
-var named atomic.Pointer[[]string]
+// behind says which resolvers the network has while the system names the
+// tunnel device's own in their place (SetNetwork); named are those that
+// were known last, for when it does not say.
+var (
+	behind atomic.Pointer[func() []string]
+	named  atomic.Pointer[[]string]
+)
+
+// SetNetwork has servers say, as host:port, which resolvers the network
+// this device is on has, for as long as the system names the tunnel
+// device's own in their place; nil, no one says. It is for the tunnel
+// device of a system where the network's are to be learned another way
+// then (macOS).
+func SetNetwork(servers func() []string) {
+	if servers == nil {
+		behind.Store(nil)
+		return
+	}
+	behind.Store(&servers)
+}
 
 // Install makes lookups work on Android, and changes nothing elsewhere. It
 // is called once, before anything is dialled.
@@ -61,8 +78,9 @@ func Install() {
 // device itself. A resolver on this device is a go-between that asks
 // others in its turn, and with a tunnel device up it would ask through
 // the tunnel; so would the device's own, and where that is all the system
-// names, those it named before are returned. Where nothing says which
-// resolvers the network has, the public ones are.
+// names, those behind it are returned (SetNetwork), or else those known
+// last. Where nothing says which resolvers the network has, the public ones
+// are.
 func Upstreams() []string {
 	return upstreams([]string{
 		"/run/systemd/resolve/resolv.conf",    // what systemd's go-between asks
@@ -77,30 +95,48 @@ func Upstreams() []string {
 func upstreams(files []string) []string {
 	ours := false
 	for _, path := range files {
-		var servers []string
-		for _, server := range fromFile(path) {
-			addr, err := netip.ParseAddrPort(server)
-			switch {
-			case err != nil || addr.Addr().IsLoopback() || addr.Addr().IsUnspecified():
-			case device.Contains(addr.Addr()):
-				ours = true
-			default:
-				servers = append(servers, server)
+		servers, device := others(fromFile(path))
+		if len(servers) > 0 {
+			return servers
+		}
+		ours = ours || device
+	}
+	if ours {
+		if ask := behind.Load(); ask != nil {
+			if servers, _ := others((*ask)()); len(servers) > 0 {
+				return servers
 			}
 		}
-		if len(servers) > 0 {
-			named.Store(&servers)
-			return slices.Clone(servers)
+		if last := named.Load(); last != nil {
+			return slices.Clone(*last)
 		}
-	}
-	if before := named.Load(); ours && before != nil {
-		return slices.Clone(*before)
 	}
 	// Windows keeps them with each network interface.
 	if servers := systemResolvers(); len(servers) > 0 {
 		return servers
 	}
 	return slices.Clone(public)
+}
+
+// others returns those of servers that are not on this device, and keeps
+// them as the network's known last; and whether the tunnel device's own is
+// among the rest.
+func others(servers []string) (network []string, ours bool) {
+	for _, server := range servers {
+		addr, err := netip.ParseAddrPort(server)
+		switch {
+		case err != nil || addr.Addr().IsLoopback() || addr.Addr().IsUnspecified():
+		case device.Contains(addr.Addr()):
+			ours = true
+		default:
+			network = append(network, server)
+		}
+	}
+	if len(network) > 0 {
+		known := slices.Clone(network)
+		named.Store(&known)
+	}
+	return network, ours
 }
 
 // Use makes the process look names up at the resolvers that servers

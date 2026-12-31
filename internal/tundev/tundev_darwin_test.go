@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package tundev
+
+import (
+	"bytes"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/hostdns"
+)
+
+// What scutil writes of a service: its name, and what its network gave it.
+func TestScutilIsRead(t *testing.T) {
+	said := []byte(`<dictionary> {
+  UserDefinedName : Wi-Fi : 2
+}
+<dictionary> {
+  DomainName : home.test
+  SearchDomains : <array> {
+    0 : home.test
+  }
+  ServerAddresses : <array> {
+    0 : 192.0.2.1
+    1 : fe80::1%en0
+  }
+  SortList : <array> {
+    0 : 192.0.2.0/255.255.255.0
+  }
+}
+`)
+	if got := entry(said, "UserDefinedName"); got != "Wi-Fi : 2" {
+		t.Errorf("the service's name: %q", got)
+	}
+	if got, want := entries(said, "ServerAddresses"), []string{"192.0.2.1", "fe80::1%en0"}; !slices.Equal(got, want) {
+		t.Errorf("its resolvers: %q, want %q", got, want)
+	}
+	for _, none := range []string{"  No such key\n", ""} {
+		if name, list := entry([]byte(none), "PrimaryService"), entries([]byte(none), "ServerAddresses"); name != "" || list != nil {
+			t.Errorf("of %q: %q and %q", none, name, list)
+		}
+	}
+}
+
+// With the device's own resolver set on every network service, the resolvers of the network are
+// those of the one the machine is on, also once that is another; and where someone has set
+// theirs by hand, those.
+//
+// It changes the machine's network settings for a while, so it runs only where
+// NOVRA_SYSTEM_TEST is 1 (CI's machines), as root.
+func TestResolversBehindTheDevice(t *testing.T) {
+	if os.Getenv("NOVRA_SYSTEM_TEST") != "1" {
+		t.Skip("changes the machine's network settings: NOVRA_SYSTEM_TEST=1 to run it")
+	}
+	service := entry(scutil("State:/Network/Global/IPv4"), "PrimaryService")
+	name := entry(scutil("Setup:/Network/Service/"+service), "UserDefinedName")
+	key := "State:/Network/Service/" + service + "/DNS"
+	was := entries(scutil(key), "ServerAddresses")
+	if service == "" || name == "" || len(was) == 0 || len(serviceDNS(name)) > 0 {
+		t.Skipf("not a machine whose network gives it its resolvers: service %q, resolvers %d", name, len(was))
+	}
+	// gives has the network give these from now on, as another's DHCP server would.
+	gives := func(servers ...string) {
+		t.Helper()
+		cmd := exec.Command("scutil")
+		cmd.Stdin = strings.NewReader("open\nd.init\nd.add ServerAddresses * " + strings.Join(servers, " ") + "\nset " + key + "\nquit\n")
+		if out, err := cmd.CombinedOutput(); err != nil || len(bytes.TrimSpace(out)) > 0 {
+			t.Fatalf("scutil: %v: %s", err, out)
+		}
+	}
+	byHand := func(servers ...string) {
+		t.Helper()
+		if len(servers) == 0 {
+			servers = []string{"Empty"}
+		}
+		if err := run("networksetup", append([]string{"-setdnsservers", name}, servers...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { byHand(); gives(was...) })
+	await := func(what string, addrs ...string) {
+		t.Helper()
+		var want, got []string
+		for _, a := range addrs {
+			want = append(want, netip.AddrPortFrom(netip.MustParseAddr(a), 53).String())
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if got = hostdns.Upstreams(); slices.Equal(got, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %v, want %v", what, got, want)
+			}
+		}
+	}
+	take := func() (giveBack func()) {
+		t.Helper()
+		d := &Device{cfg: Config{StateDir: t.TempDir()}.withDefaults()}
+		ours := peer(d.cfg.Addr4)
+		if err := d.takeDNS(ours); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if file, _ := os.ReadFile("/etc/resolv.conf"); strings.Contains(string(file), "nameserver "+ours.String()) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the system does not name the device's resolver")
+			}
+		}
+		return func() {
+			for _, f := range slices.Backward(d.restore) {
+				f()
+			}
+		}
+	}
+
+	await("before the device", was...)
+	giveBack := take()
+	defer giveBack()
+	await("with the device up", was...)
+	gives("192.0.2.53", "192.0.2.54")
+	await("on another network", "192.0.2.53", "192.0.2.54")
+	gives("192.0.2.55")
+	await("and on one more", "192.0.2.55")
+	giveBack()
+	await("after the device", "192.0.2.55")
+
+	byHand("192.0.2.9")
+	await("set by hand", "192.0.2.9")
+	giveBack = take()
+	gives("192.0.2.56")
+	time.Sleep(3 * time.Second)
+	await("set by hand, on another network", "192.0.2.9")
+	giveBack()
+	if got := serviceDNS(name); !slices.Equal(got, []string{"192.0.2.9"}) {
+		t.Errorf("what was set by hand is %v after the device", got)
+	}
+}
