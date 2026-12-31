@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,62 +115,131 @@ func (d *Device) route() error {
 // takeDNS makes server the resolver of every network service, and puts
 // back what each had when the device closes.
 func (d *Device) takeDNS(server netip.Addr) error {
-	services, err := networkServices()
-	if err != nil {
+	t := &takenDNS{cfg: d.cfg, server: server, stop: make(chan struct{}), stopped: make(chan struct{}), before: map[string][]string{}}
+	if _, err := t.take(); err != nil {
 		d.cfg.Logger.Warn("the network services could not be listed: names are asked of the network's resolvers, around the tunnel", "err", err)
 		return nil
 	}
-	before := map[string][]string{}
-	for _, svc := range services {
-		before[svc] = serviceDNS(svc)
-	}
-	if d.cfg.StateDir != "" {
-		if b, err := json.Marshal(before); err == nil {
-			os.WriteFile(filepath.Join(d.cfg.StateDir, dnsState), b, 0o600)
-		}
-	}
-	hostdns.SetNetwork((&networkDNS{before: before}).servers)
-	d.restore = append(d.restore, func() { hostdns.SetNetwork(nil) }, func() { putDNS(d.cfg, before) })
-	for _, svc := range services {
-		if err := run("networksetup", "-setdnsservers", svc, server.String()); err != nil {
-			d.cfg.Logger.Warn("a network service's resolver could not be changed: its names are asked around the tunnel", "service", svc, "err", err)
-		}
-	}
-	flushDNS()
+	hostdns.SetNetwork(t.network)
+	d.restore = append(d.restore, func() { hostdns.SetNetwork(nil) }, t.giveBack)
+	go t.watch()
 	d.cfg.Logger.Info("the system's resolver is the tunnel's while the device is up", "resolver", server)
 	return nil
 }
 
-// networkDNS says which resolvers the network has that the machine is on,
-// while the device's own is set on every network service: those that were
-// set by hand on the service its traffic goes by, or else those the network
-// gave that service, which the system keeps apart from what is set.
-type networkDNS struct {
-	before map[string][]string // by hand, of each service
+// takenDNS are the network services whose resolver is the device's while it
+// is up.
+type takenDNS struct {
+	cfg           Config
+	server        netip.Addr // the device's
+	stop, stopped chan struct{}
 
-	mu   sync.Mutex
-	at   time.Time // by the clock on the wall: a laptop sleeps, and wakes elsewhere
-	last []string
+	mu     sync.Mutex
+	before map[string][]string // what was set by hand on each
+	// The network's own resolvers as the system said last (network), and
+	// when, by the clock on the wall: a laptop sleeps, and wakes elsewhere.
+	said []string
+	at   time.Time
 }
 
-// servers returns them as host:port, none where the machine is on no
-// network. The system is asked at most once in a while, as outward asks.
-func (n *networkDNS) servers() []string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if now := time.Now().Round(0); now.Sub(n.at).Abs() >= 2*time.Second {
-		n.at, n.last = now, n.ask()
+// take makes the device's the resolver of every service that has it not yet,
+// and returns those.
+func (t *takenDNS) take() ([]string, error) {
+	services, err := networkServices()
+	if err != nil {
+		return nil, err
 	}
-	return n.last
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	services = slices.DeleteFunc(services, func(svc string) bool { _, ok := t.before[svc]; return ok })
+	if len(services) == 0 {
+		return nil, nil
+	}
+	for _, svc := range services {
+		t.before[svc] = serviceDNS(svc)
+	}
+	if t.cfg.StateDir != "" {
+		if b, err := json.Marshal(t.before); err == nil {
+			os.WriteFile(filepath.Join(t.cfg.StateDir, dnsState), b, 0o600)
+		}
+	}
+	for _, svc := range services {
+		if err := run("networksetup", "-setdnsservers", svc, t.server.String()); err != nil {
+			t.cfg.Logger.Warn("a network service's resolver could not be changed: its names are asked around the tunnel", "service", svc, "err", err)
+		}
+	}
+	flushDNS()
+	return services, nil
 }
 
-func (n *networkDNS) ask() []string {
+// watchEvery is how often it is looked at whom the system asks.
+const watchEvery = 5 * time.Second
+
+// watch takes over the services that come while the device is up, as that of
+// an adapter does that is plugged in for the first time: until then the
+// system asks the resolver of its network, around the tunnel. They are
+// looked for once for each other resolver the system comes to name, which
+// may as well be one that someone sets by hand meanwhile: that stays.
+func (t *takenDNS) watch() {
+	defer close(t.stopped)
+	tick := time.NewTicker(watchEvery)
+	defer tick.Stop()
+	looked := ""
+	for {
+		select {
+		case <-t.stop:
+			return
+		case <-tick.C:
+		}
+		file, _ := os.ReadFile("/etc/resolv.conf")
+		names := string(file)
+		if !strings.Contains(names, "nameserver ") || strings.Contains(names, "nameserver "+t.server.String()) {
+			looked = ""
+			continue
+		}
+		if names == looked {
+			continue
+		}
+		looked = names
+		if services, err := t.take(); err != nil {
+			t.cfg.Logger.Warn("the network services could not be listed: names are asked of the network's resolvers, around the tunnel", "err", err)
+		} else if len(services) > 0 {
+			t.cfg.Logger.Info("a network service has come: its resolver is the tunnel's too", "services", services)
+		}
+	}
+}
+
+// giveBack puts back what was set on each service.
+func (t *takenDNS) giveBack() {
+	close(t.stop)
+	<-t.stopped
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	putDNS(t.cfg, t.before)
+}
+
+// network returns the resolvers of the network the machine is on, as
+// host:port, none where it is on none: those that were set by hand on the
+// service its traffic goes by, or else those the network gave that service,
+// which the system keeps apart from what is set. It is asked at most once in
+// a while, as outward asks.
+func (t *takenDNS) network() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now := time.Now().Round(0); now.Sub(t.at).Abs() >= 2*time.Second {
+		t.at, t.said = now, t.ask()
+	}
+	return t.said
+}
+
+// ask is network, asking. Called with t.mu held.
+func (t *takenDNS) ask() []string {
 	service := entry(scutil("State:/Network/Global/IPv4", "State:/Network/Global/IPv6"), "PrimaryService")
 	if service == "" {
 		return nil
 	}
 	said := scutil("Setup:/Network/Service/"+service, "State:/Network/Service/"+service+"/DNS")
-	addrs := n.before[entry(said, "UserDefinedName")]
+	addrs := t.before[entry(said, "UserDefinedName")]
 	if len(addrs) == 0 {
 		addrs = entries(said, "ServerAddresses")
 	}

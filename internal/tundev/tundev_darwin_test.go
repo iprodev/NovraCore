@@ -104,7 +104,8 @@ func TestTheScopedRouteComesBack(t *testing.T) {
 
 // With the device's own resolver set on every network service, the resolvers of the network are
 // those of the one the machine is on, also once that is another; and where someone has set
-// theirs by hand, those.
+// theirs by hand, those. A service that comes meanwhile, as of an adapter plugged in for the
+// first time, is given the device's as well.
 //
 // It changes the machine's network settings for a while, so it runs only where
 // NOVRA_SYSTEM_TEST is 1 (CI's machines), as root.
@@ -153,21 +154,27 @@ func TestResolversBehindTheDevice(t *testing.T) {
 			}
 		}
 	}
+	ours := peer(Config{}.withDefaults().Addr4).String()
+	// asks waits until the system asks the device's resolver, or no longer does.
+	asks := func(what string, want bool) {
+		t.Helper()
+		for deadline := time.Now().Add(watchEvery + 10*time.Second); ; time.Sleep(50 * time.Millisecond) {
+			file, _ := os.ReadFile("/etc/resolv.conf")
+			if strings.Contains(string(file), "nameserver ") && strings.Contains(string(file), "nameserver "+ours) == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: that the system asks the device's resolver is not %v", what, want)
+			}
+		}
+	}
 	take := func() (giveBack func()) {
 		t.Helper()
 		d := &Device{cfg: Config{StateDir: t.TempDir()}.withDefaults()}
-		ours := peer(d.cfg.Addr4)
-		if err := d.takeDNS(ours); err != nil {
+		if err := d.takeDNS(peer(d.cfg.Addr4)); err != nil {
 			t.Fatal(err)
 		}
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-			if file, _ := os.ReadFile("/etc/resolv.conf"); strings.Contains(string(file), "nameserver "+ours.String()) {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the system does not name the device's resolver")
-			}
-		}
+		asks("with the device up", true)
 		return func() {
 			for _, f := range slices.Backward(d.restore) {
 				f()
@@ -185,6 +192,7 @@ func TestResolversBehindTheDevice(t *testing.T) {
 	await("and on one more", "192.0.2.55")
 	giveBack()
 	await("after the device", "192.0.2.55")
+	asks("after the device", false)
 
 	byHand("192.0.2.9")
 	await("set by hand", "192.0.2.9")
@@ -196,4 +204,39 @@ func TestResolversBehindTheDevice(t *testing.T) {
 	if got := serviceDNS(name); !slices.Equal(got, []string{"192.0.2.9"}) {
 		t.Errorf("what was set by hand is %v after the device", got)
 	}
+	byHand()
+	gives(was...)
+
+	giveBack = take()
+	port, _ := exec.Command("networksetup", "-listnetworkserviceorder").Output()
+	_, rest, _ := strings.Cut(string(port), ") "+name+"\n(Hardware Port: ")
+	hardware, _, ok := strings.Cut(rest, ", Device: ")
+	if !ok {
+		t.Fatalf("the port of the service %q:\n%s", name, port)
+	}
+	const other = "Novra test"
+	if err := run("networksetup", "-createnetworkservice", other, hardware); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { run("networksetup", "-removenetworkservice", other) })
+	services, err := networkServices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := slices.DeleteFunc(services, func(svc string) bool { return svc == other })
+	if err := run("networksetup", append([]string{"-ordernetworkservices", other}, first...)...); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(watchEvery + 15*time.Second); !slices.Equal(serviceDNS(other), []string{ours}); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a service that came meanwhile has %v set", serviceDNS(other))
+		}
+	}
+	asks("once another service has come", true)
+	await("on it", was...)
+	giveBack()
+	if got := serviceDNS(other); len(got) > 0 {
+		t.Errorf("the service that came has %v set after the device", got)
+	}
+	asks("after the device again", false)
 }
