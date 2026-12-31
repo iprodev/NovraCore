@@ -8,7 +8,7 @@ def mask(s):
     s=re.sub(r'\b\d+\.\d+\.\d+\.\d+\b',lambda m:seen.setdefault(m[0],'IP%d'%len(seen)),s)
     return re.sub(r'\b[0-9a-fA-F]{0,4}:[0-9a-fA-F:]{3,}(%\w+)?',lambda m:seen.setdefault(m[0],'SIX%d'%len(seen)),s)
 def sh(*a,check=False,timeout=90):
-    try: p=subprocess.run(a,capture_output=True,text=True,timeout=timeout)
+    try: p=subprocess.run(a,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout)
     except subprocess.TimeoutExpired: return 'timeout'
     if check and p.returncode: sys.exit('%s: %s%s'%(' '.join(a),p.stdout,p.stderr))
     return (p.stdout+p.stderr).strip()
