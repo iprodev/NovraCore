@@ -7,7 +7,11 @@ permissions:
   contents: read
 jobs:
   look:
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -16,12 +20,16 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - run: go test ./internal/tundev ./internal/hostdns
+      - name: the tests that change the machine's settings
+        run: |
+          for i in 1 2 3; do sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run 'TestTheScopedRouteComesBack|TestResolversBehindTheDevice' ./internal/tundev; done
       - name: the programs
         run: |
           mkdir -p /tmp/nv
           go build -o /tmp/nv/novra-now ./cmd/novra
           go build -o /tmp/nv/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
-          git worktree add -q ../w129 origin/main && (cd ../w129 && go build -o /tmp/nv/novra-129 ./cmd/novra)
-          git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o /tmp/nv/novra-107 ./cmd/novra)
       - name: down and up
-        run: sudo python3 .github/mac-down.py /tmp/nv now 107
+        run: sudo python3 .github/mac-down.py /tmp/nv now
+      - name: from one network to another
+        run: sudo python3 .github/mac-real.py /tmp/nv now

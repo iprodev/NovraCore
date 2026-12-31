@@ -4,6 +4,8 @@ package tundev
 
 import (
 	"bytes"
+	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/iprodev/novracore/internal/hostdns"
 )
@@ -45,6 +49,57 @@ func TestScutilIsRead(t *testing.T) {
 			t.Errorf("of %q: %q and %q", none, name, list)
 		}
 	}
+}
+
+// The engine's own sockets go by a default route scoped to their interface, which goes with it
+// when it goes down, as Wi-Fi does when a laptop sleeps or goes to another network. It is there
+// again once the way out has been looked at, and to the router of the network the machine is on.
+//
+// It changes the machine's routes for a while, so it runs only where NOVRA_SYSTEM_TEST is 1
+// (CI's machines), as root.
+func TestTheScopedRouteComesBack(t *testing.T) {
+	if os.Getenv("NOVRA_SYSTEM_TEST") != "1" {
+		t.Skip("changes the machine's routes: NOVRA_SYSTEM_TEST=1 to run it")
+	}
+	index, gateway, kept := defaultRoute(unix.AF_INET, "")
+	if index == 0 || !gateway.Is4() || kept {
+		t.Skipf("not a machine with a router on the interface its traffic goes out of: %d, %v, %v", index, gateway, kept)
+	}
+	iface, err := net.InterfaceByIndex(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &scopedRoutes{log: slog.New(slog.DiscardHandler)}
+	defer s.remove()
+	there := func(what string, want bool) {
+		t.Helper()
+		if i, g, kept := defaultRoute(unix.AF_INET, ""); i != index || g != gateway || kept != want {
+			t.Fatalf("%s: interface %d (of %d), the same router %v, a route of its own %v, want %v", what, i, index, g == gateway, kept, want)
+		}
+	}
+	s.add(index, gateway)
+	there("at first", true)
+	// As the system does when the interface goes down.
+	gone := func() {
+		t.Helper()
+		if err := run("route", "-n", "delete", "-inet", "default", "-ifscope", iface.Name); err != nil {
+			t.Fatal(err)
+		}
+		there("once it is gone", false)
+	}
+	gone()
+	s.add(index, gateway)
+	there("again", true)
+	// One to the router of another network is in its place.
+	gone()
+	if err := run("route", "-n", "add", "-inet", "default", gateway.Next().String(), "-ifscope", iface.Name); err != nil {
+		t.Fatal(err)
+	}
+	there("to another router", false)
+	s.add(index, gateway)
+	there("to the right one", true)
+	s.remove()
+	there("after the device", false)
 }
 
 // With the device's own resolver set on every network service, the resolvers of the network are
