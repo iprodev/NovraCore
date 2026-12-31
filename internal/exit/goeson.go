@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package exit
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/iprodev/novracore/internal/awake"
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/udpway"
+	"github.com/iprodev/novracore/internal/warp"
+	"github.com/iprodev/novracore/internal/wire"
+)
+
+// A network that lets the handshake with an endpoint of WARP's through may stop
+// what follows, after some packets or some seconds, without a word; and to it each
+// of the device's ports is a connection of its own. So a tunnel over UDP, straight
+// over the network, goes on from another port where the one it is on was stopped,
+// and leaves each before, once it is known after how much that comes
+// (udpway.Hopper). The endpoint knows the tunnel by its keys, not by where it comes
+// from: what is open inside goes on.
+
+// path is how such a tunnel reaches its endpoint.
+type path struct {
+	dialer   transport.PacketDialer
+	endpoint transport.Address
+	noise    warp.Noise
+	// straight is that it is over the network itself: names looks the endpoint up,
+	// limits is what was learned of its ports there, least how long each is used,
+	// and meter is told of them.
+	straight bool
+	names    *names.Resolver
+	limits   func() *udpway.Limits
+	least    time.Duration
+	meter    *wire.Meter
+
+	mu   sync.Mutex
+	hop  *udpway.Hopper
+	past int // the ports of those before it
+}
+
+func newPath(ctx context.Context, env transport.Env, below transport.Stage, endpoint transport.Address, noise warp.Noise) *path {
+	return &path{dialer: below.(transport.PacketDialer), endpoint: endpoint, noise: noise, straight: below.Name() == carrier.DirectName,
+		names: env.Names, limits: env.PortLimits, meter: wire.Of(ctx)}
+}
+
+// dial opens the path, on which the flow begins as the noise has it.
+func (p *path) dial(ctx context.Context) (net.PacketConn, error) {
+	if !p.straight {
+		link, err := p.dialer.DialPacket(ctx, p.endpoint)
+		if err != nil {
+			return nil, err
+		}
+		link, _ = p.noise.Over(link)
+		return link, nil
+	}
+	c := udpway.HopperConfig{Begin: p.begin, Least: p.least, Meter: p.meter}
+	if p.limits != nil {
+		c.Limits = p.limits()
+	}
+	h, err := carrier.HopTo(ctx, p.names, p.endpoint, c)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hop != nil {
+		p.past += p.hop.Ports()
+	}
+	p.hop = h
+	return h, nil
+}
+
+// begin is what goes first on a port: what the first of them began with. A call's
+// beginning goes on each, and once more after a silence. What goes ahead of a
+// handshake alone (before) does so there; a port that goes on with a tunnel
+// begins with it.
+func (p *path) begin(port int, again bool) [][]byte {
+	if p.noise.First != warp.NoiseSTUN && (port == 0 || again) {
+		return nil
+	}
+	return p.noise.Packets()
+}
+
+// before is what of the noise goes ahead of each handshake.
+func (p *path) before() warp.Noise {
+	if p.noise.First == warp.NoiseSTUN {
+		return warp.Noise{}
+	}
+	return p.noise
+}
+
+// hopper is what the tunnel goes over now; nil where it cannot go on from another
+// port.
+func (p *path) hopper() *udpway.Hopper {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hop
+}
+
+// ports is how many ports the tunnel went over.
+func (p *path) ports() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hop == nil {
+		return 1
+	}
+	return p.past + p.hop.Ports()
+}
+
+const (
+	// silentFirst is how long nothing comes out of a tunnel, something having gone
+	// into it, until a resolver is asked through it; silentAsked, how long after
+	// that the port is left; and silentPort, how long each after it is waited for.
+	// None is shorter than the line takes to answer twice.
+	silentFirst = 750 * time.Millisecond
+	silentAsked = 1250 * time.Millisecond
+	silentPort  = 550 * time.Millisecond
+	// portsSoon ports are tried so, one after another, and portsLate more for
+	// portSlower times as long each: the network may be gone.
+	portsSoon, portsLate, portSlower = 6, 4, 4
+	// tookLasts is how long a line is taken to be as slow as a resolver's answer
+	// was.
+	tookLasts = time.Minute
+	// toldLoud is how often a tunnel says aloud that it went on.
+	toldLoud = 5
+)
+
+// goesOn has a tunnel go on from another port when it went silent.
+type goesOn struct {
+	path *path
+	net  *netstack.Stack
+	ask  func() *asker
+	// line is how long the endpoint takes to answer. greet, if set, begins the
+	// tunnel anew on the port that it is on, and greeted is when that was last
+	// answered.
+	line    func() time.Duration
+	greet   func()
+	greeted func() time.Time
+	log     *slog.Logger
+
+	poke   chan struct{}
+	moving atomic.Bool
+
+	mu      sync.Mutex
+	took    time.Duration // what a resolver took to answer, at tookAt
+	tookAt  time.Time
+	stops   int
+	longest time.Duration
+}
+
+func newGoesOn(p *path, stack *netstack.Stack, ask func() *asker, line func() time.Duration, log *slog.Logger) *goesOn {
+	return &goesOn{path: p, net: stack, ask: ask, line: line, log: log, poke: make(chan struct{}, 1)}
+}
+
+// Moving implements transport.Mover.
+func (g *goesOn) Moving() bool { return g.moving.Load() }
+
+// run watches the tunnel, which is up, until ctx is done. It does nothing while
+// nothing goes into the tunnel.
+func (g *goesOn) run(ctx context.Context) {
+	g.net.WhenWaiting(func() {
+		select {
+		case g.poke <- struct{}{}:
+		default:
+		}
+	})
+	for {
+		for g.look(ctx) {
+		}
+		select {
+		case <-g.poke:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// look waits until nothing has come for silentFirst since something went, and then
+// has the tunnel go on; false once something came.
+func (g *goesOn) look(ctx context.Context) bool {
+	since := g.since(time.Now())
+	if since.IsZero() || ctx.Err() != nil {
+		return false
+	}
+	if left := g.least(silentFirst) - time.Since(since); left > 0 {
+		pause(ctx, left)
+		return true
+	}
+	g.goOn(ctx, since)
+	return true
+}
+
+// since is since when the tunnel is silent, though something went into it: not since
+// before the device slept. A zero time where it is not.
+func (g *goesOn) since(now time.Time) time.Time {
+	since := g.net.Waits()
+	if woke, slept := awake.Since(now); slept > 0 && !since.IsZero() && since.Before(woke) {
+		return woke
+	}
+	return since
+}
+
+// least is d, or twice as long as the line takes to answer, if that is longer.
+func (g *goesOn) least(d time.Duration) time.Duration {
+	took := g.line()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if time.Since(g.tookAt) < tookLasts {
+		took = max(took, g.took)
+	}
+	return max(d, 2*took)
+}
+
+// goOn asks a resolver through the tunnel, silent since since, and where that is not
+// answered goes on to one port after another until something comes.
+func (g *goesOn) goOn(ctx context.Context, since time.Time) {
+	ask := g.ask()
+	defer g.learn(ask)
+	ask.ask(ctx)
+	if g.comes(ctx, since, g.least(silentAsked)) {
+		return
+	}
+	h := g.path.hopper()
+	if h == nil {
+		g.net.WaitAnew()
+		return
+	}
+	g.moving.Store(true)
+	defer g.moving.Store(false)
+	for tried := 1; tried <= portsSoon+portsLate; tried++ {
+		each := g.least(silentPort)
+		if tried > portsSoon {
+			each *= portSlower
+			g.moving.Store(false)
+		}
+		h.Stopped()
+		ask.ask(ctx)
+		came := g.comes(ctx, since, each/2)
+		if !came && g.greet != nil {
+			// The endpoint may know the tunnel no more.
+			begun := time.Now()
+			g.greet()
+			if came = g.comes(ctx, since, each/2); !came && g.greeted().After(begun) {
+				ask.ask(ctx)
+				came = g.comes(ctx, since, each)
+			}
+		} else if !came {
+			came = g.comes(ctx, since, each/2)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if came {
+			g.wentOn(tried, since)
+			return
+		}
+	}
+	g.log.Info("nothing comes out of the tunnel any more, from whatever port of the device's", "tried", portsSoon+portsLate, "silent for", seconds(time.Since(since)))
+	g.net.WaitAnew() // until something goes into it again
+}
+
+// comes waits up to d for something to come out of the tunnel, silent since since,
+// and reports whether it did, or the device slept meanwhile, which begins it all
+// anew.
+func (g *goesOn) comes(ctx context.Context, since time.Time, d time.Duration) bool {
+	for end := time.Now().Add(d); ; {
+		if now := g.since(time.Now()); now.IsZero() || now.After(since) {
+			return true
+		}
+		left := time.Until(end)
+		if left <= 0 || ctx.Err() != nil {
+			return false
+		}
+		pause(ctx, min(left, 10*time.Millisecond))
+	}
+}
+
+// learn takes from ask how long the resolver took, once an answer that is late has
+// had its time.
+func (g *goesOn) learn(ask *asker) {
+	time.AfterFunc(5*time.Second, func() {
+		ask.mu.Lock()
+		took := ask.took
+		ask.mu.Unlock()
+		ask.close()
+		if took > 0 {
+			g.mu.Lock()
+			g.took, g.tookAt = took, time.Now()
+			g.mu.Unlock()
+		}
+	})
+}
+
+// wentOn notes that the tunnel goes on after so many ports tried.
+func (g *goesOn) wentOn(tried int, since time.Time) {
+	silent := time.Since(since)
+	g.mu.Lock()
+	g.stops++
+	g.longest = max(g.longest, silent)
+	level := slog.LevelInfo
+	if g.stops > toldLoud {
+		level = slog.LevelDebug
+	}
+	g.mu.Unlock()
+	g.log.Log(context.Background(), level, "the tunnel went silent, and goes on from another port of the device's", "tried", tried, "silent for", seconds(silent))
+}
+
+// told is what a log says of a tunnel that is over: over how many ports it went, how
+// often it went silent until it went on from another, and for how long at the most.
+func (g *goesOn) told() []any {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return []any{"ports", g.path.ports(), "silent times", g.stops, "longest silence", seconds(g.longest)}
+}
+
+func seconds(d time.Duration) string { return d.Round(10 * time.Millisecond).String() }
+
+func pause(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}

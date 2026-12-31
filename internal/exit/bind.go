@@ -3,6 +3,7 @@
 package exit
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net"
@@ -15,8 +16,9 @@ import (
 	"github.com/iprodev/novracore/internal/warp"
 )
 
-// wgInitiation is the type of WireGuard's first handshake message.
-const wgInitiation = 1
+// wgInitiation is the type of WireGuard's first handshake message, and wgResponse
+// that of the answer to it.
+const wgInitiation, wgResponse = 1, 2
 
 const (
 	// linkDialTimeout bounds opening the path to the peer; it may lead
@@ -49,6 +51,13 @@ type linkBind struct {
 	link   net.PacketConn
 	ctx    context.Context // of the current Open
 	cancel context.CancelFunc
+	// asked is the last handshake begun, as it went, until it is answered, and
+	// askedAt when. took is how long the last answer took, and shaken when it
+	// came.
+	asked   []byte
+	askedAt time.Time
+	took    time.Duration
+	shaken  time.Time
 }
 
 func newLinkBind(dial func(context.Context) (net.PacketConn, error), peer string, reserved [3]byte, noise warp.Noise, log *slog.Logger) *linkBind {
@@ -154,6 +163,7 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 		if b.tagged != nil {
 			msg, again := b.tagged.Receive(packets[0][:n])
 			if again != nil {
+				b.begun(again)
 				link.WriteTo(again, nil)
 			}
 			if msg == nil && again == nil {
@@ -168,6 +178,11 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 		}
 		if n == 0 {
 			continue
+		}
+		if packets[0][0] == wgResponse {
+			b.mu.Lock()
+			b.took, b.shaken, b.asked = time.Since(b.askedAt), time.Now(), nil
+			b.mu.Unlock()
 		}
 		sizes[0], eps[0] = n, b.endpoint
 		return 1, nil
@@ -184,7 +199,8 @@ func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 		return nil
 	}
 	for _, buf := range bufs {
-		if len(buf) > 0 && buf[0] == wgInitiation && !b.noise.None() && ctx != nil {
+		begins := len(buf) > 0 && buf[0] == wgInitiation
+		if begins && !b.noise.None() && ctx != nil {
 			if err := b.noise.Send(ctx, func(p []byte) error { _, err := link.WriteTo(p, nil); return err }); err != nil && ctx.Err() == nil {
 				b.drop(link)
 				return err
@@ -197,12 +213,48 @@ func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 		} else if len(buf) >= 4 {
 			buf[1], buf[2], buf[3] = b.reserved[0], b.reserved[1], b.reserved[2]
 		}
+		if begins {
+			b.begun(buf)
+		}
 		if _, err := link.WriteTo(buf, nil); err != nil {
 			b.drop(link)
 			return err
 		}
 	}
 	return nil
+}
+
+// begun notes that a handshake goes, as msg.
+func (b *linkBind) begun(msg []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.asked, b.askedAt = append(b.asked[:0], msg...), time.Now()
+}
+
+// greet has the last handshake begun go once more, over the path as it is now, where
+// it was not answered: in the tagged form as the first of a connection. It reports
+// whether there was one.
+func (b *linkBind) greet() bool {
+	b.mu.Lock()
+	link, again := b.link, bytes.Clone(b.asked)
+	b.mu.Unlock()
+	if b.tagged != nil {
+		again = b.tagged.Again()
+	}
+	if again == nil || link == nil {
+		return false
+	}
+	b.begun(again)
+	link.WriteTo(again, nil)
+	return true
+}
+
+// answers is how long the endpoint took to answer the last handshake, and when it
+// did.
+func (b *linkBind) answers() (took time.Duration, at time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.took, b.shaken
 }
 
 func (b *linkBind) ParseEndpoint(string) (conn.Endpoint, error) { return b.endpoint, nil }

@@ -90,6 +90,10 @@ const (
 	// address there are many machines, and about one connection in five comes to
 	// one that is none.
 	masqueOthers = 4
+	// masquePortLeast is how long the tunnel over HTTP/3 uses one of the device's
+	// ports at the least, but one on which nothing comes any more: the endpoint
+	// has to follow it from one to the next, and may not do so too often.
+	masquePortLeast = 2 * time.Second
 	// Warm asks a resolver inside the tunnel, each time the next, a question
 	// every masqueProbeInterval, and gives up after masqueProbeTimeout.
 	masqueProbeInterval = 700 * time.Millisecond
@@ -204,6 +208,9 @@ type warpMASQUE struct {
 	*filler
 	leave   func(lived time.Duration) bool
 	trouble chan struct{}
+	// goesOn is of the tunnel over HTTP/3, straight over the network: else nil.
+	*goesOn
+	up time.Time // since when it was looked after
 
 	ctx    context.Context // done when the stage is closed
 	cancel context.CancelFunc
@@ -249,6 +256,8 @@ func (m *warpMASQUE) learn(pin []byte) bool {
 
 func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage, name string) (transport.Stage, error) {
 	m := &warpMASQUE{name: name}
+	var way *path           // over HTTP/3
+	var overUDP *warp.Noise // there, what the flow begins with
 	var opts masqueOptions
 	if err := transport.DecodeOptions(raw, &opts); err != nil {
 		return nil, err
@@ -288,8 +297,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			return t, nil
 		}
 	} else {
-		dialer, ok := below.(transport.PacketDialer)
-		if !ok || !below.Capabilities().Has(transport.CapDatagram) {
+		if _, ok := below.(transport.PacketDialer); !ok || !below.Capabilities().Has(transport.CapDatagram) {
 			return nil, fmt.Errorf("exit %s: stage below (%T) carries no datagrams", name, below)
 		}
 		m.transient = masque.Transient
@@ -301,12 +309,11 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 			return nil, fmt.Errorf("%w: exit %s: noise: %v", transport.ErrBadOptions, name, err)
 		}
 		m.dial = func(ctx context.Context) (masqueTunnel, error) {
-			link, err := dialer.DialPacket(ctx, m.endpoint)
+			link, err := way.dial(ctx)
 			if err != nil {
 				return nil, err
 			}
-			link, before := noise.Over(link)
-			if err := before.Send(ctx, func(b []byte) error { _, err := link.WriteTo(b, nil); return err }); err != nil {
+			if err := way.before().Send(ctx, func(b []byte) error { _, err := link.WriteTo(b, nil); return err }); err != nil {
 				link.Close()
 				return nil, err
 			}
@@ -319,6 +326,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		if len(opts.Fragment) > 0 {
 			return nil, fmt.Errorf("%w: exit %s: fragment: only the tunnel over HTTP/2 has a ClientHello of its own to cut", transport.ErrBadOptions, name)
 		}
+		overUDP = &noise
 	}
 	bad := func(format string, args ...any) error {
 		return fmt.Errorf("%w: exit %s: %s", transport.ErrBadOptions, name, fmt.Sprintf(format, args...))
@@ -377,6 +385,13 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 	}
 	m.filler = newFiller(env, below, stack, resolvers, lists.Lists, log)
 	m.filler.lost = func() bool { return m.current() == nil }
+	if overUDP != nil {
+		way = newPath(ctx, env, below, endpoint, *overUDP)
+		way.least = masquePortLeast
+		if way.straight {
+			m.goesOn = newGoesOn(way, stack, m.asker, m.rtt, log)
+		}
+	}
 	var ech []byte
 	if opts.ECH != "" {
 		if ech, err = base64.StdEncoding.DecodeString(opts.ECH); err != nil || len(ech) < 4 {
@@ -628,6 +643,17 @@ func (m *warpMASQUE) inbound() {
 	}
 }
 
+// rtt is how long the endpoint takes to answer.
+func (m *warpMASQUE) rtt() time.Duration {
+	if t, ok := m.current().(*masque.Tunnel); ok {
+		return t.RTT()
+	}
+	return 0
+}
+
+// Moving implements transport.Mover.
+func (m *warpMASQUE) Moving() bool { return m.goesOn != nil && m.goesOn.Moving() }
+
 // Trouble implements transport.Troubler: the endpoint was left.
 func (m *warpMASQUE) Trouble() <-chan struct{} { return m.trouble }
 
@@ -636,8 +662,12 @@ func (m *warpMASQUE) Trouble() <-chan struct{} { return m.trouble }
 // carry nothing through it; this is where that shows. A tunnel that is filled
 // shows it by that.
 func (m *warpMASQUE) Warm(ctx context.Context) error {
+	if m.goesOn != nil {
+		m.up = time.Now()
+		go m.goesOn.run(m.ctx)
+	}
 	if m.on {
-		m.begin(m.ctx)
+		m.filler.begin(m.ctx)
 		return nil
 	}
 	if len(m.resolvers) == 0 {
@@ -672,6 +702,9 @@ func (m *warpMASQUE) Close() error {
 		t.Close()
 	}
 	m.wg.Wait()
+	if !m.up.IsZero() {
+		m.log.Info("a tunnel to WARP is over", append([]any{"form", "HTTP/3", "lived", time.Since(m.up).Round(time.Second).String()}, m.told()...)...)
+	}
 	return nil
 }
 

@@ -65,6 +65,11 @@ type Stack struct {
 
 	came  atomic.Uint64 // bytes of packets that arrived
 	heard atomic.Int64  // when the last did, in nanoseconds since the epoch
+	// waits is when the first packet went since one last arrived, in nanoseconds
+	// since made; 0 if none did. waiting is called as it is set.
+	made    time.Time
+	waits   atomic.Int64
+	waiting atomic.Pointer[func()]
 }
 
 // newStack makes gVisor's stack, with TCP told how to behave. A host delivers
@@ -111,7 +116,7 @@ func New(addresses, resolvers []netip.Addr, mtu int) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Stack{stack: inner, link: channel.New(queue, uint32(mtu), ""), mtu: mtu}
+	s := &Stack{stack: inner, link: channel.New(queue, uint32(mtu), ""), mtu: mtu, made: time.Now()}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
 	if err := s.stack.CreateNIC(nic, s.link); err != nil {
@@ -162,6 +167,11 @@ func (s *Stack) ReadPacket(p []byte) (int, error) {
 	packet.DecRef()
 	n := copy(p, view.AsSlice())
 	view.Release()
+	if s.waits.Load() == 0 && s.waits.CompareAndSwap(0, max(int64(time.Since(s.made)), 1)) {
+		if f := s.waiting.Load(); f != nil {
+			(*f)()
+		}
+	}
 	return n, nil
 }
 
@@ -182,6 +192,7 @@ func (s *Stack) WritePacket(p []byte) {
 	}
 	s.came.Add(uint64(len(p)))
 	s.heard.Store(time.Now().UnixNano())
+	s.waits.Store(0)
 	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(p)})
 	s.link.InjectInbound(protocol, packet)
 	packet.DecRef()
@@ -195,6 +206,22 @@ func (s *Stack) Came() (uint64, time.Time) {
 	}
 	return 0, time.Time{}
 }
+
+// Waits returns since when the stack waits for a packet: when the first went that
+// went since one last arrived; the zero time if none has.
+func (s *Stack) Waits() time.Time {
+	if at := s.waits.Load(); at != 0 {
+		return s.made.Add(time.Duration(at))
+	}
+	return time.Time{}
+}
+
+// WhenWaiting has f called each time the stack begins to wait. f does not wait
+// itself.
+func (s *Stack) WhenWaiting(f func()) { s.waiting.Store(&f) }
+
+// WaitAnew has the stack wait no more until another packet goes.
+func (s *Stack) WaitAnew() { s.waits.Store(0) }
 
 // Reaches reports whether the stack has an address of a's family, and so a way
 // to it.

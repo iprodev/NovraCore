@@ -40,6 +40,8 @@ type Hopper struct {
 	// where nothing was learned; own makes it where that is FirstOwn.
 	first string
 	own   func() [][]byte
+	begin func(port int, again bool) [][]byte
+	begun int // flows; under mu
 
 	// on is where packets go now.
 	on atomic.Pointer[flow]
@@ -98,6 +100,10 @@ type HopperConfig struct {
 	// whatever Limits knows: it was written for the network.
 	First string
 	Own   func() [][]byte
+	// Begin, in the place of First, makes what goes ahead of the first packet to
+	// each port, counted from 0, whatever Limits knows; and again, before the next
+	// after firstAgain of silence, on which such a port is not left.
+	Begin func(port int, again bool) [][]byte
 	// Limits is what was learned on the network; nil, nothing.
 	Limits *Limits
 	// Meter, if not nil, is told of the ports left and stopped.
@@ -114,9 +120,10 @@ type socket struct {
 // flow is what goes between one of the client's sockets and one of the
 // server's ports: a connection, to the network.
 type flow struct {
-	sock *socket
-	port uint16
-	said int // Hopper.said, when it was gone on to
+	sock   *socket
+	port   uint16
+	number int // of all of the connection's
+	said   int // Hopper.said, when it was gone on to
 	// after is why the port before it was left, as far as what goes first on
 	// this one hangs on it.
 	after left
@@ -176,11 +183,11 @@ func NewHopper(c HopperConfig) (*Hopper, error) {
 	if len(c.Ports) == 0 {
 		return nil, errors.New("udpway: no ports to hop over")
 	}
-	if (c.First == FirstOwn) != (c.Own != nil) {
+	if (c.First == FirstOwn) != (c.Own != nil) || c.Begin != nil && c.First != "" {
 		return nil, errors.New("udpway: packets of its own go first, and what makes them is not given")
 	}
 	ip := c.Addr.Unmap()
-	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First, own: c.Own,
+	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First, own: c.Own, begin: c.Begin,
 		peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, c.Ports[0])),
 		in:   make(chan []byte, 512), done: make(chan struct{}), deadline: deadline.New()}
 	s, err := h.socket()
@@ -220,7 +227,8 @@ func (h *Hopper) take() uint16 {
 }
 
 func (h *Hopper) flowTo(s *socket, port uint16) *flow {
-	f := &flow{sock: s, port: port, said: h.said}
+	f := &flow{sock: s, port: port, number: h.begun, said: h.said}
+	h.begun++
 	s.flows[port] = f
 	return f
 }
@@ -273,7 +281,7 @@ func (h *Hopper) due(f *flow, now time.Time) bool {
 	if began == 0 || now.UnixNano()-began < int64(h.least) {
 		return false
 	}
-	calls, every := h.own == nil && h.limits.calling() == callsGo, h.every
+	calls, every := h.own == nil && h.begin == nil && h.limits.calling() == callsGo, h.every
 	switch {
 	case calls && !f.call && f.after != leftMute:
 		return true // it began before that was known
@@ -303,6 +311,14 @@ func (h *Hopper) firstLocked(f *flow, now time.Time) [][]byte {
 	f.sent = wall
 	if !firstDue(sent, wall) {
 		return nil
+	}
+	if h.begin != nil {
+		again := f.began.Load() != 0
+		if !again {
+			f.began.Store(wall)
+			h.limits.began(f, now)
+		}
+		return h.begin(f.number, again)
 	}
 	first := h.limits.first(h.first)
 	switch known := h.limits.calling(); {
@@ -572,6 +588,14 @@ func (h *Hopper) SetWriteBuffer(n int) error {
 	defer h.mu.Unlock()
 	h.writeBuffer = n
 	return h.on.Load().sock.conn.SetWriteBuffer(n)
+}
+
+// Ports is how many of the server's and the device's ports packets went between so
+// far.
+func (h *Hopper) Ports() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.begun
 }
 
 // Peer is the address every packet is reported to come from.

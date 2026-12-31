@@ -71,6 +71,8 @@ type asker struct {
 	next   int
 	conns  map[netip.Addr]io.ReadWriteCloser
 	closed bool
+	asked  map[uint16]time.Time // by the question's number
+	took   time.Duration        // the last answer
 }
 
 // newAsker returns what asks resolvers for host's addresses; for those of a name
@@ -80,7 +82,7 @@ func newAsker(host string, resolvers []netip.Addr, dial func(context.Context, ne
 	if _, address := netip.ParseAddr(host); err != nil || host == "" || address == nil {
 		name = dnsmessage.MustNewName("cloudflare.com.")
 	}
-	return &asker{name: name, resolvers: resolvers, dial: dial, answers: make(chan []byte, 1), conns: map[netip.Addr]io.ReadWriteCloser{}}
+	return &asker{name: name, resolvers: resolvers, dial: dial, answers: make(chan []byte, 1), conns: map[netip.Addr]io.ReadWriteCloser{}, asked: map[uint16]time.Time{}}
 }
 
 // ask sends one question, to the resolver whose turn it is.
@@ -111,6 +113,7 @@ func (a *asker) ask(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.asked[question.ID] = time.Now()
 	_, err = conn.Write(raw)
 	return err
 }
@@ -121,6 +124,13 @@ func (a *asker) read(conn io.Reader) {
 		n, err := conn.Read(b)
 		if err != nil {
 			return
+		}
+		if n >= 2 {
+			a.mu.Lock()
+			if at, ok := a.asked[uint16(b[0])<<8|uint16(b[1])]; ok {
+				a.took = time.Since(at)
+			}
+			a.mu.Unlock()
 		}
 		select {
 		case a.answers <- b[:n]:

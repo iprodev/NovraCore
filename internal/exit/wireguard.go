@@ -188,11 +188,14 @@ type wireGuard struct {
 	*filler
 	ctx    context.Context
 	cancel context.CancelFunc
+	// goesOn is nil through a tunnel.
+	*goesOn
+	form string
+	up   time.Time // since when the tunnel is
 }
 
 func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
-	dialer, ok := below.(transport.PacketDialer)
-	if !ok || !below.Capabilities().Has(transport.CapDatagram) {
+	if _, ok := below.(transport.PacketDialer); !ok || !below.Capabilities().Has(transport.CapDatagram) {
 		return nil, fmt.Errorf("exit %s: stage below (%T) carries no datagrams", WarpWGName, below)
 	}
 	var opts wireGuardOptions
@@ -275,15 +278,8 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 	if err != nil {
 		return nil, fmt.Errorf("exit %s: %w", WarpWGName, err)
 	}
-	_, before := noise.Over(nil)
-	bind := newLinkBind(func(ctx context.Context) (net.PacketConn, error) {
-		link, err := dialer.DialPacket(ctx, endpoint)
-		if err != nil {
-			return nil, err
-		}
-		link, _ = noise.Over(link)
-		return link, nil
-	}, endpoint.String(), reserved, before, log)
+	way := newPath(ctx, env, below, endpoint, noise)
+	bind := newLinkBind(way.dial, endpoint.String(), reserved, way.before(), log)
 	if opts.Form == warp.FormTagged {
 		bind.tagged = warp.NewTagged(own.PublicKey().Bytes(), public)
 	}
@@ -318,6 +314,19 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 		filler: newFiller(env, below, stack, resolvers, lists.Lists, log),
 	}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
+	if w.form = "WireGuard's own"; opts.Form == warp.FormTagged {
+		w.form = "the newer"
+	}
+	if way.straight {
+		w.goesOn = newGoesOn(way, stack, w.asker, func() time.Duration { took, _ := bind.answers(); return took }, log)
+		peer := dev.LookupPeer(device.NoisePublicKey(public))
+		w.greet = func() {
+			if !bind.greet() {
+				peer.SendHandshakeInitiation(false)
+			}
+		}
+		w.greeted = func() time.Time { _, at := bind.answers(); return at }
+	}
 	return w, nil
 }
 
@@ -348,10 +357,16 @@ func (w *wireGuard) Capabilities() transport.Capability {
 	return transport.CapStream | transport.CapDatagram
 }
 
+// Moving implements transport.Mover.
+func (w *wireGuard) Moving() bool { return w.goesOn != nil && w.goesOn.Moving() }
+
 // Close ends the tunnel and everything dialled through it.
 func (w *wireGuard) Close() error {
 	w.cancel()
 	w.dev.Close()
+	if !w.up.IsZero() && w.goesOn != nil {
+		w.log.Info("a tunnel to WARP is over", append([]any{"form", w.form, "lived", time.Since(w.up).Round(time.Second).String()}, w.told()...)...)
+	}
 	return nil
 }
 
@@ -372,7 +387,11 @@ func (w *wireGuard) Warm(ctx context.Context) error {
 		return err
 	}
 	phase.Mark(ctx, phase.Handshake)
-	w.begin(w.ctx)
+	w.up = time.Now()
+	w.filler.begin(w.ctx)
+	if w.goesOn != nil {
+		go w.goesOn.run(w.ctx)
+	}
 	return nil
 }
 
