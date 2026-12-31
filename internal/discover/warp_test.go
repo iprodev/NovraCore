@@ -101,11 +101,26 @@ func TestHowAFlowMayBegin(t *testing.T) {
 	if own := of(warpChain(exit.WarpMASQUEH2Name, `{"endpoint":"192.0.2.1:443","no_sni":true}`)); own[0] != "no name" || own[1] != "the name a.example.test" || len(own) != len(h2) {
 		t.Errorf("of a chain that says so itself: %q", own)
 	}
-	for _, name := range []string{exit.WarpMASQUEName, exit.WarpWGName} {
-		udp := of(warpChain(name, `{"endpoint":"192.0.2.1:443"}`))
-		if udp[0] != "after a call's first packets (stun)" || !slices.Contains(udp, "as WARP's own client") || slices.ContainsFunc(udp, func(h string) bool { return strings.Contains(h, "example") }) {
-			t.Errorf("%s: %q", name, udp)
-		}
+	h3 := of(warpChain(exit.WarpMASQUEName, `{"endpoint":"192.0.2.1:443"}`))
+	if h3[0] != "after a call's first packets (stun)" || !slices.Contains(h3, "as WARP's own client") || slices.ContainsFunc(h3, func(h string) bool { return strings.Contains(h, "example") }) {
+		t.Errorf("over HTTP/3: %q", h3)
+	}
+	// Over WireGuard in its newer form with each of them, and in its own as a call
+	// begins, right after the first.
+	const newer = "in WireGuard's newer form"
+	wg := of(warpChain(exit.WarpWGName, `{"endpoint":"192.0.2.1:2408"}`))
+	if want := []string{newer + ", after a call's first packets (stun)", "after a call's first packets (stun)", newer + ", after a quic packet and random bytes",
+		newer + ", after a dns packet and random bytes", newer + ", after random bytes", newer}; !slices.Equal(wg, want) {
+		t.Errorf("over WireGuard: %q", wg)
+	}
+	// What releases of before kept says nothing of a form: it was WireGuard's own.
+	w := mustWARP(t, warpChain(exit.WarpWGName, `{"endpoint":"192.0.2.1:2408"}`))
+	way, err := w.Read(json.RawMessage(`{"endpoint":"192.0.2.7:500","noise":{"count":0,"first":"stun"}}`))
+	if err != nil || !way.Same(w.Hellos(nil)[1]) {
+		t.Errorf("%+v, %v", way, err)
+	}
+	if _, err := w.Read(json.RawMessage(`{"endpoint":"192.0.2.7:500","form":"another"}`)); err == nil {
+		t.Error("a form there is none of was read")
 	}
 }
 
@@ -202,9 +217,10 @@ func TestASearchOverWireGuard(t *testing.T) {
 	w := mustWARP(t, warpChain(exit.WarpWGName, string(options)))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	ways := []Way{{Endpoint: netip.MustParseAddrPort("127.0.0.1:9")}, w.Way, {Endpoint: w.Way.Endpoint, Hello: Hello{Noise: warp.Noise{}}}}
+	ways := []Way{{Endpoint: netip.MustParseAddrPort("127.0.0.1:9")}, w.Way, {Endpoint: w.Way.Endpoint, Hello: Hello{Noise: warp.Noise{}}},
+		{Endpoint: w.Way.Endpoint, Hello: Hello{Form: warp.FormTagged, Noise: warp.CallNoise}}}
 	got := w.Search(ctx, ways, 2*time.Second)
-	if len(got) != 2 || got[0].Noise.None() || !got[1].Noise.None() {
+	if len(got) != 3 || got[0].Noise.None() || !got[1].Noise.None() || got[2].Form != warp.FormTagged || peer.Tagged().Handshakes != 1 {
 		t.Errorf("%+v", got)
 	}
 	_, stranger := testpeer.WireGuardKeys(t)
