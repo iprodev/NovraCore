@@ -192,6 +192,9 @@ func TestSystemDesktop(t *testing.T) {
 		t.Cleanup(func() { run("down") })
 		status := run("status")
 		t.Logf("status:\n%s", status)
+		if systemSettings(t) == before {
+			t.Error("with the device up the system asks for names as it did before")
+		}
 		for url, want := range map[string]string{
 			// Through the device, the tunnel and the server here, and
 			// by name, so through the device's resolver too.
@@ -237,34 +240,40 @@ func TestSystemDesktop(t *testing.T) {
 		}
 	})
 
-	// An engine that is killed leaves the system's proxy pointing at
-	// it; the next start puts it back.
-	t.Run("recovery", func(t *testing.T) {
-		run("up", id)
-		if set := systemSettings(t); set == before {
-			t.Fatal("the system's proxy was not set")
-		}
-		engine.Process.Kill()
-		engine.Wait()
-		again := exec.Command(novrad, "-dir", store, "-v")
-		again.Env = env
-		relog := start("novrad, again", again)
-		deadline := time.Now().Add(20 * time.Second)
-		for !strings.Contains(relog.String(), "the engine is running") {
-			if time.Now().After(deadline) {
-				t.Fatalf("novrad did not start again:\n%s", relog.String())
+	// An engine that is killed leaves the system's proxy pointing at it,
+	// or the system asking its device for names; the next start puts that
+	// back.
+	for _, c := range []struct{ name, tun, proxy string }{{"recovery", "false", "true"}, {"recovery of the device", "true", "false"}} {
+		t.Run(c.name, func(t *testing.T) {
+			run("settings", "set", "tun.enabled", c.tun)
+			run("settings", "set", "system_proxy", c.proxy)
+			run("up", id)
+			if set := systemSettings(t); set == before {
+				t.Fatal("nothing of the system's was set")
 			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if after := systemSettings(t); after != before {
-			t.Errorf("the next start did not put the system's proxy back:\nbefore\n%s\nafter\n%s", before, after)
-		}
-	})
+			engine.Process.Kill()
+			engine.Wait()
+			engine = exec.Command(novrad, "-dir", store, "-v")
+			engine.Env = env
+			relog := start("novrad, again", engine)
+			deadline := time.Now().Add(20 * time.Second)
+			for !strings.Contains(relog.String(), "the engine is running") {
+				if time.Now().After(deadline) {
+					t.Fatalf("novrad did not start again:\n%s", relog.String())
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if after := systemSettings(t); after != before {
+				t.Errorf("the next start did not put the system's settings back:\nbefore\n%s\nafter\n%s", before, after)
+			}
+		})
+	}
 }
 
 // systemSettings returns the system's settings the engine changes, as
 // text to compare: the resolvers and proxies of each network service on
-// macOS, the user's Internet settings on Windows.
+// macOS, the user's Internet settings on Windows and whom the system asks
+// for which names there.
 func systemSettings(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
@@ -273,6 +282,12 @@ func systemSettings(t *testing.T) string {
 		for _, line := range strings.Split(string(out), "\n") {
 			if f := strings.Fields(line); len(f) >= 3 && strings.HasPrefix(f[0], "Proxy") {
 				b.WriteString(strings.Join(f, " ") + "\n")
+			}
+		}
+		rules, _ := exec.Command("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`).Output()
+		for _, line := range strings.Fields(string(rules)) {
+			if strings.HasSuffix(line, "}") {
+				b.WriteString("a rule for names " + line + "\n")
 			}
 		}
 		return b.String()
