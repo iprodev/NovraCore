@@ -50,8 +50,7 @@ func Open(cfg Config) (*Device, error) {
 }
 
 // routeWindows gives the adapter its addresses, sends the system's
-// traffic into it and makes its other address its resolver. The adapter
-// is put first, so that the system asks its resolver before others.
+// traffic into it and makes its other address the system's only resolver.
 func (d *Device) routeWindows(luid winipcfg.LUID) error {
 	a4 := d.cfg.Addr4
 	if err := luid.SetIPAddressesForFamily(windows.AF_INET, []netip.Prefix{a4}); err != nil {
@@ -95,10 +94,10 @@ func (d *Device) routeWindows(luid winipcfg.LUID) error {
 			}
 		}
 	}
-	if err := luid.SetDNS(windows.AF_INET, []netip.Addr{peer(a4)}, nil); err != nil {
-		d.cfg.Logger.Warn("the tunnel device could not be made the system's resolver: names are asked around the tunnel", "err", err)
+	d.restore = append(d.restore, func() { askAsBefore() })
+	if err := errors.Join(luid.SetDNS(windows.AF_INET, []netip.Addr{peer(a4)}, nil), askAlone(peer(a4))); err != nil {
+		d.cfg.Logger.Warn("the tunnel device could not be made the system's only resolver: names are asked around the tunnel", "err", err)
 	} else {
-		luid.FlushDNS(windows.AF_INET)
 		d.cfg.Logger.Info("the system's resolver is the tunnel's while the device is up", "resolver", peer(a4))
 	}
 	return nil

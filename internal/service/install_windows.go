@@ -14,6 +14,8 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/iprodev/novracore/internal/tundev"
 )
 
 // dataAccess is who may open the directory the system's engine keeps its
@@ -87,6 +89,7 @@ func Uninstall() error {
 	}
 	defer s.Close()
 	stopService(s)
+	tundev.Recover("", nil)
 	if err := s.Delete(); err != nil {
 		return fmt.Errorf("uninstall: %w", err)
 	}

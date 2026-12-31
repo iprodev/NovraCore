@@ -233,6 +233,22 @@ stages up, validates the chain, builds it bottom-up and warms it.
   of the system asking another; until core v0.107.0 its names were asked around the
   tunnel.
 
+  *On Windows* the two routes lead into the device as well, and the engine's
+  sockets are sent out of the interface of the system's default route
+  (`IP_UNICAST_IF`), which needs no route of its own and works again as soon as
+  that interface does. For names, that the device's other address is the resolver
+  of an adapter that is first in line is not enough: Windows asks the resolvers of
+  all its networks at once and takes the first answer. A rule of its DNS client
+  (its name resolution policy, the table that `Get-DnsClientNrptRule` shows) names
+  the device's resolver as the only one to ask, for every name. It goes when the
+  device closes; one that a killed run left is taken away as the engine starts, and
+  the registry forgets it with the next start of the system (it is volatile).
+  To block port 53 on the other adapters instead costs 12 s for every name that
+  does not exist, as they are still waited for (measured on Windows Server 2025).
+  Up to core v0.107.0 the device's resolver was taken off its adapter as soon as it
+  was set, so on Windows every name was asked of the network's own resolvers, in
+  the clear.
+
   *Packets to and from the device* (implemented). The device's MTU is 1500,
   and it is to stay that: it is what applications see. The engine carries a
   datagram of any size whole, inside its connection to the server, so with an
