@@ -8,7 +8,7 @@ permissions:
 jobs:
   look:
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -16,14 +16,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test ./internal/tundev ./internal/hostdns
-      - name: before the change
+      - name: the programs
         run: |
-          git worktree add -q ../before origin/main
-          cp internal/tundev/tundev_darwin_test.go ../before/internal/tundev/
-          # what the test uses of the change: how scutil is read
-          python3 .github/mac-try.py internal/tundev/tundev_darwin.go ../before/internal/tundev/zz_scutil_test.go
-          cd ../before && sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run 'TestResolversBehindTheDevice' ./internal/tundev && exit 1 || echo "it fails there, as it should"
-      - name: with it
-        run: |
-          for i in 1 2 3; do sudo -E env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" "GOCACHE=$(go env GOCACHE)" NOVRA_SYSTEM_TEST=1 go test -count=1 -v -run 'TestResolversBehindTheDevice' ./internal/tundev; done
+          mkdir -p /tmp/nv
+          go build -o /tmp/nv/novra-now ./cmd/novra
+          go build -o /tmp/nv/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
+          git worktree add -q ../w129 origin/main && (cd ../w129 && go build -o /tmp/nv/novra-129 ./cmd/novra)
+          git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o /tmp/nv/novra-107 ./cmd/novra)
+      - name: from one network to another
+        run: sudo python3 .github/mac-real.py /tmp/nv 107 129 now
