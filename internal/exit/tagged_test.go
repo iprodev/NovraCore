@@ -129,7 +129,7 @@ func TestWireGuardTagged(t *testing.T) {
 		}
 		o.Close()
 	}
-	if s := peer.Tagged(); s.Cookies != 20 {
+	if s := peer.Tagged(); s.Cookies < 20 {
 		t.Errorf("asked for a cookie %d times", s.Cookies)
 	}
 

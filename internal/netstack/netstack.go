@@ -167,7 +167,7 @@ func (s *Stack) ReadPacket(p []byte) (int, error) {
 	packet.DecRef()
 	n := copy(p, view.AsSlice())
 	view.Release()
-	if s.waits.Load() == 0 && s.waits.CompareAndSwap(0, max(int64(time.Since(s.made)), 1)) {
+	if s.waits.Load() == 0 && isAnswered(p[:n]) && s.waits.CompareAndSwap(0, max(int64(time.Since(s.made)), 1)) {
 		if f := s.waiting.Load(); f != nil {
 			(*f)()
 		}
@@ -207,8 +207,36 @@ func (s *Stack) Came() (uint64, time.Time) {
 	return 0, time.Time{}
 }
 
+// isAnswered reports whether something is to come for the packet p, as far as can be told:
+// not for one of TCP that only says what came.
+func isAnswered(p []byte) bool {
+	if len(p) < header.IPv4MinimumSize {
+		return false
+	}
+	var of tcpip.TransportProtocolNumber
+	switch header.IPVersion(p) {
+	case header.IPv4Version:
+		ip := header.IPv4(p)
+		if !ip.IsValid(len(p)) {
+			return false
+		}
+		of, p = ip.TransportProtocol(), ip.Payload()
+	case header.IPv6Version:
+		ip := header.IPv6(p)
+		if !ip.IsValid(len(p)) {
+			return false
+		}
+		of, p = ip.TransportProtocol(), ip.Payload()
+	}
+	if of != header.TCPProtocolNumber || len(p) < header.TCPMinimumSize {
+		return true
+	}
+	tcp := header.TCP(p)
+	return tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagFin) != 0 || int(tcp.DataOffset()) < len(p)
+}
+
 // Waits returns since when the stack waits for a packet: when the first went that
-// went since one last arrived; the zero time if none has.
+// something is to come for, since one last arrived; the zero time if none has.
 func (s *Stack) Waits() time.Time {
 	if at := s.waits.Load(); at != 0 {
 		return s.made.Add(time.Duration(at))

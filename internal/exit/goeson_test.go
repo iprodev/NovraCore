@@ -326,7 +326,8 @@ func TestWhereNothingComesFromAnyPort(t *testing.T) {
 				t.Errorf("for %v it was not known whether the tunnel was stopped, want the time of %d ports", moving, portsDoubt)
 			}
 			flows := w.Flows()
-			if want := 1 + portsSoon + portsLate; flows < want-1 || flows > want {
+			// And one for the tunnel that is to come in the place of the one over HTTP/3.
+			if want := 1 + portsSoon + portsLate; flows < want-1 || flows > want+1 {
 				t.Errorf("%d ports, want %d", flows, want)
 			}
 			time.Sleep(3 * time.Second)

@@ -68,6 +68,9 @@ var (
 	// beside it, and warpPatience how long where none can be; the latter too for
 	// one that answered to go on. warpDevice is how long the API may take then.
 	warpHead, warpPatience, warpDevice = 1500 * time.Millisecond, 4 * time.Second, 25 * time.Second
+	// warpPlain is how long an endpoint is waited for to answer WireGuard's newer
+	// form before it is asked in WireGuard's own beside it.
+	warpPlain = 600 * time.Millisecond
 	// warpWaits is how long a way that was stopped waits for the search that it
 	// began before the next way is taken from what is known already; and
 	// warpAlone how long one goes on finding nothing once another tunnel's found
@@ -386,7 +389,12 @@ func (e *Engine) warpReady(network string, c config.Chain) config.Chain {
 }
 
 func (h *warpHunt) log(level func(string, ...any), text string, way discover.Way, attrs ...any) {
-	level(text, append([]any{"chain", h.i, "over", over(h.w.Kind), "endpoint", way.Endpoint.String(), "how", redact.Shown(way.Hello.String())}, attrs...)...)
+	said := []any{"chain", h.i, "over", over(h.w.Kind), "endpoint", way.Endpoint.String()}
+	if h.w.Kind == places.WireGuard {
+		said = append(said, "form", warp.FormName(way.Form))
+		way.Form = "" // it is said
+	}
+	level(text, append(append(said, "how", redact.Shown(way.Hello.String())), attrs...)...)
 }
 
 // asks returns the ways a search asks, in order: those known; one endpoint in each
@@ -669,6 +677,26 @@ func (h *warpHunt) next(ctx context.Context) (discover.Way, bool) {
 	return discover.Way{}, false
 }
 
+// plain asks the endpoint of way, whose messages go in WireGuard's newer form and are
+// not answered, in WireGuard's own, as a call begins; what it returns brings the way to
+// it in that once it answers.
+func (h *warpHunt) plain(ctx context.Context, way discover.Way) <-chan discover.Way {
+	out := make(chan discover.Way, 1)
+	o := discover.Way{Endpoint: way.Endpoint, Hello: discover.Hello{Noise: warp.CallNoise, Form: warp.FormPlain}}
+	if !slices.ContainsFunc(h.hellos, o.Same) || h.tried[wayKey(o.Endpoint, o.Hello)] {
+		return out
+	}
+	h.s.work.Go(func() {
+		var err error
+		if o.RTT, err = h.w.Probe(ctx, o, warpPatience); err == nil {
+			// An endpoint takes no two handshakes of a device right after each other.
+			time.Sleep(warp.ProbeInterval - o.RTT)
+			out <- o
+		}
+	})
+	return out
+}
+
 // build builds the chain through way. Where that does not answer soon, others are
 // asked beside it, and it is given up once one of those answers (errSilent); and
 // where it answered, and then went no further, the network stopped it
@@ -701,6 +729,7 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 	}
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
+	var plain <-chan discover.Way
 	for {
 		select {
 		case b := <-done:
@@ -708,6 +737,13 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 				steps.Mark(phase.Up)
 			}
 			return b.ch, steps, b.err
+		case o := <-plain:
+			if steps.Done(phase.Answer) {
+				continue // both are
+			}
+			h.log(h.e.log.Info, "WARP answers in WireGuard's own form, and not in its newer one", o)
+			h.ways = append([]discover.Way{o}, h.ways...)
+			return giveUp(errSilent)
 		case <-tick.C:
 		}
 		took := steps.Took()
@@ -724,6 +760,9 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 				return giveUp(errChoked)
 			}
 			continue
+		}
+		if plain == nil && way.Form == warp.FormTagged && took >= warpPlain {
+			plain = h.plain(ctx, way)
 		}
 		if took >= warpHead {
 			h.search(netip.AddrPort{})

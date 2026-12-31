@@ -13,10 +13,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -463,6 +466,158 @@ func TestWARPBeginsAsACall(t *testing.T) {
 			}
 			if kept := own.kept(t, "net-1", tc.kind); len(kept) != 1 || !strings.Contains(kept[0], `"first":"stun"`) {
 				t.Errorf("kept %q", kept)
+			}
+		})
+	}
+}
+
+// isWireGuard reports whether b is of WireGuard's own form, and isNewer whether it may be
+// of its newer one.
+func isWireGuard(b []byte) bool {
+	return len(b) >= 32 && b[0] >= 1 && b[0] <= 4 && b[1]|b[2]|b[3] == 0
+}
+func isNewer(b []byte) bool { return b[0] >= 0xC0 }
+
+// WireGuard goes in its newer form, which a filter that knows its own lets through; and in
+// its own where the network stops the newer, soon enough, and at once the next time.
+func TestInWhichFormWireGuardGoes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stops func(b []byte) bool
+		form  string
+		soon  time.Duration
+	}{
+		{"nothing is stopped", func([]byte) bool { return false }, `newer`, 500 * time.Millisecond},
+		{"WireGuard's own form is", isWireGuard, `newer`, 500 * time.Millisecond},
+		{"what begins as the newer does is", isNewer, `"WireGuard's own"`, warpPlain + time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer, options := overWireGuard(t)
+			w := testpeer.Between(t, peer.Endpoint, func(_ *testpeer.Flow, _ bool, b []byte) bool { return !tc.stops(b) })
+			front := netip.MustParseAddrPort(w.Addr)
+			b := newWARPBench(t, places.Lists{WireGuard: at(front)})
+			p := warpProfile(exit.WarpWGName, options, front)
+			s, took := b.connect(t, p)
+			t.Logf("connected in %v", took.Round(time.Millisecond))
+			text := b.logged.String()
+			if s.State != StateConnected || took > tc.soon || strings.Contains(text, "looking for another way") || !strings.Contains(text, `msg="WARP is reached" chain=0 over=WireGuard endpoint=`+w.Addr+` form=`+tc.form+` how="after a call's`) {
+				t.Errorf("%s after %v: %s\n%s", s.State, took, s.Error, text)
+			}
+			b.disconnect(t)
+			if s, took := b.connect(t, p); s.State != StateConnected || took > 500*time.Millisecond {
+				t.Errorf("the second time: %s after %v", s.State, took)
+			}
+		})
+	}
+}
+
+// Over a network that stops each flow over UDP without a word after 16 datagrams, or ten
+// seconds, a tunnel to WARP stays up, and what goes through it goes on.
+func TestATunnelToWARPStaysUp(t *testing.T) {
+	quic, overQUIC := overMASQUE(t)
+	wg, overWG := overWireGuard(t)
+	for _, tc := range []struct {
+		name     string
+		stage    string
+		options  map[string]any
+		endpoint string
+		most     int
+	}{
+		{"WireGuard, 16 datagrams", exit.WarpWGName, overWG, wg.Endpoint, 16},
+		{"WireGuard, 10 seconds", exit.WarpWGName, overWG, wg.Endpoint, 1 << 30},
+		{"MASQUE, 10 seconds", exit.WarpMASQUEName, overQUIC, quic.Endpoint, 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := testpeer.Between(t, tc.endpoint, func(f *testpeer.Flow, _ bool, _ []byte) bool {
+				return f.Packets < tc.most && time.Since(f.Began) < 10*time.Second
+			})
+			front := netip.MustParseAddrPort(w.Addr)
+			b := newWARPBench(t, places.Lists{HTTP3: at(front), WireGuard: at(front)})
+			setKnobs(func() { provesSilent, provesDoubt = 2500*time.Millisecond, 1200*time.Millisecond })
+			s, took := b.connect(t, warpProfile(tc.stage, tc.options, front))
+			if s.State != StateConnected {
+				t.Fatalf("%s after %v: %s\n%s", s.State, took, s.Error, b.logged.String())
+			}
+			since, flows := b.e.Status().Since, w.Flows()
+			web := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "socks5", Host: s.SOCKS5}), DisableKeepAlives: true}}
+			pages, slowest := 0, time.Duration(0)
+			for began := time.Now(); time.Since(began) < 25*time.Second; time.Sleep(200 * time.Millisecond) {
+				asked := time.Now()
+				resp, err := web.Get("http://10.9.0.1/__down?bytes=20000")
+				if err != nil {
+					t.Errorf("after %v: %v", time.Since(began), err)
+					break
+				}
+				n, err := io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if err != nil || n != 20000 {
+					t.Errorf("after %v: %d bytes, %v", time.Since(began), n, err)
+				}
+				pages, slowest = pages+1, max(slowest, time.Since(asked))
+			}
+			t.Logf("connected in %v, over %d ports; then %d pages, the slowest in %v, over %d more", took.Round(time.Millisecond), flows, pages, slowest.Round(time.Millisecond), w.Flows()-flows)
+			if now := b.e.Status(); now.State != StateConnected || now.Since != since || strings.Count(b.logged.String(), "WARP is reached") != 1 {
+				t.Errorf("%s since %v, and it was since %v\n%s", now.State, now.Since, since, b.logged.String())
+			}
+		})
+	}
+}
+
+// Endpoints over MASQUE that follow a tunnel to another port once, or never: where nothing
+// comes from any, another tunnel is made in its place soon, and where that was twice in a row
+// an endpoint is left, as any whose tunnels are lost soon is. No port is left before it is
+// stopped any more once it is seen that this ends tunnels.
+func TestATunnelThatIsNotFollowed(t *testing.T) {
+	peer, options := overMASQUE(t)
+	for _, follows := range []int{0, 1} {
+		t.Run(fmt.Sprint(follows), func(t *testing.T) {
+			// Each flow lasts for 5 s. What does not begin a connection, on a port that none
+			// began on, is a move of the one whose number it bears.
+			endpoint := func() netip.AddrPort {
+				moved := map[string]int{}
+				return netip.MustParseAddrPort(testpeer.Between(t, peer.Endpoint, func(f *testpeer.Flow, up bool, b []byte) bool {
+					switch {
+					case !up || f.Note != nil:
+					case b[0]&0xC0 == 0xC0: // a long header, which a connection begins with
+						f.Note = true
+					case b[0]&0xC0 == 0x40:
+						moved[string(b[1:5])]++
+						f.Note = moved[string(b[1:5])] <= follows
+					}
+					return f.Note != false && time.Since(f.Began) < 5*time.Second
+				}).Addr)
+			}
+			fronts := []netip.AddrPort{endpoint(), endpoint(), endpoint()}
+			b := newWARPBench(t, places.Lists{HTTP3: at(fronts...)})
+			setKnobs(func() { provesSilent, provesDoubt = 2500*time.Millisecond, 1200*time.Millisecond })
+			s, took := b.connect(t, warpProfile(exit.WarpMASQUEName, options, fronts[0]))
+			if s.State != StateConnected {
+				t.Fatalf("%s after %v: %s\n%s", s.State, took, s.Error, b.logged.String())
+			}
+			pages, silent, last := 0, time.Duration(0), time.Now()
+			for began := time.Now(); time.Since(began) < 40*time.Second; time.Sleep(200 * time.Millisecond) {
+				// The proxy is another once it is connected again.
+				at := b.e.Status().SOCKS5
+				if at == "" {
+					continue
+				}
+				web := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "socks5", Host: at}), DisableKeepAlives: true}}
+				if resp, err := web.Get("http://10.9.0.1/__down?bytes=2000"); err == nil {
+					if _, err = io.Copy(io.Discard, resp.Body); err == nil {
+						pages, silent, last = pages+1, max(silent, time.Since(last)), time.Now()
+					}
+					resp.Body.Close()
+				}
+			}
+			silent = max(silent, time.Since(last))
+			text := b.logged.String()
+			anew := strings.Count(text, "another is open in its place")
+			t.Logf("%d pages, none for %v at the longest; %d tunnels were made in the place of another, %d endpoints left", pages, silent.Round(10*time.Millisecond), anew, strings.Count(text, "it rests"))
+			if silent > 10*time.Second || anew < 2 {
+				t.Errorf("no page for %v, and %d tunnels made in the place of another\n%s", silent, anew, text)
+			}
+			if stays := strings.Contains(text, "each is left only once nothing comes on it any more"); stays != (follows == 1) {
+				t.Errorf("that ports are left too soon was noted: %v\n%s", stays, text)
 			}
 		})
 	}

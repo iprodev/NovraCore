@@ -40,6 +40,14 @@ const (
 // ValidForm reports whether form is one of them.
 func ValidForm(form string) bool { return form == FormPlain || form == FormTagged }
 
+// FormName is form in words, for a log.
+func FormName(form string) string {
+	if form == FormTagged {
+		return "newer"
+	}
+	return "WireGuard's own"
+}
+
 const (
 	taggedType = 0xC0
 	// tailLeast and tailMost bound the random bytes after a handshake message.

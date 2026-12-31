@@ -319,9 +319,7 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 		filler: newFiller(env, below, stack, resolvers, lists.Lists, log),
 	}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
-	if w.form = "WireGuard's own"; opts.Form == warp.FormTagged {
-		w.form = "the newer"
-	}
+	w.form = warp.FormName(opts.Form)
 	if way.straight {
 		w.goesOn = newGoesOn(way, stack, w.asker, func() time.Duration { took, _ := bind.answers(); return took }, log)
 		peer := dev.LookupPeer(device.NoisePublicKey(public))

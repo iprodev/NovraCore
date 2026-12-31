@@ -217,8 +217,9 @@ type warpMASQUE struct {
 	wg     sync.WaitGroup
 
 	mu     sync.Mutex
-	tunnel masqueTunnel // nil while there is none
-	opened time.Time    // when it was
+	tunnel masqueTunnel  // nil while there is none
+	opened time.Time     // when it was
+	last   time.Duration // how long the one before it was open
 	// learned are the endpoints' keys the API named that were not known
 	// before: the engine keeps them for the profile (LearnedPins).
 	learned []masque.Pin
@@ -390,6 +391,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		way.least = masquePortLeast
 		if way.straight {
 			m.goesOn = newGoesOn(way, stack, m.asker, m.rtt, log)
+			m.anew = m.another
 		}
 	}
 	var ech []byte
@@ -624,12 +626,10 @@ func (m *warpMASQUE) inbound() {
 			if m.ctx.Err() != nil {
 				return
 			}
-			m.mu.Lock()
-			lived := time.Since(m.opened)
-			m.tunnel = nil
-			m.mu.Unlock()
-			t.Close()
-			m.log.Info("tunnel lost", "endpoint", m.endpoint, "lived", lived.Round(time.Second).String(), "err", err)
+			lived, was := m.lose(t, nil)
+			if was {
+				m.log.Info("tunnel lost", "endpoint", m.endpoint, "lived", lived.Round(time.Second).String(), "err", err)
+			}
 			if m.leave != nil && m.leave(lived) {
 				// What is dialled through it fails now, not once it is
 				// waited for in vain.
@@ -641,6 +641,48 @@ func (m *warpMASQUE) inbound() {
 		}
 		m.net.WritePacket(packet)
 	}
+}
+
+// lose takes t, which was lost, out of use, and puts next in its place if there is one. It
+// returns how long t was open; false if another was in its place already.
+func (m *warpMASQUE) lose(t, next masqueTunnel) (lived time.Duration, was bool) {
+	defer t.Close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tunnel != t {
+		return m.last, false
+	}
+	m.last = time.Since(m.opened)
+	m.tunnel, m.opened = next, time.Now()
+	return m.last, true
+}
+
+// another opens a tunnel in the place of the one over HTTP/3 from which nothing comes any
+// more, which is kept until then: where it is the network that is gone, that may be back
+// first. It reports whether it did. That one is lost then, as inbound sees (goesOn.anew).
+func (m *warpMASQUE) another(ctx context.Context) bool {
+	t := m.current()
+	if t == nil {
+		return false // inbound opens one
+	}
+	hop := m.path.hopper()
+	next, err := m.open(ctx)
+	if err != nil {
+		m.path.back(hop)
+		return false
+	}
+	if ctx.Err() != nil {
+		next.Close()
+		m.path.back(hop)
+		return false
+	}
+	lived, was := m.lose(t, next)
+	if !was {
+		next.Close()
+		return false
+	}
+	m.log.Info("nothing came out of the tunnel from any port, and another is open in its place", "endpoint", m.endpoint, "lived", lived.Round(time.Second).String())
+	return true
 }
 
 // rtt is how long the endpoint takes to answer.

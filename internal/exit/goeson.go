@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,8 +44,9 @@ type path struct {
 	meter    *wire.Meter
 
 	mu   sync.Mutex
-	hop  *udpway.Hopper
-	past int // the ports of those before it
+	hop  *udpway.Hopper   // the one in use
+	hops []*udpway.Hopper // the last dialled, it among them
+	past int              // the ports of those before them
 }
 
 func newPath(ctx context.Context, env transport.Env, below transport.Stage, endpoint transport.Address, noise warp.Noise) *path {
@@ -72,8 +74,9 @@ func (p *path) dial(ctx context.Context) (net.PacketConn, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.hop != nil {
-		p.past += p.hop.Ports()
+	if p.hops = append(p.hops, h); len(p.hops) > 4 {
+		p.past += p.hops[0].Ports()
+		p.hops = slices.Delete(p.hops, 0, 1)
 	}
 	p.hop = h
 	return h, nil
@@ -106,14 +109,22 @@ func (p *path) hopper() *udpway.Hopper {
 	return p.hop
 }
 
+// back has the tunnel go over h again, what was dialled since having come to nothing.
+func (p *path) back(h *udpway.Hopper) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.hop = h
+}
+
 // ports is how many ports the tunnel went over.
 func (p *path) ports() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.hop == nil {
-		return 1
+	n := p.past
+	for _, h := range p.hops {
+		n += h.Ports()
 	}
-	return p.past + p.hop.Ports()
+	return max(n, 1)
 }
 
 const (
@@ -146,7 +157,10 @@ type goesOn struct {
 	line    func() time.Duration
 	greet   func()
 	greeted func() time.Time
-	log     *slog.Logger
+	// anew, if set, opens another tunnel in the place of one from which nothing
+	// comes, from whatever port, and reports whether it did.
+	anew func(ctx context.Context) bool
+	log  *slog.Logger
 
 	poke   chan struct{}
 	moving atomic.Bool
@@ -227,7 +241,8 @@ func (g *goesOn) least(d time.Duration) time.Duration {
 }
 
 // goOn asks a resolver through the tunnel, silent since since, and where that is not
-// answered goes on to one port after another until something comes.
+// answered goes on to one port after another until something comes; and after portsSoon of
+// them has another tunnel made meanwhile, where the endpoint may not follow.
 func (g *goesOn) goOn(ctx context.Context, since time.Time) {
 	ask := g.ask()
 	defer g.learn(ask)
@@ -236,15 +251,27 @@ func (g *goesOn) goOn(ctx context.Context, since time.Time) {
 		return
 	}
 	h := g.path.hopper()
-	if h == nil {
+	if h == nil || ctx.Err() != nil {
 		g.net.WaitAnew()
 		return
 	}
 	defer g.moving.Store(false)
 	for tried := 1; tried <= portsSoon+portsLate; tried++ {
+		if ctx.Err() != nil {
+			return
+		}
 		each := g.least(silentPort)
 		if tried > portsSoon {
 			each *= portSlower
+		}
+		if tried == portsSoon+1 && g.anew != nil {
+			until, stop := context.WithCancel(ctx)
+			defer stop()
+			go func() {
+				if g.anew(until) {
+					ask.ask(ctx)
+				}
+			}()
 		}
 		g.moving.Store(tried <= portsDoubt)
 		h.Stopped()
@@ -334,7 +361,7 @@ func (g *goesOn) wentOn(tried int, since time.Time) {
 		level = slog.LevelDebug
 	}
 	g.mu.Unlock()
-	g.log.Log(context.Background(), level, "the tunnel went silent, and goes on from another port of the device's", "tried", tried, "silent for", seconds(silent))
+	g.log.Log(context.Background(), level, "the tunnel went silent, and goes on from another port of the device's", "tried", tried, "silent for", seconds(silent), "ports so far", g.path.ports())
 }
 
 // told is what a log says of a tunnel that is over: over how many ports it went, how
