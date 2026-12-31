@@ -79,6 +79,26 @@ def names(d,title):
     say('NAMES',title)
     for w,what in (('g','getaddrinfo (6)'),('r','Resolve-DnsName (6)'),('c','curl (3)'),('e','Edge (3)')):
         lines('%-20s '%what+'; '.join('to %s: %d'%(to,len({x.split(' ')[0] for x in s})) for to,s in sorted(got.get(w,{}).items())) if got.get(w) else '%-20s none seen'%what)
+def ncsi(why):
+    "what the system takes its connections to be"
+    say('CONNECTIVITY',why); lines(ps("Get-NetConnectionProfile | ForEach-Object { '{0}: IPv4 {1}, IPv6 {2}' -f $_.InterfaceAlias,$_.IPv4Connectivity,$_.IPv6Connectivity }; $m=[Activator]::CreateInstance([Type]::GetTypeFromCLSID('DCB00C01-570F-4A9B-8D69-199FDBA5723B')); 'the whole: IsConnectedToInternet {0}, 0x{1:x}' -f $m.IsConnectedToInternet,$m.GetConnectivity()"))
+def again(why):
+    "has the system look at its connections anew"
+    say(why,'the network location service is started anew:',ps("Restart-Service NlaSvc -Force -ErrorAction SilentlyContinue; Restart-Service netprofm -Force -ErrorAction SilentlyContinue; (Get-Service NlaSvc,netprofm | ForEach-Object { $_.Name+' '+$_.Status }) -join ', '"))
+    for w in (10,20): time.sleep(w); ncsi('%d s after'%(10 if w==10 else 30))
+def speed(why):
+    "how soon the system answers a program that asks for names"
+    ps('Clear-DnsClientCache'); tag='%06x'%random.randrange(1<<24); a=[]; b=[]
+    for n in ('www.wikipedia.org','www.mozilla.org','www.kernel.org','www.debian.org','www.python.org','www.rust-lang.org','go.dev','www.w3.org','www.ietf.org','www.gnu.org'):
+        t=time.time()
+        try: socket.getaddrinfo(n,80,socket.AF_INET); a.append(time.time()-t)
+        except Exception as e: a.append(99)
+    for i in range(6):
+        t=time.time()
+        try: socket.getaddrinfo('nvs%d-%s.wikipedia.org'%(i,tag),80,socket.AF_INET)
+        except Exception: pass
+        b.append(time.time()-t)
+    say('LOOKUPS',why+': names that are:',' '.join('%.2f'%x for x in a),'; names that are not:',' '.join('%.2f'%x for x in b))
 for v in VERSIONS:
     d=os.path.join(os.environ.get('RUNNER_TEMP','.'),'nv-'+v); shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
     ts=os.path.join(B,'tunnelserver.exe'); novra=os.path.join(B,v,'novra.exe'); key=os.path.join(d,'key'); store=os.path.join(d,'store')
@@ -98,6 +118,12 @@ for v in VERSIONS:
     say('connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+read()[-2000:]); time.sleep(2)
     routes('with the device up'); say('resolver of the device:',ps("(Get-DnsClientServerAddress -InterfaceAlias novra0 -AddressFamily IPv4).ServerAddresses") or 'NONE SET'); lines(ps("Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { 'resolvers of {0}: {1}' -f $_.InterfaceAlias,($_.ServerAddresses -join ' ') }")); look('on the first network')
     if 'names' in PARTS: names(d,'with the device up')
+    if 'ways' in PARTS:
+        speed('as it is'); ncsi('as it is'); again('as it is')
+        for way,on,off in (('NRPT',"Add-DnsClientNrptRule -Namespace '.' -NameServers %s"%OURS,"Get-DnsClientNrptRule | Remove-DnsClientNrptRule -Force"),
+                           ('port 53 blocked on the adapter',"New-NetFirewallRule -DisplayName nv53u -Direction Outbound -Action Block -Protocol UDP -RemotePort 53 -InterfaceAlias '%s' | Out-Null; New-NetFirewallRule -DisplayName nv53t -Direction Outbound -Action Block -Protocol TCP -RemotePort 53 -InterfaceAlias '%s' | Out-Null"%(alias,alias),"Remove-NetFirewallRule -DisplayName nv53u,nv53t")):
+            say('-----',way,ps(on)); time.sleep(2); names(d,way); speed(way); ncsi(way); again(way); say('away',ps(off)); time.sleep(2)
+        again('as it was')
     if 'other' in PARTS:
         network(False); time.sleep(4); look('on another network'); look('on another network, again')
         if 'names' in PARTS: names(d,'on another network')
