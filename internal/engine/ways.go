@@ -835,7 +835,7 @@ func renewalOf(w config.WaysSettings) transport.Renewal {
 // envAlone is what chain c is built with on its own, beside the session: a
 // session of its own, of one connection.
 func (e *Engine) envAlone(c config.Chain) transport.Env {
-	return e.learns(transport.Env{Logger: e.log, Beside: true, Prove: true, ProveSize: e.proofSize(e.networkNow(), time.Now()), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}, c)
+	return e.learns(transport.Env{Logger: e.log, Beside: true, Prove: true, ProveSize: e.proofSize(e.networkNow(), c, time.Now()), RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), System: e.systemResolvers}, c)
 }
 
 // envFor is what chain c of session s is built with: one connection to its
@@ -843,7 +843,7 @@ func (e *Engine) envAlone(c config.Chain) transport.Env {
 // its ways told of.
 func (e *Engine) envFor(s *session, settings config.Settings, c config.Chain, split bool) transport.Env {
 	return e.learns(transport.Env{Logger: e.log, Keep: s.keep.Load(), Split: split, Renew: renewalOf(settings.Ways), Lanes: 1,
-		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Prove: true, ProveSize: e.proofSize(e.networkNow(), time.Now()), Trial: s.trial,
+		Ways: e.wayNews(s, c), HeldAfter: heldAfter, Prove: true, ProveSize: e.proofSize(e.networkNow(), c, time.Now()), Trial: s.trial,
 		RTC: e.rtc(), Names: e.names, CDN: e.cdnWays(c), WARP: e.warpWays, System: e.systemResolvers}, c)
 }
 

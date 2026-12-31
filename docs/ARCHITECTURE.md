@@ -4024,10 +4024,14 @@ What was wrong was shown by a test of v0.84.0 first, each time.
 - *More is asked where a way stops soon* (`internal/engine/short.go`). One that
   network stopped after 75 KB had brought the 64 KiB it was filled with: it was
   taken for one that carries, "connected" was said, and 0.8 s later it was dead.
-  Where a way is stopped within 20 s having brought from 64 to 256 KiB, the ways
-  made on that network after it are filled with twice or four times as much, for a
-  day or until one brought 256 KiB (`noise.FillMore`: a server of before fills with
-  64 KiB as it did); its kind rests at once, and those like it, every way over TCP
+  Where a way to a CDN is stopped within 20 s having brought from 64 to 256 KiB, those
+  to a CDN made on that network after it, over TCP and HTTP/3, are filled with twice or
+  four times as much, for a day or until one brought 256 KiB (`noise.FillMore`: a server
+  of before fills with 64 KiB as it did). A way straight to the server is filled with
+  64 KiB always, and says nothing of what the others are filled with (since v0.108.0:
+  where a network stopped each such connection after some 400 packets, 256 KiB of filling
+  was all that it carried; how much one is let carry is learned of it by itself, and it
+  is left before). Its kind rests at once, and those like it, every way over TCP
   to a CDN among them, are tried after the others, over other servers too. The
   search for addresses of a CDN fills each with 128 KiB at the least. And a chain
   connects only once its own way answered: it shares a session with others to the
