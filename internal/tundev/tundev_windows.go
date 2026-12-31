@@ -98,10 +98,20 @@ func (d *Device) routeWindows(luid winipcfg.LUID) error {
 	if err := luid.SetDNS(windows.AF_INET, []netip.Addr{peer(a4)}, nil); err != nil {
 		d.cfg.Logger.Warn("the tunnel device could not be made the system's resolver: names are asked around the tunnel", "err", err)
 	} else {
-		luid.FlushDNS(windows.AF_INET)
+		forgetNames()
 		d.cfg.Logger.Info("the system's resolver is the tunnel's while the device is up", "resolver", peer(a4))
 	}
 	return nil
+}
+
+var dnsFlushResolverCache = windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache")
+
+// forgetNames has the system forget the names it looked up before the device
+// was its resolver, as `ipconfig /flushdns` does.
+func forgetNames() {
+	if dnsFlushResolverCache.Find() == nil {
+		dnsFlushResolverCache.Call()
+	}
 }
 
 // defaultIndex returns the index of the interface the system's IPv4

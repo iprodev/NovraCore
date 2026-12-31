@@ -96,7 +96,7 @@ for v in VERSIONS:
     read=lambda: open(os.path.join(d,'client.log'),errors='replace').read()
     while 'msg=connected' not in read() and time.time()-t<60 and client.poll() is None: time.sleep(.1)
     say('connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+read()[-2000:]); time.sleep(2)
-    routes('with the device up'); lines(ps("Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { 'resolvers of {0}: {1}' -f $_.InterfaceAlias,($_.ServerAddresses -join ' ') }")); look('on the first network')
+    routes('with the device up'); say('resolver of the device:',ps("(Get-DnsClientServerAddress -InterfaceAlias novra0 -AddressFamily IPv4).ServerAddresses") or 'NONE SET'); lines(ps("Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { 'resolvers of {0}: {1}' -f $_.InterfaceAlias,($_.ServerAddresses -join ' ') }")); look('on the first network')
     if 'names' in PARTS: names(d,'with the device up')
     if 'other' in PARTS:
         network(False); time.sleep(4); look('on another network'); look('on another network, again')

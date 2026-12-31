@@ -41,4 +41,4 @@ jobs:
           git worktree add -q ../w107 v0.107.0 && (cd ../w107 && go build -o "$RUNNER_TEMP/b/107/" ./cmd/novra)
           for v in now 107; do cp wintun/bin/${{ matrix.arch }}/wintun.dll "$RUNNER_TEMP/b/$v/"; done
       - name: from one network to another, off and on, and what leaves
-        run: python .github/win-check.py "$(cygpath -w "$RUNNER_TEMP/b")" 107,now other,off,names
+        run: python .github/win-check.py "$(cygpath -w "$RUNNER_TEMP/b")" now names,other
