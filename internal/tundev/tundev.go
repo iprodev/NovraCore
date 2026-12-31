@@ -110,9 +110,10 @@ func (c Config) withDefaults() Config {
 }
 
 // Recover puts back what a device of a run that ended badly left changed
-// in the system's settings, as written down in stateDir: on macOS the
-// network services' resolvers. Elsewhere the system takes back what the
-// device changed when it goes.
+// in the system's settings: on macOS the network services' resolvers, as
+// written down in stateDir, and on Windows the rule by which every name is
+// asked of the device. Elsewhere the system takes back what the device
+// changed when it goes.
 func Recover(stateDir string, log *slog.Logger) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
