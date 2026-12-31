@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
@@ -113,6 +114,11 @@ type Config struct {
 	// (transport.Env.RTC), nil while not; the ways.browser setting can
 	// leave it unused.
 	RTC func() func(ctx context.Context, answer, servers string) (net.Conn, error)
+
+	// look, if set, is what a test's device is on, and inside the resolvers inside the
+	// country it asks.
+	look   func() netLook
+	inside func() []carrier.Endpoint
 }
 
 // rtc is the device's WebRTC the chains are given, while the settings
@@ -166,6 +172,10 @@ type Status struct {
 	// reconnects, each as Chain does, in the profile's order: chains
 	// that do not get in each other's way are tried side by side.
 	Trying []string `json:"trying,omitempty"`
+	// Silent says, while the engine connects, that nobody answered in the
+	// last round: "all", or "outside", where resolvers inside the country
+	// do, and it is the way out of it that is closed.
+	Silent string `json:"silent,omitempty"`
 	// Error is why the engine failed, or why it is reconnecting.
 	Error string `json:"error,omitempty"`
 	// Steadiness says whether the ways hold on this network: "moved",
@@ -268,6 +278,10 @@ type Engine struct {
 	takenShorts takenShorts
 	// onNetwork is the network last seen, for a while (networkNow).
 	onNetwork networkSeen
+	// looks is what was last seen of it, and whether it was another before (netlook.go); and
+	// silence, what is known of one on which nothing answers (nothing.go).
+	looks   netLooks
+	silence silence
 	// forcedAt is when the session last had to leave a way (its way
 	// down, or not holding): a faster way is not looked for soon after.
 	forcedAt atomic.Int64
@@ -500,6 +514,7 @@ func (e *Engine) send(ctx context.Context, c command) error {
 // between rounds short again: for when something says the network
 // changed.
 func (e *Engine) Check() {
+	go e.looksAgain()
 	// On another network, names are asked again.
 	e.names.Forget()
 	select {
@@ -682,7 +697,7 @@ func (e *Engine) Run(ctx context.Context) {
 		e.mu.Lock()
 		e.status.State, e.status.StateName, e.status.Since = next, next.String(), time.Now()
 		if next != StateConnecting && next != StateReconnecting {
-			e.status.Trying = nil
+			e.status.Trying, e.status.Silent = nil, ""
 		}
 		if change != nil {
 			change(&e.status)
@@ -1278,35 +1293,30 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	for i, c := range s.held().Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
 	}
-	// The network of the round being made, for what was found on it.
-	network := ""
-	// What is searched for ahead of a chain's turn is called off once
-	// connecting is over, whichever way.
-	ahead, stopAhead := context.WithCancel(ctx)
-	defer stopAhead()
 	// Called off by the user, not because a chain connected: what was
 	// under way a while counts as not having connected, and what failed
 	// in the round is noted here, as a round that ends has it noted.
 	outer := ctx
 	var decided atomic.Bool
 	var failedNow failures
-	// The round being made; and whether a way that is stopped after its
-	// first packets is taken all the same (anyWay).
-	now, anyWay := newRound(), false
-	// Those of the round before that were stopped so, open yet, where the way may go over
-	// short connections (goshort.go).
+	// Those of the round before that were stopped after their first packets, open yet, where
+	// the way may go over short connections (goshort.go).
 	var before stoppedWays
 	defer before.letGo()
-	stopped := func() event {
+	stopped := func(now *round) event {
 		_, silent := now.end(-1)
 		for _, w := range silent {
 			e.shut(w.ch)
 		}
-		e.noteRace(network, s.held().Chains, -1, failedNow.take(), time.Now())
+		if failed := failedNow.take(); now.answeredBy() != phase.Nobody {
+			e.noteRace(now.network, s.held().Chains, -1, failed, time.Now())
+		}
+		e.sortOut(now)
 		e.saveTries()
 		return event{kind: EventStopped}
 	}
-	try := func(ctx context.Context, i int) (*chain.Chain, error) {
+	trying := func(ctx context.Context, now *round, i int) (*chain.Chain, error) {
+		network, anyWay := now.network, now.anyWay
 		if e.steady.kindRests(network, s.held().Chains[i], time.Now()) {
 			e.steady.triedResting(network, s.held().Chains[i], time.Now())
 		}
@@ -1316,11 +1326,15 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		ctx = phase.With(ctx, steps)
 		e.attempting(s, i, 1)
 		defer e.attempting(s, i, -1)
-		c := e.resolversFor(ctx, s, i, network)
+		this := s.held().Chains[i]
+		defer now.begins(i, this, steps)()
+		// What nothing answers is not waited for long (nothing.go).
+		actx, over := whileAnswered(ctx, this, steps)
+		defer over()
+		c := e.resolversFor(actx, s, i, network)
 		// The keys of WARP's MASQUE endpoints learned before.
 		c = discover.WithMASQUEPins(c, e.recallPins(s.held().ID))
 		c = discover.WithMASQUEConnections(c, s.settings.Experimental.MASQUEConnections)
-		this := s.held().Chains[i]
 		var (
 			ch    *chain.Chain
 			took  time.Duration
@@ -1328,7 +1342,6 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			doubt func()
 			err   error
 		)
-		defer now.begins(i, this, steps)()
 		if roadOf(this) != none {
 			// The next forms are in turn already.
 			doubt = func() { now.stopped(this, false); now.silentAfter(i, this, false) }
@@ -1336,11 +1349,12 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		toWARP, notWARP := discover.WARPOf(c)
 		if notWARP == nil {
 			// Through one way to WARP after another (warp.go).
-			ch, steps, did, err = e.connectWARP(ctx, ahead, s, i, c, toWARP, network, func() { now.answers(i) })
+			ch, steps, did, err = e.connectWARP(ctx, now.ahead, s, i, c, toWARP, network, func() { now.answers(i) })
 			took = time.Since(start)
+			now.hears(steps.Answered())
 		}
 		for tries := 1; notWARP != nil; tries++ {
-			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+			bctx, cancel := context.WithTimeout(actx, buildTimeout)
 			// One known to be stopped after few packets has its turn after the others:
 			// none of those that carry on connected.
 			e.takenShort(network, this)
@@ -1352,8 +1366,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			little = little && e.goesWell(network, this)
 			mctx, made := now.making(bctx, steps)
 			ch, err = chain.Build(mctx, e.cfg.Registry, env, c)
-			if err != nil && errors.Is(context.Cause(mctx), errHangs) {
-				err = errHangs
+			for _, why := range []error{errHangs, errNothing} {
+				if err != nil && errors.Is(context.Cause(mctx), why) {
+					err = why
+				}
 			}
 			made()
 			cancel()
@@ -1430,12 +1446,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if e.helloFailed(network, this, err, steps.Milliseconds(), now.besides(i, start)) {
 				now.stopped(this, why(err) == "reset")
 			}
-			e.keepTry(s, network, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
+			e.failedTry(s, now, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
 			failedNow.add(failureOf{i, err})
 		case givenUp:
-			e.steady.notWell(network, this)
-			e.keepTry(s, network, this, attempt{took: took, err: errGivenUp, phases: steps.Milliseconds()})
-			e.note(network, this, failedOnce, time.Now())
+			if now.answeredBy() != phase.Nobody {
+				e.steady.notWell(network, this)
+				e.note(network, this, failedOnce, time.Now())
+			}
+			e.failedTry(s, now, this, attempt{took: took, err: errGivenUp, phases: steps.Milliseconds()})
 			e.saveTries()
 		}
 		switch {
@@ -1457,7 +1475,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				// But it stood still while the other connected.
 				e.knownOf(network, this).Stopped()
 			}
-			if outer.Err() == nil && time.Since(start) >= e.raceAfter && !now.didConnect(i) {
+			if outer.Err() == nil && time.Since(start) >= e.raceAfter && !now.didConnect(i) && !now.wasLeft() {
 				// Nor did it connect in the time it had before the other.
 				e.steady.notWell(network, this)
 			}
@@ -1469,12 +1487,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	}
 
 	started := time.Now()
-	failedRounds := 0 // in a row, on this network
-	for round := 1; ; round++ {
-		network, now = "", newRound()
-		if e.cfg.Network != nil {
-			network = e.cfg.Network()
-		}
+	// one makes a round, now, the round-th on this network, in ctx: over, with ev the event
+	// that ends the attempt; or no chain connected, and there is to be another.
+	one := func(ctx context.Context, now *round, round int) (ev event, over bool) {
+		network := now.network
+		try := func(ctx context.Context, i int) (*chain.Chain, error) { return trying(ctx, now, i) }
 		remembered := ""
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.held().ID, network)
@@ -1523,8 +1540,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			close(shortUp)
 			enough()
 		})
-		this := now
-		s.work.Go(func() { e.callOffWhatHangs(rctx, this) })
+		s.work.Go(func() { e.callOffWhatHangs(rctx, now) })
 		little := func(i int) bool {
 			little, _ := e.carriesLittle(network, s.held().Chains, of(i), time.Now())
 			return little
@@ -1607,7 +1623,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				}
 			}
 			failedNow.take()
-			e.noteRace(network, s.held().Chains, -1, failed, time.Now())
+			if now.answeredBy() != phase.Nobody {
+				e.noteRace(network, s.held().Chains, -1, failed, time.Now())
+			}
 			won, silent := now.end(r.Index)
 			if r.Chain != nil && !o.overShort {
 				e.noteTry(network, s.held().Chains, r.Index, won, time.Now())
@@ -1636,7 +1654,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			e.rememberOf(s, network, byDNS.Index)
 			e.keepPins(s.held().ID, byDNS.Chain)
 			inherit(ctx, byDNS.Chain)
-			return event{kind: EventValidated, chain: byDNS.Chain, index: byDNS.Index, net: network}
+			return event{kind: EventValidated, chain: byDNS.Chain, index: byDNS.Index, net: network}, true
 		}
 		if o.Chain != nil {
 			decided.Store(true)
@@ -1655,7 +1673,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		enough()
 		if !o.ok || ctx.Err() != nil {
 			e.shut(o.Chain)
-			return stopped()
+			return stopped(now), true
 		}
 		r := o.Result
 		silent, overLittle := noted(o), now.littles()
@@ -1680,9 +1698,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				}
 			}
 			e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
-			now, anyWay = newRound(), true
-			again, ok := e.race(ctx, s, tries, holds, nil, try)
-			anyWay = false
+			anyway := newRound()
+			anyway.network, anyway.ahead, anyway.anyWay = network, now.ahead, true
+			again, ok := e.race(ctx, s, tries, holds, nil, func(ctx context.Context, i int) (*chain.Chain, error) { return trying(ctx, anyway, i) })
 			if again.Chain != nil {
 				// The others were stopped as well, where nothing comes on them still.
 				before.told(func(w *silentWay) {
@@ -1693,11 +1711,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			before.letGo()
 			if !ok {
-				return stopped()
+				return stopped(anyway), true
 			}
 			decided.Store(again.Chain != nil)
-			_, silent = now.end(again.Index)
-			e.settle(s.ctx, s, network, now, silent)
+			_, silent = anyway.end(again.Index)
+			e.settle(s.ctx, s, network, anyway, silent)
 			failedNow.take()
 			again.Failures = append(r.Failures, again.Failures...)
 			r = again
@@ -1706,7 +1724,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			e.rememberOf(s, network, r.Index)
 			e.keepPins(s.held().ID, r.Chain)
 			inherit(ctx, r.Chain)
-			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
+			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}, true
 		}
 		errs := make([]error, len(r.Failures))
 		for k, f := range r.Failures {
@@ -1717,25 +1735,58 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// The server knows the user and will not let them in:
 			// knocking again changes nothing until someone changes
 			// the user's account.
-			return event{kind: EventFailed, err: failure, refusal: refusal}
+			return event{kind: EventFailed, err: failure, refusal: refusal}, true
 		}
 		if !keepTrying || (giveUpAfter > 0 && time.Since(started) >= giveUpAfter) {
+			e.sortOut(now)
 			e.saveTries()
-			return event{kind: EventFailed, err: failure}
+			return event{kind: EventFailed, err: failure}, true
 		}
-		failedRounds++
-		wait := time.Duration(min(max(failedRounds-retryAtOnce, 0), retryMost)) * e.retryFirst
-		e.log.Info("trying again", "in", wait.String(), "round", round)
-		select {
-		case <-time.After(wait):
-		case <-e.netChanged:
-			// Where the network was gone or changed, what failed may
-			// work now: tried at once, and soon after again.
-			e.log.Info("the network changed: trying again now")
-			failedRounds = 0
-		case <-ctx.Done():
-			return stopped()
+		return event{}, false
+	}
+	// rounds makes one after another, until one ends the attempt, with ev; or the device came
+	// to be on another network in the middle of one, left.
+	rounds := func() (ev event, left bool) {
+		// What is searched for ahead of a chain's turn is called off once
+		// connecting is over, whichever way.
+		ahead, stopAhead := context.WithCancel(ctx)
+		defer stopAhead()
+		failedRounds := 0 // in a row, on this network
+		for round := 1; ; round++ {
+			now, within, done := e.beginRound(ctx)
+			now.ahead = ahead
+			ev, over := one(within, now, round)
+			done()
+			e.sortOut(now)
+			switch {
+			case now.wasLeft() && ctx.Err() == nil && (!over || ev.kind == EventStopped):
+				return ev, true
+			case over:
+				return ev, false
+			}
+			e.tellSilence(ctx, s, now)
+			failedRounds++
+			wait := time.Duration(min(max(failedRounds-retryAtOnce, 0), retryMost)) * e.retryFirst
+			e.log.Info("trying again", "in", wait.String(), "round", round)
+			select {
+			case <-time.After(wait):
+			case <-e.netChanged:
+				// Where the network was gone or changed, what failed may
+				// work now: tried at once, and soon after again.
+				e.log.Info("the network changed: trying again now")
+				failedRounds = 0
+			case <-ctx.Done():
+				return stopped(now), false
+			}
 		}
+	}
+	for {
+		ev, left := rounds()
+		if !left {
+			return ev
+		}
+		e.log.Info("the device is on another network, and no way connected yet: they are tried from the start")
+		before.letGo()
 	}
 }
 

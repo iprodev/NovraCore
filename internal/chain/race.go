@@ -51,6 +51,8 @@ const (
 	// NotYet: it is passed over until it may be, as how those before it fare can
 	// tell, or until nothing else is left to try.
 	NotYet
+	// Never: it is passed over, and not tried where nothing else is left.
+	Never
 )
 
 // readyEvery is how often a chain that was not ready is asked for again.
@@ -148,6 +150,8 @@ func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) T
 				if behind < 0 {
 					behind = k
 				}
+			case Never:
+				continue
 			}
 			if first < 0 {
 				first = k
@@ -210,8 +214,8 @@ func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) T
 			}
 		}
 		if running == 0 {
-			// Nothing runs, and so nothing is held: every chain was
-			// started, and each has failed.
+			// Nothing runs, and so nothing is held: every chain that was to
+			// be was started, and each has failed.
 			break
 		}
 		var tick <-chan time.Time

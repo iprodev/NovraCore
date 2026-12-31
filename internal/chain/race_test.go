@@ -494,6 +494,27 @@ func TestAChainThatIsNotInTurnWaits(t *testing.T) {
 	}
 }
 
+// One that is not to be tried is not, where nothing else is left either; but one that was
+// not to be and is again, once another failed, has its turn.
+func TestAChainThatIsNotToBeTried(t *testing.T) {
+	var order []int
+	fails := func(_ context.Context, i int) (*Chain, error) {
+		order = append(order, i)
+		return nil, errors.New("no")
+	}
+	r := Race(context.Background(), []int{0, 1, 2}, nil, unless(func(i int) bool { return i != 1 }, Never), time.Hour, fails)
+	<-r.Done
+	if r.Index != -1 || !reflect.DeepEqual(order, []int{1}) || len(r.Failures) != 1 || r.Failures[0].Index != 1 {
+		t.Errorf("chain %d, started %v, failures %v", r.Index, order, r.Failures)
+	}
+	order = nil
+	r = Race(context.Background(), []int{0, 1}, nil, unless(func(i int) bool { return i == 0 && len(order) == 0 }, Never), 0, fails)
+	<-r.Done
+	if !reflect.DeepEqual(order, []int{1, 0}) {
+		t.Errorf("started %v", order)
+	}
+}
+
 // unless is each chain's turn: one that is asks for has the other, and the others
 // theirs.
 func unless(is func(i int) bool, other Turn) func(i int) Turn {

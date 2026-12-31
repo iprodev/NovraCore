@@ -359,25 +359,36 @@ func (u *untold) withMade() []untoldTry {
 
 // keepTry keeps a try of chain c on network until c's server is told of it.
 func (e *Engine) keepTry(s *session, network string, c config.Chain, a attempt) {
+	if one, ok := e.toTell(s, network, c, a); ok {
+		e.keepUntold(one)
+	}
+}
+
+// toTell is what c's server is to be told of a try of chain c on network, if anything is.
+func (e *Engine) toTell(s *session, network string, c config.Chain, a attempt) (untoldTry, bool) {
 	a.names, a.texts = e.untold.takeNames(network, c, a.names), cmp.Or(a.texts, e.textsOn(network, c))
 	if s.settings.NoReport || errors.Is(a.err, errSlept) {
-		return
+		return untoldTry{}, false
 	}
-	if try, ok := tryOf(c, a); ok {
-		if try.OK {
-			try.Limit = e.limitTold(network, c, a.proof.count.Ports)
-		}
-		e.keepTold(c, network, try)
+	try, ok := tryOf(c, a)
+	if ok && try.OK {
+		try.Limit = e.limitTold(network, c, a.proof.count.Ports)
 	}
+	return untoldTry{Peer: c.Peer(), Network: network, Try: try, At: time.Now()}, ok
 }
 
 // keepTold keeps try, of chain c on network, until c's server is told of it.
 func (e *Engine) keepTold(c config.Chain, network string, try relay.Try) {
+	e.keepUntold(untoldTry{Peer: c.Peer(), Network: network, Try: try, At: time.Now()})
+}
+
+// keepUntold keeps tries until their servers are told of them.
+func (e *Engine) keepUntold(tries ...untoldTry) {
 	u := &e.untold
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	e.untoldLocked()
-	u.list = append(u.list, untoldTry{Peer: c.Peer(), Network: network, Try: try, At: time.Now()})
+	u.list = append(u.list, tries...)
 	u.list = u.list[max(0, len(u.list)-untoldMost):]
 }
 

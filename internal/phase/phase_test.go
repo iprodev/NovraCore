@@ -63,3 +63,57 @@ func TestStill(t *testing.T) {
 		is("none", none, 0)
 	})
 }
+
+// Who answered is told by the steps, by what is noted of it, and by whoever is asked; of a try
+// among several, to those as a whole too. That the name was found is no answer.
+func TestAnswered(t *testing.T) {
+	is := func(what string, of *Phases, want Whom) {
+		t.Helper()
+		if got := of.Answered(); got != want {
+			t.Errorf("%s: %v answered, not %v", what, got, want)
+		}
+	}
+	var none *Phases
+	is("no steps are kept", none, Nobody)
+	for _, step := range []string{Connect, Answer, Handshake, Device, Up} {
+		p := New()
+		Mark(With(t.Context(), p), Name)
+		Mark(With(t.Context(), p), Decoy)
+		is("the name alone", p, Nobody)
+		p.Mark(step)
+		is(step, p, Outside)
+	}
+	p := New()
+	ctx := With(t.Context(), p)
+	first, one := Branch(ctx)
+	_, two := Branch(ctx)
+	Heard(first, Inside)
+	is("a resolver inside", one, Inside)
+	is("beside it", two, Nobody)
+	is("in all", p, Inside)
+	who := Nobody
+	Listen(first, func() Whom { return who })
+	is("one that is asked, and says nothing yet", one, Inside)
+	who = Outside
+	is("and then", one, Outside)
+	is("in all, then", p, Outside)
+	Heard(first, Inside)
+	is("a resolver inside again", p, Outside)
+	Heard(context.Background(), Outside) // nowhere to note it: nothing happens
+	Listen(context.Background(), func() Whom { return Outside })
+	Moves(context.Background())
+}
+
+// A connection begun after another is something done.
+func TestMoves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New()
+		ctx, one := Branch(With(t.Context(), p))
+		time.Sleep(3 * time.Second)
+		Moves(ctx)
+		time.Sleep(time.Second)
+		if a, b := p.Still(), one.Still(); a != time.Second || b != time.Second {
+			t.Errorf("still for %v, and %v", a, b)
+		}
+	})
+}

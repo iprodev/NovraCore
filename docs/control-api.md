@@ -123,6 +123,11 @@ engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
 (`mobile 432-11`).
 
+`silent` says, while the engine connects, that nobody answered in the last
+round, on any way: `all`; or `outside`, where resolvers inside the country the
+device is in (Iran) do, and it is the way out of it that is closed. The engine
+goes on trying. Left out once anybody answers.
+
 `steadiness` says whether the ways hold on this network: `moved`, the ways
 of a kind, or every way to an address of the server, were lost seconds
 after they were made, again and again, and another way carries the

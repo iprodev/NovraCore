@@ -395,6 +395,7 @@ type h3Connection struct {
 // another, it is asked once more, with that. b is what goes first, where that was
 // written for the network.
 func (s *XHTTP) connectH3(ctx context.Context, at transport.Address, tlsCfg *tls.Config, qcfg *quic.Config, b beginning) (h3Connection, error) {
+	phase.Moves(ctx)
 	for tried := false; ; tried = true {
 		if ech := s.tls.ECHFor(s.host); ech != nil {
 			tlsCfg = tlsCfg.Clone()

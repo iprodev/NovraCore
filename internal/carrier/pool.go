@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/deadline"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/resolverlists"
 	"github.com/iprodev/novracore/internal/transport"
 	"golang.org/x/net/dns/dnsmessage"
@@ -517,6 +518,9 @@ type poolConfig struct {
 // query sent to the best resolvers, each over its own transport; matching
 // answers are returned by ReadFrom in arrival order.
 type pool struct {
+	// heard is who answered so far (phase.Whom): a resolver, whatever it said, or the tunnel's
+	// server itself.
+	heard     atomic.Int32
 	rmu       sync.Mutex
 	resolvers []*resolver
 	services  *serviceSet
@@ -1012,6 +1016,28 @@ var domesticOf = func(e Endpoint, system func(netip.Addr) bool) bool {
 	return system != nil && system(a) || resolverlists.InIran(a)
 }
 
+// WhoIs is who answered where a resolver, e, did with something of its own, and not with what
+// the tunnel's server says: system are the system's own.
+func WhoIs(e Endpoint, system func(netip.Addr) bool) phase.Whom {
+	if domesticOf(e, system) {
+		return phase.Inside
+	}
+	return phase.Outside
+}
+
+// hears notes that who answered.
+func (p *pool) hears(who phase.Whom) {
+	for {
+		was := p.heard.Load()
+		if int32(who) <= was || p.heard.CompareAndSwap(was, int32(who)) {
+			return
+		}
+	}
+}
+
+// whoAnswered is who did so far.
+func (p *pool) whoAnswered() phase.Whom { return phase.Whom(p.heard.Load()) }
+
 // isModem reports whether a resolver is one the system gives at a private
 // or link-local address: the home's modem, which the DNS of every device
 // in the home goes through.
@@ -1404,6 +1430,7 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	if valid != nil && !valid(resp) {
 		// It answered, but not with the tunnel: a censor's answer, or
 		// the type is not let through.
+		p.hears(WhoIs(r.endpoint, p.system))
 		r.svc.answered(now, rtt)
 		p.missed(r, t, types, sent, now, true, nil)
 		return
@@ -1421,6 +1448,7 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	if !brought {
 		rtt = 0
 	}
+	p.hears(phase.Outside)
 	p.loss.add(now, false)
 	p.said.answered.Add(1)
 	if tot != nil {

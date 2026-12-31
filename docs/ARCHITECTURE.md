@@ -2773,6 +2773,43 @@ before has ended, those that lost included.
 While the engine connects, its status names the chains being tried
 (`trying`), which is what an app shows in place of the first chain.
 
+**A silent network** (core v0.108.0, `internal/engine/nothing.go`). A network may
+answer nothing for some seconds or minutes, over TCP, UDP or DNS, and then be as
+before. A way that is made is given a minute, and those that hide their name one
+after another, once nothing else is under way: a round took more than ten minutes
+there, in which most ways had one turn, long over when the network was back. So:
+
+- *A try that nobody answered* (no connection over TCP made, no packet come;
+  `internal/phase`, `Answered`) is given up once nothing was done in it for ten
+  seconds: no name found, no other connection begun. Fifteen, over WebRTC, which the
+  device's own may make, that says little of how far it is. One that was answered has
+  its minute, however slow the line is.
+- *A way over DNS* is given up, the search for resolvers that it may begin with
+  included, once no resolver, nor the server itself, said anything for twenty seconds.
+  Such a search is not counted among those that are made once in ten minutes at the
+  most (§9.1); one that was answered, whatever was said, is.
+- *What is hidden from a filter* (behind a decoy, in pieces) is not tried in a round in
+  which no connection over TCP to the same place could be made at all: that is not for
+  the name it shows.
+- *A round in which nobody answered* says nothing of the ways: none counts as one that
+  failed, and of several in a row the server is told of the first one's tries alone.
+
+**Another network.** The system tells of each change of the network several times over,
+and of much that is none (`Engine.Check`). The engine looks at what the device is on each
+time (`internal/engine/netlook.go`): a mobile network's operator, and the addresses the
+device would send from. Where that is another, a round of connecting in which no way
+connected yet is left, and the first begins at once; one address coming to the other is no
+such change. The log has a line for each, with the operator's codes and whether there are
+IPv4 and IPv6, and of a network that is not a mobile one no name and no address.
+
+**What is said of it.** After a round in which nobody answered the status has `silent`:
+`all`; or `outside`, in Iran, where resolvers inside the country answer. For that all of
+the list (`internal/resolverlists`) are asked at once for a name of the country's own, for
+three seconds, beside the next round, and once in five minutes at the most while the
+network is the same. The country is where the server saw the device on that network, else
+what the mobile network's codes say, else where a server saw it last. Nobody is asked where
+anything was answered in the round.
+
 **What was lost soon** (implemented). A chain lost within five minutes of
 connecting is tried after the others for the next thirty minutes of the
 connection, wherever the memory or the profile puts it. Where a censor lets

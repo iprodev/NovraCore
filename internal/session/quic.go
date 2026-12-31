@@ -326,6 +326,7 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 // dialBehind makes a connection, b ahead of it where that was written for the network, and
 // opens the session's own on it.
 func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
+	phase.Moves(ctx)
 	pc, peer, err := s.socket(ctx, b)
 	if err != nil {
 		return nil, err
