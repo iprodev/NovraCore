@@ -40,7 +40,13 @@ func TestATryThatNobodyAnswersIsGivenUp(t *testing.T) {
 	quic, rtc, dns := novraChain(t, "quic", nil), novraChain(t, "webrtc", nil), overDNSChain(t)
 	warp := config.Chain{Exit: config.Stage{Type: "wireguard"}, Carrier: config.Stage{Type: "direct"}}
 	at := func(after time.Duration, do func(ctx context.Context)) func(context.Context) {
-		return func(ctx context.Context) { time.Sleep(after); do(ctx) }
+		return func(ctx context.Context) {
+			select {
+			case <-time.After(after):
+				do(ctx)
+			case <-ctx.Done():
+			}
+		}
 	}
 	name := func(ctx context.Context) { phase.Mark(ctx, phase.Name) }
 	made := func(ctx context.Context) { phase.Mark(ctx, phase.Connect) }
@@ -57,16 +63,28 @@ func TestATryThatNobodyAnswersIsGivenUp(t *testing.T) {
 		{"TCP made after nine and a half", quic, at(9500*time.Millisecond, made), 0},
 		{"a packet that came", quic, func(ctx context.Context) {
 			began := time.Now()
-			phase.Listen(ctx, func() phase.Whom {
+			phase.Listen(ctx, func() (phase.Whom, time.Time) {
 				if time.Since(began) >= 5*time.Second {
-					return phase.Outside
+					return phase.Outside, time.Time{}
 				}
-				return phase.Nobody
+				return phase.Nobody, time.Time{}
 			})
 		}, 0},
 		{"WebRTC", rtc, func(context.Context) {}, 15 * time.Second},
 		{"DNS", dns, func(context.Context) {}, 20 * time.Second},
-		{"DNS, a resolver that says no", dns, at(12*time.Second, func(ctx context.Context) { phase.Heard(ctx, phase.Inside) }), 0},
+		{"DNS, a resolver that said no after twelve seconds", dns, at(12*time.Second, func(ctx context.Context) { phase.Heard(ctx, phase.Inside) }), 32 * time.Second},
+		{"DNS, its session made after five", dns, at(5*time.Second, func(ctx context.Context) { phase.Mark(ctx, phase.Handshake) }), 20 * time.Second},
+		{"DNS, one that says something every fifteen", dns, func(ctx context.Context) {
+			for {
+				select {
+				case <-time.After(15 * time.Second):
+					phase.Heard(ctx, phase.Inside)
+				case <-ctx.Done():
+					return
+				}
+			}
+		}, 0},
+		{"DNS, up after fifteen", dns, at(15*time.Second, func(ctx context.Context) { phase.Mark(ctx, phase.Up) }), 0},
 		{"where Novra's server is not", warp, func(context.Context) {}, 0},
 	} {
 		t.Run(tc.what, func(t *testing.T) {

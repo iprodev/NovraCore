@@ -37,8 +37,8 @@ import (
 var (
 	// nothingMost is for how long nothing is done in a try that nobody answered, for it to
 	// be given up; nothingRTC, of one over WebRTC, whose steps the device's own does not
-	// tell; and nothingDNS, of one over DNS, with the search for resolvers that it may begin
-	// with.
+	// tell; and nothingDNS, for how long nobody says anything in one over DNS, and in the
+	// search for resolvers that it may begin with: in one that comes up somebody always does.
 	nothingMost = 10 * time.Second
 	nothingRTC  = 15 * time.Second
 	nothingDNS  = 20 * time.Second
@@ -72,21 +72,24 @@ func nothingFor(c config.Chain) time.Duration {
 
 // whileAnswered is ctx for the try of a way of c that gets through steps: it ends as well,
 // with errNothing, once nothing was done in it for as long as nothingFor says, and nobody
-// had answered it. over ends it.
+// had answered it; or, over DNS, once nobody said anything for so long. over ends it.
 func whileAnswered(ctx context.Context, c config.Chain, steps *phase.Phases) (_ context.Context, over func()) {
 	ctx, stop := context.WithCancelCause(ctx)
 	if c.Peer() == "" {
 		return ctx, func() { stop(nil) } // to where Novra's server is not has rules of its own (warp.go)
 	}
-	most := nothingFor(c)
+	most, quiet := nothingFor(c), steps.Still
+	if c.OverDNS() {
+		quiet = steps.Unheard
+	}
 	go func() {
-		for left := most; left > 0; left = most - steps.Still() {
+		for left := most; left > 0; left = most - quiet() {
 			select {
 			case <-time.After(left):
 			case <-ctx.Done():
 				return
 			}
-			if steps.Answered() != phase.Nobody {
+			if !c.OverDNS() && steps.Answered() != phase.Nobody || steps.Done(phase.Up) {
 				return
 			}
 		}

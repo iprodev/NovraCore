@@ -92,7 +92,7 @@ func TestAnswered(t *testing.T) {
 	is("beside it", two, Nobody)
 	is("in all", p, Inside)
 	who := Nobody
-	Listen(first, func() Whom { return who })
+	Listen(first, func() (Whom, time.Time) { return who, time.Time{} })
 	is("one that is asked, and says nothing yet", one, Inside)
 	who = Outside
 	is("and then", one, Outside)
@@ -100,8 +100,34 @@ func TestAnswered(t *testing.T) {
 	Heard(first, Inside)
 	is("a resolver inside again", p, Outside)
 	Heard(context.Background(), Outside) // nowhere to note it: nothing happens
-	Listen(context.Background(), func() Whom { return Outside })
+	Listen(context.Background(), func() (Whom, time.Time) { return Outside, time.Time{} })
 	Moves(context.Background())
+}
+
+// For how long nobody answered: since the last that did, by what is noted or by who is asked.
+func TestUnheard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New()
+		ctx, one := Branch(With(t.Context(), p))
+		is := func(what string, want time.Duration) {
+			t.Helper()
+			if a, b := p.Unheard(), one.Unheard(); a != want || b != want {
+				t.Errorf("%s: unheard for %v, and %v, not %v", what, a, b, want)
+			}
+		}
+		time.Sleep(3 * time.Second)
+		Mark(ctx, Name)
+		is("nobody", 3*time.Second)
+		Heard(ctx, Inside)
+		time.Sleep(4 * time.Second)
+		is("a resolver", 4*time.Second)
+		var at time.Time
+		Listen(ctx, func() (Whom, time.Time) { return Inside, at })
+		is("one that cannot tell when", 4*time.Second)
+		at = time.Now()
+		time.Sleep(time.Second)
+		is("another", time.Second)
+	})
 }
 
 // A connection begun after another is something done.

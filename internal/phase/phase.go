@@ -42,10 +42,11 @@ type Phases struct {
 	mu    sync.Mutex
 	at    map[string]time.Duration
 	moved time.Duration // when something was last done (Still)
-	// heard is who answered of whom no step says so (Heard); ask are what else tells
-	// who did (Listen).
-	heard Whom
-	ask   []func() Whom
+	// heard is who answered of whom no step says so (Heard), and heardAt when somebody last
+	// did; ask are what else tells who did, and when (Listen).
+	heard   Whom
+	heardAt time.Duration
+	ask     []func() (Whom, time.Time)
 }
 
 // Whom is who answered, the furthest of those that did.
@@ -109,13 +110,14 @@ func Moves(ctx context.Context) {
 func Heard(ctx context.Context, who Whom) {
 	for p := Of(ctx); p != nil; p = p.above {
 		p.mu.Lock()
-		p.heard = max(p.heard, who)
+		p.heard, p.heardAt = max(p.heard, who), time.Since(p.start)
 		p.mu.Unlock()
 	}
 }
 
-// Listen has Answered of the Phases ctx carries ask heard, which says who answered so far.
-func Listen(ctx context.Context, heard func() Whom) {
+// Listen has Answered and Unheard of the Phases ctx carries ask heard, which says who answered
+// so far, and when somebody last did, where it can tell that.
+func Listen(ctx context.Context, heard func() (Whom, time.Time)) {
 	for p := Of(ctx); p != nil; p = p.above {
 		p.mu.Lock()
 		p.ask = append(p.ask, heard)
@@ -138,9 +140,27 @@ func (p *Phases) Answered() Whom {
 	}
 	p.mu.Unlock()
 	for _, heard := range ask {
-		who = max(who, heard())
+		one, _ := heard()
+		who = max(who, one)
 	}
 	return who
+}
+
+// Unheard is for how long nobody answered, by what is noted of it (Heard, Listen): since the
+// beginning, where nobody did.
+func (p *Phases) Unheard() time.Duration {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	took, ask := time.Since(p.start)-p.heardAt, slices.Clone(p.ask)
+	p.mu.Unlock()
+	for _, heard := range ask {
+		if _, at := heard(); !at.IsZero() {
+			took = min(took, time.Since(at))
+		}
+	}
+	return took
 }
 
 // Still is for how long nothing was done: no step, one that was done before too, as by another

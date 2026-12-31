@@ -2785,8 +2785,8 @@ there, in which most ways had one turn, long over when the network was back. So:
   device's own may make, that says little of how far it is. One that was answered has
   its minute, however slow the line is.
 - *A way over DNS* is given up, the search for resolvers that it may begin with
-  included, once no resolver, nor the server itself, said anything for twenty seconds.
-  Such a search is not counted among those that are made once in ten minutes at the
+  included, once no resolver, nor the server itself, said anything for twenty seconds:
+  while one comes up, somebody always does. A search nobody answered is not counted among those that are made once in ten minutes at the
   most (§9.1); one that was answered, whatever was said, is.
 - *What is hidden from a filter* (behind a decoy, in pieces) is not tried in a round in
   which no connection over TCP to the same place could be made at all: that is not for

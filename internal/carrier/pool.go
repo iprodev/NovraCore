@@ -518,9 +518,13 @@ type poolConfig struct {
 // query sent to the best resolvers, each over its own transport; matching
 // answers are returned by ReadFrom in arrival order.
 type pool struct {
-	// heard is who answered so far (phase.Whom): a resolver, whatever it said, or the tunnel's
-	// server itself.
-	heard     atomic.Int32
+	// heard is who answered so far, a resolver, whatever it said, or the tunnel's server
+	// itself, and when somebody last did.
+	heard struct {
+		sync.Mutex
+		who phase.Whom
+		at  time.Time
+	}
 	rmu       sync.Mutex
 	resolvers []*resolver
 	services  *serviceSet
@@ -1025,18 +1029,19 @@ func WhoIs(e Endpoint, system func(netip.Addr) bool) phase.Whom {
 	return phase.Outside
 }
 
-// hears notes that who answered.
+// hears notes that who answered now.
 func (p *pool) hears(who phase.Whom) {
-	for {
-		was := p.heard.Load()
-		if int32(who) <= was || p.heard.CompareAndSwap(was, int32(who)) {
-			return
-		}
-	}
+	p.heard.Lock()
+	defer p.heard.Unlock()
+	p.heard.who, p.heard.at = max(p.heard.who, who), time.Now()
 }
 
-// whoAnswered is who did so far.
-func (p *pool) whoAnswered() phase.Whom { return phase.Whom(p.heard.Load()) }
+// whoAnswered is who did so far, and when somebody last did.
+func (p *pool) whoAnswered() (phase.Whom, time.Time) {
+	p.heard.Lock()
+	defer p.heard.Unlock()
+	return p.heard.who, p.heard.at
+}
 
 // isModem reports whether a resolver is one the system gives at a private
 // or link-local address: the home's modem, which the DNS of every device
