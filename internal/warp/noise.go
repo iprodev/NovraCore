@@ -145,8 +145,8 @@ func (n Noise) Send(ctx context.Context, write func([]byte) error) error {
 		if _, err := rand.Read(b); err != nil {
 			return err
 		}
-		// Not a WireGuard message: its types are 1 to 4.
-		b[0] = byte(5 + between(0, 250))
+		// Not a WireGuard message, in either form: its types are 1 to 4.
+		b[0] = byte(5 + between(0, taggedType-5))
 		if err := write(b); err != nil {
 			return err
 		}

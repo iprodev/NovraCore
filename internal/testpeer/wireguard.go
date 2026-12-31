@@ -54,6 +54,8 @@ type reservedBind struct {
 	// from, as a censor sees each flow on its own.
 	mu    sync.Mutex
 	flows map[string]*flow
+
+	tagged tagged
 }
 
 // flow is the noise that came on one flow since its last initiation.
@@ -76,7 +78,13 @@ func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 				if eps[j] != nil {
 					from = eps[j].DstToString()
 				}
-				if sizes[j] < 4 || packets[j][0] < 1 || packets[j][0] > 4 {
+				kind, newer := byte(0), false
+				if sizes[j] >= 4 && packets[j][0] >= 1 && packets[j][0] <= 4 {
+					kind = packets[j][0]
+				} else if kind = taggedKind(packets[j][:sizes[j]]); kind != 0 {
+					newer = true
+				}
+				if kind == 0 {
 					// Not WireGuard: noise, which WireGuard drops.
 					b.noise.Add(1)
 					b.mu.Lock()
@@ -93,7 +101,7 @@ func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 					sizes[j] = 0
 					continue
 				}
-				if packets[j][0] == 1 {
+				if kind == 1 {
 					b.mu.Lock()
 					f := b.flows[from]
 					delete(b.flows, from)
@@ -109,11 +117,15 @@ func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 						continue
 					}
 				}
-				if [3]byte(packets[j][1:4]) != b.want {
-					b.wrong.Add(1)
+				if newer {
+					sizes[j] = b.tagged.take(packets[j][:sizes[j]], eps[j], func(out []byte) { b.Bind.Send([][]byte{out}, eps[j]) })
+				} else {
+					if [3]byte(packets[j][1:4]) != b.want {
+						b.wrong.Add(1)
+					}
+					packets[j][1], packets[j][2], packets[j][3] = 0, 0, 0
 				}
-				packets[j][1], packets[j][2], packets[j][3] = 0, 0, 0
-				if packets[j][0] == wgData && b.silent.Load() {
+				if kind == wgData && b.silent.Load() {
 					sizes[j] = 0 // too short to be anything: dropped
 				}
 			}
@@ -124,12 +136,19 @@ func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 }
 
 func (b *reservedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
-	for _, buf := range bufs {
-		if len(buf) >= 4 {
+	out := make([][]byte, len(bufs))
+	for i, buf := range bufs {
+		out[i] = buf
+		if len(buf) < 8 {
+			continue
+		}
+		if t, ok := b.tagged.give(buf); ok {
+			out[i] = t
+		} else {
 			buf[1], buf[2], buf[3] = 0xaa, 0xbb, 0xcc
 		}
 	}
-	return b.Bind.Send(bufs, ep)
+	return b.Bind.Send(out, ep)
 }
 
 // WireGuard is the far end of a tunnel: a WireGuard device at 10.9.0.1
@@ -163,6 +182,9 @@ func (p *WireGuard) Admit(t testing.TB, key []byte) {
 		t.Fatal(err)
 	}
 	p.client = key
+	if key != nil {
+		p.bind.tagged.mark.Init(device.NoisePublicKey(key))
+	}
 }
 
 // Silence makes the peer go on answering handshakes and drop everything
@@ -215,6 +237,7 @@ func StartWireGuard(t testing.TB, clientPublic []byte, reserved [3]byte) *WireGu
 		t.Fatal(err)
 	}
 	bind := &reservedBind{Bind: conn.NewDefaultBind(), want: reserved}
+	bind.tagged.start(device.NoisePublicKey(public))
 	dev := device.NewDevice(stack.TUN(), bind, device.NewLogger(device.LogLevelSilent, ""))
 	t.Cleanup(dev.Close)
 	if err := dev.IpcSet(fmt.Sprintf("private_key=%x\nlisten_port=%d\n", private, port)); err != nil {

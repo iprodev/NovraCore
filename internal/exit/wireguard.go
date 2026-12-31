@@ -81,6 +81,10 @@ type wireGuardOptions struct {
 	// Reserved, if given, are the three bytes WARP puts in the reserved
 	// field of every WireGuard message to tell its clients apart.
 	Reserved []int `json:"reserved"`
+	// Form is how the messages go: WireGuard's own (default), or "tagged", as
+	// WARP's own client has them now (warp.FormTagged), which has no place for
+	// the reserved bytes.
+	Form string `json:"form"`
 	// DNS are the resolvers used inside the tunnel (default
 	// Cloudflare's).
 	DNS []string `json:"dns"`
@@ -236,6 +240,9 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 	default:
 		return nil, bad("reserved: want three bytes")
 	}
+	if !warp.ValidForm(opts.Form) {
+		return nil, bad("form: want %q or none", warp.FormTagged)
+	}
 	noise, err := noiseOf(opts.Noise, below.Name())
 	if err != nil {
 		return nil, bad("noise: %v", err)
@@ -277,6 +284,9 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 		link, _ = noise.Over(link)
 		return link, nil
 	}, endpoint.String(), reserved, before, log)
+	if opts.Form == warp.FormTagged {
+		bind.tagged = warp.NewTagged(own.PublicKey().Bytes(), public)
+	}
 	bind.answered = sync.OnceFunc(func() { phase.Mark(ctx, phase.Answer) })
 	dev := device.NewDevice(stack.TUN(), bind, &device.Logger{
 		Verbosef: func(format string, args ...any) { log.Debug(fmt.Sprintf(format, args...)) },

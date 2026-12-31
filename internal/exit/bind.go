@@ -32,11 +32,13 @@ const (
 // peer, and whatever arrives comes from it.
 //
 // It also keeps WARP's reserved bytes: bytes 1 to 3 of every message, zero
-// in WireGuard itself, are set on the way out and cleared on the way in.
+// in WireGuard itself, are set on the way out and cleared on the way in. Or,
+// with tagged, it has the messages go in the newer form of WARP's own client.
 type linkBind struct {
 	dial     func(context.Context) (net.PacketConn, error)
 	endpoint linkEndpoint
 	reserved [3]byte
+	tagged   *warp.Tagged
 	// noise goes before every handshake initiation (warp.Noise).
 	noise warp.Noise
 	log   *slog.Logger
@@ -149,11 +151,23 @@ func (b *linkBind) receive(ctx context.Context, packets [][]byte, sizes []int, e
 			}
 			continue
 		}
-		if n >= 4 {
+		if b.tagged != nil {
+			msg, again := b.tagged.Receive(packets[0][:n])
+			if again != nil {
+				link.WriteTo(again, nil)
+			}
+			if msg == nil && again == nil {
+				continue // nothing of the tunnel's
+			}
+			n = len(msg)
+		} else if n >= 4 {
 			packets[0][1], packets[0][2], packets[0][3] = 0, 0, 0
 		}
 		if b.answered != nil {
 			b.answered()
+		}
+		if n == 0 {
+			continue
 		}
 		sizes[0], eps[0] = n, b.endpoint
 		return 1, nil
@@ -176,7 +190,11 @@ func (b *linkBind) Send(bufs [][]byte, _ conn.Endpoint) error {
 				return err
 			}
 		}
-		if len(buf) >= 4 {
+		if b.tagged != nil {
+			if buf = b.tagged.Send(buf); buf == nil {
+				continue
+			}
+		} else if len(buf) >= 4 {
 			buf[1], buf[2], buf[3] = b.reserved[0], b.reserved[1], b.reserved[2]
 		}
 		if _, err := link.WriteTo(buf, nil); err != nil {

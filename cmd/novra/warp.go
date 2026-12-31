@@ -272,6 +272,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			PrivateKey    string   `json:"private_key"`
 			PeerPublicKey string   `json:"peer_public_key"`
 			Reserved      []int    `json:"reserved"`
+			Form          string   `json:"form"`
 			DNS           []string `json:"dns"`
 			Device        *struct {
 				ID    string `json:"id"`
@@ -282,7 +283,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		if err := json.Unmarshal(c.Exit.Options, &device); err != nil {
 			return err
 		}
-		wg := &warp.Prober{}
+		wg := &warp.Prober{Form: device.Form}
 		if wg.PrivateKey, err = base64.StdEncoding.DecodeString(device.PrivateKey); err != nil {
 			return fmt.Errorf("the link's private key: %v", err)
 		}

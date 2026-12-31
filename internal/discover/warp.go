@@ -66,6 +66,8 @@ type Hello struct {
 	Fragment *tlsfrag.Fragment
 	// Noise is what goes ahead over HTTP/3 and WireGuard.
 	Noise warp.Noise
+	// Form is how WireGuard's messages go (warp.FormPlain, warp.FormTagged).
+	Form string
 }
 
 // NoName is the Hello.Name of a handshake without one.
@@ -77,6 +79,9 @@ func (h Hello) Same(o Hello) bool { return h.String() == o.String() }
 // String says h in a few words, for a log, each its own.
 func (h Hello) String() string {
 	var out []string
+	if h.Form == warp.FormTagged {
+		out = append(out, "in WireGuard's newer form")
+	}
 	switch h.Name {
 	case "":
 	case NoName:
@@ -112,6 +117,7 @@ type warpOptions struct {
 	PeerPublicKey string          `json:"peer_public_key"`
 	Endpoint      string          `json:"endpoint"`
 	Reserved      []int           `json:"reserved"`
+	Form          string          `json:"form"`
 	Device        *warpDevice     `json:"device"`
 	Pins          []string        `json:"pins"`
 	SNI           string          `json:"sni"`
@@ -137,7 +143,7 @@ func WARPOf(c config.Chain) (WARP, error) {
 	if err := json.Unmarshal(orEmpty(c.Exit.Options), &o); err != nil {
 		return WARP{}, fmt.Errorf("discover: the exit: %w", err)
 	}
-	w := WARP{Kind: kind, device: o.Device, Own: o.SNI != "" || o.NoSNI || len(o.Fragment) > 0 || len(o.Noise) > 0}
+	w := WARP{Kind: kind, device: o.Device, Own: o.SNI != "" || o.NoSNI || len(o.Fragment) > 0 || len(o.Noise) > 0 || o.Form != ""}
 	var err error
 	if w.Way, err = w.way(o, c.Exit.Options); err != nil {
 		return WARP{}, err
@@ -173,6 +179,8 @@ func (w WARP) way(o warpOptions, raw json.RawMessage) (Way, error) {
 		if o.NoSNI {
 			way.Name = NoName
 		}
+	} else if way.Form = o.Form; !warp.ValidForm(o.Form) {
+		return Way{}, fmt.Errorf("discover: no form of WireGuard is called %q", o.Form)
 	}
 	if w.Kind == places.HTTP2 {
 		way.Fragment, err = exit.MASQUEFragment(o.Fragment)
@@ -193,6 +201,8 @@ func (w WARP) Write(way Way) json.RawMessage {
 		if way.Name == NoName {
 			o["sni"] = ""
 		}
+	} else {
+		o["form"] = way.Form
 	}
 	if w.Kind == places.HTTP2 {
 		o["fragment"] = false
@@ -265,7 +275,9 @@ func WithoutDevice(c config.Chain) config.Chain {
 // Hellos returns how the flow may begin, in the order it is tried in: as the chain
 // says itself, if it does; over HTTP/2 showing each of names, then the name WARP's
 // own client asks for, then none, whole, and then that one in pieces; over HTTP/3
-// and WireGuard as a call does, and then after what else may go ahead of it.
+// and WireGuard as a call does, and then after what else may go ahead of it. Over
+// WireGuard all that is in its newer form, but its own form comes second, as a call
+// begins: where the network stops the newer, or the endpoint does not know it.
 func (w WARP) Hellos(names []string) []Hello {
 	var out []Hello
 	add := func(h Hello) {
@@ -294,8 +306,11 @@ func (w WARP) Hellos(names []string) []Hello {
 		add(Hello{Name: NoName, Noise: warp.CallNoise})
 		add(Hello{Name: NoName})
 	default:
-		for _, n := range []warp.Noise{warp.CallNoise, quic, dns, warp.RandomNoise, {}} {
-			add(Hello{Noise: n})
+		for i, n := range []warp.Noise{warp.CallNoise, quic, dns, warp.RandomNoise, {}} {
+			add(Hello{Noise: n, Form: warp.FormTagged})
+			if i == 0 {
+				add(Hello{Noise: n})
+			}
 		}
 	}
 	return out
@@ -340,7 +355,7 @@ func (w WARP) Probe(ctx context.Context, way Way, timeout time.Duration) (time.D
 		return p.Probe(ctx, way.Endpoint)
 	}
 	p := w.prober
-	p.Noise = way.Noise
+	p.Noise, p.Form = way.Noise, way.Form
 	return p.Probe(ctx, way.Endpoint)
 }
 
