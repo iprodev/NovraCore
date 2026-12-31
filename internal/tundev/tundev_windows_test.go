@@ -174,6 +174,7 @@ func TestTheDeviceAloneIsAskedForNames(t *testing.T) {
 	}
 
 	device := &knows{at: [4]byte{192, 0, 2, 2}}
+	Recover("", nil)
 	asks("before", network, device)
 	d, err := Open(Config{Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {

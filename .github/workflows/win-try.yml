@@ -45,11 +45,6 @@ jobs:
           NOVRA_SYSTEM_TEST: "1"
         run: |
           export NOVRA_WINTUN="$(cygpath -w "$PWD/wintun/bin/${{ matrix.arch }}/wintun.dll")"
-          git worktree add -q ../before origin/main
-          cp internal/tundev/tundev_windows_test.go ../before/internal/tundev/
-          # what the test uses of the change: the rule
-          sed -e '/^\/\/ recoverState takes/,$d' internal/tundev/names_windows.go > ../before/internal/tundev/names_windows.go
-          (cd ../before && go test -count=1 -v -run TestTheDeviceAloneIsAskedForNames ./internal/tundev) && echo "IT PASSES BEFORE" || echo "it fails before, as it should"
           for i in 1 2 3; do go test -count=1 -v -run TestTheDeviceAloneIsAskedForNames ./internal/tundev || exit 1; done
       - name: from one network to another, off and on, and what leaves
         run: python .github/win-check.py "$(cygpath -w "$RUNNER_TEMP/b")" now names,other,off
