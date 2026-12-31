@@ -242,8 +242,7 @@ stages up, validates the chain, builds it bottom-up and warms it.
   (its name resolution policy, the table that `Get-DnsClientNrptRule` shows) names
   the device's resolver as the only one to ask, for every name. It goes when the
   device closes; one that a killed run left is taken away as the engine starts, and
-  the registry forgets it with the next start of the system (it is volatile). Where
-  a domain's administrator has such rules of their own, Windows goes by those alone.
+  the registry forgets it with the next start of the system (it is volatile).
   To block port 53 on the other adapters instead costs 12 s for every name that
   does not exist, as they are still waited for (measured on Windows Server 2025).
   Up to core v0.107.0 the device's resolver was taken off its adapter as soon as it
