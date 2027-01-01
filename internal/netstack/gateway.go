@@ -105,6 +105,15 @@ func NewGateway(mtu int, out Outlet, handler Handler, log *slog.Logger) (*Gatewa
 	if err := inner.SetTransportProtocolOption(tcp.ProtocolNumber, &receive); err != nil {
 		return nil, fmt.Errorf("netstack: %v", err)
 	}
+	// A connection that is over is forgotten at once. The stack would keep its ports for a minute
+	// where the far side ended it first (TIME-WAIT), and drop without a word what begins from them
+	// meanwhile; the application's system has its port free by then, and may give it to another
+	// connection to the same destination. Nothing of the old one is still on its way then, as
+	// between two machines it may be: what an application sends comes here in the order it went.
+	over := tcpip.TCPTimeWaitTimeoutOption(0)
+	if err := inner.SetTransportProtocolOption(tcp.ProtocolNumber, &over); err != nil {
+		return nil, fmt.Errorf("netstack: %v", err)
+	}
 	link := newOutletLink(mtu, out, log)
 	g := &Gateway{stack: inner, link: link}
 	g.ctx, g.cancel = context.WithCancel(context.Background())

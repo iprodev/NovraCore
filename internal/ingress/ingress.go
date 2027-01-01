@@ -125,16 +125,28 @@ const (
 	// first. A browser sends its first bytes with the connection made.
 	sniffTime = 300 * time.Millisecond
 	// flowIdle is how long a flow of datagrams lives without one, and
-	// dnsIdle how long a DNS connection or flow does.
+	// dnsIdle how long a DNS connection does.
 	flowIdle = 2 * time.Minute
 	dnsIdle  = 30 * time.Second
+	// dnsOver is how long a flow of DNS datagrams lives once all it asked was
+	// answered. Systems and browsers ask for nearly every name from a port of its
+	// own, and a page may want dozens of them.
+	dnsOver = time.Second
 	// dnsTime is how long one query may take.
 	dnsTime = 12 * time.Second
 	// refusedFor is how long a flow of datagrams that was refused stays so
 	// (Refused): as long as a browser may send its first ones again.
 	refusedFor = 30 * time.Second
-	// maxFlows is how many flows of datagrams there may be at once.
-	maxFlows = 2048
+	// maxFlows is how many flows of datagrams there may be at once, those that ask
+	// for names apart, of which there may be maxAsking: a new one beyond that takes
+	// the place of the one that was quiet for longest. Each that goes through the
+	// tunnel is one of the streams a server lets a session have
+	// (session.DefaultMostStreams, 1024), as is each connection: a quarter of them
+	// is left to those.
+	maxFlows  = 768
+	maxAsking = 1024
+	// maxRefused is how many that are refused are remembered.
+	maxRefused = 2048
 	// maxDatagram is the largest datagram carried.
 	maxDatagram = 65535
 	// batch is how many packets are taken from a BatchDevice at once, if
@@ -193,7 +205,8 @@ type Ingress struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	once   sync.Once
-	flows  atomic.Int32
+	flows  flows         // of datagrams
+	asking flows         // those that ask for names
 	idle   time.Duration // flowIdle, but in tests
 
 	// refusedUntil are the flows of datagrams that go nowhere for now, and until
@@ -212,6 +225,7 @@ func Start(dev Device, dial Dialer, resolver Resolver, log *slog.Logger, unmet *
 		log = slog.New(slog.DiscardHandler)
 	}
 	in := &Ingress{dev: dev, dial: dial, resolver: resolver, log: log, idle: flowIdle, refuseFor: refusedFor,
+		flows: flows{most: maxFlows}, asking: flows{most: maxAsking},
 		unreached: logsum.New(log, slog.LevelDebug, "a destination was not reached", logEvery), unmet: unmet}
 	in.ctx, in.cancel = context.WithCancel(context.Background())
 	gateway, err := netstack.NewGateway(dev.MTU(), dev, in, log)
@@ -434,7 +448,7 @@ func (in *Ingress) refuse(flow netstack.Flow) {
 	if in.refusedUntil == nil {
 		in.refusedUntil = map[netstack.Flow]time.Time{}
 	}
-	if _, there := in.refusedUntil[flow]; !there && len(in.refusedUntil) >= maxFlows {
+	if _, there := in.refusedUntil[flow]; !there && len(in.refusedUntil) >= maxRefused {
 		// The one that has been refused longest makes room.
 		oldest := flow
 		var until time.Time
@@ -462,16 +476,12 @@ func (in *Ingress) isRefused(flow netstack.Flow) bool {
 // Datagrams implements netstack.Handler: the first datagram of a flow.
 func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 	defer conn.Close()
-	if in.flows.Add(1) > maxFlows {
-		in.flows.Add(-1)
-		return
-	}
-	defer in.flows.Add(-1)
-
 	if in.resolver != nil && flow.Dst.Port() == 53 {
 		in.dnsFlow(conn)
 		return
 	}
+	used, over := in.flows.begin(func() { conn.Close() })
+	defer over()
 	dst := transport.AddressFromAddrPort(flow.Dst)
 	var first [][]byte
 	var seen Seen
@@ -521,7 +531,6 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 	// A flow lives while datagrams pass, either way. A direction in which
 	// none has come for that long looks when the last passed in the other:
 	// a datagram then costs no more than noting when it passed.
-	var used atomic.Int64
 	used.Store(time.Now().UnixNano())
 	last := func() time.Time { return time.Unix(0, used.Load()) }
 	done := make(chan struct{})
@@ -530,7 +539,7 @@ func (in *Ingress) Datagrams(flow netstack.Flow, conn *netstack.Datagrams) {
 		defer conn.Close()
 		upstream.SetReadDeadline(time.Now().Add(in.idle))
 		for {
-			err := answer(conn, upstream, &used)
+			err := answer(conn, upstream, used)
 			if err == nil {
 				continue
 			}
@@ -567,11 +576,21 @@ func answer(conn net.Conn, upstream net.PacketConn, used *atomic.Int64) error {
 	return err
 }
 
-// dnsFlow answers the queries of a flow of DNS datagrams.
+// dnsFlow answers the queries of a flow of DNS datagrams, and ends it soon after the
+// last of them (dnsOver).
 func (in *Ingress) dnsFlow(conn *netstack.Datagrams) {
-	asked := time.Now()
-	conn.ReadEach(dnsIdle, func() time.Time { return asked }, &datagramBuffers, func(p []byte) error {
-		asked = time.Now()
+	used, over := in.asking.begin(func() { conn.Close() })
+	defer over()
+	var waiting atomic.Int32 // queries without an answer yet
+	last := func() time.Time {
+		if waiting.Load() > 0 {
+			return time.Now()
+		}
+		return time.Unix(0, used.Load())
+	}
+	conn.ReadEach(dnsOver, last, &datagramBuffers, func(p []byte) error {
+		waiting.Add(1)
+		used.Store(time.Now().UnixNano())
 		query := append([]byte(nil), p...)
 		go func() {
 			ctx, cancel := context.WithTimeout(in.ctx, dnsTime)
@@ -579,9 +598,55 @@ func (in *Ingress) dnsFlow(conn *netstack.Datagrams) {
 			if response := in.resolver.Exchange(ctx, query, true); response != nil {
 				conn.Write(response)
 			}
+			used.Store(time.Now().UnixNano())
+			waiting.Add(-1)
 		}()
 		return nil
 	})
+}
+
+// flows are the flows of datagrams there are of one kind, most at the most.
+type flows struct {
+	most int
+	mu   sync.Mutex
+	all  map[*flow]struct{}
+}
+
+// flow is one of them: when it was last used, in nanoseconds since the epoch, and what
+// ends it.
+type flow struct {
+	used atomic.Int64
+	end  func()
+}
+
+// begin takes a flow in, used now, until over is called. Where there is no room for it
+// the one that was quiet for longest is ended.
+func (f *flows) begin(end func()) (used *atomic.Int64, over func()) {
+	one := &flow{end: end}
+	one.used.Store(time.Now().UnixNano())
+	f.mu.Lock()
+	var quietest *flow
+	if len(f.all) >= f.most {
+		for other := range f.all {
+			if quietest == nil || other.used.Load() < quietest.used.Load() {
+				quietest = other
+			}
+		}
+		delete(f.all, quietest)
+	}
+	if f.all == nil {
+		f.all = map[*flow]struct{}{}
+	}
+	f.all[one] = struct{}{}
+	f.mu.Unlock()
+	if quietest != nil {
+		quietest.end()
+	}
+	return &one.used, func() {
+		f.mu.Lock()
+		delete(f.all, one)
+		f.mu.Unlock()
+	}
 }
 
 func isTimeout(err error) bool {

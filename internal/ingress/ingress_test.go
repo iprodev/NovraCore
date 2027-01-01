@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -42,6 +43,7 @@ type world struct {
 	quiet   bool            // and nothing said of it
 	silent  bool            // no datagram is sent back
 	last    *echoSocket
+	sockets []*echoSocket // all of them
 }
 
 func (w *world) RefusesPacket(dst transport.Address) bool { return w.nowhere[dst.String()] }
@@ -96,7 +98,7 @@ func (w *world) DialPacket(_ context.Context, dst transport.Address, seen Seen) 
 	}
 	socket := &echoSocket{back: make(chan []byte, 16), done: make(chan struct{}), silent: w.silent}
 	w.mu.Lock()
-	w.last = socket
+	w.last, w.sockets = socket, append(w.sockets, socket)
 	w.mu.Unlock()
 	return socket, nil
 }
@@ -480,10 +482,152 @@ func TestFlowsEndWhenQuiet(t *testing.T) {
 			case <-time.After(10 * idle):
 				t.Error("the flow did not end")
 			}
-			if n := in.flows.Load(); n > 1 {
+			if n := in.flows.now(); n > 1 {
 				t.Errorf("%d flows", n)
 			}
 		})
+	}
+}
+
+// now is how many flows there are.
+func (f *flows) now() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.all)
+}
+
+// Applications ask for nearly every name from a port of its own, dozens for a page. Those that were
+// answered are over soon, and however many there are they take no room from other flows: they were kept
+// for half a minute, and of pages opened one after another some found no room.
+func TestNamesTakeNoRoomFromOtherFlows(t *testing.T) {
+	w := &world{}
+	apps, err := testpeer.NewApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := Start(apps.Device(), w, answers{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	ask := func(dst, what, want string) error {
+		conn, err := apps.DialContext(context.Background(), "udp", dst)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		conn.Write([]byte(what))
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 100)
+		if n, err := conn.Read(buf); err != nil || string(buf[:n]) != want {
+			return fmt.Errorf("%s answered %q with %q, %v", dst, what, buf[:n], err)
+		}
+		return nil
+	}
+	var all sync.WaitGroup
+	failed := make(chan error, 64)
+	for first := range cap(failed) {
+		all.Go(func() {
+			for i := first; i < 3*maxAsking; i += cap(failed) {
+				name := fmt.Sprintf("name %d", i)
+				if err := ask("192.0.2.53:53", name, "U"+name); err != nil {
+					failed <- err
+					return
+				}
+			}
+		})
+	}
+	all.Wait()
+	select {
+	case err := <-failed:
+		t.Fatal(err)
+	default:
+	}
+	if err := ask("198.51.100.7:443", "hello", "re:hello"); err != nil {
+		t.Errorf("after %d names: %v", 3*maxAsking, err)
+	}
+	for start := time.Now(); in.asking.now() > 0; time.Sleep(20 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("%d flows that asked for names are there %v after the last", in.asking.now(), 5*time.Second)
+		}
+	}
+}
+
+// A flow that asks for names is there for as long as one of them has no answer.
+func TestASlowNameIsAnswered(t *testing.T) {
+	apps := started(t, &world{}, slowly(2*dnsOver+dnsOver/2))
+	conn, err := apps.DialContext(context.Background(), "udp", "192.0.2.53:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("name"))
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 100)
+	if n, err := conn.Read(buf); err != nil || string(buf[:n]) != "Uname" {
+		t.Errorf("%q, %v", buf[:n], err)
+	}
+}
+
+// slowly is a resolver like answers that takes so long.
+type slowly time.Duration
+
+func (s slowly) Exchange(ctx context.Context, query []byte, udp bool) []byte {
+	time.Sleep(time.Duration(s))
+	return answers{}.Exchange(ctx, query, udp)
+}
+
+// Where there are as many flows as there may be, a new one takes the place of the one that was quiet
+// for longest, and not of one in use. It went nowhere before, without a word.
+func TestTheQuietestFlowMakesRoom(t *testing.T) {
+	w := &world{}
+	apps := started(t, w, nil)
+	open := func(i int) net.Conn {
+		t.Helper()
+		conn, err := apps.DialContext(context.Background(), "udp", netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, 7}), uint16(10000+i)).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	says := func(conn net.Conn, which string) {
+		t.Helper()
+		conn.Write([]byte("hello"))
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 100)
+		if n, err := conn.Read(buf); err != nil || string(buf[:n]) != "re:hello" {
+			t.Fatalf("%s: %q, %v", which, buf[:n], err)
+		}
+	}
+	used := open(0)
+	says(used, "the first flow")
+	const more = 100
+	for i := range maxFlows + more {
+		says(open(1+i), fmt.Sprintf("flow %d", 2+i))
+		if i%50 == 0 {
+			says(used, "the flow in use")
+		}
+	}
+	says(used, "the flow in use")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.sockets) != 1+maxFlows+more {
+		t.Fatalf("%d sockets were opened, want one for each of %d flows", len(w.sockets), 1+maxFlows+more)
+	}
+	closed := func(i int) bool {
+		select {
+		case <-w.sockets[i].done:
+			return true
+		case <-time.After(time.Second):
+			return false
+		}
+	}
+	if !closed(1) || !closed(1+more) {
+		t.Error("the quietest were not closed")
+	}
+	if closed(0) {
+		t.Error("the one in use was closed")
 	}
 }
 
@@ -772,13 +916,13 @@ func TestRefusedFlowsHaveABound(t *testing.T) {
 	flow := func(i int) netstack.Flow {
 		return netstack.Flow{Src: netip.AddrPortFrom(netip.MustParseAddr("10.9.0.2"), uint16(i)), Dst: netip.MustParseAddrPort("198.51.100.7:443")}
 	}
-	for i := range maxFlows + 100 {
+	for i := range maxRefused + 100 {
 		in.refuse(flow(i))
 	}
-	if n := len(in.refusedUntil); n != maxFlows {
-		t.Errorf("%d are refused, want %d at most", n, maxFlows)
+	if n := len(in.refusedUntil); n != maxRefused {
+		t.Errorf("%d are refused, want %d at most", n, maxRefused)
 	}
-	if in.isRefused(flow(0)) || !in.isRefused(flow(maxFlows+99)) {
+	if in.isRefused(flow(0)) || !in.isRefused(flow(maxRefused+99)) {
 		t.Error("the first does not make room for the last")
 	}
 	// A minute later.
@@ -789,8 +933,8 @@ func TestRefusedFlowsHaveABound(t *testing.T) {
 	if in.isRefused(flow(1)) {
 		t.Error("one is refused for longer than said")
 	}
-	in.refuse(flow(maxFlows + 200))
-	if n := len(in.refusedUntil); !in.isRefused(flow(maxFlows+200)) || n != 1 {
+	in.refuse(flow(maxRefused + 200))
+	if n := len(in.refusedUntil); !in.isRefused(flow(maxRefused+200)) || n != 1 {
 		t.Errorf("%d are refused, want the last alone", n)
 	}
 }
