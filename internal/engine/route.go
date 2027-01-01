@@ -50,6 +50,11 @@ type routed struct {
 	// ways are where the QUIC connections of applications go, for those that go
 	// on in another flow (dialPacket).
 	ways *router.Ways[quicWay]
+
+	// six, if set, says whether the network the device is on has IPv6, and own asks the resolver of
+	// the tunnel's device: for what applications send directly to an IPv6 address (overIPv4).
+	six *ownIPv6
+	own deviceResolver
 }
 
 // quicWay is where a QUIC connection goes: directly, or through the chain of a
@@ -120,6 +125,9 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 				return r.tunnel.DialStream(ctx, dst)
 			}
 		}
+		if to := r.overIPv4(ctx, q); len(to) > 0 {
+			return r.dialFirst(ctx, to)
+		}
 		conn, err := r.direct.DialStream(ctx, q.Dst)
 		if err != nil {
 			return nil, err
@@ -132,6 +140,16 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 		return nil, err
 	}
 	return out.DialStream(ctx, q.Dst)
+}
+
+// dialFirst opens a stream to the first of to that is reached.
+func (r *routed) dialFirst(ctx context.Context, to []router.Query) (conn net.Conn, err error) {
+	for _, q := range to {
+		if conn, err = r.dialStream(ctx, q); err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	return conn, err
 }
 
 // errWhichWay is what a QUIC connection gets that goes on in another flow, to where
