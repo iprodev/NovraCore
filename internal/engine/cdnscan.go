@@ -450,7 +450,10 @@ func (e *Engine) tryCDN(ctx context.Context, c config.Chain, port uint16, asks [
 		}
 	}()
 	env = transport.Env{CDN: e.cdnWays(c)}
-	var last time.Time
+	var (
+		last time.Time
+		told int // that so many are done, which the same ones asked in another way do not take back
+	)
 	round := func(ask nsession.CDNAsk, first, others []netip.Addr) (done int) {
 		var (
 			mu sync.Mutex
@@ -477,8 +480,8 @@ func (e *Engine) tryCDN(ctx context.Context, c config.Chain, port uint16, asks [
 				close(none)
 			}
 			if time.Since(last) >= scanEvery {
-				last = time.Now()
-				progress(tried+done, sortedFound(found))
+				last, told = time.Now(), max(told, tried+done)
+				progress(told, sortedFound(found))
 			}
 		}
 		for _, a := range first {

@@ -1590,10 +1590,14 @@ bytes:
   Where the network stops every connection to the CDN after its first
   packets, and none carries so much, the addresses at which the server
   answered are kept: short connections do with them. Among 400 addresses
-  of which 120 are open it finds eight in 33 to 41 s where the name is
-  stopped, and where every connection is, as soon as it does where
-  nothing is (32 s); before core v0.109.0 it asked for the server's name
-  alone, and found none. An XHTTP way through a CDN takes
+  of which 120 are open it finds eight in 32 s where nothing is stopped,
+  in 33 to 41 s where the name is, and in 41 s where every connection is
+  soon; before core v0.109.0 it asked for the server's name alone, and
+  found none in either. (At Cloudflare itself, from GitHub's machines in
+  January 2027, the same 221 of 400 addresses answered for each of four
+  names that decoys show and for a server's own, and 9 of them did not
+  have the server; a search found eight in 18 s, and in 24 s where the
+  name was cut.) An XHTTP way through a CDN takes
   `clean` addresses as well (core v0.76.0), over HTTP/2 and HTTP/3 (the
   address that answered last kept for each on its own).
 - **The name encrypted, through a CDN** (ECH, core v0.76.0). The ways through
