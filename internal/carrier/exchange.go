@@ -93,8 +93,14 @@ type Options struct {
 	NameWithin int
 	// Inside, if given, goes in the ClientHello right behind its name, as an extension of a
 	// kind that no server knows, and so passes over (decoy.Inside): of a browser's
-	// handshake alone.
+	// handshake, or of Go's own with Before13.
 	Inside []byte
+	// Before13 has Go's own handshake (FingerprintGo) be of TLS 1.2 and no newer; and Least, if
+	// set, is how many bytes its ClientHello's record has at the least then, padding what it
+	// is short of. A decoy is as long as a browser's, and is seen in the place of no more
+	// than there is.
+	Before13 bool
+	Least    int
 	// Tickets, if set, are what HandshakeTLS goes on with an earlier session by, and
 	// keeps what the server gives for the next: a browser's handshake alone, whose name
 	// is not encrypted.

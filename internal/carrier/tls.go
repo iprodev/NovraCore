@@ -104,13 +104,17 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		skip, verify = true, o.verifyPinned(name)
 	}
 
-	if fingerprint == FingerprintGo {
+	longer := o.Before13 && (o.Least > 0 || len(o.Inside) > 0)
+	if fingerprint == FingerprintGo && !longer {
 		if protocols == nil {
 			protocols = browserProtocols
 		}
 		cfg := &tls.Config{
 			ServerName: name, RootCAs: o.Roots, NextProtos: protocols, MinVersion: tls.VersionTLS12,
 			InsecureSkipVerify: skip, VerifyPeerCertificate: verify,
+		}
+		if o.Before13 {
+			cfg.MaxVersion = tls.VersionTLS12
 		}
 		if ech != nil {
 			cfg.EncryptedClientHelloConfigList, cfg.MinVersion = ech, tls.VersionTLS13
@@ -124,8 +128,14 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		return conn, conn.ConnectionState().NegotiatedProtocol, nil
 	}
 
-	// The browser's handshake, with only the ALPN list changed if asked.
-	spec, err := specOf(fingerprint, name, o.NameWithin, o.Small)
+	// The browser's handshake, with only the ALPN list changed if asked; or Go's own, made
+	// longer.
+	var spec utls.ClientHelloSpec
+	if fingerprint == FingerprintGo {
+		spec, err = goSpec(name, protocols, o.Least)
+	} else {
+		spec, err = specOf(fingerprint, name, o.NameWithin, o.Small)
+	}
 	if err != nil {
 		raw.Close()
 		return nil, "", err

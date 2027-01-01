@@ -187,6 +187,9 @@ type WARPWays struct {
 	// through a tunnel whether it carries, and the server that fills one; those of
 	// names and endpoints are for the search, which gives the exit its own.
 	places.Lists
+	// Forms, if set, returns the forms the first message to the API may go in straight over
+	// the network.
+	Forms func() places.Forms
 	// Lost, if set, is told of a tunnel that was lost, having lived so long, and
 	// says whether its endpoint is to be left: the exit then opens none there
 	// again, and says that it is in trouble (Troubler).

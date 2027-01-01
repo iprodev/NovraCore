@@ -28,8 +28,10 @@ type Site struct {
 	// Form is how the ClientHello goes: one of hellos.Forms but the one with the
 	// name encrypted, for which a site's own configuration would be needed.
 	Form string
-	// Fingerprint is the browser whose handshake is imitated.
+	// Fingerprint is the browser whose handshake is imitated. Before13, in its place: Go's
+	// own, of TLS 1.2 and of no protocol, which is what WARP's registration API takes.
 	Fingerprint carrier.Fingerprint
+	Before13    bool
 	// Ways is how the ways through a CDN go on the network.
 	Ways func() transport.CDNWays
 	// Below makes the connections, straight over the network.
@@ -39,7 +41,8 @@ type Site struct {
 	Roots *x509.CertPool
 }
 
-// Dial makes TLS to the site, for HTTP/1.1. Of a connection on which a decoy
+// Dial makes TLS to the site, for HTTP/1.1, over the first address that answers; what a
+// decoy showed there is learned (helloTLS.behind). Of a connection on which a decoy
 // showed a name (ShownOn) no more is waited for than for a while: it has a
 // deadline.
 func (s Site) Dial(ctx context.Context) (net.Conn, error) {
@@ -49,6 +52,11 @@ func (s Site) Dial(ctx context.Context) (net.Conn, error) {
 	h := helloTLS{
 		way: "page", below: s.Below, host: s.Host, tls: carrier.Options{Fingerprint: s.Fingerprint, Roots: s.Roots}, ways: s.Ways,
 		logger: s.Logger.With("component", "page"),
+	}
+	protocols := []string{"http/1.1"}
+	if s.Before13 {
+		h.way, h.logger = "warp", s.Logger.With("component", "warp")
+		h.tls.Fingerprint, h.tls.Before13, protocols = carrier.FingerprintGo, true, []string{}
 	}
 	switch s.Form {
 	case hellos.Pieces:
@@ -62,7 +70,7 @@ func (s Site) Dial(ctx context.Context) (net.Conn, error) {
 	}
 	places := cdnPlaces{host: s.Host, list: s.At, together: s.Together, own: s.Ways}
 	conn, at, err := reachCDN(ctx, places, h.logger, func(ctx context.Context, at transport.Address) (net.Conn, error) {
-		conn, _, err := h.handshake(ctx, at, []string{"http/1.1"})
+		conn, _, err := h.handshake(ctx, at, protocols)
 		return conn, err
 	}, func(c net.Conn) { c.Close() })
 	if err != nil {

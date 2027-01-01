@@ -96,9 +96,9 @@ type warpDevice struct {
 }
 
 // newWarpDevice returns the device of the options, or nil without options.
-// The API, where routes say it is, is reached the way the endpoint is, through the
+// The API, where env says it is, is reached the way the endpoint is, through the
 // stage below: where the endpoint is behind a tunnel, so is the API.
-func newWarpDevice(name string, opts *deviceOptions, below transport.Stage, routes []string) (*warpDevice, error) {
+func newWarpDevice(name string, opts *deviceOptions, below transport.Stage, env transport.Env) (*warpDevice, error) {
 	if opts == nil {
 		return nil, nil
 	}
@@ -114,7 +114,8 @@ func newWarpDevice(name string, opts *deviceOptions, below transport.Stage, rout
 		// it is.
 		return nil, nil
 	}
-	api := &warp.Client{BaseURL: opts.API, Routes: routes}
+	ways := env.WARPOf()
+	api := &warp.Client{BaseURL: opts.API, Routes: ways.API, Names: env.Names, Forms: ways.Forms}
 	if below.Name() != carrier.DirectName {
 		api.Dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
 			dst, err := transport.ParseAddress(addr)

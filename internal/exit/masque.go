@@ -364,7 +364,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 	}
 
 	lists := env.WARPOf()
-	account, err := newWarpDevice(name, opts.Device, below, lists.API)
+	account, err := newWarpDevice(name, opts.Device, below, env)
 	if err != nil {
 		return nil, err
 	}

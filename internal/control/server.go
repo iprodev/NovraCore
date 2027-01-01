@@ -533,7 +533,13 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 		}
 		client := s.WARP
 		if client == nil && s.Engine != nil {
-			c := s.Engine.WARPClient()
+			var of []config.Chain
+			if profiles, err := s.Store.Profiles(); err == nil {
+				for _, p := range profiles {
+					of = append(of, p.Chains...)
+				}
+			}
+			c := s.Engine.WARPClient(of...)
 			client = &c
 		}
 		profile, err := provision.WARP(ctx, provision.WARPOptions{

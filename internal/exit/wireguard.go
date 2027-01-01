@@ -264,7 +264,7 @@ func newWireGuard(ctx context.Context, env transport.Env, below transport.Stage,
 	}
 
 	lists := env.WARPOf()
-	account, err := newWarpDevice(WarpWGName, opts.Device, below, lists.API)
+	account, err := newWarpDevice(WarpWGName, opts.Device, below, env)
 	if err != nil {
 		return nil, err
 	}

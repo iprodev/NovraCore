@@ -9,10 +9,12 @@
 package places
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -227,6 +229,28 @@ func (p Places) Has(at netip.AddrPort) bool {
 		pl, err := parse(s)
 		return err == nil && pl.at.Contains(at.Addr().Unmap()) && (pl.port == at.Port() || pl.port == 0 && slices.Contains(p.Ports, int(at.Port())))
 	})
+}
+
+// Forms are the forms for the first message to the registration API to go in, straight over
+// the network, besides whole and in pieces (hellos.Forms): for a network that stops connections
+// by the names they show. Who knows the network gives them, which is the engine.
+type Forms struct {
+	// First is the form that got through last there, whole or in pieces too, and FirstAt where
+	// to, if the API was reached there; each "" where that is not known.
+	First, FirstAt string
+	// List is in the order they are to be tried in.
+	List []Form
+	// Went, if set, is told in which form the API was reached, and answered, and where.
+	Went func(form, addr string)
+}
+
+// Form is one.
+type Form struct {
+	Name string
+	// Dial makes TLS to addr, a host and its port, for name, as the API takes it.
+	Dial func(ctx context.Context, name, addr string) (net.Conn, error)
+	// Stopped, if set, is told of a connection it made that nothing more came on.
+	Stopped func(net.Conn)
 }
 
 // Route is where the registration API is asked: Name, at Addr if that is one, and

@@ -3,6 +3,7 @@
 package carrier
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -74,6 +75,33 @@ func specOf(f Fingerprint, name string, within int, small bool) (spec utls.Clien
 	first := slices.IndexFunc(spec.Extensions, func(e utls.TLSExtension) bool { _, ok := e.(*utls.UtlsGREASEExtension); return !ok })
 	spec.Extensions[first], spec.Extensions[at] = spec.Extensions[at], spec.Extensions[first]
 	return spec, nil
+}
+
+// goSpec is Go's own handshake of TLS 1.2 for name, as it makes it itself, its ClientHello in a
+// record of least bytes at the least.
+func goSpec(name string, protocols []string, least int) (utls.ClientHelloSpec, error) {
+	var its helloKept
+	tls.Client(&its, &tls.Config{ServerName: name, NextProtos: protocols, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}).Handshake()
+	spec, err := (&utls.Fingerprinter{AllowBluntMimicry: true}).FingerprintClientHello(its.hello)
+	if err != nil {
+		return utls.ClientHelloSpec{}, fmt.Errorf("carrier: Go's own hello: %w", err)
+	}
+	spec.Extensions = append(spec.Extensions, &utls.UtlsPaddingExtension{GetPaddingLen: func(without int) (int, bool) {
+		const headers = 5 + 4 // the record's, and the extension's
+		return max(0, least-without-headers), without+headers <= least
+	}})
+	return *spec, nil
+}
+
+// helloKept is a connection that keeps what is first written, and is over then.
+type helloKept struct {
+	net.Conn
+	hello []byte
+}
+
+func (k *helloKept) Write(b []byte) (int, error) {
+	k.hello = append(k.hello, b...)
+	return 0, net.ErrClosed
 }
 
 // putInside has b in the ClientHello that spec is of, in an extension right behind the name's

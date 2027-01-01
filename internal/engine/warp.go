@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -15,12 +16,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/redact"
+	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
@@ -85,7 +88,12 @@ type warpNets struct {
 	loaded bool
 	nets   map[string]map[places.Kind]warpKept
 	soon   map[string]warpSooner
+	// api is how the registration API was last reached, by the network.
+	api map[string]apiWent
 }
+
+// apiWent is in which form that was, and where.
+type apiWent struct{ form, addr string }
 
 // warpKept is what is known of the ways to one of WARP's tunnels on a network.
 type warpKept struct {
@@ -116,13 +124,67 @@ func (e *Engine) WARPNow() places.Now {
 	return places.On(e.warp.user)
 }
 
-// WARPClient returns what asks WARP's registration API, at the places there are.
-func (e *Engine) WARPClient() warp.Client {
-	return warp.Client{Routes: e.WARPNow().API, Names: e.names}
+// WARPClient returns what asks WARP's registration API, at the places there are, straight over
+// the network. of are ways of the user's whose servers may say how the ways through a CDN
+// begin there, for the API is behind that CDN.
+func (e *Engine) WARPClient(of ...config.Chain) warp.Client {
+	return warp.Client{Routes: e.WARPNow().API, Names: e.names, Forms: func() places.Forms { return e.apiForms(of) }}
 }
 
 // warpWays is what WARP's exits go by (transport.Env.WARP).
-func (e *Engine) warpWays() transport.WARPWays { return transport.WARPWays{Lists: e.WARPNow().Lists} }
+func (e *Engine) warpWays() transport.WARPWays {
+	return transport.WARPWays{Lists: e.WARPNow().Lists, Forms: func() places.Forms { return e.apiForms(nil) }}
+}
+
+// apiForms are the forms in which the first message to WARP's registration API goes on the
+// network the device is on, besides the two its client knows: those of the ways through a CDN,
+// with the names a decoy shows there and what is known of them. What got the API through last
+// there goes first, and where that is not known what got one of those through.
+func (e *Engine) apiForms(of []config.Chain) places.Forms {
+	ways, forms, _ := e.siteWays(of)
+	out := places.Forms{First: ways.Known.Goes(), Went: func(form, addr string) {
+		e.warp.mu.Lock()
+		if e.warp.api == nil || len(e.warp.api) >= warpNetworks {
+			e.warp.api = map[string]apiWent{}
+		}
+		had := e.warp.api[ways.Network]
+		e.warp.api[ways.Network] = apiWent{form, addr}
+		e.warp.mu.Unlock()
+		if had != (apiWent{form, addr}) {
+			e.log.Info("WARP's registration API was reached", "form", form)
+		}
+	}}
+	e.warp.mu.Lock()
+	if went, ok := e.warp.api[ways.Network]; ok {
+		out.First, out.FirstAt = went.form, went.addr
+	}
+	e.warp.mu.Unlock()
+	for _, form := range forms {
+		if form == hellos.Whole || form == hellos.Pieces {
+			continue
+		}
+		out.List = append(out.List, places.Form{Name: form, Dial: func(ctx context.Context, name, addr string) (net.Conn, error) {
+			at, err := transport.ParseAddress(addr)
+			if err != nil {
+				return nil, err
+			}
+			return nsession.Site{Host: name, At: []transport.Address{at}, Form: form, Before13: true,
+				Ways: func() transport.CDNWays { return ways }, Below: plainDialer{e}, Logger: e.log, Roots: pageRoots}.Dial(ctx)
+		}, Stopped: func(conn net.Conn) {
+			if shown := nsession.ShownOn(conn); shown != "" {
+				ways.NameFailed(shown)
+			}
+		}})
+	}
+	return out
+}
+
+// plainDialer makes connections straight over the network (dialPlainly).
+type plainDialer struct{ e *Engine }
+
+func (d plainDialer) DialStream(ctx context.Context, at transport.Address) (net.Conn, error) {
+	return d.e.dialPlainly(ctx, "tcp", at.String())
+}
 
 // warpOn is what is known of tunnel kind on network.
 func (e *Engine) warpOn(network string, kind places.Kind) warpKept {

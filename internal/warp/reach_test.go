@@ -11,14 +11,21 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/warp/places"
 )
 
 // censor stands in front of addr and stops the connections whose first
@@ -135,6 +142,131 @@ func TestTheAPIIsReachedPastACensor(t *testing.T) {
 	}
 	if took := time.Since(began); took < apiAfter || took > apiAfter+time.Second {
 		t.Errorf("the second way began after %v, not after %v", took, apiAfter)
+	}
+}
+
+// The ways there are to the API on a network that is known: each form at each place, those that
+// the client knows first, as they always were, and the others where its first name leads ahead of
+// what is only for when that leads nowhere; and what got through last ahead of all.
+func TestTheAPIsWaysInEachForm(t *testing.T) {
+	forms := places.Forms{List: []places.Form{{Name: "decoy"}, {Name: "split"}}}
+	c := &Client{Routes: []string{"a.example.test", "b.example.test", "b.example.test@192.0.2.1", "b.example.test@192.0.2.2"}, Forms: func() places.Forms { return forms }}
+	said := func() (out []string) {
+		ways, err := c.ways()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range ways {
+			out = append(out, fmt.Sprint(w.form, " ", w.place))
+			if (w.by != nil) != (w.form == "decoy" || w.form == "split") || w.by != nil && w.by.Name != w.form || w.name == "" {
+				t.Errorf("a way: %+v", w)
+			}
+		}
+		return out
+	}
+	want := strings.Split("pieces 0,pieces 1,whole 0,whole 1,decoy 0,split 0,pieces 2,pieces 3,whole 2,whole 3,decoy 1,split 1,decoy 2,decoy 3,split 2,split 3", ",")
+	if got := said(); !slices.Equal(got, want) {
+		t.Errorf("the ways are %q, want %q", got, want)
+	}
+	forms.First = "split"
+	if got := said(); got[0] != "split 0" || len(got) != len(want) {
+		t.Errorf("one that got through a way to the CDN is not first: %q", got)
+	}
+	forms.First, forms.FirstAt = "whole", "192.0.2.2:443"
+	if got := said(); got[0] != "whole 3" || got[1] != "pieces 0" || len(got) != len(want) {
+		t.Errorf("the one the API was reached by is not first: %q", got)
+	}
+	// Through a tunnel nothing is hidden, and with no forms all is as it was.
+	c.Dial = func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF }
+	if got := said(); strings.Join(got, ",") != "whole 0,whole 1,whole 2,whole 3" {
+		t.Errorf("through a tunnel: %q", got)
+	}
+	c.Dial, c.Forms = nil, nil
+	if got := said(); strings.Join(got, ",") != "pieces 0,pieces 1,pieces 2,pieces 3,whole 0,whole 1,whole 2,whole 3" {
+		t.Errorf("of a network that is not known: %q", got)
+	}
+}
+
+// Where the names are stopped in the two forms that the client knows, the API is reached in
+// another soon, whether the network says so or not; a place where nothing is, or another
+// server, is asked in one form alone; and in which form and where it was is told.
+func TestTheAPIIsReachedInAnotherForm(t *testing.T) {
+	port, roots := localhostServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"config":{"peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="}]}}`)
+	}))
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.Close()
+	_, nowhere, _ := net.SplitHostPort(dead.Addr().String())
+	for name, cuts := range map[string]bool{"it cuts them": true, "it says nothing": false} {
+		var asked []string
+		var mu sync.Mutex
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { // what shows a name, however it is cut up, is stopped
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					if conn.Read(make([]byte, 1)); cuts {
+						conn.(*net.TCPConn).SetLinger(0)
+						return
+					}
+					io.Copy(io.Discard, conn)
+				}()
+			}
+		}()
+		_, stopped, _ := net.SplitHostPort(ln.Addr().String())
+		through := func(form string, ok bool) places.Form {
+			return places.Form{Name: form, Dial: func(ctx context.Context, name, addr string) (net.Conn, error) {
+				mu.Lock()
+				asked = append(asked, form+" "+name)
+				mu.Unlock()
+				phase.Mark(ctx, phase.Connect)
+				if !ok {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return tls.Dial("tcp", "127.0.0.1:"+port, &tls.Config{ServerName: name, RootCAs: roots})
+			}}
+		}
+		went := ""
+		c := &Client{BaseURL: "https://localhost:" + stopped, roots: roots, Forms: func() places.Forms {
+			return places.Forms{List: []places.Form{through("decoy", false), through("split", true)}, Went: func(form, addr string) { went = form + " " + addr }}
+		}}
+		began := time.Now()
+		if _, err := c.OnMASQUE(t.Context(), "d1", "t"); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		took := time.Since(began)
+		if most := map[bool]time.Duration{true: 2 * time.Second, false: 6 * time.Second}[cuts]; took > most {
+			t.Errorf("%s: it took %v", name, took)
+		}
+		mu.Lock()
+		if !slices.Equal(asked, []string{"decoy localhost", "split localhost"}) || went != "split localhost:"+stopped {
+			t.Errorf("%s: asked %q, and told %q", name, asked, went)
+		}
+		mu.Unlock()
+		ln.Close()
+
+		// Nothing is there: no other form is tried.
+		asked = nil
+		c.BaseURL = "https://localhost:" + nowhere
+		if _, err := c.OnMASQUE(t.Context(), "d1", "t"); err == nil || len(asked) != 0 {
+			t.Errorf("where nothing is: %v, asked %q", err, asked)
+		}
+		// Another server is.
+		c.BaseURL, c.roots = "https://localhost:"+port, x509.NewCertPool()
+		if _, err := c.OnMASQUE(t.Context(), "d1", "t"); err == nil || len(asked) != 0 {
+			t.Errorf("where another server is: %v, asked %q", err, asked)
+		}
 	}
 }
 
