@@ -15,12 +15,14 @@ const smallBelow = 60
 
 // Hellos is whether the ways of one network may begin their short connections so. No filter
 // is known to mind; but it is what a browser of some years ago sent. Where two in a row had
-// no answer all begin as usual there, for a day.
+// no answer all begin as usual there, for a day. Those that were under way together are one: the
+// line may have stood still for them all.
 type Hellos struct {
 	log *slog.Logger
 
 	mu     sync.Mutex
 	missed int       // how many in a row
+	last   time.Time // when the last of them was known to have none
 	until  time.Time // till when they begin as usual
 }
 
@@ -56,17 +58,18 @@ func (l *Limits) SmallHello(packets int) bool {
 	return !time.Now().Before(h.until)
 }
 
-// SmallHelloDid notes whether one that did had an answer to it.
-func (l *Limits) SmallHelloDid(answered bool) {
+// SmallHelloDid notes whether one that did, begun at began, had an answer to it.
+func (l *Limits) SmallHelloDid(began time.Time, answered bool) {
 	if l == nil || l.hellos == nil {
 		return
 	}
 	h, now := l.hellos, time.Now()
 	h.mu.Lock()
-	if answered {
+	switch {
+	case answered:
 		h.missed = 0
-	} else {
-		h.missed++
+	case began.After(h.last):
+		h.missed, h.last = h.missed+1, now
 	}
 	usual := h.missed >= hellosMissed && !now.Before(h.until)
 	if usual {

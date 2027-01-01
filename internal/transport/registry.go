@@ -69,6 +69,9 @@ type Env struct {
 	// the network stops it: a way that can go on over another leaves each
 	// before.
 	PortLimits func() *udpway.Limits
+	// Sizes, if set, is how large the packets of a way over QUIC are to be there, where larger
+	// ones were lost.
+	Sizes func() *udpway.Sizes
 	// H3Limits is the same of a way over HTTP/3, whose server has one port: what is
 	// left for another there is the device's own.
 	H3Limits func() *udpway.Limits

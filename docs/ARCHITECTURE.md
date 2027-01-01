@@ -1691,6 +1691,19 @@ bytes:
   where that much came it is waited for 3 s. To a server nearer than four routers none
   goes. A distance that was set is taken as it is, and none of this learned of
   it.
+  *A server that was answered lately* (core v0.109.0). Where a server of that /24 or /48 was
+  answered behind a decoy within six hours, a line that stands still for some seconds is likelier
+  than a filter that came to be. So those that were under way together and heard nothing are one
+  there, and none is counted until the distance was measured anew; that the CDN has all of the
+  message and says nothing is not taken for a decoy that arrived; and where so many came to
+  nothing as above none goes to that address, and to it alone, for a minute, then for two, for
+  four, and so on to six hours. Until then seven connections in one pause of a few seconds were
+  enough, after any number of answers, for no decoy to go on the network for six hours (Irancell,
+  January 2027: 28 MB in four minutes behind decoys, a pause, and then every connection stopped
+  after 15 to 35 packets). Measured on a line that stands still for 10 s of every 40, where decoys
+  alone get through: 30 % of the messages answered by v0.108.0 and 86 % by v0.109.0, over
+  connections of 120 to 160 packets, and 10 and 73 % over such of 45 to 58; the first decoy after a
+  pause went at once.
   *Inside the message* (core v0.108.0). A system that copies what a socket is given (Linux
   before 4.17, over a device that takes a packet from one place in memory alone, as the
   phones of some years ago) sends the decoy itself again, and the server answers that: with
@@ -2512,7 +2525,8 @@ Noise channel:
   - *Where an operator slows a line by throwing away* what is over a rate, with
     no queue, a loss does tell something: one of more than 15 % of a round ends
     the beginning, and each try for more.
-  - Packets are as large as before, 1,252 bytes, and are acknowledged as before.
+  - Packets are as large as before, 1,252 bytes (1,200 at the most since core v0.109.0: *Large
+    packets that are lost*, §9.3), and are acknowledged as before.
   - The line in the log that says how a way over QUIC ended, at both ends, has
     the control, how many packets this end sent, how many in a hundred of them
     were lost, and how long an answer took (`control`, `packets sent`, `lost`,
@@ -3490,8 +3504,8 @@ connection is not tied to either. So a way over QUIC goes on over another of
 the server's ports first, with all that is under way on it, before another
 connection is made; and where a port was stopped, the next are left before
 they are: from core v0.83.0 on only where one that began as a call does was
-stopped too (the next paragraph). Only the client does so; the server, and what
-the packets look like, are as they were.
+stopped too (the next paragraph). Only the client does so; the server, but for what
+is said of it below, and what the packets look like are as they were.
 
 - *A silent port.* An answer is due, the ping sent for it is not answered, and
   no packet at all has come on the port since the ping went, for 0.7 s or four
@@ -3509,6 +3523,31 @@ the packets look like, are as they were.
   was lost there again, and its answer waits behind that; the second ping it
   acknowledges at once. Without it, one time in three, the port after a stopped
   one was taken for stopped as well.
+- *The server goes on at once* (`internal/quicgo/moved.go`, core v0.109.0). To
+  the server each port that the client goes on to is the same connection from
+  the same address, where the client's NAT keeps the port that the socket has
+  outside. Some give a socket another for each place that it sends to. Then
+  quic-go took each for a new path: it answered over the one before until the
+  new one was validated (PATH_CHALLENGE, and the next packet after its answer),
+  and kept track of three at a time, each for five seconds. A client that left
+  its ports faster than that was answered at ones that nobody read any more,
+  took the port in use for stopped, learned from that to leave them sooner
+  still, and so on (Irancell, January 2027: 1,116 ports in two hours went
+  silent so, and it left each after 5 to 18 packets). Now the server goes on to
+  another port of the same address with the first packet from there that is
+  newer than all before, and asks nothing of it; to another address, as before.
+  Clients of every version have that from a server that does.
+- *A connection beside one that hears nothing* (`firstMade`,
+  `internal/session/besides.go`, core v0.109.0). QUIC waits ten seconds for its
+  first answer, and where the network loses what its first packet was none
+  comes. So where a way over QUIC straight to a server has heard nothing for
+  1.2 s another connection is begun beside it, from another socket, and so on,
+  until one is made: that stays, and the others are dropped. One that was
+  answered, and is not made, has one beside it after four times as long as its
+  answer took; and all of them end when the first gives up, ten seconds after
+  it began. What goes ahead of them is that of the first again once each of the
+  beginnings had its turn, and so on; and every second round has small first
+  packets (*Large packets that are lost*, below).
 - *What is learned* (`udpway.Limits`). Where the next port answers, the one
   before was stopped; where it does not either, the line may be stalling, and
   where something comes late on the one before, it was slow: nothing is learned
@@ -3562,6 +3601,64 @@ share of messages answered within 3 s, and how long a page takes.
 (The lossy line does 88 to 95 % with nothing stopped.) A line that stands still
 for 4 s of every 30, and one of 60 Mbit/s, do as before, and nothing is learned
 on them.
+
+**Large packets that are lost** (implemented, core v0.109.0). A line of Irancell's into a
+house (January 2027, two hours over QUIC) lost 42 to 47 in a hundred of the large packets that
+the phone sent, 1,292 bytes on the line, at any rate from 2 to 70 KB a second and while answers
+took no longer than else; of the small ones it lost next to none, and a download went well. What
+loses them, and from which size on, is not known: by what it does to connections it is so by
+flow, one of two losing all of them. The first packet of a QUIC connection is a large one, so one
+of two was never answered either.
+
+- *Packets have 1,200 bytes at the most* over this way (`udpway.PacketMost`; 1,240 on the line),
+  the client's and the server's. It costs nothing that could be measured.
+- *Where many are lost all the same smaller ones are tried* (`udpway.Sizer`, told by the
+  congestion control of what becomes of each packet, `internal/session/sizing.go`): where more than
+  20 % of 32 large packets were lost, and answers took less than half as long again as at the
+  soonest (longer, and the line is full), every other one has 1,000 bytes. So both go over the same
+  ports at the same time. Of 64 and 64, where no more than half as many of the smaller ones were
+  lost, all are for 32 packets, and where that holds then too they stay so; else it is 800 bytes'
+  turn, and where that is no better all have 1,200 again, and nothing is tried for an hour. The
+  last step is for a line that lets just so many bytes a second through: of packets of two sizes the
+  smaller find room there more often, and alone they do not. It takes some 250 large packets, a
+  second of an upload of 3 Mbit/s.
+- *What was found is kept* for a day, for the network and the way (`udpway.Sizes`, `sizes-by-way`
+  in the memory): the next connection begins so. Its first packets too, where the server takes
+  them: QUIC has a server drop first packets of less than 1,200 bytes, and one from core v0.109.0
+  takes them from 800 on over a way of its own that is scrambled, and says so in the session's
+  handshake (`noise.SmallFirst`). Where the packets are not scrambled, and seen to be QUIC's, the
+  first have 1,200 always.
+- *A connection that is not answered* gets one beside it whose first packets have 800 bytes (and
+  1,200 where less was found), unless the server is known to take none. One that is made so goes on
+  with such for a while, and then has both tried: where nothing large got through at all it would
+  hear nothing of what is lost.
+- *The log* says what was tried and found, with how many of each size were lost; and at the end of
+  each way over QUIC how large its packets were and how many of the large ones were lost (`packet
+  size`, `large packets lost`). Nothing is tried, or kept, where the user has what is learned of
+  networks off.
+
+Measured with the real programs (January 2027, `lab/flows` on the branch `lab`): 140 ms there and
+back, 3 Mbit/s up, 101 ports, a NAT that gives each a port of its own, and a phone that had learned to
+leave a port after 5 or 12 packets; v0.108.0 and v0.109.0 at both ends by turns on the same machines.
+
+| | v0.108.0 | v0.109.0 |
+|---|---|---|
+| 45 % of the flows lose packets of more than 1,280 bytes: an upload of 3 MB; messages beside it answered within 3 s | 43 to 95 s; 78 % | 9.1 to 9.2 s; 100 % |
+| the same, 72 connects, each of a phone that knows nothing (1.3 s where all is well) | 66 made in 30 s, 25 of them after more than 4 s | 72, the latest after 1.5 s |
+| the same, of more than 1,100 bytes: the first upload, in which the size is found; the next ones | 34 to 93 s; 25 to 72 s | 9 to 16 s; 9.2 to 9.6 s |
+| the same, connects as above | 43 of 48 made | 432 of 432, the latest after 3.8 s |
+| of more than 900 bytes: the first upload | 29 to 77 s | 10 to 21 s |
+| nothing lost: an upload; ports taken for stopped in it | 11 to 12 s; 2 or 3 | 9.1 s; none |
+| nothing lost, and the phone asks for 1 KB every 3 s: packets both ways in 2 minutes | 1,765 to 2,512 | 1,378 to 1,502 |
+| two other uploads fill the line: the upload | 16 to 38 s | 14 to 18 s |
+| of all packets 10, 20 and 30 % lost: the upload, on the average | 15, 39 and 66 s | 13, 22 and 66 s |
+| each port stopped after 1.5 to 4 s: an upload of 4 MB, messages beside it; a download of 8 MB | 21 to 27 s, 78 %; 9 to 19 s, 84 % | 12 s, 100 %; 6.5 s, 100 % |
+| after 26 to 36 packets: messages; a page | 97 %; 4.6 s | 100 %; 3.1 s |
+| half of the flows dead, the rest stopped after 1.5 to 4 s: messages; a page; 24 connects | 93 %; 5.0 s; the latest after 21 s | 95 %; 5.2 s; 6.3 s |
+
+A client of v0.108.0 with a server of v0.109.0 has what the server does for it: the upload where
+nothing is lost takes 9.0 s, and the quiet phone 1,400 packets. One of v0.109.0 with a server of
+v0.108.0 does as v0.108.0 there.
 
 **How much a network lets a connection carry** (implemented, core v0.90.0). Some
 networks stop each connection without a word after so many packets, so many bytes or
@@ -3823,7 +3920,8 @@ three, or 7 with the smaller hello, and one to end.
 - *A smaller hello* (`limits.Hellos`). Where one is stopped after fewer than 60 packets it
   begins as Chrome did (120) before one of its key shares was for quantum computers: with one
   packet, and the answer is one. Whether a filter minds is not known. So none does while one
-  that did hangs, and for a day once two in a row on the network had no answer to it.
+  that did hangs, and for a day once two in a row on the network had no answer to it; those
+  that were under way together are one, the line having stood still for them all (core v0.109.0).
 - *The form that leaves the most room first* (`byRoom`). Of the forms of one kind that are of
   use over short connections the one goes first of which P less what making one takes is the
   most; where none was made in a form yet, disorder is taken for one packet more than whole,
@@ -4065,7 +4163,8 @@ network, or by a user in their own app.
   QUIC's handshake is over a server answers the first address alone that the connection came
   from, and a filter goes by what came first. The next is tried where 2 s brought no answer to
   the connection itself: a text that is a whole packet of QUIC is answered as one by whoever
-  gets it, which says nothing. The one behind which a connection was made last goes first the
+  gets it, which says nothing. (Over QUIC straight to a server since core v0.109.0 where 1.2 s
+  did, beside the one before, and once each had its turn from the first on again, as above.) The one behind which a connection was made last goes first the
   next time on that network, kept between runs; then those that were answered, one time in four at
   the least, whether a connection was made or not; then those hardly tried; and last those left
   without an answer three times and more (core v0.104.0; until then one that was answered with none

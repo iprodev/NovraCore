@@ -15,11 +15,13 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/bbr"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/phase"
 	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/sockmark"
@@ -83,6 +85,7 @@ type QUIC struct {
 	tunnel
 	names     *names.Resolver
 	limits    func() *udpway.Limits // transport.Env.PortLimits
+	sizes     func() *udpway.Sizes  // transport.Env.Sizes
 	firsts    func() transport.Firsts
 	below     transport.Stage
 	server    transport.Address
@@ -92,9 +95,12 @@ type QUIC struct {
 	tls       *tls.Config
 	obfs      string
 	keys      keys
-	untrusted *error
+	untrusted *atomic.Bool
 	logger    *slog.Logger
 }
+
+// errUntrusted is a server that shows another certificate than its own.
+var errUntrusted = errors.New("session quic: the server's certificate is not the one the link names")
 
 func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 	if _, ok := below.(transport.PacketDialer); !ok || !below.Capabilities().Has(transport.CapDatagram) {
@@ -148,7 +154,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 	if err != nil {
 		return nil, err
 	}
-	untrusted := new(error)
+	untrusted := new(atomic.Bool)
 	cfg := &tls.Config{ServerName: name, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13}
 	if len(pins) > 0 {
 		// The server's own certificate: its key is checked, not who
@@ -163,15 +169,15 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 					}
 				}
 			}
-			*untrusted = errors.New("session quic: the server's certificate is not the one the link names")
-			return *untrusted
+			untrusted.Store(true)
+			return errUntrusted
 		}
 	}
 	logger := env.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &QUIC{names: env.Names, limits: env.PortLimits, firsts: env.Firsts,
+	s := &QUIC{names: env.Names, limits: env.PortLimits, sizes: env.Sizes, firsts: env.Firsts,
 		below: below, server: server, ports: ports, every: every, first: opts.First, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
@@ -275,12 +281,14 @@ func H3Config() *quic.Config {
 	}
 }
 
-// QUICConfig is how both ends set QUIC up for the session over it: as for
-// HTTP/3.
+// QUICConfig is how both ends set QUIC up for the session over it: as for HTTP/3, with packets that are
+// no larger than they have to be (udpway.Sizes). Scrambled they are not seen to be QUIC's, and the first
+// ones may have less than the 1200 bytes of QUIC's own rule.
 func QUICConfig(obfs bool) *quic.Config {
 	cfg := H3Config()
+	cfg.InitialPacketSize = udpway.PacketMost // and the scrambling's nonce
 	if obfs {
-		cfg.InitialPacketSize = 1252 // and the scrambling's nonce
+		cfg.MinInitialPacketSize = udpway.PacketLeast
 	}
 	return cfg
 }
@@ -291,16 +299,38 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	if s.first == udpway.FirstOwn {
-		return behindEach(ctx, s.firsts, s.dialBehind)
+	if s.below.Name() != carrier.DirectName {
+		// Over another stage no connection has a flow of its own.
+		if s.first == udpway.FirstOwn {
+			return behindEach(ctx, s.firsts, s.dialBehind)
+		}
+		return s.dialBehind(ctx, beginning{})
 	}
-	return s.dialBehind(ctx, beginning{})
+	begins := []beginning{{}}
+	var firsts transport.Firsts
+	if s.first == udpway.FirstOwn {
+		if s.firsts != nil {
+			firsts = s.firsts()
+		}
+		if len(firsts.List) == 0 {
+			return nil, errNoneWritten
+		}
+		begins = nil
+		for _, r := range firsts.List {
+			begins = append(begins, beginning{name: r.Name, make: r.Make})
+		}
+	}
+	l, by, tried, err := firstMade(ctx, begins, s.dialBehind, func(l *leg) { l.close() })
+	tell(firsts, tried, by, err == nil)
+	return l, err
 }
 
 // dialBehind makes a connection, b ahead of it where that was written for the network, and
 // opens the session's own on it.
 func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
-	phase.Moves(ctx)
+	if !b.again {
+		phase.Moves(ctx)
+	}
 	pc, peer, err := s.socket(ctx, b)
 	if err != nil {
 		return nil, err
@@ -312,12 +342,14 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 	}
 	pc = answers(pc, b)
 	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, peer, s.tls, QUICConfig(s.obfs != ""))
+	cfg := QUICConfig(s.obfs != "")
+	sized := s.sizing(cfg, b)
+	conn, err := tr.Dial(ctx, peer, s.tls, cfg)
 	if err != nil {
 		tr.Close()
 		pc.Close()
-		if *s.untrusted != nil {
-			return nil, *s.untrusted
+		if s.untrusted.Load() {
+			return nil, errUntrusted
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -325,6 +357,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
 	phase.Mark(ctx, phase.Handshake)
+	sized.on(conn)
 	closeAll := func() {
 		conn.CloseWithError(0, "")
 		tr.Close()
@@ -335,18 +368,19 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		closeAll()
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
-	sc := QUICStream(conn, stream)
+	sc := quicStream{stream, conn, sized}
 	if dl, ok := ctx.Deadline(); ok {
 		sc.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { sc.SetDeadline(time.Now()) })
-	secure, agreed, err := s.keys.secure(sc)
+	secure, agreed, err := s.keys.offering(sc, offers|noise.SmallFirst)
 	stop()
 	sc.SetDeadline(time.Time{})
 	if err != nil {
 		closeAll()
 		return nil, handshakeError(ctx, err)
 	}
+	sized.takes(agreed&noise.SmallFirst != 0)
 	l := &leg{conn: secure, raw: sc, shown: b.name, close: func() {
 		sc.Close()
 		closeAll()
@@ -398,18 +432,19 @@ func (p peerFixed) SetWriteBuffer(n int) error {
 // quicStream is a QUIC stream as a connection.
 type quicStream struct {
 	*quic.Stream
-	conn *quic.Conn
+	conn  *quic.Conn
+	sized *sizing // of a client's; nil
 }
 
 // QUICStream makes a stream of conn a net.Conn.
-func QUICStream(conn *quic.Conn, s *quic.Stream) net.Conn { return quicStream{s, conn} }
+func QUICStream(conn *quic.Conn, s *quic.Stream) net.Conn { return quicStream{s, conn, nil} }
 
 func (s quicStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
 func (s quicStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 
 // sent implements sends.
 func (s quicStream) sent() []any {
-	return quicSent(s.conn, bbr.Name)
+	return append(quicSent(s.conn, bbr.Name), s.sized.said()...)
 }
 
 // quicSent is what the log says at the end of a way of what this end sent on its

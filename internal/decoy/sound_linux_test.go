@@ -118,7 +118,7 @@ func TestWhatComesBackBehindADecoy(t *testing.T) {
 				t.Errorf("%s: later: %v after %v", tc.name, err, time.Since(again))
 			}
 		}
-		if c.Arrived() {
+		if arrived(c) {
 			t.Errorf("%s: taken to have arrived", tc.name)
 		}
 		c.Close()
@@ -170,7 +170,7 @@ func TestWhatComesBackBehindADecoy(t *testing.T) {
 	if _, err := d.Write(real); !errors.Is(err, unix.ECONNRESET) && !errors.Is(err, unix.EPIPE) || time.Since(since) > 100*time.Millisecond {
 		t.Errorf("one that is cut goes on after %v: %v", time.Since(since), err)
 	}
-	if d.Close(); d.Arrived() {
+	if d.Close(); arrived(d) {
 		t.Error("one that is cut is taken to have arrived")
 	}
 

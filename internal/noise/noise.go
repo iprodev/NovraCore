@@ -109,6 +109,9 @@ const (
 	// AES: what comes after the handshake is sealed with AES-256-GCM. To be offered where
 	// the processor does that itself alone (FastAES).
 	AES Features = 1 << 8
+	// SmallFirst: the server takes first packets of QUIC's of less than 1200 bytes, over this way
+	// (see the session package). The client may begin so the next time.
+	SmallFirst Features = 1 << 9
 )
 
 // MoreSize is how long what goes with a first message behind the device's name is, if

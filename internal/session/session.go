@@ -316,6 +316,8 @@ type ServerConfig struct {
 	// port, for the gate and the pass.
 	Way  string
 	Port int
+	// SmallFirst says that the way is over QUIC and takes first packets of less than 1200 bytes.
+	SmallFirst bool
 	// OverDNS says that the way is over DNS: a session it carries with
 	// other ways sends its bytes on it only while none of those answers.
 	OverDNS bool
@@ -502,6 +504,9 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 				offer |= noise.Early
 			}
 		}
+	}
+	if cfg.SmallFirst {
+		offer |= noise.SmallFirst
 	}
 	conn, user, agreed, more, err := noise.AcceptMore(rw, cfg.PrivateKey, admit, offer)
 	if err != nil {

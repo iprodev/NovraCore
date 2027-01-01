@@ -96,8 +96,8 @@ func populateConfig(config *Config) *Config {
 		maxIncomingUniStreams = 0
 	}
 	initialPacketSize := min(config.InitialPacketSize, protocol.MaxPacketBufferSize)
-	if initialPacketSize > 0 && initialPacketSize < protocol.MinInitialPacketSize {
-		initialPacketSize = protocol.MinInitialPacketSize
+	if initialPacketSize > 0 && initialPacketSize < uint16(config.minInitialPacketSize()) {
+		initialPacketSize = uint16(config.minInitialPacketSize())
 	}
 	return &Config{
 		GetConfigForClient:               config.GetConfigForClient,
@@ -116,6 +116,7 @@ func populateConfig(config *Config) *Config {
 		TokenStore:                       config.TokenStore,
 		EnableDatagrams:                  config.EnableDatagrams,
 		InitialPacketSize:                initialPacketSize,
+		MinInitialPacketSize:             config.MinInitialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
 		CongestionControl:                config.CongestionControl,

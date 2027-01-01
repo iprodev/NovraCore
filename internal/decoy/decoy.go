@@ -67,8 +67,9 @@ type Conn struct {
 	said   bool
 	err    error
 	judged bool // arrived is known
-	// arrived: the server has the decoy, and took it for the ClientHello.
-	arrived bool
+	// arrived: the server has the decoy, and took it for the ClientHello; surely, as it
+	// answered that.
+	arrived, surely bool
 	// answered: something was read. sound ends the wait for that where the server
 	// has not acknowledged anything either.
 	answered bool
@@ -220,12 +221,13 @@ func Trip(c *net.TCPConn) time.Duration {
 }
 
 // Arrived reports whether the decoy was taken by the server, also once c is
-// closed.
-func (c *Conn) Arrived() bool {
+// closed; and whether that is sure, the server having answered it, or all that is known is that
+// it has everything that was sent, and nothing had to go again.
+func (c *Conn) Arrived() (arrived, surely bool) {
 	c.judge(false)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.arrived
+	return c.arrived, c.surely
 }
 
 // judge notes whether the decoy arrived, once: nothing had to be sent again since it went,
@@ -248,7 +250,8 @@ func (c *Conn) judge(answered bool) {
 	}
 	c.judged = true
 	n, all, ok := again(c.TCPConn)
-	c.arrived = ok && n == c.before && (answered || all)
+	c.surely = ok && n == c.before && answered
+	c.arrived = c.surely || ok && n == c.before && all
 }
 
 // errNothingSent is why nothing of a message went: it may go as it is.

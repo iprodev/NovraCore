@@ -1,6 +1,21 @@
 --- unchanged/config.go
 +++ changed/config.go
-@@ -119,6 +119,7 @@
+@@ -96,8 +96,8 @@
+ 		maxIncomingUniStreams = 0
+ 	}
+ 	initialPacketSize := min(config.InitialPacketSize, protocol.MaxPacketBufferSize)
+-	if initialPacketSize > 0 && initialPacketSize < protocol.MinInitialPacketSize {
+-		initialPacketSize = protocol.MinInitialPacketSize
++	if initialPacketSize > 0 && initialPacketSize < uint16(config.minInitialPacketSize()) {
++		initialPacketSize = uint16(config.minInitialPacketSize())
+ 	}
+ 	return &Config{
+ 		GetConfigForClient:               config.GetConfigForClient,
+@@ -116,9 +116,11 @@
+ 		TokenStore:                       config.TokenStore,
+ 		EnableDatagrams:                  config.EnableDatagrams,
+ 		InitialPacketSize:                initialPacketSize,
++		MinInitialPacketSize:             config.MinInitialPacketSize,
  		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
  		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
  		CongestionControl:                config.CongestionControl,
@@ -10,7 +25,16 @@
  	}
 --- unchanged/config_test.go
 +++ changed/config_test.go
-@@ -86,7 +86,7 @@
+@@ -60,6 +60,8 @@
+ 		// too small
+ 		conf = populateConfig(&Config{InitialPacketSize: 10})
+ 		require.Equal(t, uint16(1200), conf.InitialPacketSize)
++		conf = populateConfig(&Config{InitialPacketSize: 10, MinInitialPacketSize: 900})
++		require.Equal(t, uint16(900), conf.InitialPacketSize)
+ 
+ 		// too large
+ 		conf = populateConfig(&Config{InitialPacketSize: protocol.MaxPacketBufferSize + 1})
+@@ -86,7 +88,7 @@
  		}
  
  		switch fn := typ.Field(i).Name; fn {
@@ -19,9 +43,26 @@
  			// Can't compare functions.
  		case "Versions":
  			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
+@@ -124,6 +126,8 @@
+ 			f.Set(reflect.ValueOf(true))
+ 		case "InitialPacketSize":
+ 			f.Set(reflect.ValueOf(uint16(1350)))
++		case "MinInitialPacketSize":
++			f.Set(reflect.ValueOf(uint16(900)))
+ 		case "DisablePathMTUDiscovery":
+ 			f.Set(reflect.ValueOf(true))
+ 		case "Allow0RTT":
 --- unchanged/connection.go
 +++ changed/connection.go
-@@ -329,6 +329,9 @@
+@@ -178,6 +178,7 @@
+ 	mtuDiscoverer *mtuFinder // initialized after the first write at the configured Initial size
+ 
+ 	maxPayloadSizeEstimate atomic.Uint32
++	packetSize             atomic.Uint32 // SetPacketSize
+ 
+ 	cryptoStreamHandler cryptoStreamHandler
+ 
+@@ -329,6 +330,9 @@
  		s.qlogger,
  		s.logger,
  	)
@@ -31,7 +72,7 @@
  	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
  	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
  	params := &wire.TransportParameters{
-@@ -469,6 +472,9 @@
+@@ -469,6 +473,9 @@
  		s.qlogger,
  		s.logger,
  	)
@@ -41,37 +82,26 @@
  	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
  	params := &wire.TransportParameters{
  		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
-@@ -917,6 +923,12 @@
- 	return startTime
- }
- 
-+func onlyPortDiffers(a, b net.Addr) bool {
-+	x, ok := a.(*net.UDPAddr)
-+	y, ok2 := b.(*net.UDPAddr)
-+	return ok && ok2 && x.IP.Equal(y.IP) && x.Zone == y.Zone && x.Port != y.Port
-+}
-+
- func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
- 	// The connection is registered with the Transport, since it was probed before switching to it.
- 	if h, ok := c.connIDGenerator.Handler((*packetHandlerMap)(tr)); ok {
-@@ -1326,6 +1338,16 @@
- 		return true, err
+@@ -1301,6 +1308,9 @@
+ 	if !checkPath {
+ 		return true, nil
  	}
- 	c.framer.QueueNewToken(token)
-+	if c.config.NewCongestionController != nil && onlyPortDiffers(c.conn.RemoteAddr(), p.remoteAddr) {
-+		// A change of the port alone is most often a NAT's, and here one that Novra's client made
-+		// itself: what is known of the path holds, and what is under way to the port before
-+		// arrives (RFC 9000, section 9.4).
-+		c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
-+		if c.qlogger != nil {
-+			c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
-+		}
++	if isNonProbing && c.goOnTo(p, pn) {
 +		return true, nil
 +	}
- 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
- 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize, c.conn.capabilities().ECN)
- 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
-@@ -2693,6 +2715,9 @@
+ 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
+ 	if len(frames) > 0 {
+ 		probe, buf, err := c.packer.PackPathProbePacket(destConnID, frames, c.version)
+@@ -1361,7 +1371,7 @@
+ 	}
+ 
+ 	// A server must discard Initial packets carried in UDP datagrams smaller than 1200 bytes.
+-	if c.perspective == protocol.PerspectiveServer && hdr.Type == protocol.PacketTypeInitial && datagramSize < protocol.MinInitialPacketSize {
++	if c.perspective == protocol.PerspectiveServer && hdr.Type == protocol.PacketTypeInitial && datagramSize < c.config.minInitialPacketSize() {
+ 		if c.qlogger != nil {
+ 			c.qlogger.RecordEvent(qlog.PacketDropped{
+ 				Header: qlog.PacketHeader{
+@@ -2693,6 +2703,9 @@
  	if !c.handshakeConfirmed {
  		packet, err := c.packer.PackCoalescedPacket(false, c.maxPacketSize(), now, c.version)
  		if err != nil || packet == nil {
@@ -81,7 +111,7 @@
  			return err
  		}
  		if !c.sentFirstPacket && c.perspective == protocol.PerspectiveClient && c.qlogger != nil {
-@@ -2732,6 +2757,7 @@
+@@ -2732,6 +2745,7 @@
  		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
  			if err == errNothingToPack {
  				buf.Release()
@@ -89,7 +119,7 @@
  				return nil
  			}
  			return err
-@@ -2772,6 +2798,7 @@
+@@ -2772,6 +2786,7 @@
  			if err != errNothingToPack {
  				return err
  			}
@@ -97,7 +127,7 @@
  			if buf.Len() == 0 {
  				buf.Release()
  				return nil
-@@ -2823,6 +2850,14 @@
+@@ -2823,6 +2838,14 @@
  	}
  }
  
@@ -112,6 +142,16 @@
  func (c *Conn) resetPacingDeadline() {
  	deadline := c.sentPacketHandler.TimeUntilSend()
  	if deadline.IsZero() {
+@@ -3051,6 +3074,9 @@
+ }
+ 
+ func (c *Conn) maxPacketSize() protocol.ByteCount {
++	if size := c.packetSize.Load(); size > 0 {
++		return protocol.ByteCount(size)
++	}
+ 	if c.perspective == protocol.PerspectiveServer && c.peerParams.Load() == nil {
+ 		// Use 1200-byte server packets until we've received the client's transport parameters.
+ 		return protocol.MinInitialPacketSize
 --- unchanged/interface.go
 +++ changed/interface.go
 @@ -27,6 +27,13 @@
@@ -128,7 +168,18 @@
  // CongestionControlAlgorithm is a congestion control algorithm.
  type CongestionControlAlgorithm = congestion.Algorithm
  
-@@ -209,6 +216,9 @@
+@@ -194,6 +201,10 @@
+ 	// a "message too long" error at that size fails the handshake instead.
+ 	// Values below 1200 are invalid.
+ 	InitialPacketSize uint16
++	// MinInitialPacketSize, if set, takes the place of the 1200 bytes that an Initial packet is to have
++	// at the least: a server takes them from that size on, and a client may send them so
++	// (InitialPacketSize). (Novra's.)
++	MinInitialPacketSize uint16
+ 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
+ 	// This allows the sending of QUIC packets that fully utilize the available MTU of the path.
+ 	// Path MTU discovery is only available on systems that allow setting of the Don't Fragment (DF) bit.
+@@ -209,6 +220,9 @@
  	// CongestionControl is the congestion control algorithm used for sending.
  	// The default is NewReno.
  	CongestionControl CongestionControlAlgorithm
@@ -632,9 +683,64 @@
  
  // only print warnings about the UDP receive buffer size once
  var setBufferWarningOnce sync.Once
+--- unchanged/moved.go
++++ changed/moved.go
+@@ -0,0 +1,52 @@
++package quic
++
++import (
++	"net"
++	"slices"
++
++	"github.com/quic-go/quic-go/internal/protocol"
++)
++
++// (This file is Novra's.)
++
++// goOnTo has what goes from now on go to where the packet pn came from, where that is another port of
++// the client's address and no newer packet came before it; it is false where it is another address, which
++// is to be validated first.
++//
++// That the port alone changes is most often a NAT's doing, and here the client's own: it leaves each of
++// the server's ports for another before the network stops it, several times a second where much goes
++// either way, and a NAT may give each a port of its own. What waited for the new one to be validated
++// (three at the most, within five seconds) went to one that nobody read any more meanwhile. Nothing goes
++// so to an address that did not take part in the handshake; what is known of the path holds, and what is
++// under way to the port before arrives (RFC 9000, section 9.4).
++func (c *Conn) goOnTo(p receivedPacket, pn protocol.PacketNumber) bool {
++	if c.config.NewCongestionController == nil || !onlyPortDiffers(c.conn.RemoteAddr(), p.remoteAddr) {
++		return false
++	}
++	c.pathManager.forget(p.remoteAddr)
++	if pn != c.largestRcvdAppData {
++		return true // it was under way from the port before
++	}
++	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
++	if c.qlogger != nil {
++		c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
++	}
++	return true
++}
++
++func onlyPortDiffers(a, b net.Addr) bool {
++	x, ok := a.(*net.UDPAddr)
++	y, ok2 := b.(*net.UDPAddr)
++	return ok && ok2 && x.IP.Equal(y.IP) && x.Zone == y.Zone && x.Port != y.Port
++}
++
++// forget has the path to addr, which is not to be validated, be none of the few that are kept track of.
++func (pm *pathManager) forget(addr net.Addr) {
++	pm.paths = slices.DeleteFunc(pm.paths, func(p *path) bool {
++		if !addrsEqual(p.addr, addr) {
++			return false
++		}
++		pm.retireConnID(p.id)
++		return true
++	})
++}
 --- unchanged/moved_test.go
 +++ changed/moved_test.go
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,305 @@
 +package quic
 +
 +import (
@@ -648,10 +754,14 @@
 +	"io"
 +	"math/big"
 +	"net"
++	"slices"
 +	"sync"
 +	"sync/atomic"
 +	"testing"
 +	"time"
++
++	"github.com/quic-go/quic-go/qlog"
++	"github.com/quic-go/quic-go/qlogwriter"
 +)
 +
 +// (This file is Novra's.)
@@ -682,6 +792,11 @@
 +	mu     sync.Mutex
 +	client net.Addr
 +	out    *net.UDPConn
++	// alone: what still comes to the ones before is lost, and counted. holds: what comes from the
++	// client waits, and goes from the one there was then once it is let go.
++	alone, holds bool
++	lost         int
++	held         []func()
 +}
 +
 +func newNAT(t *testing.T, server net.Addr) *nat {
@@ -701,7 +816,12 @@
 +			}
 +			n.mu.Lock()
 +			n.client = addr
-+			n.out.WriteTo(buf[:k], n.server)
++			if n.holds {
++				out, b := n.out, slices.Clone(buf[:k])
++				n.held = append(n.held, func() { out.WriteTo(b, n.server) })
++			} else {
++				n.out.WriteTo(buf[:k], n.server)
++			}
 +			n.mu.Unlock()
 +		}
 +	}()
@@ -709,7 +829,7 @@
 +}
 +
 +// from has what comes now go on from another port, of the address ip. What still comes to the
-+// one before is passed on.
++// one before is passed on, unless it is the one alone.
 +func (n *nat) from(ip string) {
 +	out, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip)})
 +	if err != nil {
@@ -726,9 +846,14 @@
 +				return
 +			}
 +			n.mu.Lock()
-+			client := n.client
++			client, lost := n.client, n.alone && n.out != out
++			if lost {
++				n.lost++
++			}
 +			n.mu.Unlock()
-+			n.in.WriteTo(buf[:k], client)
++			if !lost {
++				n.in.WriteTo(buf[:k], client)
++			}
 +		}
 +	}()
 +}
@@ -816,6 +941,254 @@
 +		t.Error("the one made for the other path is told of nothing")
 +	}
 +}
++
++// challenges counts the PATH_CHALLENGE frames that a connection sends.
++type challenges struct{ atomic.Int64 }
++
++func (c *challenges) AddProducer() qlogwriter.Recorder { return c }
++func (c *challenges) Close() error                     { return nil }
++func (c *challenges) RecordEvent(e qlogwriter.Event) {
++	if sent, ok := e.(qlog.PacketSent); ok {
++		for _, f := range sent.Frames {
++			if _, ok := f.Frame.(*qlog.PathChallengeFrame); ok {
++				c.Add(1)
++			}
++		}
++	}
++}
++
++// A server goes on to another port of its client's address with the first packet from there, and asks
++// nothing of it: a client that changes it with every word has each answered, though nobody reads the
++// ports before any more. What was under way from the one before does not take it back.
++func TestAnotherPortIsGoneOnToAtOnce(t *testing.T) {
++	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
++	defer cancel()
++	var sent atomic.Int64
++	var asked challenges
++	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificateFor(t)}, NextProtos: []string{"t"}}, &Config{
++		NewCongestionController: func() CongestionController { return openController{&sent} },
++		Tracer:                  func(context.Context, bool, ConnectionID) qlogwriter.Trace { return &asked },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	go func() {
++		conn, err := ln.Accept(ctx)
++		if err != nil {
++			return
++		}
++		if str, err := conn.AcceptStream(ctx); err == nil {
++			io.Copy(str, str)
++		}
++	}()
++	n := newNAT(t, ln.Addr())
++	conn, err := DialAddr(ctx, n.in.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, ServerName: "t.test", NextProtos: []string{"t"}}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.CloseWithError(0, "")
++	str, err := conn.OpenStreamSync(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	say := func(s string) {
++		t.Helper()
++		if _, err := str.Write([]byte(s)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	answered := func(s string) {
++		t.Helper()
++		str.SetReadDeadline(time.Now().Add(time.Second))
++		got := make([]byte, len(s))
++		if _, err := io.ReadFull(str, got); err != nil || string(got) != s {
++			t.Fatalf("the answer to %q is %q: %v", s, got, err)
++		}
++	}
++	say("here")
++	answered("here")
++	n.mu.Lock()
++	n.alone = true
++	n.mu.Unlock()
++	for range 20 {
++		time.Sleep(30 * time.Millisecond) // what was had is said of itself by then
++		n.from("127.0.0.1")
++		say("and here")
++		answered("and here")
++	}
++
++	time.Sleep(30 * time.Millisecond)
++	n.mu.Lock()
++	n.holds = true
++	n.mu.Unlock()
++	say("late, ")
++	time.Sleep(10 * time.Millisecond)
++	n.mu.Lock()
++	n.holds = false
++	n.mu.Unlock()
++	n.from("127.0.0.1")
++	say("and soon")
++	time.Sleep(10 * time.Millisecond)
++	n.mu.Lock()
++	for _, goes := range n.held {
++		goes()
++	}
++	n.mu.Unlock()
++	answered("late, and soon")
++
++	if k := asked.Load(); k != 0 {
++		t.Errorf("%d times another port was to be validated", k)
++	}
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	if n.lost > 2 {
++		t.Errorf("%d answers went to ports that nobody reads any more", n.lost)
++	}
++}
+--- unchanged/packet_size.go
++++ changed/packet_size.go
+@@ -0,0 +1,21 @@
++package quic
++
++import "github.com/quic-go/quic-go/internal/protocol"
++
++// (This file is Novra's.)
++
++// SetPacketSize has packets of size bytes at the most be sent from now on, larger or smaller than the
++// first ones were, and whatever the path was found to take; 0 takes that back. It is for a connection that
++// is made. A congestion control from outside may call it, too, as it is told of a packet: it goes for the
++// next.
++func (c *Conn) SetPacketSize(size int) {
++	c.packetSize.Store(uint32(min(size, protocol.MaxPacketBufferSize)))
++}
++
++// minInitialPacketSize is how many bytes an Initial packet is to have at the least.
++func (c *Config) minInitialPacketSize() protocol.ByteCount {
++	if c.MinInitialPacketSize == 0 {
++		return protocol.MinInitialPacketSize
++	}
++	return protocol.ByteCount(c.MinInitialPacketSize)
++}
+--- unchanged/packet_size_test.go
++++ changed/packet_size_test.go
+@@ -0,0 +1,116 @@
++package quic
++
++import (
++	"context"
++	"crypto/tls"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++// (This file is Novra's.)
++
++// sized is a client's socket that keeps how large the packets are that go.
++type sized struct {
++	net.PacketConn
++	mu   sync.Mutex
++	most int
++	all  int
++}
++
++func (s *sized) WriteTo(b []byte, to net.Addr) (int, error) {
++	s.mu.Lock()
++	s.most = max(s.most, len(b))
++	s.all++
++	s.mu.Unlock()
++	return s.PacketConn.WriteTo(b, to)
++}
++
++// largest is that of those since it was last asked.
++func (s *sized) largest() int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	most := s.most
++	s.most = 0
++	return most
++}
++
++// A server that was told so takes Initial packets of less than 1200 bytes, and no other does; and a
++// connection's packets can be made smaller, and larger again, while it goes.
++func TestSmallerPackets(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		least, first uint16
++		made         bool
++	}{
++		{"both told", 800, 800, true},
++		{"larger than the least", 800, 1000, true},
++		{"the client alone", 0, 1000, false},
++		{"too small", 1000, 800, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificateFor(t)}, NextProtos: []string{"t"}}, &Config{MinInitialPacketSize: tc.least})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer ln.Close()
++			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer pc.Close()
++			out := &sized{PacketConn: pc}
++			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
++			defer cancel()
++			soon := ctx
++			if !tc.made {
++				soon, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
++				defer cancel()
++			}
++			conn, err := Dial(soon, out, ln.Addr(), &tls.Config{InsecureSkipVerify: true, ServerName: "t.test", NextProtos: []string{"t"}}, &Config{InitialPacketSize: tc.first, MinInitialPacketSize: tc.first})
++			if most := out.largest(); most != int(tc.first) {
++				t.Errorf("the first packets have %d bytes", most)
++			}
++			if !tc.made {
++				if err == nil {
++					t.Error("it was made")
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.CloseWithError(0, "")
++			far, err := ln.Accept(ctx)
++			if err != nil {
++				t.Fatal(err)
++			}
++			go func() {
++				if str, err := far.AcceptStream(ctx); err == nil {
++					io.Copy(str, str)
++				}
++			}()
++			str, err := conn.OpenStreamSync(ctx)
++			if err != nil {
++				t.Fatal(err)
++			}
++			str.SetDeadline(time.Now().Add(10 * time.Second))
++			said := make([]byte, 20_000)
++			for _, most := range []int{0, 600, 700, 1300, 0} {
++				conn.SetPacketSize(most)
++				out.largest()
++				if _, err := str.Write(said); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := io.ReadFull(str, make([]byte, len(said))); err != nil {
++					t.Fatal(err)
++				}
++				if got, want := out.largest(), most; got != want && want > 0 || want == 0 && got < int(tc.first) {
++					t.Errorf("with %d at the most the largest has %d bytes", most, got)
++				}
++			}
++		})
++	}
++}
 --- unchanged/send_queue.go
 +++ changed/send_queue.go
 @@ -32,7 +32,10 @@
@@ -830,3 +1203,14 @@
  
  func newSendQueue(conn sendConn) sender {
  	return &sendQueue{
+--- unchanged/server.go
++++ changed/server.go
+@@ -511,7 +511,7 @@
+ 		s.logger.Debugf("Error parsing packet: %s", err)
+ 		return false
+ 	}
+-	if hdr.Type == protocol.PacketTypeInitial && p.Size() < protocol.MinInitialPacketSize {
++	if hdr.Type == protocol.PacketTypeInitial && p.Size() < s.config.minInitialPacketSize() {
+ 		s.logger.Debugf("Dropping a packet that is too small to be a valid Initial (%d bytes)", p.Size())
+ 		if s.qlogger != nil {
+ 			s.qlogger.RecordEvent(qlog.PacketDropped{

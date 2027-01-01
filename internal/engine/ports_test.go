@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -87,6 +88,54 @@ func TestPortLimitsAreKeptByNetworkAndWay(t *testing.T) {
 		"wifi 1a2b":     {plain.Digest(): learned(20, now.Add(-time.Hour))},
 	}; !reflect.DeepEqual(kept, want) {
 		t.Errorf("kept %+v, want %+v", kept, want)
+	}
+}
+
+// How large the packets are to be that go over QUIC is known by network and way too, for a day, and of no
+// other way there; nothing is where the user turned it off.
+func TestPacketSizesAreKeptByNetworkAndWay(t *testing.T) {
+	one := novraChain(t, "quic", map[string]any{"server": "s.example.org:443"})
+	other := novraChain(t, "quic", map[string]any{"server": "o.example.org:443"})
+	found := func(size int, ago time.Duration) udpway.Sized {
+		return udpway.Sized{Size: size, At: time.Now().Add(-ago).UTC().Truncate(time.Second), Takes: true}
+	}
+	mem := &keptMemory{}
+	want := map[string]map[string]udpway.Sized{"mobile 432-35": {one.Digest(): found(1000, time.Hour)}, "wifi 1a2b": {one.Digest(): found(800, 2*time.Hour)}}
+	all := maps.Clone(want)
+	all["wifi old"] = map[string]udpway.Sized{one.Digest(): found(800, 25*time.Hour)}
+	raw, _ := json.Marshal(all)
+	mem.Keep(sizesName, raw)
+	network := ""
+	e := New(Config{Memory: mem, Network: func() string { return network }})
+	on := func(name string, c config.Chain) *udpway.Sizes {
+		network = name
+		e.onNetwork.at = time.Time{} // looked at anew
+		return e.envAlone(c).Sizes()
+	}
+	for _, tc := range []struct {
+		network     string
+		c           config.Chain
+		size, first int
+	}{
+		{"mobile 432-35", one, 1000, 1000}, {"mobile 432-35", other, 1200, 1200},
+		{"wifi 1a2b", one, 800, 800}, {"wifi old", one, 1200, 1200}, {"wifi new", one, 1200, 1200},
+	} {
+		s := on(tc.network, tc.c)
+		if s.Size() != tc.size || s.First(false) != tc.first || on(tc.network, tc.c) != s {
+			t.Errorf("on %q packets have %d bytes, the first %d; not %d and %d", tc.network, s.Size(), s.First(false), tc.size, tc.first)
+		}
+	}
+	if on("mobile 432-35", novraChain(t, "tls", map[string]any{"server": "s.example.org:443"})) != nil {
+		t.Error("something is known of a way over TCP")
+	}
+	e.limits.sizes.keep(e)
+	var kept map[string]map[string]udpway.Sized
+	if err := json.Unmarshal(mem.Kept(sizesName), &kept); err != nil || !reflect.DeepEqual(kept, want) {
+		t.Errorf("kept %+v, %v; want %+v", kept, err, want)
+	}
+	e.ApplyWays(config.WaysSettings{Learn: config.LearnOff})
+	if on("mobile 432-35", one) != nil {
+		t.Error("it is learned though the user turned that off")
 	}
 }
 

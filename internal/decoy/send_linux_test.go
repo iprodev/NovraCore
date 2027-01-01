@@ -500,7 +500,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			t.Errorf("%s: the filter reads %q, want %q", tc.name, name, tc.sees)
 		}
 		mu.Unlock()
-		if d, ok := c.(*decoy.Conn); ok && d.Arrived() && tc.sees == seenName {
+		if d, ok := c.(*decoy.Conn); ok && arrived(d) && tc.sees == seenName {
 			t.Errorf("%s: taken to have arrived", tc.name)
 		}
 		t.Logf("%s: the handshake took %v", tc.name, took.Round(time.Millisecond))
@@ -522,8 +522,8 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			t.Fatal(err)
 		}
 		c = decoy.Client(raw.(*net.TCPConn), fake, 13)
-		if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || !c.Arrived() {
-			t.Errorf("a handshake with a decoy that arrived, the first packet lost: %v: %v, known to have: %v", lost, err, c.Arrived())
+		if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || !surely(c) {
+			t.Errorf("a handshake with a decoy that arrived, the first packet lost: %v: %v, known to have: %v", lost, err, arrived(c))
 		}
 		if name := <-asked; name != seenName {
 			t.Errorf("the server was asked for %q", name)
@@ -552,8 +552,8 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		t.Fatal(err)
 	}
 	c = decoy.Client(raw.(*net.TCPConn), fake, 11)
-	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || errors.Is(err, unix.ECONNRESET) || c.Arrived() {
-		t.Errorf("a server that refuses: %v, the decoy taken to have arrived: %v", err, c.Arrived())
+	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || errors.Is(err, unix.ECONNRESET) || arrived(c) {
+		t.Errorf("a server that refuses: %v, the decoy taken to have arrived: %v", err, arrived(c))
 	}
 
 	// One whose connection a filter resets, for its name, did not.
@@ -589,7 +589,12 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	c = decoy.Client(raw.(*net.TCPConn), fake, 11)
-	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); !errors.Is(err, unix.ECONNRESET) || c.Arrived() {
-		t.Errorf("a connection that is reset: %v, the decoy taken to have arrived: %v", err, c.Arrived())
+	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); !errors.Is(err, unix.ECONNRESET) || arrived(c) {
+		t.Errorf("a connection that is reset: %v, the decoy taken to have arrived: %v", err, arrived(c))
 	}
 }
+
+// arrived reports whether the decoy on c is taken to have arrived, and surely, whether that is as
+// the server answered it.
+func arrived(c *decoy.Conn) bool { it, _ := c.Arrived(); return it }
+func surely(c *decoy.Conn) bool  { _, it := c.Arrived(); return it }

@@ -348,6 +348,7 @@ func (s *Server) open(ctx context.Context, in Inbound, cfg session.ServerConfig)
 		}
 		tlsConf := cert.config.Clone()
 		tlsConf.NextProtos, tlsConf.MinVersion = []string{"h3"}, tls.VersionTLS13
+		cfg.SmallFirst = in.Obfs != ""
 		q := &quicInbound{tls: tlsConf, obfs: in.Obfs, session: cfg, handle: s.handle, log: s.log.With("component", "quic")}
 		s.log.Info("serving QUIC", "listen", socks.LocalAddr().String(), "ports", in.Ports, "obfs", in.Obfs != "")
 		return func() error { return q.serve(ctx, socks) }, []io.Closer{socks}, nil
