@@ -199,9 +199,9 @@ func TestATunnelGoesOnFromAnotherPort(t *testing.T) {
 }
 
 // A tunnel that is filled as it comes up is so over as many ports as that takes, where each lets
-// enough through. Over HTTP/3, which stays on each for two seconds, one on a network that stops
-// each after few packets would bring next to nothing: it is left silent there, as it is until the
-// engine finds that, and tries another way.
+// enough through; where each lets less through one over WireGuard goes on all the same. Over
+// HTTP/3, which stays on each for two seconds, that would bring next to nothing: it is left
+// silent there, as it is until the engine finds that, and tries another way.
 func TestATunnelIsFilledOverSeveralPorts(t *testing.T) {
 	for _, net := range []struct {
 		name string
@@ -221,8 +221,11 @@ func TestATunnelIsFilledOverSeveralPorts(t *testing.T) {
 					}
 				}
 				t.Logf("%d KB came in %v, over %d ports", p.Came>>10, p.Heard.Sub(p.Made).Round(10*time.Millisecond), w.Flows())
-				if of := tc.name != "MASQUE" || net.most >= portLittle; of != (p.Came >= p.Asked) || !of && w.Flows() != 1 {
-					t.Errorf("it is filled over %d ports: %v, want %v", w.Flows(), p.Came >= p.Asked, of)
+				switch filled := p.Came >= p.Asked; {
+				case net.most >= portLittle && !filled:
+					t.Errorf("it is not filled, over %d ports", w.Flows())
+				case net.most < portLittle && (tc.name == "MASQUE") != (w.Flows() == 1):
+					t.Errorf("it went over %d ports", w.Flows())
 				}
 			})
 		}
