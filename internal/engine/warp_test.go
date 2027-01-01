@@ -514,27 +514,35 @@ func TestInWhichFormWireGuardGoes(t *testing.T) {
 // Over a network that stops each flow over UDP without a word after 16 datagrams, or ten
 // seconds, a tunnel to WARP stays up, and what goes through it goes on.
 func TestATunnelToWARPStaysUp(t *testing.T) {
-	quic, overQUIC := overMASQUE(t)
-	wg, overWG := overWireGuard(t)
 	for _, tc := range []struct {
-		name     string
-		stage    string
-		options  map[string]any
-		endpoint string
-		most     int
+		name  string
+		stage string
+		most  int
 	}{
-		{"WireGuard, 16 datagrams", exit.WarpWGName, overWG, wg.Endpoint, 16},
-		{"WireGuard, 10 seconds", exit.WarpWGName, overWG, wg.Endpoint, 1 << 30},
-		{"MASQUE, 10 seconds", exit.WarpMASQUEName, overQUIC, quic.Endpoint, 1 << 30},
+		{"WireGuard, 16 datagrams", exit.WarpWGName, 16},
+		{"WireGuard, 10 seconds", exit.WarpWGName, 1 << 30},
+		{"MASQUE, 10 seconds", exit.WarpMASQUEName, 1 << 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := testpeer.Between(t, tc.endpoint, func(f *testpeer.Flow, _ bool, _ []byte) bool {
+			// Each has a far end of its own. One that had a hundred connections from the same
+			// address a moment ago keeps what is left of them for a minute, and drops, without
+			// a word, every other one that another stack begins from a port of theirs.
+			var endpoint string
+			var options map[string]any
+			if tc.stage == exit.WarpWGName {
+				peer, o := overWireGuard(t)
+				endpoint, options = peer.Endpoint, o
+			} else {
+				peer, o := overMASQUE(t)
+				endpoint, options = peer.Endpoint, o
+			}
+			w := testpeer.Between(t, endpoint, func(f *testpeer.Flow, _ bool, _ []byte) bool {
 				return f.Packets < tc.most && time.Since(f.Began) < 10*time.Second
 			})
 			front := netip.MustParseAddrPort(w.Addr)
 			b := newWARPBench(t, places.Lists{HTTP3: at(front), WireGuard: at(front)})
 			setKnobs(func() { provesSilent, provesDoubt = 2500*time.Millisecond, 1200*time.Millisecond })
-			s, took := b.connect(t, warpProfile(tc.stage, tc.options, front))
+			s, took := b.connect(t, warpProfile(tc.stage, options, front))
 			if s.State != StateConnected {
 				t.Fatalf("%s after %v: %s\n%s", s.State, took, s.Error, b.logged.String())
 			}
