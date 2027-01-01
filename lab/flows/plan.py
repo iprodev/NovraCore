@@ -41,11 +41,21 @@ nets = {
     'connectswell': ('connects', '12 2', ''),
     'connectsshut': ('connects', '2 2', '-dead 1'),
 }
+turns = {
+    'count': '-rule count -count 67-85', 'count26': '-rule count -count 26-36', 'deadcount': '-dead 0.5 -rule count -count 67-85',
+    'hard': hard, 'time': '-rule time -till 1.5s-4s', 'well': '', 'upcount': '-upload 1 -rule count -count 67-85', 'downcount': '-download 2 -rule count -count 67-85',
+}
 only = [x for x in open(sys.argv[1]).read().split() if x] if len(sys.argv) > 1 else []
 versions = [x[2:] for x in only if x.startswith('v:')] or ['108', 'new']
 names = [x for x in only if not x.startswith('v:')] or [x for x in nets if not x.startswith(('slow', 'kept'))]
 out = []
+for n in [x for x in names if x.startswith('turns:')]:
+    _, net, vs, jobs = n.split(':') # turns:NET:a,b,c:JOBS
+    for j in range(int(jobs)):
+        out.append({'v': vs, 'net': 'turns-%s-%d' % (net, j + 1), 'cmd': 'turns.sh %s %s 4 %s' % (vs, net, turns[net])})
 for n in names:
+    if n.startswith('turns:'):
+        continue
     script, runs, flags = nets[n]
     for v in versions:
         if (v == 'trace') != (script in ('slow', 'kept')) and 'trace' in versions:

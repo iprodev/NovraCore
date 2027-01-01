@@ -31,6 +31,12 @@ jobs:
           # And one that tells of every packet, for slow.sh.
           cp -r core-new core-trace
           if (cd core-trace && git apply ../lab/lab/flows/trace.patch); then vs="108 new trace"; else vs="108 new"; fi
+          # And others, each of a patch.
+          for p in lab/lab/flows/*.patch; do
+            v=$(basename "$p" .patch); [ "$v" = trace ] && continue
+            cp -r core-new "core-$v"
+            if (cd "core-$v" && git apply "../$p"); then vs="$vs $v"; fi
+          done
           for v in $vs; do
             { cat lab/lab/phone/go.mod; echo; echo "replace github.com/iprodev/novracore => $PWD/core-$v"; } > /tmp/phone-$v.mod
             cp core-$v/go.sum /tmp/phone-$v.sum
