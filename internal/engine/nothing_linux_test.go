@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -191,7 +192,9 @@ func TestASilentNetworkAndThenOneWay(t *testing.T) {
 	}
 	b.open("ssh")
 	took := b.until(t, "connected", 10*time.Second, func() bool { return b.e.Status().State == StateConnected })
-	if text := b.log.String(); strings.Count(text, `msg="trying a chain"`) != 4 || !strings.Contains(text, `chain="relay > ssh > direct" on=mobile operator=432-35`) {
+	connected := regexp.MustCompile(`msg=connected .* chain="relay > ssh > direct" socks5=\S+ on=mobile operator=432-35\n`)
+	b.until(t, "the line of it", time.Second, func() bool { return connected.MatchString(b.log.String()) })
+	if text := b.log.String(); strings.Count(text, `msg="trying a chain"`) != 4 {
 		t.Errorf("the log of what was answered and connected:\n%s", text)
 	}
 	t.Logf("connected over %s %v after it was answered", b.e.Status().Chain, took.Round(10*time.Millisecond))
