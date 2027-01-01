@@ -8,6 +8,9 @@ if WIN: PROGRAMS={'Chrome':r'C:\Program Files\Google\Chrome\Application\chrome.e
 else: PROGRAMS={'Chrome':'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','Edge':'/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'}
 SITES={'www.example.com':('/','Example Domain','direct'),'www.iana.org':('/','Internet Assigned','direct'),'www.cloudflare.com':('/cdn-cgi/trace','colo=','through the tunnel')}
 DIRECT='["example.com","iana.org"]'
+if os.environ.get('FAR'): # one alone goes directly, so that the program looks for names
+    DIRECT='["iana.org"]'; SITES['www.example.com']=('/','Example Domain','through the tunnel')
+FRESH=int(os.environ.get('FRESH','0')) # so many connections anew, each with a browser's pages first
 def sh(*a,check=False,timeout=90,inp=None):
     try: p=subprocess.run(a,input=inp,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout)
     except subprocess.TimeoutExpired: return 'timeout'
@@ -127,8 +130,15 @@ def main(v):
             change=lambda on: sh('networksetup',*(('-setv6manual',name,'2001:db8:77::2','64','2001:db8:77::1') if on else ('-setv6off',name)))
         for _ in range(2):
             print('     ',change(True)[:300]); gives('one with IPv6'); print('     ',change(False)[:300]); gives('a network without IPv6')
-    for n in ([] if only else SITES):
-        k=1 if SITES[n][2]=='direct' else 2
+    if FRESH:
+        "what the first pages after connecting take, in a browser, of a site through the tunnel"
+        x=next(p for p in PROGRAMS.values() if os.path.exists(p))
+        for i in range(3):
+            took,r=browser(x,'www.cloudflare.com',d,i); print('   page %d after connecting: %.1f s, %s'%(i+1,took,r),flush=True)
+        for l in read().splitlines():
+            if 'nothing over IPv6' in l: print('  ',l[l.index('level='):][:200])
+    for n in ([] if only or FRESH else SITES):
+        k=1 if SITES[n][2]=='direct' or os.environ.get('FAR') else 2
         say('curl',n,[curl(n) for _ in range(20//k)])
         say('one that tries 6 first',n,[first6(n) for _ in range(20//k)])
         for b,x in PROGRAMS.items():

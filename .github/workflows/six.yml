@@ -1,0 +1,81 @@
+name: six
+# A server without IPv6, ports that are used again, and very many flows of datagrams: two versions of the program
+# on a network made here, and on Windows and a Mac with real sites (lab/six).
+on:
+  push:
+    branches: [lab]
+    paths: [lab/six/*, .github/workflows/six.yml]
+permissions:
+  contents: read
+env:
+  WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+  WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - {name: no IPv6, env: "SERVER6=none CHROME=12", v: 109 now}
+          - {name: no IPv6 as in a container, env: "SERVER6=docker CHROME=12", v: 109 now}
+          - {name: IPv6 that leads nowhere, env: "SERVER6=dead CHROME=4", v: 109 now}
+          - {name: IPv6, env: "SERVER6=has CHROME=12", v: 109 now}
+          - {name: first pages without IPv6, env: "SERVER6=none FRESH=3", v: 109 now now now}
+          - {name: first pages where it leads nowhere, env: "SERVER6=dead FRESH=5", v: 109 now now now}
+          - {name: ports again, env: "REUSE=4000", v: 109 now}
+          - {name: many destinations, env: "FLOOD=1000", v: 109 now 109 now}
+          - {name: many pages, env: "PAGES=240", v: now 109 now}
+    name: ${{ matrix.run.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: lab}
+      - uses: actions/checkout@v7
+        with: {ref: old-three, path: now}
+      - uses: actions/checkout@v7
+        with: {ref: v0.109.0, path: before}
+      - uses: actions/setup-go@v7
+        with: {go-version-file: now/go.mod, cache-dependency-path: now/go.sum}
+      - name: the programs
+        run: |
+          mkdir -p b now/internal/e2e/zzlink; cp lab/lab/move/mac/link.go.txt now/internal/e2e/zzlink/main.go
+          (cd now && go build -o ../b/novra-now ./cmd/novra && go build -o ../b/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink)
+          (cd before && go build -o ../b/novra-109 ./cmd/novra)
+      - name: run
+        env: {V: "${{ matrix.run.v }}", E: "${{ matrix.run.env }}"}
+        run: sudo env $E python3 lab/lab/six/linux.py b $V
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: lab}
+      - uses: actions/checkout@v7
+        with: {ref: old-three, path: now}
+      - uses: actions/checkout@v7
+        with: {ref: v0.109.0, path: before}
+      - uses: actions/setup-go@v7
+        with: {go-version-file: now/go.mod, cache-dependency-path: now/go.sum}
+      - name: the programs
+        run: |
+          mkdir -p b/now b/109 now/internal/e2e/zzlink; cp lab/lab/move/mac/link.go.txt now/internal/e2e/zzlink/main.go
+          (cd now && go build -o ../b/now/ ./cmd/novra && go build -o ../b/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink)
+          (cd before && go build -o ../b/109/ ./cmd/novra)
+          if [ "$RUNNER_OS" = Windows ]; then
+            curl -sSfLo wintun.zip "$WINTUN_URL"
+            got=$(sha256sum wintun.zip | cut -d' ' -f1); [ "$got" = "$WINTUN_SHA256" ]
+            python -m zipfile -e wintun.zip .
+            cp wintun/bin/amd64/wintun.dll b/now/; cp wintun/bin/amd64/wintun.dll b/109/
+          fi
+      - name: pages through a server without IPv6
+        env: {FAR: "1"}
+        run: if [ "$RUNNER_OS" = Windows ]; then python lab/lab/six/desktop.py b 109 now; else sudo FAR=1 python3 lab/lab/six/desktop.py b 109 now; fi
+      - name: the first pages after connecting
+        env: {FAR: "1", FRESH: "3"}
+        run: if [ "$RUNNER_OS" = Windows ]; then python lab/lab/six/desktop.py b 109 now now now; else sudo FAR=1 FRESH=3 python3 lab/lab/six/desktop.py b 109 now now now; fi

@@ -6,9 +6,14 @@ import os,re,shutil,statistics,subprocess,sys,time
 B=os.path.abspath(sys.argv[1])+'/'; VERSIONS=sys.argv[2:]
 for k in list(os.environ):
     if k.lower().endswith('_proxy'): del os.environ[k]
-def sh(*a,**k): return subprocess.run(a,check=k.pop('check',True),capture_output=True,text=True,**k)
+HAS6=os.path.exists('/proc/net/if_inet6') # without, what is asked of IPv6 fails, and the rest is measured
+def sh(*a,**k): return subprocess.run(a,check=k.pop('check',HAS6 or not any('2001:' in x or '2606:' in x for x in a)),capture_output=True,text=True,**k)
 SITES={'site.inside.test':('203.0.113.10','2001:db8:10::10'),'listed.test':('203.0.113.11','2001:db8:11::11'),'far.test':('203.0.113.20','2001:db8:20::20')}
 WHAT={'site.inside.test':'direct by its name','listed.test':'direct by its address','far.test':'through the tunnel'}
+# what the program looks for the server's IPv6 at
+ALWAYS=(('1.1.1.1','2606:4700:4700::1111'),('8.8.8.8','2001:4860:4860::8888'))
+# the server's IPv6: has; none; docker (none, as in a container, where the system says so in other words); dead (it has some that leads nowhere)
+SERVER6=os.environ.get('SERVER6','has')
 RESOLVER='''
 import socket,struct,sys,threading
 at,kind=sys.argv[1],sys.argv[2]
@@ -49,9 +54,30 @@ def serve(a,f,word):
     s=socket.socket(f); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((a,443)); s.listen(50)
     while True:
         c,_=s.accept(); threading.Thread(target=one,args=(c,word),daemon=True).start()
+def plain(a):
+    "pages over HTTP, after each of which the site ends the connection"
+    def one(c):
+        try: c.recv(4096); c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok'); c.shutdown(1); c.recv(1); c.close()
+        except Exception: pass
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((a,80)); s.listen(200)
+    while True:
+        c,_=s.accept(); threading.Thread(target=one,args=(c,),daemon=True).start()
+def echo(a,ports):
+    "answers what comes to each of many ports over UDP"
+    import resource,select
+    resource.setrlimit(resource.RLIMIT_NOFILE,(4096,resource.getrlimit(resource.RLIMIT_NOFILE)[1])); e=select.epoll(); all={}
+    for p in ports:
+        s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((a,p)); all[s.fileno()]=s; e.register(s,select.EPOLLIN)
+    while True:
+        for fd,_ in e.poll():
+            d,frm=all[fd].recvfrom(2048); all[fd].sendto(b're:'+d,frm)
 for n,(a,b) in %r.items():
     for x,f,w in ((a,socket.AF_INET,'four'),(b,socket.AF_INET6,'six')): threading.Thread(target=serve,args=(x,f,'the page over '+w)).start()
-'''%SITES
+    threading.Thread(target=plain,args=(a,)).start()
+threading.Thread(target=echo,args=('203.0.113.20',range(10000,11300))).start()
+for a,b in %r:
+    for x,f in ((a,socket.AF_INET),(b,socket.AF_INET6)): threading.Thread(target=serve,args=(x,f,'')).start()
+'''%(SITES,ALWAYS)
 # one that tries IPv6 first by itself, whatever order the system gives
 FIRST6='''
 import socket,ssl,sys,time
@@ -100,8 +126,56 @@ for i in range(n):
     if took>.15: slow.append('%%.2f s at %%.3f (number %%d, port %%d)'%%(took,t,i,who[1]))
 print('   %%-5s %%-18s %%-16s %%d in %%.1f s, %%d lost, slow: %%d %%s'%%(kind,name,at,n,time.time()-began,lost,len(slow),'; '.join(slow[:12])),flush=True)
 '''.replace('%%','%')
+# pages over HTTP one after another, each connection from whatever port the system gives
+REUSE='''
+import socket,sys,time
+name,at,n=sys.argv[1],sys.argv[2],int(sys.argv[3]); slow=lost=0; worst=0; seen={}; again=0; began=time.time()
+for i in range(n):
+    t=time.time(); s=socket.socket(); s.settimeout(3)
+    try:
+        s.connect((at,80)); p=s.getsockname()[1]; again+=t-seen.get(p,-99)<60; seen[p]=t
+        s.sendall(('GET / HTTP/1.1\\r\\nHost: %s\\r\\n\\r\\n'%name).encode()); b=b''
+        while True:
+            x=s.recv(4096)
+            if not x: break
+            b+=x
+        if not b.endswith(b'ok'): lost+=1
+    except OSError: lost+=1
+    took=time.time()-t; s.close(); worst=max(worst,took); slow+=took>.5
+print('   %-18s %d pages over HTTP in %.0f s: %d not within 3 s, %d over half a second, the worst %.2f s; %d from a port used within the last minute'%(name,n,time.time()-began,lost,slow,worst,again),flush=True)
+'''.replace('%%','%')
+# datagrams to very many destinations at once, and what else is asked then
+FLOOD='''
+import resource,socket,sys,time
+resource.setrlimit(resource.RLIMIT_NOFILE,(4096,resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+n=int(sys.argv[1]); all=[]; began=time.time()
+def udp(port,within):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(within); s.connect(('203.0.113.20',port)); t=time.time()
+    try: s.send(b'x'); ok=s.recv(100)==b're:x'
+    except OSError: ok=False
+    return s,ok,time.time()-t
+def page():
+    s=socket.socket(); s.settimeout(5); t=time.time()
+    try: s.connect(('203.0.113.20',80)); s.sendall(b'GET / HTTP/1.1\\r\\nHost: far.test\\r\\n\\r\\n'); ok=b'ok' in s.recv(4096)+s.recv(4096)
+    except OSError: ok=False
+    s.close(); return ok,time.time()-t
+def name(i):
+    q=bytes([i>>8,i&255])+b'\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\3far\\4test\\0\\0\\1\\0\\1'
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3); s.connect(('203.0.113.54',53)); s.send(q)
+    try: ok=len(s.recv(600))>40
+    except OSError: ok=False
+    s.close(); return ok
+for i in range(n):
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setblocking(False); s.connect(('203.0.113.20',10000+i)); s.send(b'x'); all.append(s); time.sleep(2/n)
+time.sleep(1); got=0
+for s in all:
+    try: got+=s.recv(100)==b're:x'
+    except OSError: pass
+p=[page() for _ in range(5)]; u=[udp(11250+i,3)[1:] for i in range(5)]; d=[name(i) for i in range(5)]
+print('   %d destinations in %.0f s, %d answered; then %d of 5 pages (the slowest %.2f s), %d of 5 other destinations, %d of 5 names'%(n,2,got,sum(a for a,_ in p),max(b for _,b in p),sum(a for a,_ in u),sum(d)),flush=True)
+'''.replace('%%','%')
 def clean():
-    for n in ('nclient','nserver'):
+    for n in ('nclient','nserver','nmid'):
         for x in sh('ip','netns','pids',n,check=False).stdout.split():
             try: os.kill(int(x),9)
             except Exception: pass
@@ -117,8 +191,17 @@ def main(version):
         sh(*C,'ip','addr','add','10.7%d.0.2/24'%(7+i),'dev','nvc%d'%i)
     sh(*S,'ip','addr','add','2001:db8:77::1/64','dev','nvs0','nodad')
     sh(*S,'ip','link','set','lo','up'); sh(*C,'ip','link','set','lo','up')
-    for a in ['198.51.100.1','198.51.100.9','203.0.113.53','203.0.113.54']+[x[0] for x in SITES.values()]: sh(*S,'ip','addr','add',a+'/32','dev','lo')
-    for x in SITES.values(): sh(*S,'ip','addr','add',x[1]+'/128','dev','lo','nodad')
+    for a in ['198.51.100.9','203.0.113.53','203.0.113.54']+[x[0] for x in list(SITES.values())+list(ALWAYS)]: sh(*S,'ip','addr','add',a+'/32','dev','lo')
+    for x in list(SITES.values())+list(ALWAYS): sh(*S,'ip','addr','add',x[1]+'/128','dev','lo','nodad')
+    # the program's server has a machine of its own, behind the sites'
+    sh('ip','netns','add','nmid'); M=['ip','netns','exec','nmid']
+    sh('ip','link','add','nvm0','netns','nmid','type','veth','peer','name','nvr0','netns','nserver')
+    sh(*S,'ip','addr','add','10.79.0.1/24','dev','nvr0'); sh(*S,'ip','link','set','nvr0','up'); sh(*S,'sysctl','-qw','net.ipv4.ip_forward=1'); sh(*S,'ip','route','add','198.51.100.1/32','via','10.79.0.2')
+    if SERVER6=='docker': sh(*M,'sysctl','-qw','net.ipv6.conf.all.disable_ipv6=1')
+    sh(*M,'ip','link','set','lo','up'); sh(*M,'ip','addr','add','10.79.0.2/24','dev','nvm0'); sh(*M,'ip','link','set','nvm0','up'); sh(*M,'ip','addr','add','198.51.100.1/32','dev','lo'); sh(*M,'ip','route','add','default','via','10.79.0.1')
+    if SERVER6 in ('has','dead'):
+        sh(*S,'ip','addr','add','2001:db8:79::1/64','dev','nvr0','nodad'); sh(*M,'ip','addr','add','2001:db8:79::2/64','dev','nvm0','nodad'); sh(*M,'ip','-6','route','add','default','via','2001:db8:79::1')
+    if SERVER6=='dead': sh(*S,'ip6tables','-I','INPUT','-i','nvr0','-p','tcp','-j','DROP')
     def on(i):
         "the machine is on network i from now on: wifi (0), which has IPv6 too, or mobile (1), which has not"
         sh(*C,'ip','link','set','nvc%d'%(1-i),'down'); sh(*C,'ip','link','set','nvc%d'%i,'up')
@@ -132,7 +215,7 @@ def main(version):
     go('wifi',[*S,'python3','-c',RESOLVER,'203.0.113.53','network']); go('mobile',[*S,'python3','-c',RESOLVER,'203.0.113.54','network'])
     go('outside',[*S,'python3','-c',RESOLVER,'198.51.100.9','outside']); go('web',[*S,'python3','-c',WEB,d+'/web'])
     key=d+'/key'; sh(B+'tunnelserver','-keygen','-key',key)
-    go('server',[*S,B+'tunnelserver','-zone','t.example','-key',key,'-listen','198.51.100.1:5399'])
+    go('server',[*M,B+'tunnelserver','-zone','t.example','-key',key,'-listen','198.51.100.1:5399'])
     link=sh(B+'zzlink',sh(B+'tunnelserver','-zone','t.example','-key',key,'-link','198.51.100.1:5399').stdout.strip()).stdout.strip()
     novra=B+'novra-'+version; store=d+'/store'; run=lambda *a: sh(novra,*a).stdout.strip()
     pid=run('profile','add','-dir',store,link)
@@ -196,6 +279,22 @@ def main(version):
                         for l in [l for l in open(dump).read().splitlines() if '.%s '%port in l or '.%s:'%port in l][:14]: print('        ',l[:170],flush=True)
         for l in read().splitlines():
             if 'level=WARN' in l or 'level=ERROR' in l: print('  ',l[l.index('level='):][:230])
+        for p in procs: p.terminate()
+        clean(); return
+    if os.environ.get('FRESH'):
+        "the first pages after connecting, of the site that goes through the tunnel"
+        for i in range(int(os.environ['FRESH'])): print('   page %d of the one through the tunnel: %.1f s, %s'%((i+1,)+chrome('far.test',i)),flush=True)
+        for l in read().splitlines():
+            if 'IPv6' in l: print('  ',l[l.index('level='):][:200])
+        for p in procs: p.terminate()
+        clean(); return
+    if os.environ.get('REUSE'):
+        on(1); time.sleep(3)
+        for n in ('site.inside.test','far.test'): print(sh(*C,'python3','-c',REUSE,n,SITES[n][0],os.environ['REUSE']).stdout,end='',flush=True)
+        for p in procs: p.terminate()
+        clean(); return
+    if os.environ.get('FLOOD'):
+        on(1); time.sleep(3); print(sh(*C,'python3','-c',FLOOD,os.environ['FLOOD']).stdout,end='',flush=True)
         for p in procs: p.terminate()
         clean(); return
     if os.environ.get('PAGES'):
