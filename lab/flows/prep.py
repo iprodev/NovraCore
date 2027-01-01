@@ -6,7 +6,7 @@ import datetime, json, shutil, sys
 frm, to = sys.argv[1:3]
 shutil.rmtree(to, ignore_errors=True)
 shutil.copytree(frm, to)
-f = to + '/home/novra/memory.json'
+f = to + '/home/phone/memory.json'
 j = json.load(open(f))
 now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
 ways = j['kept'].get('ports-by-way', {})
