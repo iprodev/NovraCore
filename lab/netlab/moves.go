@@ -203,6 +203,20 @@ func sinks() error {
 			}()
 		}
 	}()
+	// What is uploaded beside the client is not counted with what goes through it.
+	beside, err := net.Listen("tcp4", siteAddr+":10")
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			c, err := beside.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(io.Discard, c); c.Close() }()
+		}
+	}()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err

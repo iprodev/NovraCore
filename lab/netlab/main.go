@@ -1003,7 +1003,7 @@ func only(link string, keep func(map[string]any) bool) (string, error) {
 // uploadBeside has something else on the client's machine upload over the line, and not
 // through the client.
 func uploadBeside() error {
-	c, err := net.Dial("tcp4", siteAddr+":9")
+	c, err := net.Dial("tcp4", siteAddr+":10")
 	if err != nil {
 		return err
 	}

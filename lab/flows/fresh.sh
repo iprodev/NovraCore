@@ -5,6 +5,8 @@ out=$L/out/$n-$v.txt; : > "$out"
 for i in $(seq "$N"); do
   rm -rf "$L/h-$n-$v"; mkdir -p "$L/h-$n-$v"; cp -r "$L/learn-${KIND:-quic-own}/server" "$L/h-$n-$v/server"
   ./one.sh "$v" "$n-$v" -for 300ms -wait 30s -home "$L/h-$n-$v/home" -server-dir "$L/h-$n-$v/server" "$@" | head -1 >> "$out"
+  # The log of one that took long stays.
+  tail -1 "$out" | grep -qE 'not connected|connected in ([3-9]|[0-9]{2,})\.' && cp "$L/out/$n-$v.log" "$L/out/$n-$v-slow$i.log"
 done
 rm -rf "$L/h-$n-$v"
 python3 - "$out" "$n-$v" <<'P'

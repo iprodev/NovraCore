@@ -3,17 +3,19 @@
 turns on one machine (pairs.sh), each with its server, in so many jobs of so many rounds"""
 import json, sys
 each, hard = '-nat-each ', '-dead 0.5 -rule time -till 1.5s-4s '
-up = lambda learned, flags, mb=3: ('up.sh', learned, '1 %s %s' % (mb, flags))
+up = lambda learned, flags, mb=3, runs=1: ('up.sh', learned, '%d %s %s' % (runs, mb, flags))
 minute = lambda flags, learned='2,64': ('minute.sh', learned, '1 ' + flags)
 nets = {
     # What he asked for with the large packets.
     'well5': up('0,5', each), 'well12': up('0,12', each), 'large5': up('0,5', each + '-large 0.45'), 'large12': up('0,12', each + '-large 0.45'),
     'small5': up('0,5', each + '-large 0.45 -large-over 1100'), 'small12': up('0,12', each + '-large 0.45 -large-over 1100'),
     'smaller12': up('0,12', each + '-large 0.45 -large-over 900'),
-    'fresh': ('fresh.sh', '0,0', '12 ' + each + '-large 0.45'), 'freshsmall': ('fresh.sh', '0,0', '12 ' + each + '-large 0.45 -large-over 1100'),
+    # The same phone three times: it finds the size in the first.
+    'kept5': up('0,5', each + '-large 0.45 -large-over 1100', runs=3), 'kept12': up('0,12', each + '-large 0.45 -large-over 1100', runs=3),
+    'fresh': ('fresh.sh', '0,0', '24 ' + each + '-large 0.45'), 'freshsmall': ('fresh.sh', '0,0', '24 ' + each + '-large 0.45 -large-over 1100'),
     'freshwell': ('fresh.sh', '0,0', '8 ' + each),
     'quiet5': ('quiet.sh', '0,5', '1 ' + each), 'quiet12': ('quiet.sh', '0,12', '1 ' + each),
-    'full': up('0,12', each + '-beside 2'), 'fullkept': up('0,12', '-beside 2'), 'loss20': up('0,12', each + '-loss 20'), 'loss30': up('0,12', each + '-up-loss 30'), 'loss10': up('0,12', each + '-loss 10'),
+    'full': up('0,12', each + '-beside 2'), 'fullone': up('0,12', '-beside 2'), 'fullnew': up('0,0', each + '-beside 2'), 'loss20': up('0,12', each + '-loss 20'), 'loss30': up('0,12', each + '-up-loss 30'), 'loss10': up('0,12', each + '-loss 10'),
     'newloss30': up('0,0', each + '-up-loss 30'), 'newwell': up('0,0', each), 'newlarge': up('0,0', each + '-large 0.45'), 'newsmall': up('0,0', each + '-large 0.45 -large-over 1100'),
     'eachsmall': up('0,12', each + '-large 0.45 -large-over 1100 -large-each'),
     # A minute of chat and a page, and the networks of before; "one": a NAT that keeps the port.
