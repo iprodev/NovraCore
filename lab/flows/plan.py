@@ -32,17 +32,23 @@ nets = {
     'slow4': ('slow', '40 4', hard),
     'slow5': ('slow', '40 4', hard),
     'slow6': ('slow', '40 4', hard),
+    'kept1': ('kept', '60 4.9', hard + ' -nat-each'),
+    'kept2': ('kept', '60 4.9', hard + ' -nat-each'),
+    'kept3': ('kept', '60 4.9', hard + ' -nat-each'),
+    'kept4': ('kept', '60 4.9', hard + ' -nat-each'),
+    'kept5': ('kept', '60 4.9', hard + ' -nat-each'),
+    'kept6': ('kept', '60 4.9', hard + ' -nat-each'),
     'connectswell': ('connects', '12 2', ''),
     'connectsshut': ('connects', '2 2', '-dead 1'),
 }
 only = [x for x in open(sys.argv[1]).read().split() if x] if len(sys.argv) > 1 else []
 versions = [x[2:] for x in only if x.startswith('v:')] or ['108', 'new']
-names = [x for x in only if not x.startswith('v:')] or [x for x in nets if not x.startswith('slow')]
+names = [x for x in only if not x.startswith('v:')] or [x for x in nets if not x.startswith(('slow', 'kept'))]
 out = []
 for n in names:
     script, runs, flags = nets[n]
     for v in versions:
-        if (v == 'trace') != (script == 'slow') and 'trace' in versions:
+        if (v == 'trace') != (script in ('slow', 'kept')) and 'trace' in versions:
             continue # the one that tells of every packet is for these alone
         out.append({'v': v, 'net': n, 'cmd': '%s.sh %s %s %s %s' % (script, v, n, runs, flags)})
 print(json.dumps({'include': out}))
