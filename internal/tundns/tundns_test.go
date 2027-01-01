@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/iprodev/novracore/internal/logsum"
 )
 
 // query builds a query for an A record of name, with an OPT record that
@@ -575,6 +577,27 @@ type failing struct{}
 
 func (failing) Exchange(context.Context, []byte) ([]byte, time.Duration, error) {
 	return nil, 0, errors.New("no answer from resolver")
+}
+
+// While there is no connection the names are in the line that all that is asked for then has,
+// and not in one each.
+func TestNotResolvedWhileNotConnected(t *testing.T) {
+	var log bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	off := true
+	unmet := logsum.NewUnmet(func() bool { return off }, logger, slog.LevelDebug, "not connected", time.Hour)
+	r := New(Config{Tunnel: []Exchanger{failing{}}, Logger: logger, Unmet: unmet})
+	for i, name := range []string{"a.example", "b.example", "a.example"} {
+		r.Exchange(context.Background(), query(t, uint16(i), name, dnsmessage.TypeA, 1232), true)
+	}
+	unmet.Say()
+	if text := log.String(); strings.Count(text, "\n") != 1 || !strings.Contains(text, `msg="not connected" names=2 destinations=0 ports=none`) {
+		t.Errorf("the log says:\n%s", text)
+	}
+	off = false
+	if r.Exchange(context.Background(), query(t, 9, "c.example", dnsmessage.TypeA, 1232), true); strings.Count(log.String(), "a name was not resolved") != 1 {
+		t.Errorf("one not resolved while connected is not said:\n%s", log.String())
+	}
 }
 
 // A name not resolved again and again is said so once a while, with how

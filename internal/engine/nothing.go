@@ -154,6 +154,9 @@ func (e *Engine) failedTry(s *session, now *round, c config.Chain, a attempt) {
 // minute, it is the first alone that is told of: they say the same, and that nothing of the
 // ways, and what else is kept to be told would make room for them.
 func (e *Engine) sortOut(now *round) {
+	if n := now.alike.Swap(0); n > 0 {
+		e.log.Info("nobody answered these ways in this round either", "ways", n)
+	}
 	silent := now.answeredBy() == phase.Nobody
 	now.mu.Lock()
 	defer now.mu.Unlock()
@@ -170,6 +173,18 @@ func (e *Engine) sortOut(now *round) {
 		e.keepUntold(now.untold...)
 	}
 	now.untold, now.sorted = nil, true
+}
+
+// saysAgain notes that a try of the round came to what one came to in the round before:
+// nobody answered it.
+func (r *round) saysAgain() { r.alike.Add(1) }
+
+// wasSilent reports whether nobody answered in the last round, one on network.
+func (e *Engine) wasSilent(network string) bool {
+	q := &e.silence
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.rounds > 0 && q.network == network
 }
 
 // outOfReach reports whether no connection could be made in the round to where ways by the

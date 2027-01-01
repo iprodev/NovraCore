@@ -40,7 +40,7 @@ an engine for the methods that only need the store.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `engine.status` | none | the status, below, and `version` |
+| `engine.status` | none | the status, below, and `version`; and, on Linux and Android, `kernel`, the system's (`Linux 4.14.190`; since core v0.108.0) |
 | `engine.connect` | `profile` (ID), `keep_trying` (optional), `way` (optional: the index of the profile's way tried first, alone for a while, in the place of the one remembered; code -32602 for none that is on) | `{}` once the request is taken; how it went is told by the status and to subscribers. Asked while connected, connecting or reconnecting, it is a switch (`switch` in the table of states): the session up gives way, and the engine connects the profile asked for. The tunnel device stays, so that nothing goes around the tunnel meanwhile, unless `tun.close_on_switch` is set or the device asked for is another (name, MTU); the proxies listen anew |
 | `engine.disconnect` | `by` (optional: who asked an app for it, for the log to say: `app`, its button; `notification`; `tile`, the quick settings'; or `phone`, which took the VPN away; code -32602 for anything else) | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |

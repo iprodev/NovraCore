@@ -19,6 +19,7 @@ import (
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/httpproxy"
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/phase"
@@ -284,6 +285,8 @@ type Engine struct {
 	silence silence
 	// left are the ways the user left off on lately (leftoff.go).
 	left leftWays
+	// unmet has one log line a while of what programs ask for while there is no connection.
+	unmet *logsum.Unmet
 	// forcedAt is when the session last had to leave a way (its way
 	// down, or not holding): a faster way is not looked for soon after.
 	forcedAt atomic.Int64
@@ -431,6 +434,10 @@ func New(cfg Config) *Engine {
 	e.logLevel.Set(slog.LevelInfo)
 	e.logGate.Set(noGate)
 	e.log = slog.New(redact.NewHandler(leveled{tee{cfg.Logger.Handler(), e.hub.handler(&e.logLevel)}, &e.logGate}))
+	e.unmet = logsum.NewUnmet(func() bool { return !e.out.carriesStreams() }, e.log, slog.LevelDebug,
+		"not connected: what programs ask for meanwhile is not reached", unmetEvery)
+	e.own.silent = logsum.NewGatherer(e.log, slog.LevelInfo, "no answer came to a connection behind packets written for this network", "addresses", unmetEvery)
+	e.own.answered = logsum.NewGatherer(e.log, slog.LevelInfo, "a connection behind packets written for this network was answered, and not made", "addresses", unmetEvery)
 	e.names = &names.Resolver{Logger: e.log.With("component", "names")}
 	if m, ok := cfg.Memory.(names.Memory); ok {
 		e.names.Memory = m
@@ -943,6 +950,7 @@ func (e *Engine) Run(ctx context.Context) {
 				s.warps = nil
 				e.mu.Unlock()
 				s.kindFrom = time.Time{}
+				e.unmet.Say()
 				e.shut(e.out.set(ev.chain))
 				s.movedBefore, s.receivedBefore = e.out.moved(), e.out.received.Load()
 				e.steady.lostLast(ev.net, false)
@@ -957,7 +965,7 @@ func (e *Engine) Run(ctx context.Context) {
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network, st.LearnOff = ev.chain.String(), "", ev.net, off
 				})
-				attrs := []any{"profile", s.held().Name, "chain", ev.chain.String()}
+				attrs := append([]any{"profile", s.held().Name, "chain", ev.chain.String()}, saysOn(ev.net)...)
 				if now := e.Status(); now.SOCKS5 != "" {
 					attrs = append(attrs, "socks5", now.SOCKS5)
 				}
@@ -1161,7 +1169,7 @@ func (e *Engine) serveHTTP(s *session) error {
 	}
 	s.httpListener = ln
 	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes}
-	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http")}
+	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http"), Unmet: e.unmet}
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
@@ -1187,7 +1195,7 @@ func (e *Engine) serveSOCKS5(s *session) error {
 	proxy := &socks5.Server{
 		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
 		Username: settings.Username, Password: settings.Password,
-		Logger: e.log.With("component", "socks5"),
+		Logger: e.log.With("component", "socks5"), Unmet: e.unmet,
 	}
 	s.work.Add(1)
 	go func() {
@@ -1327,17 +1335,33 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if e.steady.kindRests(network, s.held().Chains[i], time.Now()) {
 			e.steady.triedResting(network, s.held().Chains[i], time.Now())
 		}
-		e.log.Debug("trying a chain", "chain", i)
+		this := s.held().Chains[i]
 		start := time.Now()
 		steps := phase.New()
 		ctx = phase.With(ctx, steps)
-		e.attempting(s, i, 1)
-		defer e.attempting(s, i, -1)
-		this := s.held().Chains[i]
-		defer now.begins(i, this, steps)()
 		// What nothing answers is not waited for long (nothing.go).
 		actx, over := whileAnswered(ctx, this, steps)
 		defer over()
+		// Nor is it said again (heldlog.go).
+		log, held := e.log, (*heldLog)(nil)
+		if now.again && this.Peer() != "" {
+			log, held = heldBack(e.log)
+			go held.onceAnswered(actx, steps)
+		}
+		defer func() {
+			if held != nil && steps.Answered() == phase.Nobody {
+				if e.own.forget(this); ctx.Err() == nil {
+					now.saysAgain()
+				}
+				return
+			}
+			held.letOn()
+			e.own.say(this)
+		}()
+		log.Debug("trying a chain", "chain", i)
+		e.attempting(s, i, 1)
+		defer e.attempting(s, i, -1)
+		defer now.begins(i, this, steps)()
 		c := e.resolversFor(actx, s, i, network)
 		// The keys of WARP's MASQUE endpoints learned before.
 		c = discover.WithMASQUEPins(c, e.recallPins(s.held().ID))
@@ -1366,6 +1390,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// none of those that carry on connected.
 			e.takenShort(network, this)
 			env, was, fresh := e.envFor(s, s.settings, this, split), before.take(i), e.freshShort(network, this)
+			env.Logger = log
 			env.Prove = env.Prove && (was == nil || fresh) // it was seen to be stopped
 			// Of use over short connections alone it is not taken without: it comes up as
 			// soon as any, and would be found to carry little again.
@@ -1486,9 +1511,12 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				// Nor did it connect in the time it had before the other.
 				e.steady.notWell(network, this)
 			}
-			e.log.Debug("a chain was not needed", "chain", i)
+			log.Debug("a chain was not needed", "chain", i)
 		default:
-			e.log.Warn("chain failed", "chain", i, "err", err, "steps", steps.String(), "took", took.Round(100*time.Millisecond).String())
+			if held == nil {
+				e.own.say(this)
+			}
+			log.Warn("chain failed", "chain", i, "err", err, "steps", steps.String(), "took", took.Round(100*time.Millisecond).String())
 		}
 		return ch, err
 	}
@@ -1778,7 +1806,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		failedRounds := 0 // in a row, on this network
 		for round := 1; ; round++ {
 			now, within, done := e.beginRound(ctx)
-			now.ahead = ahead
+			now.ahead, now.again = ahead, round > 1 && e.wasSilent(now.network)
 			ev, over := one(within, now, round)
 			done()
 			e.sortOut(now)

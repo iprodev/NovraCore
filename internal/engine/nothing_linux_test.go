@@ -18,6 +18,8 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/scan"
+	"github.com/iprodev/novracore/internal/socks5"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // blackHole is an address nothing over TCP is answered at, as on a silent network: its queue
@@ -183,11 +185,60 @@ func TestASilentNetworkAndThenOneWay(t *testing.T) {
 	if kept != 3 {
 		t.Errorf("%d tries are kept to be told, of three ways", kept)
 	}
+	// The log has each way's lines of the first round, and of the others one line each.
+	if tried, failed, again := b.lines(`msg="trying a chain"`), b.lines(`msg="chain failed"`), b.lines(`msg="nobody answered these ways in this round either" ways=3`); tried != 3 || failed != 3 || again < 2 {
+		t.Errorf("%d ways tried, %d that failed and %d rounds that came to the same are in the log\n%s", tried, failed, again, b.log)
+	}
 	b.open("ssh")
 	took := b.until(t, "connected", 10*time.Second, func() bool { return b.e.Status().State == StateConnected })
+	if text := b.log.String(); strings.Count(text, `msg="trying a chain"`) != 4 || !strings.Contains(text, `chain="relay > ssh > direct" on=mobile operator=432-35`) {
+		t.Errorf("the log of what was answered and connected:\n%s", text)
+	}
 	t.Logf("connected over %s %v after it was answered", b.e.Status().Chain, took.Round(10*time.Millisecond))
 	if s := b.e.Status(); s.Silent != "" || !strings.Contains(s.Chain, "ssh") {
 		t.Errorf("the status: %+v", s)
+	}
+}
+
+// What programs ask for while no way is connected, of the SOCKS5 proxy and the HTTP one, is one
+// line of the log for all of it, said at the latest as one connects.
+func TestWhatIsAskedForWhileNotConnectedIsOneLine(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	b := newSilentBench(t, ctx)
+	b.settings.HTTP.Listen = "127.0.0.1:0"
+	b.begins(t)
+	b.until(t, "the proxies", 5*time.Second, func() bool { s := b.e.Status(); return s.SOCKS5 != "" && s.HTTP != "" })
+	s := b.e.Status()
+	for range 4 {
+		for _, to := range []string{"a.test:443", "b.test:443", "203.0.113.7:5222"} {
+			c, err := net.Dial("tcp", s.SOCKS5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dst, _ := transport.ParseAddress(to); socks5.Connect(c, dst) == nil {
+				t.Errorf("%s was reached", to)
+			}
+			c.Close()
+		}
+		c, err := net.Dial("tcp", s.HTTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(c, "CONNECT c.test:443 HTTP/1.1\r\nHost: c.test:443\r\n\r\n")
+		if got, _ := io.ReadAll(c); !strings.Contains(string(got), "502") {
+			t.Errorf("the HTTP proxy says %q", got)
+		}
+		c.Close()
+	}
+	b.open("ssh")
+	b.until(t, "connected", 20*time.Second, func() bool { return b.lines("msg=connected ") == 1 })
+	text := b.log.String()
+	if strings.Count(text, "is not reached") != 1 || !strings.Contains(text, `is not reached" names=0 destinations=4 ports="443 (12), 5222 (4)" within=10s`) {
+		t.Errorf("the log has no such line, or more than one:\n%s", text)
+	}
+	if strings.Contains(text, "connect failed") || strings.Contains(text, "could not be made") {
+		t.Errorf("the log has lines of each:\n%s", text)
 	}
 }
 

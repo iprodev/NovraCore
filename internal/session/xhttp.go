@@ -470,7 +470,13 @@ func (s *XHTTP) roundTripperH3() (rt http.RoundTripper, on func() (ports, string
 					return s.connectH3(ctx, at, tlsCfg, qcfg, b)
 				}
 				if s.first == udpway.FirstOwn {
-					return behindEach(ctx, s.firsts, connect)
+					return behindEach(ctx, func() (f transport.Firsts) {
+						if s.firsts != nil {
+							f = s.firsts()
+						}
+						f.To = at
+						return f
+					}, connect)
 				}
 				return connect(ctx, beginning{})
 			}, func(c h3Connection) {

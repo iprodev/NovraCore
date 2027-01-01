@@ -958,6 +958,7 @@ func (e *Engine) addWayOnce(ctx context.Context, s *session, at lookReply, i int
 		env.ProveSize = max(env.ProveSize, wholeSize(few))
 	}
 	ch, err := chain.Build(phase.With(bctx, steps), e.cfg.Registry, env, c)
+	e.own.say(profiled)
 	if err != nil {
 		for _, why := range []error{errAnotherTook, errNothing} {
 			if errors.Is(context.Cause(bctx), why) {

@@ -345,6 +345,15 @@ times it was so (`internal/logsum`; core v0.72.0): one line a name, one a
 destination (its name and port where the application named one), not one
 a query or a connection.
 
+While no chain is up there is one line every 10 s for all of it, of the device and of the
+proxies (core v0.108.0): how many names, how many destinations, and how often each port was
+asked for. So it is with what else says the same again and again: a beginning written for a
+network that was not answered towards several of a CDN's addresses has one line, with how
+many; an error that was the same towards each of them is said once, with how many times; and
+in a round of connecting after one in which nobody answered (§9.3, *A silent network*) the
+lines of a try are left out unless somebody answers it, the round having one for all that
+nobody did. The line that says that a chain is up names the mobile network's operator.
+
 ### 5.3 Router
 
 The router (`internal/router`, implemented) sits between the ingress and the

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -34,7 +35,10 @@ type Server struct {
 	HeaderTimeout time.Duration
 	// DialTimeout bounds a dial (30 s if 0).
 	DialTimeout time.Duration
-	Logger      *slog.Logger
+	// Logger gets a line for each connection that could not be made, but for those that Unmet
+	// takes.
+	Logger *slog.Logger
+	Unmet  *logsum.Unmet
 }
 
 // Serve accepts connections until ctx is cancelled or the listener fails,
@@ -140,6 +144,14 @@ func (s *Server) dial(ctx context.Context, hostport string) (net.Conn, error) {
 	return s.Dialer.DialStream(ctx, dst)
 }
 
+// notMade has the log say that there was no connection to hostport.
+func (s *Server) notMade(hostport string, err error) {
+	if _, port, perr := net.SplitHostPort(hostport); perr == nil && s.Unmet.Destination(hostport, port) {
+		return
+	}
+	s.Logger.Debug("a connection could not be made", "err", err)
+}
+
 // connect opens a stream to the host and port asked for, says so, and
 // carries bytes both ways until one end is done.
 func (s *Server) connect(ctx context.Context, c net.Conn, br *bufio.Reader, req *http.Request) {
@@ -150,7 +162,7 @@ func (s *Server) connect(ctx context.Context, c net.Conn, br *bufio.Reader, req 
 	}
 	up, err := s.dial(ctx, target)
 	if err != nil {
-		s.Logger.Debug("a connection could not be made", "err", err)
+		s.notMade(target, err)
 		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
@@ -182,7 +194,7 @@ func (s *Server) forward(ctx context.Context, c net.Conn, req *http.Request) boo
 	}
 	up, err := s.dial(ctx, host)
 	if err != nil {
-		s.Logger.Debug("a connection could not be made", "err", err)
+		s.notMade(host, err)
 		io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return false
 	}

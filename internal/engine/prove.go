@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
@@ -341,6 +342,10 @@ type round struct {
 	changes int
 	ahead   context.Context
 	anyWay  bool
+	// again: nobody answered in the round before, and what nobody answers in this one is not
+	// said again (heldlog.go); said is how many tries that was so of, in place of their lines.
+	again bool
+	alike atomic.Int32
 
 	mu   sync.Mutex
 	over bool

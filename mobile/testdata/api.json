@@ -288,6 +288,7 @@
     "bytes_sent": 1536,
     "chain": "fake-a \u003e direct",
     "direct": 0,
+    "kernel": "Linux 4.14.190",
     "name": "Home",
     "network": "192.0.2.0/24",
     "others": [
@@ -310,6 +311,7 @@
     "bytes_received": 5242880,
     "bytes_sent": 1536,
     "direct": 0,
+    "kernel": "Linux 4.14.190",
     "since": "2026-01-02T03:04:05Z",
     "state": "idle",
     "streams_failed": 0,
@@ -369,6 +371,7 @@
       "chain": "fake-a \u003e direct",
       "level": "INFO",
       "msg": "connected",
+      "on": "Wi-Fi or cable",
       "profile": "Home",
       "time": "2026-01-02T03:04:05.678Z",
       "tun": "novra0"

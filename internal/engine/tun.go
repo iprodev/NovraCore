@@ -179,7 +179,7 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 		return nil, fmt.Errorf("the tunnel device cannot be opened: %w", err)
 	}
 	t.name = dev.Name()
-	in, err := ingress.Start(dev, deviceRoute{t}, deviceRoute{t}, log)
+	in, err := ingress.Start(dev, deviceRoute{t}, deviceRoute{t}, log, e.unmet)
 	if err != nil {
 		dev.Close()
 		t.close()
@@ -195,7 +195,7 @@ func (e *Engine) openTUN(s *session) (*tunnelDevice, error) {
 // silent), and the rules connections go by.
 func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 	r := &tunRoute{}
-	cfg := tundns.Config{Logger: e.log.With("component", "dns"), NoIPv6: s.settings.TUN.IPv4Only, Again: func(err error) bool {
+	cfg := tundns.Config{Logger: e.log.With("component", "dns"), Unmet: e.unmet, NoIPv6: s.settings.TUN.IPv4Only, Again: func(err error) bool {
 		return !e.out.overDNS() && !errors.Is(err, carrier.ErrNoAnswer)
 	}}
 	clients, err := e.tunnelResolvers(s.settings)

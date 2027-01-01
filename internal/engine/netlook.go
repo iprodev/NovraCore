@@ -42,11 +42,16 @@ func (l netLook) another(o netLook) bool {
 
 // says is what the log says of it.
 func (l netLook) says() []any {
-	out := []any{"on", "Wi-Fi or cable"}
-	if op := operatorOf(l.name); op != "" {
-		out = []any{"on", "mobile", "operator", op}
+	return append(saysOn(l.name), "ipv4", l.v4.IsValid(), "ipv6", l.v6.IsValid())
+}
+
+// saysOn is what the log says of a network by its name: of a mobile one which operator's it
+// is, and of any other neither name nor address.
+func saysOn(network string) []any {
+	if op := operatorOf(network); op != "" {
+		return []any{"on", "mobile", "operator", op}
 	}
-	return append(out, "ipv4", l.v4.IsValid(), "ipv6", l.v6.IsValid())
+	return []any{"on", "Wi-Fi or cable"}
 }
 
 // netLooks is what was last seen of the network, and that it was another than before, or was

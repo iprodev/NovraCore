@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -221,7 +222,7 @@ func TestConnectOverTheAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, err := c.Status(ctx)
-	if err != nil || status.State != engine.StateIdle || status.StateName != "idle" || status.Version != "novrad test" {
+	if err != nil || status.State != engine.StateIdle || status.StateName != "idle" || status.Version != "novrad test" || strings.HasPrefix(status.Kernel, "Linux ") != (runtime.GOOS == "linux") {
 		t.Fatalf("status %+v, %v", status, err)
 	}
 	// Disconnecting what is down is no failure.
@@ -265,7 +266,7 @@ func TestConnectOverTheAPI(t *testing.T) {
 	if strings.Join(states, " ") != "connecting connected" || status.Chain != "fake-b > direct" || status.Profile != "warp" || status.SOCKS5 == "" {
 		t.Errorf("states %v, status %+v", states, status.Status)
 	}
-	if len(logs) == 0 || logs[0] != "chain failed" {
+	if !slices.Contains(logs, "chain failed") {
 		t.Errorf("log %v", logs)
 	}
 	// The same from a plain question.
