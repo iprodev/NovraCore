@@ -1,1 +1,5 @@
-turns:count26:108,new:2 turns:count:108,new:2 turns:hopcount26:108,new:2 turns:hopcount:108,new:2 turns:hophard:108,new:1 turns:hopwell:108,new:1 turns:deadcount:108,new:1 turns:hopdeadcount:108,new:1 turns:hard:108,new:2 turns:well:108,new:1 turns:time:108,new:1 connects connects2 connects3 connectseach connectsback connectswell v:new v:108 turns:upwell:108,new:1 turns:uptime:108,new:1 turns:downtime:108,new:1 turns:uphard:108,new:1
+# The branch as it is with what was asked for now, with the port held until the next has answered, and without.
+108+80,new+new,nohold+new 1 2 well5 large12 quiet12
+108+80,new+new,nohold+new 1 3 well time count few hard hardcount onewell onetime onecount onefew onehard
+108+80,new+new,nohold+new 1 3 upwell uptime downtime downwell downcount upcount loss20 loss30 full
+new+new,nohold+new 1 2 fresh freshsmall connects connectsone

@@ -3,7 +3,7 @@
 # that has learned to leave a port after 2 s or 64 packets
 cd "$(dirname "$0")"; v=$1 n=$2 N=$3 S=$4; shift 4
 d=$L/h-$n-$v; out=$L/out/$n-$v.txt
-python3 prep.py "$L/learn" "$d" ${LEARNED-2 64}; : > "$out"
+python3 prep.py "$L/learn-${KIND:-quic-own}" "$d" ${LEARNED-2 64}; : > "$out"
 for i in $(seq "$N"); do
   ./one.sh "$v" "$n-$v-$i" -for "${S}s" -wait 30s -home "$d/home" -server-dir "$d/server" "$@" | head -1 >> "$out"
 done

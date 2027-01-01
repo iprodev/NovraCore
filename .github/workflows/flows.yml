@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v7
         with: {ref: dead-flows, path: core-new}
       - uses: actions/checkout@v7
+        with: {ref: 1fd047d8f84e383ea520a92abfc2e7850fd5906c, path: core-old}
+      - uses: actions/checkout@v7
         with: {repository: iprodev/NovraServer, ref: v0.80.0, path: server}
       - uses: actions/setup-go@v7
         with:
@@ -30,7 +32,7 @@ jobs:
           mkdir -p $L/bin $L/out
           # And one that tells of every packet, for slow.sh.
           cp -r core-new core-trace
-          if (cd core-trace && git apply ../lab/lab/flows/trace.patch); then vs="108 new trace"; else vs="108 new"; fi
+          if (cd core-trace && git apply ../lab/lab/flows/trace.patch); then vs="108 old new trace"; else vs="108 old new"; fi
           # And others, each of a patch.
           for p in lab/lab/flows/*.patch; do
             v=$(basename "$p" .patch); [ "$v" = trace ] && continue
@@ -42,13 +44,17 @@ jobs:
             cp core-$v/go.sum /tmp/phone-$v.sum
             (cd lab/lab/phone && GOFLAGS=-mod=mod go build -modfile=/tmp/phone-$v.mod -o $L/bin/phone-$v .)
           done
-          (cd server && go build -o $L/bin/novra-server ./cmd/novra-server)
+          # The server as it was released, and with the branch's core.
+          (cd server && go build -o $L/bin/server-80 ./cmd/novra-server)
+          { cat server/go.mod; echo; echo "replace github.com/iprodev/novracore => $PWD/core-new"; } > /tmp/server-new.mod
+          cp core-new/go.sum /tmp/server-new.sum
+          (cd server && GOFLAGS=-mod=mod go build -modfile=/tmp/server-new.mod -o $L/bin/server-new ./cmd/novra-server)
           (cd lab/lab/netlab && go build -o $L/bin/netlab .)
       - name: a phone that was there before
         run: |
           sudo modprobe tcp_bbr || true
           echo "reno bbr cubic" | sudo tee /proc/sys/net/ipv4/tcp_allowed_congestion_control
-          sudo env L=$PWD/L lab/lab/flows/learn.sh 108
+          for k in quic-own hop-own; do sudo env L=$PWD/L KIND=$k lab/lab/flows/learn.sh 108; done
           sudo chown -R "$USER" L
       - id: plan
         run: echo "plan=$(python3 lab/lab/flows/plan.py lab/lab/flows/only.txt)" >> "$GITHUB_OUTPUT"

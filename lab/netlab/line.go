@@ -416,6 +416,13 @@ type rule struct {
 	dead     float64
 	deadBack bool
 	deadOnes int
+	// large is how often, of 1, a flow over UDP that is not DNS's loses what the client sends on it in
+	// packets of more than largeOver bytes, as they are on the line; largeEach: each such packet by
+	// itself, whatever its flow. largeLost counts them, and largeSent, all that were so large.
+	large                float64
+	largeOver            int
+	largeEach            bool
+	largeLost, largeSent int
 	// inOrder: a connection is cut whose first packet with something in it is not the
 	// first of what it has.
 	inOrder bool
@@ -448,6 +455,7 @@ type flowSeen struct {
 	most, brings           int
 	till                   time.Duration
 	white, cut, dead       bool
+	small                  bool // rule.large
 	hello                  stream
 	begun                  int  // how many packets of rule.begins it began with
 	began0                 bool // the first packet with something in it was read
@@ -581,6 +589,7 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 			f.dead = true
 			r.deadOnes++
 		}
+		f.small = proto == 17 && k.server.Port() != 53 && rand.Float64() < r.large
 		r.flows[k] = f
 		r.all = append(r.all, f)
 	}
@@ -589,6 +598,13 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 	}
 	if (f.cut || f.dead && !(r.deadBack && up)) && !open {
 		return nil, nil, false
+	}
+	if r.large > 0 && up && proto == 17 && len(b) > r.largeOver && !open {
+		r.largeSent++
+		if lost := f.small; lost && !r.largeEach || r.largeEach && rand.Float64() < r.large {
+			r.largeLost++
+			return nil, nil, false
+		}
 	}
 	if r.kind == "begins" && proto == 17 && up && !f.white && f.begun >= 0 {
 		if !r.begins.is(f.begun, b[h+8:]) {
@@ -808,6 +824,9 @@ func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 	s = fmt.Sprintf("%d connections, %d stopped, %d let through whole, %d requests", n, stopped, white, r.calls)
 	if r.deadOnes > 0 {
 		s += fmt.Sprintf(", %d never answered", r.deadOnes)
+	}
+	if r.large > 0 {
+		s += fmt.Sprintf(", %d of %d packets of more than %d bytes lost", r.largeLost, r.largeSent, r.largeOver)
 	}
 	again, both := 0, 0
 	for _, f := range r.all {

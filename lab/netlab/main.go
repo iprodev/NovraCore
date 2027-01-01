@@ -105,6 +105,7 @@ type options struct {
 	learn, firsts                   string
 	tun                             bool
 	nameEvery, tlsEvery             time.Duration
+	askEvery                        time.Duration
 	namesAtOnce, lanes              int
 	silentFor, switchAt             time.Duration
 	alone, iran, others, net, net2  string
@@ -200,6 +201,10 @@ func main() {
 	flag.BoolVar(&o.natEach, "nat-each", false, "each flow over UDP goes out from a port of its own of another address, as where a NAT gives one for each place that a socket sends to")
 	flag.Float64Var(&o.rule.dead, "dead", 0, "how often, of 1, a flow over UDP that is not DNS's is never answered, from its first packet on, whatever the rule")
 	flag.BoolVar(&o.rule.deadBack, "dead-back", false, "with -dead: what goes up on such a flow gets to the server, and only the answers do not come")
+	flag.Float64Var(&o.rule.large, "large", 0, "how often, of 1, a flow over UDP that is not DNS's loses what the client sends on it in large packets (-large-over)")
+	flag.IntVar(&o.rule.largeOver, "large-over", 1280, "with -large: of more bytes than this, as they are on the line")
+	flag.BoolVar(&o.rule.largeEach, "large-each", false, "with -large: each such packet is lost as often, whatever its flow")
+	flag.DurationVar(&o.askEvery, "ask-every", 0, "in place of the messages and the page: the user asks for something small so often, each time over another connection")
 	flag.Float64Var(&o.upLoss, "up-loss", 0, "per cent of the packets lost on the way up, if not as -loss")
 	flag.BoolVar(&o.seconds, "seconds", false, "with -upload or -download, say how many KB came in each second")
 	flag.IntVar(&o.besideDown, "beside-down", 0, "how many plain downloads over TCP, not through the client, there are beside, from as soon as it is connected")
@@ -688,7 +693,11 @@ func run(o *options) error {
 		})
 	}
 	last := u.asks(ctx, o)
-	u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
+	if o.askEvery > 0 {
+		u.asksNowAndThen(ctx, o.askEvery)
+	} else {
+		u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
+	}
 	if o.cpu {
 		fmt.Printf("%-34s processor: the client %.2f s, the server %.2f s in %.1f s\n", o.name, cpuOf(c.Process.Pid)-before, cpuOf(o.ran.Process.Pid)-serverBefore, time.Since(since).Seconds())
 	}
@@ -1291,6 +1300,39 @@ func (u *user) browse(ctx context.Context) {
 		case <-ctx.Done():
 		case <-time.After(pagePause):
 		}
+	}
+}
+
+// asksNowAndThen asks for a kilobyte every so often, and is otherwise quiet.
+func (u *user) asksNowAndThen(ctx context.Context, every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		u.mu.Lock()
+		i := len(u.sent)
+		u.sent = append(u.sent, time.Now())
+		u.mu.Unlock()
+		go func() {
+			began := time.Now()
+			c, err := dial(u.cl, 80, 10*time.Second)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			fmt.Fprintf(c, "GET /1000 HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")
+			if res, err := http.ReadResponse(bufio.NewReader(c), nil); err == nil {
+				if n, _ := io.Copy(io.Discard, res.Body); n == 1000 {
+					u.mu.Lock()
+					u.took[i] = time.Since(began)
+					u.mu.Unlock()
+				}
+			}
+		}()
 	}
 }
 
