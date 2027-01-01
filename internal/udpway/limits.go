@@ -449,7 +449,7 @@ func (l *Limits) aheadLeft(f *flow, final bool, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	after, within := l.now()
-	fewest, passed := l.fewestLocked(), f.passed()
+	fewest, passed := l.fewestLocked(), f.surely()
 	switch {
 	case f.ahead == 0 || after == 0 || f.slept(now):
 		return
@@ -481,17 +481,21 @@ func (l *Limits) aheadLeft(f *flow, final bool, now time.Time) {
 }
 
 // leftOneLocked notes that a port was left where one goes ahead of the others: they are left
-// after no more than half of what the fewest let through. Under l.mu.
+// after no more than a third of what the fewest let through. What is under way to a port that
+// was left still comes to it, and counts there: after half, a download beside a call took the
+// rest of it, and every other word of the call was lost (16 packets a port, 80 ms to an answer:
+// 41 to 45 % were answered, and 89 to 91 % after a third, of as large a download; of 40 and 120
+// packets, as many words and a larger one). Under l.mu.
 func (l *Limits) leftOneLocked(now time.Time, fast bool) {
 	after, within := l.now()
-	switch half := l.fewestLocked() / 2; {
+	switch third := l.fewestLocked() / 3; {
 	case after == 0:
 		if l.calm >= calmMoves {
 			l.growLocked(now, l.known > 1)
 		}
-	case after < half && (fast || l.calm >= calmMoves):
+	case after < third && (fast || l.calm >= calmMoves):
 		l.calm = 0
-		l.setLocked(min(2*after, half), within)
+		l.setLocked(min(2*after, third), within)
 	case !l.ahead && !now.Before(l.notAhead) && (l.calm >= calmMoves || l.known == 1 && l.calm >= calmMovesOnce):
 		l.calm, l.ahead = 0, true
 	}

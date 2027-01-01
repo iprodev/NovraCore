@@ -142,13 +142,16 @@ type flow struct {
 	// it was left, which is under Limits.mu.
 	planned bool
 	ahead   int
+	// went is, of one that goes ahead, when each of its packets went: as ahead is.
+	went []int64
 	// sent is when a packet last went, by the clock on the wall. Under
 	// Hopper.mu.
 	sent int64
 	// up and down count its packets. passedUp is what up was when the last
-	// packet came, at heard; began, when the first went.
-	up, down, passedUp atomic.Int64
-	began, heard       atomic.Int64
+	// packet came, at heard; began, when the first went, and answered, when the
+	// first came.
+	up, down, passedUp     atomic.Int64
+	began, answered, heard atomic.Int64
 }
 
 // left is why a port was left.
@@ -170,6 +173,18 @@ const callWaits = 2 * time.Second
 // passed is how many packets, both ways together, the network let through as
 // far as is known: until the last that came.
 func (f *flow) passed() int { return int(f.passedUp.Load() + f.down.Load()) }
+
+// surely is passed without the packets that went so shortly before the last came, within as
+// long as the first took to be answered, that they may have been stopped, and what came be for
+// those before them: of one that goes ahead.
+func (f *flow) surely() int {
+	answered := f.answered.Load()
+	if answered == 0 {
+		return int(f.down.Load())
+	}
+	up, _ := slices.BinarySearch(f.went, f.heard.Load()-(answered-f.began.Load())+1)
+	return up + int(f.down.Load())
+}
 
 // last is when a packet last came on f, or went first.
 func (f *flow) last() time.Time { return time.Unix(0, max(f.heard.Load(), f.began.Load())) }
@@ -385,6 +400,11 @@ func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
 	}
 	first := h.firstLocked(f, now)
 	f.up.Add(int64(len(first)) + 1)
+	if f.ahead > 0 {
+		for range len(first) + 1 {
+			f.went = append(f.went, now.UnixNano())
+		}
+	}
 	h.mu.Unlock()
 	for _, b := range first {
 		h.send(f, b)
@@ -459,6 +479,9 @@ func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
 	f.down.Add(1)
 	f.passedUp.Store(f.up.Load())
 	if first := f.heard.Swap(now.UnixNano()) == 0; first || f != h.on.Load() {
+		if first {
+			f.answered.Store(now.UnixNano())
+		}
 		h.answers(f, first, now)
 	}
 	if f.tells.Load() {

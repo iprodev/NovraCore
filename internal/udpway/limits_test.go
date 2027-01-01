@@ -321,14 +321,24 @@ func TestOnePortGoesAhead(t *testing.T) {
 	}
 	l.aheadLeft(f, true, now)
 	left(l, 3*calmMoves, now.Add(9*time.Minute), false)
-	if f := next(l, 0, 0, now); f.ahead != 0 || after(l) != 20 {
-		t.Errorf("nine minutes later: one goes ahead to %d; the others are left after %d, want half of what one let through", f.ahead, after(l))
+	if f := next(l, 0, 0, now); f.ahead != 0 || after(l) != 13 {
+		t.Errorf("nine minutes later: one goes ahead to %d; the others are left after %d, want a third of what one let through", f.ahead, after(l))
 	}
 	// They stay at that, fast or not, and two hours later; one goes ahead again.
 	left(l, 3*calmMoves, now.Add(9*time.Minute), true)
 	left(l, calmMoves, now.Add(2*time.Hour), false)
-	if f := next(l, 0, 0, now); f.ahead != 50 || after(l) != 20 {
+	if f := next(l, 0, 0, now); f.ahead != 50 || after(l) != 13 {
 		t.Errorf("two hours later: one goes ahead to %d, the others are left after %d", f.ahead, after(l))
+	}
+
+	// Where more goes through they begin at afterMost, and come to a third of it.
+	l = NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst().OneAhead()
+	l.stopped(portOf(l, false, 390, now), 390, 300*time.Millisecond, now)
+	for _, want := range []int{afterMost, 2 * afterMost, 130, 130} {
+		if after(l) != want {
+			t.Errorf("of ports that let 390 through the next are left after %d, want %d", after(l), want)
+		}
+		left(l, 1, now, true)
 	}
 
 	// It lets more through: the one that was stopped was by chance.
@@ -343,6 +353,28 @@ func TestOnePortGoesAhead(t *testing.T) {
 	left(l, calmMovesOnce, now.Add(3*time.Minute), false)
 	if f := next(l, 0, 0, now); f.ahead != 0 || after(l) != 10 {
 		t.Errorf("and one stopped again: one goes ahead to %d, the others are left after %d", f.ahead, after(l))
+	}
+
+	// Of what went just before the last came, within as long as the first took to be answered,
+	// it is not known whether it passed: that is not counted.
+	l = begin()
+	left(l, calmMovesOnce, now, false)
+	f = next(l, 50, 30, now)
+	began := f.began.Load()
+	for i := range 20 {
+		f.went = append(f.went, began+int64(i)*int64(50*time.Millisecond))
+	}
+	f.passedUp.Store(20)
+	for _, tc := range []struct {
+		trip   time.Duration
+		surely int
+	}{{0, 50}, {100 * time.Millisecond, 49}, {400 * time.Millisecond, 43}, {2 * time.Second, 30}} {
+		if f.answered.Store(began + int64(tc.trip)); f.surely() != tc.surely {
+			t.Errorf("with %v to an answer %d passed for sure, want %d", tc.trip, f.surely(), tc.surely)
+		}
+	}
+	if l.aheadLeft(f, true, now); after(l) != 13 {
+		t.Errorf("one that let 30 through for sure has the others left after %d", after(l))
 	}
 
 	// One left by time before it came so far tells nothing: the next goes.

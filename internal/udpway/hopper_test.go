@@ -704,14 +704,14 @@ func TestABeginningOfItsOwn(t *testing.T) {
 
 	// Each port lets 24 packets through, both ways, those of the beginning with them, to
 	// which this server says something too: one is stopped, and the one that goes ahead,
-	// and the others are left after a third, and later half, of that.
+	// and the others are left after a third of that.
 	const most = 24
 	s = newServerOf(t, 1, func(n int, _ bool) bool { return 2*n > most })
 	l := NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst().OneAhead()
 	h = s.hopper(t, HopperConfig{Begin: begin, Limits: l})
 	silent := lasts(t, h, 300)
 	after, _ := l.now()
-	if after != most/2 || len(silent) != 2 {
+	if after != most/3 || len(silent) != 2 {
 		t.Errorf("silent at %d, ports left after %d; learned %+v", silent, after, l.Learned())
 	}
 }

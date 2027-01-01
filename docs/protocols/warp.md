@@ -272,12 +272,12 @@ not counted.
 
 **Before it is stopped.** What the network let through is learned, apart for each of
 the two tunnels and each network, and kept with it: from then on a port is left after
-a third of the packets that the fewest went through with, and after half where that
-holds, or after half of the shortest time. Over MASQUE each port is used for at least
-2 s, but one on which nothing comes any more: a CDN of Cloudflare's is known to give up
-a connection that moves several times a second. One port goes ahead of the others now
-and then, to find out whether the network lets more through by now; only what goes over
-that one is at stake.
+a third of the packets that the fewest went through with (what is under way to a port
+that was left still comes to it, and counts there), or after half of the shortest time.
+Over MASQUE each port is used for at least 2 s, but one on which nothing comes any
+more: a CDN of Cloudflare's is known to give up a connection that moves several times a
+second. One port goes ahead of the others now and then, to find out whether the network
+lets more through by now; only what goes over that one is at stake.
 
 **An endpoint that does not follow.** Nothing comes on a port gone on to before the one
 before it was stopped, twice: for an hour none is left before it is stopped. Whether

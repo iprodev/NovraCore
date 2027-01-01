@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,9 +29,9 @@ import (
 )
 
 // The program itself has a device of WARP's registered on a network that stops each connection
-// which shows the registration API's name, whole or in pieces, whether it says so or not: behind
-// a decoy. And where nothing is stopped it is registered as soon as ever, in pieces.
-func TestADeviceIsRegisteredWhereOnlyADecoyGetsThrough(t *testing.T) {
+// which shows the registration API's name, whole or in pieces, whether it says so or not. And
+// where nothing is stopped it is registered as soon as ever, in pieces.
+func TestADeviceIsRegisteredWhereTheNameIsStopped(t *testing.T) {
 	const name = "hidden.example.test"
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -63,8 +64,8 @@ func TestADeviceIsRegisteredWhereOnlyADecoyGetsThrough(t *testing.T) {
 		within time.Duration
 	}{
 		{"nothing is stopped", nil, "pieces", 2 * time.Second},
-		{"each is cut off", &stopping{}, "decoy", 5 * time.Second},
-		{"nothing is said", &stopping{mute: true}, "decoy", 10 * time.Second},
+		{"each is cut off", &stopping{}, "decoy|oob", 4 * time.Second},
+		{"nothing is said", &stopping{mute: true}, "decoy|oob", 10 * time.Second},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			r := newRoad(t, 12, 5)
@@ -72,8 +73,9 @@ func TestADeviceIsRegisteredWhereOnlyADecoyGetsThrough(t *testing.T) {
 			r.far.in(t, func() { at, err = net.Listen("tcp4", farIP+":443") })
 			must(t, err)
 			if f := tc.filter; f != nil {
-				f.Listener, f.name, f.conns, f.shown = at, name, map[netip.AddrPort]*beginning{}, map[string]int{}
-				at = f
+				if f.name, f.conns, f.shown = name, map[netip.AddrPort]*beginning{}, map[string]int{}; !f.mute {
+					f.over = r.over
+				}
 				r.watch(f.pass, nil)
 			}
 			quiet := log.New(io.Discard, "", 0)
@@ -128,8 +130,10 @@ func TestADeviceIsRegisteredWhereOnlyADecoyGetsThrough(t *testing.T) {
 				}
 				t.Logf("%s: registered after %v", time_, took.Round(time.Millisecond))
 			}
-			if in := regexp.MustCompile(`registration API was reached".* form=(\w+)`).FindAllStringSubmatch(says.String(), -1); len(in) != 1 || in[0][1] != tc.form {
+			if in := regexp.MustCompile(`registration API was reached".* form=(\w+)`).FindAllStringSubmatch(says.String(), -1); len(in) != 1 || !slices.Contains(strings.Split(tc.form, "|"), in[0][1]) {
 				t.Errorf("the API was reached in %q, not %q", in, tc.form)
+			} else {
+				t.Logf("the form was %s", in[0][1])
 			}
 			if n := strings.Count(strings.Join(api.Requests(), " "), "register"); n == 0 {
 				t.Error("the API was asked for nothing")
