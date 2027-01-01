@@ -87,14 +87,14 @@ def say(who,n,got):
     for _,r in got:
         if r!='page': bad[r]=bad.get(r,0)+1
     print('   %-23s %-19s %-19s %2d of %2d came%s%s'%(who,n,SITES[n][2],len(ok),len(got),'  median %5.0f ms, worst %5.0f'%(1000*statistics.median(ok),1000*max(ok)) if ok else '','  '+', '.join('%s x%d'%x for x in bad.items()) if bad else ''),flush=True)
-print('\n===== without the program')
-for n in SITES:
+if not all(v.endswith('~') for v in VERSIONS): print('\n===== without the program')
+for n in ([] if all(v.endswith('~') for v in VERSIONS) else SITES):
     say('curl',n,[curl(n) for _ in range(5)])
     for b,x in PROGRAMS.items():
         if os.path.exists(x): say(b,n,[browser(x,n,os.environ.get('RUNNER_TEMP','/tmp'),i) for i in range(4)])
 def main(v):
-    "version v; with a + behind it everything goes directly, and nothing through the tunnel"
-    v,every=v.rstrip('+'),v.endswith('+')
+    "version v; with a + behind it everything goes directly, and nothing through the tunnel; with a ~ it is seen whether names follow the network"
+    v,every,only=v.rstrip('+~'),v.endswith('+'),v.endswith('~')
     d=os.path.join(os.environ.get('RUNNER_TEMP','/tmp'),'six-%s-%d'%(v,time.time())); os.makedirs(d)
     ts=os.path.join(B,'tunnelserver'+EXE); novra=os.path.join(B,v,'novra'+EXE); key=os.path.join(d,'key'); store=os.path.join(d,'store')
     sh(ts,'-keygen','-key',key,check=True)
@@ -109,7 +109,25 @@ def main(v):
     while 'msg=connected' not in read() and time.time()-t<60 and client.poll() is None: time.sleep(.1)
     print('\n=====',v,'(everything directly)' if every else '','connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+re.sub(r'[0-9a-fA-F.:]{7,}','ADDR',read()[-2500:]),flush=True); time.sleep(2)
     for n in SITES: print('   the device gives %-19s %d addresses of IPv4, %s of IPv6; the system, in this order: %s'%(n,len(ask(OURS,n,1)),len(ask(OURS,n,28)),' '.join('six' if i[0]==socket.AF_INET6 else 'four' for i in socket.getaddrinfo(n,443,type=socket.SOCK_STREAM))),flush=True)
-    for n in SITES:
+    if only:
+        "the network is given IPv6, as the system sees it, and loses it again: what the device gives of names is to follow"
+        def gives(why):
+            s=time.time(); want=why!='a network without IPv6'
+            while time.time()-s<15 and (len(ask(OURS,'www.example.com',28))>0)!=want: time.sleep(.2)
+            print('   %-28s %s  (after %.1f s)'%(why+':','; '.join('%s %d of IPv4, %d of IPv6'%(n,len(ask(OURS,n,1)),len(ask(OURS,n,28))) for n in SITES),time.time()-s),flush=True)
+        gives('a network without IPv6')
+        if WIN:
+            alias=sh('powershell','-NoProfile','-Command',"(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1).InterfaceAlias")
+            give="New-NetIPAddress -InterfaceAlias '%s' -IPAddress 2001:db8:77::2 -PrefixLength 64 -DefaultGateway 2001:db8:77::1 | Out-Null"%alias
+            take="Remove-NetIPAddress -IPAddress 2001:db8:77::2 -Confirm:$false; Remove-NetRoute -DestinationPrefix ::/0 -NextHop 2001:db8:77::1 -Confirm:$false"
+            change=lambda on: sh('powershell','-NoProfile','-Command',give if on else take)
+        else:
+            sc=lambda *l: sh('scutil',inp='\n'.join(('open',)+l+('quit','')))
+            name=re.search(r'UserDefinedName : (.+)',sc('show Setup:/Network/Service/'+re.search(r'PrimaryService : (\S+)',sc('show State:/Network/Global/IPv4'))[1]))[1]
+            change=lambda on: sh('networksetup',*(('-setv6manual',name,'2001:db8:77::2','64','2001:db8:77::1') if on else ('-setv6off',name)))
+        for _ in range(2):
+            print('     ',change(True)[:300]); gives('one with IPv6'); print('     ',change(False)[:300]); gives('a network without IPv6')
+    for n in ([] if only else SITES):
         k=1 if SITES[n][2]=='direct' else 2
         say('curl',n,[curl(n) for _ in range(20//k)])
         say('one that tries 6 first',n,[first6(n) for _ in range(20//k)])
