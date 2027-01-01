@@ -11,7 +11,7 @@ for i in $(seq "$N"); do
   took=$(grep -oE '[0-9.]+ s$' <<< "$s" | cut -d' ' -f1)
   if [ -z "$took" ] || python3 -c "import sys; sys.exit(0 if $took > $most else 1)"; then
     echo "SLOW $n-$v-$i $s"
-    sed '/msg=connected/q' "$L/out/$n-$v-$i.log" | cut -c1-260 | head -400
+    cut -c1-200 /tmp/novra-trace.txt | head -500
   fi
   rm -f "$L/out/$n-$v-$i.log"
 done

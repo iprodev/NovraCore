@@ -30,7 +30,7 @@ index ddb46a0..8071040 100644
  		}()
  	}
 diff --git a/internal/udpway/hopper.go b/internal/udpway/hopper.go
-index 804d9fc..02603a5 100644
+index 804d9fc..7bd187c 100644
 --- a/internal/udpway/hopper.go
 +++ b/internal/udpway/hopper.go
 @@ -4,6 +4,7 @@ package udpway
@@ -57,14 +57,20 @@ index 804d9fc..02603a5 100644
  	f.passedUp.Store(up)
  	if h.usedUp != nil && !f.usedUp.Load() {
  		if after, _ := h.limits.now(); after > 0 && int(came+up) >= after && f == h.on.Load() && h.isUsedUp(f, int(came+up)) && !f.usedUp.Swap(true) {
-@@ -747,3 +750,10 @@ func (h *Hopper) Peer() net.Addr { return h.peer }
+@@ -747,3 +750,16 @@ func (h *Hopper) Peer() net.Addr { return h.peer }
  
  // Port returns the port packets are sent to now.
  func (h *Hopper) Port() uint16 { return h.on.Load().port }
 +
-+var traced = time.Now()
++var (
++	traced  = time.Now()
++	traceTo = sync.OnceValue(func() *os.File {
++		f, _ := os.Create("/tmp/novra-trace.txt")
++		return f
++	})
++)
 +
 +// Trace writes a line.
 +func Trace(format string, args ...any) {
-+	fmt.Fprintf(os.Stderr, "TRACE %7.3f "+format+"\n", append([]any{time.Since(traced).Seconds()}, args...)...)
++	fmt.Fprintf(traceTo(), "TRACE %7.3f "+format+"\n", append([]any{time.Since(traced).Seconds()}, args...)...)
 +}
