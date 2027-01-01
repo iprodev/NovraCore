@@ -33,14 +33,14 @@ import (
 
 // stopping is a filter that stops a connection for the name it shows: it puts together what
 // each to port 443 begins with, what it saw first of each byte standing, however that was cut
-// up. Of one that shows name nothing passes from there on, and its far end is cut off (Accept),
-// which has the client told that it is over; or, mute, not. And of any no more than most packets
-// pass, both ways together, if that is not 0. One that goes by packets puts nothing together: it
-// looks for a name in each by itself, and goes by the first that it sees.
+// up. Of one that shows name nothing passes from there on, and over, if it is not nil, tells the
+// client that it is over. And of any no more than most packets pass, both ways together, if that
+// is not 0. One that goes by packets puts nothing together: it looks for a name in each by
+// itself, or across two that follow each other, and goes by the first that it sees.
 type stopping struct {
-	net.Listener
 	name    string
-	mute    bool
+	over    func(packet)
+	mute    bool // over is to be nil
 	packets bool
 	most    int
 
@@ -54,7 +54,6 @@ type beginning struct {
 	got    []byte
 	have   []bool
 	name   string
-	far    *net.TCPConn
 	passed int
 }
 
@@ -89,9 +88,11 @@ func (f *stopping) pass(p packet) (passes bool) {
 		return c.name != f.name
 	}
 	if f.packets {
-		if c.name = readName(p.payload); c.name == "" && bytes.Contains(p.payload, []byte(f.name)) {
+		c.got = append(c.got, p.payload...)
+		if c.name = readName(p.payload); c.name == "" && bytes.Contains(c.got, []byte(f.name)) {
 			c.name = f.name
 		}
+		c.got = c.got[max(len(c.got)-len(f.name), 0):]
 	} else {
 		at := int(p.seq - c.first)
 		for len(c.got) < at+len(p.payload) {
@@ -115,8 +116,8 @@ func (f *stopping) pass(p packet) (passes bool) {
 	if c.name != f.name {
 		return true
 	}
-	if c.far != nil && !f.mute {
-		cutOff(c.far)
+	if f.over != nil {
+		f.over(p)
 	}
 	return false
 }
@@ -126,27 +127,6 @@ func (f *stopping) read() map[string]int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return maps.Clone(f.shown)
-}
-
-func cutOff(c *net.TCPConn) {
-	c.SetLinger(0)
-	c.Close()
-}
-
-// Accept is of the far end, where what the filter stopped is cut off.
-func (f *stopping) Accept() (net.Conn, error) {
-	conn, err := f.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if c := f.conns[conn.RemoteAddr().(*net.TCPAddr).AddrPort()]; c != nil {
-		if c.far = conn.(*net.TCPConn); c.name == f.name && !f.mute {
-			cutOff(c.far)
-		}
-	}
-	return conn, nil
 }
 
 // said is what a program wrote, readable while it still does.
@@ -274,7 +254,11 @@ func TestTheProgramConnectsWhereOnlyADecoyGetsThrough(t *testing.T) {
 			r := newRoad(t, 12, 5)
 			filter := tc.filter
 			filter.name, filter.conns, filter.shown = name, map[netip.AddrPort]*beginning{}, map[string]int{}
-			r.far.in(t, func() { filter.Listener, err = net.Listen("tcp4", farIP+":443") })
+			if !filter.mute {
+				filter.over = r.over
+			}
+			var asked net.Listener
+			r.far.in(t, func() { asked, err = net.Listen("tcp4", farIP+":443") })
 			must(t, err)
 			quiet := log.New(io.Discard, "", 0)
 			arrived := make(chan string, 256) // the names it was asked by that are not its own
@@ -286,7 +270,7 @@ func TestTheProgramConnectsWhereOnlyADecoyGetsThrough(t *testing.T) {
 				}
 				return &cert, nil
 			}}}
-			go cdn.ServeTLS(filter, "", "")
+			go cdn.ServeTLS(asked, "", "")
 			t.Cleanup(func() { cdn.Close() })
 			r.watch(filter.pass, nil)
 

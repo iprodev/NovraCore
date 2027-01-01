@@ -1620,8 +1620,8 @@ bytes:
   before 4.17, over a device that takes a packet from one place in memory alone, as the
   phones of some years ago) sends the decoy itself again, and the server answers that: with
   Android 11 every decoy of two testers' phones came to nothing so (December 2026). Where
-  that is seen, on a system that old, the next ones go another way, the one it was seen in the
-  same try: the other name's ClientHello, a whole record, is an extension of the real message,
+  that is seen, on a system that old, the next ones go another way, the first of them within
+  the same try: the other name's ClientHello, a whole record, is an extension of the real message,
   of a kind no server knows and each passes over, right behind the real name; what is ahead of
   it goes through one router and no farther, as in `disorder`. The filter sees the other name
   first, at the beginning of a packet; the system sends the rest again, whole and as it was.

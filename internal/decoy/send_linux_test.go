@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -52,7 +53,7 @@ type packet struct {
 	up       bool
 	ttl      int
 	src, dst netip.AddrPort
-	seq      uint32
+	seq, ack uint32
 	flags    byte
 	payload  []byte
 }
@@ -218,6 +219,37 @@ func (r *road) carry(from, to *os.File, up bool) {
 	}
 }
 
+// over has the near end, which sent p, over IPv4, told that the connection is over as a filter
+// tells it: with a reset of its own, in the far end's name.
+func (r *road) over(p packet) {
+	b := make([]byte, 40)
+	ip, tcp := b[:20], b[20:]
+	b[0], b[8], b[9] = 4<<4|5, 64, unix.IPPROTO_TCP
+	binary.BigEndian.PutUint16(ip[2:], uint16(len(b)))
+	from, to := p.dst.Addr().As4(), p.src.Addr().As4()
+	copy(ip[12:], from[:])
+	copy(ip[16:], to[:])
+	binary.BigEndian.PutUint16(ip[10:], sumOf(ip, 0))
+	binary.BigEndian.PutUint16(tcp, p.dst.Port())
+	binary.BigEndian.PutUint16(tcp[2:], p.src.Port())
+	binary.BigEndian.PutUint32(tcp[4:], p.ack)
+	binary.BigEndian.PutUint32(tcp[8:], p.seq+uint32(len(p.payload)))
+	tcp[12], tcp[13] = 5<<4, 4|16 // RST and ACK
+	binary.BigEndian.PutUint16(tcp[16:], sumOf(append(slices.Clone(ip[12:20]), tcp...), unix.IPPROTO_TCP+uint32(len(tcp))))
+	r.near.tun.Write(b)
+}
+
+// sumOf is the Internet checksum of b, and and.
+func sumOf(b []byte, and uint32) uint16 {
+	for ; len(b) >= 2; b = b[2:] {
+		and += uint32(binary.BigEndian.Uint16(b))
+	}
+	for and > 0xffff {
+		and = and>>16 + and&0xffff
+	}
+	return ^uint16(and)
+}
+
 func parse(b []byte) (p packet, ok bool) {
 	var tcp []byte
 	switch {
@@ -231,7 +263,7 @@ func parse(b []byte) (p packet, ok bool) {
 		return p, false
 	}
 	p.src, p.dst = netip.AddrPortFrom(p.src.Addr(), binary.BigEndian.Uint16(tcp)), netip.AddrPortFrom(p.dst.Addr(), binary.BigEndian.Uint16(tcp[2:]))
-	p.seq, p.flags = binary.BigEndian.Uint32(tcp[4:]), tcp[13]
+	p.seq, p.ack, p.flags = binary.BigEndian.Uint32(tcp[4:]), binary.BigEndian.Uint32(tcp[8:]), tcp[13]
 	p.payload = bytes.Clone(tcp[int(tcp[12]>>4)*4:])
 	return p, true
 }
