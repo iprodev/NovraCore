@@ -93,6 +93,8 @@ for n in SITES:
     for b,x in PROGRAMS.items():
         if os.path.exists(x): say(b,n,[browser(x,n,os.environ.get('RUNNER_TEMP','/tmp'),i) for i in range(4)])
 def main(v):
+    "version v; with a + behind it everything goes directly, and nothing through the tunnel"
+    v,every=v.rstrip('+'),v.endswith('+')
     d=os.path.join(os.environ.get('RUNNER_TEMP','/tmp'),'six-%s-%d'%(v,time.time())); os.makedirs(d)
     ts=os.path.join(B,'tunnelserver'+EXE); novra=os.path.join(B,v,'novra'+EXE); key=os.path.join(d,'key'); store=os.path.join(d,'store')
     sh(ts,'-keygen','-key',key,check=True)
@@ -101,10 +103,11 @@ def main(v):
     link=sh(os.path.join(B,'zzlink'+EXE),sh(ts,'-zone','t.example','-key',key,'-link','127.0.0.1:5399',check=True),check=True)
     pid=sh(novra,'profile','add','-dir',store,link,check=True)
     for k,x in (('socks5.listen','127.0.0.1:1080'),('health.targets','1.1.1.1:443'),('tun.enabled','true'),('routing.rules','[{"domain_suffix":%s,"action":"direct"}]'%DIRECT)): sh(novra,'settings','set','-dir',store,k,x,check=True)
+    if every: sh(novra,'settings','set','-dir',store,'routing.default','direct',check=True)
     client=go('client',novra,'connect','-dir',store,'-v',pid); t=time.time()
     read=lambda: open(os.path.join(d,'client.log'),errors='replace').read()
     while 'msg=connected' not in read() and time.time()-t<60 and client.poll() is None: time.sleep(.1)
-    print('\n=====',v,'connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+re.sub(r'[0-9a-fA-F.:]{7,}','ADDR',read()[-2500:]),flush=True); time.sleep(2)
+    print('\n=====',v,'(everything directly)' if every else '','connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+re.sub(r'[0-9a-fA-F.:]{7,}','ADDR',read()[-2500:]),flush=True); time.sleep(2)
     for n in SITES: print('   the device gives %-19s %d addresses of IPv4, %s of IPv6; the system, in this order: %s'%(n,len(ask(OURS,n,1)),len(ask(OURS,n,28)),' '.join('six' if i[0]==socket.AF_INET6 else 'four' for i in socket.getaddrinfo(n,443,type=socket.SOCK_STREAM))),flush=True)
     for n in SITES:
         k=1 if SITES[n][2]=='direct' else 2

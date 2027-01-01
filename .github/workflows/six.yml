@@ -8,6 +8,7 @@ permissions:
   contents: read
 env:
   WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+  RUNS: 108+ now+
   WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
 jobs:
   linux:
@@ -27,12 +28,12 @@ jobs:
           go build -o b/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
           git worktree add -q ../before v0.108.0 && (cd ../before && go build -o "$GITHUB_WORKSPACE/b/novra-108" ./cmd/novra)
       - name: a network with IPv6, one without, and the change between them
-        run: curl --version | head -1; google-chrome --version; sudo python3 .github/linux.py b 108 now
+        run: curl --version | head -1; google-chrome --version; sudo CHROME=30 CHANGES=8 python3 .github/linux.py b 108 now
   desktop:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -58,4 +59,4 @@ jobs:
             cp wintun/bin/amd64/wintun.dll b/now/; cp wintun/bin/amd64/wintun.dll b/108/
           fi
       - name: pages where the network has no IPv6
-        run: if [ "$RUNNER_OS" = Windows ]; then python .github/desktop.py b now 108 now; else sudo python3 .github/desktop.py b now 108 now; fi
+        run: if [ "$RUNNER_OS" = Windows ]; then python .github/desktop.py b $RUNS; else sudo python3 .github/desktop.py b $RUNS; fi

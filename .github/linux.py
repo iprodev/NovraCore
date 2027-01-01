@@ -131,8 +131,9 @@ def main(version):
     def chrome(n,i):
         t=time.time()
         p=sh(*C,'google-chrome','--headless=new','--no-sandbox','--disable-gpu','--no-first-run','--ignore-certificate-errors','--disable-background-networking','--user-data-dir=%s/c-%s-%d-%d'%(d,n,i,int(t)),'--timeout=12000','--dump-dom','https://%s/'%n,check=False,timeout=60)
-        m=re.search('the page over (four|six)',p.stdout) or re.search('ERR_[A-Z_]+',p.stdout+p.stderr)
-        return time.time()-t,m[0] if m else 'nothing'
+        took=time.time()-t; m=re.search('the page over (four|six)',p.stdout) or re.search('ERR_[A-Z_]+',p.stdout+p.stderr)
+        if not m: print('      Chrome showed nothing of %s after %.1f s, and ended with %d:'%(n,took,p.returncode),repr(p.stdout[-200:]),repr(p.stderr[-900:]),'\n      the program said meanwhile:',[l[l.index('level='):][:200] for l in read().splitlines()[-12:] if 'level=' in l],flush=True)
+        return took,m[0] if m else 'nothing'
     def say(where,who,n,got):
         ok=[t for t,r in got if r.startswith('the page')]; bad={}
         for _,r in got:
@@ -143,7 +144,7 @@ def main(version):
         for n in SITES:
             say(where,'curl',n,[curl(n) for _ in range(20)])
             say(where,'one that tries 6 first',n,[(float(l.split(' ',1)[0]),l.split(' ',1)[1]) for l in sh(*C,'python3','-c',FIRST6,n,'20').stdout.splitlines()])
-            say(where,'Chrome',n,[chrome(n,i) for i in range(6)])
+            say(where,'Chrome',n,[chrome(n,i) for i in range(int(os.environ.get('CHROME','6')))])
             say(where,'an IPv6 address it kept',n,[curl(n,'--resolve','%s:443:[%s]'%(n,SITES[n][1])) for _ in range(10)])
     def over(where,i):
         "an application that asks anew for each page, and one that keeps the IPv6 address, over the change"
@@ -160,6 +161,7 @@ def main(version):
                 runs[-1][2]+=1
             print('   from then on %s, one that %-5s: %s'%(where,w,', '.join('%s ×%d from %.1f s'%(r,k,at) for at,r,k in runs)),flush=True)
     pages('wifi'); over('on mobile',1); pages('mobile'); over('on wifi',0)
+    for _ in range(int(os.environ.get('CHANGES','0'))): over('on mobile',1); over('on wifi',0)
     for l in read().splitlines():
         if 'level=WARN' in l or 'level=ERROR' in l: print('  ',l[l.index('level='):][:230])
     for p in procs: p.terminate()
