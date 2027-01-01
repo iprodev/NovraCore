@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package decoy_test
+
+// How many connections behind a decoy are stopped on a line that loses some packets ahead of a
+// filter that lets one name through alone: one connection after another, what comes of each told
+// as the engine tells it. Put it beside the package's tests to run it (NOVRA_LOSSY: the share lost).
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"crypto/tls"
+
+	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/decoy"
+	nsession "github.com/iprodev/novracore/internal/session"
+	"github.com/iprodev/novracore/internal/transport"
+)
+
+func TestLossyNames(t *testing.T) {
+	loss, err := strconv.ParseFloat(os.Getenv("NOVRA_LOSSY"), 64)
+	if err != nil {
+		t.Skip("NOVRA_LOSSY says nothing")
+	}
+	const real = "hidden.example.test"
+	cert, roots := certificate(t, real)
+	r := newRoad(t, 12, 5)
+	r.takes(10 * time.Millisecond)
+	var ln net.Listener
+	r.far.in(t, func() { ln, err = net.Listen("tcp4", farIP+":443") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				s := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}})
+				c.SetDeadline(time.Now().Add(30 * time.Second))
+				io.Copy(s, s)
+			}()
+		}
+	}()
+	type flow struct {
+		name string
+		up   int
+		most int
+	}
+	var mu sync.Mutex
+	flows := map[netip.AddrPort]*flow{}
+	r.watch(func(p packet) bool { // what comes to the filter
+		if p.up && rand.Float64() < loss {
+			return false // lost ahead of it
+		}
+		of := p.src
+		if !p.up {
+			of = p.dst
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		f := flows[of]
+		if p.up && p.flags&2 != 0 || f == nil {
+			f = &flow{most: 20 + rand.IntN(21)}
+			flows[of] = f
+		}
+		if p.up && len(p.payload) > 0 && f.name == "" {
+			if f.name = readName(p.payload); f.name == "" {
+				f.name = "none"
+			}
+		}
+		if p.up {
+			f.up++
+		}
+		return f.name == "a.allowed.test" || f.name == "" || f.up <= f.most
+	}, nil)
+	names := []string{"a.allowed.test", "b.other.test", "c.other.test", "d.other.test"}
+	at, _ := transport.ParseAddress(farIP + ":443")
+	known := decoy.NewKnown(decoy.Kept{Roads: map[string]decoy.Road{"203.0.113.0/24": {Far: 13, At: time.Now(), Less: 2, Went: time.Now()}}}, nil, nil)
+	shown, stoppedN, failed, other := map[string]int{}, 0, 0, 0
+	ways := func() transport.CDNWays {
+		return transport.CDNWays{Names: names, Known: known, Fared: func(name string, _ bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			failed++
+			if name != names[0] {
+				other++
+			}
+		}}
+	}
+	conns, _ := strconv.Atoi(os.Getenv("NOVRA_CONNS"))
+	began := time.Now()
+	for range conns {
+		var conn net.Conn
+		r.near.in(t, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			conn, err = nsession.Site{Host: real, At: []transport.Address{at}, Form: "decoy", Fingerprint: carrier.FingerprintChrome, Ways: ways, Below: carrier.Direct{}, Logger: slog.New(slog.DiscardHandler), Roots: roots}.Dial(ctx)
+		})
+		if err != nil {
+			continue
+		}
+		name := nsession.ShownOn(conn)
+		shown[name]++
+		conn.SetDeadline(time.Now().Add(8 * time.Second))
+		msg := bytes.Repeat([]byte("x"), 64<<10) // more packets than the filter lets one send
+		go conn.Write(msg)
+		_, err := io.ReadFull(conn, make([]byte, len(msg)))
+		if err == nil {
+			known.Worked(name)
+		} else {
+			stoppedN++
+			known.Failed(name)
+		}
+		conn.Close()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Logf("%d connections at %.0f %% lost: %d were stopped after they were made and %d as they were made, %d of these behind another name; shown %v; %v in all", conns, 100*loss, stoppedN, failed, other, shown, time.Since(began).Round(time.Second))
+}

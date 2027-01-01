@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+// What a tunnel to WARP is worth over a network that stops each flow over UDP: a download and
+// a call, for some minutes, both versions of the engine by the same test. Put it beside the
+// package's tests to run it; NOVRA_WARP says what: "wg 16,10s 300s 80ms", the tunnel, after how
+// many packets or how long a flow is stopped (0: never), for how long, and a round trip.
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/exit"
+	"github.com/iprodev/novracore/internal/socks5"
+	"github.com/iprodev/novracore/internal/testpeer"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/warp/places"
+)
+
+// late is a relay over UDP to to, which each way takes so long; each port of a client's goes on
+// from a port of its own.
+func late(t *testing.T, to string, d time.Duration) string {
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	front.SetReadBuffer(8 << 20)
+	t.Cleanup(func() { front.Close() })
+	peer := netip.MustParseAddrPort(to)
+	type item struct {
+		at time.Time
+		do func()
+	}
+	queue := func() chan item {
+		q := make(chan item, 1<<16)
+		go func() {
+			for it := range q {
+				if left := time.Until(it.at); left > 0 {
+					time.Sleep(left)
+				}
+				it.do()
+			}
+		}()
+		return q
+	}
+	up, down := queue(), queue()
+	var mu sync.Mutex
+	backs := map[netip.AddrPort]*net.UDPConn{}
+	go func() {
+		for {
+			b := make([]byte, 2048)
+			n, from, err := front.ReadFromUDPAddrPort(b)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			back := backs[from]
+			if back == nil {
+				if back, err = net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(peer)); err != nil {
+					mu.Unlock()
+					return
+				}
+				back.SetReadBuffer(8 << 20)
+				backs[from] = back
+				go func() {
+					for {
+						b := make([]byte, 2048)
+						n, err := back.Read(b)
+						if err != nil {
+							return
+						}
+						down <- item{time.Now().Add(d), func() { front.WriteToUDPAddrPort(b[:n], from) }}
+					}
+				}()
+			}
+			mu.Unlock()
+			up <- item{time.Now().Add(d), func() { back.Write(b[:n]) }}
+		}
+	}()
+	return front.LocalAddr().String()
+}
+
+func TestMeasureWARP(t *testing.T) {
+	f := strings.Fields(os.Getenv("NOVRA_WARP"))
+	if len(f) != 4 {
+		t.Skip("NOVRA_WARP says nothing")
+	}
+	var most int
+	var lasts string
+	fmt.Sscanf(strings.Replace(f[1], ",", " ", 1), "%d %s", &most, &lasts)
+	stops, _ := time.ParseDuration(lasts)
+	goes, _ := time.ParseDuration(f[2])
+	trip, _ := time.ParseDuration(f[3])
+	stage, endpoint, options := exit.WarpWGName, "", map[string]any(nil)
+	if f[0] == "wg" {
+		peer, o := overWireGuard(t)
+		endpoint, options = peer.Endpoint, o
+	} else {
+		peer, o := overMASQUE(t)
+		stage, endpoint, options = exit.WarpMASQUEName, peer.Endpoint, o
+	}
+	w := testpeer.Between(t, endpoint, func(f *testpeer.Flow, _ bool, _ []byte) bool {
+		return (most == 0 || f.Packets < most) && (stops == 0 || time.Since(f.Began) < stops)
+	})
+	front := netip.MustParseAddrPort(late(t, w.Addr, trip/2))
+	b := newWARPBench(t, places.Lists{HTTP3: at(front), WireGuard: at(front)})
+	setKnobs(func() { provesSilent, provesDoubt = 2500*time.Millisecond, 1200*time.Millisecond })
+	for round := range max(1, atoi(os.Getenv("NOVRA_ROUNDS"))) { // the second with what the first learned
+	before := w.Flows()
+	from := len(b.logged.String())
+	s, took := b.connect(t, warpProfile(stage, options, front))
+	if s.State != StateConnected {
+		t.Fatalf("%s after %v: %s", s.State, took, s.Error)
+	}
+	ports := w.Flows()
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), goes)
+	defer cancel()
+	socks := func() string { return b.e.Status().SOCKS5 }
+
+	// The download: one request after another of 2 MB.
+	var got, pages, broken atomic.Int64
+	var work sync.WaitGroup
+	if os.Getenv("NOVRA_IDLE") == "" {
+		work.Go(func() {
+			for ctx.Err() == nil {
+				at := socks()
+				if at == "" {
+					time.Sleep(50 * time.Millisecond)
+					continue
+				}
+				web := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "socks5", Host: at}), DisableKeepAlives: true}}
+				req, _ := http.NewRequestWithContext(ctx, "GET", "http://10.9.0.1/__down?bytes=2000000", nil)
+				resp, err := web.Do(req)
+				if err != nil {
+					if ctx.Err() == nil {
+						broken.Add(1)
+						time.Sleep(100 * time.Millisecond)
+					}
+					continue
+				}
+				n, err := io.Copy(counts{&got}, resp.Body)
+				resp.Body.Close()
+				if err == nil && n == 2000000 {
+					pages.Add(1)
+				} else if ctx.Err() == nil {
+					broken.Add(1)
+				}
+			}
+		})
+	}
+
+	// The call: a word each way every 20 ms. heard is when each came.
+	var mu sync.Mutex
+	heard := []time.Time{time.Now()}
+	sent, came, soon := 0, 0, 0
+	if os.Getenv("NOVRA_IDLE") == "" {
+		work.Go(func() {
+			dst, _ := transport.ParseAddress("10.9.0.1:7")
+			for ctx.Err() == nil {
+				at := socks()
+				if at == "" {
+					time.Sleep(50 * time.Millisecond)
+					continue
+				}
+				dctx, stop := context.WithTimeout(ctx, 5*time.Second)
+				c, err := (&socks5.Client{Server: at}).DialPacket(dctx, dst)
+				stop()
+				if err != nil {
+					time.Sleep(50 * time.Millisecond)
+					continue
+				}
+				over := make(chan struct{})
+				go func() {
+					defer close(over)
+					b := make([]byte, 2048)
+					for {
+						n, err := c.Read(b)
+						if err != nil {
+							return
+						}
+						if n < 8 {
+							continue
+						}
+						mu.Lock()
+						now := time.Now()
+						heard = append(heard, now)
+						came++
+						if now.Sub(began)-time.Duration(binary.BigEndian.Uint64(b)) < 400*time.Millisecond {
+							soon++
+						}
+						mu.Unlock()
+					}
+				}()
+				tick := time.NewTicker(20 * time.Millisecond)
+				for gone := false; !gone; {
+					select {
+					case <-tick.C:
+						b := make([]byte, 160)
+						binary.BigEndian.PutUint64(b, uint64(time.Since(began)))
+						c.Write(b)
+						mu.Lock()
+						sent++
+						mu.Unlock()
+					case <-over:
+						gone = true
+					case <-ctx.Done():
+						gone = true
+					}
+				}
+				tick.Stop()
+				c.Close()
+			}
+		})
+	}
+	<-ctx.Done()
+	work.Wait()
+	mu.Lock()
+	heard = append(heard, time.Now())
+	longest := func(from, to time.Duration) (d time.Duration) {
+		for i := 1; i < len(heard); i++ {
+			if at := heard[i-1].Sub(began); at >= from && at < to {
+				d = max(d, heard[i].Sub(heard[i-1]))
+			}
+		}
+		return d.Round(10 * time.Millisecond)
+	}
+	var gaps []time.Duration
+	for i := 1; i < len(heard); i++ {
+		if d := heard[i].Sub(heard[i-1]); d >= 300*time.Millisecond {
+			gaps = append(gaps, d.Round(10*time.Millisecond))
+		}
+	}
+	first := gaps[:min(len(gaps), 12)]
+	text := b.logged.String()[from:]
+	all := 0
+	for _, q := range w.Packets() {
+		if q.Up && q.Passed {
+			all++
+		}
+	}
+	t.Logf("connected in %v over %d ports; %d MB in %d pages, %d broken; the call: %d sent, %d answered, %d within 0.4 s; silent for %v at the longest in the first 30 s, %v until a minute, %v after; %d silences of 0.3 s or more, the first %v, the longest %v; %d tunnels; %d ports more, %d packets up; %s",
+		took.Round(time.Millisecond), ports-before, got.Load()/1e6, pages.Load(), broken.Load(), sent, came, soon, longest(0, 30*time.Second), longest(30*time.Second, time.Minute), longest(time.Minute, time.Hour),
+		len(gaps), first, slices.Max(append(gaps, 0)), strings.Count(text, "WARP is reached"), w.Flows()-ports, all, b.e.Status().State)
+	if p := os.Getenv("NOVRA_KEEP"); p != "" {
+		os.WriteFile(p+[]string{"", "-2", "-3"}[round], []byte(text), 0o644)
+	}
+	mu.Unlock()
+	cancel()
+	b.disconnect(t)
+	time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func atoi(s string) int { n := 0; fmt.Sscan(s, &n); return n }
+
+// counts counts what is written to it.
+type counts struct{ n *atomic.Int64 }
+
+func (c counts) Write(b []byte) (int, error) { c.n.Add(int64(len(b))); return len(b), nil }

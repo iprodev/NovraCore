@@ -102,6 +102,10 @@ type options struct {
 	tun                             bool
 	nameEvery, tlsEvery             time.Duration
 	namesAtOnce, lanes              int
+	silentFor, switchAt             time.Duration
+	alone, iran, others, net, net2  string
+	silence                         *silence
+	aloneThen                       string
 }
 
 func main() {
@@ -216,6 +220,14 @@ func main() {
 	flag.Float64Var(&o.swaps, "swaps", 0, "how often, of 1, the filter sees two packets of one connection less than 10 ms apart the other way about")
 	flag.IntVar(&o.most, "most", 0, "how many connections a device may have over each way at once (device_connections); 0, any number")
 	flag.StringVar(&o.learn, "learn", "", "whether the client learns how much a connection carries: auto or off, as its user has it; as it is by itself, if not given")
+	flag.DurationVar(&o.silentFor, "silent", 0, "nothing at all is answered for so long from the client's beginning")
+	flag.StringVar(&o.alone, "alone", "", "after that, what alone is let through, with commas: stun, UDP to the server that begins as a call; quic, other UDP; ssh, reality, scrambled, tls; cdn, over TCP; h3; webrtc; dns, all of port 53; or nothing; all, if not given")
+	flag.StringVar(&o.aloneThen, "alone-then", "", "`what+what@when`, from when on what is let through instead, from the client's beginning")
+	flag.StringVar(&o.iran, "inside", "", "a `file` with the addresses of resolvers inside the country, which answer all the while")
+	flag.StringVar(&o.others, "inside-others", "mute", "what they do with a name that is not the country's: mute or servfail")
+	flag.DurationVar(&o.switchAt, "switch-at", 0, "when, from the client's beginning, its machine is on another network; with a client that is the lab's phone")
+	flag.StringVar(&o.net, "net", "", "the network's name, as a phone gives it: mobile 432-35")
+	flag.StringVar(&o.net2, "net2", "", "that of the other")
 	flag.BoolVar(&o.rule.inOrder, "in-order", false, "the filter cuts a connection whose first packet with something in it is not the first")
 	flag.Parse()
 	moreCDNs(o.cdns)
@@ -355,12 +367,39 @@ func run(o *options) error {
 		return fmt.Errorf("the client's network: %w", err)
 	}
 	more := []string{}
+	var inside []string
+	if o.iran != "" {
+		if inside, err = insideOf(o.iran); err != nil {
+			return err
+		}
+		for _, a := range inside {
+			more = append(more, a+"/32")
+		}
+	}
 	for _, a := range cdns[1:] {
 		more = append(more, a+"/32")
 	}
 	sv, err := newSpace("203.0.113.254", append(more, serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32", operatorAddr+"/32")...)
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
+	}
+	if len(inside) > 0 {
+		if err := sv.in(func() error { return answerInside(inside, o.others) }); err != nil {
+			return fmt.Errorf("the resolvers inside: %w", err)
+		}
+	}
+	if o.silentFor > 0 || o.alone != "" || len(inside) > 0 {
+		o.silence = &silence{inside: map[netip.Addr]bool{}, calls: map[flowKey]bool{}, till: time.Now().Add(time.Hour)}
+		for _, a := range inside {
+			o.silence.inside[netip.MustParseAddr(a)] = true
+		}
+		if o.alone != "" {
+			o.silence.alone = split(o.alone)
+		}
+	}
+	os.MkdirAll(filepath.Join(o.home, "phone"), 0o700)
+	if err := os.WriteFile(filepath.Join(o.home, "phone", "net"), []byte(o.net), 0o600); err != nil {
+		return err
 	}
 	o.rule.flows = map[flowKey]*flowSeen{}
 	if o.shut53 != "" {
@@ -439,6 +478,24 @@ func run(o *options) error {
 	}
 	log := filepath.Join(work, "client.log")
 	began := time.Now()
+	if o.silence != nil {
+		o.silence.mu.Lock()
+		o.silence.till = began.Add(o.silentFor)
+		o.silence.mu.Unlock()
+	}
+	l.silence = o.silence
+	if o.aloneThen != "" {
+		what, when, _ := strings.Cut(o.aloneThen, "@")
+		at, err := time.ParseDuration(when)
+		if err != nil {
+			return err
+		}
+		time.AfterFunc(at, func() {
+			o.silence.mu.Lock()
+			o.silence.alone = strings.Split(what, "+")
+			o.silence.mu.Unlock()
+		})
+	}
 	naps, held, err := newSleeps(o)
 	if err != nil {
 		return err
@@ -448,6 +505,26 @@ func run(o *options) error {
 		o.client, "connect", "-v", "-listen", "127.0.0.1:1080", link)
 	if err != nil {
 		return err
+	}
+	var switched atomic.Pointer[time.Time]
+	if o.switchAt > 0 {
+		time.AfterFunc(o.switchAt, func() {
+			at := time.Now()
+			switched.Store(&at)
+			if err := movesNetwork(o, cl, c, o.net2); err != nil {
+				fatal(err)
+			}
+		})
+	}
+	saysSilence := func(b []byte) {
+		if o.silence == nil && o.switchAt == 0 {
+			return
+		}
+		at := time.Time{}
+		if p := switched.Load(); p != nil {
+			at = *p
+		}
+		toldSilence(o, b, began, at)
 	}
 	stopClient := func() {
 		c.Process.Signal(syscall.SIGTERM)
@@ -461,6 +538,7 @@ func run(o *options) error {
 		if o.kept != "" {
 			os.WriteFile(o.kept, b, 0o644)
 		}
+		saysSilence(b)
 		sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
 		told, _, _, _ := o.rule.told(time.Time{})
 		if !o.verbose {
@@ -593,6 +671,7 @@ func run(o *options) error {
 	if o.keptServer != "" {
 		os.WriteFile(o.keptServer, sb, 0o644)
 	}
+	saysSilence(b)
 	report(o, u, l, b, connected, since, naps.told(), turnedAway(sb))
 	if len(o.resolvers) > 0 {
 		fmt.Printf("%-34s %s\n", "", o.port53.told(o.resolvers))

@@ -91,6 +91,9 @@ func everyWay(way string) (out []any) {
 		if k == "xhttp" {
 			in["listen"], in["path"], in["http3"] = serverAddr+requestsPort, requestsPath, true
 		}
+		if k == "quic" { // the CDN is on this machine too, and serves HTTP/3 at its own address
+			in["listen"] = serverAddr + ":443"
+		}
 		out = append(out, in)
 	}
 	return out

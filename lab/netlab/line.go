@@ -31,6 +31,8 @@ type line struct {
 	open                   atomic.Bool // the rule holds no more
 	// asleep: the client's machine sleeps (sleep.go), and nothing goes or comes.
 	asleep atomic.Bool
+	// silence is that of a network on which nothing is answered (silent.go).
+	silence *silence
 	// hops is how many routers there are to the server's end, the filter at the
 	// filterAt'th; each takes one off what a packet of the client's may go
 	// through, and, says, tells of one that ended there.
@@ -202,7 +204,7 @@ func (l *line) read(from *os.File, up bool) {
 		if up && l.asleep.Load() {
 			continue
 		}
-		if !l.port53.passes(b[:n], up) {
+		if !l.silence.passes(b[:n], up, now) || !l.port53.passes(b[:n], up) {
 			continue
 		}
 		if up {

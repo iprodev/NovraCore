@@ -76,6 +76,24 @@ of their own. The kinds `quic-own`, `hop-own`, `h3-own` and `web-h3-own` are the
 with what is written. `begins.sh` runs what core v0.98.0 was measured by; `begins.py` and
 `firstseq.py` read a capture and say what went first, and print no address.
 
+`phone/` is the engine as the app on a phone has it, on a TUN device, with the network's name,
+its resolvers and its change as the system tells them; netlab runs it in the client's place.
+`-silent D` is a network on which nobody answers for so long, a resolver inside the country
+neither; `-alone` what is let through after that and nothing else (quic:stun, ssh, cdn, dns),
+and `-alone-then what+what@when` what comes beside it later; `-inside` names whom a network
+without a way out still lets the phone ask, and `-inside-others` what the others say (`mute`,
+`servfail`). `-switch-at` has the phone come to another network then, `-net` and `-net2` being
+the names of the two. `-rule count -of tcp`, `server-tcp` or `cdn-tcp` stops only those
+connections, and `-rule bytes -bytes 75000-105000` each after as many as it draws. `quiet/` has
+the scripts that core v0.108.0 was measured by; they run where `bin/` has the phones and servers
+as `phone-NAME` and `server-NAME` (`build-phone.sh`), and write to `q/`.
+
+`names/` and `warp/` have measurements that are tests of a package, to be put beside it without
+the `.txt`: names of a decoy on a line that loses packets (`internal/decoy`, `NOVRA_LOSSY`,
+`NOVRA_CONNS`), and what a tunnel to WARP is worth where each flow over UDP is stopped
+(`internal/engine`, `build.sh` and `run.sh`, `NOVRA_WARP="wg 16,10s 300s 80ms"`: the tunnel, after
+how many packets or how long a flow is stopped, for how long, and the round trip).
+
 On a machine whose `net.ipv4.tcp_allowed_congestion_control` has no `cubic` netlab says that
 the operation is not permitted: write `reno bbr cubic` there first.
 
