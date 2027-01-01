@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,8 +132,8 @@ func TestSmallerPacketsWhereLargeOnesAreLost(t *testing.T) {
 func TestSizesAreKept(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var said bytes.Buffer
-		kept := 0
-		s := NewSizes(Sized{}, slog.New(slog.NewTextHandler(&said, nil)), func() { kept++ })
+		var kept atomic.Int32
+		s := NewSizes(Sized{}, slog.New(slog.NewTextHandler(&said, nil)), func() { kept.Add(1) })
 		next := PacketMost
 		z := s.For(next, next, func(size int) { next = size })
 		l := &sizedLine{r: rand.New(rand.NewPCG(3, 4)), flow: 5, lost: func(bytes int, of float64) bool { return bytes > 1100 && of < 0.45 }, trip: func(int) time.Duration { return 100 * time.Millisecond }}
@@ -155,8 +156,8 @@ func TestSizesAreKept(t *testing.T) {
 		}
 		s.Takes(true)
 		synctest.Wait()
-		if kept != 2 {
-			t.Errorf("it was kept %d times", kept)
+		if k := kept.Load(); k != 2 {
+			t.Errorf("it was kept %d times", k)
 		}
 		said.Reset()
 		again := NewSizes(s.Learned(), slog.New(slog.NewTextHandler(&said, nil)), nil)
