@@ -24,6 +24,7 @@ import (
 	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/store"
+	"github.com/iprodev/novracore/internal/version"
 	"github.com/iprodev/novracore/internal/warp"
 	"github.com/iprodev/novracore/internal/warp/places"
 )
@@ -255,7 +256,7 @@ func (s *Server) forward(ctx context.Context, p *peer, sub *engine.Subscription)
 }
 
 func (s *Server) status() StatusResult {
-	return StatusResult{Status: s.Engine.Status(), Version: s.Version}
+	return StatusResult{Status: s.Engine.Status(), Version: s.Version, Kernel: version.Kernel()}
 }
 
 // errNoEngine is the answer to what needs an engine where there is none.

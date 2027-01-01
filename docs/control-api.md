@@ -40,7 +40,7 @@ an engine for the methods that only need the store.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `engine.status` | none | the status, below, and `version` |
+| `engine.status` | none | the status, below, and `version`; and, on Linux and Android, `kernel`, the system's (`Linux 4.14.190`; since core v0.108.0) |
 | `engine.connect` | `profile` (ID), `keep_trying` (optional), `way` (optional: the index of the profile's way tried first, alone for a while, in the place of the one remembered; code -32602 for none that is on) | `{}` once the request is taken; how it went is told by the status and to subscribers. Asked while connected, connecting or reconnecting, it is a switch (`switch` in the table of states): the session up gives way, and the engine connects the profile asked for. The tunnel device stays, so that nothing goes around the tunnel meanwhile, unless `tun.close_on_switch` is set or the device asked for is another (name, MTU); the proxies listen anew |
 | `engine.disconnect` | `by` (optional: who asked an app for it, for the log to say: `app`, its button; `notification`; `tile`, the quick settings'; or `phone`, which took the VPN away; code -32602 for anything else) | `{}` when the engine is idle; no error if it was idle already |
 | `engine.check` | none | `{}`; the connection is looked at now instead of when it is next due, for when something says the network changed |
@@ -122,6 +122,11 @@ settings ask for one. `network` is the network the device is on, as the
 engine names it to remember what worked there: by the device's address
 (`192.168.1.0/24`), or on a phone, for a mobile network, by its operator
 (`mobile 432-11`).
+
+`silent` says, while the engine connects, that nobody answered in the last
+round, on any way: `all`; or `outside`, where resolvers inside the country the
+device is in (Iran) do, and it is the way out of it that is closed. The engine
+goes on trying. Left out once anybody answers.
 
 `steadiness` says whether the ways hold on this network: `moved`, the ways
 of a kind, or every way to an address of the server, were lost seconds

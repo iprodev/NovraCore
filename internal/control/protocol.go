@@ -141,11 +141,13 @@ type response struct {
 	Error   *Error          `json:"error,omitempty"`
 }
 
-// StatusResult is the answer to engine.status: the engine's status, and
-// the version of the program it runs in.
+// StatusResult is the answer to engine.status: the engine's status, the
+// version of the program it runs in, and that of the kernel it runs on,
+// where that is Linux.
 type StatusResult struct {
 	engine.Status
 	Version string `json:"version"`
+	Kernel  string `json:"kernel,omitempty"`
 }
 
 // ConnectParams are the parameters of engine.connect.

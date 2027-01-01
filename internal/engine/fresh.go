@@ -63,10 +63,11 @@ type Tally struct {
 	Tries  int       `json:"tries,omitempty"`
 	// Short is when a way of it was last stopped soon after it was taken,
 	// having brought what it was filled with; Brought, how much; and ToCDN,
-	// that it goes to a CDN over TCP (short.go).
+	// that it goes to a CDN over TCP, Over3, over HTTP/3 (short.go).
 	Short   time.Time `json:"short,omitzero"`
 	Brought uint64    `json:"brought,omitempty"`
 	ToCDN   bool      `json:"to_cdn,omitempty"`
+	Over3   bool      `json:"over3,omitempty"`
 	// Texts is what was written for the network, of a way that begins with that
 	// (textsOn): what it did with something else says nothing.
 	Texts string `json:"texts,omitempty"`

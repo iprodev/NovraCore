@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/iprodev/novracore/internal/config"
@@ -491,6 +492,73 @@ func TestAChainThatIsNotInTurnWaits(t *testing.T) {
 	})
 	if r.Index != 0 || !reflect.DeepEqual(order, []int{1, 0}) {
 		t.Errorf("chain %d, started %v: one that is never in turn is not the last", r.Index, order)
+	}
+}
+
+// The next is begun sooner from when that is told, counted from the one before too; and not
+// later than before.
+func TestRaceAtAnotherPace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now()
+		race := func(pace Pace) (at []time.Duration) {
+			var mu sync.Mutex
+			ctx, stop := context.WithTimeout(t.Context(), 9500*time.Millisecond)
+			defer stop()
+			began = time.Now()
+			r := RaceAt(ctx, []int{0, 1, 2, 3, 4, 5, 6, 7}, nil, nil, pace, func(ctx context.Context, i int) (*Chain, error) {
+				mu.Lock()
+				at = append(at, time.Since(began))
+				mu.Unlock()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			<-r.Done
+			return at
+		}
+		told := func(after time.Duration) <-chan struct{} {
+			c := make(chan struct{})
+			time.AfterFunc(after, func() { close(c) })
+			return c
+		}
+		const s = time.Second
+		for _, tc := range []struct {
+			sooner, from time.Duration // none, where from is zero
+			want         []time.Duration
+		}{
+			{0, 0, []time.Duration{0, 3 * s, 6 * s, 9 * s}},
+			{s, 3500 * time.Millisecond, []time.Duration{0, 3 * s, 4 * s, 5 * s, 6 * s, 7 * s, 8 * s, 9 * s}},
+			{s, 5 * s, []time.Duration{0, 3 * s, 5 * s, 6 * s, 7 * s, 8 * s, 9 * s}},
+			{5 * s, s, []time.Duration{0, 3 * s, 6 * s, 9 * s}},
+		} {
+			pace := Pace{After: 3 * s, Sooner: tc.sooner}
+			if tc.from > 0 {
+				pace.From = told(tc.from)
+			}
+			if got := race(pace); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%v sooner from %v on: begun at %v, want %v", tc.sooner, tc.from, got, tc.want)
+			}
+		}
+	})
+}
+
+// One that is not to be tried is not, where nothing else is left either; but one that was
+// not to be and is again, once another failed, has its turn.
+func TestAChainThatIsNotToBeTried(t *testing.T) {
+	var order []int
+	fails := func(_ context.Context, i int) (*Chain, error) {
+		order = append(order, i)
+		return nil, errors.New("no")
+	}
+	r := Race(context.Background(), []int{0, 1, 2}, nil, unless(func(i int) bool { return i != 1 }, Never), time.Hour, fails)
+	<-r.Done
+	if r.Index != -1 || !reflect.DeepEqual(order, []int{1}) || len(r.Failures) != 1 || r.Failures[0].Index != 1 {
+		t.Errorf("chain %d, started %v, failures %v", r.Index, order, r.Failures)
+	}
+	order = nil
+	r = Race(context.Background(), []int{0, 1}, nil, unless(func(i int) bool { return i == 0 && len(order) == 0 }, Never), 0, fails)
+	<-r.Done
+	if !reflect.DeepEqual(order, []int{1, 0}) {
+		t.Errorf("started %v", order)
 	}
 }
 

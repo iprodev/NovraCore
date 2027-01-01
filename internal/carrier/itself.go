@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/sockmark"
 )
 
@@ -637,6 +638,7 @@ func (s *itself) took(resp []byte, over string) {
 	if err != nil || resp[2]&0x80 == 0 {
 		return
 	}
+	s.p.hears(phase.Outside)
 	s.p.rmu.Lock()
 	valid, carried := s.p.valid, s.p.carried
 	s.p.rmu.Unlock()
@@ -1048,6 +1050,7 @@ func AskItself(ctx context.Context, cfg ItselfConfig, w ItselfWire) ItselfStats 
 	if p.its == nil {
 		return ItselfStats{}
 	}
+	phase.Listen(ctx, p.whoAnswered)
 	p.RenameWith(w.Rename)
 	p.ChooseRecords(nil, w.Valid)
 	next := time.NewTimer(0)

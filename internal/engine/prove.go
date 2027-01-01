@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
@@ -333,8 +334,23 @@ func (e *Engine) surelyChoked(ctx context.Context, s *session, ch *chain.Chain, 
 // and those that went silent after their first bytes, each kept open until
 // it is told whether the network stopped it or the line stalled (settle).
 type round struct {
-	mu       sync.Mutex
-	over     bool
+	// network is the one it is made on, for what is found there, and changes how often it was
+	// another before (netlook.go); ahead, until when what is searched for ahead of a chain's
+	// turn is; and anyWay, that a way which is stopped after its first packets is taken all
+	// the same.
+	network string
+	changes int
+	ahead   context.Context
+	anyWay  bool
+	// again: nobody answered in the round before, and what nobody answers in this one is not
+	// said again (heldlog.go); said is how many tries that was so of, in place of their lines.
+	again bool
+	alike atomic.Int32
+
+	mu   sync.Mutex
+	over bool
+	// left: the device came to be on another network, no way having connected (netlook.go).
+	left     bool
 	answered []wayAnswered
 	silent   []silentWay
 	tries    map[int]attempt   // of those that connected
@@ -354,6 +370,16 @@ type round struct {
 	// through; and cameUp, that a way came up in the round, to be stopped after its first packets.
 	going  map[*phase.Phases]*goingTry
 	cameUp bool
+	// every are the tries under way of whatever kind, and heard, who answered those that are
+	// over; reached and unreached, by the road, that a connection was made in one of them, and
+	// that none was (nothing.go).
+	every              map[*phase.Phases]struct{}
+	heard              phase.Whom
+	reached, unreached map[road]bool
+	// untold are the tries that came to nothing in it, whose servers are to be told of them
+	// where it was not one of silence; sorted, that this is seen to (sortOut).
+	untold []untoldTry
+	sorted bool
 	// few are the kinds and forms of those that came up and were stopped after few packets,
 	// with what a decoy ahead of them showed; and nameless, that one of them had no name of its
 	// own to be seen; oneMore, if set, is called as one more is noted, or is made again behind
@@ -408,7 +434,8 @@ type silentWay struct {
 }
 
 func newRound() *round {
-	return &round{begun: map[int]time.Time{}, suspects: map[road]bool{}, mute: map[string]bool{}, under: map[int]formTry{}, going: map[*phase.Phases]*goingTry{}}
+	return &round{begun: map[int]time.Time{}, suspects: map[road]bool{}, mute: map[string]bool{}, under: map[int]formTry{}, going: map[*phase.Phases]*goingTry{},
+		every: map[*phase.Phases]struct{}{}, reached: map[road]bool{}, unreached: map[road]bool{}}
 }
 
 // answers notes that chain index answered now.
@@ -472,6 +499,7 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.begun[index] = time.Now()
+	r.every[steps] = struct{}{}
 	if !c.OverDNS() {
 		r.going[steps] = &goingTry{index: index}
 	}
@@ -485,6 +513,7 @@ func (r *round) begins(index int, c config.Chain, steps *phase.Phases) (ended fu
 		defer r.mu.Unlock()
 		delete(r.under, index)
 		delete(r.going, steps)
+		r.endedLocked(c, steps)
 	}
 }
 

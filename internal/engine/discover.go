@@ -14,6 +14,7 @@ import (
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/dnswire"
 	"github.com/iprodev/novracore/internal/hostdns"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/scan"
 )
 
@@ -174,7 +175,7 @@ func (s *searches) abandon(key string, rec *searched) {
 	close(rec.done)
 }
 
-// forget forgets the search made for key, what it found having carried.
+// forget forgets the search made for key: what it found carried, or nobody answered it.
 func (s *searches) forget(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -258,6 +259,10 @@ func (e *Engine) resolversFor(ctx context.Context, s *session, i int, network st
 	if err != nil {
 		return whole
 	}
+	if phase.Of(ctx) == nil {
+		ctx = phase.With(ctx, phase.New()) // it tells whether anybody answers
+	}
+	t.System = carrier.SystemSet(e.systemResolvers())
 	dt := s.settings.DNSTunnel
 	digest := whole.Digest()
 	c, its := discover.SplitItself(whole)
@@ -341,7 +346,8 @@ func (e *Engine) searchBeside(ctx context.Context, s *session, i int, c config.C
 // the lists the settings name, and remembers what it finds for this
 // network, and the record type each carries the tunnel in.
 func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunnel, tried []string, network, digest string) []string {
-	if !e.searches.may(s.held().ID+"\x00"+network+"\x00"+digest, e.searchEvery) {
+	key := s.held().ID + "\x00" + network + "\x00" + digest
+	if !e.searches.may(key, e.searchEvery) {
 		e.log.Debug("none of the chain's resolvers reaches the tunnel's server, and it was searched for a short while ago", "chain", i)
 		return nil
 	}
@@ -352,9 +358,16 @@ func (e *Engine) search(ctx context.Context, s *session, i int, t discover.Tunne
 	e.log.Info("none of the chain's resolvers reaches the tunnel's server: looking for others", "chain", i, "candidates", len(candidates))
 	sctx, cancel := context.WithTimeout(ctx, e.searchTimeout)
 	defer cancel()
-	looked := 0
-	found := discover.Find(sctx, t, candidates, discover.Options{Settle: searchSettle, System: carrier.SystemSet(e.systemResolvers()),
+	looked, began := 0, time.Now()
+	found := discover.Find(sctx, t, candidates, discover.Options{Settle: searchSettle, System: t.System,
 		Progress: func(done, _ int, _ []scan.Result) { looked = done }})
+	if (ctx.Err() == nil || time.Since(began) >= reachTimeout) && phase.Of(ctx).Answered() == phase.Nobody {
+		// Not one said anything, of whatever it was asked: the network is silent, and the
+		// search says nothing of them. It is not counted, and made again with the next try.
+		e.searches.forget(key)
+		e.log.Info("not one resolver answered the search, whatever it was asked: it is not counted, and made again with the next try", "chain", i, "tried", looked)
+		return nil
+	}
 	if ctx.Err() != nil {
 		return nil
 	}

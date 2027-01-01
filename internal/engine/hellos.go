@@ -503,6 +503,8 @@ func (e *Engine) turns(network string, now *round, of func(i int) config.Chain, 
 		switch {
 		case roadOf(c) == none || inTurn(i):
 			return chain.InTurn
+		case !showsItself(c) && now.outOfReach(roadOf(c)):
+			return chain.Never // whatever it hides, nothing gets there
 		case e.helloWaits(network, c) && !now.suspected(roadOf(c)):
 			return chain.NotYet
 		case formOf(c) != config.FormDecoy && now.decoyWithin(roadOf(c), e.raceAfter):

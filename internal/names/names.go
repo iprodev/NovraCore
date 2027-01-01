@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/iprodev/novracore/internal/phase"
@@ -297,11 +298,23 @@ func (r *Resolver) Dial(ctx context.Context, d *net.Dialer, network, address str
 // connecting (UDP makes none).
 func connected(ctx context.Context, network string) func(net.Conn, error) (net.Conn, error) {
 	return func(c net.Conn, err error) (net.Conn, error) {
-		if err == nil && strings.HasPrefix(network, "tcp") {
+		switch {
+		case !strings.HasPrefix(network, "tcp"):
+		case err == nil:
 			phase.Mark(ctx, phase.Connect)
 			wire.TCP(ctx, c)
+		default:
+			refusedAt(ctx, err)
 		}
 		return c, err
+	}
+}
+
+// refusedAt notes for the steps of a way's connecting that one failed with err was refused,
+// where it was: somebody answered it.
+func refusedAt(ctx context.Context, err error) {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || strings.Contains(err.Error(), "refused") {
+		phase.Heard(ctx, phase.Outside)
 	}
 }
 
@@ -313,6 +326,7 @@ func dialEach(ctx context.Context, d *net.Dialer, network string, addrs []netip.
 		if err == nil {
 			return c, nil
 		}
+		refusedAt(ctx, err)
 		if first == nil {
 			first = err
 		}

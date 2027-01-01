@@ -424,7 +424,7 @@ func cdnProfile(t *testing.T) config.Profile {
 }
 
 // steady reads an answer and gives what differs from run to run a fixed
-// value: times, the network's name, the program's version, the counts, and a link,
+// value: times, the network's name, the versions of the program and the kernel, the counts, and a link,
 // which is as long as its profile and packed as the library packs it.
 func steady(t *testing.T, text string) any {
 	t.Helper()
@@ -438,6 +438,7 @@ func steady(t *testing.T, text string) any {
 		"time":           "2026-01-02T03:04:05.678Z",
 		"network":        "192.0.2.0/24",
 		"version":        "novra v0.0.0",
+		"kernel":         "Linux 4.14.190",
 		"streams_opened": 3,
 		"streams_failed": 0,
 		"bytes_sent":     1536,
@@ -465,6 +466,9 @@ func steady(t *testing.T, text string) any {
 					// its own, is a service by that address and port.
 					v["service"] = "192.0.2.53"
 				}
+			}
+			if _, found := v["version"]; found {
+				v["kernel"] = "" // which Linux alone says, where an app is tested
 			}
 			for key, value := range v {
 				if to, ok := fixed[key]; ok && !(key == "network" && (value == "tcp" || value == "udp")) {

@@ -14,10 +14,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/httpproxy"
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/phase"
@@ -113,6 +115,11 @@ type Config struct {
 	// (transport.Env.RTC), nil while not; the ways.browser setting can
 	// leave it unused.
 	RTC func() func(ctx context.Context, answer, servers string) (net.Conn, error)
+
+	// look, if set, is what a test's device is on, and inside the resolvers inside the
+	// country it asks.
+	look   func() netLook
+	inside func() []carrier.Endpoint
 }
 
 // rtc is the device's WebRTC the chains are given, while the settings
@@ -166,6 +173,10 @@ type Status struct {
 	// reconnects, each as Chain does, in the profile's order: chains
 	// that do not get in each other's way are tried side by side.
 	Trying []string `json:"trying,omitempty"`
+	// Silent says, while the engine connects, that nobody answered in the
+	// last round: "all", or "outside", where resolvers inside the country
+	// do, and it is the way out of it that is closed.
+	Silent string `json:"silent,omitempty"`
 	// Error is why the engine failed, or why it is reconnecting.
 	Error string `json:"error,omitempty"`
 	// Steadiness says whether the ways hold on this network: "moved",
@@ -268,6 +279,14 @@ type Engine struct {
 	takenShorts takenShorts
 	// onNetwork is the network last seen, for a while (networkNow).
 	onNetwork networkSeen
+	// looks is what was last seen of it, and whether it was another before (netlook.go); and
+	// silence, what is known of one on which nothing answers (nothing.go).
+	looks   netLooks
+	silence silence
+	// left are the ways the user left off on lately (leftoff.go).
+	left leftWays
+	// unmet has one log line a while of what programs ask for while there is no connection.
+	unmet *logsum.Unmet
 	// forcedAt is when the session last had to leave a way (its way
 	// down, or not holding): a faster way is not looked for soon after.
 	forcedAt atomic.Int64
@@ -415,6 +434,10 @@ func New(cfg Config) *Engine {
 	e.logLevel.Set(slog.LevelInfo)
 	e.logGate.Set(noGate)
 	e.log = slog.New(redact.NewHandler(leveled{tee{cfg.Logger.Handler(), e.hub.handler(&e.logLevel)}, &e.logGate}))
+	e.unmet = logsum.NewUnmet(func() bool { return !e.out.carriesStreams() }, e.log, slog.LevelDebug,
+		"not connected: what programs ask for meanwhile is not reached", unmetEvery)
+	e.own.silent = logsum.NewGatherer(e.log, slog.LevelInfo, "no answer came to a connection behind packets written for this network", "addresses", unmetEvery)
+	e.own.answered = logsum.NewGatherer(e.log, slog.LevelInfo, "a connection behind packets written for this network was answered, and not made", "addresses", unmetEvery)
 	e.names = &names.Resolver{Logger: e.log.With("component", "names")}
 	if m, ok := cfg.Memory.(names.Memory); ok {
 		e.names.Memory = m
@@ -500,6 +523,7 @@ func (e *Engine) send(ctx context.Context, c command) error {
 // between rounds short again: for when something says the network
 // changed.
 func (e *Engine) Check() {
+	go e.looksAgain()
 	// On another network, names are asked again.
 	e.names.Forget()
 	select {
@@ -594,6 +618,8 @@ type session struct {
 	// movedBefore is what the tunnel had moved when the chain in use came
 	// into use (stoodOf).
 	movedBefore uint64
+	// receivedBefore is the same, of what had come.
+	receivedBefore uint64
 	// network is the network the chain in use was built on.
 	network string
 	// waysPoke wakes keepWays: a kind of way came to rest, or a way is
@@ -682,7 +708,7 @@ func (e *Engine) Run(ctx context.Context) {
 		e.mu.Lock()
 		e.status.State, e.status.StateName, e.status.Since = next, next.String(), time.Now()
 		if next != StateConnecting && next != StateReconnecting {
-			e.status.Trying = nil
+			e.status.Trying, e.status.Silent = nil, ""
 		}
 		if change != nil {
 			change(&e.status)
@@ -852,7 +878,7 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 				old := e.out.set(sw.chain)
 				inUse(sw.chain)
-				s.chain, s.since, s.warp, s.movedBefore = sw.chain, time.Now(), sw.warp, e.out.moved()
+				s.chain, s.since, s.warp, s.movedBefore, s.receivedBefore = sw.chain, time.Now(), sw.warp, e.out.moved(), e.out.received.Load()
 				if sw.why != "" {
 					s.index = sw.to
 				}
@@ -881,6 +907,9 @@ func (e *Engine) Run(ctx context.Context) {
 				if state == StateDisconnecting {
 					waiting = append(waiting, c.reply)
 					continue
+				}
+				if state == StateConnected && s != nil {
+					e.leavesOff(s, time.Now())
 				}
 				if err := apply(EventDisconnect, nil); err != nil {
 					c.reply <- err
@@ -921,8 +950,9 @@ func (e *Engine) Run(ctx context.Context) {
 				s.warps = nil
 				e.mu.Unlock()
 				s.kindFrom = time.Time{}
+				e.unmet.Say()
 				e.shut(e.out.set(ev.chain))
-				s.movedBefore = e.out.moved()
+				s.movedBefore, s.receivedBefore = e.out.moved(), e.out.received.Load()
 				e.steady.lostLast(ev.net, false)
 				e.out.ridesOnDNS(ev.index >= 0 && ev.index < len(s.held().Chains) && s.held().Chains[ev.index].OverDNS())
 				if e.out.overDNS() {
@@ -935,7 +965,7 @@ func (e *Engine) Run(ctx context.Context) {
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network, st.LearnOff = ev.chain.String(), "", ev.net, off
 				})
-				attrs := []any{"profile", s.held().Name, "chain", ev.chain.String()}
+				attrs := append([]any{"profile", s.held().Name, "chain", ev.chain.String()}, saysOn(ev.net)...)
 				if now := e.Status(); now.SOCKS5 != "" {
 					attrs = append(attrs, "socks5", now.SOCKS5)
 				}
@@ -1139,7 +1169,7 @@ func (e *Engine) serveHTTP(s *session) error {
 	}
 	s.httpListener = ln
 	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes}
-	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http")}
+	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http"), Unmet: e.unmet}
 	s.work.Add(1)
 	go func() {
 		defer s.work.Done()
@@ -1165,7 +1195,7 @@ func (e *Engine) serveSOCKS5(s *session) error {
 	proxy := &socks5.Server{
 		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
 		Username: settings.Username, Password: settings.Password,
-		Logger: e.log.With("component", "socks5"),
+		Logger: e.log.With("component", "socks5"), Unmet: e.unmet,
 	}
 	s.work.Add(1)
 	go func() {
@@ -1278,49 +1308,64 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 	for i, c := range s.held().Chains {
 		holds[i] = chain.Holds(e.cfg.Registry, c)
 	}
-	// The network of the round being made, for what was found on it.
-	network := ""
-	// What is searched for ahead of a chain's turn is called off once
-	// connecting is over, whichever way.
-	ahead, stopAhead := context.WithCancel(ctx)
-	defer stopAhead()
 	// Called off by the user, not because a chain connected: what was
 	// under way a while counts as not having connected, and what failed
 	// in the round is noted here, as a round that ends has it noted.
 	outer := ctx
 	var decided atomic.Bool
 	var failedNow failures
-	// The round being made; and whether a way that is stopped after its
-	// first packets is taken all the same (anyWay).
-	now, anyWay := newRound(), false
-	// Those of the round before that were stopped so, open yet, where the way may go over
-	// short connections (goshort.go).
+	// Those of the round before that were stopped after their first packets, open yet, where
+	// the way may go over short connections (goshort.go).
 	var before stoppedWays
 	defer before.letGo()
-	stopped := func() event {
+	stopped := func(now *round) event {
 		_, silent := now.end(-1)
 		for _, w := range silent {
 			e.shut(w.ch)
 		}
-		e.noteRace(network, s.held().Chains, -1, failedNow.take(), time.Now())
+		if failed := failedNow.take(); now.answeredBy() != phase.Nobody {
+			e.noteRace(now.network, s.held().Chains, -1, failed, time.Now())
+		}
+		e.sortOut(now)
 		e.saveTries()
 		return event{kind: EventStopped}
 	}
-	try := func(ctx context.Context, i int) (*chain.Chain, error) {
+	trying := func(ctx context.Context, now *round, i int) (*chain.Chain, error) {
+		network, anyWay := now.network, now.anyWay
 		if e.steady.kindRests(network, s.held().Chains[i], time.Now()) {
 			e.steady.triedResting(network, s.held().Chains[i], time.Now())
 		}
-		e.log.Debug("trying a chain", "chain", i)
+		this := s.held().Chains[i]
 		start := time.Now()
 		steps := phase.New()
 		ctx = phase.With(ctx, steps)
+		// What nothing answers is not waited for long (nothing.go).
+		actx, over := whileAnswered(ctx, this, steps)
+		defer over()
+		// Nor is it said again (heldlog.go).
+		log, held := e.log, (*heldLog)(nil)
+		if now.again && this.Peer() != "" {
+			log, held = heldBack(e.log)
+			go held.onceAnswered(actx, steps)
+		}
+		defer func() {
+			if held != nil && steps.Answered() == phase.Nobody {
+				if e.own.forget(this); ctx.Err() == nil {
+					now.saysAgain()
+				}
+				return
+			}
+			held.letOn()
+			e.own.say(this)
+		}()
+		log.Debug("trying a chain", "chain", i)
 		e.attempting(s, i, 1)
 		defer e.attempting(s, i, -1)
-		c := e.resolversFor(ctx, s, i, network)
+		defer now.begins(i, this, steps)()
+		c := e.resolversFor(actx, s, i, network)
 		// The keys of WARP's MASQUE endpoints learned before.
 		c = discover.WithMASQUEPins(c, e.recallPins(s.held().ID))
 		c = discover.WithMASQUEConnections(c, s.settings.Experimental.MASQUEConnections)
-		this := s.held().Chains[i]
 		var (
 			ch    *chain.Chain
 			took  time.Duration
@@ -1328,7 +1373,6 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			doubt func()
 			err   error
 		)
-		defer now.begins(i, this, steps)()
 		if roadOf(this) != none {
 			// The next forms are in turn already.
 			doubt = func() { now.stopped(this, false); now.silentAfter(i, this, false) }
@@ -1336,15 +1380,17 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		toWARP, notWARP := discover.WARPOf(c)
 		if notWARP == nil {
 			// Through one way to WARP after another (warp.go).
-			ch, steps, did, err = e.connectWARP(ctx, ahead, s, i, c, toWARP, network, func() { now.answers(i) })
+			ch, steps, did, err = e.connectWARP(ctx, now.ahead, s, i, c, toWARP, network, func() { now.answers(i) })
 			took = time.Since(start)
+			now.hears(steps.Answered())
 		}
 		for tries := 1; notWARP != nil; tries++ {
-			bctx, cancel := context.WithTimeout(ctx, buildTimeout)
+			bctx, cancel := context.WithTimeout(actx, buildTimeout)
 			// One known to be stopped after few packets has its turn after the others:
 			// none of those that carry on connected.
 			e.takenShort(network, this)
 			env, was, fresh := e.envFor(s, s.settings, this, split), before.take(i), e.freshShort(network, this)
+			env.Logger = log
 			env.Prove = env.Prove && (was == nil || fresh) // it was seen to be stopped
 			// Of use over short connections alone it is not taken without: it comes up as
 			// soon as any, and would be found to carry little again.
@@ -1352,8 +1398,10 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			little = little && e.goesWell(network, this)
 			mctx, made := now.making(bctx, steps)
 			ch, err = chain.Build(mctx, e.cfg.Registry, env, c)
-			if err != nil && errors.Is(context.Cause(mctx), errHangs) {
-				err = errHangs
+			for _, why := range []error{errHangs, errNothing} {
+				if err != nil && errors.Is(context.Cause(mctx), why) {
+					err = why
+				}
 			}
 			made()
 			cancel()
@@ -1430,12 +1478,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			if e.helloFailed(network, this, err, steps.Milliseconds(), now.besides(i, start)) {
 				now.stopped(this, why(err) == "reset")
 			}
-			e.keepTry(s, network, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
+			e.failedTry(s, now, this, attempt{took: took, err: err, phases: steps.Milliseconds()})
 			failedNow.add(failureOf{i, err})
 		case givenUp:
-			e.steady.notWell(network, this)
-			e.keepTry(s, network, this, attempt{took: took, err: errGivenUp, phases: steps.Milliseconds()})
-			e.note(network, this, failedOnce, time.Now())
+			if now.answeredBy() != phase.Nobody {
+				e.steady.notWell(network, this)
+				e.note(network, this, failedOnce, time.Now())
+			}
+			e.failedTry(s, now, this, attempt{took: took, err: errGivenUp, phases: steps.Milliseconds()})
 			e.saveTries()
 		}
 		switch {
@@ -1457,24 +1507,26 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				// But it stood still while the other connected.
 				e.knownOf(network, this).Stopped()
 			}
-			if outer.Err() == nil && time.Since(start) >= e.raceAfter && !now.didConnect(i) {
+			if outer.Err() == nil && time.Since(start) >= e.raceAfter && !now.didConnect(i) && !now.wasLeft() {
 				// Nor did it connect in the time it had before the other.
 				e.steady.notWell(network, this)
 			}
-			e.log.Debug("a chain was not needed", "chain", i)
+			log.Debug("a chain was not needed", "chain", i)
 		default:
-			e.log.Warn("chain failed", "chain", i, "err", err, "steps", steps.String(), "took", took.Round(100*time.Millisecond).String())
+			if held == nil {
+				e.own.say(this)
+			}
+			log.Warn("chain failed", "chain", i, "err", err, "steps", steps.String(), "took", took.Round(100*time.Millisecond).String())
 		}
 		return ch, err
 	}
 
 	started := time.Now()
-	failedRounds := 0 // in a row, on this network
-	for round := 1; ; round++ {
-		network, now = "", newRound()
-		if e.cfg.Network != nil {
-			network = e.cfg.Network()
-		}
+	// one makes a round, now, the round-th on this network, in ctx: over, with ev the event
+	// that ends the attempt; or no chain connected, and there is to be another.
+	one := func(ctx context.Context, now *round, round int) (ev event, over bool) {
+		network := now.network
+		try := func(ctx context.Context, i int) (*chain.Chain, error) { return trying(ctx, now, i) }
 		remembered := ""
 		if e.cfg.Memory != nil {
 			remembered = e.cfg.Memory.Recall(s.held().ID, network)
@@ -1494,12 +1546,22 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		// the others failed: raced beside them, they would connect
 		// first, and be lost again seconds later.
 		// But one that did well here until it was lost goes first, whatever
-		// else is known of it, and has another turn after the others (well.go).
-		var well []int
-		if round > 1 || s.options.First == "" {
+		// else is known of it, and has another turn after the others (well.go);
+		// and before all the one the user chose, or else the one left off on here a
+		// little ago (leftoff.go).
+		var ahead, well []int
+		i := -1
+		if round == 1 && s.options.First != "" {
+			i = slices.IndexFunc(has.Chains, func(c config.Chain) bool { return c.Digest() == s.options.First })
+		} else {
+			i = e.leftOffOn(has.Profile, network, tries, time.Now())
 			well = e.steady.thoseThatDidWell(network, s.held().Chains, tries, time.Now())
-			tries = slices.DeleteFunc(tries, func(i int) bool { return slices.Contains(well, i) })
 		}
+		if slices.Contains(tries, i) {
+			ahead = []int{i}
+			well = slices.DeleteFunc(well, func(o int) bool { return o == i })
+		}
+		tries = slices.DeleteFunc(tries, func(i int) bool { return slices.Contains(ahead, i) || slices.Contains(well, i) })
 		first, later := e.split(network, s.held().Chains, tries, time.Now())
 		if len(first) == 0 {
 			first, later = later, nil
@@ -1507,11 +1569,14 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		if first = slices.Concat(well, first); len(first) > len(well) {
 			first = append(first, well...)
 		}
+		first = slices.Concat(ahead, first)
 		// Those over DNS have a race of their own beside the others' (withDNS).
 		overDNS := slices.DeleteFunc(slices.Clone(first), func(i int) bool { return !s.held().Chains[i].OverDNS() })
 		first = slices.DeleteFunc(first, func(i int) bool { return s.held().Chains[i].OverDNS() })
 		of := func(i int) config.Chain { return s.held().Chains[i] }
-		inTurn := func(i int) bool { return remembered != "" && of(i).Digest() == remembered || slices.Contains(well, i) }
+		inTurn := func(i int) bool {
+			return remembered != "" && of(i).Digest() == remembered || slices.Contains(well, i) || slices.Contains(ahead, i)
+		}
 		// Where they are stopped after few packets, one after another, one is made again
 		// over short connections meanwhile.
 		// (The others may go on once connected over DNS: they end with connecting only where
@@ -1523,8 +1588,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			close(shortUp)
 			enough()
 		})
-		this := now
-		s.work.Go(func() { e.callOffWhatHangs(rctx, this) })
+		s.work.Go(func() { e.callOffWhatHangs(rctx, now) })
 		little := func(i int) bool {
 			little, _ := e.carriesLittle(network, s.held().Chains, of(i), time.Now())
 			return little
@@ -1567,8 +1631,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				}
 			})
 		}
+		// Once one over DNS has the session the next of the others is begun sooner (ways.go).
+		onDNS := make(chan struct{})
+		pace := chain.Pace{After: e.raceAfter, Sooner: knob(&quickAfter), From: onDNS}
 		beside := func(tries []int, turn func(int) chain.Turn, try chain.Try) (o raced) {
-			o.Result, o.ok = e.race(rctx, s, tries, holds, turn, try)
+			o.Result, o.ok = e.raceAt(rctx, s, tries, holds, turn, pace, try)
 			up := false
 			select {
 			case <-shortUp:
@@ -1607,7 +1674,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				}
 			}
 			failedNow.take()
-			e.noteRace(network, s.held().Chains, -1, failed, time.Now())
+			if now.answeredBy() != phase.Nobody {
+				e.noteRace(network, s.held().Chains, -1, failed, time.Now())
+			}
 			won, silent := now.end(r.Index)
 			if r.Chain != nil && !o.overShort {
 				e.noteTry(network, s.held().Chains, r.Index, won, time.Now())
@@ -1620,6 +1689,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// has the session.
 			decided.Store(true)
 			withConnecting()
+			close(onDNS)
 			s.offRace = enough
 			e.noteTry(network, s.held().Chains, byDNS.Index, now.how(byDNS.Index), time.Now())
 			s.racing.Store(true)
@@ -1636,7 +1706,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			e.rememberOf(s, network, byDNS.Index)
 			e.keepPins(s.held().ID, byDNS.Chain)
 			inherit(ctx, byDNS.Chain)
-			return event{kind: EventValidated, chain: byDNS.Chain, index: byDNS.Index, net: network}
+			return event{kind: EventValidated, chain: byDNS.Chain, index: byDNS.Index, net: network}, true
 		}
 		if o.Chain != nil {
 			decided.Store(true)
@@ -1655,7 +1725,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 		enough()
 		if !o.ok || ctx.Err() != nil {
 			e.shut(o.Chain)
-			return stopped()
+			return stopped(now), true
 		}
 		r := o.Result
 		silent, overLittle := noted(o), now.littles()
@@ -1680,9 +1750,9 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 				}
 			}
 			e.log.Info("every way that connected was stopped after its first packets: one is taken all the same, to be made again each time", "ways", len(tries))
-			now, anyWay = newRound(), true
-			again, ok := e.race(ctx, s, tries, holds, nil, try)
-			anyWay = false
+			anyway := newRound()
+			anyway.network, anyway.ahead, anyway.anyWay = network, now.ahead, true
+			again, ok := e.race(ctx, s, tries, holds, nil, func(ctx context.Context, i int) (*chain.Chain, error) { return trying(ctx, anyway, i) })
 			if again.Chain != nil {
 				// The others were stopped as well, where nothing comes on them still.
 				before.told(func(w *silentWay) {
@@ -1693,11 +1763,11 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			}
 			before.letGo()
 			if !ok {
-				return stopped()
+				return stopped(anyway), true
 			}
 			decided.Store(again.Chain != nil)
-			_, silent = now.end(again.Index)
-			e.settle(s.ctx, s, network, now, silent)
+			_, silent = anyway.end(again.Index)
+			e.settle(s.ctx, s, network, anyway, silent)
 			failedNow.take()
 			again.Failures = append(r.Failures, again.Failures...)
 			r = again
@@ -1706,7 +1776,7 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			e.rememberOf(s, network, r.Index)
 			e.keepPins(s.held().ID, r.Chain)
 			inherit(ctx, r.Chain)
-			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}
+			return event{kind: EventValidated, chain: r.Chain, index: r.Index, net: network}, true
 		}
 		errs := make([]error, len(r.Failures))
 		for k, f := range r.Failures {
@@ -1717,30 +1787,64 @@ func (e *Engine) connect(ctx context.Context, s *session, keepTrying bool, giveU
 			// The server knows the user and will not let them in:
 			// knocking again changes nothing until someone changes
 			// the user's account.
-			return event{kind: EventFailed, err: failure, refusal: refusal}
+			return event{kind: EventFailed, err: failure, refusal: refusal}, true
 		}
 		if !keepTrying || (giveUpAfter > 0 && time.Since(started) >= giveUpAfter) {
+			e.sortOut(now)
 			e.saveTries()
-			return event{kind: EventFailed, err: failure}
+			return event{kind: EventFailed, err: failure}, true
 		}
-		failedRounds++
-		wait := time.Duration(min(max(failedRounds-retryAtOnce, 0), retryMost)) * e.retryFirst
-		e.log.Info("trying again", "in", wait.String(), "round", round)
-		select {
-		case <-time.After(wait):
-		case <-e.netChanged:
-			// Where the network was gone or changed, what failed may
-			// work now: tried at once, and soon after again.
-			e.log.Info("the network changed: trying again now")
-			failedRounds = 0
-		case <-ctx.Done():
-			return stopped()
+		return event{}, false
+	}
+	// rounds makes one after another, until one ends the attempt, with ev; or the device came
+	// to be on another network in the middle of one, left.
+	rounds := func() (ev event, left bool) {
+		// What is searched for ahead of a chain's turn is called off once
+		// connecting is over, whichever way.
+		ahead, stopAhead := context.WithCancel(ctx)
+		defer stopAhead()
+		failedRounds := 0 // in a row, on this network
+		for round := 1; ; round++ {
+			now, within, done := e.beginRound(ctx)
+			now.ahead, now.again = ahead, round > 1 && e.wasSilent(now.network)
+			ev, over := one(within, now, round)
+			done()
+			e.sortOut(now)
+			switch {
+			case now.wasLeft() && ctx.Err() == nil && (!over || ev.kind == EventStopped):
+				return ev, true
+			case over:
+				return ev, false
+			}
+			e.tellSilence(ctx, s, now)
+			failedRounds++
+			wait := time.Duration(min(max(failedRounds-retryAtOnce, 0), retryMost)) * e.retryFirst
+			e.log.Info("trying again", "in", wait.String(), "round", round)
+			select {
+			case <-time.After(wait):
+			case <-e.netChanged:
+				// Where the network was gone or changed, what failed may
+				// work now: tried at once, and soon after again.
+				e.log.Info("the network changed: trying again now")
+				failedRounds = 0
+			case <-ctx.Done():
+				return stopped(now), false
+			}
 		}
+	}
+	for {
+		ev, left := rounds()
+		if !left {
+			return ev
+		}
+		e.log.Info("the device is on another network, and no way connected yet: they are tried from the start")
+		before.letGo()
 	}
 }
 
 // rememberOf remembers chain i of s as the one that connected on network.
 func (e *Engine) rememberOf(s *session, network string, i int) {
+	e.setLeft(network, nil, time.Now())
 	if e.cfg.Memory == nil {
 		return
 	}
@@ -1796,6 +1900,11 @@ func refusalOf(failures []chain.Failure) string {
 // no chain, when ctx ended first. What the attempts that lost build is
 // closed in the session's time: the session is not over until it is.
 func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]string, turn func(int) chain.Turn, try chain.Try) (chain.Result, bool) {
+	return e.raceAt(ctx, s, tries, holds, turn, chain.Pace{After: e.raceAfter}, try)
+}
+
+// raceAt is race at a pace of its own.
+func (e *Engine) raceAt(ctx context.Context, s *session, tries []int, holds [][]string, turn func(int) chain.Turn, pace chain.Pace, try chain.Try) (chain.Result, bool) {
 	e.raceMu.Lock()
 	before, mine := e.raced, make(chan struct{})
 	e.raced = mine
@@ -1834,7 +1943,7 @@ func (e *Engine) race(ctx context.Context, s *session, tries []int, holds [][]st
 			return chain.Result{Index: -1}, false
 		}
 	}
-	r := chain.Race(ctx, tries, holds, turn, e.raceAfter, try)
+	r := chain.RaceAt(ctx, tries, holds, turn, pace, try)
 	after(r.Done)
 	if ctx.Err() != nil {
 		e.shut(r.Chain)

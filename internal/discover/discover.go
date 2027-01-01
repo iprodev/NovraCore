@@ -53,6 +53,9 @@ type Tunnel struct {
 	Resolvers []string
 	// TLS is how the chain's carrier reaches TLS and HTTPS resolvers.
 	TLS carrier.Options
+	// System, if set, says which addresses are of the network's own
+	// resolvers.
+	System func(netip.Addr) bool
 }
 
 // wireOptions are the options of a DNS wire stage that matter to a search.
@@ -480,7 +483,7 @@ func Reaches(ctx context.Context, t Tunnel, resolvers []string, timeout time.Dur
 func (t Tunnel) scanOptions(timeout time.Duration, concurrency int, reachOnly bool) scan.Options {
 	o := scan.Options{
 		Zone: t.Zone, Profile: t.Wire, Stealth: t.Stealth, Record: t.Record, Fingerprint: t.Fingerprint,
-		Timeout: timeout, Concurrency: concurrency, ReachOnly: reachOnly, TLS: t.TLS,
+		Timeout: timeout, Concurrency: concurrency, ReachOnly: reachOnly, TLS: t.TLS, System: t.System,
 	}
 	if t.Auto {
 		o.Records = dnswire.Records

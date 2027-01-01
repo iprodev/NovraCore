@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/tlsfrag"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -297,7 +298,7 @@ func (d *DNS) Close() error                       { return nil }
 // OpenLink returns a link that sends each query to the healthiest
 // resolvers and accepts only the answers that match. Resolvers that stop
 // answering are set aside and probed again later.
-func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
+func (d *DNS) OpenLink(ctx context.Context) (net.PacketConn, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	cfg := d.cfg
@@ -327,6 +328,7 @@ func (d *DNS) OpenLink(_ context.Context) (net.PacketConn, error) {
 	cfg.records = records
 	cfg.itsChanged = d.itsChanged
 	p := newPool(d.resolvers, cfg)
+	phase.Listen(ctx, p.whoAnswered)
 	p.setOff(d.off)
 	if d.pools == nil {
 		d.pools = map[*pool]bool{}

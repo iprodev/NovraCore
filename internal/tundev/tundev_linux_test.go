@@ -220,7 +220,7 @@ func inOwnNetwork(t *testing.T) string {
 
 	// And what arrives.
 	world := &seen{}
-	in, err := ingress.Start(dev, world, answers{}, nil)
+	in, err := ingress.Start(dev, world, answers{}, nil, nil)
 	if err != nil {
 		return "the ingress: " + err.Error()
 	}
