@@ -66,5 +66,7 @@ jobs:
             sleep 5
             if (cd "$w/$n/$PACKAGE" && "$w/$n.test" -test.run "$TEST" -test.timeout 15m -test.v > "$w/out.txt" 2>&1); then echo "TURN $r passed"; else echo "TURN $r FAILED"; fi
             grep -E '^ +[a-z_]+_test\.go:' "$w/out.txt" | cut -c1-200 | sed "s/^/$n /" | tail -20
+            # Of one that failed, all that it said.
+            grep -qE -- '^ *--- FAIL' "$w/out.txt" && tail -n 1500 "$w/out.txt" | cut -c1-600 | sed "s/^/$n | /"
             [ ${#others[@]} -gt 0 ] && kill "${others[@]}" 2>/dev/null; wait 2>/dev/null
           done; done
