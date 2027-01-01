@@ -84,10 +84,9 @@ var CloudflareRanges = []string{
 
 // cleanRanges are searched for certain by a search that is not told where to: each has one in
 // cleanShare of the tries, and the rest are anywhere in CloudflareRanges. By chance alone a /24 has
-// its turn in one search of fifteen, and these are worth one in each: at every address of the two
-// small ones the CDN answers for the names it has, and at three in five of the large one's, where of
-// all of Cloudflare's it does at two in five (from GitHub's machines, 300 addresses of each range,
-// January 2027).
+// its turn in one search of fifteen. These are worth it: the CDN answers for a name of its own at
+// every address of the two small ones, and at half of the large one's, where of all of Cloudflare's
+// it does at two in five (from GitHub's machines, 300 addresses of each range, January 2027).
 var cleanRanges = []string{"104.16.0.0/12", "172.64.155.0/24", "104.18.128.0/20"}
 
 const cleanShare = 10
