@@ -965,14 +965,14 @@ func (e *Engine) Run(ctx context.Context) {
 				apply(EventValidated, func(st *Status) {
 					st.Chain, st.Error, st.Network, st.LearnOff = ev.chain.String(), "", ev.net, off
 				})
-				attrs := append([]any{"profile", s.held().Name, "chain", ev.chain.String()}, saysOn(ev.net)...)
+				attrs := []any{"profile", s.held().Name, "chain", ev.chain.String()}
 				if now := e.Status(); now.SOCKS5 != "" {
 					attrs = append(attrs, "socks5", now.SOCKS5)
 				}
 				if s.tun != nil {
 					attrs = append(attrs, "tun", s.tun.name)
 				}
-				e.log.Info("connected", attrs...)
+				e.log.Info("connected", append(attrs, saysOn(ev.net)...)...)
 				s.tun.connected()
 				e.monitorFor(s)
 				s.tellSoon(true)

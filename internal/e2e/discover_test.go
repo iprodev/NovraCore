@@ -184,48 +184,65 @@ func TestTheEngineFindsResolvers(t *testing.T) {
 }
 
 // Where no resolver reaches the server, the search says so, once, and is
-// not made again on that network for a while.
+// not made again on that network for a while. One that nobody answers at all
+// tells nothing of the resolvers, and the next try makes it again.
 func TestASearchThatFindsNothing(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	_, _, pub := startServer(t, ctx, server.ModeRelay, "")
-	p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{silentResolver(t)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p = atTestRate(t, p)
-	settings := config.DefaultSettings()
-	settings.SOCKS5.Listen = "127.0.0.1:0"
-	settings.Discovery.Lists = []string{"system"}
-	logged := &lockedBuffer{}
-	eng := engine.New(engine.Config{
-		Registry: builtin.Registry(),
-		Logger:   slog.New(slog.NewTextHandler(logged, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Network:  func() string { return "198.51.100.0/24" },
-		// The network's own resolver does not answer either.
-		Resolvers: func() []string { return []string{silentResolver(t)} },
-	})
-	ectx, stop := context.WithCancel(ctx)
-	stopped := make(chan struct{})
-	go func() { eng.Run(ectx); close(stopped) }()
-	defer func() { stop(); <-stopped }()
-	// Each attempt is given up once it is past the search: a chain whose
-	// resolvers do not answer takes a minute to fail.
-	for _, said := range []string{"no resolver was found that carries the tunnel", "it was searched for a short while ago"} {
-		if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		for !strings.Contains(logged.String(), said) {
-			if ctx.Err() != nil {
-				t.Fatalf("the log does not say %q:\n%s", said, logged)
+	for _, tc := range []struct {
+		name     string
+		resolver func(*testing.T) string
+		said     [2]string
+		searched int
+	}{
+		{"the network's own answers, and does not carry it", refusingResolver, [2]string{"no resolver was found that carries the tunnel", "it was searched for a short while ago"}, 1},
+		{"nobody answers", silentResolver, [2]string{"not one resolver answered the search", "not one resolver answered the search"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			_, _, pub := startServer(t, ctx, server.ModeRelay, "")
+			p, err := server.ClientProfile(server.LinkOptions{Zone: zone, PublicKey: pub, Resolvers: []string{silentResolver(t)}})
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if err := eng.Disconnect(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if n := strings.Count(logged.String(), "looking for others"); n != 1 {
-		t.Errorf("searched %d times:\n%s", n, logged)
+			p = atTestRate(t, p)
+			settings := config.DefaultSettings()
+			settings.SOCKS5.Listen = "127.0.0.1:0"
+			settings.Discovery.Lists = []string{"system"}
+			logged := &lockedBuffer{}
+			own := tc.resolver(t)
+			eng := engine.New(engine.Config{
+				Registry:  builtin.Registry(),
+				Logger:    slog.New(slog.NewTextHandler(logged, &slog.HandlerOptions{Level: slog.LevelDebug})),
+				Network:   func() string { return "198.51.100.0/24" },
+				Resolvers: func() []string { return []string{own} },
+			})
+			ectx, stop := context.WithCancel(ctx)
+			stopped := make(chan struct{})
+			go func() { eng.Run(ectx); close(stopped) }()
+			defer func() { stop(); <-stopped }()
+			// Each attempt is given up once it is past the search: a chain whose
+			// resolvers do not answer takes a minute to fail.
+			for i, said := range tc.said {
+				if err := eng.Connect(ctx, p, settings, engine.ConnectOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				times := 1
+				if i > 0 && said == tc.said[0] {
+					times = 2
+				}
+				for strings.Count(logged.String(), said) < times {
+					if ctx.Err() != nil {
+						t.Fatalf("the log does not say %q %d times:\n%s", said, times, logged)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				if err := eng.Disconnect(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n := strings.Count(logged.String(), "looking for others"); n != tc.searched {
+				t.Errorf("searched %d times:\n%s", n, logged)
+			}
+		})
 	}
 }

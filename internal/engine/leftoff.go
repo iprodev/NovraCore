@@ -17,7 +17,8 @@ import (
 // was answered, and one that failed often goes after the others however well it did since
 // (fresh.go). It goes ahead of them for leftFor, whatever else is known of it, until a way
 // connects there. What the user chose goes before it: a way to be tried first
-// (ConnectOptions.First), or the order of the profile's ways.
+// (ConnectOptions.First), or the order of the profile's ways. One that its server gives no
+// more is none of these: it goes last, until one that the server gives now takes its place.
 var leftFor = 10 * time.Minute
 
 const (
@@ -121,7 +122,7 @@ func (e *Engine) leftOffOn(profile config.Profile, network string, tries []int, 
 	if !ok {
 		return -1
 	}
-	k := slices.IndexFunc(tries, func(i int) bool { return profile.Chains[i].Digest() == w.Chain })
+	k := slices.IndexFunc(tries, func(i int) bool { return !profile.Chains[i].Old && profile.Chains[i].Digest() == w.Chain })
 	if k < 0 {
 		return -1
 	}

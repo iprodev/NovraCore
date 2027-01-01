@@ -37,6 +37,9 @@ func TestTheWayLeftOffOn(t *testing.T) {
 	is("elsewhere", e, "mobile 432-35", now, all, -1)
 	is("it is not to be tried", e, "wifi", now, []int{0, 1}, -1)
 	is("the next run", New(Config{Logger: quietLog(), Memory: m}), "wifi", now, all, 2)
+	p.Chains[2].Old = true
+	is("its server gives it no more", e, "wifi", now, all, -1)
+	p.Chains[2].Old = false
 	m.ordered = true
 	is("an order of the user's own", e, "wifi", now, all, -1)
 	m.ordered = false
