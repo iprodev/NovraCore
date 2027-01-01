@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,10 @@ type Config struct {
 	// there is none, so that applications use IPv4: the tunnel device
 	// takes no IPv6 then.
 	NoIPv6 bool
+	// InVain says whether an application would look for name in vain at addrs, the IPv6 addresses
+	// it was found to have. It is answered to have none then, so that applications use IPv4. Nil,
+	// none would.
+	InVain func(name string, addrs []netip.Addr) bool
 	// Again says whether a query through the tunnel that failed with err after it had
 	// waited failed for its connection was lost, and is to be asked again (lostAfter). Nil,
 	// none is.
@@ -240,6 +245,11 @@ func (r *Resolver) Exchange(ctx context.Context, query []byte, udp bool) []byte 
 	response := r.answer(ctx, q, query, action)
 	if response == nil {
 		return q.empty(dnsmessage.RCodeServerFailure)
+	}
+	if q.key.typ == dnsmessage.TypeAAAA && r.cfg.InVain != nil {
+		if addrs := sixes(response); len(addrs) > 0 && r.cfg.InVain(q.key.name, addrs) {
+			return q.empty(dnsmessage.RCodeSuccess)
+		}
 	}
 	response = q.own(response)
 	if udp && len(response) > q.limit {
@@ -459,6 +469,31 @@ func usable(response []byte) bool {
 
 // rcodeOf is what a response says of the name.
 func rcodeOf(response []byte) dnsmessage.RCode { return dnsmessage.RCode(response[3] & 0x0f) }
+
+// sixes returns the IPv6 addresses in a response.
+func sixes(response []byte) (addrs []netip.Addr) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(response); err != nil || p.SkipAllQuestions() != nil {
+		return nil
+	}
+	for {
+		rh, err := p.AnswerHeader()
+		if err != nil {
+			return addrs
+		}
+		if rh.Type != dnsmessage.TypeAAAA {
+			if p.SkipAnswer() != nil {
+				return addrs
+			}
+			continue
+		}
+		a, err := p.AAAAResource()
+		if err != nil {
+			return addrs
+		}
+		addrs = append(addrs, netip.AddrFrom16(a.AAAA))
+	}
+}
 
 // keepFor returns how long a response may be remembered: as long as the
 // record that expires first, within bounds.

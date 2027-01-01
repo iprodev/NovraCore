@@ -43,9 +43,11 @@ func query(t testing.TB, id uint16, name string, typ dnsmessage.Type, size int) 
 }
 
 // server is a resolver that answers every A question with its address,
-// repeated count times, unless it is told to fail.
+// repeated count times, unless it is told to fail; and every AAAA question
+// with six, if it has that.
 type server struct {
 	addr  netip.Addr
+	six   netip.Addr
 	count int
 	ttl   uint32
 	rcode dnsmessage.RCode
@@ -84,6 +86,11 @@ func (s *server) Exchange(ctx context.Context, q []byte) ([]byte, time.Duration,
 			b.AResource(dnsmessage.ResourceHeader{Name: asked.Name, Class: dnsmessage.ClassINET, TTL: s.ttl}, dnsmessage.AResource{A: s.addr.As4()})
 		}
 	}
+	if s.rcode == dnsmessage.RCodeSuccess && asked.Type == dnsmessage.TypeAAAA && s.six.IsValid() {
+		for i := 0; i < max(s.count, 1); i++ {
+			b.AAAAResource(dnsmessage.ResourceHeader{Name: asked.Name, Class: dnsmessage.ClassINET, TTL: s.ttl}, dnsmessage.AAAAResource{AAAA: s.six.As16()})
+		}
+	}
 	msg, _ := b.Finish()
 	return msg, time.Millisecond, nil
 }
@@ -111,6 +118,9 @@ func read(t testing.TB, response []byte) (dnsmessage.Header, string, []netip.Add
 		if rh.Type == dnsmessage.TypeA {
 			a, _ := p.AResource()
 			addrs = append(addrs, netip.AddrFrom4(a.A))
+		} else if rh.Type == dnsmessage.TypeAAAA {
+			a, _ := p.AAAAResource()
+			addrs = append(addrs, netip.AddrFrom16(a.AAAA))
 		} else {
 			p.SkipAnswer()
 		}
@@ -569,6 +579,39 @@ func TestNoIPv6(t *testing.T) {
 	}
 	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 8, "example.com", dnsmessage.TypeA, 0), true)); len(addrs) != 1 {
 		t.Errorf("A: %v", addrs)
+	}
+}
+
+// A name whose IPv6 addresses would be looked for in vain has none, for as long as that is so: what it
+// was found to have is remembered, and not asked for again.
+func TestInVain(t *testing.T) {
+	ctx := context.Background()
+	tunnel := &server{addr: netip.MustParseAddr("192.0.2.1"), six: netip.MustParseAddr("2001:db8::1"), count: 2, ttl: 60}
+	vain, asked := true, 0
+	r := New(Config{Tunnel: []Exchanger{tunnel}, InVain: func(name string, addrs []netip.Addr) bool {
+		if asked++; name != "example.com" || len(addrs) != 2 || addrs[0] != tunnel.six {
+			t.Errorf("asked of %q at %v", name, addrs)
+		}
+		return vain
+	}})
+	for i, want := range []int{0, 2, 0} {
+		vain = want == 0
+		h, name, addrs := read(t, r.Exchange(ctx, query(t, 7, "example.com", dnsmessage.TypeAAAA, 0), true))
+		if h.RCode != dnsmessage.RCodeSuccess || !h.Response || h.ID != 7 || name != "example.com." || len(addrs) != want {
+			t.Errorf("AAAA, %d: %+v %q %v", i, h, name, addrs)
+		}
+	}
+	if n := tunnel.asked.Load(); n != 1 {
+		t.Errorf("the resolver was asked %d times", n)
+	}
+	// IPv4 is never in vain, nor is an answer that names no address.
+	if _, _, addrs := read(t, r.Exchange(ctx, query(t, 8, "example.com", dnsmessage.TypeA, 0), true)); len(addrs) != 2 {
+		t.Errorf("A: %v", addrs)
+	}
+	tunnel.six = netip.Addr{}
+	r.Exchange(ctx, query(t, 9, "four.example", dnsmessage.TypeAAAA, 0), true)
+	if asked != 3 {
+		t.Errorf("asked whether it is in vain %d times", asked)
 	}
 }
 
