@@ -319,8 +319,9 @@ func (e *Engine) best(s *session) int {
 }
 
 // offDNS takes the session off the way over DNS in use: the other ways
-// are tried one at a time, each with one connection, in exitOrder, and the
-// first that answers takes the session over. One of the same server carries
+// are tried, each with one connection, in exitOrder, quickDNS of them at once at
+// the most and each quickAfter after the one before, and the first that answers takes
+// the session over, the others being let be. One of the same server carries
 // the session too and takes it over, nothing open through the tunnel lost;
 // one of another server, or one that cannot carry the session beside,
 // takes the place of the chain in use, and what is open through the tunnel
@@ -333,18 +334,33 @@ func (e *Engine) offDNS(s *session, at lookReply) int {
 	if e.busy.Load() {
 		return bestBusyNow
 	}
-	for k, i := range order {
-		if k > 0 {
-			select {
-			case <-time.After(knob(&bestSpaced)):
-			case <-s.ctx.Done():
+	ctx, stop := context.WithCancelCause(s.ctx)
+	took, under := make(chan bool), 0
+	defer func() {
+		stop(errAnotherTook)
+		for range under {
+			<-took
+		}
+	}()
+	next := time.NewTimer(0)
+	defer next.Stop()
+	for left := order; len(left) > 0 || under > 0; {
+		var due <-chan time.Time
+		if len(left) > 0 && under < knob(&quickDNS) {
+			due = next.C
+		}
+		select {
+		case <-due:
+			i := left[0]
+			left = left[1:]
+			under++
+			next.Reset(knob(&quickAfter))
+			go func() { took <- e.offDNSTo(ctx, s, at, i) }()
+		case ok := <-took:
+			if under--; ok {
 				return bestDone
 			}
-		}
-		if e.offDNSTo(s, at, i) {
-			return bestDone
-		}
-		if s.ctx.Err() != nil {
+		case <-ctx.Done():
 			return bestDone
 		}
 	}
@@ -352,17 +368,19 @@ func (e *Engine) offDNS(s *session, at lookReply) int {
 	return bestOnDNS
 }
 
-// offDNSTo tries chain i to take the session off the way over DNS in use,
-// and reports whether it took it.
-func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
+// offDNSTo tries chain i to take the session off the way over DNS in use, until ctx, one of
+// the session's, is done, and reports whether it took it.
+func (e *Engine) offDNSTo(ctx context.Context, s *session, at lookReply, i int) bool {
 	const why = "a way not over DNS answers"
 	same := at.profile.Chains[i].Peer() == at.profile.Chains[at.index].Peer()
-	if little, _ := e.carriesLittle(e.netNow(), at.profile.Chains, at.profile.Chains[i], time.Now()); little && !e.proveLittle(s, at, i) {
+	if little, _ := e.carriesLittle(e.netNow(), at.profile.Chains, at.profile.Chains[i], time.Now()); little && !e.proveLittle(ctx, s, at, i) {
 		return false
 	}
 	if same {
-		x, err := e.addWayTaken(s, at, i, s.settings.Ways.Kind() == config.WaysSplit, knob(&bestBuild), knob(&provesMost))
+		x, err := e.addWayAs(ctx, s, at, i, addWay{split: s.settings.Ways.Kind() == config.WaysSplit, within: knob(&bestBuild), most: knob(&provesMost), counted: true, taken: true, answered: true})
 		switch {
+		case errors.Is(err, errAnotherTook):
+			return false
 		case err == nil:
 			if err := e.swap(swapCommand{gen: at.gen, index: at.index, to: i, chain: x.ch, why: why}); err != nil {
 				e.log.Debug("the way not over DNS was not taken", "chain", i, "err", err)
@@ -375,7 +393,11 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 			return false
 		}
 	}
-	ch, err := e.buildWay(s, at, i)
+	ch, err := e.buildWay(ctx, s, at, i)
+	if ctx.Err() != nil {
+		e.shut(ch)
+		return false
+	}
 	if err != nil {
 		e.log.Info("a way not over DNS did not answer", "chain", at.profile.Chains[i].Stages(), "err", err)
 		return false
@@ -394,15 +416,15 @@ func (e *Engine) offDNSTo(s *session, at lookReply, i int) bool {
 // connection. It reports whether all of it came within proveFor: then the
 // kind carries again, and takes the session as any way would. One that is
 // choked while the way over DNS answers carries little still.
-func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
+func (e *Engine) proveLittle(ctx context.Context, s *session, at lookReply, i int) bool {
 	c := at.profile.Chains[i]
 	network := e.netNow()
 	e.log.Info("a kind of way that carried little here is tried on its own, the session left on DNS", "chain", c.Stages())
-	ctx, cancel := context.WithTimeout(s.ctx, proveFor)
+	pctx, cancel := context.WithTimeout(ctx, proveFor)
 	defer cancel()
-	did := e.measureWay(ctx, s, c)
+	did := e.measureWay(pctx, s, c)
 	switch {
-	case s.ctx.Err() != nil:
+	case ctx.Err() != nil:
 		return false
 	case did.proof.health == healthy:
 		e.noteProven(network, c, time.Now())
@@ -420,12 +442,12 @@ func (e *Engine) proveLittle(s *session, at lookReply, i int) bool {
 
 // buildWay builds chain i of the session's profile on its own, as
 // connecting does, and sees that it carries traffic.
-func (e *Engine) buildWay(s *session, at lookReply, i int) (*chain.Chain, error) {
+func (e *Engine) buildWay(ctx context.Context, s *session, at lookReply, i int) (*chain.Chain, error) {
 	network := e.Status().Network
 	if e.steady.kindRests(network, at.profile.Chains[i], time.Now()) {
 		e.steady.triedResting(network, at.profile.Chains[i], time.Now())
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, buildTimeout)
+	ctx, cancel := context.WithTimeout(ctx, buildTimeout)
 	defer cancel()
 	c := e.resolversFor(ctx, s, i, network)
 	env := e.envFor(s, at.settings, at.profile.Chains[i], at.settings.Ways.Kind() == config.WaysSplit)

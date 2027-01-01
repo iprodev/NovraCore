@@ -77,6 +77,19 @@ const readyEvery = 100 * time.Millisecond
 // is over. When ctx ends first, every attempt is cancelled and Race
 // returns no chain.
 func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) Turn, after time.Duration, try Try) Result {
+	return RaceAt(ctx, order, holds, turn, Pace{After: after}, try)
+}
+
+// Pace is how soon after one another chains are started: After, and from when From is closed
+// on Sooner.
+type Pace struct {
+	After, Sooner time.Duration
+	From          <-chan struct{}
+}
+
+// RaceAt is Race at a pace that may change.
+func RaceAt(ctx context.Context, order []int, holds [][]string, turn func(i int) Turn, pace Pace, try Try) Result {
+	after := pace.After
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -232,6 +245,13 @@ func Race(ctx context.Context, order []int, holds [][]string, turn func(i int) T
 			return Result{Index: -1, Failures: failed(order, failures), Done: done}
 		case <-tick:
 			due = true
+		case <-pace.From:
+			if pace.From = nil; timer != nil && pace.Sooner < after {
+				timer.Stop()
+				dueAt = dueAt.Add(pace.Sooner - after)
+				timer = time.NewTimer(time.Until(dueAt))
+			}
+			after = min(after, pace.Sooner)
 		case o := <-outcomes:
 			running--
 			for _, name := range holdsOf(o.at) {
