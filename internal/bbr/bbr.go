@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package bbr is how much, and how fast, the way over QUIC sends. It measures
+// Package bbr is how much, and how fast, the ways over QUIC and WebRTC send. It measures
 // what the network delivers in a second and how soon the far end answers at the
 // soonest, and keeps under way about what the two together hold: a little more
 // now and then, to see whether there is room, and a little less after it. That a
@@ -136,6 +136,9 @@ type Control struct {
 // New returns the control of a new connection.
 func New() quic.CongestionController { return newControl() }
 
+// NewControl returns the same for what sends by itself: data channels (internal/rtc).
+func NewControl() *Control { return newControl() }
+
 func newControl() *Control {
 	c := &Control{packet: 1252}
 	c.window = firstWindow * c.packet
@@ -193,6 +196,9 @@ func (c *Control) rate() float64 {
 	}
 	return max(rate, least/max(soonest, time.Millisecond).Seconds())
 }
+
+// Rate is how many bytes are to leave in a second now.
+func (c *Control) Rate() float64 { return c.rate() }
 
 // Window is how many bytes may be under way.
 func (c *Control) Window() int {

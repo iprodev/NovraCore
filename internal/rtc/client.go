@@ -94,8 +94,7 @@ func Dial(ctx context.Context, pc net.PacketConn, raddr net.Addr, p Peer) (*Stre
 		return fail(fmt.Errorf("rtc: DTLS: %w", err))
 	}
 	phase.Mark(ctx, phase.Handshake)
-	assoc, err := sctp.ClientContext(ctx, sctp.WithNetConn(conn), sctp.WithLoggerFactory(quiet),
-		sctp.WithMaxReceiveBufferSize(receiveBuffer))
+	assoc, out, err := associate(ctx, conn)
 	if err != nil {
 		return fail(fmt.Errorf("rtc: SCTP: %w", err))
 	}
@@ -108,7 +107,7 @@ func Dial(ctx context.Context, pc net.PacketConn, raddr net.Addr, p Peer) (*Stre
 	if err != nil {
 		return fail(fmt.Errorf("rtc: the data channel: %w", err))
 	}
-	return NewStream(dc, pc.LocalAddr(), raddr, c.close), nil
+	return newStream(dc, out, pc.LocalAddr(), raddr, c.close), nil
 }
 
 type client struct {
