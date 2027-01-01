@@ -119,8 +119,9 @@ def main(version):
     pid=run('profile','add','-dir',store,link)
     for k,v in (('socks5.listen','127.0.0.1:1080'),('health.targets','198.51.100.9:53'),('tun.enabled','true'),('tun.name','novranm0'),('tun.dns','tcp://198.51.100.9'),
                 ('routing.rules','[{"domain_suffix":["inside.test"],"action":"direct"},{"ip":["203.0.113.11/32","2001:db8:11::/48"],"action":"direct"}]')): run('settings','set','-dir',store,k,v)
-    # where systemd answers for names, the program reads the network's resolvers from it: not from that of the machine around
-    go('client',[*C,'sh','-c','mkdir -p /run/systemd/resolve; mount -t tmpfs none /run/systemd/resolve; exec "$@"','-',novra,'connect','-dir',store,'-v',pid]); t=time.time(); read=lambda: open(d+'/client.log').read()
+    # where systemd answers for names the program reads the network's resolvers from its file: not that of the machine around
+    SYSTEMD='/run/systemd/resolve/resolv.conf'
+    go('client',[*C,'sh','-c','if [ -e %s ]; then mount --bind /etc/netns/nclient/resolv.conf %s; fi; exec "$@"'%(SYSTEMD,SYSTEMD),'-',novra,'connect','-dir',store,'-v',pid]); t=time.time(); read=lambda: open(d+'/client.log').read()
     while 'msg=connected' not in read():
         if time.time()-t>40: print(read()[-3000:]); clean(); sys.exit('not connected')
         time.sleep(.1)
@@ -160,6 +161,7 @@ def main(version):
                 if not runs or runs[-1][1]!=r: runs.append([at,r,0])
                 runs[-1][2]+=1
             print('   from then on %s, one that %-5s: %s'%(where,w,', '.join('%s ×%d from %.1f s'%(r,k,at) for at,r,k in runs)),flush=True)
+    if sh(*C,'python3','-c','import socket; socket.gethostbyname("site.inside.test")',check=False).returncode: print('the network\'s resolver is not asked:',sh('ls','-la','/etc/resolv.conf',check=False).stdout,sh(*C,'cat','/etc/resolv.conf',check=False).stdout); clean(); sys.exit(1)
     pages('wifi'); over('on mobile',1); pages('mobile'); over('on wifi',0)
     for _ in range(int(os.environ.get('CHANGES','0'))): over('on mobile',1); over('on wifi',0)
     for l in read().splitlines():
