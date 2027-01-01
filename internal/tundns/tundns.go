@@ -71,8 +71,10 @@ type Config struct {
 	// waited failed for its connection was lost, and is to be asked again (lostAfter). Nil,
 	// none is.
 	Again func(err error) bool
-	// Logger gets a line at debug level for each query that failed.
+	// Logger gets a line at debug level for each query that failed, but for those that Unmet
+	// takes.
 	Logger *slog.Logger
+	Unmet  *logsum.Unmet
 }
 
 const (
@@ -339,7 +341,7 @@ func (r *Resolver) ask(ctx context.Context, q question, query []byte, action Act
 	} else {
 		response, err = askEach(ctx, query, r.cfg.Tunnel, r.cfg.Again)
 	}
-	if err != nil {
+	if err != nil && !r.cfg.Unmet.Name(q.key.name) {
 		r.unresolved.Add(q.key.name, "name", q.key.name, "type", q.key.typ.String(), "through", where, "err", err)
 	}
 	return response

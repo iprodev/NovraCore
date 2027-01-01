@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package logsum folds a log line that comes again and again for the same
-// thing into one line a while: the first is logged at once, and those that
-// follow within the while are counted and logged as one line when it is
-// over, with how many there were.
+// Package logsum has a log say once what it would say again and again. A Folder folds a
+// line that comes for the same thing into one a while: the first is logged at once, and those
+// that follow within the while are counted and logged as one line when it is over, with how
+// many there were. A Gatherer makes one line of those that say the same of several things; an
+// Unmet, one a while of all that is asked for while there is no connection; and Join, one
+// text of errors that say the same.
 package logsum
 
 import (
@@ -38,10 +40,7 @@ type folded struct {
 
 // New returns a Folder of the line msg, at level, folded every while.
 func New(log *slog.Logger, level slog.Level, msg string, every time.Duration) *Folder {
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
-	}
-	return &Folder{log: log, level: level, msg: msg, every: every, m: map[string]*folded{}}
+	return &Folder{log: orNone(log), level: level, msg: msg, every: every, m: map[string]*folded{}}
 }
 
 // Add logs the line for key, with attrs: at once if it is the first for

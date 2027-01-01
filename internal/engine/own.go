@@ -12,6 +12,7 @@ import (
 
 	"github.com/iprodev/novracore/firsts"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -39,6 +40,9 @@ type ownFirsts struct {
 	// told is what was written for the network the device was on, by the server, when those
 	// that listen were last told that a profile is not what it was (tellWritten).
 	told map[string]string
+	// silent and answered gather the log's lines of connections behind a beginning that came
+	// to nothing: a way to a CDN tries each towards several addresses, a moment apart.
+	silent, answered *logsum.Gatherer
 }
 
 // ownLast is what is known of the beginnings on a network, each by firsts.Digest: Good, the
@@ -220,12 +224,12 @@ func (e *Engine) firstsOf(c config.Chain) func() transport.Firsts {
 	return func() transport.Firsts {
 		network := e.networkNow()
 		list := e.inTurn(network, c, e.firstsOn(network, c.Peer()))
-		return transport.Firsts{List: firsts.Read(list), Fared: func(name string, how transport.FirstFared) {
+		return transport.Firsts{List: firsts.Read(list), Fared: func(name string, how transport.FirstFared, to transport.Address) {
 			i := slices.IndexFunc(list, func(b firsts.Beginning) bool { return b.Name == name })
 			if i < 0 {
 				return
 			}
-			e.firstFared(network, c, list[i], how)
+			e.firstFared(network, c, list[i], how, to)
 		}}
 	}
 }
@@ -250,18 +254,19 @@ func (e *Engine) inTurn(network string, c config.Chain, list []firsts.Beginning)
 	return slices.SortedStableFunc(slices.Values(list), func(a, b firsts.Beginning) int { return cmp.Compare(place(a), place(b)) })
 }
 
-// firstFared notes how a connection of c fared behind b on network, to be told to c's
-// server, and which is to go first next time.
-func (e *Engine) firstFared(network string, c config.Chain, b firsts.Beginning, how transport.FirstFared) {
+// firstFared notes how a connection of c to the address to fared behind b on network, to be
+// told to c's server, and which is to go first next time.
+func (e *Engine) firstFared(network string, c config.Chain, b firsts.Beginning, how transport.FirstFared, to transport.Address) {
 	kind := ownKind(c)
 	switch how {
 	case transport.FirstSilent:
-		e.log.Info("no answer came to a connection behind packets written for this network", "beginning", b.Name, "way", kind)
+		e.own.silent.Add(c.Digest(), b.Name, to.String(), "beginning", b.Name, "way", kind)
 		e.untold.firstFared(network, c, relay.NameTry{Name: b.Name, Fate: relay.NameSilent})
 	case transport.FirstAnswered:
-		e.log.Info("a connection behind packets written for this network was answered, and not made", "beginning", b.Name, "way", kind)
+		e.own.answered.Add(c.Digest(), b.Name, to.String(), "beginning", b.Name, "way", kind)
 		e.untold.firstFared(network, c, relay.NameTry{Name: b.Name, Fate: relay.NameAnswered})
 	case transport.FirstMade: // the server is told of it with the way (attempt.shown)
+		e.own.say(c)
 		e.log.Info("a connection was made behind packets written for this network", "beginning", b.Name, "way", kind)
 	}
 	if network == "" {
@@ -313,6 +318,19 @@ func (e *Engine) firstFared(network string, c config.Chain, b firsts.Beginning, 
 			e.log.Debug("which of the packets written for the network got through could not be kept", "err", err)
 		}
 	}
+}
+
+// say has the log say now how the connections of c fared behind each beginning: a line for
+// each, with how many addresses that was so towards.
+func (o *ownFirsts) say(c config.Chain) {
+	o.silent.Say(c.Digest())
+	o.answered.Say(c.Digest())
+}
+
+// forget leaves that out.
+func (o *ownFirsts) forget(c config.Chain) {
+	o.silent.Drop(c.Digest())
+	o.answered.Drop(c.Digest())
 }
 
 // loadOwnLocked reads what was kept between runs, the first time. Under own.mu.

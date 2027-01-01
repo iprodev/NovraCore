@@ -23,6 +23,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/noise"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/wire"
@@ -259,6 +260,12 @@ func (t *tunnel) connectOne(ctx context.Context, what place) (*leg, error) {
 		return nil, err
 	}
 	m := &wire.Meter{}
+	phase.Listen(ctx, func() (phase.Whom, time.Time) {
+		if c, _ := m.Count(); c.PacketsDown > 0 {
+			return phase.Outside, time.Time{}
+		}
+		return phase.Nobody, time.Time{}
+	})
 	type dialled struct {
 		l   *leg
 		err error

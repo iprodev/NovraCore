@@ -209,6 +209,27 @@ func TestWhatGotThroughGoesFirst(t *testing.T) {
 		t.Errorf("with other packets: %q", names)
 	}
 
+	// A way to a CDN tries several addresses, a moment apart: the log has one line for each
+	// beginning, with how many it was, once the try is over or one is made.
+	log := &lockedLog{}
+	said := New(Config{Memory: m, Network: func() string { return network }, Logger: slog.New(slog.NewTextHandler(log, nil))})
+	fs := said.learns(transport.Env{}, chains[4]).Firsts
+	for _, at := range []string{"192.0.2.1:443", "192.0.2.2:443", "192.0.2.3:443", "192.0.2.3:443"} {
+		f := fs()
+		f.To, _ = transport.ParseAddress(at)
+		f.Tell("a", transport.FirstSilent)
+		f.Tell("b", transport.FirstSilent)
+	}
+	if f := fs(); strings.Contains(log.String(), "beginning=") {
+		t.Errorf("before it is over the log says:\n%s", log)
+	} else if f.Tell("c", transport.FirstMade); true {
+		for _, line := range []string{`written for this network" beginning=a way=h3 addresses=3`, `written for this network" beginning=b way=h3 addresses=3`, `a connection was made behind packets written for this network" beginning=c way=h3`} {
+			if strings.Count(log.String(), line) != 1 {
+				t.Errorf("not once in the log: %s\n%s", line, log)
+			}
+		}
+	}
+
 	// The server is told of each, and which list it was; a way to a CDN, which tries
 	// several addresses at once, of each once.
 	c := chains[4]

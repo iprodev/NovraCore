@@ -405,6 +405,30 @@ func silentResolver(t *testing.T) string {
 	return c.LocalAddr().String()
 }
 
+// refusingResolver answers every query, and refuses it.
+func refusingResolver(t *testing.T) string {
+	t.Helper()
+	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, from, err := c.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			if n > 3 {
+				b[2], b[3] = b[2]|0x80, b[3]&0xf0|5
+				c.WriteToUDP(b[:n], from)
+			}
+		}
+	}()
+	return c.LocalAddr().String()
+}
+
 // startServer runs a server on UDP and TCP and returns both addresses and
 // its public key.
 func startServer(t *testing.T, ctx context.Context, mode, upstream string) (*net.UDPAddr, *net.TCPAddr, []byte) {

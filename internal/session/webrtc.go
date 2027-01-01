@@ -18,6 +18,7 @@ import (
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/rtc"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/turnc"
@@ -277,6 +278,7 @@ func (s *WebRTC) throughRelays(ctx context.Context) (net.Conn, error) {
 	for _, r := range s.relays {
 		for _, u := range r.URLs {
 			ru, _ := parseRelayURL(u)
+			phase.Moves(ctx)
 			st, err := s.throughRelay(ctx, ru, turnc.Credentials{Username: r.Username, Password: r.Credential}, peer)
 			if err == nil {
 				return st, nil

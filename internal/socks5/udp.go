@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -176,7 +177,9 @@ func (a *association) run(f *flow) {
 	conn, err := a.server.PacketDialer.DialPacket(dctx, f.dst)
 	cancel()
 	if err != nil {
-		a.server.Logger.Debug("socks5 datagram flow failed", "dst", f.dst, "err", err)
+		if !a.server.Unmet.Destination("udp "+f.dst.String(), strconv.Itoa(int(f.dst.Port()))+" over UDP") {
+			a.server.Logger.Debug("socks5 datagram flow failed", "dst", f.dst, "err", err)
+		}
 		return
 	}
 	stop := context.AfterFunc(a.ctx, func() { conn.Close() })

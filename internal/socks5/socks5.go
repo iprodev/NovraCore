@@ -16,9 +16,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -62,7 +64,10 @@ type Server struct {
 
 	HandshakeTimeout time.Duration
 	DialTimeout      time.Duration
-	Logger           *slog.Logger
+	// Logger gets a line for each destination that was not reached, but for those that Unmet
+	// takes.
+	Logger *slog.Logger
+	Unmet  *logsum.Unmet
 }
 
 // Serve accepts connections until ctx is cancelled or the listener fails,
@@ -130,7 +135,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			upstream.Close()
 			err = replyErr // the client went away before it was told
 		}
-		s.Logger.Debug("socks5 connect failed", "dst", dst, "err", err)
+		if !s.Unmet.Destination(dst.String(), strconv.Itoa(int(dst.Port()))) {
+			s.Logger.Debug("socks5 connect failed", "dst", dst, "err", err)
+		}
 		return
 	}
 	conn.SetDeadline(time.Time{})

@@ -12,6 +12,7 @@ package phase
 import (
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,7 +42,24 @@ type Phases struct {
 	mu    sync.Mutex
 	at    map[string]time.Duration
 	moved time.Duration // when something was last done (Still)
+	// heard is who answered of whom no step says so (Heard), and heardAt when somebody last
+	// did; ask are what else tells who did, and when (Listen).
+	heard   Whom
+	heardAt time.Duration
+	ask     []func() (Whom, time.Time)
 }
+
+// Whom is who answered, the furthest of those that did.
+type Whom int
+
+const (
+	Nobody Whom = iota
+	// Inside is a resolver inside the country the device is in, which said something of its
+	// own, and not what the far end says.
+	Inside
+	// Outside is any other: the far end, or whom it is reached through.
+	Outside
+)
 
 // New starts the clock of a way's steps.
 func New() *Phases { return &Phases{start: time.Now(), at: map[string]time.Duration{}} }
@@ -51,6 +69,12 @@ type key struct{}
 // With is ctx carrying p.
 func With(ctx context.Context, p *Phases) context.Context {
 	return context.WithValue(ctx, key{}, p)
+}
+
+// Of is the Phases ctx carries, nil for none.
+func Of(ctx context.Context) *Phases {
+	p, _ := ctx.Value(key{}).(*Phases)
+	return p
 }
 
 // Branch is ctx carrying Phases of its own, which starts now, for one of
@@ -71,6 +95,72 @@ func (p *Phases) moves() {
 	p.mu.Lock()
 	p.moved = time.Since(p.start)
 	p.mu.Unlock()
+}
+
+// Moves notes that something is begun now, a connection after another that came to nothing, in
+// the Phases ctx carries.
+func Moves(ctx context.Context) {
+	for p := Of(ctx); p != nil; p = p.above {
+		p.moves()
+	}
+}
+
+// Heard notes, in the Phases ctx carries, that who answered, of which no step says so
+// (Answered).
+func Heard(ctx context.Context, who Whom) {
+	for p := Of(ctx); p != nil; p = p.above {
+		p.mu.Lock()
+		p.heard, p.heardAt = max(p.heard, who), time.Since(p.start)
+		p.mu.Unlock()
+	}
+}
+
+// Listen has Answered and Unheard of the Phases ctx carries ask heard, which says who answered
+// so far, and when somebody last did, where it can tell that.
+func Listen(ctx context.Context, heard func() (Whom, time.Time)) {
+	for p := Of(ctx); p != nil; p = p.above {
+		p.mu.Lock()
+		p.ask = append(p.ask, heard)
+		p.mu.Unlock()
+	}
+}
+
+// Answered is who answered so far, if anybody did: a connection was made, or a packet came.
+// That the name was found is no such thing: it may be known from before.
+func (p *Phases) Answered() Whom {
+	if p == nil {
+		return Nobody
+	}
+	p.mu.Lock()
+	who, ask := p.heard, slices.Clone(p.ask)
+	for _, step := range []string{Connect, Answer, Handshake, Device, Up} {
+		if _, done := p.at[step]; done {
+			who = Outside
+		}
+	}
+	p.mu.Unlock()
+	for _, heard := range ask {
+		one, _ := heard()
+		who = max(who, one)
+	}
+	return who
+}
+
+// Unheard is for how long nobody answered, by what is noted of it (Heard, Listen): since the
+// beginning, where nobody did.
+func (p *Phases) Unheard() time.Duration {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	took, ask := time.Since(p.start)-p.heardAt, slices.Clone(p.ask)
+	p.mu.Unlock()
+	for _, heard := range ask {
+		if _, at := heard(); !at.IsZero() {
+			took = min(took, time.Since(at))
+		}
+	}
+	return took
 }
 
 // Still is for how long nothing was done: no step, one that was done before too, as by another

@@ -345,6 +345,15 @@ times it was so (`internal/logsum`; core v0.72.0): one line a name, one a
 destination (its name and port where the application named one), not one
 a query or a connection.
 
+While no chain is up there is one line every 10 s for all of it, of the device and of the
+proxies (core v0.108.0): how many names, how many destinations, and how often each port was
+asked for. So it is with what else says the same again and again: a beginning written for a
+network that was not answered towards several of a CDN's addresses has one line, with how
+many; an error that was the same towards each of them is said once, with how many times; and
+in a round of connecting after one in which nobody answered (§9.3, *A silent network*) the
+lines of a try are left out unless somebody answers it, the round having one for all that
+nobody did. The line that says that a chain is up names the mobile network's operator.
+
 ### 5.3 Router
 
 The router (`internal/router`, implemented) sits between the ingress and the
@@ -2771,6 +2780,16 @@ any permission): a mobile network gives the phone another address, often in
 another /24, at each connection, and what was found on it would otherwise
 be lost each time.
 
+**The way left off on** (core v0.108.0, `internal/engine/leftoff.go`). What is known of a
+way on a network may say that it fails there: it did so a little ago, before it was
+answered, and one that failed often goes after the others however well it did since. So the
+way that had the session as the user disconnected is the first when they connect again on
+the same network within ten minutes, whatever else is known of it, if it was up, had no
+answer due for a second and had brought 64 KB or more. It is kept between runs, forgotten
+once any way connects there, and never one over DNS, nor one that its server gives no more,
+which goes last all the same. What the user chose goes before it: a way to be tried first,
+or an order of their own.
+
 **Racing** (implemented, `chain.Race`). The first chain is started on its
 own. The next is started beside it when it has been tried for three seconds
 without connecting, or at once when it fails, and so on down the list; the
@@ -2792,8 +2811,48 @@ before, and a chain of another kind is started beside them in the place of
 the one that waits. A round starts only when every attempt of the round
 before has ended, those that lost included.
 
+Once a way over DNS has the session (*DNS beside the others*, below), the next of the others
+is begun one second after the one before (core v0.108.0).
+
 While the engine connects, its status names the chains being tried
 (`trying`), which is what an app shows in place of the first chain.
+
+**A silent network** (core v0.108.0, `internal/engine/nothing.go`). A network may
+answer nothing for some seconds or minutes, over TCP, UDP or DNS, and then be as
+before. A way that is made is given a minute, and those that hide their name one
+after another, once nothing else is under way: a round took more than ten minutes
+there, in which most ways had one turn, long over when the network was back. So:
+
+- *A try that nobody answered* (no connection over TCP made, no packet come;
+  `internal/phase`, `Answered`) is given up once nothing was done in it for ten
+  seconds: no name found, no other connection begun. Fifteen, over WebRTC, which the
+  device's own may make, that says little of how far it is. One that was answered has
+  its minute, however slow the line is.
+- *A way over DNS* is given up, the search for resolvers that it may begin with
+  included, once no resolver, nor the server itself, said anything for twenty seconds:
+  while one comes up, somebody always does. A search nobody answered is not counted among those that are made once in ten minutes at the
+  most (§9.1); one that was answered, whatever was said, is.
+- *What is hidden from a filter* (behind a decoy, in pieces) is not tried in a round in
+  which no connection over TCP to the same place could be made at all: that is not for
+  the name it shows.
+- *A round in which nobody answered* says nothing of the ways: none counts as one that
+  failed, and of several in a row the server is told of the first one's tries alone.
+
+**Another network.** The system tells of each change of the network several times over,
+and of much that is none (`Engine.Check`). The engine looks at what the device is on each
+time (`internal/engine/netlook.go`): a mobile network's operator, and the addresses the
+device would send from. Where that is another, a round of connecting in which no way
+connected yet is left, and the first begins at once; one address coming to the other is no
+such change. The log has a line for each, with the operator's codes and whether there are
+IPv4 and IPv6, and of a network that is not a mobile one no name and no address.
+
+**What is said of it.** After a round in which nobody answered the status has `silent`:
+`all`; or `outside`, in Iran, where resolvers inside the country answer. For that all of
+the list (`internal/resolverlists`) are asked at once for a name of the country's own, for
+three seconds, beside the next round, and once in five minutes at the most while the
+network is the same. The country is where the server saw the device on that network, else
+what the mobile network's codes say, else where a server saw it last. Nobody is asked where
+anything was answered in the round.
 
 **What was lost soon** (implemented). A chain lost within five minutes of
 connecting is tried after the others for the next thirty minutes of the
@@ -2824,10 +2883,11 @@ was on, still slow; where not, the measuring stops, and goes on some two minutes
 or once it may, with those that were not measured within the half hour. Nothing is measured while a
 speed test or a look for a faster way to WARP runs. The chains over DNS are
 not measured against the others, since they are built soon and carry
-little; while one is in use, the others are tried at once, one after another (core
-v0.99.0; after two minutes until then), and again two minutes later, then four, then
+little; while one is in use, the others are tried at once (core v0.99.0; after two minutes
+until then), a second apart and three at a time at the most (core v0.108.0; one after
+another until then), and again two minutes later, then four, then
 every eight, and the first that answers takes the session
-over: one of the same server joins it, one of another server (or one that
+over, the rest let be: one of the same server joins it, one of another server (or one that
 cannot join it) takes the place of the chain in use, what is open through
 the tunnel lost as when connecting again.
 
@@ -3140,8 +3200,8 @@ was lost is made again, and when one is kept ready beside the chosen one, has
 changed since (core v0.78.0, "Connections let through and then stopped").
 The chosen way's further connections (`settings.ways.lanes`, still 2 by
 default) open once it has held a minute.
-Off a way over DNS, the other ways are tried one at a time, each with one
-connection: kinds that held here, then those not tried here (whether their
+Off a way over DNS, the other ways are tried three at a time at the most (core v0.108.0;
+one until then), each with one connection: kinds that held here, then those not tried here (whether their
 address rests or not), the kinds that rest last. Nothing is measured for
 speed, nor the other ways checked, within two minutes of a stall. Where the
 check of the connection fails while a way of it answered within 25 s, the
@@ -3225,8 +3285,12 @@ silence.)
   and connected, and the others go on being tried, with all they had begun: the first of them
   that comes up takes it over. Those that did not hold on the network lately come after DNS,
   as before.
-- *On DNS*, the others are tried at once, one after another, and then on the usual schedule;
-  not where they had their turn just before.
+- *On DNS*, the others are tried at once, the next begun a second after the one before, three
+  under way at the most (core v0.108.0; one after another until then), and then on the usual
+  schedule; not where they had their turn just before. One that nobody answers is given up
+  after ten seconds (*A silent network*, above), and as soon as one has the session so are the
+  rest. Where SSH alone is open, its handshake 2.3 s, the session was on it 7.4 s after it had
+  begun on DNS, and 18.5 s before.
 - *A way that is being tried leaves the session to DNS* (`way.proving`,
   `internal/session/durable.go`). A way not over DNS had the session's bytes as soon as it
   joined, and where the network stops each after a few packets one after another took them
@@ -3598,9 +3662,12 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   One connection comes in the place of the short ones then, at both ends at once: these may
   all be stopped, and the far end hear on none of them that they are done with.
 - *A way that carries on* is looked for at once, beside, as in connecting: the others are
-  begun one after another, three seconds apart or as one fails, each with its whole minute,
-  and one of another family than those under way first. Each is filled with more than twice
-  P, and the first that brings it takes the session; but one of a kind that was stopped
+  begun one after another, a second apart or as one fails, and one of another family than
+  those under way first. Up to ten are under way at once, each for its minute while somebody
+  answers and for ten seconds where nobody does (*A silent network*, above), so that none
+  that is silent keeps another from its turn. (Core v0.108.0; three seconds apart until then,
+  and each for its whole minute.) Each is filled with more than twice
+  P, and the first that brings it takes the session, the rest let be; but one of a kind that was stopped
   within seconds on the network in the last hour only once it has stood for twenty seconds
   (core v0.99.0): one over HTTP/3 may carry far more packets than a short one before it is
   stopped a second later. One that failed is tried again after 30
@@ -4046,10 +4113,14 @@ What was wrong was shown by a test of v0.84.0 first, each time.
 - *More is asked where a way stops soon* (`internal/engine/short.go`). One that
   network stopped after 75 KB had brought the 64 KiB it was filled with: it was
   taken for one that carries, "connected" was said, and 0.8 s later it was dead.
-  Where a way is stopped within 20 s having brought from 64 to 256 KiB, the ways
-  made on that network after it are filled with twice or four times as much, for a
-  day or until one brought 256 KiB (`noise.FillMore`: a server of before fills with
-  64 KiB as it did); its kind rests at once, and those like it, every way over TCP
+  Where a way to a CDN is stopped within 20 s having brought from 64 to 256 KiB, those
+  to a CDN made on that network after it, over TCP and HTTP/3, are filled with twice or
+  four times as much, for a day or until one brought 256 KiB (`noise.FillMore`: a server
+  of before fills with 64 KiB as it did). A way straight to the server is filled with
+  64 KiB always, and says nothing of what the others are filled with (since v0.108.0:
+  where a network stopped each such connection after some 400 packets, 256 KiB of filling
+  was all that it carried; how much one is let carry is learned of it by itself, and it
+  is left before). Its kind rests at once, and those like it, every way over TCP
   to a CDN among them, are tried after the others, over other servers too. The
   search for addresses of a CDN fills each with 128 KiB at the least. And a chain
   connects only once its own way answered: it shares a session with others to the

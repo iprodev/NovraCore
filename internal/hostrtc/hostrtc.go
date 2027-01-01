@@ -14,8 +14,12 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/iprodev/novracore/internal/phase"
 )
 
 // Host is the host's WebRTC.
@@ -68,7 +72,7 @@ func (b *Bridge) take(id int64) *conn {
 // is open.
 func (b *Bridge) Dial(ctx context.Context, answer, servers string) (net.Conn, error) {
 	c := &conn{b: b, opened: make(chan struct{}), data: make(chan []byte, 64), done: make(chan struct{}),
-		room: make(chan struct{}), rd: newDeadline(), wd: newDeadline()}
+		room: make(chan struct{}), rd: newDeadline(), wd: newDeadline(), heard: sync.OnceFunc(func() { phase.Heard(ctx, phase.Outside) })}
 	b.mu.Lock()
 	b.next++
 	c.id = b.next
@@ -145,6 +149,25 @@ func (b *Bridge) Note(id int64, text string) {
 	if b.Logger != nil && text != "" {
 		b.Logger.Debug("the device's WebRTC", "channel", id, "says", text)
 	}
+	if c := b.take(id); c != nil && answered(text) {
+		c.heard()
+	}
+}
+
+// answered reports whether what the page tells in a note (page.js) says that a relay, or the
+// server, answered. An error of a relay's from 700 on is the browser's own: it did not.
+func answered(text string) bool {
+	switch text {
+	case "ICE connected", "ICE completed":
+		return true
+	}
+	if strings.HasPrefix(text, "a relay gave ") {
+		return true
+	}
+	_, rest, ok := strings.Cut(text, " answered ")
+	code, _, _ := strings.Cut(rest, " ")
+	n, err := strconv.Atoi(code)
+	return ok && err == nil && n > 0 && n < 700
 }
 
 // Gone tells that the host's WebRTC is gone, and every channel with it:
@@ -165,6 +188,7 @@ func (b *Bridge) Gone(why string) {
 type conn struct {
 	b        *Bridge
 	id       int64
+	heard    func() // something came from a relay, or the server
 	opened   chan struct{}
 	openOnce sync.Once
 	data     chan []byte

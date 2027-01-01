@@ -116,7 +116,7 @@ func (g *gate) taken() []*gateFlow {
 func wroteFor(list []firsts.Beginning, told *[]string) transport.Env {
 	var mu sync.Mutex
 	return transport.Env{Firsts: func() transport.Firsts {
-		return transport.Firsts{List: firsts.Read(list), Fared: func(name string, how transport.FirstFared) {
+		return transport.Firsts{List: firsts.Read(list), Fared: func(name string, how transport.FirstFared, _ transport.Address) {
 			mu.Lock()
 			defer mu.Unlock()
 			*told = append(*told, name+" "+[]string{"silent", "answered", "made"}[how])

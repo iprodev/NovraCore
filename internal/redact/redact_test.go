@@ -83,6 +83,38 @@ func TestAnAddressThatEndsInColons(t *testing.T) {
 	}
 }
 
+// An address right after a word and a colon is hidden whole, as it is in the address of a relay.
+func TestAnAddressAfterAWord(t *testing.T) {
+	const tag = "ip-[0-9a-f]{4}"
+	for in, want := range map[string]string{
+		"stun:8.8.8.8:5349 answered 701 STUN binding request timed out.": "stun:" + tag + ":5349 answered 701 STUN binding request timed out.",
+		"turn:203.0.113.7:5349?transport=udp answered 701":               "turn:" + tag + `:5349\?transport=udp answered 701`,
+		"turns:203.0.113.7:443?transport=tcp":                            "turns:" + tag + `:443\?transport=tcp`,
+		"turn:203.0.113.7":                                               "turn:" + tag,
+		"stun:[2001:db8::7]:3478":                                        `stun:\[` + tag + `\]:3478`,
+		"turn:[2001:db8::7]?transport=udp":                               `turn:\[` + tag + `\]\?transport=udp`,
+		"turns:2001:db8::7":                                              "turns:" + tag,
+		"turns:2001:db8:0:0:0:0:0:7 is silent":                           "turns:" + tag + " is silent",
+		"TURN:8.8.8.8, and turn:8.8.8.8:1.":                              "TURN:" + tag + ", and turn:" + tag + ":1\\.",
+		"turn:user@203.0.113.7:3478":                                     "turn:user@" + tag + ":3478",
+		"the peer_ip:203.0.113.7":                                        "the peer_ip:" + tag,
+		"route add:203.0.113.7:53":                                       "route add:" + tag + ":53", // a word of letters that an address may have
+	} {
+		out := String(in)
+		if !regexp.MustCompile("^" + want + "$").MatchString(out) {
+			t.Errorf("%q became %q", in, out)
+		}
+		if again := String(out); again != out {
+			t.Errorf("%q through another handler is %q", out, again)
+		}
+	}
+	for _, s := range []string{"stun:127.0.0.1:3478", "turn:[::1]:3478", "at:12:30:45", "took:1.5s", "sha-256 ab:cd:ef:01:23:45:67:89:ab", "geosite:category-ads-all", "chain:1.2.3"} {
+		if out := String(s); out != s {
+			t.Errorf("%q became %q", s, out)
+		}
+	}
+}
+
 // Of the address of a page, all that comes after its host is hidden, wherever it stands: a
 // subscription's token is there. What is said beside it stays, and one page has one tag.
 func TestWhatComesAfterAHostIsHidden(t *testing.T) {

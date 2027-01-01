@@ -116,7 +116,10 @@ type Env struct {
 // who is told of each how it fared.
 type Firsts struct {
 	List  []firsts.Ready
-	Fared func(name string, how FirstFared)
+	Fared func(name string, how FirstFared, to Address)
+	// To is where the connection goes, where each of several addresses is tried with
+	// them in turn.
+	To Address
 }
 
 // FirstFared is how a beginning written for the network fared.
@@ -134,7 +137,7 @@ const (
 // Tell tells whoever is to be told.
 func (f Firsts) Tell(name string, how FirstFared) {
 	if f.Fared != nil {
-		f.Fared(name, how)
+		f.Fared(name, how, f.To)
 	}
 }
 

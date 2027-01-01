@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/netstack"
 	"github.com/iprodev/novracore/internal/quicinitial"
 	"github.com/iprodev/novracore/internal/quicinitial/initialtest"
@@ -187,7 +189,7 @@ func started(t *testing.T, w *world, r Resolver) *testpeer.Apps {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := Start(apps.Device(), w, r, nil)
+	in, err := Start(apps.Device(), w, r, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,6 +254,48 @@ func TestStreamsByAddress(t *testing.T) {
 		}
 	}
 }
+
+// While there is no connection all that was not reached is one line of the log, by name where
+// that is known, with how often each port was asked for; and each has its own otherwise.
+func TestNotReachedWhileNotConnected(t *testing.T) {
+	var mu sync.Mutex
+	var text bytes.Buffer
+	log := slog.New(slog.NewTextHandler(writes(func(p []byte) { mu.Lock(); defer mu.Unlock(); text.Write(p) }), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	says := func() string { mu.Lock(); defer mu.Unlock(); return text.String() }
+	var on atomic.Bool
+	unmet := logsum.NewUnmet(func() bool { return !on.Load() }, log, slog.LevelDebug, "not connected", time.Hour)
+	in := &Ingress{log: log, unmet: unmet, unreached: logsum.New(log, slog.LevelDebug, "a destination was not reached", logEvery)}
+	to := func(udp bool, addr, name string) {
+		dst, err := transport.ParseAddress(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.notReached(udp, dst, name, errors.New("not connected"))
+	}
+	for range 3 {
+		to(false, "203.0.113.9:443", "a.example")
+		to(false, "203.0.113.10:443", "a.example")
+		to(true, "203.0.113.9:443", "")
+		to(false, "203.0.113.9:5222", "")
+	}
+	unmet.Say()
+	if s := says(); strings.Count(s, "\n") != 1 || !strings.Contains(s, `msg="not connected" names=0 destinations=3 ports="443 (6), 443 over UDP (3), 5222 (3)"`) {
+		t.Errorf("the log says:\n%s", s)
+	}
+	on.Store(true)
+	to(false, "203.0.113.9:443", "a.example")
+	to(true, "203.0.113.9:443", "")
+	to(false, "203.0.113.9:5222", "")
+	for _, line := range []string{`not reached" dst=203.0.113.9:443 name=a.example err=`, `not reached" network=udp dst=203.0.113.9:443 name="" err=`, `not reached" dst=203.0.113.9:5222 err=`} {
+		if !strings.Contains(says(), line) {
+			t.Errorf("not in the log: %s\n%s", line, says())
+		}
+	}
+}
+
+type writes func([]byte)
+
+func (w writes) Write(p []byte) (int, error) { w(p); return len(p), nil }
 
 // With rules that ask for names, the name is read from what the
 // application sends first, and what was read is sent on.
@@ -402,7 +446,7 @@ func TestFlowsEndWhenQuiet(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			in, err := Start(apps.Device(), w, nil, nil)
+			in, err := Start(apps.Device(), w, nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -494,7 +538,7 @@ func TestAPhonesDevice(t *testing.T) {
 			dev.packets <- bytes.Clone(buf[:n])
 		}
 	}()
-	in, err := Start(dev, &world{}, answers{}, nil)
+	in, err := Start(dev, &world{}, answers{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +666,7 @@ func TestARefusedNameOverQUIC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := Start(apps.Device(), w, nil, nil)
+	in, err := Start(apps.Device(), w, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +737,7 @@ func TestAFlowRefusedQuietly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := Start(apps.Device(), w, nil, nil)
+	in, err := Start(apps.Device(), w, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -832,7 +876,7 @@ func TestClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := Start(apps.Device(), w, nil, nil)
+	in, err := Start(apps.Device(), w, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

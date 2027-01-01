@@ -24,14 +24,17 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/dnswire"
+	"github.com/iprodev/novracore/internal/phase"
 )
 
 const (
@@ -63,6 +66,9 @@ type Options struct {
 	// ReachOnly stops after the first probe: whether the resolver
 	// reaches the tunnel's server at all.
 	ReachOnly bool
+	// System, if set, says which addresses are of the network's own
+	// resolvers.
+	System func(netip.Addr) bool
 	// TLS is how TLS and HTTPS resolvers are reached, as the tunnel's
 	// carrier reaches them (its ClientHello in pieces, its pins, ECH);
 	// Fingerprint, if set, is the client imitated.
@@ -146,6 +152,28 @@ func Scan(ctx context.Context, resolvers []carrier.Endpoint, opts Options, repor
 	}
 }
 
+// Answer asks each of resolvers for the address of name, all at once, and returns how many
+// answered until ctx is done, whatever they said.
+func Answer(ctx context.Context, resolvers []carrier.Endpoint, name string) int {
+	var wg sync.WaitGroup
+	var n atomic.Int32
+	for _, r := range resolvers {
+		wg.Go(func() {
+			q, err := addressQuery(name)
+			if err != nil {
+				return
+			}
+			c := carrier.NewClient(r, carrier.Options{})
+			defer c.Close()
+			if _, _, err := c.Exchange(ctx, q); err == nil {
+				n.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	return int(n.Load())
+}
+
 func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 	res := Result{Resolver: r}
 	tlsOptions := opts.TLS
@@ -157,7 +185,15 @@ func probe(ctx context.Context, r carrier.Endpoint, opts Options) Result {
 	exchange := func(query []byte) ([]byte, time.Duration, error) {
 		pctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
-		return client.Exchange(pctx, query)
+		resp, rtt, err := client.Exchange(pctx, query)
+		if err == nil {
+			who := phase.Outside
+			if rcode(resp) != dnsmessage.RCodeSuccess {
+				who = carrier.WhoIs(r, opts.System)
+			}
+			phase.Heard(ctx, who)
+		}
+		return resp, rtt, err
 	}
 
 	// 1. Reach the tunnel server.

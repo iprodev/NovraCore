@@ -13,11 +13,17 @@ import (
 // Some networks stop a connection only once it brought more than a way is filled
 // with (prove.go), one of them every connection to a CDN over TCP after 75 to 105
 // KB: it is taken for one that carries, and dies a moment later. Where one did,
-// the ways made on the network after it are filled with more before they are
+// the ways to a CDN made on the network after it are filled with more before they are
 // taken, twice as much or four times, whichever is more than it brought; its kind
 // rests at once, as it would bring as much again and stop; and those like it are
 // tried after the others. That is kept for shortFor, between runs too, or until
 // one like it brought more than any way is filled with.
+//
+// What a way straight to its server is filled with stays as it is, and so does what
+// others are where one of those was stopped: how much each connection is let carry is
+// learned of them (package limits), and filled with more one would have carried little
+// else by then. Only where the user, or the server's owner, has nothing learned of the
+// ways is it the same for all.
 const shortFor = 24 * time.Hour
 
 // didLately is how much a way did on a network, once and some hours ago at the least, that is
@@ -31,12 +37,22 @@ func (e *Engine) noteShort(network string, c config.Chain, brought uint64, lived
 	if c.OverDNS() || brought < transport.ProofSize || brought >= transport.ProofMost || lived >= transport.YoungFor {
 		return false
 	}
-	before := e.proofSize(network, now)
-	e.noteWith(network, c, stoppedShort, now, func(t *Tally) { t.Brought, t.ToCDN = brought, throughCDN(c) })
-	if after := e.proofSize(network, now); after > before {
-		e.log.Info("a way was stopped soon after it was taken for one that carries: those made on this network from now on are filled with more before they are taken", "it brought KB", brought>>10, "KB", after>>10)
+	before := e.proofSize(network, c, now)
+	e.noteWith(network, c, stoppedShort, now, func(t *Tally) { t.Brought, t.ToCDN, t.Over3 = brought, throughCDN(c), over3ToCDN(c) })
+	if after := e.proofSize(network, c, now); after > before {
+		those := "those to a CDN"
+		if !e.learnsTo(c.Peer()) {
+			those = "those"
+		}
+		e.log.Info("a way was stopped soon after it was taken for one that carries: "+those+" made on this network from now on are filled with more before they are taken", "it brought KB", brought>>10, "KB", after>>10)
 	}
 	return true
+}
+
+// over3ToCDN reports whether c goes to a CDN over HTTP/3.
+func over3ToCDN(c config.Chain) bool {
+	_, over3 := limitKind(c)
+	return over3 && toCDN(c)
 }
 
 // noteLong notes that a way of c brought so much on network by when it held, or
@@ -52,15 +68,14 @@ func (e *Engine) noteLong(network string, chains []config.Chain, c config.Chain,
 	tallies := e.freshLocked()[network]
 	forget := func(t *Tally) {
 		if t != nil && !t.Short.IsZero() {
-			t.Short, t.Brought, t.ToCDN = time.Time{}, 0, false
+			t.Short, t.Brought, t.ToCDN, t.Over3 = time.Time{}, 0, false, false
 			f.dirty = true
 		}
 	}
-	if throughCDN(c) {
-		for _, t := range tallies {
-			if t.ToCDN {
-				forget(t)
-			}
+	tcp, over3 := throughCDN(c), over3ToCDN(c)
+	for _, t := range tallies {
+		if tcp && t.ToCDN || over3 && t.Over3 {
+			forget(t)
 		}
 	}
 	for _, o := range chains {
@@ -70,14 +85,18 @@ func (e *Engine) noteLong(network string, chains []config.Chain, c config.Chain,
 	}
 }
 
-// proofSize is with how much a way is filled on network before it is taken.
-func (e *Engine) proofSize(network string, now time.Time) uint64 {
+// proofSize is with how much a way of c is filled on network before it is taken.
+func (e *Engine) proofSize(network string, c config.Chain, now time.Time) uint64 {
+	n := uint64(transport.ProofSize)
+	learns := e.learnsTo(c.Peer())
+	if learns && !throughCDN(c) && !over3ToCDN(c) {
+		return n
+	}
 	f := &e.freshTallies
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	n := uint64(transport.ProofSize)
 	for _, t := range e.freshLocked()[network] {
-		if !t.wasShort(now) {
+		if !t.wasShort(now) || learns && !t.ToCDN && !t.Over3 {
 			continue
 		}
 		for n <= t.Brought && n < transport.ProofMost {

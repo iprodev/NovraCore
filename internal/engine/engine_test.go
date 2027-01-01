@@ -956,7 +956,7 @@ func TestSubscribers(t *testing.T) {
 	if got := strings.Join(states, " "); got != "connecting connected disconnecting idle" {
 		t.Errorf("states %q", got)
 	}
-	if got := strings.Join(messages, "; "); got != "WARN chain failed; INFO connected" {
+	if got := strings.Join(messages, "; "); got != "INFO the network the device is on; WARN chain failed; INFO connected" {
 		t.Errorf("log %q", got)
 	}
 	// The same went to the engine's own logger.

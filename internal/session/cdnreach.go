@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
+	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -472,7 +473,7 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 				if ctx.Err() != nil {
 					return none, cdnAt{}, ctx.Err()
 				}
-				return none, cdnAt{}, errors.Join(errs...)
+				return none, cdnAt{}, logsum.Join(errs...)
 			}
 			if failed == started && started < len(list) {
 				// None is on its way: the next at once.
@@ -489,7 +490,7 @@ func reachCDN[T any](ctx context.Context, p cdnPlaces, log *slog.Logger, try fun
 			}
 			cancel(errUnheard)
 			drain(started - failed)
-			return none, cdnAt{}, errors.Join(append(errs, errUnheard)...)
+			return none, cdnAt{}, logsum.Join(append(errs, errUnheard)...)
 		case <-ctx.Done():
 			drain(started - failed)
 			return none, cdnAt{}, ctx.Err()

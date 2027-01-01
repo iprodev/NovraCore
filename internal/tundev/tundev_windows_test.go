@@ -180,7 +180,7 @@ func TestTheDeviceAloneIsAskedForNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := ingress.Start(d, refuses{}, device, nil)
+	in, err := ingress.Start(d, refuses{}, device, nil, nil)
 	if err != nil {
 		d.Close()
 		t.Fatal(err)

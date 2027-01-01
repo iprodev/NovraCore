@@ -158,6 +158,20 @@ func pageEnd(s string, i int) int {
 	return i + len(strings.TrimRight(s[i:end], ".,:;!)]}"))
 }
 
+// afterWord reports whether a word ends with the colon before i, that no address does:
+// turn:203.0.113.7.
+func afterWord(s string, i int) bool {
+	if i < 2 || s[i-1] != ':' {
+		return false
+	}
+	for k := i - 2; k >= 0 && (isName(s[k]) || s[k] == '_'); k-- {
+		if !isHex(s[k]) && s[k] != '.' {
+			return true
+		}
+	}
+	return false
+}
+
 // addrs replaces IP addresses: runs of hex digits, colons and dots that
 // read as one, with a colon or two after them left as they are.
 func addrs(s string) string {
@@ -165,7 +179,7 @@ func addrs(s string) string {
 	last := 0
 	for i := 0; i < len(s); {
 		c := s[i]
-		if !(isHex(c) || c == ':' || c == '.') || (i > 0 && (isName(s[i-1]) && s[i-1] != '.' && !isHex(s[i-1]) || s[i-1] == ':' || s[i-1] == '.')) {
+		if !(isHex(c) || c == ':' || c == '.') || i > 0 && !afterWord(s, i) && (isName(s[i-1]) && s[i-1] != '.' && !isHex(s[i-1]) || s[i-1] == ':' || s[i-1] == '.') {
 			i++
 			continue
 		}
@@ -198,16 +212,22 @@ func addrs(s string) string {
 				trim += "::"
 			}
 		}
-		if a, err := netip.ParseAddr(trim); err == nil && (a.Is4() || strings.Count(trim, ":") >= 2) && !kept(a) {
-			b.WriteString(s[last:i])
-			b.WriteString(tag("ip", trim))
-			last = i + len(trim)
-		} else if k := strings.LastIndexByte(trim, ':'); k > 0 && strings.Count(trim, ":") == 1 {
-			// 1.1.1.1:53
-			if a, err := netip.ParseAddr(trim[:k]); err == nil && a.Is4() && !kept(a) {
+		if a, err := netip.ParseAddr(trim); err == nil && (a.Is4() || strings.Count(trim, ":") >= 2) {
+			if !kept(a) {
 				b.WriteString(s[last:i])
-				b.WriteString(tag("ip", trim[:k]))
-				last = i + k
+				b.WriteString(tag("ip", trim))
+				last = i + len(trim)
+			}
+		} else {
+			// 1.1.1.1:53, and after a word of such letters: add:1.1.1.1
+			at := i
+			for part := range strings.SplitSeq(trim, ":") {
+				if a, err := netip.ParseAddr(part); err == nil && a.Is4() && !kept(a) {
+					b.WriteString(s[last:at])
+					b.WriteString(tag("ip", part))
+					last = at + len(part)
+				}
+				at += len(part) + 1
 			}
 		}
 		i = j
