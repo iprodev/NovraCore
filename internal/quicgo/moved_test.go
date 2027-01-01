@@ -11,10 +11,14 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/iprodev/novracore/internal/quicgo/qlog"
+	"github.com/iprodev/novracore/internal/quicgo/qlogwriter"
 )
 
 // (This file is Novra's.)
@@ -45,6 +49,11 @@ type nat struct {
 	mu     sync.Mutex
 	client net.Addr
 	out    *net.UDPConn
+	// alone: what still comes to the ones before is lost, and counted. holds: what comes from the
+	// client waits, and goes from the one there was then once it is let go.
+	alone, holds bool
+	lost         int
+	held         []func()
 }
 
 func newNAT(t *testing.T, server net.Addr) *nat {
@@ -64,7 +73,12 @@ func newNAT(t *testing.T, server net.Addr) *nat {
 			}
 			n.mu.Lock()
 			n.client = addr
-			n.out.WriteTo(buf[:k], n.server)
+			if n.holds {
+				out, b := n.out, slices.Clone(buf[:k])
+				n.held = append(n.held, func() { out.WriteTo(b, n.server) })
+			} else {
+				n.out.WriteTo(buf[:k], n.server)
+			}
 			n.mu.Unlock()
 		}
 	}()
@@ -72,7 +86,7 @@ func newNAT(t *testing.T, server net.Addr) *nat {
 }
 
 // from has what comes now go on from another port, of the address ip. What still comes to the
-// one before is passed on.
+// one before is passed on, unless it is the one alone.
 func (n *nat) from(ip string) {
 	out, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(ip)})
 	if err != nil {
@@ -89,9 +103,14 @@ func (n *nat) from(ip string) {
 				return
 			}
 			n.mu.Lock()
-			client := n.client
+			client, lost := n.client, n.alone && n.out != out
+			if lost {
+				n.lost++
+			}
 			n.mu.Unlock()
-			n.in.WriteTo(buf[:k], client)
+			if !lost {
+				n.in.WriteTo(buf[:k], client)
+			}
 		}
 	}()
 }
@@ -177,5 +196,110 @@ func TestAPortAndAnAddressThatChange(t *testing.T) {
 	}
 	if sent.Load() == before {
 		t.Error("the one made for the other path is told of nothing")
+	}
+}
+
+// challenges counts the PATH_CHALLENGE frames that a connection sends.
+type challenges struct{ atomic.Int64 }
+
+func (c *challenges) AddProducer() qlogwriter.Recorder { return c }
+func (c *challenges) Close() error                     { return nil }
+func (c *challenges) RecordEvent(e qlogwriter.Event) {
+	if sent, ok := e.(qlog.PacketSent); ok {
+		for _, f := range sent.Frames {
+			if _, ok := f.Frame.(*qlog.PathChallengeFrame); ok {
+				c.Add(1)
+			}
+		}
+	}
+}
+
+// A server goes on to another port of its client's address with the first packet from there, and asks
+// nothing of it: a client that changes it with every word has each answered, though nobody reads the
+// ports before any more. What was under way from the one before does not take it back.
+func TestAnotherPortIsGoneOnToAtOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var sent atomic.Int64
+	var asked challenges
+	ln, err := ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificateFor(t)}, NextProtos: []string{"t"}}, &Config{
+		NewCongestionController: func() CongestionController { return openController{&sent} },
+		Tracer:                  func(context.Context, bool, ConnectionID) qlogwriter.Trace { return &asked },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		if str, err := conn.AcceptStream(ctx); err == nil {
+			io.Copy(str, str)
+		}
+	}()
+	n := newNAT(t, ln.Addr())
+	conn, err := DialAddr(ctx, n.in.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, ServerName: "t.test", NextProtos: []string{"t"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	str, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	say := func(s string) {
+		t.Helper()
+		if _, err := str.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	answered := func(s string) {
+		t.Helper()
+		str.SetReadDeadline(time.Now().Add(time.Second))
+		got := make([]byte, len(s))
+		if _, err := io.ReadFull(str, got); err != nil || string(got) != s {
+			t.Fatalf("the answer to %q is %q: %v", s, got, err)
+		}
+	}
+	say("here")
+	answered("here")
+	n.mu.Lock()
+	n.alone = true
+	n.mu.Unlock()
+	for range 20 {
+		time.Sleep(30 * time.Millisecond) // what was had is said of itself by then
+		n.from("127.0.0.1")
+		say("and here")
+		answered("and here")
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	n.mu.Lock()
+	n.holds = true
+	n.mu.Unlock()
+	say("late, ")
+	time.Sleep(10 * time.Millisecond)
+	n.mu.Lock()
+	n.holds = false
+	n.mu.Unlock()
+	n.from("127.0.0.1")
+	say("and soon")
+	time.Sleep(10 * time.Millisecond)
+	n.mu.Lock()
+	for _, goes := range n.held {
+		goes()
+	}
+	n.mu.Unlock()
+	answered("late, and soon")
+
+	if k := asked.Load(); k != 0 {
+		t.Errorf("%d times another port was to be validated", k)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.lost > 2 {
+		t.Errorf("%d answers went to ports that nobody reads any more", n.lost)
 	}
 }

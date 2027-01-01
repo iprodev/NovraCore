@@ -178,6 +178,7 @@ type Conn struct {
 	mtuDiscoverer *mtuFinder // initialized after the first write at the configured Initial size
 
 	maxPayloadSizeEstimate atomic.Uint32
+	mostPacketSize         atomic.Uint32 // SetMaxPacketSize
 
 	cryptoStreamHandler cryptoStreamHandler
 
@@ -923,12 +924,6 @@ func (c *Conn) idleTimeoutStartTime() monotime.Time {
 	return startTime
 }
 
-func onlyPortDiffers(a, b net.Addr) bool {
-	x, ok := a.(*net.UDPAddr)
-	y, ok2 := b.(*net.UDPAddr)
-	return ok && ok2 && x.IP.Equal(y.IP) && x.Zone == y.Zone && x.Port != y.Port
-}
-
 func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	// The connection is registered with the Transport, since it was probed before switching to it.
 	if h, ok := c.connIDGenerator.Handler((*packetHandlerMap)(tr)); ok {
@@ -1313,6 +1308,9 @@ func (c *Conn) handleShortHeaderPacket(
 	if !checkPath {
 		return true, nil
 	}
+	if isNonProbing && c.goOnTo(p, pn) {
+		return true, nil
+	}
 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.rcvTime, pathChallenge, isNonProbing)
 	if len(frames) > 0 {
 		probe, buf, err := c.packer.PackPathProbePacket(destConnID, frames, c.version)
@@ -1338,16 +1336,6 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, err
 	}
 	c.framer.QueueNewToken(token)
-	if c.config.NewCongestionController != nil && onlyPortDiffers(c.conn.RemoteAddr(), p.remoteAddr) {
-		// A change of the port alone is most often a NAT's, and here one that Novra's client made
-		// itself: what is known of the path holds, and what is under way to the port before
-		// arrives (RFC 9000, section 9.4).
-		c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
-		if c.qlogger != nil {
-			c.qlogger.RecordEvent(tupleAssignedEvent("", c.conn.LocalAddr(), p.remoteAddr))
-		}
-		return true, nil
-	}
 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize, c.conn.capabilities().ECN)
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
@@ -1383,7 +1371,7 @@ func (c *Conn) handleLongHeaderPacket(
 	}
 
 	// A server must discard Initial packets carried in UDP datagrams smaller than 1200 bytes.
-	if c.perspective == protocol.PerspectiveServer && hdr.Type == protocol.PacketTypeInitial && datagramSize < protocol.MinInitialPacketSize {
+	if c.perspective == protocol.PerspectiveServer && hdr.Type == protocol.PacketTypeInitial && datagramSize < c.config.minInitialPacketSize() {
 		if c.qlogger != nil {
 			c.qlogger.RecordEvent(qlog.PacketDropped{
 				Header: qlog.PacketHeader{
@@ -3086,6 +3074,13 @@ func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
 }
 
 func (c *Conn) maxPacketSize() protocol.ByteCount {
+	if most := c.mostPacketSize.Load(); most > 0 {
+		return min(protocol.ByteCount(most), c.pathPacketSize())
+	}
+	return c.pathPacketSize()
+}
+
+func (c *Conn) pathPacketSize() protocol.ByteCount {
 	if c.perspective == protocol.PerspectiveServer && c.peerParams.Load() == nil {
 		// Use 1200-byte server packets until we've received the client's transport parameters.
 		return protocol.MinInitialPacketSize

@@ -284,7 +284,8 @@ func H3Config() *quic.Config {
 func QUICConfig(obfs bool) *quic.Config {
 	cfg := H3Config()
 	if obfs {
-		cfg.InitialPacketSize = 1252 // and the scrambling's nonce
+		cfg.InitialPacketSize = 1200 // and the scrambling's nonce
+		cfg.MinInitialPacketSize = 800
 	}
 	return cfg
 }
