@@ -240,7 +240,8 @@ func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 			t.Fatalf("%s: %d flows, the first not answered", form, len(flows))
 		}
 		sizes := [][]int{{1213, 1213}, {30, 30}, {40, 60, 9, 9}, {33, 33, 10, 10}}
-		behind, was := make([]int, len(list)), 0
+		var behind [4]int
+		was := 0
 		for n, f := range flows {
 			i := slices.IndexFunc(sizes, func(of []int) bool {
 				for j, k := 0, 0; j < len(of); j, k = j+2, k+1 {
