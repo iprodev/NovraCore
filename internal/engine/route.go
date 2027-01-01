@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/ingress"
@@ -126,7 +127,7 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 			}
 		}
 		if to := r.overIPv4(ctx, q); len(to) > 0 {
-			return r.dialFirst(ctx, to)
+			return dialFirst(ctx, to, r.dialStream)
 		}
 		conn, err := r.direct.DialStream(ctx, q.Dst)
 		if err != nil {
@@ -142,10 +143,17 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 	return out.DialStream(ctx, q.Dst)
 }
 
-// dialFirst opens a stream to the first of to that is reached.
-func (r *routed) dialFirst(ctx context.Context, to []router.Query) (conn net.Conn, err error) {
-	for _, q := range to {
-		if conn, err = r.dialStream(ctx, q); err == nil || ctx.Err() != nil {
+// dialFirst opens a stream to the first of to that is reached. Each has a share of the time there is
+// for it, so that one that is silent leaves the next some.
+func dialFirst(ctx context.Context, to []router.Query, dial func(context.Context, router.Query) (net.Conn, error)) (conn net.Conn, err error) {
+	for i, q := range to {
+		share, cancel := ctx, func() {}
+		if end, ok := ctx.Deadline(); ok {
+			share, cancel = context.WithTimeout(ctx, time.Until(end)/time.Duration(len(to)-i))
+		}
+		conn, err = dial(share, q)
+		cancel()
+		if err == nil || ctx.Err() != nil {
 			break
 		}
 	}

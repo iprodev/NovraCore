@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -21,7 +22,9 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/router"
 	"github.com/iprodev/novracore/internal/testpeer"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // serveZone has a resolver answer for names over UDP and TCP, at the address it returns.
@@ -241,5 +244,33 @@ func TestAnIPv6AddressOnANetworkWithoutIPv6(t *testing.T) {
 		if strings.Contains(reached, at.String()) != c.tunnel || strings.Contains(reached, "2001:db8:") {
 			t.Errorf("%s at %s: asked of the exit: %s", c.name, c.six, reached)
 		}
+	}
+}
+
+// One of a site's addresses may be silent. It takes its share of the time there is for the site, and
+// the next is tried in what is left.
+func TestASilentAddressLeavesTimeForTheNext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var to []router.Query
+	for _, at := range []string{"198.51.100.1:443", "198.51.100.2:443", "198.51.100.3:443"} {
+		to = append(to, router.Query{Network: "tcp", Dst: transport.AddressFromAddrPort(netip.MustParseAddrPort(at)), Name: "site.test"})
+	}
+	conn, _ := net.Pipe()
+	var tried []string
+	got, err := dialFirst(ctx, to, func(ctx context.Context, q router.Query) (net.Conn, error) {
+		if tried = append(tried, q.Dst.String()); len(tried) == 2 {
+			return conn, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if err != nil || got != conn || len(tried) != 2 {
+		t.Errorf("%v after %v, %v", got, tried, err)
+	}
+	// The last one's fault is what the application's dial gets.
+	refused := errors.New("refused")
+	if _, err := dialFirst(ctx, to, func(context.Context, router.Query) (net.Conn, error) { return nil, refused }); !errors.Is(err, refused) {
+		t.Errorf("where none is reached: %v", err)
 	}
 }
