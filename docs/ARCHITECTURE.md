@@ -1396,9 +1396,9 @@ carries it (command 3, §8.1).
 - **Going on from another port** (implemented, core v0.108.0,
   `internal/exit/goeson.go`). Straight over the network `warp-wg` and `warp-masque`
   go over a `udpway.Hopper`, as the ways over QUIC do: where a tunnel goes silent
-  though something went into it, a resolver is asked through it, and where that is
-  not answered either it goes on from another port of the device's, and what is open
-  inside goes on. After how much the network stops a port is learned for each of the
+  though something went into it, or in the midst of a download, a resolver is asked
+  through it, and where that is not answered either it goes on from another port of the
+  device's, none of which was used for a while, and what is open inside goes on. After how much the network stops a port is learned for each of the
   two and each network, and each is left before it is from then on
   ([`docs/protocols/warp.md`](protocols/warp.md#going-on-from-another-port)). While a
   tunnel does that it is not taken for dead (`transport.Mover`).

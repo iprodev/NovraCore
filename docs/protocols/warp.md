@@ -258,8 +258,10 @@ goes on. Each port begins as the first one did, with what was found to get throu
 goes into it: an idle tunnel sends nothing for this, and the time a phone slept is
 not counted.
 
-1. Something went in that something is to come for (not a bare acknowledgement), and
-   nothing came for 0.75 s: a resolver is asked through the tunnel.
+1. Something went in that something is to come for, and nothing came for 0.75 s: a
+   resolver is asked through the tunnel. What only says how much came counts in the midst
+   of a download, when the last packet was about as large as they get: a download sends
+   nothing else, and its server finds the tunnel nowhere but where that came from last.
 2. Nothing for another 1.25 s: the tunnel goes on from another port, and asks there.
    Each of up to six is given 0.55 s, and then up to four more, four times as long
    each.
@@ -274,10 +276,14 @@ not counted.
 the two tunnels and each network, and kept with it: from then on a port is left after
 a third of the packets that the fewest went through with (what is under way to a port
 that was left still comes to it, and counts there), or after half of the shortest time.
-Over MASQUE each port is used for at least 2 s, but one on which nothing comes any
-more: a CDN of Cloudflare's is known to give up a connection that moves several times a
-second. One port goes ahead of the others now and then, to find out whether the network
-lets more through by now; only what goes over that one is at stake.
+A port is left by what goes next. Where what came has used one up in the midst of a
+download, and nothing goes for 0.2 s, a resolver is asked, which goes over the next: the
+server sends again what was lost beyond what the port let through, each time twice as
+late, and to the port it heard from last. Over MASQUE each port is used for at least
+2 s, but one on which nothing comes any more: a CDN of Cloudflare's is known to give up
+a connection that moves several times a second. One port goes ahead of the others now
+and then, to find out whether the network lets more through by now; only what goes over
+that one is at stake.
 
 Two seconds on each port are too long where a port lets few packets through: of 16, as
 in reports from Iran, eight a second would be all there is. So where the first port is
@@ -285,6 +291,11 @@ stopped after fewer than 64 packets, and sooner than that, while the tunnel over
 is still being [filled](#that-a-way-carries), it is left silent, and the engine goes on to
 the next beginning, and then to the next tunnel; WireGuard, whose ports are left as soon
 as need be, carries there.
+
+**Which port.** Each in its turn, none of which was used for thousands of others
+(`sockmark.InTurn`). The system gives one out again as soon as its socket is closed, and a
+network that counts what goes on a flow counts on from where the one before was: with some
+ten ports a second that was one of them every twenty seconds, silent from its first packet.
 
 **An endpoint that does not follow.** Nothing comes on a port gone on to before the one
 before it was stopped, twice: for an hour none is left before it is stopped. Whether
