@@ -41,7 +41,9 @@ type Hopper struct {
 	first string
 	own   func() [][]byte
 	begin func(port int, again bool) [][]byte
-	begun int // flows; under mu
+	// usedUp is as HopperConfig has it.
+	usedUp func()
+	begun  int // flows; under mu
 
 	// on is where packets go now.
 	on atomic.Pointer[flow]
@@ -110,6 +112,10 @@ type HopperConfig struct {
 	Begin func(port int, again bool) [][]byte
 	// Limits is what was learned on the network; nil, nothing.
 	Limits *Limits
+	// UsedUp, if set, is called once for each port on which a packet came that was one too
+	// many for it to be used on: it is left before the next that goes, and until one does,
+	// what comes may be stopped. It does not wait.
+	UsedUp func()
 	// Meter, if not nil, is told of the ports left and stopped.
 	Meter *wire.Meter
 }
@@ -142,6 +148,7 @@ type flow struct {
 	// it was left, which is under Limits.mu.
 	planned bool
 	ahead   int
+	usedUp  atomic.Bool // HopperConfig.UsedUp was called
 	// went is, of one that goes ahead, when each of its packets went: as ahead is.
 	went []int64
 	// sent is when a packet last went, by the clock on the wall. Under
@@ -212,7 +219,7 @@ func NewHopper(c HopperConfig) (*Hopper, error) {
 		return nil, errors.New("udpway: packets of its own go first, and what makes them is not given")
 	}
 	ip := c.Addr.Unmap()
-	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First, own: c.Own, begin: c.Begin,
+	h := &Hopper{ip: ip, ports: slices.Clone(c.Ports), every: c.Every, least: c.Least, open: c.Open, limits: c.Limits, meter: c.Meter, first: c.First, own: c.Own, begin: c.Begin, usedUp: c.UsedUp,
 		peer: net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, c.Ports[0])),
 		in:   make(chan []byte, 512), done: make(chan struct{}), deadline: deadline.New()}
 	s, err := h.socket()
@@ -461,6 +468,14 @@ func (h *Hopper) Stopped() {
 	}
 }
 
+// isUsedUp reports whether f, on which so many packets were, more than a port is left after, is
+// not the one that goes ahead, or used up too.
+func (h *Hopper) isUsedUp(f *flow, packets int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return packets >= f.ahead
+}
+
 // came notes a packet that came to s from the server's port; false for one
 // that did not come from the server.
 func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
@@ -476,8 +491,14 @@ func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
 			return false
 		}
 	}
-	f.down.Add(1)
-	f.passedUp.Store(f.up.Load())
+	came := f.down.Add(1)
+	up := f.up.Load()
+	f.passedUp.Store(up)
+	if h.usedUp != nil && !f.usedUp.Load() {
+		if after, _ := h.limits.now(); after > 0 && int(came+up) >= after && f == h.on.Load() && h.isUsedUp(f, int(came+up)) && !f.usedUp.Swap(true) {
+			h.usedUp()
+		}
+	}
 	if first := f.heard.Swap(now.UnixNano()) == 0; first || f != h.on.Load() {
 		if first {
 			f.answered.Store(now.UnixNano())

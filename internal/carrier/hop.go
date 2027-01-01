@@ -17,7 +17,7 @@ import (
 // it, so that the system says at once where nothing listens there, and one is left for
 // another only where the network stops it.
 func HopTo(ctx context.Context, n *names.Resolver, server transport.Address, c udpway.HopperConfig) (*udpway.Hopper, error) {
-	conn, err := n.Dial(ctx, sockmark.Dialer(), "udp", server.String())
+	conn, err := sockmark.DialOverUDP(ctx, func(d *net.Dialer) (net.Conn, error) { return n.Dial(ctx, d, "udp", server.String()) })
 	if err != nil {
 		return nil, err
 	}

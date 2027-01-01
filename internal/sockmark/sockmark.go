@@ -115,9 +115,10 @@ func Spare(ctx context.Context, conn net.Conn) {
 	}
 }
 
-// DialUDP opens a datagram socket connected to addr.
+// DialUDP opens a datagram socket connected to addr: from the next of the device's ports in its
+// turn, where ctx is InTurn's.
 func DialUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {
-	conn, err := Dialer().DialContext(ctx, "udp", addr.String())
+	conn, err := DialOverUDP(ctx, func(d *net.Dialer) (net.Conn, error) { return d.DialContext(ctx, "udp", addr.String()) })
 	if err != nil {
 		return nil, err
 	}

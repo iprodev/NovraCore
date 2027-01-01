@@ -15,6 +15,7 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/netstack"
+	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/udpway"
 	"github.com/iprodev/novracore/internal/warp"
@@ -43,6 +44,9 @@ type path struct {
 	least    time.Duration
 	meter    *wire.Meter
 
+	// usedUp, if set, is called where a port was used up by what came over it.
+	usedUp atomic.Pointer[func()]
+
 	mu   sync.Mutex
 	hop  *udpway.Hopper   // the one in use
 	hops []*udpway.Hopper // the last dialled, it among them
@@ -64,11 +68,17 @@ func (p *path) dial(ctx context.Context) (net.PacketConn, error) {
 		link, _ = p.noise.Over(link)
 		return link, nil
 	}
-	c := udpway.HopperConfig{Begin: p.begin, Least: p.least, Meter: p.meter}
+	c := udpway.HopperConfig{Begin: p.begin, Least: p.least, Meter: p.meter, UsedUp: func() {
+		if f := p.usedUp.Load(); f != nil {
+			(*f)()
+		}
+	}}
 	if p.limits != nil {
 		c.Limits = p.limits()
 	}
-	h, err := carrier.HopTo(ctx, p.names, p.endpoint, c)
+	// Each port is one that was not used for a while: a network takes what comes from one that
+	// it stopped for the same flow still, and some twenty a second come to be used.
+	h, err := carrier.HopTo(sockmark.InTurn(ctx), p.names, p.endpoint, c)
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +159,11 @@ const (
 	// portLittle is how many packets a port lets through at the least for a tunnel that stays
 	// on each for a while (path.least) to be of use where it is stopped sooner than that.
 	portLittle = 64
+	// usedFor is how long nothing goes into a tunnel in the midst of a download, over a port
+	// that what came has used up, until a resolver is asked. That goes over the next: what was
+	// lost beyond what the network let through comes again there, and not to the one that is
+	// stopped. Servers send it again after 200 ms and more, each time twice as late.
+	usedFor = 200 * time.Millisecond
 	// tookLasts is how long a line is taken to be as slow as a resolver's answer
 	// was.
 	tookLasts = time.Minute
@@ -186,11 +201,30 @@ type goesOn struct {
 }
 
 func newGoesOn(p *path, stack *netstack.Stack, ask func() *asker, line func() time.Duration, log *slog.Logger) *goesOn {
-	return &goesOn{path: p, net: stack, ask: ask, line: line, log: log, poke: make(chan struct{}, 1)}
+	g := &goesOn{path: p, net: stack, ask: ask, line: line, log: log, poke: make(chan struct{}, 1)}
+	usedUp := g.usedUp
+	p.usedUp.Store(&usedUp)
+	return g
 }
 
 // Moving implements transport.Mover.
 func (g *goesOn) Moving() bool { return g.moving.Load() }
+
+// usedUp is path.usedUp: nothing that comes may come over the port in use any more.
+func (g *goesOn) usedUp() {
+	h := g.path.hopper()
+	if h == nil || !g.net.Midst() {
+		return
+	}
+	ports := h.Ports()
+	time.AfterFunc(usedFor, func() {
+		if g.path.hopper() == h && h.Ports() == ports && g.net.Midst() {
+			ask := g.ask()
+			ask.ask(context.Background())
+			g.learn(ask)
+		}
+	})
+}
 
 // run watches the tunnel, which is up, until ctx is done. It does nothing while
 // nothing goes into the tunnel.

@@ -428,7 +428,9 @@ func (l *Limits) began(f *flow, now time.Time) {
 	l.flows = slices.DeleteFunc(l.flows, func(f *flow) bool { return now.Sub(f.last()) >= passedFor })
 	l.flows = append(l.flows, f)
 	if fewest := l.fewestLocked(); l.ahead && fewest > 0 {
-		l.ahead, f.ahead = false, fewest+max(fewest/4, aheadLeast)
+		// One at a time: how it fared is known only once nothing can come on it any more.
+		l.ahead, l.notAhead = false, now.Add(aheadNot)
+		f.ahead = fewest + max(fewest/4, aheadLeast)
 	}
 }
 

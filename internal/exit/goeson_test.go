@@ -229,6 +229,46 @@ func TestATunnelIsFilledOverSeveralPorts(t *testing.T) {
 	}
 }
 
+// A download with nothing beside it, for which the device sends nothing but what says how much
+// came, goes on too where the network stops what it comes over in its midst: the far end sends
+// again what was lost, each time twice as late, and that finds the tunnel on another port.
+func TestADownloadAloneGoesOn(t *testing.T) {
+	for _, tc := range tunnels {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env, _, _ := learning(t)
+			st, w, handshakes := tc.up(t, env, stopsAfter(250, time.Hour))
+			was := handshakes()
+			bytes := 3_000_000
+			if tc.name == "MASQUE" {
+				bytes = 800_000 // which stays on each port for two seconds at the least
+			}
+			began := time.Now()
+			resp, err := insideClient(st).Get(fmt.Sprintf("http://10.9.0.1/__down?bytes=%d", bytes))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			b, got, still, last := make([]byte, 1<<16), 0, time.Duration(0), time.Now()
+			for {
+				n, err := resp.Body.Read(b)
+				got, still, last = got+n, max(still, time.Since(last)), time.Now()
+				if err != nil {
+					break
+				}
+			}
+			t.Logf("%d bytes in %v, still for %v at the longest, over %d ports", got, time.Since(began).Round(10*time.Millisecond), still.Round(10*time.Millisecond), w.Flows())
+			// (Three seconds mostly: what is lost goes again after 0.2, 0.6, 1.4 and 3 s, and then 6.)
+			if most := 10 * time.Second; got != bytes || still > most {
+				t.Errorf("%d of %d bytes came, and none for %v at the longest, want no more than %v", got, bytes, still, most)
+			}
+			if handshakes() != was {
+				t.Errorf("%d handshakes more: the tunnel was made anew", handshakes()-was)
+			}
+		})
+	}
+}
+
 // isHandshake reports whether b begins a tunnel over WireGuard, in either form, and isData
 // whether it is of one that is up.
 func isHandshake(b []byte) bool { return b[0] == 1 || b[0] == 0xC1 }
