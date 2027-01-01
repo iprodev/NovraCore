@@ -2617,11 +2617,16 @@ Noise channel:
   | 40 KB/s, 230 ms, 2 % lost: half a megabyte | 18.9 to 19.2 | 15.9 |
   | 60 Mbit/s, 60 ms, 0.5 % lost: 20 MB | 64 to 65 | 3.4 |
 
+  Through the app on an Android emulator, the channel opened by its WebView, a megabyte with
+  5 % lost took 17 to 24 s, and takes 1.2 to 1.7 in Chrome 113 and 2.1 to 2.6 in Chrome 91,
+  whose SCTP was another one.
+
   - *Little is taken on before it can leave*: what goes in some ten milliseconds, where
     it was a megabyte whatever the line. And a message, which the far end reads once all
     of it is there, is what goes in 20 ms, from one packet up to 16 KB. On the line of 40
     KB/s a word said beside a download is answered after 0.8 s in the middle, and 95 of
-    100 within 1.6, where it was 1.3 and 2.2.
+    100 within 1.6, where it was 1.3 and 2.2; that is so with a client from before too, as
+    it is the end that sends that matters.
   - *A browser tells of twenty gaps at the most* in what came. What is after the last one
     it tells of is not taken for lost: it may be there.
   - The processor does no more than before for it, at either end.
