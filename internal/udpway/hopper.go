@@ -163,11 +163,12 @@ type flow struct {
 	// Hopper.mu.
 	sent int64
 	// Of a Hopper that holds: copies is how many more of the packets go to it too, while it is tried,
-	// and answers, that it was the first to answer of those that were (both are under Hopper.mu); and
-	// back, when it was gone back to.
-	copies  int
-	answers bool
-	back    atomic.Int64
+	// and answers, that it was the first to answer of those that were; dead, that nothing had come on it
+	// as something did on another (Limits.fared); these are under Hopper.mu; and back, when it was gone
+	// back to.
+	copies        int
+	answers, dead bool
+	back          atomic.Int64
 	// up and down count its packets. passedUp is what up was when the last
 	// packet came, at heard; began, when the first went, and answered, when the
 	// first came.
@@ -370,14 +371,20 @@ func (h *Hopper) due(f *flow, now time.Time, ahead time.Duration) bool {
 	case calls && f.call:
 		every = 0 // let through as it is, where the next has to be taken for a call again
 	}
-	after, within := h.limits.now()
-	if after > 0 && int(f.up.Load()+f.down.Load()) >= max(after, f.ahead) {
+	if h.spent(f) {
 		return true
 	}
+	_, within := h.limits.now()
 	if within == 0 || every > 0 && every < within {
 		within = every
 	}
 	return within > 0 && now.UnixNano()-began >= int64(max(within-ahead, within/2))
+}
+
+// spent reports whether f had as many packets as one is left after.
+func (h *Hopper) spent(f *flow) bool {
+	after, _ := h.limits.now()
+	return after > 0 && int(f.up.Load()+f.down.Load()) >= max(after, f.ahead)
 }
 
 // fastLocked notes that a port is left, and reports whether that makes more than movesASecond of
@@ -444,7 +451,7 @@ func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
 	f := h.on.Load()
 	if h.hold != nil {
 		var too *flow
-		if f, too = h.goesLocked(now); too != nil {
+		if f, too = h.goesLocked(len(p), now); too != nil {
 			return h.writeBoth(f, too, p, now)
 		}
 	} else if h.due(f, now, 0) {

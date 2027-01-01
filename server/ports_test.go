@@ -142,7 +142,8 @@ func (n *stoppingNet) passes(client netip.AddrPort, port int, p []byte) bool {
 
 // Through a network that stops each connection after 40 packets, a way over
 // QUIC goes on: over the next port once one was stopped, which begins as a call
-// does. Where the network lets those through, no other is ever stopped, or
+// does; with that another is tried, as where one answers the other may not.
+// Where the network lets those through, no other is ever stopped, or
 // left before its time; where it does not, each is left before from then on. A
 // way made after it, knowing, is never silent. So it is to a server with one
 // port, over a socket after another.
@@ -204,7 +205,7 @@ func TestPortsAreLeftBeforeTheNetworkStopsThem(t *testing.T) {
 			}
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if tc.calls && (len(n.packets) != 3 || len(n.stopped) != 1) || !tc.calls && len(n.packets) < 12 {
+			if tc.calls && (len(n.packets) != 4 || len(n.stopped) != 1) || !tc.calls && len(n.packets) < 12 {
 				t.Errorf("%d connections, %d stopped", len(n.packets), len(n.stopped))
 			}
 			t.Logf("%d connections, %d of them stopped", len(n.packets), len(n.stopped))
