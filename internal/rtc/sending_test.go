@@ -353,7 +353,7 @@ func (f *farEnd) run() {
 		f.mu.Lock()
 		f.packets++
 		now, gap, again := false, false, false
-		chunksOf(b[:n], func(c []byte, _ int) {
+		chunksOf(b[:n], func(c []byte) {
 			user, ok := isData(c)
 			if !ok {
 				return
@@ -451,7 +451,7 @@ func gives(t *testing.T, s *sending, first uint32, n, user int) (told func() uin
 			if err != nil {
 				return
 			}
-			chunksOf(b[:n], func(c []byte, _ int) {
+			chunksOf(b[:n], func(c []byte) {
 				if c[0] == chunkSACK {
 					mu.Lock()
 					upTo = binary.BigEndian.Uint32(c[4:])
@@ -530,7 +530,7 @@ func TestWhatTheFarEndSays(t *testing.T) {
 				defer f.mu.Unlock()
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				t.Logf("2 MB in %v, %d packets, %d lost, %d came twice, %d acknowledgements", took.Round(10*time.Millisecond), s.sentEver, s.lostEver, f.twice, f.sacks)
+				t.Logf("2 MB in %v, %d packets, %d came twice, %d acknowledgements", took.Round(10*time.Millisecond), s.number, f.twice, f.sacks)
 				if f.taken != n*c.user || took > c.most {
 					t.Errorf("%d of %d bytes came in %v", f.taken, n*c.user, took)
 				}

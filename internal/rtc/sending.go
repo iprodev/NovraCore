@@ -123,8 +123,6 @@ type sending struct {
 	rttvar   time.Duration
 	latest   time.Duration
 	soonest  time.Duration
-	lostEver int64
-	sentEver int64
 }
 
 // piece is a packet's worth of DATA, chunks with numbers one after another.
@@ -199,9 +197,9 @@ func poke(c chan struct{}) {
 	}
 }
 
-// chunksOf calls do with each chunk of a packet, padding and all, and where it
-// begins; false for a packet that is none.
-func chunksOf(b []byte, do func(c []byte, at int)) bool {
+// chunksOf calls do with each chunk of a packet, padding and all; false for a
+// packet that is none.
+func chunksOf(b []byte, do func(c []byte)) bool {
 	for at := sctpHeader; at < len(b); {
 		if len(b)-at < 4 {
 			return false
@@ -211,7 +209,7 @@ func chunksOf(b []byte, do func(c []byte, at int)) bool {
 			return false
 		}
 		end := min(at+(n+3)&^3, len(b))
-		do(b[at:end], at)
+		do(b[at:end])
 		at = end
 	}
 	return len(b) > sctpHeader
@@ -256,7 +254,7 @@ func (s *sending) Write(b []byte) (int, error) {
 	default:
 	}
 	var data, rest [][]byte
-	if !chunksOf(b, func(c []byte, _ int) {
+	if !chunksOf(b, func(c []byte) {
 		if _, ok := isData(c); ok {
 			data = append(data, c)
 		} else {
@@ -348,7 +346,7 @@ func (s *sending) hear() {
 // it for SCTP, if anything is.
 func (s *sending) heard(b []byte) []byte {
 	var acks, rest [][]byte
-	if !chunksOf(b, func(c []byte, _ int) {
+	if !chunksOf(b, func(c []byte) {
 		if c[0] == chunkSACK {
 			acks = append(acks, c)
 		} else {
@@ -385,7 +383,6 @@ func (s *sending) acknowledged(now time.Duration, c []byte) {
 	if n < 16+4*gaps || before(upTo, s.upTo) || before(s.sentTo, upTo) {
 		return // none, one that was overtaken, or one of what never left
 	}
-	s.window = int(binary.BigEndian.Uint32(c[8:]))
 	s.upTo = upTo
 	top := upTo
 	if gaps > 0 {
@@ -394,6 +391,7 @@ func (s *sending) acknowledged(now time.Duration, c []byte) {
 	overtaken := before(top, s.top) // by one that says more
 	if !overtaken {
 		s.top = top
+		s.window = int(binary.BigEndian.Uint32(c[8:]))
 		s.mostGaps = max(s.mostGaps, gaps)
 		s.untold = gaps >= gapsTold && gaps == s.mostGaps
 	}
@@ -489,7 +487,6 @@ func (s *sending) goesAgain(p *piece) {
 func (s *sending) loses(p *piece) {
 	p.state = lost
 	s.under -= p.size
-	s.lostEver++
 	s.control.Lost(p.mark, p.size)
 	s.goesAgain(p)
 }
@@ -670,7 +667,6 @@ func (s *sending) bundle(p *piece) {
 // leaves has p be sent now, and returns its packet.
 func (s *sending) leaves(now time.Duration, p *piece) []byte {
 	s.number++
-	s.sentEver++
 	p.numberBefore, p.number = p.number, s.number
 	p.times++
 	p.size = sctpHeader + len(p.chunks) + overDTLS
@@ -679,9 +675,10 @@ func (s *sending) leaves(now time.Duration, p *piece) []byte {
 	s.lastAt = now
 	s.under += p.size
 	s.order = append(s.order, departure{p, s.number})
-	// The far end acknowledges every other packet, or a while later: the last for now,
-	// and one that it missed, at once.
-	if p.times > 1 || s.fresh == len(s.pieces) && len(s.again) == 0 {
+	// The far end acknowledges every other packet, or a while later. One that it missed
+	// it is to acknowledge at once, and so the last for now: nothing else waits to leave,
+	// nor anybody to write more.
+	if p.times > 1 || s.fresh == len(s.pieces) && len(s.again) == 0 && s.soon == nil {
 		p.chunks[p.lastChunk+1] |= flagNow
 	}
 	return packet(s.there, p.chunks)
