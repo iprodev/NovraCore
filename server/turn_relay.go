@@ -78,23 +78,36 @@ func newTURNInbound(in Inbound, f *File, pc net.PacketConn, ln net.Listener, cli
 		}
 		return &turn.RelayAddressGeneratorStatic{RelayAddress: relayIP, Address: relayOn, Net: kept}
 	}
-	lf := logging.NewDefaultLoggerFactory()
-	lf.DefaultLogLevel = logging.LogLevelDisabled
-	s, err := turn.NewServer(turn.ServerConfig{
-		Realm:             a.Host(),
-		AuthHandler:       turn.LongTermTURNRESTAuthHandler(in.Secret, nil),
-		LoggerFactory:     lf,
-		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: pc, RelayAddressGenerator: gen(), PermissionHandler: permit}},
-		ListenerConfigs:   []turn.ListenerConfig{{Listener: ln, RelayAddressGenerator: gen(), PermissionHandler: permit}},
-		EventHandler: turn.EventHandler{
-			OnAllocationCreated: func(src, dst net.Addr, protocol, _, _ string, relay net.Addr, _ int) {
-				clients.created(src, dst, protocol, relay)
-			},
-			OnAllocationDeleted: func(src, dst net.Addr, protocol, _, _ string) { clients.deleted(src, dst, protocol) },
-		},
-	})
+	s, err := turnServer(a.Host(), in.Secret, pc, ln, gen, permit, clients)
 	if err != nil {
 		return nil, err
 	}
 	return &turnInbound{server: s}, nil
+}
+
+// turnServer is pion's server of realm for those who come to pc and to ln with
+// credentials made with secret, with a relay of gen's each, to the peers that
+// permit takes; it keeps clients told.
+func turnServer(realm, secret string, pc net.PacketConn, ln net.Listener, gen func() turn.RelayAddressGenerator, permit turn.PermissionHandler, clients *relayed) (*turn.Server, error) {
+	lf := logging.NewDefaultLoggerFactory()
+	lf.DefaultLogLevel = logging.LogLevelDisabled
+	k := &keeper{key: turn.LongTermTURNRESTAuthHandler(secret, lf.NewLogger("turn"))}
+	return turn.NewServer(turn.ServerConfig{
+		Realm:              realm,
+		AuthHandler:        turn.LongTermTURNRESTAuthHandler(secret, nil),
+		LoggerFactory:      lf,
+		ChannelBindTimeout: channelsLast,
+		PacketConnConfigs:  []turn.PacketConnConfig{{PacketConn: &keptPackets{PacketConn: pc, renewer: renewer{keeper: k}}, RelayAddressGenerator: gen(), PermissionHandler: permit}},
+		ListenerConfigs:    []turn.ListenerConfig{{Listener: &keptListener{ln, k}, RelayAddressGenerator: gen(), PermissionHandler: permit}},
+		EventHandler: turn.EventHandler{
+			OnAllocationCreated: func(src, dst net.Addr, protocol, user, realm string, relay net.Addr, _ int) {
+				k.created(src, dst, user, realm)
+				clients.created(src, dst, protocol, relay)
+			},
+			OnAllocationDeleted: func(src, dst net.Addr, protocol, _, _ string) {
+				k.deleted(src, dst)
+				clients.deleted(src, dst, protocol)
+			},
+		},
+	})
 }
