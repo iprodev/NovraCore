@@ -25,12 +25,27 @@ of GitHub's, by hand and without a device
 | Headers | `User-Agent: WARP for Android`, `CF-Client-Version: a-6.35-4471`, `Content-Type: application/json; charset=UTF-8` |
 | TLS | 1.2 only. The API is known to turn away handshakes unlike its own client's, and TLS 1.2 is what has kept working for third-party clients. Unverified from here. |
 
-The API is reached in each of these ways in turn: the next is tried beside
-one that has not answered for 2.5 s, or in the place of one that failed, and
-the first to answer is kept to. Each is tried with the ClientHello in pieces
-first and, where none answers so, whole. They are a list of the settings
-(`warp.api`, a name or a name and an address: `api.example.test@192.0.2.1`);
-`novra warp register -api URL` names one place in the place of all of them.
+These four places are a list of the settings (`warp.api`, a name or a name and
+an address: `api.example.test@192.0.2.1`); `novra warp register -api URL` names
+one place in the place of all of them. The API is asked at one after another,
+and at each in one form of the ClientHello after another: in pieces, whole, and
+then in the forms that the ways through a CDN begin in on the network the device
+is on (`decoy`, `split`, `disorder` and the rest, architecture §9.3), with the
+names a decoy shows there and what is known of them, since the API is behind the
+same CDN. The ClientHello is Go's own, of TLS 1.2; for a decoy it is padded to 600
+bytes, as one of 230 has no room for what goes in its place.
+
+- In pieces and whole to both names come first, and the other forms to the first
+  name; then the same to the addresses, and to the second name.
+- What got the API through last on this network goes ahead of all of them, and
+  where that is not known the form that got a way through a CDN through there.
+- The next is begun in the place of one that failed, or beside one that gets no
+  further: beside the first after 2.5 s, as it always was, and beside each after
+  it once that is not connected after 1.5 s, or nothing came for 1 s since it was
+  (four times as long as connecting took, if that is longer).
+- Where nothing is at a place, or another server than the API, no other form is
+  tried there.
+- Through a tunnel, where nobody reads the name, it goes whole alone.
 
 **Create a device:** `POST /v0a4471/reg`
 
@@ -155,6 +170,8 @@ Ordinary WireGuard to the peer above, with these particulars:
 - **Allowed IPs** are everything. Names are looked up inside the tunnel, at
   1.1.1.1.
 - A keepalive every 25 seconds.
+- **The newer form.** What goes may have another shape than WireGuard's own
+  ([below](#wireguards-newer-form)).
 - **What goes before the handshake** (over the network itself, not through a
   tunnel). Unless `noise` says otherwise the flow begins as a browser's call
   does, with two STUN binding requests of 96 bytes: once ahead of the first
@@ -180,12 +197,97 @@ In a profile:
             "endpoint": "162.159.192.5:2408",
             "addresses": ["172.16.0.2", "2606:4700:110:…"],
             "reserved": [1, 2, 3],
+            "form": "tagged",
             "noise": { "first": "dns", "count": 5, "size": [16, 64], "delay_ms": [5, 20] } },
   "carrier": { "type": "direct" } }
 ```
 
 `noise` may be left out (then the flow begins as a call does) or given in
-part.
+part. `form` may be left out (then it is WireGuard's own); straight over the
+network the engine tries both, whatever the link says, this one first.
+
+### WireGuard's newer form
+
+WireGuard is told by the first packet of a flow: a byte from 1 to 4 with three
+fixed ones behind it, a first message of 148 bytes always and an answer of 92.
+WARP's own client gives its messages another shape since its version 2026.9, and
+the endpoints take both. What is known of it comes from captures others made of
+that client (the notes of UAC-SNI-Spoofer 3.0.0 and of warp-ram-router); Novra's
+is written from those facts, and held against a stand-in, not against WARP.
+
+| Bytes | |
+|---|---|
+| 0 | the message's type and 0xC0: `C1` a handshake begun, `C2` its answer, `C3` a cookie, `C4` data. What begins with `CF` is passed over |
+| 1 to 4 | a tag: zero in a connection's first handshake. The endpoint gives one with its answer, and all that follows bears it, later handshakes of the same tunnel with it |
+| 5 to 7 | the second, the third and the first byte of the number of the sender's session. The fourth is not sent, and is taken for zero |
+| from 8 on | as in WireGuard |
+
+- **MAC1** is over the message as it was before, in WireGuard's own shape, with
+  the fourth byte of the number zero. An endpoint drops another without a word.
+- **MAC2** is 16 random bytes where there is no cookie, and the real one where
+  there is.
+- **Random bytes follow** each handshake message: 22 to 142 behind the first, in
+  another number each time; behind the answer up to 1255 in all were seen.
+- **The reserved bytes** of `client_id` have no place in it.
+- No capture shows `C3`; it is taken to be like the others.
+
+The WireGuard library numbers its sessions with all of 32 bits, and takes
+messages of fixed sizes alone. So its messages are translated on the way
+(`warp.Tagged`): a session goes under a number of 24 bits, MAC1 is made again over
+that, on what comes too, and what follows a message is cut off. And as a cookie is
+sealed with the MAC1 that was on the wire, it is opened here, and MAC2 made here: the
+handshake goes again at once with it, where WireGuard would have waited for 5 s. A
+handshake that is not answered has the next one go with a tag of zero, as the
+endpoint may know the tag no more.
+
+Which of the two goes is found out like the rest of how a flow begins
+([below](#how-a-flow-begins)), and remembered for the network. Nothing that goes in
+the newer form begins with a byte from 1 to 4.
+
+## Going on from another port
+
+A network may let the handshake with an endpoint through and stop the flow without a
+word, after some packets or some seconds. To the network each of the device's ports
+is a flow of its own, and the endpoint knows a tunnel by its keys, or its connection
+ID, not by where it comes from. So both tunnels over UDP, `warp-wg` and `warp-masque`,
+go on from another port of the device's, straight over the network
+(`internal/exit/goeson.go`, `udpway.Hopper`, architecture §9.3); what is open inside
+goes on. Each port begins as the first one did, with what was found to get through.
+
+**That it was stopped** is found out inside the tunnel, and only while something
+goes into it: an idle tunnel sends nothing for this, and the time a phone slept is
+not counted.
+
+1. Something went in that something is to come for (not a bare acknowledgement), and
+   nothing came for 0.75 s: a resolver is asked through the tunnel.
+2. Nothing for another 1.25 s: the tunnel goes on from another port, and asks there.
+   Each of up to six is given 0.55 s, and then up to four more, four times as long
+   each.
+3. None of these is shorter than twice what the line takes to answer.
+4. Nothing from any of them: the network is gone, or the endpoint does not follow.
+   Over MASQUE another tunnel is opened beside after the sixth, and takes its place
+   if it comes up first; over WireGuard the handshake itself goes again on each port,
+   with a tag of zero. After the last nothing is tried until something goes into the
+   tunnel again.
+
+**Before it is stopped.** What the network let through is learned, apart for each of
+the two tunnels and each network, and kept with it: from then on a port is left after
+a third of the packets that the fewest went through with, and after half where that
+holds, or after half of the shortest time. Over MASQUE each port is used for at least
+2 s, but one on which nothing comes any more: a CDN of Cloudflare's is known to give up
+a connection that moves several times a second. One port goes ahead of the others now
+and then, to find out whether the network lets more through by now; only what goes over
+that one is at stake.
+
+**An endpoint that does not follow.** Nothing comes on a port gone on to before the one
+before it was stopped, twice: for an hour none is left before it is stopped. Whether
+WARP's own follow a MASQUE tunnel more than once is not known.
+
+What a log says: `the tunnel went silent, and goes on from another port of the device's`
+with how many ports were tried and how long it was silent, aloud five times for a tunnel;
+`nothing comes out of the tunnel any more, from whatever port of the device's`; and, when a
+tunnel ends, `a tunnel to WARP is over` with the form it was in, over how many ports it
+went, how often it was silent and how long at the most.
 
 ## WARP where only DNS gets out
 
@@ -266,8 +368,9 @@ connection shows can be chosen:
   in pieces, and in tiny ones.
 - **HTTP/3:** a call's first packets ahead of QUIC, then nothing ahead, a DNS
   question and random bytes, random bytes; and then without a server name.
-- **WireGuard:** a call's first packets, a QUIC Initial, a DNS question, random
-  bytes, and nothing.
+- **WireGuard:** in its newer form after a call's first packets, a QUIC Initial, a
+  DNS question, random bytes, and nothing; and in its own form after a call's first
+  packets, second of them all.
 
 A link that says itself how its flow begins (`sni`, `no_sni`, `fragment`,
 `noise`) has that tried first.
