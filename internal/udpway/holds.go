@@ -18,9 +18,10 @@ import (
 // silent two are tried at once: each packet goes to both, until one answers. And where nothing came
 // from the far end at all for tryWaits one more is tried, once.
 //
-// Where a port lets few packets through, as far as is known, and no flow was found dead, the next has
-// its turn at once, as in a Hopper that does not hold: more than a port lets through may be under way
-// by the time that the next has answered.
+// It is to be left soon by what it is left after: so long, or so many packets, as many as there will be by
+// the time that the next has answered. But where a port lets few packets through, as far as is known, and
+// no flow was found dead, it is left for the next at once, as by a Hopper that does not hold: more than
+// one lets through may be under way by that time.
 const (
 	// tryWaits is how long a port that is tried is waited for, or two times as long as the soonest
 	// answer took, if that is longer. So long before the one in use is to be left the first is tried.
@@ -81,7 +82,7 @@ func (h *Hopper) goesLocked(bytes int, now time.Time) (f, too *flow) {
 	case o.soonest == 0 && !o.more && f.began.Load() != 0 && now.UnixNano()-f.began.Load() >= int64(tryWaits):
 		o.more = true
 		h.tryLocked(now)
-	case h.spent(f) && h.limits.After() < afterMost && !f.unheard() && !h.limits.deads():
+	case !f.unheard() && h.leavesAtOnce() && h.spent(f, now, false):
 		return h.leaveLocked(f, now), nil
 	case len(o.tries) > 0:
 		h.nextTryLocked(f, now)
@@ -134,6 +135,10 @@ func (h *Hopper) writeBoth(f, too *flow, p []byte, now time.Time) (n int, err er
 	}
 	return n, err
 }
+
+// leavesAtOnce reports whether a port that had as many packets as one is left after is left for the next
+// at once, whatever becomes of that.
+func (h *Hopper) leavesAtOnce() bool { return h.limits.After() < afterMost && !h.limits.deads() }
 
 // leaveLocked goes on from f to the next port at once. Under h.mu.
 func (h *Hopper) leaveLocked(f *flow, now time.Time) *flow {

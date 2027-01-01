@@ -371,7 +371,7 @@ func (h *Hopper) due(f *flow, now time.Time, ahead time.Duration) bool {
 	case calls && f.call:
 		every = 0 // let through as it is, where the next has to be taken for a call again
 	}
-	if h.spent(f) {
+	if h.spent(f, now, ahead > 0 && !h.leavesAtOnce()) {
 		return true
 	}
 	_, within := h.limits.now()
@@ -381,10 +381,15 @@ func (h *Hopper) due(f *flow, now time.Time, ahead time.Duration) bool {
 	return within > 0 && now.UnixNano()-began >= int64(max(within-ahead, within/2))
 }
 
-// spent reports whether f had as many packets as one is left after.
-func (h *Hopper) spent(f *flow) bool {
+// spent reports whether f had as many packets as one is left after; or, soon, whether it will have by
+// the time that another has answered, if they go on as they did.
+func (h *Hopper) spent(f *flow, now time.Time, soon bool) bool {
 	after, _ := h.limits.now()
-	return after > 0 && int(f.up.Load()+f.down.Load()) >= max(after, f.ahead)
+	most, had := int64(max(after, f.ahead)), f.up.Load()+f.down.Load()
+	if soon && had >= most/2 {
+		had += had * int64(h.hold.soonest) / max(now.UnixNano()-f.began.Load(), 1)
+	}
+	return after > 0 && had >= most
 }
 
 // fastLocked notes that a port is left, and reports whether that makes more than movesASecond of

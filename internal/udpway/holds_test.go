@@ -369,3 +369,104 @@ func TestALateAnswerCounts(t *testing.T) {
 		t.Errorf("it is on another port; nothing came for %v; packets to each %v", a.gap, s.packets())
 	}
 }
+
+// Where a port lets few packets through the next has its turn at once, as the one before may be
+// stopped by the time that it has answered; but where many a flow was found dead it is held there too.
+func TestAPortThatLetsFewThroughIsLeftAtOnce(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		s := newFlowsTo(t, func(flow, n int) fate {
+			if flow == 2 && dead {
+				return lost
+			}
+			return passes
+		})
+		l := NewLimits(Learned{After: 10, Stops: []Stop{{At: time.Now(), Packets: 30}}, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil)
+		if dead {
+			l.dead.Store(deadEnough)
+		}
+		h := s.hopper(t, HopperConfig{Limits: l})
+		for range 5 {
+			if err := ask(h, "x"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 3 {
+			h.WriteTo([]byte("x"), nil)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := s.packets(); len(got) != 2 || dead != (got[0] == 8) || !dead && got[0] != 5 {
+			t.Errorf("dead flows %v: packets to each port %v", dead, got)
+		}
+		if on := h.on.Load().number; dead != (on == 0) {
+			t.Errorf("dead flows %v: on the %dth", dead, on)
+		}
+	}
+}
+
+// A port that is held is left by how many packets it will have had by the time that the next has
+// answered.
+func TestThePacketsOfARoundTripAreCountedAhead(t *testing.T) {
+	l := NewLimits(Learned{After: afterMost, Stops: []Stop{{At: time.Now(), Packets: 300}}, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil)
+	h := &Hopper{limits: l, hold: &holding{soonest: 140 * time.Millisecond}}
+	now := time.Now()
+	for _, tc := range []struct {
+		packets int64
+		over    time.Duration
+		soon    bool
+	}{{31, 50 * time.Millisecond, false}, {40, 210 * time.Millisecond, true}, {40, time.Second, false}, {57, time.Second, true}, {64, time.Minute, true}} {
+		f := &flow{}
+		f.began.Store(now.Add(-tc.over).UnixNano())
+		f.up.Store(tc.packets / 2)
+		f.down.Store(tc.packets - tc.packets/2)
+		if got := h.due(f, now, tryWaits); got != tc.soon {
+			t.Errorf("%d packets in %v: to be left %v, want %v", tc.packets, tc.over, got, tc.soon)
+		}
+		if got := h.spent(f, now, false); got != (tc.packets >= afterMost) {
+			t.Errorf("%d packets: spent %v", tc.packets, got)
+		}
+	}
+}
+
+// Two ports in a row that were not answered tell that many a flow is dead, and one that was is taken
+// for none once it is late after all; where most are answered a few that were not tell nothing.
+func TestWhatTellsThatManyAFlowIsDead(t *testing.T) {
+	l := NewLimits(Learned{}, nil, nil)
+	one, two := &flow{}, &flow{}
+	l.fared(one, false)
+	l.fared(one, false) // is one still
+	if l.deads() {
+		t.Error("one tells")
+	}
+	l.fared(two, false)
+	if !l.deads() {
+		t.Error("two in a row tell nothing")
+	}
+	l.fared(two, true)
+	if l.deads() {
+		t.Error("one that was late is taken for dead")
+	}
+	for range 100 {
+		l.fared(&flow{}, false)
+		for range 6 {
+			l.fared(&flow{}, true)
+		}
+	}
+	if l.deads() {
+		t.Error("one of seven tells")
+	}
+	for range 100 {
+		l.fared(&flow{}, false)
+		l.fared(&flow{}, true)
+	}
+	for range 10 {
+		l.fared(&flow{}, true)
+	}
+	if !l.deads() {
+		t.Error("it is forgotten soon")
+	}
+	var none *Limits
+	none.fared(one, false)
+	if none.deads() {
+		t.Error("nothing is known, and tells")
+	}
+}
