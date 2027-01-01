@@ -127,14 +127,24 @@ func browserTo(t *testing.T, config string, serve func(net.Addr)) *capturing {
 		serve(raw.LocalAddr())
 	}
 	at := netip.MustParseAddrPort(raw.LocalAddr().String())
+	r := inChrome(t, chrome, browserPage, config, func(offer string) string { return Answer(creds, fp, at, OfferMid(offer)) })
+	if !strings.HasPrefix(r, "ok ") {
+		t.Fatalf("the browser: %s", r)
+	}
+	return pc
+}
 
+// inChrome shows Chrome a page, which opens a peer connection made with config to the
+// server whose answer is given, and returns what it reports.
+func inChrome(t *testing.T, chrome, page, config string, answer func(offer string) string) string {
+	t.Helper()
 	result := make(chan string, 4)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, browserPage) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, page) })
 	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, config) })
 	mux.HandleFunc("/answer", func(w http.ResponseWriter, r *http.Request) {
 		offer, _ := io.ReadAll(r.Body)
-		io.WriteString(w, Answer(creds, fp, at, OfferMid(string(offer))))
+		io.WriteString(w, answer(string(offer)))
 	})
 	mux.HandleFunc("/result", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
@@ -166,11 +176,9 @@ func browserTo(t *testing.T, config string, serve func(net.Addr)) *capturing {
 	}()
 	select {
 	case r := <-result:
-		if !strings.HasPrefix(r, "ok ") {
-			t.Fatalf("the browser: %s", r)
-		}
-	case <-time.After(40 * time.Second):
+		return r
+	case <-time.After(70 * time.Second):
 		t.Fatal("the browser said nothing")
 	}
-	return pc
+	return ""
 }

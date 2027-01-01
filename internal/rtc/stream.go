@@ -113,6 +113,8 @@ func (s *Stream) room() (int, error) {
 			err = os.ErrDeadlineExceeded
 		case <-s.done:
 			err = net.ErrClosed
+		case <-s.out.closed:
+			err = net.ErrClosed // the peer is gone
 		}
 		if t != nil {
 			t.Stop()

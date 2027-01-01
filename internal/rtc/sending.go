@@ -49,6 +49,9 @@ const (
 	// it (RFC 9002).
 	lostAfter = 3
 	lateBy    = 8
+	// gapsTold is how many gaps a far end tells of at the least, if there are as many:
+	// Chrome of no more than these, the first ones.
+	gapsTold = 20
 	// probeWait is how long an acknowledgement may take on top of the round trip
 	// before the oldest packets are sent once more, without knowing what became of
 	// them; each time in vain it is twice as long, up to probeMost.
@@ -100,6 +103,8 @@ type sending struct {
 	sentTo   uint32 // the last that left
 	upTo     uint32 // all up to this one arrived
 	top      uint32 // the last the far end said arrived
+	mostGaps int    // that it ever told of
+	untold   bool   // there may be more after top than it told of
 	pieces   []*piece
 	fresh    int // of pieces, the first that never left; those before it did
 	waits    int // users' bytes in those that never left
@@ -320,7 +325,7 @@ func (s *sending) Read(b []byte) (int, error) {
 // hear reads what comes from the far end.
 func (s *sending) hear() {
 	defer close(s.in)
-	b := make([]byte, 64<<10)
+	b := make([]byte, 8<<10)
 	for {
 		n, err := s.Conn.Read(b)
 		if err != nil {
@@ -389,6 +394,8 @@ func (s *sending) acknowledged(now time.Duration, c []byte) {
 	overtaken := before(top, s.top) // by one that says more
 	if !overtaken {
 		s.top = top
+		s.mostGaps = max(s.mostGaps, gaps)
+		s.untold = gaps >= gapsTold && gaps == s.mostGaps
 	}
 
 	var soon time.Duration
@@ -493,23 +500,32 @@ func (s *sending) losses(now time.Duration) (some bool) {
 	late := max(s.latest, s.srtt)
 	late += max(late/lateBy, time.Millisecond)
 	s.lateAt = 0
-	gone := 0
-	for _, d := range s.order {
+	n := 0 // of order, those that are kept of the ones looked at
+	for i, d := range s.order {
 		if d.p.state == underWay && d.p.number == d.number {
-			if d.number > s.newest {
+			if d.number > s.newest || d.number > s.newest-lostAfter && now-d.p.at < late {
+				if d.number <= s.newest {
+					s.lateAt = d.p.at + late
+				}
+				if n == 0 { // as nearly always: the rest stays where it is
+					clear(s.order[:i])
+					s.order = s.order[i:]
+					return some
+				}
+				n += copy(s.order[n:], s.order[i:])
 				break
 			}
-			if d.number > s.newest-lostAfter && now-d.p.at < late {
-				s.lateAt = d.p.at + late
-				break
+			if s.untold && before(s.top, d.p.last) {
+				s.order[n] = d // it may be there
+				n++
+				continue
 			}
 			s.loses(d.p)
 			some = true
 		}
-		gone++
 	}
-	clear(s.order[:gone])
-	s.order = s.order[gone:]
+	clear(s.order[n:])
+	s.order = s.order[:n]
 	return some
 }
 
