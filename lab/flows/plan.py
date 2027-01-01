@@ -42,5 +42,7 @@ out = []
 for n in names:
     script, runs, flags = nets[n]
     for v in versions:
+        if (v == 'trace') != (script == 'slow') and 'trace' in versions:
+            continue # the one that tells of every packet is for these alone
         out.append({'v': v, 'net': n, 'cmd': '%s.sh %s %s %s %s' % (script, v, n, runs, flags)})
 print(json.dumps({'include': out}))

@@ -1,1 +1,1 @@
-slow1 slow2 slow3 slow4 slow5 slow6 v:trace 
+hard each back deadcount dead dead3 time count loss uploss well upwell upcount uptime downcount downtime connects connects2 connects3 connectsback connectseach connectseach2 connectseach3 slow1 slow2 slow3 slow4 slow5 slow6 connectswell connectsshut v:new v:trace
