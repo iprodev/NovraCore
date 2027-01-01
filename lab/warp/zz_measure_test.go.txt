@@ -10,6 +10,7 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -24,10 +26,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/exit"
+	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/testpeer"
 	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/warp"
 	"github.com/iprodev/novracore/internal/warp/places"
 )
 
@@ -106,25 +111,53 @@ func TestMeasureWARP(t *testing.T) {
 	goes, _ := time.ParseDuration(f[2])
 	trip, _ := time.ParseDuration(f[3])
 	stage, endpoint, options := exit.WarpWGName, "", map[string]any(nil)
+	tags := func() string { return "" } // what the peer saw of the newer form, where there is one
 	if f[0] == "wg" {
 		peer, o := overWireGuard(t)
 		endpoint, options = peer.Endpoint, o
+		if m := reflect.ValueOf(peer).MethodByName("Tagged"); m.IsValid() {
+			tags = func() string { return fmt.Sprintf("; the peer saw %+v", m.Call(nil)[0].Interface()) }
+		}
 	} else {
 		peer, o := overMASQUE(t)
 		stage, endpoint, options = exit.WarpMASQUEName, peer.Endpoint, o
 	}
-	w := testpeer.Between(t, endpoint, func(f *testpeer.Flow, _ bool, _ []byte) bool {
+	rule := func(f *testpeer.Flow, _ bool, b []byte) bool {
+		switch form := os.Getenv("NOVRA_FORM"); { // which form of WireGuard's messages is stopped
+		case form == "plain" && len(b) >= 32 && b[0] >= 1 && b[0] <= 4, form == "newer" && b[0] >= 0xC0:
+			return false
+		}
 		return (most == 0 || f.Packets < most) && (stops == 0 || time.Since(f.Began) < stops)
-	})
+	}
+	w := testpeer.Between(t, endpoint, rule)
 	front := netip.MustParseAddrPort(late(t, w.Addr, trip/2))
-	b := newWARPBench(t, places.Lists{HTTP3: at(front), WireGuard: at(front)})
+	lists, profile := places.Lists{HTTP3: at(front), WireGuard: at(front)}, warpProfile(stage, options, front)
+	if f[0] == "app" { // the app's own: HTTP/3 first, and WireGuard last; not over TCP
+		real := testpeer.StartWARP(t)
+		var err error
+		if profile, err = provision.WARP(t.Context(), provision.WARPOptions{Client: &warp.Client{BaseURL: real.API}, MASQUEFirst: true}); err != nil {
+			t.Fatal(err)
+		}
+		profile.Chains = slices.DeleteFunc(profile.Chains, func(c config.Chain) bool { return c.Exit.Type == exit.WarpMASQUEH2Name })
+		other := testpeer.Between(t, real.WireGuard.Endpoint, rule)
+		w = testpeer.Between(t, real.MASQUE.Endpoint, rule)
+		h3, wg := netip.MustParseAddrPort(late(t, w.Addr, trip/2)), netip.MustParseAddrPort(late(t, other.Addr, trip/2))
+		lists = places.Lists{HTTP3: at(h3), WireGuard: at(wg)}
+		for i, c := range profile.Chains {
+			o := map[string]any{}
+			json.Unmarshal(c.Exit.Options, &o)
+			o["endpoint"] = map[string]string{exit.WarpMASQUEName: h3.String(), exit.WarpWGName: wg.String()}[c.Exit.Type]
+			profile.Chains[i].Exit.Options, _ = json.Marshal(o)
+		}
+	}
+	b := newWARPBench(t, lists)
 	setKnobs(func() { provesSilent, provesDoubt = 2500*time.Millisecond, 1200*time.Millisecond })
 	for round := range max(1, atoi(os.Getenv("NOVRA_ROUNDS"))) { // the second with what the first learned
 	before := w.Flows()
 	from := len(b.logged.String())
-	s, took := b.connect(t, warpProfile(stage, options, front))
+	s, took := b.connect(t, profile)
 	if s.State != StateConnected {
-		t.Fatalf("%s after %v: %s", s.State, took, s.Error)
+		t.Fatalf("%s after %v: %s\n%s", s.State, took, s.Error, b.logged.String())
 	}
 	ports := w.Flows()
 	began := time.Now()
@@ -135,7 +168,7 @@ func TestMeasureWARP(t *testing.T) {
 	// The download: one request after another of 2 MB.
 	var got, pages, broken atomic.Int64
 	var work sync.WaitGroup
-	if os.Getenv("NOVRA_IDLE") == "" {
+	if os.Getenv("NOVRA_IDLE") == "" && os.Getenv("NOVRA_CALL") == "" {
 		work.Go(func() {
 			for ctx.Err() == nil {
 				at := socks()
@@ -164,11 +197,29 @@ func TestMeasureWARP(t *testing.T) {
 		})
 	}
 
+	// Without a call: how long nothing of the download came at the longest (NOVRA_DOWN).
+	still, lastBytes, lastAt := time.Duration(0), int64(0), time.Now()
+	var stills []string
+	if os.Getenv("NOVRA_DOWN") != "" {
+		work.Go(func() {
+			for ctx.Err() == nil {
+				time.Sleep(20 * time.Millisecond)
+				if n := got.Load(); n != lastBytes {
+					if d := time.Since(lastAt); d > 500*time.Millisecond {
+						stills = append(stills, fmt.Sprintf("%.1f at %.1f (%d KB)", d.Seconds(), lastAt.Sub(began).Seconds(), n>>10))
+					}
+					lastBytes, lastAt = n, time.Now()
+				}
+				still = max(still, time.Since(lastAt))
+			}
+		})
+	}
+
 	// The call: a word each way every 20 ms. heard is when each came.
 	var mu sync.Mutex
 	heard := []time.Time{time.Now()}
 	sent, came, soon := 0, 0, 0
-	if os.Getenv("NOVRA_IDLE") == "" {
+	if os.Getenv("NOVRA_IDLE") == "" && os.Getenv("NOVRA_DOWN") == "" {
 		work.Go(func() {
 			dst, _ := transport.ParseAddress("10.9.0.1:7")
 			for ctx.Err() == nil {
@@ -253,9 +304,23 @@ func TestMeasureWARP(t *testing.T) {
 			all++
 		}
 	}
-	t.Logf("connected in %v over %d ports; %d MB in %d pages, %d broken; the call: %d sent, %d answered, %d within 0.4 s; silent for %v at the longest in the first 30 s, %v until a minute, %v after; %d silences of 0.3 s or more, the first %v, the longest %v; %d tunnels; %d ports more, %d packets up; %s",
+	t.Logf("connected in %v over %d ports; %d MB in %d pages, %d broken; the call: %d sent, %d answered, %d within 0.4 s; silent for %v at the longest in the first 30 s, %v until a minute, %v after; %d silences of 0.3 s or more, the first %v, the longest %v; %d tunnels; %d ports more, %d packets up; %s; the download still for %v %v%s",
 		took.Round(time.Millisecond), ports-before, got.Load()/1e6, pages.Load(), broken.Load(), sent, came, soon, longest(0, 30*time.Second), longest(30*time.Second, time.Minute), longest(time.Minute, time.Hour),
-		len(gaps), first, slices.Max(append(gaps, 0)), strings.Count(text, "WARP is reached"), w.Flows()-ports, all, b.e.Status().State)
+		len(gaps), first, slices.Max(append(gaps, 0)), strings.Count(text, "WARP is reached"), w.Flows()-ports, all, b.e.Status().State, still.Round(10*time.Millisecond), stills, tags())
+	if p := os.Getenv("NOVRA_WIRE"); p != "" { // every packet that came to the network
+		var b strings.Builder
+		for _, q := range w.Packets() {
+			dir, pass := "down", ""
+			if q.Up {
+				dir = "  up"
+			}
+			if !q.Passed {
+				pass = " STOPPED"
+			}
+			fmt.Fprintf(&b, "%8.3f flow %d %s %4d bytes, first %#02x%s\n", q.At.Sub(began).Seconds(), q.Flow, dir, len(q.B), q.B[0], pass)
+		}
+		os.WriteFile(p, []byte(b.String()), 0o644)
+	}
 	if p := os.Getenv("NOVRA_KEEP"); p != "" {
 		os.WriteFile(p+[]string{"", "-2", "-3"}[round], []byte(text), 0o644)
 	}

@@ -90,7 +90,11 @@ func TestLossyNames(t *testing.T) {
 	}, nil)
 	names := []string{"a.allowed.test", "b.other.test", "c.other.test", "d.other.test"}
 	at, _ := transport.ParseAddress(farIP + ":443")
-	known := decoy.NewKnown(decoy.Kept{Roads: map[string]decoy.Road{"203.0.113.0/24": {Far: 13, At: time.Now(), Less: 2, Went: time.Now()}}}, nil, nil)
+	var copied time.Time
+	if os.Getenv("NOVRA_INSIDE") != "" { // as on a system that sends a decoy itself again
+		copied, names = time.Now(), names[:1]
+	}
+	known := decoy.NewKnown(decoy.Kept{Copied: copied, Roads: map[string]decoy.Road{"203.0.113.0/24": {Far: 13, At: time.Now(), Less: 2, Went: time.Now()}}}, nil, nil)
 	shown, stoppedN, failed, other := map[string]int{}, 0, 0, 0
 	ways := func() transport.CDNWays {
 		return transport.CDNWays{Names: names, Known: known, Fared: func(name string, _ bool) {
