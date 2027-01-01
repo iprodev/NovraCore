@@ -58,4 +58,4 @@ jobs:
             cp wintun/bin/amd64/wintun.dll b/now/; cp wintun/bin/amd64/wintun.dll b/108/
           fi
       - name: pages where the network has no IPv6
-        run: if [ "$RUNNER_OS" = Windows ]; then python .github/desktop.py b 108 now; else sudo python3 .github/desktop.py b 108 now; fi
+        run: if [ "$RUNNER_OS" = Windows ]; then python .github/desktop.py b now 108 now; else sudo python3 .github/desktop.py b now 108 now; fi

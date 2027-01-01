@@ -2,7 +2,7 @@
 """The real program on the real tunnel device of Windows or of a Mac, whose network has no IPv6 (GitHub's
 has none): pages of sites that go directly and of one that goes through the tunnel, each with addresses
 of both kinds, by programs that take them in different orders. No address is shown."""
-import os,re,shutil,signal,socket,ssl,statistics,struct,subprocess,sys,time
+import os,re,signal,socket,ssl,statistics,struct,subprocess,sys,time
 B=os.path.abspath(sys.argv[1]); VERSIONS=sys.argv[2:]; WIN=sys.platform=='win32'; OURS='198.18.110.2'; EXE='.exe' if WIN else ''
 if WIN: PROGRAMS={'Chrome':r'C:\Program Files\Google\Chrome\Application\chrome.exe','Edge':r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'}
 else: PROGRAMS={'Chrome':'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','Edge':'/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'}
@@ -52,9 +52,12 @@ def first6(n):
     except Exception as e: return time.time()-t,type(e).__name__
 def browser(x,n,d,i):
     path,word,_=SITES[n]; t=time.time()
-    r=sh(x,'--headless=new','--disable-gpu','--no-first-run',*([] if WIN else ['--no-sandbox']),'--user-data-dir='+os.path.join(d,'p%d-%d'%(i,int(t*1000))),'--timeout=15000','--dump-dom','https://'+n+path,timeout=60)
-    e=re.search('ERR_[A-Z_]+',r)
-    return time.time()-t,'page' if word in r else e[0] if e else 'nothing'
+    r=sh(x,'--headless=new','--disable-gpu','--no-first-run','--disable-background-networking','--disable-component-update','--disable-sync',*([] if WIN else ['--no-sandbox']),'--user-data-dir='+os.path.join(d,'p%d-%d'%(i,int(t*1000))),'--timeout=15000','--dump-dom','https://'+n+path,timeout=60)
+    took=time.time()-t; e=re.search('ERR_[A-Z_]+',r)
+    for p in PROGRAMS.values():  # nothing of it goes on beside what comes next
+        if WIN: sh('taskkill','/F','/T','/IM',os.path.basename(p))
+        else: sh('pkill','-9','-f',p)
+    return took,'page' if word in r else e[0] if e else 'nothing'
 SWIFT='''
 import Foundation
 let url=URL(string: CommandLine.arguments[1])!
@@ -79,8 +82,18 @@ if not WIN:
     open(B+'/session.swift','w').write(SWIFT); print(sh('swiftc','-O','-o',B+'/session',B+'/session.swift',timeout=600))
 SIX={n:ask('1.1.1.1',n,28) for n in SITES}
 print('the sites have IPv6 addresses:',{n:len(x) for n,x in SIX.items()},flush=True)
+def say(who,n,got):
+    ok=[t for t,r in got if r=='page']; bad={}
+    for _,r in got:
+        if r!='page': bad[r]=bad.get(r,0)+1
+    print('   %-23s %-19s %-19s %2d of %2d came%s%s'%(who,n,SITES[n][2],len(ok),len(got),'  median %5.0f ms, worst %5.0f'%(1000*statistics.median(ok),1000*max(ok)) if ok else '','  '+', '.join('%s x%d'%x for x in bad.items()) if bad else ''),flush=True)
+print('\n===== without the program')
+for n in SITES:
+    say('curl',n,[curl(n) for _ in range(5)])
+    for b,x in PROGRAMS.items():
+        if os.path.exists(x): say(b,n,[browser(x,n,os.environ.get('RUNNER_TEMP','/tmp'),i) for i in range(4)])
 def main(v):
-    d=os.path.join(os.environ.get('RUNNER_TEMP','/tmp'),'six-'+v); shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
+    d=os.path.join(os.environ.get('RUNNER_TEMP','/tmp'),'six-%s-%d'%(v,time.time())); os.makedirs(d)
     ts=os.path.join(B,'tunnelserver'+EXE); novra=os.path.join(B,v,'novra'+EXE); key=os.path.join(d,'key'); store=os.path.join(d,'store')
     sh(ts,'-keygen','-key',key,check=True)
     def go(n,*cmd): return subprocess.Popen(cmd,stdout=open(os.path.join(d,n+'.log'),'w'),stderr=subprocess.STDOUT,**({'creationflags':subprocess.CREATE_NEW_PROCESS_GROUP} if WIN else {}))
@@ -92,12 +105,7 @@ def main(v):
     read=lambda: open(os.path.join(d,'client.log'),errors='replace').read()
     while 'msg=connected' not in read() and time.time()-t<60 and client.poll() is None: time.sleep(.1)
     print('\n=====',v,'connected' if 'msg=connected' in read() else 'NOT CONNECTED\n'+re.sub(r'[0-9a-fA-F.:]{7,}','ADDR',read()[-2500:]),flush=True); time.sleep(2)
-    def say(who,n,got):
-        ok=[t for t,r in got if r=='page']; bad={}
-        for _,r in got:
-            if r!='page': bad[r]=bad.get(r,0)+1
-        print('   %-23s %-19s %-19s %2d of %2d came%s%s'%(who,n,SITES[n][2],len(ok),len(got),'  median %5.0f ms, worst %5.0f'%(1000*statistics.median(ok),1000*max(ok)) if ok else '','  '+', '.join('%s ×%d'%x for x in bad.items()) if bad else ''),flush=True)
-    for n in SITES: print('   the device gives %-19s %d addresses of IPv4, %s of IPv6'%(n,len(ask(OURS,n,1)),len(ask(OURS,n,28))),flush=True)
+    for n in SITES: print('   the device gives %-19s %d addresses of IPv4, %s of IPv6; the system, in this order: %s'%(n,len(ask(OURS,n,1)),len(ask(OURS,n,28)),' '.join('six' if i[0]==socket.AF_INET6 else 'four' for i in socket.getaddrinfo(n,443,type=socket.SOCK_STREAM))),flush=True)
     for n in SITES:
         k=1 if SITES[n][2]=='direct' else 2
         say('curl',n,[curl(n) for _ in range(20//k)])

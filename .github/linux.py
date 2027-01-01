@@ -119,7 +119,8 @@ def main(version):
     pid=run('profile','add','-dir',store,link)
     for k,v in (('socks5.listen','127.0.0.1:1080'),('health.targets','198.51.100.9:53'),('tun.enabled','true'),('tun.name','novranm0'),('tun.dns','tcp://198.51.100.9'),
                 ('routing.rules','[{"domain_suffix":["inside.test"],"action":"direct"},{"ip":["203.0.113.11/32","2001:db8:11::/48"],"action":"direct"}]')): run('settings','set','-dir',store,k,v)
-    go('client',[*C,novra,'connect','-dir',store,'-v',pid]); t=time.time(); read=lambda: open(d+'/client.log').read()
+    # where systemd answers for names, the program reads the network's resolvers from it: not from that of the machine around
+    go('client',[*C,'sh','-c','mkdir -p /run/systemd/resolve; mount -t tmpfs none /run/systemd/resolve; exec "$@"','-',novra,'connect','-dir',store,'-v',pid]); t=time.time(); read=lambda: open(d+'/client.log').read()
     while 'msg=connected' not in read():
         if time.time()-t>40: print(read()[-3000:]); clean(); sys.exit('not connected')
         time.sleep(.1)
