@@ -1664,7 +1664,16 @@ bytes:
   two in a row that nothing answered, or that were answered with something else, the
   distance is measured anew and the next go through one router fewer than there are
   alone, as the filter may be near the CDN and have seen none; after two more none goes
-  on the network for six hours. Nothing at all within a second of the rest of the message, or
+  on the network for six hours. *A server that was answered lately* (core v0.109.0): where that
+  address, or its network, was answered behind a decoy within the last six hours, a line that stands
+  still for some seconds is likelier than a filter that came to be. Those that were under way
+  together, and hear nothing, are one there, and none is counted until the distance was measured
+  anew; that the CDN has all of the message and does not answer is not taken for a decoy that
+  arrived; and none goes to that address, and to it alone, for a minute, then for two, four and so
+  on to six hours, where it is as today everywhere else. Until then seven connections in one
+  pause of a few seconds were enough, after any number of answers, for no decoy to go on the
+  network for six hours (Irancell, January 2027: 28 MB in four minutes behind decoys, a pause, and
+  then each connection was stopped after 15 to 35 packets). Nothing at all within a second of the rest of the message, or
   four round trips, not so much as that the CDN has it, is an answer that will not come;
   where that much came it is waited for 3 s. To a server nearer than four routers none
   goes. A distance that was set is taken as it is, and none of this learned of
@@ -3487,6 +3496,16 @@ the packets look like, are as they were.
   was lost there again, and its answer waits behind that; the second ping it
   acknowledges at once. Without it, one time in three, the port after a stopped
   one was taken for stopped as well.
+- *A connection beside one that hears nothing* (`firstMade`,
+  `internal/session/besides.go`, core v0.109.0). QUIC waits ten seconds for its
+  first answer, and on a flow that is dead none comes. So where a way over QUIC
+  straight to a server has heard nothing for 1.2 s another connection is begun
+  beside it, from another socket and to other ports, and so on, until one is
+  made: that stays, and the others are dropped. From the second on each goes
+  over two ports at once, and each tries one more where nothing came for 0.6 s.
+  One that was answered, and is not made, has one
+  beside it after four times as long as its answer took; and all of them end
+  when the first gives up, ten seconds after it began.
 - *What is learned* (`udpway.Limits`). Where the next port answers, the one
   before was stopped; where it does not either, the line may be stalling, and
   where something comes late on the one before, it was slow: nothing is learned
@@ -3513,6 +3532,22 @@ the packets look like, are as they were.
   core v0.99.0 each way has its own, being one form to one server, and where none of its
   ports was stopped yet it goes by the most that others were let through (*Each way for
   itself*, below); until then all the QUIC ways on a network had one together.
+- *Held until the next has answered* (`udpway.holding`, core v0.109.0). On some
+  networks half of the flows over UDP are dead from their beginning: nothing
+  that goes on one is answered, and another that is begun beside it is fine
+  (Irancell, January 2027: 8 of 12 new QUIC connections heard nothing for 8 to
+  10 s, and of 7,614 ports left in a day 4 were stopped). There a port left
+  before it is stopped was a good one given up for one in two that is dead. So
+  a way over QUIC straight to a server goes on over the port it has until the
+  next has answered: 0.6 s before it is due the next is tried beside it, with
+  the first three packets, which go to both; where nothing came on that in
+  0.6 s, or twice as long as the soonest answer took, another is; and after
+  four in a row none for a minute, or until the port in use is silent. After
+  one that is silent two are tried at once, each packet going to both, until
+  one answers; and where the silent one is heard again meanwhile, and neither
+  of the two is, the way goes back to it. What goes to two ports counts on
+  both. WARP and HTTP/3, whose ports change in other ways, leave theirs as
+  before.
 - *Ports and sockets.* Once all the ports have had their turn another socket is
   opened, for a filter a connection it has not seen; what is under way to the
   one before is still read for 3 s. With one port each move is to another
@@ -3801,7 +3836,8 @@ three, or 7 with the smaller hello, and one to end.
 - *A smaller hello* (`limits.Hellos`). Where one is stopped after fewer than 60 packets it
   begins as Chrome did (120) before one of its key shares was for quantum computers: with one
   packet, and the answer is one. Whether a filter minds is not known. So none does while one
-  that did hangs, and for a day once two in a row on the network had no answer to it.
+  that did hangs, and for a day once two in a row on the network had no answer to it; those
+  that were under way together are one, the line having stood still for them all (core v0.109.0).
 - *The form that leaves the most room first* (`byRoom`). Of the forms of one kind that are of
   use over short connections the one goes first of which P less what making one takes is the
   most; where none was made in a form yet, disorder is taken for one packet more than whole,
@@ -4043,7 +4079,8 @@ network, or by a user in their own app.
   QUIC's handshake is over a server answers the first address alone that the connection came
   from, and a filter goes by what came first. The next is tried where 2 s brought no answer to
   the connection itself: a text that is a whole packet of QUIC is answered as one by whoever
-  gets it, which says nothing. The one behind which a connection was made last goes first the
+  gets it, which says nothing. (Over QUIC straight to a server since core v0.109.0 where 1.2 s
+  did, and once each had its turn from the first on again, as above.) The one behind which a connection was made last goes first the
   next time on that network, kept between runs; then those that were answered, one time in four at
   the least, whether a connection was made or not; then those hardly tried; and last those left
   without an answer three times and more (core v0.104.0; until then one that was answered with none

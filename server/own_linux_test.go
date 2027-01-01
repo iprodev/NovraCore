@@ -220,7 +220,7 @@ func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 		}
 		least, most, each := 5*time.Second, 10*time.Second, []int{0, 1, 2, 3}
 		if form == "quic:own" {
-			least, most, each = 3600*time.Millisecond, 5*time.Second, []int{0, 1, 1, 2, 2, 3, 3}
+			least, most, each = 3600*time.Millisecond, 5*time.Second, []int{0, 0, 1, 1, 1, 2, 2, 2, 3, 3}
 		}
 		if took < least || took > most || !slices.Equal(told, []string{"a whole packet silent", "digits silent", "noise silent", "the right one made"}) {
 			t.Errorf("%s: made in %v; told %q", form, took, told)
@@ -307,10 +307,12 @@ func TestQUICWhereFlowsAreDead(t *testing.T) {
 		told        []string
 	}{
 		{"quic", func(int) bool { return false }, 0, time.Second, nil},
-		{"quic", func(before int) bool { return before == 0 }, 1200 * time.Millisecond, 2200 * time.Millisecond, nil},
-		// Of the two that the second goes over the first is dead too.
-		{"quic:own", func(before int) bool { return before < 2 }, 1200 * time.Millisecond, 2200 * time.Millisecond, []string{"one made"}},
-		{"quic:own", func(before int) bool { return before < 3 }, 2400 * time.Millisecond, 3400 * time.Millisecond, []string{"one made"}},
+		{"quic", func(before int) bool { return before == 0 }, 600 * time.Millisecond, 1200 * time.Millisecond, nil},
+		// The second goes over two at once, and the first of them is dead too; then both, and the
+		// one more.
+		{"quic:own", func(before int) bool { return before < 3 }, 1200 * time.Millisecond, 1800 * time.Millisecond, []string{"one made"}},
+		{"quic:own", func(before int) bool { return before < 4 }, 1800 * time.Millisecond, 2400 * time.Millisecond, []string{"one made"}},
+		{"quic:own", func(before int) bool { return before < 5 }, 2400 * time.Millisecond, 3400 * time.Millisecond, []string{"one made"}},
 		{"quic", func(int) bool { return true }, 10 * time.Second, 11 * time.Second, nil},
 	} {
 		c, ok := ways[tc.way]
@@ -333,7 +335,7 @@ func TestQUICWhereFlowsAreDead(t *testing.T) {
 			t.Errorf("%s: %v after %v, want %v to %v; %d flows; told %q", tc.way, err, took, tc.least, tc.most, len(g.taken()), told)
 		}
 		if ch == nil {
-			if n := len(g.taken()); n > 17 {
+			if n := len(g.taken()); n > 23 {
 				t.Errorf("%d flows, where nothing is answered", n)
 			}
 			continue

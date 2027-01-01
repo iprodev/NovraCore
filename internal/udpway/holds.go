@@ -15,7 +15,8 @@ import (
 // left the next is tried beside it, and the first tryCopies packets go to both. Where nothing came on
 // that after tryWaits another is tried, and after triesMost in a row none for triesRest, or until the
 // one in use is silent. The first that answers is the one in use from then on. After one that is
-// silent two are tried at once: each packet goes to both, until one answers.
+// silent two are tried at once: each packet goes to both, until one answers. And where nothing came
+// from the far end at all for tryWaits one more is tried, once.
 const (
 	// tryWaits is how long a port that is tried is waited for, or two times as long as the soonest
 	// answer took, if that is longer. So long before the one in use is to be left the first is tried.
@@ -44,6 +45,8 @@ type holding struct {
 	soonest time.Duration
 	// second has the packets go first to the other of two that are both tried.
 	second bool
+	// more: nothing had come at all, and one more was tried for that.
+	more bool
 }
 
 // waits is how long a port that is tried is waited for.
@@ -68,6 +71,9 @@ func (h *Hopper) goesLocked(now time.Time) (f, too *flow) {
 		}
 	}
 	switch {
+	case o.soonest == 0 && !o.more && f.began.Load() != 0 && now.UnixNano()-f.began.Load() >= int64(tryWaits):
+		o.more = true
+		h.tryLocked(now)
 	case len(o.tries) > 0:
 		h.nextTryLocked(f, now)
 	case !now.Before(o.rests) && h.due(f, now, tryWaits):

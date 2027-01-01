@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -296,6 +297,51 @@ func TestTwoPortsAreTriedAtOnce(t *testing.T) {
 	}
 	if h.InARow() != 0 {
 		t.Error("one answers, and counts as silent")
+	}
+}
+
+// Where nothing came at all one more port is tried after a while, and no other after that; and each
+// packet goes to that and to the first.
+func TestOneMoreIsTriedWhereNothingCame(t *testing.T) {
+	for _, two := range []bool{false, true} {
+		s := newFlowsTo(t, func(int, int) fate { return lost })
+		h := s.hopper(t, HopperConfig{Two: two})
+		had := 1
+		if two {
+			had = 2
+		}
+		for range 3 {
+			h.WriteTo([]byte("x"), nil)
+		}
+		time.Sleep(tryWaits - 100*time.Millisecond)
+		h.WriteTo([]byte("x"), nil)
+		time.Sleep(50 * time.Millisecond)
+		if n := len(s.packets()); n != had {
+			t.Errorf("two at once %v: %d ports before the time, want %d", two, n, had)
+		}
+		for range 3 {
+			time.Sleep(tryWaits)
+			h.WriteTo([]byte("x"), nil)
+		}
+		time.Sleep(50 * time.Millisecond)
+		got := s.packets()
+		if len(got) != had+1 || slices.Max(got[:had]) != 7 || got[had] != 3 {
+			t.Errorf("two at once %v: packets to each port %v", two, got)
+		}
+		s.set(func(flow, n int) fate {
+			if flow == had+1 {
+				return passes
+			}
+			return lost
+		})
+		for range 3 {
+			if err := ask(h, "on"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if h.InARow() != 0 || h.on.Load().number != had {
+			t.Errorf("two at once %v: on the %dth", two, h.on.Load().number)
+		}
 	}
 }
 
