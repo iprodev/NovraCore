@@ -11,10 +11,10 @@ import (
 
 const disorders = true
 
-// outOfOrder writes first, to go through one router alone, and then second, as
+// outOfOrder writes first, to go through ttl routers alone, and then second, as
 // far as the server. What is written goes to the network before the write
 // returns, there being room for it.
-func outOfOrder(c *net.TCPConn, first, second []byte) error {
+func outOfOrder(c *net.TCPConn, first, second []byte, ttl int) error {
 	c.SetNoDelay(true)
 	raw, err := c.SyscallConn()
 	if err != nil {
@@ -23,7 +23,7 @@ func outOfOrder(c *net.TCPConn, first, second []byte) error {
 	six, usual := isSix(c), 0
 	cerr := raw.Control(func(fd uintptr) {
 		if usual, err = ttlOf(fd, six); err == nil {
-			err = setTTLOf(fd, six, 1)
+			err = setTTLOf(fd, six, ttl)
 		}
 	})
 	if err := errors.Join(cerr, err); err != nil {

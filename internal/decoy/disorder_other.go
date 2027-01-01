@@ -10,4 +10,4 @@ import "net"
 // packet holds, and so the name whole.
 const disorders = false
 
-func outOfOrder(*net.TCPConn, []byte, []byte) error { return errNothingSent }
+func outOfOrder(*net.TCPConn, []byte, []byte, int) error { return errNothingSent }

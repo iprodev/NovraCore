@@ -16,6 +16,11 @@
 // names come from the settings, what was learned of them is kept by network
 // (Known), and the distance is measured (Known.TTL).
 //
+// Not every system sends the real message in the decoy's place: an old one may have copied
+// what it was given (mayCopy), and sends the decoy itself again, which the server answers.
+// There the decoy is a part of the real message, an extension that no server knows, right
+// behind the real name; and it is what is ahead of it that is lost on the way (Inside).
+//
 // With an urgent byte (Urgent) in the middle of the name what the filter reads
 // is no name: TCP carries a byte marked urgent among the others, and the
 // server's system takes it out.
@@ -28,8 +33,10 @@
 package decoy
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -51,8 +58,8 @@ type Conn struct {
 	// Sent, if set, is called once the ClientHello went in that form.
 	Sent  func()
 	hello func(b []byte) error
-	// behind: a decoy goes ahead of it, and may arrive.
-	behind bool
+	// behind: a decoy goes ahead of it, and may arrive; inside: it has one in it.
+	behind, inside bool
 	// over is closed, once, when the connection is to be, where a decoy goes ahead.
 	over func()
 
@@ -66,6 +73,8 @@ type Conn struct {
 	// has not acknowledged anything either.
 	answered bool
 	sound    *time.Timer
+	// before is how many segments had been sent again when the ClientHello was to go.
+	before int
 }
 
 // Client is c with a decoy ahead of its ClientHello, which goes through ttl
@@ -83,6 +92,21 @@ func Client(c *net.TCPConn, fake Fake, ttl int) *Conn {
 			return errors.Join(errNothingSent, err)
 		}
 		return send(c, real, seen, ttl, over)
+	}}
+}
+
+// Inside is c whose ClientHello has a decoy in it: seen, a whole record of TLS that shows
+// another name, right behind the name of its own. What is ahead of seen goes through ttl
+// routers and no farther, so that a filter reads seen first, at the beginning of a packet; the
+// server says that something is missing, and the system sends that again. A read ends as with
+// Client where nothing comes back.
+func Inside(c *net.TCPConn, seen []byte, ttl int) *Conn {
+	return &Conn{TCPConn: c, inside: true, hello: func(b []byte) error {
+		at := bytes.Index(b, seen)
+		if at <= 0 {
+			return fmt.Errorf("%w: the message has no decoy in it", errNothingSent)
+		}
+		return outOfOrder(c, b[:at], b[at:], ttl)
 	}}
 }
 
@@ -113,6 +137,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 	defer c.mu.Unlock()
 	if !c.said && isHello(b) {
 		c.said = true
+		c.before, _, _ = again(c.TCPConn)
 		switch err := c.hello(b); {
 		case err == nil:
 			if c.Sent != nil {
@@ -161,7 +186,7 @@ func (c *Conn) Close() error {
 // was sent. A network that stops a connection without a word is told by that sooner
 // than by the answer, which a server may take its time for.
 func (c *Conn) listenLocked() {
-	if !c.behind {
+	if !c.behind && !c.inside {
 		return
 	}
 	then, ok := standingOf(c.TCPConn)
@@ -203,11 +228,11 @@ func (c *Conn) Arrived() bool {
 	return c.arrived
 }
 
-// judge notes whether the decoy arrived, once: nothing had to be sent again,
+// judge notes whether the decoy arrived, once: nothing had to be sent again since it went,
 // and the server answers, for which it needs the beginning, or acknowledged all
 // that was sent.
 func (c *Conn) judge(answered bool) {
-	if !c.behind {
+	if !c.behind && !c.inside {
 		return
 	}
 	c.mu.Lock()
@@ -218,12 +243,12 @@ func (c *Conn) judge(answered bool) {
 			c.sound.Stop()
 		}
 	}
-	if c.judged || !c.said || c.err != nil {
+	if !c.behind || c.judged || !c.said || c.err != nil {
 		return
 	}
 	c.judged = true
 	n, all, ok := again(c.TCPConn)
-	c.arrived = ok && n == 0 && (answered || all)
+	c.arrived = ok && n == c.before && (answered || all)
 }
 
 // errNothingSent is why nothing of a message went: it may go as it is.

@@ -130,6 +130,9 @@ func (o Options) HandshakeTLS(ctx context.Context, raw net.Conn, name string, pr
 		raw.Close()
 		return nil, "", err
 	}
+	if len(o.Inside) > 0 {
+		putInside(&spec, o.Inside)
+	}
 	if protocols != nil {
 		for _, ext := range spec.Extensions {
 			if alpn, ok := ext.(*utls.ALPNExtension); ok {
