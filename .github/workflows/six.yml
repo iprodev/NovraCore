@@ -28,4 +28,4 @@ jobs:
           go build -o b/ ./internal/e2e/tunnelserver ./internal/e2e/zzlink
           git worktree add -q ../before v0.108.0 && (cd ../before && go build -o "$GITHUB_WORKSPACE/b/novra-108" ./cmd/novra)
       - name: a network with IPv6, one without, and the change between them
-        run: curl --version | head -1; google-chrome --version; sudo STRESS=6000 python3 .github/linux.py b 108 now
+        run: curl --version | head -1; google-chrome --version; sudo WATCH=40 python3 .github/linux.py b 108 now

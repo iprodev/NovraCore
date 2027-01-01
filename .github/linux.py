@@ -198,6 +198,31 @@ def main(version):
             if 'level=WARN' in l or 'level=ERROR' in l: print('  ',l[l.index('level='):][:230])
         for p in procs: p.terminate()
         clean(); return
+    if os.environ.get('WATCH'):
+        "the change from one network to the other and back, and for a page that took long the packets on the device and what the program said"
+        on(0); time.sleep(3); dump=d+'/dump'; slow=0; seen=0
+        procs.append(subprocess.Popen([*C,'tcpdump','-i','any','-n','-tt','-l','-s','100','tcp port 443 or icmp6 or icmp'],stdout=open(dump,'w'),stderr=subprocess.DEVNULL)); time.sleep(1)
+        for r in range(int(os.environ['WATCH'])):
+            i=1-r%2; on(i); t0=time.time(); print('   round %d, %s'%(r,('wifi','mobile')[i]),end=' ',flush=True); bad=[]
+            while time.time()-t0<4:
+                for x in (['--resolve','site.inside.test:443:[%s]'%SITES['site.inside.test'][1]],[]):
+                    at=time.time(); took,got=curl('site.inside.test','-o','/dev/null',*x); seen+=1
+                    if time.time()-at>.18: bad.append((at,time.time(),'keeps' if x else 'asks'))
+                time.sleep(.05)
+            print(len(bad),'slow',flush=True); slow+=len(bad); time.sleep(.3)
+            for a,b,who in bad[:3]:
+                print('      %s: %.2f s, begun %.3f, %.2f s after the change'%(who,b-a,a,a-t0))
+                for l in open(dump).read().splitlines():
+                    if re.match(r'\d+\.\d+ ',l) and a-.02<=float(l.split()[0])<=b+.02: print('         ',l[:200])
+                for l in read().splitlines():
+                    m=re.match(r'time=(\S+) ',l)
+                    if m:
+                        import datetime
+                        w=datetime.datetime.fromisoformat(m[1]).timestamp()
+                        if a-.3<=w<=b+.02: print('          the program, %.3f:'%w,l[l.index('level='):][:220])
+        print('   %d pages, %d slow'%(seen,slow))
+        for p in procs: p.terminate()
+        clean(); return
     pages('wifi'); over('on mobile',1); pages('mobile'); over('on wifi',0)
     for _ in range(int(os.environ.get('CHANGES','0'))): over('on mobile',1); over('on wifi',0)
     for l in read().splitlines():
