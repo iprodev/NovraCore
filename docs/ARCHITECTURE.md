@@ -1601,21 +1601,38 @@ bytes:
   farther. `TestTheProgramConnectsWhereOnlyADecoyGetsThrough` has the program itself
   connect where nothing else gets through.)
   The decoy goes through two routers fewer, and through one fewer each time it was found
-  to have arrived (nothing had to be sent again, and the server answers, or has
-  acknowledged all of it), the distance being measured anew. Through eight fewer, or one
+  to have arrived (nothing had to be sent again since it went, and the server answers, or has
+  acknowledged all of it), the distance being measured anew. (Until core v0.108.0 what was sent
+  again before it counted too: one that arrived after the connection's first packet had been
+  lost was taken for one nobody answered, and the next went farther, not less far.) Through eight fewer, or one
   router, is the least; where it arrives then too, as behind a box that makes TCP
   anew, no decoy goes to that address for six hours, and it is left where others
   are tried; where none to another address was answered, none goes on the network. After
   two in a row that nothing answered, or that were answered with something else, the
   distance is measured anew and the next go through one router fewer than there are
   alone, as the filter may be near the CDN and have seen none; after two more none goes
-  on the network for six hours: a system that copies what a socket is given (Linux
-  before 4.17, over a device that takes a packet from one place in memory alone) sends
-  the decoy itself again. Nothing at all within a second of the rest of the message, or
+  on the network for six hours. Nothing at all within a second of the rest of the message, or
   four round trips, not so much as that the CDN has it, is an answer that will not come;
   where that much came it is waited for 3 s. To a server nearer than four routers none
   goes. A distance that was set is taken as it is, and none of this learned of
-  it. *With an urgent byte* in the middle of the name's domain (`MSG_OOB`) the filter
+  it.
+  *Inside the message* (core v0.108.0). A system that copies what a socket is given (Linux
+  before 4.17, over a device that takes a packet from one place in memory alone, as the
+  phones of some years ago) sends the decoy itself again, and the server answers that: with
+  Android 11 every decoy of two testers' phones came to nothing so (December 2026). Where
+  that is seen, on a system that old, the next ones go another way, the one it was seen in the
+  same try: the other name's ClientHello, a whole record, is an extension of the real message,
+  of a kind no server knows and each passes over, right behind the real name; what is ahead of
+  it goes through one router and no farther, as in `disorder`. The filter sees the other name
+  first, at the beginning of a packet; the system sends the rest again, whole and as it was.
+  No distance is measured, and it takes one round trip more in place of two. Where nothing
+  answers it goes through a router more the next time, to eight, as some lines let none through
+  one; what was answered stands until nothing answers twice in a row. A filter that puts the
+  stream together reads the real name there, which a decoy ahead of the message hides from it
+  too: that is why those go first wherever they can. It is remembered for the network for
+  thirty days. Cloudflare takes it, over the WebSocket and XHTTP, 5 MB down and 1 MB up
+  behind it (`ech.yml`).
+  *With an urgent byte* in the middle of the name's domain (`MSG_OOB`) the filter
   reads a name that is none, and the server's system takes the byte out again;
   this every system can. Where either cannot be done, the message goes as it
   is.
@@ -1661,7 +1678,12 @@ bytes:
   first packets, gives way to the next, within the same try where it can (four
   names at the most), and says nothing against the way while others are left;
   what got through is shown first the next time, by all the ways on that
-  network. While connecting, a decoy has a head start on the other ways through
+  network. One that got through in the last six hours does not give way for failing once, but
+  twice in a row (core v0.108.0): a decoy that is lost ahead of the filter shows nothing, and the
+  connection is stopped for what comes behind it. Nor is a name blamed for a connection that
+  carried more than 1 MB before it was stopped. (A connection of a tester's stood for 29 minutes
+  behind a name and carried 109 MB; when it was over the three others were shown first, and none
+  was answered.) While connecting, a decoy has a head start on the other ways through
   the CDN, 3 s, and once it is up until it is told whether it carries, so that none
   that may be stopped stands beside it; the turn is meanwhile that of the ways that
   are not through the CDN. An order the
