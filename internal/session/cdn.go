@@ -192,16 +192,27 @@ func (s *CDN) shake(ctx context.Context, at transport.Address) (net.Conn, error)
 	return conn, err
 }
 
-// CDNProbe makes TLS to the CDN of a CDN way at at, as the way does and
-// for the name it is for, through below (raw is the way's session stage's
-// options), and says how long it took. Nothing is sent through it.
-func CDNProbe(ctx context.Context, below transport.Stage, raw json.RawMessage, at transport.Address) (time.Duration, error) {
-	st, err := newCDN(ctx, transport.Env{}, below, raw)
+// CDNAsk is how the CDN is asked at one of its addresses whether it answers there: for Name, or,
+// if that is empty, for the name that the way is for; its first message going in Form (hellos), or,
+// if that is empty, as the way's does.
+type CDNAsk struct{ Name, Form string }
+
+// CDNProbe makes TLS to the CDN of a CDN way at at, asked so, through below (raw is the way's
+// session stage's options), checks that it answers with a certificate for the name, and says how
+// long it took. Nothing is sent through it.
+func CDNProbe(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage, at transport.Address, ask CDNAsk) (time.Duration, error) {
+	st, err := newCDN(ctx, env, below, raw)
 	if err != nil {
 		return 0, err
 	}
 	s := st.(*CDN)
 	defer s.Close()
+	if ask.Name != "" {
+		s.host, s.keeps = ask.Name, "" // nothing is gone on with
+	}
+	if ask.Form != "" {
+		s.hello, s.fragment, s.tls.ECH = ask.Form, nil, nil
+	}
 	start := time.Now()
 	conn, err := s.shake(ctx, at)
 	if err != nil {

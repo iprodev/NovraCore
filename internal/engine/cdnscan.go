@@ -14,7 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/redact"
 	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -32,8 +35,9 @@ type CDNScanUpdate struct {
 	// Done of Total have been tried, in the state there is.
 	Done  int `json:"done"`
 	Total int `json:"total"`
-	// Found are the addresses the CDN answered at for the way's name,
-	// the soonest first; once checked, those that carried the way.
+	// Found are the addresses the CDN answered at, the soonest first; at the
+	// end those that carried the way, or, where none did, those at which its
+	// server answered and the network stopped it soon after (Stopped).
 	Found []FoundAddress `json:"found"`
 	Error string         `json:"error,omitempty"`
 }
@@ -45,6 +49,10 @@ type FoundAddress struct {
 	RTTMS int64 `json:"rtt_ms"`
 	// Works is set for an address the way was carried through.
 	Works bool `json:"works,omitempty"`
+	// Stopped is set for one where the way's server answered, and the network
+	// stopped the connection after its first packets: short connections, each of
+	// which is over by then, do with that (short.go).
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // CDNScanOptions say what to search.
@@ -59,13 +67,14 @@ type CDNScanOptions struct {
 	// MaxCDNTries. Each is in another /24 where there are enough, and
 	// where there are not there are more in each.
 	Tries int
-	// Want is how many of the soonest are checked whole: 8 if 0.
+	// Want is how many that carry the way are looked for, among the soonest: 8
+	// if 0. At most cdnCheckMost times as many are tried.
 	Want int
 	// URL is the page asked for through the way to check it whole:
 	// DefaultPingURL if empty.
 	URL string
-	// Done, if set, is called with the addresses that carried the way,
-	// the soonest first, once the search is over and found some, before
+	// Done, if set, is called with the addresses that were found in the end
+	// (CDNScanUpdate.Found), once the search is over and found some, before
 	// the last update is published.
 	Done func(chain int, found []string)
 }
@@ -104,10 +113,17 @@ const (
 	cdnScanTimeout = 3 * time.Minute
 	// cdnTryTimeout bounds the handshake at one address.
 	cdnTryTimeout = 3 * time.Second
-	// cdnTryParallel is how many addresses are tried at once.
+	// cdnTryParallel is how many addresses are tried at once; where none of the first as
+	// many answers they are asked in another way (cdnAsks), for no more than cdnNamesMost
+	// names of others'.
 	cdnTryParallel = 32
-	// cdnCheckParallel is how many are checked whole at once.
+	cdnNamesMost   = 6
+	// cdnCheckParallel is how many are checked whole at once, and cdnCheckMost how many
+	// for each that is wanted: a CDN does not serve every name at every address.
 	cdnCheckParallel = 4
+	cdnCheckMost     = 3
+	// cdnCarryTimeout bounds the way in one form at one address.
+	cdnCarryTimeout = 8 * time.Second
 	// cdnCheckSize is with how much a way is filled at an address, at the
 	// least, for it to be one that works: some networks stop every connection
 	// to a CDN after 75 to 105 KB, whatever its address (short.go).
@@ -141,6 +157,46 @@ func cdnChain(p config.Profile, index int) (int, config.Chain, error) {
 		return 0, config.Chain{}, ErrNoCDN
 	}
 	return first, p.Chains[first], nil
+}
+
+// cdnAsks is how a search asks the CDN of c whether it answers at an address, in turn. That is all
+// the first round is to find, and where the way's own name is stopped no address seems to: so it
+// is asked for the names that the network is known to let through, those that decoys show, which a
+// filter has no reason to stop. Another CDN than Cloudflare has none of them: last it is asked for
+// the way's own name, as it is and then cut in two; or in the way's own form, where its name is never
+// shown.
+func (e *Engine) cdnAsks(network string, c config.Chain) (asks []nsession.CDNAsk) {
+	now, _ := e.hellosOn(network, c.Peer())
+	names := e.knownOf(network, c).Order(now.Names)
+	for _, name := range names[:min(len(names), cdnNamesMost)] {
+		asks = append(asks, nsession.CDNAsk{Name: name, Form: hellos.Whole})
+	}
+	if !showsItself(c) || c.Session.Form() == config.FormECH {
+		return append(asks, nsession.CDNAsk{})
+	}
+	return append(asks, nsession.CDNAsk{Form: hellos.Whole}, nsession.CDNAsk{Form: hellos.Split})
+}
+
+// cdnForms are the ways of p that go as c does, through the CDN to the same server under the same
+// name, in the order that their forms are tried in on network; c alone, where they are all off.
+func (e *Engine) cdnForms(network string, p config.Profile, c config.Chain) (ways []config.Chain) {
+	host, _, _ := nsession.CDNWay(c.Session.Options)
+	var order []int
+	for i, o := range p.Chains {
+		if o.Off || o.Session == nil || o.Session.Type != nsession.CDNName || o.Peer() != c.Peer() {
+			continue
+		}
+		if name, _, err := nsession.CDNWay(o.Session.Options); err == nil && name == host {
+			order = append(order, i)
+		}
+	}
+	if len(order) == 0 {
+		return []config.Chain{c}
+	}
+	for _, i := range e.byForms(network, p.Chains, order) {
+		ways = append(ways, p.Chains[i])
+	}
+	return ways
 }
 
 // cleanCandidates picks n addresses of Cloudflare's for a search that is not told where to search.
@@ -262,10 +318,11 @@ func cdnPick(p netip.Prefix, i int, from, turn uint32) (netip.Addr, bool) {
 }
 
 // ScanCDN starts a search for addresses of a CDN that work where its name
-// does not (clean IPs), for a way of p through it: the CDN is asked, at
-// addresses of ranges, for the way's name, as the way asks for it, and the
-// way is then carried through the soonest to answer. Subscribers are told
-// how it goes (Update.CDNScan). One search runs at a time.
+// does not (clean IPs), for a way of p through it: the CDN is asked at
+// addresses of ranges whether it answers there (cdnAsks), and the way is then
+// carried through the soonest that did, in each form that the server has it in,
+// until as many as are wanted carried it. Subscribers are told how it goes
+// (Update.CDNScan). One search runs at a time.
 func (e *Engine) ScanCDN(p config.Profile, o CDNScanOptions) error {
 	index, c, err := cdnChain(p, o.Chain)
 	if err != nil {
@@ -293,6 +350,8 @@ func (e *Engine) ScanCDN(p config.Profile, o CDNScanOptions) error {
 	if err != nil {
 		return err
 	}
+	e.noteHellos(p.ID, p.Chains)
+	network := e.networkNow()
 
 	e.cdnScan.mu.Lock()
 	if e.cdnScan.cancel != nil {
@@ -318,24 +377,19 @@ func (e *Engine) ScanCDN(p config.Profile, o CDNScanOptions) error {
 			e.cdnScan.mu.Unlock()
 			cancel()
 		}()
-		found, tried, err := e.tryCDN(ctx, c, server.Port(), candidates, func(done int, found []FoundAddress) {
+		found, tried, err := e.tryCDN(ctx, c, server.Port(), e.cdnAsks(network, c), candidates, func(done int, found []FoundAddress) {
 			publish(CDNScanUpdate{State: "searching", Done: done, Total: len(candidates), Found: found})
 		})
 		end := CDNScanUpdate{State: "done", Done: tried, Total: len(candidates)}
 		if err == nil && len(found) > 0 && ctx.Err() == nil {
-			best := found[:min(len(found), o.Want)]
-			publish(CDNScanUpdate{State: "checking", Total: len(best), Found: found})
-			e.checkCDN(ctx, c, best, o.URL, func(done int) {
-				publish(CDNScanUpdate{State: "checking", Done: done, Total: len(best), Found: found})
-			})
-			end.Done, end.Total = len(best), len(best)
-			var works []FoundAddress
-			for _, f := range best {
-				if f.Works {
-					works = append(works, f)
-				}
+			best := found[:min(len(found), cdnCheckMost*o.Want)]
+			checked := func(done, total int) {
+				publish(CDNScanUpdate{State: "checking", Done: done, Total: total, Found: found})
 			}
-			found = works
+			checked(0, min(len(best), o.Want))
+			end.Done = e.checkCDN(ctx, e.cdnForms(network, p, c), best, o.Want, o.URL, checked)
+			end.Total = end.Done
+			found = foundCDN(best, o.Want)
 		}
 		end.Found = found
 		switch {
@@ -346,6 +400,7 @@ func (e *Engine) ScanCDN(p config.Profile, o CDNScanOptions) error {
 		case len(found) == 0:
 			end.State, end.Error = "failed", "the CDN carried the way at none of the addresses tried: try again, or other ranges"
 		}
+		e.log.Info("a search for addresses of the CDN is over", "state", end.State, "tried", tried, "found", len(found), "the way stopped soon at them", len(found) > 0 && !found[0].Works)
 		if len(found) > 0 && o.Done != nil {
 			list := make([]string, len(found))
 			for i, f := range found {
@@ -358,10 +413,32 @@ func (e *Engine) ScanCDN(p config.Profile, o CDNScanOptions) error {
 	return nil
 }
 
-// tryCDN asks the CDN of way c for its name at each candidate (port
-// port), cdnTryParallel at once, and returns where it answered, the
-// soonest first, and how many were tried.
-func (e *Engine) tryCDN(ctx context.Context, c config.Chain, port uint16, candidates []netip.Addr, progress func(done int, found []FoundAddress)) ([]FoundAddress, int, error) {
+// foundCDN are those of checked that carried the way; or, where none did, those at which its server
+// answered, no more than want.
+func foundCDN(checked []FoundAddress, want int) (found []FoundAddress) {
+	for _, f := range checked {
+		if f.Works {
+			found = append(found, f)
+		}
+	}
+	if len(found) > 0 {
+		return found
+	}
+	for _, f := range checked {
+		if f.Stopped && len(found) < want {
+			found = append(found, f)
+		}
+	}
+	return found
+}
+
+// tryCDN asks the CDN of way c at each candidate (port port), cdnTryParallel at
+// once, and returns where it answered, the soonest first, and how many were
+// tried. It is asked in the first of asks that is answered at any of the first
+// candidates: where none of them answers they are all asked in the next. Where
+// they answer in none of these ways the others have their turn, as many at a
+// time, in each of them by turns.
+func (e *Engine) tryCDN(ctx context.Context, c config.Chain, port uint16, asks []nsession.CDNAsk, candidates []netip.Addr, progress func(done int, found []FoundAddress)) (found []FoundAddress, tried int, err error) {
 	env := transport.Env{Logger: e.log, Names: e.names}
 	below, err := e.buildBelow(ctx, env, c)
 	if err != nil {
@@ -372,47 +449,76 @@ func (e *Engine) tryCDN(ctx context.Context, c config.Chain, port uint16, candid
 			st.Close()
 		}
 	}()
-	top := below[0]
-
-	var (
-		mu    sync.Mutex
-		found []FoundAddress
-		done  int
-		last  time.Time
-	)
-	work := make(chan netip.Addr)
-	var wg sync.WaitGroup
-	for range min(cdnTryParallel, len(candidates)) {
-		wg.Go(func() {
-			for a := range work {
-				at := transport.AddressFromAddrPort(netip.AddrPortFrom(a, port))
-				tctx, cancel := context.WithTimeout(ctx, cdnTryTimeout)
-				took, err := nsession.CDNProbe(tctx, top, c.Session.Options, at)
-				cancel()
-				mu.Lock()
-				done++
-				if err == nil {
-					found = append(found, FoundAddress{Address: a.String(), RTTMS: max(took.Milliseconds(), 1)})
+	env = transport.Env{CDN: e.cdnWays(c)}
+	var last time.Time
+	round := func(ask nsession.CDNAsk, first, others []netip.Addr) (done int) {
+		var (
+			mu sync.Mutex
+			wg sync.WaitGroup
+			// left are those of first that are not done; answered is closed once one of them
+			// answered, and none, once none did.
+			left           = len(first)
+			answered, none = make(chan struct{}), make(chan struct{})
+			more           = make(chan netip.Addr)
+		)
+		try := func(a netip.Addr) {
+			at := transport.AddressFromAddrPort(netip.AddrPortFrom(a, port))
+			tctx, cancel := context.WithTimeout(ctx, cdnTryTimeout)
+			took, err := nsession.CDNProbe(tctx, env, below[0], c.Session.Options, at, ask)
+			cancel()
+			mu.Lock()
+			defer mu.Unlock()
+			if done++; err == nil {
+				if found = append(found, FoundAddress{Address: a.String(), RTTMS: max(took.Milliseconds(), 1)}); len(found) == 1 {
+					close(answered)
 				}
-				if time.Since(last) >= scanEvery {
-					last = time.Now()
-					progress(done, sortedFound(found))
-				}
-				mu.Unlock()
 			}
-		})
-	}
-feed:
-	for _, a := range candidates {
+			if left--; left == 0 && len(found) == 0 {
+				close(none)
+			}
+			if time.Since(last) >= scanEvery {
+				last = time.Now()
+				progress(tried+done, sortedFound(found))
+			}
+		}
+		for _, a := range first {
+			wg.Go(func() {
+				try(a)
+				for a := range more {
+					try(a)
+				}
+			})
+		}
 		select {
-		case work <- a:
+		case <-answered:
+		feed:
+			for _, a := range others {
+				select {
+				case more <- a:
+				case <-ctx.Done():
+					break feed
+				}
+			}
+		case <-none:
 		case <-ctx.Done():
-			break feed
+		}
+		close(more)
+		wg.Wait()
+		name := redact.Shown("the way's own")
+		if ask.Name != "" {
+			name = redact.Shown(ask.Name)
+		}
+		e.log.Debug("the CDN was asked whether it answers", "name", name, "form", ask.Form, "addresses", done, "answered at", len(found))
+		return done
+	}
+	for turn := 0; len(candidates) > 0 && len(found) == 0 && ctx.Err() == nil; turn++ {
+		n := min(len(candidates), cdnTryParallel)
+		done := round(asks[turn%len(asks)], candidates[:n], candidates[n:])
+		if len(found) > 0 || turn >= len(asks)-1 {
+			tried, candidates = tried+done, candidates[n:]
 		}
 	}
-	close(work)
-	wg.Wait()
-	return sortedFound(found), done, nil
+	return sortedFound(found), tried, nil
 }
 
 // buildBelow builds the stages of c below its session, the top one first.
@@ -445,39 +551,112 @@ func (e *Engine) buildBelow(ctx context.Context, env transport.Env, c config.Cha
 	return built, nil
 }
 
-// checkCDN carries way c through each of found, cdnCheckParallel at
-// once, and marks those it was carried through.
-func (e *Engine) checkCDN(ctx context.Context, c config.Chain, found []FoundAddress, url string, progress func(done int)) {
-	var mu sync.Mutex
-	done := 0
-	work := make(chan int)
+// checkCDN carries ways, those of one server through the CDN in the forms it has, through found, the
+// soonest first, cdnCheckParallel at once, until want of them carried it or there are no more; and
+// marks those that did, and those at which its server answered and the network stopped it. Where that is
+// all that becomes of want of them none does better: it is the network that stops every one. done is
+// how many were tried. The form that was carried last goes first at the next address.
+func (e *Engine) checkCDN(ctx context.Context, ways []config.Chain, found []FoundAddress, want int, url string, progress func(done, total int)) (done int) {
+	var (
+		mu                   sync.Mutex
+		ended                = sync.NewCond(&mu)
+		next, works, stopped int
+		order                = make([]int, len(ways))
+	)
+	for i := range order {
+		order[i] = i
+	}
+	// got is how many there are of what is looked for.
+	got := func() int {
+		if works == 0 {
+			return stopped
+		}
+		return works
+	}
 	var wg sync.WaitGroup
 	for range min(cdnCheckParallel, len(found)) {
 		wg.Go(func() {
-			for i := range work {
-				one, err := onlyAt(c, found[i].Address)
-				if err == nil {
-					var r PingResult
-					e.pingChain(ctx, one, PingOptions{URL: url, Timeout: 8 * time.Second, proves: cdnCheckSize}, &r)
-					found[i].Works = r.MS > 0
+			mu.Lock()
+			defer mu.Unlock()
+			for {
+				// No more are under way than may be wanted.
+				for got() < want && next < len(found) && next-done >= want-got() {
+					ended.Wait()
 				}
+				if got() >= want || next >= len(found) || ctx.Err() != nil {
+					return
+				}
+				f := &found[next]
+				next++
+				// Where it was so at one already with two of them it is not for what they show.
+				most := 2
+				if stopped > 0 && works == 0 {
+					most = 1
+				}
+				mu.Unlock()
+				by, came := e.carriedAt(ctx, ways, f.Address, url, most, func() []int {
+					mu.Lock()
+					defer mu.Unlock()
+					return slices.Clone(order)
+				})
 				mu.Lock()
 				done++
-				progress(done)
-				mu.Unlock()
+				switch {
+				case by >= 0:
+					f.Works = true
+					works++
+					order = append([]int{by}, slices.DeleteFunc(order, func(i int) bool { return i == by })...)
+				case came:
+					f.Stopped = true
+					stopped++
+				}
+				progress(done, min(len(found), done+max(want-got(), 0)))
+				ended.Broadcast()
 			}
 		})
 	}
-feed:
-	for i := range found {
-		select {
-		case work <- i:
-		case <-ctx.Done():
-			break feed
+	wg.Wait()
+	return done
+}
+
+// carriedAt carries the ways, in the order they are to be tried in, through address until one is: which
+// that is, or -1; and whether the server answered by any. Another form is tried where the network
+// stopped the one before, or nothing was heard of it, and not where the CDN answered and does not have
+// the server there, nor once so many as most came up and were stopped after their first packets. If one
+// was cut, and none was carried, they are tried once more.
+func (e *Engine) carriedAt(ctx context.Context, ways []config.Chain, address, url string, most int, order func() []int) (by int, came bool) {
+	for range 2 {
+		cut, stopped := false, 0
+		for _, i := range order() {
+			one, err := onlyAt(ways[i], address)
+			if err != nil {
+				continue
+			}
+			steps, up := phase.New(), false
+			did, err := e.ping(phase.With(ctx, steps), one, PingOptions{URL: url, Timeout: cdnCarryTimeout, proves: cdnCheckSize, came: func() { up = true }})
+			if err == nil {
+				did.ch.Close()
+				return i, true
+			}
+			e.log.Debug("the way was not carried through an address of the CDN", "chain", one.Stages(), "why", why(err), "err", err, "steps", steps.String())
+			switch {
+			case ctx.Err() != nil:
+				return -1, came
+			case errors.Is(err, errChoked) || up && cutOrSilent(err, steps.Milliseconds()):
+				came = true
+				if stopped++; stopped >= most {
+					return -1, true
+				}
+			case !cutOrSilent(err, steps.Milliseconds()):
+				return -1, came
+			}
+			cut = cut || why(err) == "reset"
+		}
+		if !cut || came {
+			break
 		}
 	}
-	close(work)
-	wg.Wait()
+	return -1, came
 }
 
 // onlyAt is way c reaching its CDN at address alone (an IP, the way's

@@ -15,13 +15,16 @@ name: ech
 # another name, and in two pieces.
 # And whether Cloudflare goes on with an earlier TLS session, by its ticket, and in how
 # many packets.
+# And how many of the addresses that a search for clean ones picks answer, for the names it
+# asks for first and for a server's, and what becomes of the whole search, with the server's name
+# as it is and where this runner cuts what shows it.
 # And where WARP is looked for is held against WARP itself: its endpoints are asked
 # for their key, with no device.
 on:
   workflow_dispatch:
     inputs:
       only:
-        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port, tickets, TLS sessions gone on with, or decoy, ways behind one; all without it"
+        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port, tickets, TLS sessions gone on with, decoy, ways behind one, or clean, a search for addresses; all without it"
         default: ""
 
 permissions:
@@ -63,7 +66,7 @@ jobs:
             echo "::add-mask::$name"
           done
       - name: names encrypted
-        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' && inputs.only != 'decoy' }}
+        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' && inputs.only != 'decoy' && inputs.only != 'clean' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
         run: go test -count=1 -v -run 'TestHidden|TestLiveECH' ./server
@@ -73,19 +76,35 @@ jobs:
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
       - name: TLS sessions gone on with, and a way of short connections
-        if: ${{ !cancelled() && inputs.only != 'h3' && inputs.only != 'decoy' }}
+        if: ${{ !cancelled() && inputs.only != 'h3' && inputs.only != 'decoy' && inputs.only != 'clean' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
         run: go test -count=1 -v -timeout 45m -run 'TestLiveTickets|TestLiveShortConnections' ./server
       - name: a real server's ways
-        if: ${{ !cancelled() && inputs.only != 'tickets' }}
+        if: ${{ !cancelled() && inputs.only != 'tickets' && inputs.only != 'clean' }}
         env:
           NOVRA_LINK: ${{ secrets.ECH_LINK }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
         run: go test -count=1 -v -timeout 45m -run "${{ inputs.only == 'h3' && 'TestLiveH3' || inputs.only == 'decoy' && 'TestLiveLink/decoy' || 'TestLiveLink|TestLiveH3' }}" ./server
       - name: a way through a quick tunnel
-        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' }}
+        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' && inputs.only != 'clean' }}
         env:
           NOVRA_CLOUDFLARED: /tmp/cloudflared
         run: go test -count=1 -v -timeout 45m -run "TestLiveWaysThroughCloudflare${{ inputs.only == 'decoy' && '/decoy' || '' }}" ./server
+      - name: names at Cloudflare's addresses
+        if: ${{ !cancelled() && inputs.only != 'h3' && inputs.only != 'tickets' && inputs.only != 'decoy' }}
+        env:
+          NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
+        run: go test -count=1 -v -run TestLiveNamesAtCloudflare ./internal/engine
+      - name: a search for clean addresses
+        if: ${{ !cancelled() && inputs.only != 'h3' && inputs.only != 'tickets' && inputs.only != 'decoy' }}
+        env:
+          NOVRA_CLOUDFLARED: /tmp/cloudflared
+          NOVRA_STOP: /tmp/stop
+        run: |
+          # As a filter that reads the first packet with something in it, the third that goes out.
+          printf '%s\n' '#!/bin/sh' 'sudo sysctl -qw net.netfilter.nf_conntrack_acct=1' \
+            'exec sudo iptables -I OUTPUT -p tcp --dport 443 -m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets -m string --algo bm --string "$1" -j REJECT --reject-with tcp-reset' > /tmp/stop
+          chmod +x /tmp/stop
+          go test -count=1 -v -timeout 30m -run TestLiveSearchOfCloudflare ./server

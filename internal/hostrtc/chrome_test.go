@@ -156,15 +156,23 @@ func echoServer(t *testing.T) string {
 // TestThePageInChrome runs the page the app's WebView loads in Chrome: a
 // stream through it goes to a server and back.
 func TestThePageInChrome(t *testing.T) {
-	host := pageInChrome(t)
 	answer := echoServer(t)
-
-	// Chrome takes its time to begin where much else goes on.
-	dctx, dcancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer dcancel()
-	c, err := host.Bridge.Dial(dctx, answer, "")
-	if err != nil {
-		t.Fatal(err)
+	var host *Port
+	var c net.Conn
+	for first := true; c == nil; first = false {
+		// Chrome takes its time to begin where much else goes on; and now and then its own part for
+		// the network ends as it does, and the page is never read.
+		host = pageInChrome(t)
+		dctx, dcancel := context.WithTimeout(context.Background(), 90*time.Second)
+		var err error
+		c, err = host.Bridge.Dial(dctx, answer, "")
+		dcancel()
+		switch {
+		case err != nil && first:
+			t.Logf("once more: %v", err)
+		case err != nil:
+			t.Fatal(err)
+		}
 	}
 	defer c.Close()
 	data := make([]byte, 4<<20)

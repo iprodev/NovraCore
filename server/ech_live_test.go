@@ -36,6 +36,7 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/decoy"
+	"github.com/iprodev/novracore/internal/engine"
 	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"github.com/iprodev/novracore/internal/transport"
@@ -640,6 +641,90 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 			}
 			if way == "cdn:decoy" && !wentAhead(saidOf(), env.CDN != nil) {
 				t.Error("no decoy went, and what is said of it here has why")
+			}
+		})
+	}
+}
+
+// A search for addresses of Cloudflare's as the app makes it, for the way of a server here behind a
+// quick tunnel: how many addresses answered, and how many carried the way; and once more where
+// every connection that shows the server's name is cut, if NOVRA_STOP is a program that has this
+// machine do so with the name it is given.
+func TestLiveSearchOfCloudflare(t *testing.T) {
+	program := os.Getenv("NOVRA_CLOUDFLARED")
+	if program == "" {
+		t.Skip("NOVRA_CLOUDFLARED names no program")
+	}
+	port := freePort(t, false)
+	host := throughQuickTunnel(t, program, port)
+	ts := startServer(t, func(f *File) {
+		f.Inbounds = append(f.Inbounds, Inbound{Type: InboundCDN, Listen: fmt.Sprintf("127.0.0.1:%d", port), Host: host, Path: "/a-secret-path",
+			Forms: []string{hellos.Whole, hellos.Decoy, hellos.Split}})
+	})
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, _ := payloadServer(t, 1<<10)
+	for _, stopped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "as it is", true: "its name cut"}[stopped], func(t *testing.T) {
+			if stopped {
+				stop := os.Getenv("NOVRA_STOP")
+				if stop == "" {
+					t.Skip("NOVRA_STOP names no program")
+				}
+				if out, err := exec.Command(stop, host).CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				if ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{}, p.Chains[slices.IndexFunc(p.Chains, func(c config.Chain) bool {
+					return c.Session != nil && c.Session.Type == "cdn" && c.Session.Form() == hellos.Whole
+				})]); err == nil {
+					ch.Close()
+					t.Fatal("its name is not cut")
+				}
+			}
+			log, saidOf := decoysSaid()
+			e := engine.New(engine.Config{Registry: builtin.Registry(), Logger: log})
+			for range 2 {
+				sub := e.Subscribe()
+				began, answered, after := time.Now(), 0, time.Duration(0)
+				if err := e.ScanCDN(p, engine.CDNScanOptions{Chain: -1, URL: dest.URL}); err != nil {
+					t.Fatal(err)
+				}
+				var end *engine.CDNScanUpdate
+				for end == nil {
+					u := (<-sub.C).CDNScan
+					switch {
+					case u == nil || u.State == "searching":
+					case u.State == "checking":
+						if answered == 0 {
+							answered, after = len(u.Found), time.Since(began)
+						}
+					default:
+						end = u
+					}
+				}
+				sub.Cancel()
+				works := 0
+				for _, f := range end.Found {
+					if f.Works {
+						works++
+					}
+				}
+				t.Logf("%s: %d addresses answered, in %.1f s; the way went through %d of the %d it was carried through, in %.1f s in all",
+					end.State, answered, after.Seconds(), works, end.Done, time.Since(began).Seconds())
+				if works != 8 {
+					t.Errorf("%d addresses found, not eight", works)
+				}
+			}
+			for _, line := range slices.Compact(slices.Sorted(slices.Values(saidOf()))) {
+				t.Log(hidden([]string{host})("%s", line))
 			}
 		})
 	}

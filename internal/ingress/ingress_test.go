@@ -768,7 +768,7 @@ func TestAFlowRefusedQuietly(t *testing.T) {
 
 // How many flows are refused has a bound, and those that are over make room.
 func TestRefusedFlowsHaveABound(t *testing.T) {
-	in := &Ingress{refuseFor: 50 * time.Millisecond}
+	in := &Ingress{refuseFor: time.Minute} // so many take a while on a machine that does much else
 	flow := func(i int) netstack.Flow {
 		return netstack.Flow{Src: netip.AddrPortFrom(netip.MustParseAddr("10.9.0.2"), uint16(i)), Dst: netip.MustParseAddrPort("198.51.100.7:443")}
 	}
@@ -781,7 +781,11 @@ func TestRefusedFlowsHaveABound(t *testing.T) {
 	if in.isRefused(flow(0)) || !in.isRefused(flow(maxFlows+99)) {
 		t.Error("the first does not make room for the last")
 	}
-	time.Sleep(60 * time.Millisecond)
+	// A minute later.
+	in.sweptAt = in.sweptAt.Add(-2 * in.refuseFor)
+	for f, until := range in.refusedUntil {
+		in.refusedUntil[f] = until.Add(-2 * in.refuseFor)
+	}
 	if in.isRefused(flow(1)) {
 		t.Error("one is refused for longer than said")
 	}
