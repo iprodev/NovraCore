@@ -1,12 +1,3 @@
-# The branch as it is to go out, beside v0.108.0: what was asked for with the large packets.
-108+80,new+new 1 3 well5 well12 large5 large12
-108+80,new+new 1 2 kept5 kept12 smaller12 quiet5 quiet12
-108+80,new+new 2 1 fresh freshsmall
-108+80,new+new 1 3 full fullone loss10 loss20 loss30 newwell newloss30
-new+new 3 2 freshsmall
-# And the networks of before.
-108+80,new+new 1 3 time count few hard onewell onetime onecount onefew onehard chatlarge chatsmall chatloss
-108+80,new+new 1 3 uptime downtime downwell downcount upcount
-108+80,new+new 1 1 connects connectsone
-# A phone with a server of another time.
-108+new,new+80 1 2 well5 large12 kept12 quiet12 count time
+# Three in ten of all packets lost on the way up: with the search for a size, without it, and v0.108.0.
+108+80,new+new,nosize+new 5 3 loss30
+108+80,new+new,nosize+new 3 3 newloss30
