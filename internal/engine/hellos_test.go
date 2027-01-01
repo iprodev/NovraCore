@@ -556,8 +556,17 @@ func TestNamesTakeTurns(t *testing.T) {
 		t.Errorf("the name that got through is not first: %q", got)
 	}
 	stopped("b.example.test")
-	if tl := e.tally(network, c, time.Now()); tl.Young == 0 {
-		t.Errorf("each name was stopped, and it does not count against the way: %+v", tl)
+	if got, tl := names(), e.tally(network, c, time.Now()); got[0] != "b.example.test" || tl.Young != 0 {
+		t.Errorf("one that got through is not first once it was stopped, or that counts against the way: %q, %+v", got, tl)
+	}
+	// One that carried much was not stopped for its name.
+	e.newsOf(s, network, c, transport.WayNews{Lost: true, Counted: true, Choked: true, Err: errChoked, Lived: 29 * time.Minute, Received: 100 << 20, Carried: 109 << 20, Shown: "b.example.test"})
+	if got := names(); got[0] != "b.example.test" {
+		t.Errorf("the name of a connection that carried 109 MB is blamed: %q", got)
+	}
+	stopped("b.example.test")
+	if got, tl := names(), e.tally(network, c, time.Now()); got[0] != "a.example.test" || tl.Young == 0 {
+		t.Errorf("each name was stopped, one of them twice in a row, and it does not count against the way: %q, %+v", got, tl)
 	}
 	// One that showed its own name.
 	e.newsOf(s, network, chains[1], transport.WayNews{Lost: true, Counted: true, Choked: true, Err: errChoked, Lived: 3 * time.Second, Received: 9000})

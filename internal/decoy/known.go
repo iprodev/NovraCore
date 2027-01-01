@@ -40,9 +40,18 @@ const (
 	// stopsFor is how long a network that stopped a connection by its name is
 	// one that does so: it is seen again as long as it does.
 	stopsFor = 7 * 24 * time.Hour
+	// copiedFor is how long a network's decoys go inside the message after the system was
+	// seen to send one itself again there: it is the same system then.
+	copiedFor = 30 * 24 * time.Hour
+	// What is ahead of a decoy inside the message goes through one router, and where nothing
+	// answers that through one more each time, to aheadRouters.
+	aheadRouters = 8
 	// likeMost is with how many distances known a server's is compared before it is
 	// measured in full.
 	likeMost = 2
+	// failsMost is how often in a row a name that got through lately has to fail for another
+	// to be tried ahead of it.
+	failsMost = 2
 	// keptRoads and keptNames are the most kept of each.
 	keptRoads = 32
 	keptNames = 64
@@ -77,10 +86,16 @@ type Known struct {
 	arrives string
 }
 
-// names is how the names that decoys show fared on a network.
+// names is how the names that decoys show fared on a network, and what a system there does
+// with a decoy, which is the same by every road.
 type names struct {
 	mu sync.Mutex
 	of map[string]Fared
+	// copied and ahead are Kept's; silent is how often in a row nothing answered where
+	// something had, and none how many routers in a row nothing answered through.
+	copied       time.Time
+	ahead        Ahead
+	silent, none int
 }
 
 // Kept is what is kept of it between runs.
@@ -96,15 +111,37 @@ type Kept struct {
 	// Form is how the first message went (package hellos) on the connection that
 	// got through last while the network was one that stops them.
 	Form string `json:"form,omitempty"`
-	// Straight is that of the ways straight to a server, without Names.
+	// Copied is when the system last sent a decoy itself again there, for which they go
+	// inside the message since; and Ahead, through how many routers goes what is ahead of
+	// one.
+	Copied time.Time `json:"copied,omitzero"`
+	Ahead  Ahead     `json:"ahead,omitzero"`
+	// Straight is that of the ways straight to a server, without what is of all of them.
 	Straight *Kept `json:"straight,omitempty"`
 }
 
-// Fared is when a name last got a connection through, and when one with it
-// was reset, or carried only its first packets.
+// Ahead is through how many routers goes what is ahead of a decoy inside the message, when
+// that was last answered, and until when none goes, nothing having answered through any number.
+type Ahead struct {
+	Routers int       `json:"routers,omitempty"`
+	Went    time.Time `json:"went,omitzero"`
+	Rests   time.Time `json:"rests,omitzero"`
+}
+
+// Fared is when a name last got a connection through, when one with it
+// was reset, or carried only its first packets, and how often in a row it was since.
 type Fared struct {
 	Worked time.Time `json:"worked,omitzero"`
 	Failed time.Time `json:"failed,omitzero"`
+	Fails  int       `json:"fails,omitempty"`
+}
+
+// stands reports whether a name that fared so is still one that gets through: it did last, or
+// did lately and failed fewer than failsMost times since. One that fails once may have for
+// the line: a decoy that is lost ahead of the filter shows nothing, and the connection is
+// stopped for what comes behind it.
+func (f Fared) stands(now time.Time) bool {
+	return f.Worked.After(f.Failed) || !f.Worked.IsZero() && now.Sub(f.Worked) < failedFor && f.Fails < failsMost
 }
 
 // Road is how many routers there are to a server, when that was measured, and
@@ -127,7 +164,7 @@ func NewKnown(kept Kept, log *slog.Logger, keep func()) *Known {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	all := &names{of: maps.Clone(kept.Names)}
+	all := &names{of: maps.Clone(kept.Names), copied: kept.Copied, ahead: kept.Ahead}
 	if all.of == nil {
 		all.of = map[string]Fared{}
 	}
@@ -142,7 +179,7 @@ func NewKnown(kept Kept, log *slog.Logger, keep func()) *Known {
 }
 
 func newKnown(kept Kept, all *names, full chan struct{}, log *slog.Logger, keep func()) *Known {
-	kept.Names, kept.Straight, kept.Roads = nil, nil, maps.Clone(kept.Roads)
+	kept.Names, kept.Copied, kept.Ahead, kept.Straight, kept.Roads = nil, time.Time{}, Ahead{}, nil, maps.Clone(kept.Roads)
 	if kept.Roads == nil {
 		kept.Roads = map[string]Road{}
 	}
@@ -183,13 +220,13 @@ func (k *Known) Kept() Kept {
 	}
 	k.names.mu.Lock()
 	defer k.names.mu.Unlock()
-	out.Names = maps.Clone(k.names.of)
+	out.Names, out.Copied, out.Ahead = maps.Clone(k.names.of), k.names.copied, k.names.ahead
 	return out
 }
 
 // Empty reports whether nothing is known.
 func (k Kept) Empty() bool {
-	return len(k.Names) == 0 && len(k.Roads) == 0 && k.Stopped.IsZero() && k.Rests.IsZero() && (k.Straight == nil || k.Straight.Empty())
+	return len(k.Names) == 0 && len(k.Roads) == 0 && k.Stopped.IsZero() && k.Rests.IsZero() && k.Copied.IsZero() && (k.Straight == nil || k.Straight.Empty())
 }
 
 func (k *Known) keepLocked() {
@@ -198,9 +235,9 @@ func (k *Known) keepLocked() {
 	}
 }
 
-// Order is names in the order they are to be tried: the one that worked last
-// first, then those that have not failed lately, as they come, then the others,
-// the one that failed the longest ago first.
+// Order is names in the order they are to be tried: those that get through first, the one
+// that did last ahead (stands), then those that have not failed lately, as they come, then
+// the others, the one that failed the longest ago first.
 func (k *Known) Order(names []string) []string {
 	out := slices.Clone(names)
 	if k == nil {
@@ -211,7 +248,7 @@ func (k *Known) Order(names []string) []string {
 	now := time.Now()
 	place := func(n string) (int, int64) {
 		switch f := k.names.of[n]; {
-		case f.Worked.After(f.Failed):
+		case f.stands(now):
 			return 0, -f.Worked.UnixNano()
 		case f.Failed.IsZero() || now.Sub(f.Failed) >= failedFor:
 			return 1, 0
@@ -232,8 +269,19 @@ func (k *Known) Order(names []string) []string {
 func (k *Known) Worked(name string) { k.fared(name, true) }
 
 // Failed notes that one was reset, or carried only its first packets: another
-// name is tried first from now on.
+// name is tried first from now on, unless this one stands all the same.
 func (k *Known) Failed(name string) { k.fared(name, false) }
+
+// Stands reports whether name is known to get through there, for all that it may have failed
+// once since it did.
+func (k *Known) Stands(name string) bool {
+	if k == nil {
+		return false
+	}
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
+	return k.names.of[name].stands(time.Now())
+}
 
 func (k *Known) fared(name string, worked bool) {
 	if k == nil || name == "" {
@@ -243,9 +291,10 @@ func (k *Known) fared(name string, worked bool) {
 	f, now := k.names.of[name], time.Now()
 	did := f.Worked.After(f.Failed)
 	if worked {
-		f.Worked = now
+		f.Worked, f.Fails = now, 0
 	} else {
 		f.Failed = now
+		f.Fails++
 	}
 	if len(k.names.of) >= keptNames {
 		clear(k.names.of)
@@ -315,10 +364,81 @@ func (k *Known) Left(names []string) bool {
 	}
 	k.names.mu.Lock()
 	defer k.names.mu.Unlock()
+	now := time.Now()
 	return slices.ContainsFunc(names, func(n string) bool {
 		f := k.names.of[n]
-		return f.Failed.IsZero() || f.Worked.After(f.Failed) || time.Since(f.Failed) >= failedFor
+		return f.Failed.IsZero() || f.stands(now) || now.Sub(f.Failed) >= failedFor
 	})
+}
+
+// SentAgain notes that the server answered a decoy itself, which the system had sent again,
+// and reports whether decoys go inside the message there from now on: only where the system
+// may have done so (mayCopy), and it was not something else.
+func (k *Known) SentAgain() bool {
+	if k == nil || !mayCopy() {
+		return false
+	}
+	k.names.mu.Lock()
+	k.names.copied = time.Now()
+	k.names.mu.Unlock()
+	k.log.Info("this system sent a decoy itself again: they go inside the first message on this network from now on")
+	k.keepLocked()
+	return true
+}
+
+// Inside reports whether decoys go inside the message there.
+func (k *Known) Inside() bool {
+	if k == nil {
+		return false
+	}
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
+	return !k.names.copied.IsZero() && time.Since(k.names.copied) < copiedFor
+}
+
+// Ahead is through how many routers goes what is ahead of a decoy inside the message. A
+// filter is to see none of it, and so it is as few as anything is answered behind.
+func (k *Known) Ahead() (routers int, err error) {
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
+	if time.Now().Before(k.names.ahead.Rests) {
+		return 0, errRests
+	}
+	return max(k.names.ahead.Routers, 1), nil
+}
+
+// AheadFared notes that the server answered where that went through so many routers, or that
+// nothing came in time. Then it goes through one more the next time, which was said of no more
+// than one of those under way at once; but where it was answered lately not before the second
+// in a row.
+func (k *Known) AheadFared(routers int, answered bool) {
+	n := k.names
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now, a := time.Now(), &n.ahead
+	switch {
+	case answered:
+		changed := a.Routers != routers || now.Sub(a.Went) >= time.Minute
+		*a, n.silent, n.none = Ahead{Routers: routers, Went: now}, 0, 0
+		if changed {
+			k.keepLocked()
+		}
+		return
+	case routers != max(a.Routers, 1):
+		return
+	case !a.Went.IsZero() && now.Sub(a.Went) < roadFor:
+		if n.silent++; n.silent < silentMost {
+			return
+		}
+	}
+	*a, n.silent = Ahead{Routers: routers%aheadRouters + 1}, 0
+	if n.none++; n.none >= aheadRouters {
+		n.none, *a = 0, Ahead{Rests: now.Add(restsFor)}
+		k.log.Info("no decoy goes on this network for a while", "why", "nothing answers where one is inside the message")
+	} else {
+		k.log.Debug("nothing answers where a decoy is inside the message: what is ahead of it goes through one router more the next time", "routers", a.Routers)
+	}
+	k.keepLocked()
 }
 
 // Rests reports whether no decoy goes on the network there, those sent not having
@@ -326,6 +446,10 @@ func (k *Known) Left(names []string) bool {
 func (k *Known) Rests() bool {
 	if k == nil {
 		return false
+	}
+	if k.Inside() {
+		_, err := k.Ahead()
+		return err != nil
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()

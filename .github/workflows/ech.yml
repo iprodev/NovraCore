@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port, or tickets, TLS sessions gone on with; all without it"
+        description: "ech or warp alone, or h3, a way over HTTP/3 that goes on over another port, tickets, TLS sessions gone on with, or decoy, ways behind one; all without it"
         default: ""
 
 permissions:
@@ -63,7 +63,7 @@ jobs:
             echo "::add-mask::$name"
           done
       - name: names encrypted
-        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' }}
+        if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' && inputs.only != 'decoy' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
         run: go test -count=1 -v -run 'TestHidden|TestLiveECH' ./server
@@ -73,7 +73,7 @@ jobs:
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
       - name: TLS sessions gone on with, and a way of short connections
-        if: ${{ !cancelled() && inputs.only != 'h3' }}
+        if: ${{ !cancelled() && inputs.only != 'h3' && inputs.only != 'decoy' }}
         env:
           NOVRA_ECH_HOSTS: ${{ secrets.ECH_HOSTS }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
@@ -83,9 +83,9 @@ jobs:
         env:
           NOVRA_LINK: ${{ secrets.ECH_LINK }}
           NOVRA_CLOUDFLARED: /tmp/cloudflared
-        run: go test -count=1 -v -timeout 45m -run "${{ inputs.only == 'h3' && 'TestLiveH3' || 'TestLiveLink|TestLiveH3' }}" ./server
+        run: go test -count=1 -v -timeout 45m -run "${{ inputs.only == 'h3' && 'TestLiveH3' || inputs.only == 'decoy' && 'TestLiveLink/decoy' || 'TestLiveLink|TestLiveH3' }}" ./server
       - name: a way through a quick tunnel
         if: ${{ inputs.only != 'h3' && inputs.only != 'tickets' }}
         env:
           NOVRA_CLOUDFLARED: /tmp/cloudflared
-        run: go test -count=1 -v -timeout 45m -run TestLiveWaysThroughCloudflare ./server
+        run: go test -count=1 -v -timeout 45m -run "TestLiveWaysThroughCloudflare${{ inputs.only == 'decoy' && '/decoy' || '' }}" ./server

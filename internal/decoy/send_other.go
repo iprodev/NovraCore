@@ -14,4 +14,6 @@ func again(*net.TCPConn) (n int, all, ok bool) { return 0, false, false }
 
 func standingOf(*net.TCPConn) (s standing, ok bool) { return s, false }
 
+var mayCopy = func() bool { return false }
+
 func goesThrough(_ int, own before) before { return own }
