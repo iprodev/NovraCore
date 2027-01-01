@@ -97,7 +97,9 @@ type options struct {
 	links                           []string // of the clients there are many of
 	natAt                           string
 	natEach                         bool
+	standsAnswers                   bool
 	upLoss                          float64
+	scanned                         *scanned
 	seconds                         bool
 	most                            int
 	learn, firsts                   string
@@ -201,6 +203,7 @@ func main() {
 	flag.Float64Var(&o.upLoss, "up-loss", 0, "per cent of the packets lost on the way up, if not as -loss")
 	flag.BoolVar(&o.seconds, "seconds", false, "with -upload or -download, say how many KB came in each second")
 	flag.IntVar(&o.besideDown, "beside-down", 0, "how many plain downloads over TCP, not through the client, there are beside, from as soon as it is connected")
+	flag.BoolVar(&o.standsAnswers, "stands-answers", false, "with -stands: only what the far end says does not come through then, and that it had something does")
 	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
 	flag.DurationVar(&o.openAt, "open-at", 0, "when the rule ends")
 	flag.DurationVar(&o.ruleAt, "rule-at", 0, "when, after the user is there, the rule begins, counting from then on; from the beginning, if not given")
@@ -235,7 +238,18 @@ func main() {
 	flag.StringVar(&o.net, "net", "", "the network's name, as a phone gives it: mobile 432-35")
 	flag.StringVar(&o.net2, "net2", "", "that of the other")
 	flag.BoolVar(&o.rule.inOrder, "in-order", false, "the filter cuts a connection whose first packet with something in it is not the first")
+	scans := flag.String("scan", "", "`all/open`: in place of connecting, the client searches for clean addresses in so many networks, of which the CDN has so many")
+	has := flag.String("cdn-has", "", "names of others', with commas, that the CDN has too")
+	flag.IntVar(&cdnRefuses, "cdn-refuses", 0, "at how many of its addresses, after the first, the CDN does not have the server's name")
 	flag.Parse()
+	cdnHas = split(*has)
+	if *scans != "" {
+		o.scanned = &scanned{asked: map[uint32]byte{}}
+		if _, err := fmt.Sscanf(*scans, "%d/%d", &o.scanned.all, &o.scanned.open); err != nil {
+			fatal(err)
+		}
+		o.cdns = o.scanned.open + 1
+	}
 	moreCDNs(o.cdns)
 	if _, err := fmt.Sscanf(count, "%d-%d", &o.rule.lo, &o.rule.hi); err != nil {
 		if _, err := fmt.Sscanf(count, "%d", &o.rule.lo); err != nil {
@@ -267,7 +281,7 @@ func main() {
 	if never := time.Now().Add(24 * time.Hour); o.spareAt > 0 {
 		o.rule.spareFrom = never // till the user is there
 	}
-	if o.cdns > 1 && o.settings == "" {
+	if o.cdns > 1 && o.settings == "" && o.scanned == nil {
 		list := slices.Clone(cdns)
 		for i := 1; len(list) < o.cdnList; i++ {
 			list = append(list, fmt.Sprintf("198.19.%d.3", i))
@@ -422,11 +436,15 @@ func run(o *options) error {
 	if o.upLoss > 0 {
 		l.up.loss = o.upLoss / 100
 	}
+	if o.scanned != nil {
+		l.scanned, l.down.last = o.scanned, o.scanned.in
+	}
 	if o.natEach {
 		l.nat = &nat{each: true, back: map[natFlow]natFlow{}}
 	}
 	if o.stands != "" {
 		l.standsEvery, l.standsFor = span(o.stands, "/")
+		l.standsAnswers = o.standsAnswers
 	}
 	if o.capture != "" {
 		if l.taken, err = newCapture(o.capture); err != nil {
@@ -489,6 +507,9 @@ func run(o *options) error {
 		time.Sleep(2 * time.Second)
 	}
 	log := filepath.Join(work, "client.log")
+	if o.scanned != nil {
+		return scan(o, cl, l, ca, link, log)
+	}
 	began := time.Now()
 	if o.silence != nil {
 		o.silence.mu.Lock()
@@ -901,7 +922,13 @@ func startServer(o *options, sv *space) (string, error) {
 	if err := os.WriteFile(kept, []byte(link), 0o600); err != nil {
 		return "", err
 	}
-	if o.ran, err = sv.start(filepath.Join(o.work, "server.log"), nil, o.server, o.runs(config)...); err != nil {
+	run := append([]string{o.server}, o.runs(config)...)
+	if o.scanned != nil {
+		if run, err = pinged(o, sv, run); err != nil {
+			return "", err
+		}
+	}
+	if o.ran, err = sv.start(filepath.Join(o.work, "server.log"), nil, run[0], run[1:]...); err != nil {
 		return "", err
 	}
 	time.Sleep(700 * time.Millisecond)

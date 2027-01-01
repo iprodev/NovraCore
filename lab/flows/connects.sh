@@ -13,3 +13,10 @@ t = open(sys.argv[1]).read().splitlines()
 ok = sorted(float(m[1]) for l in t if (m := re.search(r'connected in ([\d.]+) s', l)))
 print('RESULT %s: %d of %d connected; mid %.1f s, mean %.1f s, latest %.1f s; %s' % (sys.argv[2], len(ok), len(t), ok[len(ok) // 2] if ok else 0, sum(ok) / max(len(ok), 1), ok[-1] if ok else 0, ' '.join('%.1f' % x for x in ok)))
 P
+# What the slow ones did.
+for i in $(seq "$N"); do
+  if sed -n "${i}p" "$out" | grep -qE 'not connected|connected in ([4-9]|[0-9]{2,})\.'; then
+    echo "SLOW $n-$v-$i: $(sed -n "${i}p" "$out" | grep -oE 'not connected.*|connected in [0-9.]+ s')"
+    cut -c12-330 "$L/out/$n-$v-$i.log" | head -40
+  fi
+done

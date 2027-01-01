@@ -20,12 +20,14 @@ nets = {
     'downcount': ('minute', 3, '-download 2 -rule count -count 67-85'),
     'downtime': ('minute', 3, '-download 8 -rule time -till 1.5s-4s'),
     'connects': ('connects', '20 2', hard),
+    'connects2': ('connects', '20 2', hard),
+    'connects3': ('connects', '20 2', hard),
     'connectsback': ('connects', '20 2', hard + ' -dead-back'),
     'connectswell': ('connects', '12 2', ''),
     'connectsshut': ('connects', '2 2', '-dead 1'),
 }
 only = [x for x in open(sys.argv[1]).read().split() if x] if len(sys.argv) > 1 else []
-versions = [x[2:] for x in only if x.startswith('v:')] or ['108', 'new', 'held']
+versions = [x[2:] for x in only if x.startswith('v:')] or ['108', 'new']
 names = [x for x in only if not x.startswith('v:')] or list(nets)
 out = []
 for n in names:

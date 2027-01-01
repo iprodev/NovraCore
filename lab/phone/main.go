@@ -51,6 +51,18 @@ func (h *host) Event(event string) {
 			State  string `json:"state"`
 			Silent string `json:"silent"`
 		} `json:"status"`
+		Scan *struct {
+			State string `json:"state"`
+			Done  int    `json:"done"`
+			Total int    `json:"total"`
+			Found []struct {
+				Address string `json:"address"`
+				RTT     int    `json:"rtt_ms"`
+				Works   bool   `json:"works"`
+				Stopped bool   `json:"stopped"`
+			} `json:"found"`
+			Error string `json:"error"`
+		} `json:"cdn_scan"`
 	}
 	if json.Unmarshal([]byte(event), &u) != nil {
 		return
@@ -60,6 +72,18 @@ func (h *host) Event(event string) {
 	if s := u.Status; s != nil && (s.Silent != h.silent || s.State != h.state) {
 		h.silent, h.state = s.Silent, s.State
 		fmt.Fprintf(h.out, "time=%s level=INFO msg=\"the status\" state=%s silent=%q\n", now(), s.State, s.Silent)
+	}
+	if s := u.Scan; s != nil {
+		works, stopped := 0, 0
+		for _, f := range s.Found {
+			if f.Works {
+				works++
+			}
+			if f.Stopped {
+				stopped++
+			}
+		}
+		fmt.Fprintf(h.out, "time=%s level=INFO msg=\"a search of the CDN\" state=%s done=%d/%d found=%d works=%d stopped=%d error=%q\n", now(), s.State, s.Done, s.Total, len(s.Found), works, stopped, s.Error)
 	}
 	if u.Log == nil {
 		return
@@ -136,7 +160,14 @@ func main() {
 			s.NetworkChanged()
 		}
 	}()
-	call("engine.connect", map[string]any{"profile": id, "keep_trying": true})
+	if search := os.Getenv("PHONE_SCAN"); search != "" {
+		params := map[string]any{}
+		check(h, json.Unmarshal([]byte(search), &params))
+		params["profile"] = id
+		call("cdn.scan", params)
+	} else {
+		call("engine.connect", map[string]any{"profile": id, "keep_trying": true})
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	<-stop

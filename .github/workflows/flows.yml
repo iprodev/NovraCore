@@ -28,11 +28,7 @@ jobs:
           set -eu
           export GOWORK=off L=$PWD/L
           mkdir -p $L/bin $L/out
-          cp -r core-new core-held
-          # The port in use is held until the next has answered, whatever is known of the network.
-          sed -i 's/case !f.unheard() \&\& o.deads.Known(now):/case !f.unheard():/' core-held/internal/udpway/holds.go
-          ! cmp -s core-new/internal/udpway/holds.go core-held/internal/udpway/holds.go
-          for v in 108 new held; do
+          for v in 108 new; do
             { cat lab/lab/phone/go.mod; echo; echo "replace github.com/iprodev/novracore => $PWD/core-$v"; } > /tmp/phone-$v.mod
             cp core-$v/go.sum /tmp/phone-$v.sum
             (cd lab/lab/phone && GOFLAGS=-mod=mod go build -modfile=/tmp/phone-$v.mod -o $L/bin/phone-$v .)

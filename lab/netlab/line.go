@@ -24,11 +24,14 @@ type line struct {
 	rule     *rule
 	port53   *port53
 	nat      *nat
+	scanned  *scanned
 	// stands, if both are set: of every standsEvery the line carries nothing
 	// for standsFor.
 	standsEvery, standsFor time.Duration
-	began                  time.Time
-	open                   atomic.Bool // the rule holds no more
+	// standsAnswers: what has nothing in it comes through then too, as that something was had.
+	standsAnswers bool
+	began         time.Time
+	open          atomic.Bool // the rule holds no more
 	// asleep: the client's machine sleeps (sleep.go), and nothing goes or comes.
 	asleep atomic.Bool
 	// silence is that of a network on which nothing is answered (silent.go).
@@ -131,12 +134,17 @@ type pipe struct {
 	bytes atomic.Int64
 	// asleep, if not nil, says that nobody takes what comes.
 	asleep *atomic.Bool
+	// last, if not nil, is done to each packet as it goes.
+	last func([]byte)
 }
 
 // backlog is how much a line holds back before it drops.
 var backlog = 300 * time.Millisecond
 
 func (p *pipe) send(b []byte, now time.Time) {
+	if p.last != nil {
+		p.last(b)
+	}
 	if p.loss > 0 && rand.Float64() < p.loss {
 		return
 	}
@@ -198,7 +206,7 @@ func (l *line) read(from *os.File, up bool) {
 			return
 		}
 		now := time.Now()
-		if l.standsEvery > 0 && now.Sub(l.began)%l.standsEvery > l.standsEvery-l.standsFor {
+		if l.standsEvery > 0 && now.Sub(l.began)%l.standsEvery > l.standsEvery-l.standsFor && (!l.standsAnswers || !up && carriesMore(b[:n])) {
 			continue
 		}
 		if up && l.asleep.Load() {
@@ -212,6 +220,7 @@ func (l *line) read(from *os.File, up bool) {
 			n2 := l.nat
 			l.mu.Unlock()
 			n2.out(b[:n], now)
+			l.scanned.out(b[:n])
 		}
 		if up && l.swaps > 0 {
 			l.swap(b[:n])
@@ -219,6 +228,17 @@ func (l *line) read(from *os.File, up bool) {
 		}
 		l.pass(b[:n], up, now)
 	}
+}
+
+// carriesMore reports whether a packet over TCP has something in it: that it was had comes through a
+// line that answers do not.
+func carriesMore(b []byte) bool {
+	h := int(b[0]&15) * 4
+	if len(b) < h+20 || b[0]>>4 != 4 || b[9] != 6 {
+		return true
+	}
+	s, ok := segmentOf(b, h)
+	return !ok || len(s.payload) > 0
 }
 
 // swap is pass for the client's packets where the filter may see two that are close

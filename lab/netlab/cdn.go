@@ -83,6 +83,18 @@ func moreCDNs(n int) {
 
 func isCDN(addr string) bool { return slices.Contains(cdns, addr) }
 
+// cdnHas are names of others' that it has too, and cdnRefuses, at how many of its addresses, after the
+// first, it does not have the server's: it answers there, and says so.
+var (
+	cdnHas     []string
+	cdnRefuses int
+)
+
+func refusedAt(a net.Addr) bool {
+	i := slices.Index(cdns, a.(*net.TCPAddr).IP.String())
+	return i > 0 && i <= cdnRefuses
+}
+
 // several is one listener for some.
 type several struct {
 	net.Listener
@@ -172,7 +184,19 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 		err = sv.in(func() (err error) { to, err = net.Dial("tcp4", serverAddr+":80"); return err })
 		return to, err
 	}
+	others := map[string]*tls.Certificate{}
+	for _, name := range cdnHas {
+		c, err := f.leaf(name, chainBytes)
+		if err != nil {
+			return "", err
+		}
+		others[name] = &c
+	}
 	conf := &tls.Config{NextProtos: []string{"http/1.1"}, GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if c := others[h.ServerName]; c != nil {
+			f.other.Add(1)
+			return c, nil
+		}
 		if h.ServerName != cdnName {
 			f.other.Add(1)
 			return nil, nil
@@ -221,6 +245,13 @@ func (f *front) serve(work string, sv *space, requests bool) (ca string, err err
 					return
 				}
 				raw.SetDeadline(time.Time{})
+				if c.ConnectionState().ServerName != cdnName || refusedAt(raw.LocalAddr()) {
+					if _, err := c.Read(make([]byte, 4096)); err == nil {
+						io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
+					c.Close()
+					return
+				}
 				f.made.Add(1)
 				to, err := dialServer()
 				if err != nil {
