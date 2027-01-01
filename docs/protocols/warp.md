@@ -421,8 +421,8 @@ Finds endpoints that answer the device of a WARP link, and can write the best
 of them into it. It asks a sample of the lists' places, or those of a file.
 
 - **For WireGuard:** one handshake initiation per endpoint, built by hand (Noise
-  IKpsk2, WireGuard's prologue, message layout and MAC1) with the link's reserved
-  bytes, after what the link sends ahead. An endpoint counts only if its response
+  IKpsk2, WireGuard's prologue, message layout and MAC1) in the form the link says,
+  in WireGuard's own with its reserved bytes, after what the link sends ahead. An endpoint counts only if its response
   verifies, which takes the peer's private key and an endpoint that knows the
   device. No tunnel is set up. Probes start 30 ms apart: a WireGuard responder
   ignores handshakes from one peer within 20 ms of the last, and endpoints may
