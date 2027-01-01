@@ -436,7 +436,7 @@ func (s *XHTTP) socketH3(ctx context.Context, at transport.Address, b beginning)
 		if s.limits != nil {
 			c.Limits = s.limits()
 		}
-		h, err := oneHopper(ctx, s.names, at, c)
+		h, err := carrier.HopTo(ctx, s.names, at, c)
 		if err != nil {
 			return nil, nil, err
 		}

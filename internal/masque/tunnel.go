@@ -471,6 +471,9 @@ func (t *Tunnel) lose(cause error) {
 	})
 }
 
+// RTT is how long the endpoint takes to answer.
+func (t *Tunnel) RTT() time.Duration { return t.conn.ConnectionStats().SmoothedRTT }
+
 // Done is closed when the tunnel is lost, and Err then says why.
 func (t *Tunnel) Done() <-chan struct{} { return t.done }
 

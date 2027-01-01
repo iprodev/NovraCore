@@ -1346,8 +1346,10 @@ carries it (command 3, §8.1).
     the first segment of a connection, or from one record, does not find it;
     one that lets by only names it knows stops it for that. So it is not done
     unless the option asks for it, and the engine tries it last (§9.2). The
-    WARP API is reached with the ClientHello in pieces first, and whole where
-    none of its places answers so.
+    WARP API is reached with the ClientHello in pieces first, then whole, and
+    then in each form that the ways through a CDN begin in on the network the
+    device is on, with the names and what is known there, as a subscription's
+    page is (core v0.108.0, `Engine.WARPClient`, `warp.Client.Forms`).
 - **Ways to the endpoint** (implemented): `"no_sni": true` sends no server
   name (the endpoint is known by its key); over HTTP/3, `"noise"` says what
   goes ahead of QUIC's first packet, as for WireGuard; `"ech"` (an
@@ -1375,6 +1377,11 @@ carries it (command 3, §8.1).
   reachable where only DNS gets out. WireGuard's messages go through a bind
   of Novra's own, which opens the path when the tunnel is set up, reopens it
   when it is lost, and keeps WARP's three reserved bytes.
+  **The newer form** (implemented, core v0.108.0, `warp.Tagged`, the option
+  `"form": "tagged"`): WARP's own client gives WireGuard's messages another shape
+  since its version 2026.9, in which none begins with WireGuard's types and the first
+  is of another size each time; the bind translates them. The engine tries both, this
+  one first, WireGuard's own beside it where the endpoint did not answer after 0.6 s.
   **What goes ahead** (implemented, `warp.Noise`): over the network itself the
   flow begins as a call does ("A port that begins as a call does", §9.3),
   unless the `noise` option names something else: datagrams of random bytes
@@ -1386,6 +1393,15 @@ carries it (command 3, §8.1).
   none begins with a WireGuard message type. `{"count": 0}` sends none; through
   a tunnel none is sent. Whether a call's beginning helps WireGuard, as it does
   UDP flows of other kinds in Iran, has not been tried there.
+- **Going on from another port** (implemented, core v0.108.0,
+  `internal/exit/goeson.go`). Straight over the network `warp-wg` and `warp-masque`
+  go over a `udpway.Hopper`, as the ways over QUIC do: where a tunnel goes silent
+  though something went into it, or in the midst of a download, a resolver is asked
+  through it, and where that is not answered either it goes on from another port of the
+  device's, none of which was used for a while, and what is open inside goes on. After how much the network stops a port is learned for each of the
+  two and each network, and each is left before it is from then on
+  ([`docs/protocols/warp.md`](protocols/warp.md#going-on-from-another-port)). While a
+  tunnel does that it is not taken for dead (`transport.Mover`).
 - **Leaving an endpoint** (implemented). An exit whose tunnel is lost asks the
   engine whether the endpoint is to be left (`transport.WARPWays.Lost`): after
   two in a row that lived less than five minutes it is, and the exit says that
@@ -2676,7 +2692,8 @@ lists, what is known of the endpoints and what was run against them is in
 `internal/discover/warp.go`). A chain that reaches WARP straight over the
 network is built through one way after another, a way being an endpoint and how
 the flow to it begins (`discover.Way`: over HTTP/2 the server name shown, over
-HTTP/3 and WireGuard what goes ahead of the first packet), until one carries:
+HTTP/3 and WireGuard what goes ahead of the first packet, and over WireGuard in which
+form its messages go), until one carries:
 
 - *What is known goes first*, with nothing asked before it: the ways that
   carried on this network, up to eight for each of WARP's tunnels, the last

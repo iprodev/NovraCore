@@ -321,6 +321,9 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	)
 	with := s.tlsAt(ctx, at)
 	with.NameWithin = decoy.NameWithin
+	if with.Before13 {
+		with.Least = insideMost // one is not that long by itself
+	}
 	inside := ways.Known.Inside()
 	if inside {
 		if ttl, why = ways.Known.Ahead(); why == nil {
@@ -415,8 +418,8 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	return nil, "", err
 }
 
-// insideMost is how long a decoy inside the message may be: as long as the browser's it is
-// like.
+// insideMost is how long a decoy inside the message may be, the browser's it is like being
+// shorter; and how long a message is for one to be seen in its place.
 const insideMost = 600
 
 // goesAhead is conn, which a decoy is to go ahead on: what is answered is waited for for so long,

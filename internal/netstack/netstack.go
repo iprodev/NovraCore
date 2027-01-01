@@ -65,6 +65,15 @@ type Stack struct {
 
 	came  atomic.Uint64 // bytes of packets that arrived
 	heard atomic.Int64  // when the last did, in nanoseconds since the epoch
+	// waits is when the first packet went since one last arrived, in nanoseconds
+	// since made; 0 if none did. waiting is called as it is set.
+	made    time.Time
+	waits   atomic.Int64
+	waiting atomic.Pointer[func()]
+	// more is that the last packet to arrive was one of TCP in the midst of something, as far
+	// as can be told: about as large as they get, which the last of something mostly is not.
+	// What says that it came is waited after, too, then.
+	more atomic.Bool
 }
 
 // newStack makes gVisor's stack, with TCP told how to behave. A host delivers
@@ -111,7 +120,7 @@ func New(addresses, resolvers []netip.Addr, mtu int) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Stack{stack: inner, link: channel.New(queue, uint32(mtu), ""), mtu: mtu}
+	s := &Stack{stack: inner, link: channel.New(queue, uint32(mtu), ""), mtu: mtu, made: time.Now()}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
 	if err := s.stack.CreateNIC(nic, s.link); err != nil {
@@ -162,6 +171,11 @@ func (s *Stack) ReadPacket(p []byte) (int, error) {
 	packet.DecRef()
 	n := copy(p, view.AsSlice())
 	view.Release()
+	if s.waits.Load() == 0 && (s.more.Load() || isAnswered(p[:n])) && s.waits.CompareAndSwap(0, max(int64(time.Since(s.made)), 1)) {
+		if f := s.waiting.Load(); f != nil {
+			(*f)()
+		}
+	}
 	return n, nil
 }
 
@@ -172,16 +186,25 @@ func (s *Stack) WritePacket(p []byte) {
 		return
 	}
 	var protocol tcpip.NetworkProtocolNumber
+	large, of := len(p) >= s.mtu-largeLess, byte(0)
 	switch p[0] >> 4 {
 	case 4:
 		protocol = ipv4.ProtocolNumber
+		if large {
+			of = p[9]
+		}
 	case 6:
 		protocol = ipv6.ProtocolNumber
+		if large {
+			of = p[6]
+		}
 	default:
 		return
 	}
+	s.more.Store(of == byte(header.TCPProtocolNumber))
 	s.came.Add(uint64(len(p)))
 	s.heard.Store(time.Now().UnixNano())
+	s.waits.Store(0)
 	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(p)})
 	s.link.InjectInbound(protocol, packet)
 	packet.DecRef()
@@ -195,6 +218,58 @@ func (s *Stack) Came() (uint64, time.Time) {
 	}
 	return 0, time.Time{}
 }
+
+// largeLess is how much smaller than the largest a packet may be to count as large (more).
+const largeLess = 80
+
+// isAnswered reports whether something is to come for the packet p, as far as can be told:
+// not for one of TCP that only says what came.
+func isAnswered(p []byte) bool {
+	if len(p) < header.IPv4MinimumSize {
+		return false
+	}
+	var of tcpip.TransportProtocolNumber
+	switch header.IPVersion(p) {
+	case header.IPv4Version:
+		ip := header.IPv4(p)
+		if !ip.IsValid(len(p)) {
+			return false
+		}
+		of, p = ip.TransportProtocol(), ip.Payload()
+	case header.IPv6Version:
+		ip := header.IPv6(p)
+		if !ip.IsValid(len(p)) {
+			return false
+		}
+		of, p = ip.TransportProtocol(), ip.Payload()
+	}
+	if of != header.TCPProtocolNumber || len(p) < header.TCPMinimumSize {
+		return true
+	}
+	tcp := header.TCP(p)
+	return tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagFin) != 0 || int(tcp.DataOffset()) < len(p)
+}
+
+// Waits returns since when the stack waits for a packet: when the first went that
+// something is to come for, since one last arrived; the zero time if none has. In the midst
+// of a download that is what says how much of it came.
+func (s *Stack) Waits() time.Time {
+	if at := s.waits.Load(); at != 0 {
+		return s.made.Add(time.Duration(at))
+	}
+	return time.Time{}
+}
+
+// Midst reports whether something was in its midst as the last packet came, as far as can be
+// told: more is to come, though the stack may have nothing to send meanwhile.
+func (s *Stack) Midst() bool { return s.more.Load() }
+
+// WhenWaiting has f called each time the stack begins to wait. f does not wait
+// itself.
+func (s *Stack) WhenWaiting(f func()) { s.waiting.Store(&f) }
+
+// WaitAnew has the stack wait no more until another packet goes.
+func (s *Stack) WaitAnew() { s.waits.Store(0) }
 
 // Reaches reports whether the stack has an address of a's family, and so a way
 // to it.

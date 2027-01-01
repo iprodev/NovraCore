@@ -279,6 +279,167 @@ func TestLimitsLoosen(t *testing.T) {
 	}
 }
 
+// Whether the network lets more through than the ports are left after is found out by one
+// that goes ahead, a little beyond what one was stopped after, the others as they were.
+func TestOnePortGoesAhead(t *testing.T) {
+	now := time.Now()
+	const stopped = 40
+	begin := func() *Limits {
+		l := NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst().OneAhead()
+		l.stopped(portOf(l, false, stopped, now), stopped, 300*time.Millisecond, now)
+		return l
+	}
+	left := func(l *Limits, n int, at time.Time, fast bool) {
+		for range n {
+			l.left(at, fast)
+		}
+	}
+	// next is the port that is gone on to next, which came to have so many packets, those of
+	// them that passed among them.
+	next := func(l *Limits, packets, passed int, at time.Time) *flow {
+		f := portOf(l, false, passed, at)
+		f.up.Store(int64(packets - passed))
+		return f
+	}
+	after := func(l *Limits) int { n, _ := l.now(); return n }
+
+	// Eight ports after the first that was stopped, as that may have been chance.
+	l := begin()
+	left(l, calmMovesOnce-1, now, false)
+	if f := next(l, 0, 0, now); f.ahead != 0 {
+		t.Errorf("seven ports later one goes ahead, to %d", f.ahead)
+	}
+	left(l, 1, now, false)
+	f := next(l, 50, stopped, now)
+	if f.ahead != 50 || next(l, 0, 0, now).ahead != 0 || after(l) != 13 {
+		t.Fatalf("the one ahead is left after %d packets, the others after %d", f.ahead, after(l))
+	}
+	// It is stopped as the first was: nothing changes, and none goes ahead for ten minutes.
+	l.aheadLeft(f, false, now)
+	if after(l) != 13 || f.ahead == 0 {
+		t.Error("judged before what is under way came")
+	}
+	l.aheadLeft(f, true, now)
+	left(l, 3*calmMoves, now.Add(9*time.Minute), false)
+	if f := next(l, 0, 0, now); f.ahead != 0 || after(l) != 13 {
+		t.Errorf("nine minutes later: one goes ahead to %d; the others are left after %d, want a third of what one let through", f.ahead, after(l))
+	}
+	// They stay at that, fast or not, and two hours later; one goes ahead again.
+	left(l, 3*calmMoves, now.Add(9*time.Minute), true)
+	left(l, calmMoves, now.Add(2*time.Hour), false)
+	if f := next(l, 0, 0, now); f.ahead != 50 || after(l) != 13 {
+		t.Errorf("two hours later: one goes ahead to %d, the others are left after %d", f.ahead, after(l))
+	}
+
+	// Where more goes through they begin at afterMost, and come to a third of it.
+	l = NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst().OneAhead()
+	l.stopped(portOf(l, false, 390, now), 390, 300*time.Millisecond, now)
+	for _, want := range []int{afterMost, 2 * afterMost, 130, 130} {
+		if after(l) != want {
+			t.Errorf("of ports that let 390 through the next are left after %d, want %d", after(l), want)
+		}
+		left(l, 1, now, true)
+	}
+
+	// It lets more through: the one that was stopped was by chance.
+	l = begin()
+	left(l, calmMovesOnce, now, false)
+	l.aheadLeft(next(l, 50, 50, now), false, now)
+	if after(l) != 0 {
+		t.Errorf("one let 50 through, and the others are left after %d", after(l))
+	}
+	// Another is stopped soon after: it is not chance again so soon.
+	l.stopped(portOf(l, false, 30, now), 30, 300*time.Millisecond, now.Add(2*time.Minute))
+	left(l, calmMovesOnce, now.Add(3*time.Minute), false)
+	if f := next(l, 0, 0, now); f.ahead != 0 || after(l) != 10 {
+		t.Errorf("and one stopped again: one goes ahead to %d, the others are left after %d", f.ahead, after(l))
+	}
+
+	// Of what went just before the last came, within as long as the first took to be answered,
+	// it is not known whether it passed: that is not counted.
+	l = begin()
+	left(l, calmMovesOnce, now, false)
+	f = next(l, 50, 30, now)
+	began := f.began.Load()
+	for i := range 20 {
+		f.went = append(f.went, began+int64(i)*int64(50*time.Millisecond))
+	}
+	f.passedUp.Store(20)
+	for _, tc := range []struct {
+		trip   time.Duration
+		surely int
+	}{{0, 50}, {100 * time.Millisecond, 49}, {400 * time.Millisecond, 43}, {2 * time.Second, 30}} {
+		if f.answered.Store(began + int64(tc.trip)); f.surely() != tc.surely {
+			t.Errorf("with %v to an answer %d passed for sure, want %d", tc.trip, f.surely(), tc.surely)
+		}
+	}
+	if l.aheadLeft(f, true, now); after(l) != 13 {
+		t.Errorf("one that let 30 through for sure has the others left after %d", after(l))
+	}
+
+	// One left by time before it came so far tells nothing: the next goes.
+	l = begin()
+	left(l, calmMovesOnce, now, false)
+	f = next(l, 30, 30, now)
+	l.aheadLeft(f, false, now)
+	l.aheadLeft(f, true, now)
+	if g := next(l, 0, 0, now); g.ahead != 50 || after(l) != 13 {
+		t.Errorf("after one of 30 packets the next goes ahead to %d, the others to %d", g.ahead, after(l))
+	}
+}
+
+// Where the far end does not go on with what comes from another port, none is left before it
+// was stopped, for an hour; one now and then on which nothing comes says nothing.
+func TestAFarEndThatDoesNotFollow(t *testing.T) {
+	now := time.Now()
+	left := func(l *Limits) (after int, within time.Duration) { return l.now() }
+	stop := func(l *Limits, at time.Time) {
+		l.stopped(portOf(l, false, 390, at), 390, 10*time.Second, at)
+	}
+	begin := func() *Limits {
+		l := NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst().OneAhead()
+		stop(l, now)
+		return l
+	}
+	l := begin()
+	for range 3 {
+		l.strayed(now)
+		for range 4 {
+			l.followed()
+		}
+	}
+	if after, within := left(l); after != 64 || within != 5*time.Second {
+		t.Fatalf("one in five was not followed: left after %d packets and %v", after, within)
+	}
+	l.strayed(now)
+	l.followed()
+	l.strayed(now)
+	if after, within := left(l); after != 0 || within != 0 {
+		t.Errorf("two of three were not followed: left after %d packets and %v", after, within)
+	}
+	// It holds between runs, and whatever is stopped, for an hour.
+	raw, _ := json.Marshal(l.Learned())
+	var kept Learned
+	json.Unmarshal(raw, &kept)
+	l = NewLimits(kept, nil, nil).ManyTell().OwnFirst().OneAhead()
+	stop(l, now.Add(50*time.Minute))
+	if after, within := left(l); after != 0 || within != 0 {
+		t.Errorf("fifty minutes later one was stopped: left after %d packets and %v", after, within)
+	}
+	stop(l, now.Add(61*time.Minute))
+	if after, within := left(l); after != 64 || within != 5*time.Second {
+		t.Errorf("an hour later: left after %d packets and %v", after, within)
+	}
+	// Of the other ways nothing is noted.
+	l = NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst()
+	stop(l, now)
+	l.strayed(now)
+	l.strayed(now)
+	if _, within := left(l); within != 5*time.Second {
+		t.Errorf("a server's own port: %v", within)
+	}
+}
+
 func TestLimitsAreKept(t *testing.T) {
 	kept := make(chan struct{}, 8)
 	l := NewLimits(Learned{}, nil, func() { kept <- struct{}{} })

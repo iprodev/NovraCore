@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -15,10 +17,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
+	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/decoy"
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/masque"
+	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/sockmark"
+	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
 	"github.com/iprodev/novracore/internal/warp/places"
 )
@@ -145,6 +152,62 @@ func TestLiveWARP(t *testing.T) {
 		}
 		t.Logf("  %-45s answered after %v: %v", r, time.Since(began).Round(time.Millisecond), strings.TrimPrefix(err.Error(), "asking for the device: "))
 	}
+	t.Log("the same in each form of the first message that hides the name:")
+	first := hellos.Initial()
+	for _, inside := range []bool{false, true} {
+		var kept decoy.Kept
+		if inside {
+			kept.Copied = time.Now() // as an old phone's system has it
+		}
+		var said lockedText
+		known := decoy.NewKnown(kept, slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug})), nil)
+		for _, form := range first.Forms {
+			if form == hellos.Whole || form == hellos.Pieces || form == hellos.ECH || inside && form != hellos.Decoy {
+				continue
+			}
+			said.Reset()
+			of := places.Form{Name: form, Dial: func(ctx context.Context, name, addr string) (net.Conn, error) {
+				at, err := transport.ParseAddress(addr)
+				if err != nil {
+					return nil, err
+				}
+				return nsession.Site{Host: name, At: []transport.Address{at}, Form: form, Before13: true, Below: carrier.Direct{}, Logger: slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug})),
+					Ways: func() transport.CDNWays {
+						return transport.CDNWays{Names: first.Names, Split: first.Split, Record: first.Record, Known: known}
+					}}.Dial(ctx)
+			}}
+			// Its first connection by itself: how far the API is is measured with a decoy's.
+			if r, err := places.ParseRoute(lists.API[0]); err == nil {
+				dctx, stop := context.WithTimeout(ctx, 20*time.Second)
+				began := time.Now()
+				conn, err := of.Dial(dctx, r.Name, net.JoinHostPort(r.Name, "443"))
+				if stop(); err != nil {
+					t.Errorf("  %s: %v", form, err)
+				} else {
+					conn.Close()
+				}
+				t.Logf("  %-10s inside %-5v TLS made in %v", form, inside, time.Since(began).Round(time.Millisecond))
+			}
+			went, began := "", time.Now()
+			c := &warp.Client{Routes: lists.API[:1], Forms: func() places.Forms {
+				return places.Forms{First: form, List: []places.Form{of}, Went: func(form, _ string) { went = form }}
+			}}
+			_, err := c.OnMASQUE(ctx, "00000000-0000-0000-0000-000000000000", "none")
+			if !errors.Is(err, warp.ErrAPI) || went != form {
+				t.Errorf("  %s: %v, over %q", form, err, went)
+			} else {
+				t.Logf("  %-10s inside %-5v answered after %v: %v", form, inside, time.Since(began).Round(time.Millisecond), strings.TrimPrefix(err.Error(), "asking for the device: "))
+			}
+			for line := range strings.Lines(said.String()) {
+				if strings.Contains(line, "decoy") || strings.Contains(line, "err=") {
+					t.Log("    ", strings.TrimSpace(line))
+				}
+			}
+			if form == hellos.Decoy && !strings.Contains(said.String(), fmt.Sprint("inside=", inside)) {
+				t.Error("    no decoy went")
+			}
+		}
+	}
 
 	t.Log("what fills a tunnel:")
 	for _, base := range []string{lists.Fill, strings.Replace(lists.Fill, "https:", "http:", 1)} {
@@ -158,4 +221,28 @@ func TestLiveWARP(t *testing.T) {
 		resp.Body.Close()
 		t.Logf("  %s: %s, %d bytes, location %q", base, resp.Status, n, resp.Header.Get("Location"))
 	}
+}
+
+// lockedText is a log that is read while it is written.
+type lockedText struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedText) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedText) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func (l *lockedText) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b.Reset()
 }

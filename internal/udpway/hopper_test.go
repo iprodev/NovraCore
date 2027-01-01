@@ -668,3 +668,68 @@ func TestWhatGoesFirstOnEachPort(t *testing.T) {
 		}
 	}
 }
+
+// What Begin makes goes ahead of the first packet to each port, and before the next after a
+// silence, on which the port is not left; and over a network that stops each after so many
+// the ports are left before, one ahead of the others.
+func TestABeginningOfItsOwn(t *testing.T) {
+	type begun struct {
+		port  int
+		again bool
+	}
+	var mu sync.Mutex
+	var made []begun
+	begin := func(port int, again bool) [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		made = append(made, begun{port, again})
+		return [][]byte{[]byte("b1"), []byte("b2")}
+	}
+	s := newServerOf(t, 1, nil)
+	h := s.hopper(t, HopperConfig{Begin: begin, Limits: NewLimits(Learned{Calls: int(callsGo), Plain: 45, Judged: time.Now()}, nil, nil)})
+	for _, silent := range []time.Duration{0, firstAgain - time.Second, firstAgain, 0} {
+		h.on.Load().sent -= int64(silent)
+		if err := ask(h, "q"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.Stopped()
+	ask(h, "q")
+	s.mu.Lock()
+	got := string(bytes.Join(s.all, []byte(" ")))
+	s.mu.Unlock()
+	if want := []begun{{0, false}, {0, true}, {1, false}}; got != "b1 b2 q q b1 b2 q q b1 b2 q" || !slices.Equal(made, want) || h.Ports() != 2 {
+		t.Errorf("sent %q, for %v, over %d ports", got, made, h.Ports())
+	}
+
+	// Each port lets 24 packets through, both ways, those of the beginning with them, to
+	// which this server says something too: one is stopped, and the one that goes ahead,
+	// and the others are left after a third of that.
+	const most = 24
+	s = newServerOf(t, 1, func(n int, _ bool) bool { return 2*n > most })
+	l := NewLimits(Learned{}, nil, nil).ManyTell().OwnFirst().OneAhead()
+	h = s.hopper(t, HopperConfig{Begin: begin, Limits: l})
+	silent := lasts(t, h, 300)
+	after, _ := l.now()
+	if after != most/3 || len(silent) != 2 {
+		t.Errorf("silent at %d, ports left after %d; learned %+v", silent, after, l.Learned())
+	}
+}
+
+// However many ports are gone on to in a while, no more than so many are open.
+func TestSocketsOpenAtOnce(t *testing.T) {
+	s := newServerOf(t, 1, nil)
+	h := s.hopper(t, HopperConfig{Begin: func(int, bool) [][]byte { return nil }})
+	for range 3 * socksMost {
+		h.Stopped()
+	}
+	h.mu.Lock()
+	n := len(h.socks)
+	h.mu.Unlock()
+	if n != socksMost {
+		t.Errorf("%d are", n)
+	}
+	if err := ask(h, "still"); err != nil {
+		t.Error(err)
+	}
+}

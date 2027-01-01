@@ -117,32 +117,8 @@ func (e *Engine) newPage(ctx context.Context, u *url.URL, accept, agent string, 
 		p.host = ascii
 	}
 
-	// As the user says, or the first of the page's servers that does.
-	network := e.networkNow()
-	known := e.knownOn(network)
-	e.hellos.mu.Lock()
-	clean := slices.Clone(e.hellos.user.Clean)
-	e.hellos.mu.Unlock()
-	now, theirs := e.hellosGiven(network, "", hellos.Given{}), false
-	for _, c := range of {
-		if g := givenOf(c); !c.Old && !g.Empty() {
-			n := e.hellosGiven(network, c.Peer(), g)
-			clean = append(clean, n.Clean...)
-			if !theirs {
-				now, theirs = n, true
-			}
-		}
-	}
-	p.ways = transport.CDNWays{Network: network, Names: now.Names, TTL: now.TTL, Split: now.Split, Record: now.Record, Known: known}
-	for _, form := range now.Forms {
-		// Of its name encrypted it has no configuration.
-		if form != hellos.ECH && sendsForm(form) && (form != hellos.Decoy || now.TTL > 0 || !known.Rests()) {
-			p.forms = append(p.forms, form)
-		}
-	}
-	if k := slices.Index(p.forms, known.Goes()); k > 0 {
-		p.forms = slices.Insert(slices.Delete(p.forms, k, k+1), 0, known.Goes())
-	}
+	var clean []string
+	p.ways, p.forms, clean = e.siteWays(of)
 	if len(p.forms) == 0 {
 		p.forms = []string{hellos.Whole}
 	}
@@ -183,6 +159,38 @@ func (e *Engine) newPage(ctx context.Context, u *url.URL, accept, agent string, 
 		}
 	}
 	return p
+}
+
+// siteWays is how a site behind the CDN is reached on the network the device is on, by what the
+// ways through the CDN were learned to do there: ways; the forms its first message goes in, the one
+// that got through last first; and clean, the CDN's addresses that are known to work. It is as the
+// user says, or the first server of the ways of that does.
+func (e *Engine) siteWays(of []config.Chain) (ways transport.CDNWays, forms, clean []string) {
+	network := e.networkNow()
+	known := e.knownOn(network)
+	e.hellos.mu.Lock()
+	clean = slices.Clone(e.hellos.user.Clean)
+	e.hellos.mu.Unlock()
+	now, theirs := e.hellosGiven(network, "", hellos.Given{}), false
+	for _, c := range of {
+		if g := givenOf(c); !c.Old && !g.Empty() {
+			n := e.hellosGiven(network, c.Peer(), g)
+			clean = append(clean, n.Clean...)
+			if !theirs {
+				now, theirs = n, true
+			}
+		}
+	}
+	for _, form := range now.Forms {
+		// Of its name encrypted it has no configuration.
+		if form != hellos.ECH && sendsForm(form) && (form != hellos.Decoy || now.TTL > 0 || !known.Rests()) {
+			forms = append(forms, form)
+		}
+	}
+	if k := slices.Index(forms, known.Goes()); k > 0 {
+		forms = slices.Insert(slices.Delete(forms, k, k+1), 0, known.Goes())
+	}
+	return transport.CDNWays{Network: network, Names: now.Names, TTL: now.TTL, Split: now.Split, Record: now.Record, Known: known}, forms, clean
 }
 
 // pageRanges are the CDN's addresses, and pageRoots the authorities that sign for

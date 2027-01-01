@@ -13,11 +13,12 @@ import (
 	"syscall"
 )
 
-// The device's own ports, for many short connections one after another. The system gives a
-// port out again as soon as nothing keeps it, and a connection that was ended with one
-// packet (wire.Meter.Abort) leaves nothing that does: the next to the same address may go out
-// from it seconds later. A network that counts what goes on a connection may count on from
-// where the one before was then, and stop the new one at once.
+// The device's own ports, for many short connections one after another, and for a tunnel over
+// UDP that leaves each for the next. The system gives a port out again as soon as nothing keeps
+// it, and a connection that was ended with one packet (wire.Meter.Abort) leaves nothing that
+// does, nor does a socket over UDP that was closed: the next to the same address may go out from
+// it seconds later. A network that counts what goes on a connection may count on from where the
+// one before was then, and stop the new one at once.
 const (
 	portsFrom = 32768 // and those before are other programs' to listen on
 	portsTill = 61000
@@ -43,17 +44,26 @@ func nextPort() int {
 
 type inTurn struct{}
 
-// InTurn is ctx for making connections over TCP in that go out each from another port of the
-// device's, none of which was used for a while.
+// InTurn is ctx for making connections over TCP in, or sockets over UDP (DialUDP), that go out
+// each from another port of the device's, none of which was used for a while.
 func InTurn(ctx context.Context) context.Context { return context.WithValue(ctx, inTurn{}, true) }
 
 // Dial makes a connection over TCP by dial, which has a dialer whose sockets are as Dialer's:
 // from the next port in its turn, where ctx is InTurn's.
 func Dial(ctx context.Context, dial func(*net.Dialer) (net.Conn, error)) (net.Conn, error) {
+	return dialInTurn(ctx, func(port int) net.Addr { return &net.TCPAddr{Port: port} }, dial)
+}
+
+// DialOverUDP is Dial for a socket over UDP.
+func DialOverUDP(ctx context.Context, dial func(*net.Dialer) (net.Conn, error)) (net.Conn, error) {
+	return dialInTurn(ctx, func(port int) net.Addr { return &net.UDPAddr{Port: port} }, dial)
+}
+
+func dialInTurn(ctx context.Context, from func(port int) net.Addr, dial func(*net.Dialer) (net.Conn, error)) (net.Conn, error) {
 	if yes, _ := ctx.Value(inTurn{}).(bool); yes {
 		for range portTries {
 			d := Dialer()
-			d.LocalAddr = &net.TCPAddr{Port: nextPort()}
+			d.LocalAddr = from(nextPort())
 			conn, err := dial(d)
 			if err == nil || !taken(err) || ctx.Err() != nil {
 				return conn, err

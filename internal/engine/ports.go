@@ -14,6 +14,7 @@ import (
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/limits"
 	"github.com/iprodev/novracore/internal/relay"
 	nsession "github.com/iprodev/novracore/internal/session"
@@ -25,7 +26,8 @@ import (
 // How much a network lets a connection carry before it stops it without a word is
 // learned by network and by way, and kept between runs: of QUIC, how many packets each of a
 // server's ports lets through (udpway.Limits); and so of HTTP/3, whose server has one port,
-// of each of the device's own, and how long a connection of its lives; and of what goes
+// of each of the device's own, and how long a connection of its lives, and of a tunnel to
+// WARP over UDP, whose endpoint has one port too; and of what goes
 // over TCP, how much one carries (limits.Limits). A way is one chain of the profile: one
 // form, to one server. What is done to one says nothing for certain of another: a network
 // may stop one that shows its name and let one that hides it be. But one none of whose was
@@ -174,6 +176,19 @@ func quicKind(c config.Chain) (kind string, ok bool) {
 	return "", true
 }
 
+// warpKind is limitKind of a tunnel to WARP over UDP; "" of another way.
+func warpKind(c config.Chain) string {
+	if c.Session == nil && c.Wire == nil && len(c.Via) == 0 && c.Carrier.Type == carrier.DirectName {
+		switch c.Exit.Type {
+		case exit.WarpWGName:
+			return "warp-wg"
+		case exit.WarpMASQUEName:
+			return "warp-h3"
+		}
+	}
+	return ""
+}
+
 // toCDN reports whether c goes through a CDN, over TCP or QUIC.
 func toCDN(c config.Chain) bool {
 	var o struct {
@@ -183,12 +198,16 @@ func toCDN(c config.Chain) bool {
 	return o.Host != ""
 }
 
-// portsOf is what is learned on network of the ports of c's way, over QUIC or HTTP/3; nil
-// where nothing is to be.
+// portsOf is what is learned on network of the ports of c's way, over QUIC or HTTP/3, or to
+// WARP over UDP; nil where nothing is to be.
 func (e *Engine) portsOf(network string, c config.Chain) *udpway.Limits {
 	kind, over3 := limitKind(c)
 	if quic, ok := quicKind(c); ok {
 		kind, over3 = quic, true
+	}
+	warp := warpKind(c)
+	if warp != "" {
+		kind, over3 = warp, true
 	}
 	if !over3 || !e.learnsTo(c.Peer()) {
 		return nil
@@ -217,6 +236,9 @@ func (e *Engine) portsOf(network string, c config.Chain) *udpway.Limits {
 		}
 		if strings.HasSuffix(kind, ownPorts) {
 			l.OwnFirst()
+		}
+		if warp != "" {
+			l.ManyTell().OwnFirst().OneAhead() // each begins as the first did
 		}
 		return l
 	})
@@ -307,7 +329,7 @@ func (e *Engine) seatsOf(c config.Chain) *transport.Seats {
 func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 	env.Seats = e.seatsOf(c)
 	ports := func() *udpway.Limits { return e.portsOf(e.networkNow(), c) }
-	if _, ok := quicKind(c); ok {
+	if _, ok := quicKind(c); ok || warpKind(c) != "" {
 		env.PortLimits = ports
 	}
 	env.Firsts = e.firstsOf(c)

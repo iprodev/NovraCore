@@ -111,6 +111,8 @@ func pageInChrome(t *testing.T) *Port {
 	cmd := exec.Command(chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
 		"--allow-loopback-in-peer-connection", "--user-data-dir="+dir, fmt.Sprintf("http://%s/", ln.Addr()))
 	cmd.Env = append(os.Environ(), "NO_PROXY=*", "no_proxy=*")
+	var said bytes.Buffer
+	cmd.Stderr = &said
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +120,9 @@ func pageInChrome(t *testing.T) *Port {
 		cmd.Process.Kill()
 		cmd.Wait()
 		os.RemoveAll(dir)
+		if t.Failed() {
+			t.Logf("Chrome said:\n%s", said.String())
+		}
 	})
 	return host
 }
@@ -154,7 +159,8 @@ func TestThePageInChrome(t *testing.T) {
 	host := pageInChrome(t)
 	answer := echoServer(t)
 
-	dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Chrome takes its time to begin where much else goes on.
+	dctx, dcancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer dcancel()
 	c, err := host.Bridge.Dial(dctx, answer, "")
 	if err != nil {

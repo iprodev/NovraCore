@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -15,12 +16,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
 	"github.com/iprodev/novracore/internal/masque"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/redact"
+	nsession "github.com/iprodev/novracore/internal/session"
 	"github.com/iprodev/novracore/internal/sockmark"
 	"github.com/iprodev/novracore/internal/transport"
 	"github.com/iprodev/novracore/internal/warp"
@@ -68,6 +71,9 @@ var (
 	// beside it, and warpPatience how long where none can be; the latter too for
 	// one that answered to go on. warpDevice is how long the API may take then.
 	warpHead, warpPatience, warpDevice = 1500 * time.Millisecond, 4 * time.Second, 25 * time.Second
+	// warpPlain is how long an endpoint is waited for to answer WireGuard's newer
+	// form before it is asked in WireGuard's own beside it.
+	warpPlain = 600 * time.Millisecond
 	// warpWaits is how long a way that was stopped waits for the search that it
 	// began before the next way is taken from what is known already; and
 	// warpAlone how long one goes on finding nothing once another tunnel's found
@@ -82,7 +88,12 @@ type warpNets struct {
 	loaded bool
 	nets   map[string]map[places.Kind]warpKept
 	soon   map[string]warpSooner
+	// api is how the registration API was last reached, by the network.
+	api map[string]apiWent
 }
+
+// apiWent is in which form that was, and where.
+type apiWent struct{ form, addr string }
 
 // warpKept is what is known of the ways to one of WARP's tunnels on a network.
 type warpKept struct {
@@ -113,13 +124,67 @@ func (e *Engine) WARPNow() places.Now {
 	return places.On(e.warp.user)
 }
 
-// WARPClient returns what asks WARP's registration API, at the places there are.
-func (e *Engine) WARPClient() warp.Client {
-	return warp.Client{Routes: e.WARPNow().API, Names: e.names}
+// WARPClient returns what asks WARP's registration API, at the places there are, straight over
+// the network. of are ways of the user's whose servers may say how the ways through a CDN
+// begin there, for the API is behind that CDN.
+func (e *Engine) WARPClient(of ...config.Chain) warp.Client {
+	return warp.Client{Routes: e.WARPNow().API, Names: e.names, Forms: func() places.Forms { return e.apiForms(of) }}
 }
 
 // warpWays is what WARP's exits go by (transport.Env.WARP).
-func (e *Engine) warpWays() transport.WARPWays { return transport.WARPWays{Lists: e.WARPNow().Lists} }
+func (e *Engine) warpWays() transport.WARPWays {
+	return transport.WARPWays{Lists: e.WARPNow().Lists, Forms: func() places.Forms { return e.apiForms(nil) }}
+}
+
+// apiForms are the forms in which the first message to WARP's registration API goes on the
+// network the device is on, besides the two its client knows: those of the ways through a CDN,
+// with the names a decoy shows there and what is known of them. What got the API through last
+// there goes first, and where that is not known what got one of those through.
+func (e *Engine) apiForms(of []config.Chain) places.Forms {
+	ways, forms, _ := e.siteWays(of)
+	out := places.Forms{First: ways.Known.Goes(), Went: func(form, addr string) {
+		e.warp.mu.Lock()
+		if e.warp.api == nil || len(e.warp.api) >= warpNetworks {
+			e.warp.api = map[string]apiWent{}
+		}
+		had := e.warp.api[ways.Network]
+		e.warp.api[ways.Network] = apiWent{form, addr}
+		e.warp.mu.Unlock()
+		if had != (apiWent{form, addr}) {
+			e.log.Info("WARP's registration API was reached", "form", form)
+		}
+	}}
+	e.warp.mu.Lock()
+	if went, ok := e.warp.api[ways.Network]; ok {
+		out.First, out.FirstAt = went.form, went.addr
+	}
+	e.warp.mu.Unlock()
+	for _, form := range forms {
+		if form == hellos.Whole || form == hellos.Pieces {
+			continue
+		}
+		out.List = append(out.List, places.Form{Name: form, Dial: func(ctx context.Context, name, addr string) (net.Conn, error) {
+			at, err := transport.ParseAddress(addr)
+			if err != nil {
+				return nil, err
+			}
+			return nsession.Site{Host: name, At: []transport.Address{at}, Form: form, Before13: true,
+				Ways: func() transport.CDNWays { return ways }, Below: plainDialer{e}, Logger: e.log, Roots: pageRoots}.Dial(ctx)
+		}, Stopped: func(conn net.Conn) {
+			if shown := nsession.ShownOn(conn); shown != "" {
+				ways.NameFailed(shown)
+			}
+		}})
+	}
+	return out
+}
+
+// plainDialer makes connections straight over the network (dialPlainly).
+type plainDialer struct{ e *Engine }
+
+func (d plainDialer) DialStream(ctx context.Context, at transport.Address) (net.Conn, error) {
+	return d.e.dialPlainly(ctx, "tcp", at.String())
+}
 
 // warpOn is what is known of tunnel kind on network.
 func (e *Engine) warpOn(network string, kind places.Kind) warpKept {
@@ -311,11 +376,13 @@ type warpHunt struct {
 	hellos []discover.Hello
 	// tried are the ways a chain was built through, stopped how often a flow that
 	// began so was stopped, bad how often one to an endpoint failed, and silent
-	// those that did not answer, asked nothing before.
+	// those that did not answer, asked nothing before. moved is that the device was brought
+	// back to this tunnel since: none of them could answer it before.
 	tried   map[string]bool
 	stopped map[string]int
 	bad     map[netip.AddrPort]int
 	silent  map[netip.AddrPort]bool
+	moved   atomic.Bool
 	// rec is the search under way, or made, till what it found is taken: one, for
 	// which searched is set; beside are those made for other chains meanwhile.
 	rec      *searched
@@ -386,7 +453,12 @@ func (e *Engine) warpReady(network string, c config.Chain) config.Chain {
 }
 
 func (h *warpHunt) log(level func(string, ...any), text string, way discover.Way, attrs ...any) {
-	level(text, append([]any{"chain", h.i, "over", over(h.w.Kind), "endpoint", way.Endpoint.String(), "how", redact.Shown(way.Hello.String())}, attrs...)...)
+	said := []any{"chain", h.i, "over", over(h.w.Kind), "endpoint", way.Endpoint.String()}
+	if h.w.Kind == places.WireGuard {
+		said = append(said, "form", warp.FormName(way.Form))
+		way.Form = "" // it is said
+	}
+	level(text, append(append(said, "how", redact.Shown(way.Hello.String())), attrs...)...)
 }
 
 // asks returns the ways a search asks, in order: those known; one endpoint in each
@@ -495,6 +567,7 @@ func (h *warpHunt) run(ctx context.Context, rec *searched, but netip.AddrPort) {
 				h.e.log.Info("the API could not be asked whether the device is on WireGuard", "chain", h.i, "err", err)
 			} else if moved {
 				h.e.log.Info("the device was on MASQUE and was brought back to WireGuard", "chain", h.i)
+				h.moved.Store(true)
 			}
 		}
 		timeout := warpPatience
@@ -502,6 +575,11 @@ func (h *warpHunt) run(ctx context.Context, rec *searched, but netip.AddrPort) {
 			timeout /= 2
 		}
 		found := h.w.Search(sctx, asks, timeout)
+		if h.w.Kind == places.WireGuard && len(found) > 0 {
+			// The tunnel's handshake comes next, and an endpoint takes no two of a device right
+			// after each other.
+			time.Sleep(warp.ProbeInterval)
+		}
 		if ctx.Err() != nil {
 			h.e.searches.abandon(h.key, rec)
 			return
@@ -586,6 +664,11 @@ func (h *warpHunt) look(ctx context.Context, most time.Duration) {
 			found := h.e.searches.take(h.rec)
 			h.rec = nil
 			h.ways = append(slices.Clone(found), h.ways...)
+			if h.moved.Swap(false) {
+				clear(h.tried)
+				clear(h.silent)
+				clear(h.bad)
+			}
 			if len(found) > 0 {
 				h.tell()
 			}
@@ -669,6 +752,26 @@ func (h *warpHunt) next(ctx context.Context) (discover.Way, bool) {
 	return discover.Way{}, false
 }
 
+// plain asks the endpoint of way, whose messages go in WireGuard's newer form and are
+// not answered, in WireGuard's own, as a call begins; what it returns brings the way to
+// it in that once it answers.
+func (h *warpHunt) plain(ctx context.Context, way discover.Way) <-chan discover.Way {
+	out := make(chan discover.Way, 1)
+	o := discover.Way{Endpoint: way.Endpoint, Hello: discover.Hello{Noise: warp.CallNoise, Form: warp.FormPlain}}
+	if !slices.ContainsFunc(h.hellos, o.Same) || h.tried[wayKey(o.Endpoint, o.Hello)] {
+		return out
+	}
+	h.s.work.Go(func() {
+		var err error
+		if o.RTT, err = h.w.Probe(ctx, o, warpPatience); err == nil {
+			// An endpoint takes no two handshakes of a device right after each other.
+			time.Sleep(warp.ProbeInterval - o.RTT)
+			out <- o
+		}
+	})
+	return out
+}
+
 // build builds the chain through way. Where that does not answer soon, others are
 // asked beside it, and it is given up once one of those answers (errSilent); and
 // where it answered, and then went no further, the network stopped it
@@ -701,6 +804,7 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 	}
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
+	var plain <-chan discover.Way
 	for {
 		select {
 		case b := <-done:
@@ -708,6 +812,13 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 				steps.Mark(phase.Up)
 			}
 			return b.ch, steps, b.err
+		case o := <-plain:
+			if steps.Done(phase.Answer) {
+				continue // both are
+			}
+			h.log(h.e.log.Info, "WARP answers in WireGuard's own form, and not in its newer one", o)
+			h.ways = append([]discover.Way{o}, h.ways...)
+			return giveUp(errSilent)
 		case <-tick.C:
 		}
 		took := steps.Took()
@@ -724,6 +835,9 @@ func (h *warpHunt) build(ctx context.Context, way discover.Way, env transport.En
 				return giveUp(errChoked)
 			}
 			continue
+		}
+		if plain == nil && way.Form == warp.FormTagged && took >= warpPlain {
+			plain = h.plain(ctx, way)
 		}
 		if took >= warpHead {
 			h.search(netip.AddrPort{})

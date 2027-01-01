@@ -145,8 +145,8 @@ func (n Noise) Send(ctx context.Context, write func([]byte) error) error {
 		if _, err := rand.Read(b); err != nil {
 			return err
 		}
-		// Not a WireGuard message: its types are 1 to 4.
-		b[0] = byte(5 + between(0, 250))
+		// Not a WireGuard message, in either form: its types are 1 to 4.
+		b[0] = byte(5 + between(0, taggedType-5))
 		if err := write(b); err != nil {
 			return err
 		}
@@ -155,6 +155,14 @@ func (n Noise) Send(ctx context.Context, write func([]byte) error) error {
 		}
 	}
 	return nil
+}
+
+// Packets returns the datagrams of the noise, to go one right after another.
+func (n Noise) Packets() [][]byte {
+	n.MinDelay, n.MaxDelay = 0, 0
+	var out [][]byte
+	n.Send(context.Background(), func(b []byte) error { out = append(out, b); return nil })
+	return out
 }
 
 // pause waits for a time between MinDelay and MaxDelay.

@@ -622,3 +622,69 @@ func TestTUN(t *testing.T) {
 		t.Errorf("the stack of a closed device: %v", err)
 	}
 }
+
+// A stack waits for a packet from when the first goes that something is to come for, until
+// one arrives; and not for one of TCP that only says what came, as the last of a page is.
+func TestSinceWhenAStackWaits(t *testing.T) {
+	for _, tc := range []struct{ own, to string }{{"10.0.0.1", "10.0.0.2"}, {"fd00::1", "fd00::2"}} {
+		var deaf atomic.Bool
+		a, b := pair(t, []string{tc.own}, nil, func([]byte) bool { return deaf.Load() })
+		var begun atomic.Int32
+		a.WhenWaiting(func() { begun.Add(1) })
+		if since := a.Waits(); !since.IsZero() {
+			t.Errorf("%s: one that sent nothing waits since %v", tc.to, since)
+		}
+
+		// A page that comes whole.
+		ln, err := b.ListenTCP(netip.AddrPortFrom(netip.MustParseAddr(tc.to), 80))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			io.ReadFull(c, make([]byte, 5))
+			c.Write(make([]byte, 100_000))
+		}()
+		conn, err := a.DialContext(t.Context(), "tcp", net.JoinHostPort(tc.to, "80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Write([]byte("page?"))
+		if _, err := io.ReadFull(conn, make([]byte, 100_000)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if since := a.Waits(); !since.IsZero() || begun.Load() < 2 {
+			t.Errorf("%s: once the page came it waits since %v; it did %d times", tc.to, since, begun.Load())
+		}
+
+		// What gets no answer: since the first went.
+		deaf.Store(true)
+		before := time.Now()
+		conn.Write([]byte("more?"))
+		time.Sleep(50 * time.Millisecond)
+		after := time.Now()
+		conn.Write([]byte("more?"))
+		time.Sleep(50 * time.Millisecond)
+		since := a.Waits()
+		if since.Before(before) || since.After(after) {
+			t.Errorf("%s: it waits since %v, and what gets no answer went between %v and %v", tc.to, since, before, after)
+		}
+		a.WaitAnew()
+		if since := a.Waits(); !since.IsZero() {
+			t.Errorf("%s: told not to, it waits since %v", tc.to, since)
+		}
+		udp, err := a.DialContext(t.Context(), "udp", net.JoinHostPort(tc.to, "7"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		udp.Write([]byte("word"))
+		time.Sleep(50 * time.Millisecond)
+		if a.Waits().IsZero() {
+			t.Errorf("%s: it does not wait for an answer to a datagram", tc.to)
+		}
+	}
+}

@@ -156,7 +156,9 @@ func TestPoolSetsDeadResolversAsideAndPrefersFastOnes(t *testing.T) {
 	p := testPoolTwins([]Endpoint{fast.addr(), slow.addr(), dead.addr()}, 1, TwinsOff)
 	defer p.Close()
 
-	for i := 0; i < 80; i++ {
+	// (Who is asked is drawn: of 80 the fast one is asked some 51 times and the slow one 27,
+	// and in one run of 70 it was the other way round.)
+	for i := 0; i < 200; i++ {
 		roundTrip(t, p)
 	}
 	time.Sleep(350 * time.Millisecond) // let the last timeouts register

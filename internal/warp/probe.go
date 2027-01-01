@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"github.com/flynn/noise"
-	"golang.org/x/crypto/blake2s"
-	"golang.org/x/crypto/chacha20poly1305"
 
 	"github.com/iprodev/novracore/internal/sockmark"
 )
@@ -24,12 +22,11 @@ import (
 // all-zero preshared key, under the prologue below, in messages of fixed
 // layout that end in two MACs.
 const (
-	wgPrologue     = "WireGuard v1 zx2c4 Jason@zx2c4.com"
-	wgLabelMAC     = "mac1----"
-	wgLabelCookie  = "cookie--"
-	wgCookieSize   = 64
-	wgCookieNonce  = 24
-	wgMAC1Position = 8 + wgInitiationNoise
+	wgPrologue    = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+	wgLabelMAC    = "mac1----"
+	wgLabelCookie = "cookie--"
+	wgCookieSize  = 64
+	wgCookieNonce = 24
 
 	wgInitiation     = 1
 	wgResponse       = 2
@@ -70,8 +67,10 @@ var ErrUnderLoad = errors.New("warp: the endpoint is under load and asks for the
 type Prober struct {
 	PrivateKey    []byte
 	PeerPublicKey []byte
+	// Form is how the handshake goes (FormPlain, FormTagged).
+	Form string
 	// Reserved goes in the reserved field of the handshake, as in every
-	// message of a WARP tunnel.
+	// message of a WARP tunnel in the plain form.
 	Reserved [3]byte
 	// Noise goes before the handshake, as the tunnel sends it.
 	Noise Noise
@@ -109,6 +108,16 @@ func (p *Pace) send(ctx context.Context, send func() error) error {
 	return send()
 }
 
+// again notes that a handshake goes now that went before, and is taken only now: the next
+// comes no sooner after it than after any.
+func (p *Pace) again() {
+	if p != nil {
+		p.mu.Lock()
+		p.last = time.Now()
+		p.mu.Unlock()
+	}
+}
+
 // Probe starts a handshake with the endpoint and returns how long the
 // response took.
 func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Duration, error) {
@@ -143,17 +152,24 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 		}
 		return 0, err
 	}
+	keys, tagged := wgKeysOf(p.PeerPublicKey), p.Form == FormTagged
 	var msg []byte
-	var index uint32
 	var start time.Time
+	send := func() error {
+		start = time.Now()
+		out := msg
+		if tagged {
+			out = Tag{}.dress(msg)
+		}
+		_, err := conn.Write(out)
+		return err
+	}
 	if err := p.Pace.send(ctx, func() error {
 		// The time in it is that at which it goes.
-		if msg, index, err = p.initiation(hs); err != nil {
+		if msg, err = p.initiation(hs, &keys); err != nil {
 			return err
 		}
-		start = time.Now()
-		_, err := conn.Write(msg)
-		return err
+		return send()
 	}); err != nil {
 		if ctx.Err() != nil {
 			return 0, ErrNoHandshake
@@ -164,7 +180,8 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 	if !resent {
 		conn.SetReadDeadline(start.Add(p.Resend))
 	}
-	buf := make([]byte, 256)
+	baked := false            // it went again with a cookie
+	buf := make([]byte, 2048) // room for what follows an answer in the tagged form
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
@@ -173,8 +190,8 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 			}
 			var timeout interface{ Timeout() bool }
 			if !resent && errors.As(err, &timeout) && timeout.Timeout() {
-				resent, start = true, time.Now()
-				if _, err := conn.Write(msg); err != nil {
+				resent = true
+				if err := send(); err != nil {
 					return 0, err
 				}
 				// Until ctx ends, which ends the read; it may have
@@ -188,64 +205,63 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 			return 0, err
 		}
 		rtt := time.Since(start)
-		if n == wgCookieSize && buf[0] == wgCookieReply && binary.LittleEndian.Uint32(buf[4:8]) == index {
-			if cookieFor(buf[:n], msg[wgMAC1Position:wgMAC1Position+wgMACSize], p.PeerPublicKey) {
+		got := buf[:n]
+		if tagged {
+			got, _ = TakeTag(got)
+		}
+		if len(got) == wgCookieSize && got[0] == wgCookieReply && [4]byte(got[4:]) == [4]byte(msg[4:]) {
+			cookie, ok := keys.open(got, msg)
+			switch {
+			case !ok:
+				continue // not sealed for this handshake
+			case !tagged || baked:
 				return rtt, ErrUnderLoad
 			}
-			continue // not sealed for this handshake
+			// As the tunnel does (Tagged).
+			withCookie(msg, cookie)
+			baked = true
+			p.Pace.again()
+			if err := send(); err != nil {
+				return 0, err
+			}
+			continue
 		}
-		if n != wgResponseSize || buf[0] != wgResponse || binary.LittleEndian.Uint32(buf[8:12]) != index {
+		if len(got) != wgResponseSize || got[0] != wgResponse || [4]byte(got[8:]) != [4]byte(msg[4:]) {
 			continue // not an answer to this handshake
 		}
-		if _, _, _, err := hs.ReadMessage(nil, buf[12:12+wgResponseNoise]); err != nil {
+		if _, _, _, err := hs.ReadMessage(nil, got[12:12+wgResponseNoise]); err != nil {
 			return 0, errors.New("warp: the endpoint answered with a response that does not verify")
 		}
 		return rtt, nil
 	}
 }
 
-// initiation is the first message of the handshake hs: type, reserved, our index,
-// which it returns too, the Noise message with the time as payload, MAC1, and an
+// initiation is the first message of the handshake hs, as WireGuard has it: type,
+// reserved, our number, the Noise message with the time as payload, MAC1, and an
 // empty MAC2.
-func (p *Prober) initiation(hs *noise.HandshakeState) ([]byte, uint32, error) {
+func (p *Prober) initiation(hs *noise.HandshakeState, to *wgKeys) ([]byte, error) {
 	msg := make([]byte, 8, wgInitiationSize)
 	msg[0] = wgInitiation
-	if _, err := rand.Read(msg[4:8]); err != nil {
-		return nil, 0, err
+	if _, err := rand.Read(msg[4:]); err != nil {
+		return nil, err
 	}
-	index := binary.LittleEndian.Uint32(msg[4:8])
+	if p.Form == FormTagged {
+		msg[7] = 0 // a number has three bytes there
+	}
 	now := time.Now()
 	var stamp [12]byte
 	binary.BigEndian.PutUint64(stamp[:], tai64Base+uint64(now.Unix()))
 	binary.BigEndian.PutUint32(stamp[8:], uint32(now.Nanosecond())&^(stampGrain-1))
 	msg, _, _, err := hs.WriteMessage(msg, stamp[:])
 	if err != nil || len(msg) != 8+wgInitiationNoise {
-		return nil, 0, fmt.Errorf("warp: building the handshake: %v", err)
+		return nil, fmt.Errorf("warp: building the handshake: %v", err)
 	}
-	macKey := blake2s.Sum256(append([]byte(wgLabelMAC), p.PeerPublicKey...))
-	mac, err := blake2s.New128(macKey[:])
-	if err != nil {
-		return nil, 0, err
+	msg = append(msg, make([]byte, 2*wgMACSize)...)
+	to.mark(msg)
+	if p.Form == FormPlain {
+		// These go on last: the MAC is over the message as WireGuard itself
+		// knows it.
+		copy(msg[1:4], p.Reserved[:])
 	}
-	mac.Write(msg)
-	msg = mac.Sum(msg)
-	msg = append(msg, make([]byte, wgMACSize)...)
-	// The reserved bytes go on last: the MAC is over the message as
-	// WireGuard itself knows it.
-	copy(msg[1:4], p.Reserved[:])
-	return msg, index, nil
-}
-
-// cookieFor reports whether a cookie reply opens with the key the
-// responder's public key gives and the MAC1 of the handshake it answers,
-// as WireGuard seals one.
-func cookieFor(reply, mac1, peerPublic []byte) bool {
-	key := blake2s.Sum256(append([]byte(wgLabelCookie), peerPublic...))
-	aead, err := chacha20poly1305.NewX(key[:])
-	if err != nil {
-		return false
-	}
-	nonce := reply[8 : 8+wgCookieNonce]
-	_, err = aead.Open(nil, nonce, reply[8+wgCookieNonce:], mac1)
-	return err == nil
+	return msg, nil
 }

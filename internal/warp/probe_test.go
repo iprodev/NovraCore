@@ -240,7 +240,7 @@ func cookieStandIn(t *testing.T, peerPublic []byte, forged bool) netip.AddrPort 
 			if forged {
 				reply = append(reply, make([]byte, 32)...)
 			} else {
-				reply = aead.Seal(reply, reply[8:8+wgCookieNonce], cookie, buf[wgMAC1Position:wgMAC1Position+wgMACSize])
+				reply = aead.Seal(reply, reply[8:8+wgCookieNonce], cookie, buf[8+wgInitiationNoise:8+wgInitiationNoise+wgMACSize])
 			}
 			conn.WriteToUDP(reply, from)
 		}

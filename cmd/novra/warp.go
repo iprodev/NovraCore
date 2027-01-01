@@ -21,8 +21,10 @@ import (
 	"github.com/iprodev/novracore/cli"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/engine"
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/masque"
+	"github.com/iprodev/novracore/internal/platform"
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/sockmark"
@@ -67,8 +69,11 @@ func warpRegister(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	}
 
 	// The chain WARP is reached through: nothing but the network, or the
-	// tunnel of another link.
-	client := &warp.Client{BaseURL: *api}
+	// tunnel of another link. Straight over the network the API is asked in
+	// each form that the engine has it asked in.
+	logged := slog.New(redact.NewHandler(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	client := engine.New(engine.Config{Network: platform.NetworkID, Logger: logged}).WARPClient()
+	client.BaseURL = *api
 	below := config.Chain{Carrier: config.Stage{Type: carrier.DirectName}}
 	id, name := "warp", "WARP"
 	if *over != "" {
@@ -82,7 +87,7 @@ func warpRegister(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		}
 		// Register through the tunnel as well: where it is needed, the
 		// API is usually out of reach too.
-		ch, err := buildFirst(ctx, p, slog.New(redact.NewHandler(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))))
+		ch, err := buildFirst(ctx, p, logged)
 		if err != nil {
 			return err
 		}
@@ -110,7 +115,7 @@ func warpRegister(ctx context.Context, args []string, stdin io.Reader, stdout, s
 
 	fmt.Fprintln(stderr, "registering a new WARP device; this accepts Cloudflare's terms of service for WARP")
 	profile, err := provision.WARP(ctx, provision.WARPOptions{
-		Client: client, Below: below, ID: id, Name: name, MASQUEFirst: *masqueFirst, Endpoint: *endpoint,
+		Client: &client, Below: below, ID: id, Name: name, MASQUEFirst: *masqueFirst, Endpoint: *endpoint,
 		Note: func(text string) { fmt.Fprintln(stderr, text) },
 	})
 	if err != nil {
@@ -272,6 +277,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			PrivateKey    string   `json:"private_key"`
 			PeerPublicKey string   `json:"peer_public_key"`
 			Reserved      []int    `json:"reserved"`
+			Form          string   `json:"form"`
 			DNS           []string `json:"dns"`
 			Device        *struct {
 				ID    string `json:"id"`
@@ -282,7 +288,7 @@ func warpScan(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		if err := json.Unmarshal(c.Exit.Options, &device); err != nil {
 			return err
 		}
-		wg := &warp.Prober{}
+		wg := &warp.Prober{Form: device.Form}
 		if wg.PrivateKey, err = base64.StdEncoding.DecodeString(device.PrivateKey); err != nil {
 			return fmt.Errorf("the link's private key: %v", err)
 		}
