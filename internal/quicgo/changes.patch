@@ -58,7 +58,7 @@
  	mtuDiscoverer *mtuFinder // initialized after the first write at the configured Initial size
  
  	maxPayloadSizeEstimate atomic.Uint32
-+	mostPacketSize         atomic.Uint32 // SetMaxPacketSize
++	packetSize             atomic.Uint32 // SetPacketSize
  
  	cryptoStreamHandler cryptoStreamHandler
  
@@ -142,17 +142,13 @@
  func (c *Conn) resetPacingDeadline() {
  	deadline := c.sentPacketHandler.TimeUntilSend()
  	if deadline.IsZero() {
-@@ -3051,6 +3074,13 @@
+@@ -3051,6 +3074,9 @@
  }
  
  func (c *Conn) maxPacketSize() protocol.ByteCount {
-+	if most := c.mostPacketSize.Load(); most > 0 {
-+		return min(protocol.ByteCount(most), c.pathPacketSize())
++	if size := c.packetSize.Load(); size > 0 {
++		return protocol.ByteCount(size)
 +	}
-+	return c.pathPacketSize()
-+}
-+
-+func (c *Conn) pathPacketSize() protocol.ByteCount {
  	if c.perspective == protocol.PerspectiveServer && c.peerParams.Load() == nil {
  		// Use 1200-byte server packets until we've received the client's transport parameters.
  		return protocol.MinInitialPacketSize
@@ -1052,17 +1048,20 @@
 +}
 --- unchanged/packet_size.go
 +++ changed/packet_size.go
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,21 @@
 +package quic
 +
 +import "github.com/quic-go/quic-go/internal/protocol"
 +
 +// (This file is Novra's.)
 +
-+// SetMaxPacketSize has no packet of more than size bytes be sent from now on, though the path takes
-+// larger ones; 0 takes that back. A connection that is made is meant, where packets need not have 1200.
-+// A congestion control from outside may call it, too, as it is told of a packet: it is for the next.
-+func (c *Conn) SetMaxPacketSize(size int) { c.mostPacketSize.Store(uint32(size)) }
++// SetPacketSize has packets of size bytes at the most be sent from now on, larger or smaller than the
++// first ones were, and whatever the path was found to take; 0 takes that back. It is for a connection that
++// is made. A congestion control from outside may call it, too, as it is told of a packet: it goes for the
++// next.
++func (c *Conn) SetPacketSize(size int) {
++	c.packetSize.Store(uint32(min(size, protocol.MaxPacketBufferSize)))
++}
 +
 +// minInitialPacketSize is how many bytes an Initial packet is to have at the least.
 +func (c *Config) minInitialPacketSize() protocol.ByteCount {
@@ -1174,8 +1173,8 @@
 +			}
 +			str.SetDeadline(time.Now().Add(10 * time.Second))
 +			said := make([]byte, 20_000)
-+			for _, most := range []int{0, 600, 700, 0} {
-+				conn.SetMaxPacketSize(most)
++			for _, most := range []int{0, 600, 700, 1300, 0} {
++				conn.SetPacketSize(most)
 +				out.largest()
 +				if _, err := str.Write(said); err != nil {
 +					t.Fatal(err)

@@ -27,7 +27,7 @@ type dials struct {
 	mu      sync.Mutex
 	began   []time.Time
 	behind  []string
-	two     []bool
+	beside  []bool
 	again   []bool
 	dropped []int
 	ended   sync.WaitGroup
@@ -36,7 +36,7 @@ type dials struct {
 func (d *dials) dial(ctx context.Context, b beginning) (int, error) {
 	d.mu.Lock()
 	i := len(d.began)
-	d.began, d.behind, d.two, d.again = append(d.began, time.Now()), append(d.behind, b.name), append(d.two, b.two), append(d.again, b.again)
+	d.began, d.behind, d.beside, d.again = append(d.began, time.Now()), append(d.behind, b.name), append(d.beside, b.beside), append(d.again, b.again)
 	d.mu.Unlock()
 	d.ended.Add(1)
 	defer d.ended.Done()
@@ -69,8 +69,9 @@ func (d *dials) drop(i int) {
 	d.dropped = append(d.dropped, i)
 }
 
-// A connection that has no answer gets another beside it, over two ports at once, and so on until
-// one is made, which stays; the others are called off, and what is made of them is dropped.
+// A connection that has no answer gets another beside it, and so on until one is made, which stays; the
+// others are called off, and what is made of them is dropped. Each round of beginnings has first packets
+// of another size than the one before.
 func TestAConnectionThatIsNotAnsweredGetsAnotherBesideIt(t *testing.T) {
 	refused, gaveUp := errors.New("refused"), errors.New("no answer")
 	const ms = time.Millisecond
@@ -135,9 +136,9 @@ func TestAConnectionThatIsNotAnsweredGetsAnotherBesideIt(t *testing.T) {
 			if tc.behind != nil && !slices.Equal(d.behind, tc.behind) {
 				t.Errorf("behind %q, want %q", d.behind, tc.behind)
 			}
-			for i := range d.two {
-				if d.two[i] != (i > 0) || d.again[i] != (i >= len(tc.begins)) {
-					t.Errorf("the %d. goes over two ports: %v; it is like one before: %v", i+1, d.two[i], d.again[i])
+			for i, beside := range d.beside {
+				if round := i / len(tc.begins); beside != (round%2 == 1) || d.again[i] != (round > 0) {
+					t.Errorf("the %d. has first packets of the other size: %v; it is like one before: %v", i+1, beside, d.again[i])
 				}
 			}
 		})
@@ -149,7 +150,7 @@ func TestWhatIsMadeBesidesIsDropped(t *testing.T) {
 	d := &dials{}
 	late := make(chan struct{})
 	made, _, _, err := firstMade(t.Context(), []beginning{{}}, func(ctx context.Context, b beginning) (int, error) {
-		if !b.two {
+		if !b.again {
 			<-late // it does not heed that it is called off
 			return 1, nil
 		}

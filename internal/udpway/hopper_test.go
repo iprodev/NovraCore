@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -96,7 +95,6 @@ func (s *serverOf) begun() (calls, others int) {
 func (s *serverOf) hopper(t *testing.T, c HopperConfig) *Hopper {
 	t.Helper()
 	c.Addr, c.Ports = netip.MustParseAddr("127.0.0.1"), s.ports
-	c.Holds = c.Holds || holdsToo
 	if c.Open == nil {
 		c.Open = func() (*net.UDPConn, error) { return net.ListenUDP("udp4", nil) }
 	}
@@ -106,26 +104,6 @@ func (s *serverOf) hopper(t *testing.T, c HopperConfig) *Hopper {
 	}
 	t.Cleanup(func() { h.Close() })
 	return h
-}
-
-// holdsToo has the ports of every Hopper here be held (HopperConfig.Holds).
-var holdsToo bool
-
-// two is how many ports are tried after one that is silent.
-func two() int {
-	if holdsToo {
-		return 2
-	}
-	return 1
-}
-
-// bothWays runs a test of what is learned with a Hopper that leaves a port for the next at once, and
-// with one that holds it until that answers.
-func bothWays(t *testing.T, test func(t *testing.T)) {
-	defer func() { holdsToo = false }()
-	for _, holdsToo = range []bool{false, true} {
-		t.Run(fmt.Sprintf("held %v", holdsToo), test)
-	}
 }
 
 // ask sends msg and waits for its answer, for a while.
@@ -276,7 +254,7 @@ func TestAPortIsUsedForAWhile(t *testing.T) {
 func lasts(t *testing.T, h *Hopper, questions int) (silent []int) {
 	t.Helper()
 	for i := range questions {
-		time.Sleep(time.Duration(7*two()) * time.Millisecond) // no more than twenty ports a second
+		time.Sleep(7 * time.Millisecond) // no more than twenty ports a second
 		if err := ask(h, string(rune('a'+i%26))); err == nil {
 			continue
 		}
@@ -309,10 +287,6 @@ func lasts(t *testing.T, h *Hopper, questions int) (silent []int) {
 // those through none is stopped again, nothing is counted, and each way keeps
 // the one it is on.
 func TestAfterAStoppedPortEachBeginsAsACall(t *testing.T) {
-	bothWays(t, afterAStoppedPortEachBeginsAsACall)
-}
-
-func afterAStoppedPortEachBeginsAsACall(t *testing.T) {
 	const most = 24 // packets from the client
 	s := newServerOf(t, 10, func(n int, call bool) bool { return !call && n > most })
 	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
@@ -350,17 +324,15 @@ func afterAStoppedPortEachBeginsAsACall(t *testing.T) {
 			t.Fatalf("a way made later: %v", err)
 		}
 	}
-	if calls, others := s.begun(); calls != 2+two() || others != 2 {
-		t.Errorf("%d ports began as calls do, one for each of three ways, and what was tried beside; %d did not", calls, others)
+	if calls, others := s.begun(); calls != 3 || others != 2 {
+		t.Errorf("%d ports began as calls do, one for each of three ways; %d did not", calls, others)
 	}
 }
 
 // Where the network stops one that begins as a call does as soon as others,
 // none begins so any more, and each is left after a third of what one lets
 // through.
-func TestAStoppedPortIsLearnedFrom(t *testing.T) { bothWays(t, aStoppedPortIsLearnedFrom) }
-
-func aStoppedPortIsLearnedFrom(t *testing.T) {
+func TestAStoppedPortIsLearnedFrom(t *testing.T) {
 	const most = 24
 	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
 	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
@@ -374,7 +346,7 @@ func aStoppedPortIsLearnedFrom(t *testing.T) {
 		t.Errorf("told %+v", c.Ports)
 	}
 	// The one that was stopped, and the next, gone on to before that was known.
-	if calls, others := s.begun(); calls != 2*two() || others < 20 {
+	if calls, others := s.begun(); calls != 2 || others < 20 {
 		t.Errorf("%d ports began as calls do, %d did not", calls, others)
 	}
 	// A way made later, whose own that is, is told of it at once.
@@ -390,9 +362,7 @@ func aStoppedPortIsLearnedFrom(t *testing.T) {
 
 // Where the network answers nothing that begins as a call does, the port after
 // such a one does not: after the second time none does, and ports are counted.
-func TestCallsThatAreNotAnswered(t *testing.T) { bothWays(t, callsThatAreNotAnswered) }
-
-func callsThatAreNotAnswered(t *testing.T) {
+func TestCallsThatAreNotAnswered(t *testing.T) {
 	const most = 24
 	s := newServerOf(t, 40, func(n int, call bool) bool { return call || n > most })
 	l, m := NewLimits(Learned{}, nil, nil), &wire.Meter{}
@@ -433,9 +403,7 @@ func callsThatAreNotAnswered(t *testing.T) {
 
 // Nothing is learned where the next port is silent as well, the line
 // stalling, nor where the port said to be stopped answers after all.
-func TestAStallTeachesNothing(t *testing.T) { bothWays(t, aStallTeachesNothing) }
-
-func aStallTeachesNothing(t *testing.T) {
+func TestAStallTeachesNothing(t *testing.T) {
 	var mu sync.Mutex
 	stalls := false
 	s := newServerOf(t, 6, func(int, bool) bool { mu.Lock(); defer mu.Unlock(); return stalls })
@@ -609,9 +577,7 @@ func TestHopperCloses(t *testing.T) {
 // Ports that begin with what was written for the network are counted from the first that
 // was stopped, and none begins as a call does, where those of the other ways do. A way of
 // its own has its own Limits: what stops its ports says nothing of the others'.
-func TestPortsOfItsOwnAreCounted(t *testing.T) { bothWays(t, portsOfItsOwnAreCounted) }
-
-func portsOfItsOwnAreCounted(t *testing.T) {
+func TestPortsOfItsOwnAreCounted(t *testing.T) {
 	const most = 24
 	s := newServerOf(t, 40, func(n int, _ bool) bool { return n > most })
 	kept := NewLimits(Learned{}, nil, nil).OwnFirst()

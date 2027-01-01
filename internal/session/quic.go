@@ -21,6 +21,7 @@ import (
 	"github.com/iprodev/novracore/internal/bbr"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/names"
+	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/phase"
 	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/sockmark"
@@ -84,6 +85,7 @@ type QUIC struct {
 	tunnel
 	names     *names.Resolver
 	limits    func() *udpway.Limits // transport.Env.PortLimits
+	sizes     func() *udpway.Sizes  // transport.Env.Sizes
 	firsts    func() transport.Firsts
 	below     transport.Stage
 	server    transport.Address
@@ -175,7 +177,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &QUIC{names: env.Names, limits: env.PortLimits, firsts: env.Firsts,
+	s := &QUIC{names: env.Names, limits: env.PortLimits, sizes: env.Sizes, firsts: env.Firsts,
 		below: below, server: server, ports: ports, every: every, first: opts.First, tls: cfg, obfs: opts.Obfs, keys: ks,
 		untrusted: untrusted, logger: logger.With("component", QUICName),
 	}
@@ -222,7 +224,7 @@ func (s *QUIC) socket(ctx context.Context, b beginning) (net.PacketConn, net.Add
 
 // hopper is the client's end of the server's ports.
 func (s *QUIC) hopper(ctx context.Context, b beginning) (*udpway.Hopper, error) {
-	c := udpway.HopperConfig{Ports: s.ports, Meter: wire.Of(ctx), Holds: true, Two: b.two}
+	c := udpway.HopperConfig{Ports: s.ports, Meter: wire.Of(ctx)}
 	goesFirst(&c, s.first, b)
 	if s.limits != nil {
 		c.Limits = s.limits()
@@ -279,13 +281,14 @@ func H3Config() *quic.Config {
 	}
 }
 
-// QUICConfig is how both ends set QUIC up for the session over it: as for
-// HTTP/3.
+// QUICConfig is how both ends set QUIC up for the session over it: as for HTTP/3, with packets that are
+// no larger than they have to be (udpway.Sizes). Scrambled they are not seen to be QUIC's, and the first
+// ones may have less than the 1200 bytes of QUIC's own rule.
 func QUICConfig(obfs bool) *quic.Config {
 	cfg := H3Config()
+	cfg.InitialPacketSize = udpway.PacketMost // and the scrambling's nonce
 	if obfs {
-		cfg.InitialPacketSize = 1200 // and the scrambling's nonce
-		cfg.MinInitialPacketSize = 800
+		cfg.MinInitialPacketSize = udpway.PacketLeast
 	}
 	return cfg
 }
@@ -339,7 +342,9 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 	}
 	pc = answers(pc, b)
 	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, peer, s.tls, QUICConfig(s.obfs != ""))
+	cfg := QUICConfig(s.obfs != "")
+	sized := s.sizing(cfg, b)
+	conn, err := tr.Dial(ctx, peer, s.tls, cfg)
 	if err != nil {
 		tr.Close()
 		pc.Close()
@@ -352,6 +357,7 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
 	phase.Mark(ctx, phase.Handshake)
+	sized.on(conn)
 	closeAll := func() {
 		conn.CloseWithError(0, "")
 		tr.Close()
@@ -362,18 +368,19 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 		closeAll()
 		return nil, fmt.Errorf("session quic: %w", err)
 	}
-	sc := QUICStream(conn, stream)
+	sc := quicStream{stream, conn, sized}
 	if dl, ok := ctx.Deadline(); ok {
 		sc.SetDeadline(dl)
 	}
 	stop := context.AfterFunc(ctx, func() { sc.SetDeadline(time.Now()) })
-	secure, agreed, err := s.keys.secure(sc)
+	secure, agreed, err := s.keys.offering(sc, offers|noise.SmallFirst)
 	stop()
 	sc.SetDeadline(time.Time{})
 	if err != nil {
 		closeAll()
 		return nil, handshakeError(ctx, err)
 	}
+	sized.takes(agreed&noise.SmallFirst != 0)
 	l := &leg{conn: secure, raw: sc, shown: b.name, close: func() {
 		sc.Close()
 		closeAll()
@@ -425,18 +432,19 @@ func (p peerFixed) SetWriteBuffer(n int) error {
 // quicStream is a QUIC stream as a connection.
 type quicStream struct {
 	*quic.Stream
-	conn *quic.Conn
+	conn  *quic.Conn
+	sized *sizing // of a client's; nil
 }
 
 // QUICStream makes a stream of conn a net.Conn.
-func QUICStream(conn *quic.Conn, s *quic.Stream) net.Conn { return quicStream{s, conn} }
+func QUICStream(conn *quic.Conn, s *quic.Stream) net.Conn { return quicStream{s, conn, nil} }
 
 func (s quicStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
 func (s quicStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 
 // sent implements sends.
 func (s quicStream) sent() []any {
-	return quicSent(s.conn, bbr.Name)
+	return append(quicSent(s.conn, bbr.Name), s.sized.said()...)
 }
 
 // quicSent is what the log says at the end of a way of what this end sent on its

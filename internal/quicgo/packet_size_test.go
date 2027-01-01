@@ -98,8 +98,8 @@ func TestSmallerPackets(t *testing.T) {
 			}
 			str.SetDeadline(time.Now().Add(10 * time.Second))
 			said := make([]byte, 20_000)
-			for _, most := range []int{0, 600, 700, 0} {
-				conn.SetMaxPacketSize(most)
+			for _, most := range []int{0, 600, 700, 1300, 0} {
+				conn.SetPacketSize(most)
 				out.largest()
 				if _, err := str.Write(said); err != nil {
 					t.Fatal(err)

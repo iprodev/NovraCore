@@ -178,7 +178,7 @@ type Conn struct {
 	mtuDiscoverer *mtuFinder // initialized after the first write at the configured Initial size
 
 	maxPayloadSizeEstimate atomic.Uint32
-	mostPacketSize         atomic.Uint32 // SetMaxPacketSize
+	packetSize             atomic.Uint32 // SetPacketSize
 
 	cryptoStreamHandler cryptoStreamHandler
 
@@ -3074,13 +3074,9 @@ func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
 }
 
 func (c *Conn) maxPacketSize() protocol.ByteCount {
-	if most := c.mostPacketSize.Load(); most > 0 {
-		return min(protocol.ByteCount(most), c.pathPacketSize())
+	if size := c.packetSize.Load(); size > 0 {
+		return protocol.ByteCount(size)
 	}
-	return c.pathPacketSize()
-}
-
-func (c *Conn) pathPacketSize() protocol.ByteCount {
 	if c.perspective == protocol.PerspectiveServer && c.peerParams.Load() == nil {
 		// Use 1200-byte server packets until we've received the client's transport parameters.
 		return protocol.MinInitialPacketSize

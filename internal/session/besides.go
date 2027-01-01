@@ -70,7 +70,7 @@ func firstMade[T any](ctx context.Context, begins []beginning, dial func(context
 		i := len(tried)
 		a := &attempt{of: i % len(begins), began: time.Now()}
 		b := begins[a.of]
-		b.two, b.again = i > 0, i >= len(begins)
+		b.again, b.beside = i >= len(begins), i/len(begins)%2 == 1
 		b.answered = sync.OnceFunc(func() {
 			a.answered.Store(true)
 			select {

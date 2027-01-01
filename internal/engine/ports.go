@@ -43,16 +43,19 @@ type learnedLimits struct {
 	// ports are of what goes over QUIC or HTTP/3, and conns of what goes over TCP or HTTP/3.
 	ports learnedBy[*portsThere, keptWays[udpway.Learned]]
 	conns learnedBy[*connsThere, keptWays[limits.Learned]]
+	// sizes are how large the packets are that go over QUIC.
+	sizes learnedBy[*sizesThere, keptWays[udpway.Sized]]
 	// seats count the connections there are over each way of a server (seatsOf).
 	seats map[string]*transport.Seats
 }
 
-// What is learned of each way's ports and connections is kept under portsName and connsName
-// between runs. Up to core v0.98.0 what was learned was of all the ways of a kind together,
+// What is learned of each way's ports, connections and packets is kept under portsName, connsName and
+// sizesName between runs. Up to core v0.98.0 what was learned was of all the ways of a kind together,
 // kept under oldPorts and oldConns and the kind: it is their first guess.
 const (
 	portsName = "ports-by-way"
 	connsName = "limits-by-way"
+	sizesName = "sizes-by-way"
 	oldPorts  = "ports"
 	oldConns  = "limits-"
 )
@@ -64,6 +67,9 @@ type portsThere struct {
 	kinds  map[string][]*udpway.Limits // under mu
 	before func(kind string) udpway.Learned
 }
+
+// sizesThere is what was learned there of how large each way's packets are to be.
+type sizesThere = waysThere[*udpway.Sizes, udpway.Sized]
 
 type connsThere struct {
 	waysThere[*limits.Limits, limits.Learned]
@@ -299,6 +305,30 @@ func (e *Engine) limitsOf(network string, c config.Chain) *limits.Limits {
 	return way
 }
 
+// sizesOf is how large the packets are to be that go over c's way on network, as far as it was learned
+// there; nil where nothing is to be.
+func (e *Engine) sizesOf(network string, c config.Chain) *udpway.Sizes {
+	if _, ok := quicKind(c); !ok || !e.learnsTo(c.Peer()) {
+		return nil
+	}
+	p := &e.limits
+	p.mu.Lock()
+	if p.sizes.begin == nil {
+		p.sizes.name = sizesName
+		p.sizes.begin = func(_ string, kept keptWays[udpway.Sized], keep func()) *sizesThere {
+			return &sizesThere{kept: kept, keep: keep}
+		}
+	}
+	p.mu.Unlock()
+	there := p.sizes.here(e, network)
+	there.mu.Lock()
+	defer there.mu.Unlock()
+	way, _ := there.ofLocked(c.Digest(), func(kept udpway.Sized, keep func()) *udpway.Sizes {
+		return udpway.NewSizes(kept, e.log.With("chain", c.Stages()), keep)
+	})
+	return way
+}
+
 // seatsOf counts the connections over c's way of its server, which may let the device have
 // only so many at once: with all that go over it, however they begin.
 func (e *Engine) seatsOf(c config.Chain) *transport.Seats {
@@ -332,6 +362,7 @@ func (e *Engine) learns(env transport.Env, c config.Chain) transport.Env {
 	if _, ok := quicKind(c); ok || warpKind(c) != "" {
 		env.PortLimits = ports
 	}
+	env.Sizes = func() *udpway.Sizes { return e.sizesOf(e.networkNow(), c) }
 	env.Firsts = e.firstsOf(c)
 	if kind, over3 := limitKind(c); kind != "" {
 		if over3 {
