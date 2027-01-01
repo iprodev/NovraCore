@@ -770,6 +770,25 @@ func (r *rule) stops(since time.Time) []float64 {
 	return at
 }
 
+// list writes what became of each connection to the file that NETLAB_FLOWS names, if any.
+func (r *rule) list() {
+	to := os.Getenv("NETLAB_FLOWS")
+	if to == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out strings.Builder
+	for _, f := range r.all {
+		stopped := ""
+		if !f.stoppedAt.IsZero() {
+			stopped = fmt.Sprintf(", stopped after %.3f s", f.stoppedAt.Sub(f.began).Seconds())
+		}
+		fmt.Fprintf(&out, "FLOW %s proto %d %s to %s: %d up, %d down, dead %v%s\n", f.began.Format("15:04:05.000"), f.proto, f.client, f.server, f.up, f.down, f.dead, stopped)
+	}
+	os.WriteFile(to, []byte(out.String()), 0o644)
+}
+
 // told is what became of the connections, in short.
 func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 	r.mu.Lock()

@@ -1,1 +1,1 @@
-turns:count:108,new,ahead:4 turns:count26:108,new,ahead:2 turns:deadcount:108,new,ahead:2 turns:hard:new,ahead:2 turns:time:108,new,ahead:1 turns:downcount:108,new,ahead:1 turns:upcount:108,new,ahead:1 v:new
+kept1 kept2 kept3 kept4 kept5 kept6 slow1 slow2 slow3 v:trace turns:count:108,new:4 turns:count26:108,new:2 turns:deadcount:108,new:2 turns:hard:108,new:1 turns:time:108,new:1 turns:downcount:108,new:1 turns:upcount:108,new:1 turns:well:108,new:1

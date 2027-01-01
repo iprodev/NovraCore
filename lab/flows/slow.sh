@@ -3,6 +3,7 @@
 # did that took longer than LIMIT seconds: all there is in their log until then. With KEEP the phone is
 # the same all along.
 cd "$(dirname "$0")"; v=$1 n=$2 N=$3 most=$4; shift 4
+export NETLAB_FLOWS=/tmp/novra-flows.txt
 for i in $(seq "$N"); do
   d=$L/h-$n-$v${KEEP:-"-$i"}
   [ -n "$KEEP" ] && [ "$i" -gt 1 ] || python3 prep.py "$L/learn" "$d" ${LEARNED-2 64}
@@ -13,6 +14,7 @@ for i in $(seq "$N"); do
   if [ -z "$took" ] || python3 -c "import sys; sys.exit(0 if $took > $most else 1)"; then
     echo "SLOW $n-$v-$i $s"
     cut -c1-200 /tmp/novra-trace.txt | head -500
+    cat /tmp/novra-flows.txt
   fi
   rm -f "$L/out/$n-$v-$i.log"
 done

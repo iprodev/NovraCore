@@ -573,6 +573,7 @@ func run(o *options) error {
 		}
 		saysSilence(b)
 		sb, _ := os.ReadFile(filepath.Join(work, "server.log"))
+		o.rule.list()
 		told, _, _, _ := o.rule.told(time.Time{})
 		if !o.verbose {
 			why := regexp.MustCompile(`(?m)level=ERROR.*$`).Find(b)
@@ -1439,6 +1440,7 @@ func report(o *options, u *user, l *line, log []byte, connected time.Duration, s
 	}
 	fmt.Printf("%-34s messages %5.1f %% (mid %.2f s, 95 %% %.2f s)  pages %d, %d not whole, mid %.2f s, 90 %% %.2f s  %4.0f KB/s  connected in %.2f s  up %d KB, down %d KB\n",
 		o.name, share, mid(took, 0.5), mid(took, 0.95), len(pages), unfinished, mid(pages, 0.5), mid(pages, 0.9), float64(u.bytes.Load())/1000/o.lasts.Seconds(), connected.Seconds(), l.up.bytes.Load()/1000, l.down.bytes.Load()/1000)
+	o.rule.list()
 	told, conns, stopped, calls := o.rule.told(since.Add(-time.Hour))
 	told += fmt.Sprintf("; %d packets", l.packets.Load()-l.before)
 	if o.results != "" {
