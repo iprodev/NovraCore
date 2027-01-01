@@ -23,6 +23,9 @@ nets = {
     'connects2': ('connects', '20 2', hard),
     'connects3': ('connects', '20 2', hard),
     'connectsback': ('connects', '20 2', hard + ' -dead-back'),
+    'connectseach': ('connects', '20 2', hard + ' -nat-each'),
+    'connectseach2': ('connects', '20 2', hard + ' -nat-each'),
+    'connectseach3': ('connects', '20 2', hard + ' -nat-each'),
     'connectswell': ('connects', '12 2', ''),
     'connectsshut': ('connects', '2 2', '-dead 1'),
 }
