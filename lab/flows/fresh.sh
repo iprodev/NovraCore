@@ -15,3 +15,10 @@ t = open(sys.argv[1]).read().splitlines()
 ok = sorted(float(m[1]) for l in t if (m := re.search(r'connected in ([\d.]+) s', l)))
 print('RESULT %s: %d of %d connected; mid %.2f s, latest %.2f s; %s' % (sys.argv[2], len(ok), len(t), ok[len(ok) // 2] if ok else 0, ok[-1] if ok else 0, ' '.join('%.1f' % x for x in ok)))
 P
+# What the slowest did.
+for l in "$L/out/$n-$v"-slow*.log; do
+  [ -s "$l" ] || continue
+  i=${l##*slow}; s=$(sed -n "${i%.log}p" "$out" | grep -oE 'not connected|connected in [0-9.]+ s')
+  grep -qE 'not connected|in ([6-9]|[0-9]{2,})\.' <<< "$s" && { echo "SLOW $n-$v-${i%.log} $s"; cut -c12-400 "$l" | head -60; }
+done
+exit 0

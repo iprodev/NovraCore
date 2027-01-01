@@ -1,3 +1,6 @@
-# Three in ten of all packets lost on the way up: with the search for a size, without it, and v0.108.0.
-108+80,new+new,nosize+new 5 3 loss30
-108+80,new+new,nosize+new 3 3 newloss30
+# The branch as it goes out, beside v0.108.0.
+108+80,new+new 1 3 well5 well12 large5 large12 newwell
+108+80,new+new 1 2 kept5 kept12 smaller12 quiet5 quiet12
+108+80,new+new 2 1 fresh
+new+new 6 3 freshsmall
+108+80,new+new 1 3 full loss10 loss20 time few hard uptime downtime chatloss
