@@ -53,10 +53,11 @@ type CDNScanOptions struct {
 	// the profile's first.
 	Chain int
 	// Ranges are where to search, as prefixes (CIDR); Cloudflare's if
-	// empty.
+	// empty, with a share of the tries in each of cleanRanges.
 	Ranges []string
 	// Tries is how many addresses are tried: 400 if 0, at most
-	// MaxCDNTries. Each is in another /24 where there are enough.
+	// MaxCDNTries. Each is in another /24 where there are enough, and
+	// where there are not there are more in each.
 	Tries int
 	// Want is how many of the soonest are checked whole: 8 if 0.
 	Want int
@@ -80,6 +81,16 @@ var CloudflareRanges = []string{
 	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
 	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
 }
+
+// cleanRanges are searched for certain by a search that is not told where to: each has one in
+// cleanShare of the tries, and the rest are anywhere in CloudflareRanges. By chance alone a /24 has
+// its turn in one search of fifteen, and these are worth one in each: at every address of the two
+// small ones the CDN answers for the names it has, and at three in five of the large one's, where of
+// all of Cloudflare's it does at two in five (from GitHub's machines, 300 addresses of each range,
+// January 2027).
+var cleanRanges = []string{"104.16.0.0/12", "172.64.155.0/24", "104.18.128.0/20"}
+
+const cleanShare = 10
 
 // Errors of ScanCDN.
 var (
@@ -133,8 +144,32 @@ func cdnChain(p config.Profile, index int) (int, config.Chain, error) {
 	return first, p.Chains[first], nil
 }
 
+// cleanCandidates picks n addresses of Cloudflare's for a search that is not told where to search.
+func cleanCandidates(n int) []netip.Addr {
+	out := make([]netip.Addr, 0, n)
+	seen := make(map[netip.Addr]bool, n)
+	add := func(ranges []string, n int) {
+		some, _ := cdnCandidates(ranges, n)
+		for _, a := range some {
+			if !seen[a] {
+				seen[a] = true
+				out = append(out, a)
+			}
+		}
+	}
+	for _, r := range cleanRanges {
+		add([]string{r}, n/cleanShare)
+	}
+	for len(out) < n {
+		add(CloudflareRanges, n-len(out))
+	}
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out
+}
+
 // cdnCandidates picks n addresses in ranges, each in another /24 while
-// there are enough of them (an IPv6 prefix counts as 256 of them).
+// there are enough of them (an IPv6 prefix counts as 256 of them); then
+// more in each, until there are n or all there are.
 func cdnCandidates(ranges []string, n int) ([]netip.Addr, error) {
 	type block struct {
 		prefix netip.Prefix
@@ -164,9 +199,7 @@ func cdnCandidates(ranges []string, n int) ([]netip.Addr, error) {
 	// Which blocks, by their number across all ranges.
 	var picks []int
 	if n >= total {
-		for i := range total {
-			picks = append(picks, i)
-		}
+		picks = rand.Perm(total)
 	} else {
 		seen := make(map[int]bool, n)
 		for len(picks) < n {
@@ -176,50 +209,57 @@ func cdnCandidates(ranges []string, n int) ([]netip.Addr, error) {
 			}
 		}
 	}
-	out := make([]netip.Addr, 0, len(picks))
-	for _, i := range picks {
-		for _, b := range blocks {
-			if i >= b.count {
-				i -= b.count
-				continue
+	out := make([]netip.Addr, 0, n)
+	seen := make(map[netip.Addr]bool, n)
+	from := rand.Uint32()
+	for turn := uint32(0); len(out) < n && turn < 256; turn++ {
+		for _, i := range picks {
+			if len(out) == n {
+				break
 			}
-			out = append(out, cdnPick(b.prefix, i))
-			break
+			for _, b := range blocks {
+				if i >= b.count {
+					i -= b.count
+					continue
+				}
+				if a, ok := cdnPick(b.prefix, i, from, turn); ok && !seen[a] {
+					seen[a] = true
+					out = append(out, a)
+				}
+				break
+			}
 		}
 	}
 	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	return out, nil
 }
 
-// cdnPick is an address in p: in its i-th /24 for IPv4, at random for the
-// rest. Addresses ending in 0 or 255 are not picked where there is room.
-func cdnPick(p netip.Prefix, i int) netip.Addr {
+// cdnPick is an address in p for a turn. For IPv4 it is in p's i-th /24, where each turn has another,
+// the first one that from says, until there are no more; addresses ending in 0 or 255 are not picked
+// where there is room. For IPv6 it is any.
+func cdnPick(p netip.Prefix, i int, from, turn uint32) (netip.Addr, bool) {
 	a := p.Addr().As16()
-	bits := p.Bits()
-	if p.Addr().Is4() {
-		bits += 96
-		if p.Bits() < 24 {
-			base := uint32(a[12])<<24 | uint32(a[13])<<16 | uint32(a[14])<<8
-			base += uint32(i) << 8
-			a[12], a[13], a[14] = byte(base>>24), byte(base>>16), byte(base>>8)
-			bits = 96 + 24
+	if !p.Addr().Is4() {
+		// Random bits after the prefix's.
+		for k := p.Bits(); k < 128; k++ {
+			if rand.IntN(2) == 1 {
+				a[k/8] |= 1 << (7 - k%8)
+			}
 		}
+		return netip.AddrFrom16(a), true
 	}
-	// Random bits after the prefix's.
-	for k := bits; k < 128; k++ {
-		if rand.IntN(2) == 1 {
-			a[k/8] |= 1 << (7 - k%8)
-		}
+	first := uint32(a[12])<<24 | uint32(a[13])<<16 | uint32(a[14])<<8 | uint32(a[15])
+	room := uint32(1) << (32 - p.Bits()) // of what there is of a /24
+	if p.Bits() <= 24 {
+		first += uint32(i)<<8 + 1
+		room = 254
 	}
-	addr := netip.AddrFrom16(a)
-	if p.Addr().Is4() {
-		addr = addr.Unmap()
-		if b := addr.As4(); bits <= 120 && (b[3] == 0 || b[3] == 255) {
-			b[3] = byte(1 + rand.IntN(254))
-			addr = netip.AddrFrom4(b)
-		}
+	if turn >= room {
+		return netip.Addr{}, false
 	}
-	return addr
+	// From one to the next in steps of a prime that is no divisor of room, so that each comes once.
+	at := first + ((from+uint32(i)*7919)%room+turn*89)%room
+	return netip.AddrFrom4([4]byte{byte(at >> 24), byte(at >> 16), byte(at >> 8), byte(at)}), true
 }
 
 // ScanCDN starts a search for addresses of a CDN that work where its name
@@ -244,13 +284,11 @@ func (e *Engine) ScanCDN(p config.Profile, o CDNScanOptions) error {
 	if o.URL == "" {
 		o.URL = DefaultPingURL
 	}
-	ranges := o.Ranges
-	if len(ranges) == 0 {
-		ranges = CloudflareRanges
-	}
-	candidates, err := cdnCandidates(ranges, o.Tries)
-	if err != nil {
-		return fmt.Errorf("engine: %w", err)
+	candidates := cleanCandidates(o.Tries)
+	if len(o.Ranges) > 0 {
+		if candidates, err = cdnCandidates(o.Ranges, o.Tries); err != nil {
+			return fmt.Errorf("engine: %w", err)
+		}
 	}
 	_, server, err := nsession.CDNWay(c.Session.Options)
 	if err != nil {

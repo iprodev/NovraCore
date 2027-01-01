@@ -51,23 +51,81 @@ func TestCDNCandidates(t *testing.T) {
 		blocks[block] = true
 	}
 
-	// Fewer blocks than asked for: each once.
-	got, err = cdnCandidates([]string{"10.0.0.0/23", "10.9.9.9/32"}, 50)
-	if err != nil || len(got) != 3 {
-		t.Fatalf("%v %v", got, err)
+	// Fewer blocks than asked for: more in each, and no address twice, until there are as many, or
+	// all there are.
+	in := func(r string, got []netip.Addr) (n int) {
+		for _, a := range got {
+			if netip.MustParsePrefix(r).Contains(a) {
+				n++
+			}
+		}
+		return n
 	}
-	seen := map[string]bool{}
-	for _, a := range got {
-		seen[netip.PrefixFrom(a, 24).Masked().String()] = true
-	}
-	if !seen["10.0.0.0/24"] || !seen["10.0.1.0/24"] || !seen["10.9.9.0/24"] {
-		t.Fatalf("blocks %v", seen)
+	for _, c := range []struct {
+		ranges []string
+		n      int
+		want   map[string]int // in each, at the least; no others
+	}{
+		{[]string{"192.0.2.0/24"}, 40, map[string]int{"192.0.2.0/24": 40}},
+		{[]string{"192.0.2.0/24"}, 400, map[string]int{"192.0.2.0/24": 254}},
+		{[]string{"198.18.0.0/23", "192.0.2.9/32"}, 50, map[string]int{"198.18.0.0/24": 24, "198.18.1.0/24": 24, "192.0.2.9/32": 1}},
+		{[]string{"192.0.2.8/30", "192.0.2.9/32"}, 50, map[string]int{"192.0.2.8/30": 4}},
+		{[]string{"198.18.0.0/20"}, 40, map[string]int{"198.18.0.0/21": 16, "198.18.8.0/21": 16}},
+	} {
+		got, err := cdnCandidates(c.ranges, c.n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen, total := map[netip.Addr]bool{}, 0
+		for _, a := range got {
+			if seen[a] {
+				t.Errorf("%v, %d: %s twice", c.ranges, c.n, a)
+			}
+			seen[a] = true
+		}
+		for r, least := range c.want {
+			n := in(r, got)
+			if total += n; n < least {
+				t.Errorf("%v, %d: %d in %s, want %d", c.ranges, c.n, n, r, least)
+			}
+		}
+		if total != len(got) || len(got) > c.n {
+			t.Errorf("%v, %d: %d, of which %d are where they are to be", c.ranges, c.n, len(got), total)
+		}
 	}
 	if got, _ := cdnCandidates([]string{"2606:4700::/32"}, 3); len(got) != 3 || !got[0].Is6() {
 		t.Fatalf("IPv6: %v", got)
 	}
 	if _, err := cdnCandidates([]string{"104.16.0.0"}, 3); err == nil {
 		t.Fatal("an address taken for a range")
+	}
+}
+
+// A search that is not told where to search has a tenth of its tries in each of cleanRanges, however
+// small that is, and is as large as it is to be.
+func TestCleanCandidates(t *testing.T) {
+	for _, n := range []int{5, 100, 400, MaxCDNTries} {
+		for range 20 {
+			got := cleanCandidates(n)
+			seen := map[netip.Addr]bool{}
+			for _, a := range got {
+				seen[a] = true
+			}
+			if len(got) != n || len(seen) != n {
+				t.Fatalf("%d candidates, %d of them different, want %d", len(got), len(seen), n)
+			}
+			for _, r := range cleanRanges {
+				in, least := 0, min(n/cleanShare, 254)
+				for a := range seen {
+					if netip.MustParsePrefix(r).Contains(a) {
+						in++
+					}
+				}
+				if in < least {
+					t.Fatalf("%d of %d in %s, want %d", in, n, r, least)
+				}
+			}
+		}
 	}
 }
 

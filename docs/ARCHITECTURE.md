@@ -1545,7 +1545,9 @@ bytes:
   each had its turn it is waited for three seconds, or four times as long as
   those took, and not for the minute that making a way is given (core
   v0.107.0). `cdn.scan` looks for such
-  addresses in the CDN's ranges (Cloudflare's by default): a handshake
+  addresses in the CDN's ranges (Cloudflare's by default, with a tenth of
+  the tries in each of three ranges where more answer: by chance a /24 has
+  its turn in one search of fifteen, core v0.109.0): a handshake
   for the name at each of a few hundred, in as many /24s, then the way
   itself carried through the soonest. An XHTTP way through a CDN takes
   `clean` addresses as well (core v0.76.0), over HTTP/2 and HTTP/3 (the
