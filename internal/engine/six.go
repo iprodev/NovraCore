@@ -23,9 +23,10 @@ import (
 // IPv6 from one that has none it reaches nothing. An application would hear so at once, and use
 // IPv4, were it not that a connection is taken here first where a rule goes by names, to see which
 // it wants: one that tries IPv6 first, as many do, finds a site that takes its connection and then
-// closes it. So a site that goes directly has no IPv6 address on such a network (inVain); and one
-// whose IPv6 address an application has all the same, from a resolver of its own or from the network
-// the device was on before, is reached at its IPv4 addresses, by the name it is asked for (overIPv4).
+// closes it. So a site that goes directly has no IPv6 address on such a network (inVain). An
+// application may have one all the same, from the network the device was on before, which the system
+// remembers it from, or from a resolver of its own: the site is reached at its IPv4 addresses then,
+// by the name it is asked for (overIPv4).
 
 // hasIPv6 is sockmark.HasIPv6 (a variable for tests).
 var hasIPv6 = sockmark.HasIPv6
@@ -52,7 +53,7 @@ func (o *ownIPv6) now() bool {
 
 // inVain reports whether an application would look for name in vain at addrs, IPv6 addresses it has:
 // the rules send a connection to one of them directly, and the network the device is on has no IPv6.
-// One on the local network is no matter of whether it has.
+// An address on the local network is found whether it has or not.
 func (r *routed) inVain(name string, addrs []netip.Addr) bool {
 	return slices.ContainsFunc(addrs, func(a netip.Addr) bool {
 		return sockmark.Global6(a) && r.router.RouteNamed("tcp", transport.AddressFromAddrPort(netip.AddrPortFrom(a, 443)), name).Action == router.Direct
@@ -78,9 +79,6 @@ func (r *routed) overIPv4(ctx context.Context, q router.Query) (to []router.Quer
 	for _, a := range addrs {
 		q.Dst = transport.AddressFromAddrPort(netip.AddrPortFrom(a, q.Dst.Port()))
 		to = append(to, q)
-	}
-	if len(to) > 0 {
-		r.log.Debug("an IPv6 address on a network without IPv6: the site is reached over IPv4", "name", q.Name)
 	}
 	return to
 }
