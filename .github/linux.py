@@ -81,6 +81,25 @@ for n in sys.argv[1:]:
         except socket.gaierror as e: r='none'
         print('      %-18s %-5s %s'%(n,w,r))
 '''
+# many names and many connections one after another, each from a port of its own: what takes long is shown
+STRESS='''
+import os,socket,struct,sys,time
+kind,name,at,n=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]); slow=[]; lost=0; began=time.time()
+for i in range(n):
+    t=time.time()
+    if kind=='name':
+        typ=(1,28,65)[i%%3]; q=struct.pack('>HHHHHH',i%%65536,0x100,1,0,0,0)+b''.join(bytes([len(p)])+p.encode() for p in name.split('.'))+struct.pack('>BHH',0,typ,1)
+        s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3); s.connect((at,53)); who=s.getsockname()
+        try: s.send(q); s.recv(4096)
+        except OSError: lost+=1
+    else:
+        s=socket.socket(socket.AF_INET6 if ':' in at else socket.AF_INET); s.settimeout(16)
+        try: s.connect((at,443)); who=s.getsockname()
+        except OSError: lost+=1
+    took=time.time()-t; s.close()
+    if took>.15: slow.append('%%.2f s at %%.3f (number %%d, port %%d)'%%(took,t,i,who[1]))
+print('   %%-5s %%-18s %%-16s %%d in %%.1f s, %%d lost, slow: %%d %%s'%%(kind,name,at,n,time.time()-began,lost,len(slow),'; '.join(slow[:12])),flush=True)
+'''.replace('%%','%')
 def clean():
     for n in ('nclient','nserver'):
         for x in sh('ip','netns','pids',n,check=False).stdout.split():
@@ -162,6 +181,23 @@ def main(version):
                 runs[-1][2]+=1
             print('   from then on %s, one that %-5s: %s'%(where,w,', '.join('%s ×%d from %.1f s'%(r,k,at) for at,r,k in runs)),flush=True)
     if sh(*C,'python3','-c','import socket; socket.gethostbyname("site.inside.test")',check=False).returncode: print('the network\'s resolver is not asked:',sh('ls','-la','/etc/resolv.conf',check=False).stdout,sh(*C,'cat','/etc/resolv.conf',check=False).stdout); clean(); sys.exit(1)
+    if os.environ.get('STRESS'):
+        "nothing but names and connections, and for what took long the packets on the device"
+        k=int(os.environ['STRESS'])
+        for where,i in (('wifi',0),('mobile',1)):
+            on(i); time.sleep(3); print('  ',where)
+            for n in SITES:
+                time.sleep(31) # names count for half a minute among the flows there may be at once
+                print(sh(*C,'python3','-c',STRESS,'name',n,'203.0.113.5%d'%(3+i),'1200').stdout,end='',flush=True)
+                for at in SITES[n]:
+                    dump=d+'/dump'; td=subprocess.Popen([*C,'tcpdump','-i','novranm0','-n','-tt','-l','-s','100','tcp port 443'],stdout=open(dump,'w'),stderr=subprocess.DEVNULL); time.sleep(1)
+                    out=sh(*C,'python3','-c',STRESS,'conn',n,at,str(k)).stdout; time.sleep(.5); td.terminate(); td.wait(); print(out,end='',flush=True)
+                    for port in re.findall(r'port (\d+)',out)[:2]:
+                        for l in [l for l in open(dump).read().splitlines() if '.%s '%port in l or '.%s:'%port in l][:14]: print('        ',l[:170],flush=True)
+        for l in read().splitlines():
+            if 'level=WARN' in l or 'level=ERROR' in l: print('  ',l[l.index('level='):][:230])
+        for p in procs: p.terminate()
+        clean(); return
     pages('wifi'); over('on mobile',1); pages('mobile'); over('on wifi',0)
     for _ in range(int(os.environ.get('CHANGES','0'))): over('on mobile',1); over('on wifi',0)
     for l in read().splitlines():
