@@ -210,7 +210,8 @@ type Sizer struct {
 
 	size int // of the large packets
 	less int // what is tried; 0, nothing
-	// alone: all are of less now, was of those of size having been lost when they were not.
+	// alone: all are of less now, was of those of size having been lost when they were not; none, where
+	// the connection began so.
 	alone        bool
 	was          share
 	large, small share
@@ -222,16 +223,16 @@ type Sizer struct {
 
 // For returns what finds it out for one connection, whose packets are to have size bytes once it is
 // made, and whose first ones have first (First); set has the next be of no more than so many. Where the
-// first ones are smaller, as another's were not answered, both sizes are tried from the beginning: where
-// nothing large gets through nothing would be heard of what is lost. It is nil where nothing is to be
-// learned.
+// first ones are smaller, as another's were not answered, all are to begin with, and then both are tried:
+// where nothing large gets through nothing would be heard of what is lost. It is nil where nothing is to
+// be learned.
 func (s *Sizes) For(size, first int, set func(bytes int)) *Sizer {
 	if s == nil {
 		return nil
 	}
 	z := &Sizer{of: s, set: set, size: size}
 	if first < size {
-		z.less = first
+		z.less, z.alone = first, true
 	}
 	return z
 }
@@ -291,9 +292,11 @@ func (z *Sizer) Told(rtt time.Duration) {
 			return
 		}
 		switch {
+		case z.was.all == 0:
+			z.alone = false
 		case z.small.of() <= z.was.of()/2:
 			z.of.found(z.less, z.small, z.size, z.was)
-			z.size, z.less, z.alone = z.less, 0, false
+			z.size, z.less, z.alone, z.was = z.less, 0, false, share{}
 		case z.slow():
 			z.leave()
 		default:
