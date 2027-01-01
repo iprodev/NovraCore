@@ -108,6 +108,16 @@ func (p *Pace) send(ctx context.Context, send func() error) error {
 	return send()
 }
 
+// again notes that a handshake goes now that went before, and is taken only now: the next
+// comes no sooner after it than after any.
+func (p *Pace) again() {
+	if p != nil {
+		p.mu.Lock()
+		p.last = time.Now()
+		p.mu.Unlock()
+	}
+}
+
 // Probe starts a handshake with the endpoint and returns how long the
 // response took.
 func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Duration, error) {
@@ -210,6 +220,7 @@ func (p *Prober) Probe(ctx context.Context, endpoint netip.AddrPort) (time.Durat
 			// As the tunnel does (Tagged).
 			withCookie(msg, cookie)
 			baked = true
+			p.Pace.again()
 			if err := send(); err != nil {
 				return 0, err
 			}

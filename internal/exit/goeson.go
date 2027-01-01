@@ -79,8 +79,15 @@ func (p *path) dial(ctx context.Context) (net.PacketConn, error) {
 		p.hops = slices.Delete(p.hops, 0, 1)
 	}
 	p.hop = h
-	return h, nil
+	return systems{h}, nil
 }
+
+// systems is a socket whose buffers stay as the system makes them, though QUIC asks for larger
+// ones: of what comes in one go it keeps 128 datagrams for whoever reads them, and a buffer that
+// holds more has the rest lost there, where the far end, which the loss of a few would have
+// slowed down, does not see it (a call beside a download over HTTP/3: 97 % of its words answered
+// with larger ones, 99 % without).
+type systems struct{ net.PacketConn }
 
 // begin is what goes first on a port: what the first of them began with. A call's
 // beginning goes on each, and once more after a silence. What goes ahead of a

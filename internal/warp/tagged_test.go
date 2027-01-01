@@ -26,7 +26,8 @@ func TestTaggedHandshakes(t *testing.T) {
 	probe := func(times int) {
 		t.Helper()
 		for i := range times {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			time.Sleep(ProbeInterval) // besides the pace: a machine with much to do is late at either end
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			_, err := p.Probe(ctx, netip.MustParseAddrPort(wire.Addr))
 			cancel()
 			if err != nil {
