@@ -1573,9 +1573,31 @@ bytes:
   each had its turn it is waited for three seconds, or four times as long as
   those took, and not for the minute that making a way is given (core
   v0.107.0). `cdn.scan` looks for such
-  addresses in the CDN's ranges (Cloudflare's by default): a handshake
-  for the name at each of a few hundred, in as many /24s, then the way
-  itself carried through the soonest. An XHTTP way through a CDN takes
+  addresses in the CDN's ranges (Cloudflare's by default, with a tenth of
+  the tries in each of three ranges where more answer: by chance a /24 has
+  its turn in one search of fifteen, core v0.109.0). It asks first
+  whether the CDN answers at each of a few hundred, in as many /24s, and
+  for that it does not show the server's name, which may be what is
+  stopped, but one that filters let through: the decoys' names, in the
+  order they have on the network, the next of them where none of the first
+  32 addresses answers, and last the server's own, whole and then cut in
+  two, for a CDN that has none of the others. Then the way itself is
+  carried through the soonest, 128 KiB of it, in every form that the
+  server has it in, until eight addresses carried it or 24 were tried. A
+  form that was carried goes first at the next address; another takes the
+  place of one that was cut or heard nothing; and where the CDN answers
+  and does not have the server there (403) the next address has its turn.
+  Where the network stops every connection to the CDN after its first
+  packets, and none carries so much, the addresses at which the server
+  answered are kept: short connections do with them. Among 400 addresses
+  of which 120 are open it finds eight in 32 s where nothing is stopped,
+  in 33 to 41 s where the name is, and in 41 s where every connection is
+  soon; before core v0.109.0 it asked for the server's name alone, and
+  found none in either. (At Cloudflare itself, from GitHub's machines in
+  January 2027, the same 221 of 400 addresses answered for each of four
+  names that decoys show and for a server's own, and 9 of them did not
+  have the server; a search found eight in 18 s, and in 24 s where the
+  name was cut.) An XHTTP way through a CDN takes
   `clean` addresses as well (core v0.76.0), over HTTP/2 and HTTP/3 (the
   address that answered last kept for each on its own).
 - **The name encrypted, through a CDN** (ECH, core v0.76.0). The ways through

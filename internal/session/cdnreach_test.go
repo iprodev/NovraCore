@@ -183,18 +183,27 @@ func TestCDNProbe(t *testing.T) {
 	port, ca := fakeCDN(t, "127.0.0.2", host)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	raw := cdnOpts(t, map[string]any{"host": host, "ca": ca, "fragment": false})
-	took, err := CDNProbe(ctx, carrier.Direct{}, raw, mustAddr(t, "127.0.0.2:"+strconv.Itoa(port)))
-	if err != nil || took <= 0 {
-		t.Fatalf("probe: %v %v", took, err)
-	}
-	// Another name than the certificate's: no.
-	raw = cdnOpts(t, map[string]any{"host": "other.test", "ca": ca, "fragment": false})
-	if _, err := CDNProbe(ctx, carrier.Direct{}, raw, mustAddr(t, "127.0.0.2:"+strconv.Itoa(port))); err == nil {
-		t.Fatal("the CDN answered for a name it does not serve")
-	}
-	if _, err := CDNProbe(ctx, carrier.Direct{}, raw, mustAddr(t, "127.0.0.1:"+strconv.Itoa(closedPort(t)))); err == nil {
-		t.Fatal("an address where nothing listens")
+	at, decoys := mustAddr(t, "127.0.0.2:"+strconv.Itoa(port)), map[string]any{"as": "decoy"}
+	for _, tc := range []struct {
+		name    string
+		of      map[string]any // the way
+		ask     CDNAsk
+		at      transport.Address
+		answers bool
+	}{
+		{"as the way does", map[string]any{"host": host, "fragment": false}, CDNAsk{}, at, true},
+		{"for its own name, whole and in two", map[string]any{"host": host, "hello": decoys}, CDNAsk{Form: "whole"}, at, true},
+		{"cut", map[string]any{"host": host}, CDNAsk{Form: "split"}, at, true},
+		{"for another name, which the CDN has", map[string]any{"host": "other.test", "hello": decoys}, CDNAsk{Name: host, Form: "whole"}, at, true},
+		{"for one that it does not have", map[string]any{"host": host, "fragment": false}, CDNAsk{Name: "other.test", Form: "whole"}, at, false},
+		{"the way's own is not the CDN's", map[string]any{"host": "other.test", "fragment": false}, CDNAsk{}, at, false},
+		{"where nothing listens", map[string]any{"host": host, "fragment": false}, CDNAsk{}, mustAddr(t, "127.0.0.1:"+strconv.Itoa(closedPort(t))), false},
+	} {
+		tc.of["ca"] = ca
+		took, err := CDNProbe(ctx, transport.Env{}, carrier.Direct{}, cdnOpts(t, tc.of), tc.at, tc.ask)
+		if (err == nil) != tc.answers || tc.answers && took <= 0 {
+			t.Errorf("%s: %v after %v", tc.name, err, took)
+		}
 	}
 }
 
