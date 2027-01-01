@@ -49,6 +49,9 @@ const (
 	// likeMost is with how many distances known a server's is compared before it is
 	// measured in full.
 	likeMost = 2
+	// failsMost is how often in a row a name that got through lately has to fail for another
+	// to be tried ahead of it.
+	failsMost = 2
 	// keptRoads and keptNames are the most kept of each.
 	keptRoads = 32
 	keptNames = 64
@@ -125,11 +128,20 @@ type Ahead struct {
 	Rests   time.Time `json:"rests,omitzero"`
 }
 
-// Fared is when a name last got a connection through, and when one with it
-// was reset, or carried only its first packets.
+// Fared is when a name last got a connection through, when one with it
+// was reset, or carried only its first packets, and how often in a row it was since.
 type Fared struct {
 	Worked time.Time `json:"worked,omitzero"`
 	Failed time.Time `json:"failed,omitzero"`
+	Fails  int       `json:"fails,omitempty"`
+}
+
+// stands reports whether a name that fared so is still one that gets through: it did last, or
+// did lately and failed fewer than failsMost times since. One that fails once may have for
+// the line: a decoy that is lost ahead of the filter shows nothing, and the connection is
+// stopped for what comes behind it.
+func (f Fared) stands(now time.Time) bool {
+	return f.Worked.After(f.Failed) || !f.Worked.IsZero() && now.Sub(f.Worked) < failedFor && f.Fails < failsMost
 }
 
 // Road is how many routers there are to a server, when that was measured, and
@@ -223,9 +235,9 @@ func (k *Known) keepLocked() {
 	}
 }
 
-// Order is names in the order they are to be tried: the one that worked last
-// first, then those that have not failed lately, as they come, then the others,
-// the one that failed the longest ago first.
+// Order is names in the order they are to be tried: those that get through first, the one
+// that did last ahead (stands), then those that have not failed lately, as they come, then
+// the others, the one that failed the longest ago first.
 func (k *Known) Order(names []string) []string {
 	out := slices.Clone(names)
 	if k == nil {
@@ -236,7 +248,7 @@ func (k *Known) Order(names []string) []string {
 	now := time.Now()
 	place := func(n string) (int, int64) {
 		switch f := k.names.of[n]; {
-		case f.Worked.After(f.Failed):
+		case f.stands(now):
 			return 0, -f.Worked.UnixNano()
 		case f.Failed.IsZero() || now.Sub(f.Failed) >= failedFor:
 			return 1, 0
@@ -257,8 +269,19 @@ func (k *Known) Order(names []string) []string {
 func (k *Known) Worked(name string) { k.fared(name, true) }
 
 // Failed notes that one was reset, or carried only its first packets: another
-// name is tried first from now on.
+// name is tried first from now on, unless this one stands all the same.
 func (k *Known) Failed(name string) { k.fared(name, false) }
+
+// Stands reports whether name is known to get through there, for all that it may have failed
+// once since it did.
+func (k *Known) Stands(name string) bool {
+	if k == nil {
+		return false
+	}
+	k.names.mu.Lock()
+	defer k.names.mu.Unlock()
+	return k.names.of[name].stands(time.Now())
+}
 
 func (k *Known) fared(name string, worked bool) {
 	if k == nil || name == "" {
@@ -268,9 +291,10 @@ func (k *Known) fared(name string, worked bool) {
 	f, now := k.names.of[name], time.Now()
 	did := f.Worked.After(f.Failed)
 	if worked {
-		f.Worked = now
+		f.Worked, f.Fails = now, 0
 	} else {
 		f.Failed = now
+		f.Fails++
 	}
 	if len(k.names.of) >= keptNames {
 		clear(k.names.of)
@@ -340,9 +364,10 @@ func (k *Known) Left(names []string) bool {
 	}
 	k.names.mu.Lock()
 	defer k.names.mu.Unlock()
+	now := time.Now()
 	return slices.ContainsFunc(names, func(n string) bool {
 		f := k.names.of[n]
-		return f.Failed.IsZero() || f.Worked.After(f.Failed) || time.Since(f.Failed) >= failedFor
+		return f.Failed.IsZero() || f.stands(now) || now.Sub(f.Failed) >= failedFor
 	})
 }
 

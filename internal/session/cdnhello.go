@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -193,7 +194,7 @@ func begins(raw net.Conn, form string, fragment *tlsfrag.Fragment, ways func() t
 // eachName opens the session's own connection with once, which returns the name a
 // decoy showed on it, if one did, whatever became of it. Behind a decoy it may be
 // answered, and stopped with the few packets after: another name is shown then,
-// while there is one.
+// while there is one, or the same once more that got through lately (decoy.Known's Stands).
 func (s *helloTLS) eachName(ctx context.Context, once func(context.Context) (*leg, string, error)) (*leg, error) {
 	for tries := 1; ; tries++ {
 		l, shown, err := once(ctx)
@@ -202,7 +203,7 @@ func (s *helloTLS) eachName(ctx context.Context, once func(context.Context) (*le
 		}
 		ways := s.ways()
 		ways.NameFailed(shown)
-		if !ways.Known.Left(ways.Names) || tries >= len(ways.Names) {
+		if !ways.Known.Left(ways.Names) || tries > len(ways.Names) {
 			return nil, err
 		}
 	}
@@ -242,17 +243,18 @@ var (
 
 // behindDecoy makes TLS to at behind a decoy, with each name in turn until one gets
 // through: what worked last on the network first, by what is known as each has its
-// turn, as another address may have found which are stopped meanwhile.
+// turn, as another address may have found which are stopped meanwhile. One that got
+// through lately has a second turn ahead of the others.
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
 	if len(ways.Names) == 0 {
 		return s.tlsAt(ctx, at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
 	}
 	var errs []error
+	tried := ""
 	for left := ways.Names; len(left) > 0; {
 		left = ways.Known.Order(left)
 		name := left[0]
-		left = left[1:]
 		var err error
 		for range decoysFurther {
 			var conn net.Conn
@@ -278,6 +280,10 @@ func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protoc
 		if !anotherName(err) || ways.TTL == 0 && ways.Known.Rests() {
 			break
 		}
+		if tried == name || !ways.Known.Stands(name) {
+			left = slices.DeleteFunc(left, func(n string) bool { return n == name })
+		}
+		tried = name
 	}
 	return nil, "", errors.Join(errs...)
 }

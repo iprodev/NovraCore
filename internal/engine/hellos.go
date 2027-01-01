@@ -579,6 +579,8 @@ func (e *Engine) nameLeft(network string, c config.Chain, shown string) bool {
 func (e *Engine) helloNews(network string, c config.Chain, n transport.WayNews) bool {
 	network = cmp.Or(e.networkNow(), network)
 	switch {
+	case n.Lost && n.Shown != "" && n.Carried > carriedMuch:
+		// Whatever the network stopped it for, it was not the name.
 	case n.Lost && n.Counted && (n.Choked || n.Shown != "" && n.Received < transport.ProofSize && n.Lived < transport.YoungFor):
 		return e.helloStopped(network, c, n.Shown)
 	case n.Held && n.Received >= transport.ProofSize && roadOf(c) != none:
@@ -649,5 +651,9 @@ func (e *Engine) anotherName(network string, c config.Chain, ch *chain.Chain) bo
 	return true
 }
 
-// helloTries is how many names a way behind a decoy is made with in one try.
-const helloTries = 4
+// helloTries is how often a way behind a decoy is made in one try: with each of four names,
+// and once more with one that got through lately.
+const helloTries = 5
+
+// carriedMuch is how much a connection carried that was not stopped for the name it showed.
+const carriedMuch = 1 << 20
