@@ -329,7 +329,9 @@ func TestLiveLink(t *testing.T) {
 			t.Run(c.Session.Type+" "+form+", "+b.Name, func(t *testing.T) {
 				made := false
 				carries(t, transport.Env{Firsts: func() transport.Firsts {
-					return transport.Firsts{List: firsts.Read([]firsts.Beginning{b}), Fared: func(_ string, how transport.FirstFared, _ transport.Address) { made = made || how == transport.FirstMade }}
+					return transport.Firsts{List: firsts.Read([]firsts.Beginning{b}), Fared: func(_ string, how transport.FirstFared, _ transport.Address) {
+						made = made || how == transport.FirstMade
+					}}
 				}})
 				if !made {
 					t.Error("it is not said that the connection was made behind them")
