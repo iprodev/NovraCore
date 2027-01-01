@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""The real program on a real tunnel device, on a network with IPv6 (wifi), on one without (mobile), and
+from the one to the other and back: sites that go directly by their name, directly by their address, and
+through the tunnel, each with an address of both kinds. Needs root, and a kernel that has IPv6."""
+import os,re,shutil,statistics,subprocess,sys,time
+B=os.path.abspath(sys.argv[1])+'/'; VERSIONS=sys.argv[2:]
+for k in list(os.environ):
+    if k.lower().endswith('_proxy'): del os.environ[k]
+def sh(*a,**k): return subprocess.run(a,check=k.pop('check',True),capture_output=True,text=True,**k)
+SITES={'site.inside.test':('203.0.113.10','2001:db8:10::10'),'listed.test':('203.0.113.11','2001:db8:11::11'),'far.test':('203.0.113.20','2001:db8:20::20')}
+WHAT={'site.inside.test':'direct by its name','listed.test':'direct by its address','far.test':'through the tunnel'}
+RESOLVER='''
+import socket,struct,sys,threading
+at,kind=sys.argv[1],sys.argv[2]
+ZONE=%r
+def answer(q):
+    i=12; name=[]
+    while q[i]: name.append(q[i+1:i+1+q[i]].decode()); i+=1+q[i]
+    typ=struct.unpack('>H',q[i+1:i+3])[0]; n='.'.join(name).lower(); z=ZONE.get(n)
+    if z and (kind=='network')!=n.endswith('inside.test'): z=None
+    rr=b''
+    if z and typ==1: rr=b'\\xc0\\x0c\\0\\1\\0\\1\\0\\0\\0\\x3c\\0\\4'+socket.inet_aton(z[0])
+    if z and typ==28: rr=b'\\xc0\\x0c\\0\\x1c\\0\\1\\0\\0\\0\\x3c\\0\\x10'+socket.inet_pton(socket.AF_INET6,z[1])
+    print(n,typ,flush=True)
+    return q[:2]+(b'\\x81\\x80' if z else b'\\x81\\x83')+b'\\0\\1'+(b'\\0\\1' if rr else b'\\0\\0')+b'\\0\\0\\0\\0'+q[12:i+5]+rr
+if kind=='network':
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((at,53))
+    while True:
+        q,frm=s.recvfrom(4096); s.sendto(answer(q),frm)
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((at,53)); s.listen(50)
+def one(c):
+    f=c.makefile('rb')
+    while True:
+        l=f.read(2)
+        if len(l)<2: return
+        out=answer(f.read(struct.unpack('>H',l)[0])); c.sendall(struct.pack('>H',len(out))+out)
+while True:
+    c,_=s.accept(); threading.Thread(target=one,args=(c,),daemon=True).start()
+'''%SITES
+WEB='''
+import socket,ssl,sys,threading
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(sys.argv[1]+'.crt',sys.argv[1]+'.key')
+def one(c,word):
+    try:
+        c=ctx.wrap_socket(c,server_side=True); c.recv(4096)
+        c.sendall(('HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\nContent-Length: %%d\\r\\nConnection: close\\r\\n\\r\\n%%s'%%(len(word),word)).encode()); c.close()
+    except Exception: pass
+def serve(a,f,word):
+    s=socket.socket(f); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((a,443)); s.listen(50)
+    while True:
+        c,_=s.accept(); threading.Thread(target=one,args=(c,word),daemon=True).start()
+for n,(a,b) in %r.items():
+    for x,f,w in ((a,socket.AF_INET,'four'),(b,socket.AF_INET6,'six')): threading.Thread(target=serve,args=(x,f,'the page over '+w)).start()
+'''%SITES
+# one that tries IPv6 first by itself, whatever order the system gives
+FIRST6='''
+import socket,ssl,sys,time
+ctx=ssl._create_unverified_context()
+for _ in range(int(sys.argv[2])):
+    t=time.time()
+    try:
+        for f,_,_,_,a in sorted(socket.getaddrinfo(sys.argv[1],443,type=socket.SOCK_STREAM),key=lambda i:i[0]!=socket.AF_INET6):
+            s=socket.socket(f); s.settimeout(10)
+            try: s.connect(a)
+            except OSError: continue
+            s=ctx.wrap_socket(s,server_hostname=sys.argv[1]); s.sendall(('GET / HTTP/1.1\\r\\nHost: %s\\r\\n\\r\\n'%sys.argv[1]).encode()); got=b''
+            while True:
+                b=s.recv(4096)
+                if not b: break
+                got+=b
+            break
+        r=got.decode().split('\\r\\n\\r\\n')[1]
+    except Exception as e: r=type(e).__name__
+    print('%.3f %s'%(time.time()-t,r),flush=True)
+'''
+ASK='''
+import socket,sys
+for n in sys.argv[1:]:
+    for f,w in ((socket.AF_INET,'A'),(socket.AF_INET6,'AAAA')):
+        try: r=sorted({i[4][0] for i in socket.getaddrinfo(n,443,f,socket.SOCK_STREAM)})
+        except socket.gaierror as e: r='none'
+        print('      %-18s %-5s %s'%(n,w,r))
+'''
+def clean():
+    for n in ('nclient','nserver'):
+        for x in sh('ip','netns','pids',n,check=False).stdout.split():
+            try: os.kill(int(x),9)
+            except Exception: pass
+        sh('ip','netns','del',n,check=False)
+def main(version):
+    clean(); d='/tmp/six-'+version; shutil.rmtree(d,ignore_errors=True); os.makedirs(d); os.makedirs('/etc/netns/nclient',exist_ok=True)
+    sh('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes','-days','3','-subj','/CN=site.inside.test','-keyout',d+'/web.key','-out',d+'/web.crt')
+    sh('ip','netns','add','nclient'); sh('ip','netns','add','nserver')
+    C=['ip','netns','exec','nclient']; S=['ip','netns','exec','nserver']
+    for i in (0,1):
+        sh('ip','link','add','nvc%d'%i,'netns','nclient','type','veth','peer','name','nvs%d'%i,'netns','nserver')
+        sh(*S,'ip','addr','add','10.7%d.0.1/24'%(7+i),'dev','nvs%d'%i); sh(*S,'ip','link','set','nvs%d'%i,'up')
+        sh(*C,'ip','addr','add','10.7%d.0.2/24'%(7+i),'dev','nvc%d'%i)
+    sh(*S,'ip','addr','add','2001:db8:77::1/64','dev','nvs0','nodad')
+    sh(*S,'ip','link','set','lo','up'); sh(*C,'ip','link','set','lo','up')
+    for a in ['198.51.100.1','198.51.100.9','203.0.113.53','203.0.113.54']+[x[0] for x in SITES.values()]: sh(*S,'ip','addr','add',a+'/32','dev','lo')
+    for x in SITES.values(): sh(*S,'ip','addr','add',x[1]+'/128','dev','lo','nodad')
+    def on(i):
+        "the machine is on network i from now on: wifi (0), which has IPv6 too, or mobile (1), which has not"
+        sh(*C,'ip','link','set','nvc%d'%(1-i),'down'); sh(*C,'ip','link','set','nvc%d'%i,'up')
+        sh(*C,'ip','route','replace','default','via','10.7%d.0.1'%(7+i))
+        if i==0:
+            sh(*C,'ip','addr','replace','2001:db8:77::2/64','dev','nvc0','nodad'); sh(*C,'ip','-6','route','replace','default','via','2001:db8:77::1','dev','nvc0')
+        open('/etc/netns/nclient/resolv.conf','w').write('nameserver 203.0.113.5%d\n'%(3+i))
+    on(0); procs=[]
+    def go(name,cmd):
+        f=open(d+'/'+name+'.log','w'); p=subprocess.Popen(cmd,stdout=f,stderr=f); procs.append(p); return p
+    go('wifi',[*S,'python3','-c',RESOLVER,'203.0.113.53','network']); go('mobile',[*S,'python3','-c',RESOLVER,'203.0.113.54','network'])
+    go('outside',[*S,'python3','-c',RESOLVER,'198.51.100.9','outside']); go('web',[*S,'python3','-c',WEB,d+'/web'])
+    key=d+'/key'; sh(B+'tunnelserver','-keygen','-key',key)
+    go('server',[*S,B+'tunnelserver','-zone','t.example','-key',key,'-listen','198.51.100.1:5399'])
+    link=sh(B+'zzlink',sh(B+'tunnelserver','-zone','t.example','-key',key,'-link','198.51.100.1:5399').stdout.strip()).stdout.strip()
+    novra=B+'novra-'+version; store=d+'/store'; run=lambda *a: sh(novra,*a).stdout.strip()
+    pid=run('profile','add','-dir',store,link)
+    for k,v in (('socks5.listen','127.0.0.1:1080'),('health.targets','198.51.100.9:53'),('tun.enabled','true'),('tun.name','novranm0'),('tun.dns','tcp://198.51.100.9'),
+                ('routing.rules','[{"domain_suffix":["inside.test"],"action":"direct"},{"ip":["203.0.113.11/32","2001:db8:11::/48"],"action":"direct"}]')): run('settings','set','-dir',store,k,v)
+    go('client',[*C,novra,'connect','-dir',store,'-v',pid]); t=time.time(); read=lambda: open(d+'/client.log').read()
+    while 'msg=connected' not in read():
+        if time.time()-t>40: print(read()[-3000:]); clean(); sys.exit('not connected')
+        time.sleep(.1)
+    time.sleep(1); print('\n===== %s: connected after %.1f s'%(version,time.time()-t-1),flush=True)
+    def curl(n,*x):
+        p=sh(*C,'curl','-sk','-m','15','-w',' %{time_total}',*x,'https://%s/'%n,check=False); out=p.stdout.rsplit(' ',1)
+        return float(out[1]),out[0] or 'curl %d'%p.returncode
+    def chrome(n,i):
+        t=time.time()
+        p=sh(*C,'google-chrome','--headless=new','--no-sandbox','--disable-gpu','--no-first-run','--ignore-certificate-errors','--disable-background-networking','--user-data-dir=%s/c-%s-%d-%d'%(d,n,i,int(t)),'--timeout=12000','--dump-dom','https://%s/'%n,check=False,timeout=60)
+        m=re.search('the page over (four|six)',p.stdout) or re.search('ERR_[A-Z_]+',p.stdout+p.stderr)
+        return time.time()-t,m[0] if m else 'nothing'
+    def say(where,who,n,got):
+        ok=[t for t,r in got if r.startswith('the page')]; bad={}
+        for _,r in got:
+            if not r.startswith('the page'): bad[r]=bad.get(r,0)+1
+        print('   %-7s %-24s %-22s %2d of %2d came (%d over IPv6)%s%s'%(where,who,WHAT[n],len(ok),len(got),sum(r.endswith('six') for _,r in got),'  median %4.0f ms, worst %4.0f'%(1000*statistics.median(ok),1000*max(ok)) if ok else '','  '+', '.join('%s ×%d'%x for x in bad.items()) if bad else ''),flush=True)
+    def pages(where):
+        print('   %s: the addresses applications are given'%where); print(sh(*C,'python3','-c',ASK,*SITES).stdout,end='')
+        for n in SITES:
+            say(where,'curl',n,[curl(n) for _ in range(20)])
+            say(where,'one that tries 6 first',n,[(float(l.split(' ',1)[0]),l.split(' ',1)[1]) for l in sh(*C,'python3','-c',FIRST6,n,'20').stdout.splitlines()])
+            say(where,'Chrome',n,[chrome(n,i) for i in range(6)])
+            say(where,'an IPv6 address it kept',n,[curl(n,'--resolve','%s:443:[%s]'%(n,SITES[n][1])) for _ in range(10)])
+    def over(where,i):
+        "an application that asks anew for each page, and one that keeps the IPv6 address, over the change"
+        kept={n:['--resolve','%s:443:[%s]'%(n,SITES[n][1])] for n in SITES}; n='site.inside.test'
+        on(i); t=time.time(); got={'asks':[],'keeps':[]}
+        while time.time()-t<4:
+            for w,x in (('asks',[]),('keeps',kept[n])):
+                at=time.time()-t; got[w].append((at,curl(n,*x)[1].replace('the page over ','')))
+            time.sleep(.1)
+        for w in got:
+            runs=[]
+            for at,r in got[w]:
+                if not runs or runs[-1][1]!=r: runs.append([at,r,0])
+                runs[-1][2]+=1
+            print('   from then on %s, one that %-5s: %s'%(where,w,', '.join('%s ×%d from %.1f s'%(r,k,at) for at,r,k in runs)),flush=True)
+    pages('wifi'); over('on mobile',1); pages('mobile'); over('on wifi',0)
+    for l in read().splitlines():
+        if 'level=WARN' in l or 'level=ERROR' in l: print('  ',l[l.index('level='):][:230])
+    for p in procs: p.terminate()
+    clean()
+for v in VERSIONS: main(v)
