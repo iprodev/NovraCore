@@ -316,6 +316,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	var (
 		conn *decoy.Conn // that it went on
 		to   netip.Addr
+		went time.Time
 		ttl  int
 		why  error // it goes on none
 	)
@@ -364,7 +365,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 				return raw, nil
 			}
 		}
-		to = there.Addr()
+		to, went = there.Addr(), time.Now()
 		conn = decoy.Client(tcp, func(most int) ([]byte, error) { return carrier.HelloFor(name, most) }, ttl)
 		return goesAhead(ctx, conn), nil
 	})
@@ -386,15 +387,15 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		if inside {
 			ways.Known.AheadFared(ttl, true)
 		} else if ways.TTL == 0 {
-			ways.Known.Answered(to, true)
+			ways.Known.Answered(to, went, true)
 		}
 		s.logger.Log(ctx, s.says(name), "a decoy went ahead to "+s.far()+", and it answered", "name", redact.Shown(name), "routers", ttl, "inside", inside)
 		return shownConn{made, name}, agreed, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, "", err // no connection was made, or it is not wanted any more
-	case !carrier.NotTLS(err) && conn.Arrived():
+	case !carrier.NotTLS(err) && arrived(conn, to, ways):
 		if ways.TTL == 0 {
-			ways.Known.Arrived(to)
+			ways.Known.Arrived(to, went)
 		}
 		return nil, "", errors.Join(errArrived, err)
 	case cut(err):
@@ -409,13 +410,21 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	case !stopped(err) && ways.Known.SentAgain():
 		return nil, "", errors.Join(errSentAgain, err)
 	case ways.TTL == 0:
-		ways.Known.Answered(to, false)
+		ways.Known.Answered(to, went, false)
 	}
 	if !stopped(err) {
 		return nil, "", errors.Join(errNotMeant, err)
 	}
 	ways.NameSilent(name)
 	return nil, "", err
+}
+
+// arrived reports whether the decoy on conn, to the server at to, arrived. Where the server was
+// answered behind one lately it did not for all that everything was acknowledged and no answer came:
+// so it is too where the line stands still a moment later.
+func arrived(conn *decoy.Conn, to netip.Addr, ways transport.CDNWays) bool {
+	it, surely := conn.Arrived()
+	return it && (surely || ways.TTL > 0 || !ways.Known.Did(to))
 }
 
 // insideMost is how long a decoy inside the message may be, the browser's it is like being

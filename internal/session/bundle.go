@@ -564,7 +564,7 @@ func (b *bundle) dial(at time.Time) {
 		// That it has no answer says nothing where nothing else came after it went either, or
 		// the way is over.
 		if answered := d.steps.Done(phase.Answer); answered || d.steps.Done(phase.Connect) && !errors.Is(ctx.Err(), context.Canceled) && b.st.Heard().After(d.connected()) {
-			b.lim.SmallHelloDid(answered)
+			b.lim.SmallHelloDid(d.at, answered)
 		}
 		b.mu.Lock()
 		if i := slices.Index(b.smalls, d); i >= 0 {

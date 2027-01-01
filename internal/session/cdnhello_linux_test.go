@@ -72,6 +72,57 @@ func TestADecoyThatArrives(t *testing.T) {
 	}
 }
 
+// A server that acknowledges all of it and says nothing has the decoy, and not what it stands for,
+// as far as can be known. But where it was answered behind one lately it is the line that stands
+// still: the decoy is taken to have got nowhere, and the next goes as far.
+func TestADecoyThatIsAcknowledgedAndNotAnswered(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go io.Copy(io.Discard, c)
+		}
+	}()
+	at, err := transport.ParseAddress(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lately := range []bool{false, true} {
+		t.Run(fmt.Sprintf("answered lately %v", lately), func(t *testing.T) {
+			t.Parallel()
+			road := decoy.Road{Far: 20, At: time.Now(), Less: 2}
+			if lately {
+				road.Did = time.Now().Add(-5 * time.Hour)
+			}
+			known := decoy.NewKnown(decoy.Kept{Roads: map[string]decoy.Road{"127.0.0.0/24": road}}, nil, nil)
+			silent := 0
+			ways := transport.CDNWays{Names: []string{"a.example.test"}, Known: known, Fared: func(string, bool) { silent++ }}
+			st, err := newCDN(t.Context(), transport.Env{Logger: slog.New(slog.NewTextHandler(t.Output(), nil)), CDN: func() transport.CDNWays { return ways }}, carrier.Direct{},
+				cdnOpts(t, map[string]any{"host": "cdn.novra.test", "server": at.String(), "hello": map[string]any{"as": "decoy"}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := st.(*CDN)
+			defer s.Close()
+			_, _, err = s.behind(t.Context(), at, nil, "a.example.test", ways)
+			less, want := known.Kept().Roads["127.0.0.0/24"].Less, 3
+			if lately {
+				want = 2
+			}
+			if err == nil || errors.Is(err, errArrived) == lately || less != want || (silent == 1) != lately {
+				t.Errorf("%v; the next goes through %d routers fewer, want %d; told %d times that nothing came behind the name", err, less, want, silent)
+			}
+		})
+	}
+}
+
 // Where the system was seen to send a decoy itself again the next is inside the message, which
 // the server takes as it is meant; with a smaller first message too, and where an earlier TLS
 // session is gone on with.

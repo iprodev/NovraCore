@@ -16,20 +16,22 @@ func TestWhereTheHelloIsSmaller(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := NewHellos(time.Time{}, nil)
 		one, other := New(Learned{}, nil, nil).WithHellos(h), New(Learned{}, nil, nil).WithHellos(h)
+		// Each begins after the one before was known to have no answer.
+		began := func() time.Time { time.Sleep(time.Second); return time.Now() }
 		if !one.SmallHello(40) || !one.SmallHello(59) || one.SmallHello(60) || one.SmallHello(0) || New(Learned{}, nil, nil).SmallHello(40) || (*Limits)(nil).SmallHello(40) {
 			t.Fatal("it is smaller elsewhere, or not there")
 		}
-		one.SmallHelloDid(false)
-		other.SmallHelloDid(true)
-		one.SmallHelloDid(false)
+		one.SmallHelloDid(began(), false)
+		other.SmallHelloDid(began(), true)
+		one.SmallHelloDid(began(), false)
 		if !one.SmallHello(40) {
 			t.Error("two had no answer, but not in a row, and it is the usual one")
 		}
-		other.SmallHelloDid(false)
+		other.SmallHelloDid(began(), false)
 		if one.SmallHello(40) || other.SmallHello(40) {
 			t.Error("two in a row had no answer, and it is the smaller one still")
 		}
-		other.SmallHelloDid(true) // one that was on its way
+		other.SmallHelloDid(began(), true) // one that was on its way
 		if other.SmallHello(40) {
 			t.Error("one more was answered, and it is the smaller one again")
 		}
@@ -44,6 +46,18 @@ func TestWhereTheHelloIsSmaller(t *testing.T) {
 		time.Sleep(hellosFor)
 		if !one.SmallHello(40) || !other.SmallHello(40) {
 			t.Error("a day later it is the usual one still")
+		}
+		// Nine that were under way together while the line stood still are one.
+		together := began()
+		time.Sleep(4 * time.Second)
+		for i := range 9 {
+			one.SmallHelloDid(together.Add(time.Duration(i)*time.Millisecond), false)
+		}
+		if !one.SmallHello(40) {
+			t.Error("those that were under way together are counted each")
+		}
+		if one.SmallHelloDid(began(), false); one.SmallHello(40) {
+			t.Error("one that began after that had no answer either, and it is the smaller one still")
 		}
 	})
 }

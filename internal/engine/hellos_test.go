@@ -131,7 +131,7 @@ func TestTheFormsOfACDNInTheirOrder(t *testing.T) {
 	// unless how far they go was set.
 	far := netip.MustParseAddr("203.0.113.9")
 	arrive := decoy.NewKnown(decoy.Kept{Stopped: time.Now(), Roads: map[string]decoy.Road{"203.0.113.0/24": {Far: 12, At: time.Now(), Less: 8}}}, nil, nil)
-	arrive.Arrived(far)
+	arrive.Arrived(far, time.Now())
 	if !arrive.Rests() {
 		t.Fatal("decoys that arrive go on")
 	}

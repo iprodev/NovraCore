@@ -153,13 +153,13 @@ func TestHowFarADecoyGoes(t *testing.T) {
 			}
 		}
 		for want := 11; want >= 14-lessMost; want-- {
-			k.Arrived(at)
+			k.Arrived(at, time.Now())
 			before := w.count()
 			if n, err := ttl(k, at); n != want || err != nil || w.count() != before+len(steps)+9 {
 				t.Errorf("after one that arrived: %d, %v, by %d connections; want %d", n, err, w.count()-before, want)
 			}
 		}
-		if k.Arrived(at); !k.Rests() {
+		if k.Arrived(at, time.Now()); !k.Rests() {
 			t.Error("they arrive, however far they go, and go on")
 		}
 		if _, err := ttl(k, at); !errors.Is(err, errRests) {
@@ -195,13 +195,13 @@ func TestHowFarADecoyGoes(t *testing.T) {
 		w.moves(5)
 		k = known(5)
 		for range 2 {
-			k.Arrived(at)
+			k.Arrived(at, time.Now())
 			ttl(k, at)
 		}
 		if k.Rests() {
 			t.Error("none goes any more, and one through one router was not tried")
 		}
-		if k.Arrived(at); !k.Rests() {
+		if k.Arrived(at, time.Now()); !k.Rests() {
 			t.Error("one that goes through one router arrives, and they go on")
 		}
 	})
@@ -228,7 +228,7 @@ func TestDecoysThatNothingAnswersBehind(t *testing.T) {
 	at := netip.MustParseAddr("203.0.113.7")
 	synctest.Test(t, func(t *testing.T) {
 		w := &way{far: 14, trip: 100 * time.Millisecond}
-		k := NewKnown(Kept{}, nil, nil)
+		var k *Known
 		is := func(when string, want, conns int) {
 			t.Helper()
 			before := w.count()
@@ -236,29 +236,168 @@ func TestDecoysThatNothingAnswersBehind(t *testing.T) {
 				t.Errorf("%s: %d, %v, by %d connections; want %d by %d", when, n, err, w.count()-before, want, conns)
 			}
 		}
-		is("at first", 12, 15)
-		k.Answered(at, false)
-		k.Answered(at, true)
-		k.Answered(at, false)
-		is("one unanswered, answered, and unanswered", 12, 0)
-		k.Answered(at, false)
-		is("two in a row", 13, 15)
-		k.Answered(at, false)
-		k.Answered(at, true)
-		is("one nearer to the server answered", 13, 0)
-		k.Answered(at, false)
-		is("and one unanswered", 13, 0)
-		k.Answered(at, false)
-		is("and two", 13, 15)
-		if k.Answered(at, false); k.Rests() {
-			t.Error("one more, and none goes: its name may have been stopped")
+		fares := func(answered ...bool) {
+			for _, a := range answered {
+				went := time.Now()
+				time.Sleep(AnswersWithin)
+				k.Answered(at, went, a)
+			}
 		}
-		k.Answered(at, false)
-		if _, err := k.ttl(t.Context(), w.dial, at, w.trip); !errors.Is(err, errRests) || !k.Rests() {
-			t.Errorf("two more, and decoys go on: %v", err)
+		for _, lately := range []bool{true, false} {
+			k = NewKnown(Kept{}, nil, nil)
+			is("at first", 12, 15)
+			if lately {
+				fares(false, true, false)
+				is("one unanswered, answered, and unanswered", 12, 0)
+				fares(false)
+				is("two in a row", 13, 15)
+				fares(false, true)
+				is("one nearer to the server answered", 13, 0)
+				fares(false)
+				is("and one unanswered", 13, 0)
+			} else {
+				fares(false)
+			}
+			fares(false)
+			is("and two", 13, 15)
+			if fares(false); k.Rests() {
+				t.Error("one more, and none goes: its name may have been stopped")
+			}
+			fares(false)
+			rests, want := restsFor, errRests
+			if lately {
+				rests, want = restsFirst, ErrArrives // there alone
+			}
+			if _, err := k.ttl(t.Context(), w.dial, at, w.trip); !errors.Is(err, want) || k.Rests() == lately {
+				t.Errorf("answered lately: %v; two more, and %v; the network rests: %v", lately, err, k.Rests())
+			}
+			time.Sleep(rests - time.Second)
+			if _, err := k.ttl(t.Context(), w.dial, at, w.trip); !errors.Is(err, want) {
+				t.Errorf("answered lately: %v; before that is over: %v", lately, err)
+			}
+			time.Sleep(time.Second)
+			is("once that is over", 12, 15)
 		}
+	})
+}
+
+// The line stands still for a while, with nine connections under way behind decoys: whatever comes
+// of them they are counted as one, and so are those that went as far as they did, though how far
+// it is was measured anew meanwhile. After two hundred that were answered one stall, and a few more,
+// have none go for no more than a moment.
+func TestWhatStandsStillTogetherIsCountedOnce(t *testing.T) {
+	at := netip.MustParseAddr("203.0.113.7")
+	synctest.Test(t, func(t *testing.T) {
+		w := &way{far: 14, trip: 100 * time.Millisecond}
+		k := NewKnown(Kept{}, nil, nil)
+		ttl := func() (int, error) { return k.ttl(t.Context(), w.dial, at, w.trip) }
+		ttl()
+		if k.Did(at) {
+			t.Error("none was answered yet")
+		}
+		for range 200 {
+			went := time.Now()
+			time.Sleep(200 * time.Millisecond)
+			k.Answered(at, went, true)
+		}
+		if !k.Did(at) {
+			t.Error("two hundred were answered")
+		}
+		for stall := range 3 {
+			went := time.Now()
+			time.Sleep(AnswersWithin)
+			for range 5 {
+				k.Arrived(at, went)
+			}
+			if n, err := ttl(); n != 11-stall || err != nil {
+				t.Fatalf("after %d stalls: through %d routers, %v", stall+1, n, err)
+			}
+			for range 4 {
+				k.Arrived(at, went) // it is known by now that they arrived
+			}
+			if n, err := ttl(); n != 11-stall || err != nil {
+				t.Fatalf("those that went before it was measured anew were counted: %d, %v", n, err)
+			}
+			k.Answered(at, time.Now(), true)
+		}
+		// And where nothing at all comes.
+		for range 3 {
+			went := time.Now()
+			time.Sleep(AnswersWithin)
+			for range 9 {
+				k.Answered(at, went, false)
+			}
+		}
+		if n, err := ttl(); err != nil || k.Rests() {
+			t.Fatalf("after three more: %d, %v", n, err)
+		}
+	})
+}
+
+// A server that was answered behind a decoy lately is left alone for a minute, where they arrive
+// however few routers they go through, and for twice as long each time after that, up to as long
+// as any other; and begins anew once that was long ago. It is kept, and says nothing of the others.
+func TestAServerThatWasAnsweredLatelyRestsShortly(t *testing.T) {
+	at, other := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("198.51.100.7")
+	synctest.Test(t, func(t *testing.T) {
+		w := &way{far: 14, trip: 100 * time.Millisecond}
+		k := NewKnown(Kept{}, nil, nil)
+		ttl := func(a netip.Addr) (int, error) { return k.ttl(t.Context(), w.dial, a, w.trip) }
+		arrive := func(a netip.Addr) {
+			for range lessMost - lessFirst + 1 {
+				if _, err := ttl(a); err != nil {
+					t.Fatal(err)
+				}
+				k.Arrived(a, time.Now())
+			}
+		}
+		rests := time.Minute
+		for range 12 {
+			if _, err := ttl(at); err != nil {
+				t.Fatal(err)
+			}
+			k.Answered(at, time.Now(), true)
+			arrive(at)
+			if k.Rests() {
+				t.Fatal("none goes on the network")
+			}
+			if raw, err := json.Marshal(k.Kept()); err != nil {
+				t.Fatal(err)
+			} else {
+				var kept Kept
+				json.Unmarshal(raw, &kept)
+				k = NewKnown(kept, nil, nil) // the next run
+			}
+			time.Sleep(rests - time.Second)
+			if _, err := ttl(at); !errors.Is(err, ErrArrives) {
+				t.Errorf("within %v: %v", rests, err)
+			}
+			if n, err := ttl(other); n != 12 || err != nil {
+				t.Errorf("to another: %d, %v", n, err)
+			}
+			time.Sleep(time.Second)
+			if n, err := ttl(at); n != 12 || err != nil {
+				t.Errorf("after %v: %d, %v", rests, n, err)
+			}
+			rests = min(2*rests, restsFor)
+		}
+		k.Answered(at, time.Now(), true)
 		time.Sleep(restsFor)
-		is("once that is over", 12, 15)
+		ttl(at)
+		k.Answered(at, time.Now(), true)
+		arrive(at)
+		time.Sleep(time.Minute)
+		if _, err := ttl(at); err != nil {
+			t.Errorf("it is the first time in a long while: %v", err)
+		}
+		// One where none was answered for that long is as any other.
+		time.Sleep(restsFor)
+		k.Answered(other, time.Now(), true)
+		arrive(at)
+		time.Sleep(restsFor - time.Second)
+		if _, err := ttl(at); !errors.Is(err, ErrArrives) {
+			t.Errorf("one that they always arrive at: %v", err)
+		}
 	})
 }
 
@@ -387,19 +526,19 @@ func TestDecoysThatArriveAtOneAddress(t *testing.T) {
 				}
 			}
 			if before {
-				k.Answered(e.list[0], true)
+				k.Answered(e.list[0], time.Now(), true)
 			}
 			for range lessMost - lessFirst + 1 {
 				if _, err := ttl(k, 1); err != nil {
 					t.Fatal(err)
 				}
-				k.Arrived(e.list[1])
+				k.Arrived(e.list[1], time.Now())
 			}
 			if k.Rests() == before {
 				t.Errorf("answered before %v, and the network rests: %v", before, k.Rests())
 			}
 			if !before {
-				k.Answered(e.list[0], true) // one that was on its way
+				k.Answered(e.list[0], time.Now(), true) // one that was on its way
 			}
 			synctest.Wait()
 			for when, k := range map[string]*Known{"at once": k, "after a restart": NewKnown(kept, nil, nil)} {

@@ -26,9 +26,10 @@ import (
 // gate is a network in front of ports of 127.0.0.1's, which are 127.0.0.2's on this side of
 // it: a flow, from one of the client's sockets to one of the ports, goes through where its
 // first packet begins with opens; of another its first packet alone does, and what answers
-// that.
+// that. Nothing does of one that is dead, from the first on, by how many there were before.
 type gate struct {
 	opens []byte
+	dead  func(before int) bool
 	mu    sync.Mutex
 	flows []*gateFlow
 }
@@ -39,6 +40,7 @@ type gateFlow struct {
 	at    time.Time
 	went  [][]byte // the first few packets
 	open  bool
+	dead  bool
 	back  int // answers let back
 	tries int // packets that came
 	far   net.Conn
@@ -69,6 +71,7 @@ func newGate(t *testing.T, opens []byte, ports ...int) *gate {
 					f = &gateFlow{from: from, port: port, at: time.Now(), open: bytes.HasPrefix(buf[:n], opens), far: far}
 					flows[from] = f
 					g.mu.Lock()
+					f.dead = g.dead != nil && g.dead(len(g.flows))
 					g.flows = append(g.flows, f)
 					g.mu.Unlock()
 					t.Cleanup(func() { far.Close() })
@@ -91,7 +94,7 @@ func newGate(t *testing.T, opens []byte, ports ...int) *gate {
 				if len(f.went) < 5 {
 					f.went = append(f.went, bytes.Clone(buf[:n]))
 				}
-				goes := f.open || f.tries == 1
+				goes := !f.dead && (f.open || f.tries == 1)
 				g.mu.Unlock()
 				if goes {
 					f.far.Write(buf[:n])
@@ -128,7 +131,8 @@ func wroteFor(list []firsts.Beginning, told *[]string) transport.Env {
 // forms in the link does. Behind packets written for it the ways over QUIC and HTTP/3 get
 // through, whichever of four beginnings is the right one: each is tried with a connection of
 // its own, from another port, and is not taken to get through where it is answered itself,
-// being a whole packet of QUIC's.
+// being a whole packet of QUIC's. Over HTTP/3 they are in turn, and over QUIC each is beside
+// those before, all but the first over two ports at once.
 func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 	const right = "NOVRA"
 	quic, xhttp := freeUDPRange(t, 4), freePort(t, true)
@@ -214,7 +218,11 @@ func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 			t.Errorf("%s: %v after %v; told %q", form, err, took, told)
 			continue
 		}
-		if took < 5*time.Second || took > 10*time.Second || !slices.Equal(told, []string{"a whole packet silent", "digits silent", "noise silent", "the right one made"}) {
+		least, most, each := 5*time.Second, 10*time.Second, []int{0, 1, 2, 3}
+		if form == "quic:own" {
+			least, most, each = 3600*time.Millisecond, 5*time.Second, []int{0, 1, 1, 2, 2, 3, 3}
+		}
+		if took < least || took > most || !slices.Equal(told, []string{"a whole packet silent", "digits silent", "noise silent", "the right one made"}) {
 			t.Errorf("%s: made in %v; told %q", form, took, told)
 		}
 		if shows, ok := ch.Stages()[1].(transport.Shows); !ok || shows.Shown() != "the right one" {
@@ -226,22 +234,23 @@ func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 			t.Errorf("%s: %d bytes, %v", form, len(got), err)
 		}
 		flows := g.taken()
-		if len(flows) != 4 || flows[0].back == 0 && form == "xhttp:h3-own" { // QUIC's is scrambled: no answer
+		if len(flows) != len(each) || flows[0].back == 0 && form == "xhttp:h3-own" { // QUIC's is scrambled: no answer
 			t.Fatalf("%s: %d flows, the first answered %d times", form, len(flows), flows[0].back)
 		}
 		sizes := [][]int{{1213, 1213}, {30, 30}, {40, 60, 9, 9}, {33, 33, 10, 10}}
-		for i, f := range flows {
+		for n, f := range flows {
+			i := each[n]
 			for j, k := 0, 0; j < len(sizes[i]); j, k = j+2, k+1 {
 				if k >= len(f.went) || len(f.went[k]) < sizes[i][j] || len(f.went[k]) > sizes[i][j+1] {
 					t.Errorf("%s: the flow behind %q began with packets of %d bytes", form, list[i].Name, lengths(f.went))
 					break
 				}
 			}
-			if slices.ContainsFunc(flows[:i], func(o *gateFlow) bool { return o.from == f.from }) {
+			if slices.ContainsFunc(flows[:n], func(o *gateFlow) bool { return o.from == f.from && (o.port == f.port || i != each[n-1]) }) {
 				t.Errorf("%s: %q goes from a port another went from", form, list[i].Name)
 			}
 		}
-		if last := flows[3].went; len(last) < 3 || string(last[0][:5]) != right || time.Since(time.Unix(int64(binary.BigEndian.Uint32(last[0][5:])), 0)) > time.Minute || len(last[2]) < 1200 {
+		if last := flows[len(flows)-1].went; len(last) < 3 || string(last[0][:5]) != right || time.Since(time.Unix(int64(binary.BigEndian.Uint32(last[0][5:])), 0)) > time.Minute || len(last[2]) < 1200 {
 			t.Errorf("%s: behind the right one went %d", form, lengths(last))
 		}
 		// The right one alone, as it is taken first the next time.
@@ -264,4 +273,75 @@ func lengths(packets [][]byte) (out []int) {
 		out = append(out, len(p))
 	}
 	return out
+}
+
+// On a network where many a flow is dead from its beginning a connection over QUIC is made as soon
+// as another that is begun beside it is answered, and not once QUIC gives the first up; and where
+// nothing is answered at all it comes to nothing as soon as it ever did.
+func TestQUICWhereFlowsAreDead(t *testing.T) {
+	quic := freeUDPRange(t, 1)
+	at := fmt.Sprintf("127.0.0.1:%d", quic)
+	ts := startServer(t, func(f *File) {
+		f.Inbounds = append(f.Inbounds, Inbound{Type: InboundQUIC, Listen: at, Address: at, Name: "quic.novra.test", Obfs: "a password for packets", Forms: []string{"whole"}})
+	})
+	dest, body := payloadServer(t, 1<<18)
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := config.DecodeLink(link)
+	ways := map[string]config.Chain{}
+	for _, c := range p.Chains {
+		if kind := strings.TrimSuffix(strings.TrimPrefix(c.Stages(), "relay > "), " > direct"); strings.HasPrefix(kind, "quic") {
+			ways[kind] = withOptions(t, c, func(o map[string]any) {
+				o["server"] = strings.Replace(o["server"].(string), "127.0.0.1", "127.0.0.2", 1)
+			})
+		}
+	}
+	g := newGate(t, nil, quic)
+	list := []firsts.Beginning{{Name: "one", Packets: []string{"<r 24>"}}}
+	for _, tc := range []struct {
+		way         string
+		dead        func(before int) bool
+		least, most time.Duration
+		told        []string
+	}{
+		{"quic", func(int) bool { return false }, 0, time.Second, nil},
+		{"quic", func(before int) bool { return before == 0 }, 1200 * time.Millisecond, 2200 * time.Millisecond, nil},
+		// Of the two that the second goes over the first is dead too.
+		{"quic:own", func(before int) bool { return before < 2 }, 1200 * time.Millisecond, 2200 * time.Millisecond, []string{"one made"}},
+		{"quic:own", func(before int) bool { return before < 3 }, 2400 * time.Millisecond, 3400 * time.Millisecond, []string{"one made"}},
+		{"quic", func(int) bool { return true }, 10 * time.Second, 11 * time.Second, nil},
+	} {
+		c, ok := ways[tc.way]
+		if !ok {
+			t.Fatalf("no way %s in %v", tc.way, ways)
+		}
+		g.mu.Lock()
+		g.flows, g.dead = nil, tc.dead
+		g.mu.Unlock()
+		var told []string
+		limits := udpway.NewLimits(udpway.Learned{}, nil, nil)
+		env := wroteFor(list, &told)
+		env.PortLimits = func() *udpway.Limits { return limits }
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		began := time.Now()
+		ch, err := chain.Build(ctx, builtin.Registry(), env, c)
+		took := time.Since(began)
+		cancel()
+		if took < tc.least || took > tc.most || (err == nil) != (tc.most < 10*time.Second) || !slices.Equal(told, tc.told) {
+			t.Errorf("%s: %v after %v, want %v to %v; %d flows; told %q", tc.way, err, took, tc.least, tc.most, len(g.taken()), told)
+		}
+		if ch == nil {
+			if n := len(g.taken()); n > 17 {
+				t.Errorf("%d flows, where nothing is answered", n)
+			}
+			continue
+		}
+		got, err := fetch(t, ch, dest.URL)
+		ch.Close()
+		if err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%s: %d bytes, %v", tc.way, len(got), err)
+		}
+	}
 }

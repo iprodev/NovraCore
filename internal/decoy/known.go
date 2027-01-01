@@ -37,6 +37,9 @@ const (
 	silentMost = 2
 	lessLeast  = 1
 	restsFor   = 6 * time.Hour
+	// Where a server was answered behind a decoy within restsFor none goes to it for restsFirst, as
+	// it was the line then more likely than not, and for twice as long each time after that.
+	restsFirst = time.Minute
 	// stopsFor is how long a network that stopped a connection by its name is
 	// one that does so: it is seen again as long as it does.
 	stopsFor = 7 * 24 * time.Hour
@@ -77,9 +80,10 @@ type Known struct {
 	full chan struct{}
 
 	mu       sync.Mutex
-	kept     Kept           // but for Names and Straight
-	silent   map[string]int // by Road: in a row, since one was answered or it was measured
-	anew     map[string]int // how often it was for that, since one was answered
+	kept     Kept                 // but for Names and Straight
+	silent   map[string]int       // by Road: in a row, since one was answered or it was measured
+	anew     map[string]int       // how often it was for that, since one was answered
+	counted  map[string]time.Time // when the last of silent was, where one was answered lately
 	counting map[string]chan struct{}
 	// arrives is the Road for which the network rests, where that is for the decoys
 	// that arrived there.
@@ -151,12 +155,19 @@ type Road struct {
 	// At is zero where it is to be measured anew.
 	At   time.Time `json:"at"`
 	Less int       `json:"less"`
-	// Went is when the server last answered behind a decoy.
+	// Went is when the server last answered behind a decoy, and Did is that too, whatever
+	// arrived there since.
 	Went time.Time `json:"went,omitzero"`
+	Did  time.Time `json:"did,omitzero"`
 	// Rests is until when no decoy goes there, where they arrive however far they
-	// go, and do not elsewhere on the network.
-	Rests time.Time `json:"rests,omitzero"`
+	// go, and do not elsewhere on the network; and Rested, how often in a row none did for a
+	// while though the server had been answered lately.
+	Rests  time.Time `json:"rests,omitzero"`
+	Rested int       `json:"rested,omitempty"`
 }
+
+// did reports whether the server was answered behind a decoy lately.
+func (r Road) did(now time.Time) bool { return !r.Did.IsZero() && now.Sub(r.Did) < restsFor }
 
 // NewKnown is what was kept of a network. keep, if not nil, is called each time
 // something was learned.
@@ -192,7 +203,7 @@ func newKnown(kept Kept, all *names, full chan struct{}, log *slog.Logger, keep 
 			delete(kept.Roads, r)
 		}
 	}
-	return &Known{log: log, keep: keep, names: all, full: full, kept: kept, silent: map[string]int{}, anew: map[string]int{}, counting: map[string]chan struct{}{}}
+	return &Known{log: log, keep: keep, names: all, full: full, kept: kept, silent: map[string]int{}, anew: map[string]int{}, counted: map[string]time.Time{}, counting: map[string]chan struct{}{}}
 }
 
 // Straight is what was learned there of the ways straight to a server: another
@@ -211,7 +222,7 @@ func (k *Known) Kept() Kept {
 	out, now := k.kept, time.Now()
 	out.Roads = maps.Clone(k.kept.Roads)
 	k.mu.Unlock()
-	maps.DeleteFunc(out.Roads, func(_ string, r Road) bool { return now.Sub(r.At) >= roadFor && !now.Before(r.Rests) })
+	maps.DeleteFunc(out.Roads, func(_ string, r Road) bool { return now.Sub(r.At) >= roadFor && !now.Before(r.Rests) && !r.did(now) })
 	if k.straight == nil {
 		return out
 	}
@@ -648,11 +659,22 @@ func (r Road) ttl() (int, error) {
 	return r.Far - r.Less, nil
 }
 
-// Arrived notes that a decoy to addr arrived: the next goes through one router
-// fewer, and how far it is there is measured anew. Where as few as can be were too
-// many none goes there any more, if one to another address was answered; and if none
-// was, none on the network.
-func (k *Known) Arrived(addr netip.Addr) {
+// Did reports whether the server at addr was answered behind a decoy lately.
+func (k *Known) Did(addr netip.Addr) bool {
+	if k == nil {
+		return false
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.kept.Roads[roadOf(addr)].did(time.Now())
+}
+
+// Arrived notes that a decoy to addr, which went at went, arrived: the next goes through one
+// router fewer, and how far it is there is measured anew. Those that went with it, as far, say no
+// more than it did. Where as few as can be were too many none goes there any more, for a while
+// (restThereLocked), if one to this address or another was answered; and if none was, none on the
+// network.
+func (k *Known) Arrived(addr netip.Addr, went time.Time) {
 	if k == nil {
 		return
 	}
@@ -660,7 +682,7 @@ func (k *Known) Arrived(addr netip.Addr) {
 	defer k.mu.Unlock()
 	at := roadOf(addr)
 	r, ok := k.kept.Roads[at]
-	if !ok {
+	if !ok || r.At.IsZero() || went.Before(r.At) {
 		return
 	}
 	r.Less, r.At, r.Went = r.Less+1, time.Time{}, time.Time{}
@@ -670,10 +692,14 @@ func (k *Known) Arrived(addr netip.Addr) {
 		k.keepLocked()
 		return
 	}
+	if r.did(time.Now()) {
+		k.restThereLocked(at, arriveThere)
+		return
+	}
 	delete(k.kept.Roads, at)
 	for _, o := range k.kept.Roads {
 		if time.Since(o.Went) < roadFor {
-			k.restThereLocked(at)
+			k.restThereLocked(at, arriveThere)
 			return
 		}
 	}
@@ -681,30 +707,38 @@ func (k *Known) Arrived(addr netip.Addr) {
 	k.arrives = at
 }
 
-// Answered notes that the server at addr answered what came behind a decoy, or
-// that nothing came in time.
-func (k *Known) Answered(addr netip.Addr, answered bool) {
+// Answered notes that the server at addr answered what came behind a decoy that went at went,
+// or that nothing came in time.
+func (k *Known) Answered(addr netip.Addr, went time.Time, answered bool) {
 	if k == nil {
 		return
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	at := roadOf(addr)
+	at, now := roadOf(addr), time.Now()
 	r, ok := k.kept.Roads[at]
 	if answered {
 		delete(k.silent, at)
 		delete(k.anew, at)
+		delete(k.counted, at)
 		if ok {
-			r.Went = time.Now()
+			r.Went, r.Did = now, now
 			k.kept.Roads[at] = r
 			k.keepLocked()
 		}
 		if k.arrives != "" && k.arrives != at {
 			// It was that address alone where they arrive.
 			k.kept.Rests = time.Time{}
-			k.restThereLocked(k.arrives)
+			k.restThereLocked(k.arrives, arriveThere)
 		}
 		return
+	}
+	did := r.did(now)
+	if did {
+		if went.Before(k.counted[at]) {
+			return // it went with one that was counted: the line may stand still for them all
+		}
+		k.counted[at] = now
 	}
 	if k.silent[at]++; k.silent[at] < silentMost {
 		return
@@ -712,6 +746,10 @@ func (k *Known) Answered(addr netip.Addr, answered bool) {
 	delete(k.silent, at)
 	if k.anew[at]++; k.anew[at] > 1 {
 		delete(k.anew, at)
+		if did {
+			k.restThereLocked(at, "nothing answers behind them there, and it did lately")
+			return
+		}
 		delete(k.kept.Roads, at)
 		k.restLocked("nothing answers behind them")
 		return
@@ -724,13 +762,25 @@ func (k *Known) Answered(addr netip.Addr, answered bool) {
 	}
 }
 
+const arriveThere = "they arrive there, and not elsewhere on this network"
+
 // restThereLocked has no decoy go to the servers at the end of the road at for a
-// while.
-func (k *Known) restThereLocked(at string) {
-	now := time.Now()
-	k.kept.Roads[at] = Road{At: now, Less: lessFirst, Rests: now.Add(restsFor)}
-	k.arrives = ""
-	k.log.Info("no decoy goes to one address for a while: they arrive there, and not elsewhere on this network")
+// while: for restsFor; but where one was answered lately for restsFirst, and for twice as long
+// each time after that.
+func (k *Known) restThereLocked(at, why string) {
+	now, was := time.Now(), k.kept.Roads[at]
+	r, rests := Road{At: now, Less: lessFirst, Did: was.Did}, restsFor
+	if was.did(now) {
+		if now.Sub(was.Rests) < restsFor {
+			r.Rested = was.Rested
+		}
+		rests = min(restsFirst<<min(r.Rested, 16), restsFor)
+		r.Rested++
+		r.At = time.Time{} // it is measured anew then
+	}
+	r.Rests = now.Add(rests)
+	k.kept.Roads[at], k.arrives = r, ""
+	k.log.Info("no decoy goes to one address for a while", "why", why, "for", rests.String())
 	k.keepLocked()
 }
 
