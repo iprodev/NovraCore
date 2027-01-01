@@ -111,6 +111,13 @@ func newGate(t *testing.T, opens []byte, ports ...int) *gate {
 	return g
 }
 
+// lets has the flows from now on be so (gate.most), and forgets those so far.
+func (g *gate) lets(most func(before int) int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.flows, g.most = nil, most
+}
+
 // taken returns the flows so far, and forgets them.
 func (g *gate) taken() []*gateFlow {
 	g.mu.Lock()
@@ -359,14 +366,12 @@ func TestQUICWhereFlowsAreDead(t *testing.T) {
 		{"quic:own", 3, 3600 * time.Millisecond, 4200 * time.Millisecond, []string{"one made"}},
 		{"quic", 100, 10 * time.Second, 11 * time.Second, nil},
 	} {
-		g.mu.Lock()
-		g.flows, g.most = nil, func(before int) int {
+		g.lets(func(before int) int {
 			if before < tc.dead {
 				return 0
 			}
 			return 2048
-		}
-		g.mu.Unlock()
+		})
 		var told []string
 		ch, took, err := made(tc.way, wroteFor([]firsts.Beginning{{Name: "one", Packets: []string{"<r 24>"}}}, &told))
 		if took < tc.least || took > tc.most || (err == nil) != (tc.dead < 100) || !slices.Equal(told, tc.told) {
@@ -391,7 +396,7 @@ func TestQUICWhereFlowsAreDead(t *testing.T) {
 func TestQUICWhereLargePacketsAreLost(t *testing.T) {
 	g, fetched, made := gatedQUIC(t)
 	const scrambling = udpway.Overhead
-	g.most = func(int) int { return 1100 + scrambling }
+	g.lets(func(int) int { return 1100 + scrambling })
 	sizes := udpway.NewSizes(udpway.Sized{}, nil, nil)
 	env := transport.Env{Sizes: func() *udpway.Sizes { return sizes }}
 	ch, took, err := made("quic", env)

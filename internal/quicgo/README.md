@@ -21,16 +21,23 @@ Nothing else is different from the version named above but what is in
   packet may leave); and how the rest of quic-go has it as one of its own.
 - `interface.go`, `config.go`: `Config.NewCongestionController`, which makes one for
   each path; without it nothing is different. WARP does not set it.
-- `connection.go`: a connection that has it uses it from its first packet on; tells
-  it when a packet might have left and there was nothing to put into one; and keeps
-  it, with what is under way, where the far end's port alone has changed. Where its
-  address has too another is made, as quic-go makes its own anew.
+- `connection.go`: a connection that has it uses it from its first packet on, and tells
+  it when a packet might have left and there was nothing to put into one.
+- `moved.go` (new): a server whose connections have it goes on to another port of its
+  client's address with the first packet from there that is newer than all before,
+  without validating it, and all that is known of the path stays, with what is under
+  way. Where the address changes too the new path is validated, and another control
+  made for it, as quic-go makes its own anew.
+- `packet_size.go` (new), `interface.go`, `config.go`, `server.go`, `connection.go`:
+  `Config.MinInitialPacketSize`, for first packets of less than 1200 bytes, which a
+  server takes from that size on, and a client may send; and `Conn.SetPacketSize`, for
+  how large the packets are of a connection that is made.
 - `send_queue.go`: 64 packets may wait for the system to take them, not 8.
 - `internal/udp/conn.go`: a `net.PacketConn` that is no socket is given many packets at
   once too, if it says that it takes them so (`udpway.Segments`).
 - `internal/ackhandler/packet.go`, `sent_packet_handler.go`: what a `Controller`
   keeps with a packet, and the calls to it. ECN is off with one: it is not told of it.
-- `config_test.go`, and our own `moved_test.go` and
+- `config_test.go`, and our own `moved_test.go`, `packet_size_test.go` and
   `internal/ackhandler/controller_test.go`.
 
 `scripts/quic-go.sh` keeps it: `take v0.68.0` puts a newer version in its place,

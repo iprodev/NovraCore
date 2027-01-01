@@ -29,8 +29,8 @@ const (
 	// kept where no more than half as many of those are lost.
 	sizeTells = 32
 	sizeLost  = 0.2
-	// Where none fared better they are tried again after sizeRests, and where nothing was told, after
-	// sizeAgain; what did fare better stands for learnedFor.
+	// Where none fared better they are tried again after sizeRests; where nothing was told, after
+	// sizeAgain, and twice as long each time; what did fare better stands for learnedFor.
 	sizeRests = time.Hour
 	sizeAgain = 2 * time.Second
 	// The line is full where the round trip is slowTimes as long as it was at the shortest, and slowBy
@@ -60,6 +60,7 @@ type Sizes struct {
 	kept  Sized
 	told  bool      // whether the far end takes small first packets (Sized.Takes) is known
 	rests time.Time // none is tried before
+	void  int       // how often nothing was told, one after another
 	said  bool      // that they are smaller, by this run
 }
 
@@ -171,24 +172,25 @@ func (s *Sizes) try(size int, lost share, rtt time.Duration) int {
 func (s *Sizes) found(size int, lost share, was int, wasLost share) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.kept.Size, s.kept.At, s.said = size, time.Now(), true
+	s.kept.Size, s.kept.At, s.said, s.void = size, time.Now(), true, 0
 	s.log.Info("smaller packets get through on this network where larger ones are lost: this way's are smaller for a day", "bytes", size, "lost", lost.String(), "larger", was, "larger lost", wasLost.String())
 	s.keepLocked()
 }
 
-// rest has nothing be tried for so long.
-func (s *Sizes) rest(long time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.rests = time.Now().Add(long)
-}
-
 // none is that nothing smaller than size fared better.
 func (s *Sizes) none(size int, lost share) {
-	s.rest(sizeRests)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.rests, s.void = time.Now().Add(sizeRests), 0
 	s.log.Info("many of the large packets that this device sends are lost on this network, and as many of smaller ones: they stay as large", "bytes", size, "lost", lost.String())
+}
+
+// nothing is that what was tried told nothing.
+func (s *Sizes) nothing() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rests = time.Now().Add(min(sizeAgain<<s.void, sizeRests))
+	s.void = min(s.void+1, 16)
 }
 
 // share is how many of some packets were lost.
@@ -344,7 +346,7 @@ func (z *Sizer) next(lost share) {
 
 // leave has it be for now: nothing was told.
 func (z *Sizer) leave() {
-	z.of.rest(sizeAgain)
+	z.of.nothing()
 	z.stay()
 }
 

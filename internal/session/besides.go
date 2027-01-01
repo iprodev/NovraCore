@@ -11,10 +11,11 @@ import (
 	"github.com/iprodev/novracore/internal/transport"
 )
 
-// On some networks many a flow over UDP is dead from its beginning: a connection whose packets go
-// on one of those is never answered, and another that is begun beside it, from another socket, is
-// answered at once (package udpway). QUIC waits ten seconds for its first answer; so one that has
-// none for besidesAfter gets another beside it, and so on, until one is made.
+// On some networks many a flow over UDP loses what a device sends in large packets (udpway.Sizes), as
+// QUIC's first one is: a connection whose packets go on one of those is never answered, and another that
+// is begun beside it, from another socket or with small packets, is answered at once. QUIC waits ten
+// seconds for its first answer; so one that has none for besidesAfter gets another beside it, and so on,
+// until one is made.
 const (
 	besidesAfter = 1200 * time.Millisecond
 	// besidesFor is for how long another is begun: as long as the first is waited for, without

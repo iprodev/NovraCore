@@ -3641,7 +3641,24 @@ Measured with the real programs (January 2027, `lab/flows` on the branch `lab`):
 back, 3 Mbit/s up, 101 ports, a NAT that gives each a port of its own, and a phone that had learned to
 leave a port after 5 or 12 packets; v0.108.0 and v0.109.0 at both ends by turns on the same machines.
 
-@@TABLE2@@
+| | v0.108.0 | v0.109.0 |
+|---|---|---|
+| 45 % of the flows lose packets of more than 1,280 bytes: an upload of 3 MB; messages beside it answered within 3 s | 44 to 77 s; 77 to 80 % | 9.1 s; 100 % |
+| the same, 48 connects, each of a phone that knows nothing (1.3 s where all is well) | 43 made in 30 s, 17 of them after more than 11 s | 48, the latest after 1.5 s |
+| the same, of more than 1,100 bytes: the first upload, in which the size is found; the next ones | 25 to 92 s | 11 to 16 s; 9.2 to 9.6 s |
+| the same, 192 connects as above | 43 of 48 made | all; 190 within 3.6 s |
+| of more than 900 bytes: the first upload | 29 to 77 s | 13 to 18 s |
+| nothing lost: an upload; ports taken for stopped in it | 11 to 12 s; 2 or 3 | 9.1 s; none |
+| nothing lost, and the phone asks for 1 KB every 3 s: packets both ways in 2 minutes | 1,770 to 2,510 | 1,380 to 1,500 |
+| two other uploads fill the line: the upload | 19 to 38 s | 14 to 15 s |
+| 20 % of all packets lost either way; 30 % on the way up | 33; 73 s | 26; 60 s |
+| each port stopped after 1.5 to 4 s: an upload of 4 MB, messages beside it; a download of 8 MB | 25 s, 77 %; 9 to 19 s, 86 % | 12 s, 100 %; 6.5 s, 100 % |
+| after 26 to 36 packets: messages; a page | 97 %; 4.6 s | 100 %; 3.2 s |
+| half of the flows dead, the rest stopped after 1.5 to 4 s: messages; a page; 12 connects | 87 %; 5.4 s; the latest after 7.5 s | 95 %; 5.6 s; 5.6 s |
+
+A client of v0.108.0 with a server of v0.109.0 has what the server does for it: the upload where
+nothing is lost takes 9.0 s, and the quiet phone 1,400 packets. One of v0.109.0 with a server of
+v0.108.0 does as v0.108.0 there.
 
 **How much a network lets a connection carry** (implemented, core v0.90.0). Some
 networks stop each connection without a word after so many packets, so many bytes or

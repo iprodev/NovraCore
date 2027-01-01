@@ -185,3 +185,20 @@ func TestSizesAreKept(t *testing.T) {
 	}
 	none.Takes(true)
 }
+
+// Where two in ten are lost, whatever they have, smaller ones are tried now and then, and less and less
+// often.
+func TestSmallerPacketsAreTriedNowAndThen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var said bytes.Buffer
+		s := NewSizes(Sized{}, slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug})), nil)
+		next := PacketMost
+		z := s.For(next, next, func(size int) { next = size })
+		r := rand.New(rand.NewPCG(5, 6))
+		l := &sizedLine{r: r, flow: 12, lost: func(int, float64) bool { return r.Float64() < 0.2 }, trip: func(int) time.Duration { return 100 * time.Millisecond }}
+		sent := l.send(z, &next, 100_000) // in 200 s
+		if tries := strings.Count(said.String(), "are tried beside them"); tries == 0 || tries > 8 || s.Size() != PacketMost || sent[PacketMost] < 98_000 {
+			t.Errorf("%d tries; %v; %d bytes", tries, sent, s.Size())
+		}
+	})
+}
