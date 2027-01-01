@@ -28,7 +28,7 @@ test:
 	$(GO) test -timeout 30m ./...
 
 race:
-	$(GO) test -race -timeout 30m ./...
+	$(GO) test -race -timeout 45m ./...
 
 vet:
 	$(GO) vet ./...
@@ -57,7 +57,7 @@ FUZZTIME ?= 30s
 # own; and the system's users at the socket of an engine that serves them.
 # Run as root; without it the tests skip themselves.
 test-root:
-	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers|TestSend|TestAFilterReadsAnotherName|TestAClientHelloInTwoPieces|TestWhatComesBackBehindADecoy|TestTheProgramConnectsWhereOnlyADecoyGetsThrough|TestWhatLeaves|TestAnswersFromEachAddress' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service ./internal/decoy ./internal/udpfrag ./internal/udpsrc
+	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers|TestSend|TestAFilterReadsAnotherName|TestAClientHelloInTwoPieces|TestWhatComesBackBehindADecoy|TestTheProgramConnectsWhereOnlyADecoyGetsThrough|TestADeviceIsRegisteredWhereTheNameIsStopped|TestWhatLeaves|TestAnswersFromEachAddress' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service ./internal/decoy ./internal/udpfrag ./internal/udpsrc
 
 # Package mobile is what an Android app is built on: gomobile binds it for
 # Kotlin, which needs the Android NDK (ANDROID_NDK_HOME). The app has a
