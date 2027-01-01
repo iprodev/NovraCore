@@ -545,13 +545,13 @@ func TestATunnelToWARPStaysUp(t *testing.T) {
 				asked := time.Now()
 				resp, err := web.Get("http://10.9.0.1/__down?bytes=20000")
 				if err != nil {
-					t.Errorf("after %v: %v", time.Since(began), err)
+					t.Errorf("after %v: %v\n%s", time.Since(began), err, b.logged.String())
 					break
 				}
 				n, err := io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
 				if err != nil || n != 20000 {
-					t.Errorf("after %v: %d bytes, %v", time.Since(began), n, err)
+					t.Errorf("after %v: %d bytes, %v\n%s", time.Since(began), n, err, b.logged.String())
 				}
 				pages, slowest = pages+1, max(slowest, time.Since(asked))
 			}
