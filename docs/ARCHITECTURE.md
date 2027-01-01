@@ -1686,20 +1686,24 @@ bytes:
   two in a row that nothing answered, or that were answered with something else, the
   distance is measured anew and the next go through one router fewer than there are
   alone, as the filter may be near the CDN and have seen none; after two more none goes
-  on the network for six hours. *A server that was answered lately* (core v0.109.0): where that
-  address, or its network, was answered behind a decoy within the last six hours, a line that stands
-  still for some seconds is likelier than a filter that came to be. Those that were under way
-  together, and hear nothing, are one there, and none is counted until the distance was measured
-  anew; that the CDN has all of the message and does not answer is not taken for a decoy that
-  arrived; and none goes to that address, and to it alone, for a minute, then for two, four and so
-  on to six hours, where it is as today everywhere else. Until then seven connections in one
-  pause of a few seconds were enough, after any number of answers, for no decoy to go on the
-  network for six hours (Irancell, January 2027: 28 MB in four minutes behind decoys, a pause, and
-  then each connection was stopped after 15 to 35 packets). Nothing at all within a second of the rest of the message, or
+  on the network for six hours. Nothing at all within a second of the rest of the message, or
   four round trips, not so much as that the CDN has it, is an answer that will not come;
   where that much came it is waited for 3 s. To a server nearer than four routers none
   goes. A distance that was set is taken as it is, and none of this learned of
   it.
+  *A server that was answered lately* (core v0.109.0). Where a server of that /24 or /48 was
+  answered behind a decoy within six hours, a line that stands still for some seconds is likelier
+  than a filter that came to be. So those that were under way together and heard nothing are one
+  there, and none is counted until the distance was measured anew; that the CDN has all of the
+  message and says nothing is not taken for a decoy that arrived; and where so many came to
+  nothing as above none goes to that address, and to it alone, for a minute, then for two, for
+  four, and so on to six hours. Until then seven connections in one pause of a few seconds were
+  enough, after any number of answers, for no decoy to go on the network for six hours (Irancell,
+  January 2027: 28 MB in four minutes behind decoys, a pause, and then every connection stopped
+  after 15 to 35 packets). Measured on a line that stands still for 10 s of every 40, where decoys
+  alone get through: 30 % of the messages answered by v0.108.0 and 86 % by v0.109.0, over
+  connections of 120 to 160 packets, and 10 and 73 % over such of 45 to 58; the first decoy after a
+  pause went at once.
   *Inside the message* (core v0.108.0). A system that copies what a socket is given (Linux
   before 4.17, over a device that takes a packet from one place in memory alone, as the
   phones of some years ago) sends the decoy itself again, and the server answers that: with
@@ -3601,6 +3605,24 @@ share of messages answered within 3 s, and how long a page takes.
 (The lossy line does 88 to 95 % with nothing stopped.) A line that stands still
 for 4 s of every 30, and one of 60 Mbit/s, do as before, and nothing is learned
 on them.
+
+With flows that are dead from their beginning (core v0.109.0): the same line, for
+a minute each time, of a client that had learned to leave a port after 2 s or 64
+packets, both versions by turns on the same machines, four to eight times each
+(January 2027; `lab/flows` on the branch `lab`).
+
+| | v0.108.0 | v0.109.0 |
+|---|---|---|
+| half of the flows dead, the rest stopped after 1.5 to 4 s: messages answered within 3 s; a page | 92 to 100 %; 4.0 to 7.3 s | 100 %; 1.3 to 1.5 s |
+| the same, 60 connects one after another: the latest; later than 6 s | 23 s; 17 | 3.1 s; none |
+| the same, only the answers lost: 20 connects | 18 made, the latest after 21 s | 20, after 4.9 s |
+| the same, beside an upload of 4 MB: messages answered | 12 to 32 % | 98 to 100 % |
+| half dead, the rest stopped after 67 to 85 packets | 91 %; 5.7 s | 97 %; 5.1 s |
+| none dead, each stopped after 1.5 to 4 s | 100 %; 1.4 s | 100 %; 1.3 s |
+| after 67 to 85 packets | 100 %; 2.3 s | 100 %; 2.3 s |
+| after 26 to 36 packets | 96 %; 4.6 s | 100 %; 4.6 s |
+| nothing stopped | 100 %; 1.3 s | 100 %; 1.3 s |
+| nothing stopped, beside an upload of 4 MB | 88 % | 100 % |
 
 **How much a network lets a connection carry** (implemented, core v0.90.0). Some
 networks stop each connection without a word after so many packets, so many bytes or

@@ -13,11 +13,10 @@ import (
 // to go on to the next, which is taken for silent meanwhile. So a Hopper that holds
 // (HopperConfig.Holds) has the port in use until the next has answered: some time before it is to be
 // left, or as many packets as come until then, the next is tried beside it, and the first tryCopies
-// packets go to both. Where nothing came on
-// that after tryWaits another is tried, and after triesMost in a row none for triesRest, or until the
-// one in use is silent. The first that answers is the one in use from then on. After one that is
-// silent two are tried at once: each packet goes to both, until one answers. And where nothing came
-// from the far end at all for tryWaits one more is tried, once.
+// packets go to both. Where nothing came on that after tryWaits another is tried, and after triesMost
+// in a row none for triesRest, or until the one in use is silent. The first that answers is the one in
+// use from then on. After one that is silent two are tried at once: each packet goes to both, until
+// one answers. And where nothing came from the far end at all for tryWaits one more is tried, once.
 const (
 	// tryWaits is how long a port that is tried is waited for, or two times as long as the soonest
 	// answer took, if that is longer. So long before the one in use is to be left the first is tried.
