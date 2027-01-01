@@ -218,9 +218,11 @@ func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 			t.Errorf("%s: %v after %v; told %q", form, err, took, told)
 			continue
 		}
-		least, most, each := 5*time.Second, 10*time.Second, []int{0, 1, 2, 3}
+		// How many flows there are behind each.
+		least, most, each := 5*time.Second, 10*time.Second, [][2]int{{1, 1}, {1, 1}, {1, 1}, {1, 1}}
 		if form == "quic:own" {
-			least, most, each = 3600*time.Millisecond, 5*time.Second, []int{0, 0, 1, 1, 1, 2, 2, 2, 3, 3}
+			// From the second connection on over two at once, and one more where nothing came for 0.6 s.
+			least, most, each = 3600*time.Millisecond, 5*time.Second, [][2]int{{1, 2}, {2, 3}, {2, 3}, {2, 3}}
 		}
 		if took < least || took > most || !slices.Equal(told, []string{"a whole packet silent", "digits silent", "noise silent", "the right one made"}) {
 			t.Errorf("%s: made in %v; told %q", form, took, told)
@@ -234,20 +236,33 @@ func TestWaysBehindWhatIsWrittenForTheNetwork(t *testing.T) {
 			t.Errorf("%s: %d bytes, %v", form, len(got), err)
 		}
 		flows := g.taken()
-		if len(flows) != len(each) || flows[0].back == 0 && form == "xhttp:h3-own" { // QUIC's is scrambled: no answer
-			t.Fatalf("%s: %d flows, the first answered %d times", form, len(flows), flows[0].back)
+		if len(flows) == 0 || flows[0].back == 0 && form == "xhttp:h3-own" { // QUIC's is scrambled: no answer
+			t.Fatalf("%s: %d flows, the first not answered", form, len(flows))
 		}
 		sizes := [][]int{{1213, 1213}, {30, 30}, {40, 60, 9, 9}, {33, 33, 10, 10}}
+		behind, was := make([]int, len(list)), 0
 		for n, f := range flows {
-			i := each[n]
-			for j, k := 0, 0; j < len(sizes[i]); j, k = j+2, k+1 {
-				if k >= len(f.went) || len(f.went[k]) < sizes[i][j] || len(f.went[k]) > sizes[i][j+1] {
-					t.Errorf("%s: the flow behind %q began with packets of %d bytes", form, list[i].Name, lengths(f.went))
-					break
+			i := slices.IndexFunc(sizes, func(of []int) bool {
+				for j, k := 0, 0; j < len(of); j, k = j+2, k+1 {
+					if k >= len(f.went) || len(f.went[k]) < of[j] || len(f.went[k]) > of[j+1] {
+						return false
+					}
 				}
+				return true
+			})
+			if i < was {
+				t.Errorf("%s: a flow after those behind %q began with packets of %d bytes", form, list[was].Name, lengths(f.went))
+				continue
 			}
-			if slices.ContainsFunc(flows[:n], func(o *gateFlow) bool { return o.from == f.from && (o.port == f.port || i != each[n-1]) }) {
+			if slices.ContainsFunc(flows[:n], func(o *gateFlow) bool { return o.from == f.from && (o.port == f.port || i != was) }) {
 				t.Errorf("%s: %q goes from a port another went from", form, list[i].Name)
+			}
+			behind[i]++
+			was = i
+		}
+		for i, n := range behind {
+			if n < each[i][0] || n > each[i][1] {
+				t.Errorf("%s: %d flows behind %q, not %v", form, n, list[i].Name, each[i])
 			}
 		}
 		if last := flows[len(flows)-1].went; len(last) < 3 || string(last[0][:5]) != right || time.Since(time.Unix(int64(binary.BigEndian.Uint32(last[0][5:])), 0)) > time.Minute || len(last[2]) < 1200 {

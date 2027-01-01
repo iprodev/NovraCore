@@ -3561,15 +3561,19 @@ the packets look like, are as they were.
   10 s, and of 7,614 ports left in a day 4 were stopped). There a port left
   before it is stopped was a good one given up for one in two that is dead. So
   a way over QUIC straight to a server goes on over the port it has until the
-  next has answered: 0.6 s before it is due the next is tried beside it, with
-  the first three packets, which go to both; where nothing came on that in
-  0.6 s, or twice as long as the soonest answer took, another is; and after
-  four in a row none for a minute, or until the port in use is silent. After
-  one that is silent two are tried at once, each packet going to both, until
-  one answers; and where the silent one is heard again meanwhile, and neither
-  of the two is, the way goes back to it. What goes to two ports counts on
-  both. WARP and HTTP/3, whose ports change in other ways, leave theirs as
-  before.
+  next has answered. That is tried beside it 0.6 s before it is due, or as many
+  packets before as come in the time of an answer, with the first three
+  packets, which go to both; where nothing came on it in 0.6 s, or twice as
+  long as the soonest answer took, another is tried; and after four in a row
+  none for a minute, or until the port in use is silent. After one that is
+  silent two are tried at once, each packet going to both, until one answers;
+  and where the silent one is heard again meanwhile, and neither of the two is,
+  the way goes back to it. Where both are ports of the server's reached from
+  one socket all small packets go to both until the next has answered: the
+  server answers from that of its ports where it heard something last, and a
+  download would go on over the one that is used up (40 packets a port, 12
+  ports: a page took 1.5 to 3.5 s in place of 0.5). WARP and HTTP/3, whose
+  ports change in other ways, leave theirs as before.
 - *Ports and sockets.* Once all the ports have had their turn another socket is
   opened, for a filter a connection it has not seen; what is under way to the
   one before is still read for 3 s. With one port each move is to another

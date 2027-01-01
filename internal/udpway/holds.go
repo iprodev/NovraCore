@@ -12,16 +12,12 @@ import (
 // another that is begun beside it is fine. And where much goes either way the far end takes its time
 // to go on to the next, which is taken for silent meanwhile. So a Hopper that holds
 // (HopperConfig.Holds) has the port in use until the next has answered: some time before it is to be
-// left the next is tried beside it, and the first tryCopies packets go to both. Where nothing came on
+// left, or as many packets as come until then, the next is tried beside it, and the first tryCopies
+// packets go to both. Where nothing came on
 // that after tryWaits another is tried, and after triesMost in a row none for triesRest, or until the
 // one in use is silent. The first that answers is the one in use from then on. After one that is
 // silent two are tried at once: each packet goes to both, until one answers. And where nothing came
 // from the far end at all for tryWaits one more is tried, once.
-//
-// It is to be left soon by what it is left after: so long, or so many packets, as many as there will be by
-// the time that the next has answered. But where a port lets few packets through, as far as is known, and
-// no flow was found dead, it is left for the next at once, as by a Hopper that does not hold: more than
-// one lets through may be under way by that time.
 const (
 	// tryWaits is how long a port that is tried is waited for, or two times as long as the soonest
 	// answer took, if that is longer. So long before the one in use is to be left the first is tried.
@@ -29,8 +25,9 @@ const (
 	tryCopies = 3
 	triesMost = 4
 	triesRest = time.Minute
-	// Packets of up to trySmall bytes all go to both where the two are from one socket: the far end
-	// answers from that of its ports where something came last, and is to go on from the next at once.
+	// Where both are ports of the far end's reached from one socket all packets of up to trySmall
+	// bytes go to both until the next has answered: it answers from that of its ports where
+	// something came last, and is to go on from the next, and not from the one that is used up.
 	trySmall = 300
 )
 
@@ -82,8 +79,6 @@ func (h *Hopper) goesLocked(bytes int, now time.Time) (f, too *flow) {
 	case o.soonest == 0 && !o.more && f.began.Load() != 0 && now.UnixNano()-f.began.Load() >= int64(tryWaits):
 		o.more = true
 		h.tryLocked(now)
-	case !f.unheard() && h.leavesAtOnce() && h.spent(f, now, false):
-		return h.leaveLocked(f, now), nil
 	case len(o.tries) > 0:
 		h.nextTryLocked(f, now)
 	case !now.Before(o.rests) && h.due(f, now, tryWaits):
@@ -104,16 +99,20 @@ func (h *Hopper) writeBoth(f, too *flow, p []byte, now time.Time) (n int, err er
 	// does, and leaves the other out. So the one that is tried has it first; and of two that are both
 	// tried, each in turn: one of them may get there, and no answer come back.
 	a, b := too, f
-	if f.unheard() {
+	// Where the two are from one socket they are one to the far end, which answers from that of its
+	// ports where something came last. A NAT may make two of them all the same: so the first few go
+	// to the one that is tried both first and last, and the others last.
+	again := a.sock == b.sock
+	switch {
+	case f.unheard():
 		if h.hold.second {
 			a, b = f, too
 		}
 		h.hold.second = !h.hold.second
+	case again && too.copies < 0:
+		a, b, again = f, too, false
 	}
 	ahead, behind := h.firstLocked(a, now), h.firstLocked(b, now)
-	// Where the two are from one socket they are one to the far end, which answers from that of its
-	// ports where something came last; unless a NAT makes two of them.
-	again := a.sock == b.sock
 	a.up.Add(int64(len(ahead)) + 1)
 	b.up.Add(int64(len(behind)) + 1)
 	if again {
@@ -134,27 +133,6 @@ func (h *Hopper) writeBoth(f, too *flow, p []byte, now time.Time) (n int, err er
 		h.send(a, p)
 	}
 	return n, err
-}
-
-// leavesAtOnce reports whether a port that had as many packets as one is left after is left for the next
-// at once, whatever becomes of that.
-func (h *Hopper) leavesAtOnce() bool { return h.limits.After() < afterMost && !h.limits.deads() }
-
-// leaveLocked goes on from f to the next port at once. Under h.mu.
-func (h *Hopper) leaveLocked(f *flow, now time.Time) *flow {
-	o := h.hold
-	var next *flow
-	if n := len(o.tries); n > 0 {
-		next = o.tries[n-1]
-	} else if next = h.nextLocked(f, false); next == nil {
-		return f // no other socket can be opened
-	}
-	o.before, o.tries, o.inRow = nil, nil, 0
-	h.on.Store(next)
-	h.meter.Moved()
-	h.limits.left(now, h.fastLocked(now))
-	h.tidyLocked()
-	return next
 }
 
 // tryLocked tries the next port beside the one in use. Under h.mu.
@@ -182,7 +160,6 @@ func (h *Hopper) nextTryLocked(f *flow, now time.Time) {
 	if began == 0 || now.UnixNano()-began < int64(o.waits()) || !o.answers(f, max(began, f.back.Load())) {
 		return
 	}
-	h.limits.fared(o.tries[len(o.tries)-1], false)
 	if o.inRow++; o.inRow < triesMost {
 		h.tryLocked(now)
 		return
@@ -209,7 +186,6 @@ func (h *Hopper) heardLocked(f *flow, now time.Time) {
 	if took := time.Duration(now.UnixNano() - f.began.Load()); o.soonest == 0 || took < o.soonest {
 		o.soonest = took
 	}
-	h.limits.fared(f, true)
 	switch {
 	case f == on:
 	case !slices.Contains(o.tries, f):
@@ -221,11 +197,6 @@ func (h *Hopper) heardLocked(f *flow, now time.Time) {
 		h.limits.left(now, h.fastLocked(now))
 	default:
 		h.on.Store(f) // one of two that were tried at once
-	}
-	for _, other := range append(o.tries, on) {
-		if began := other.began.Load(); other.unheard() && began != 0 && now.UnixNano()-began >= int64(o.waits()) {
-			h.limits.fared(other, false)
-		}
 	}
 	f.answers, f.said = true, h.said
 	o.before, o.tries, o.inRow = nil, nil, 0

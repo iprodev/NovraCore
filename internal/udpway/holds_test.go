@@ -4,6 +4,7 @@ package udpway
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -370,43 +371,10 @@ func TestALateAnswerCounts(t *testing.T) {
 	}
 }
 
-// Where a port lets few packets through the next has its turn at once, as the one before may be
-// stopped by the time that it has answered; but where many a flow was found dead it is held there too.
-func TestAPortThatLetsFewThroughIsLeftAtOnce(t *testing.T) {
-	for _, dead := range []bool{false, true} {
-		s := newFlowsTo(t, func(flow, n int) fate {
-			if flow == 2 && dead {
-				return lost
-			}
-			return passes
-		})
-		l := NewLimits(Learned{After: 10, Stops: []Stop{{At: time.Now(), Packets: 30}}, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil)
-		if dead {
-			l.dead.Store(deadEnough)
-		}
-		h := s.hopper(t, HopperConfig{Limits: l})
-		for range 5 {
-			if err := ask(h, "x"); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for range 3 {
-			h.WriteTo([]byte("x"), nil)
-		}
-		time.Sleep(50 * time.Millisecond)
-		if got := s.packets(); len(got) != 2 || dead != (got[0] == 8) || !dead && got[0] != 5 {
-			t.Errorf("dead flows %v: packets to each port %v", dead, got)
-		}
-		if on := h.on.Load().number; dead != (on == 0) {
-			t.Errorf("dead flows %v: on the %dth", dead, on)
-		}
-	}
-}
-
 // A port that is held is left by how many packets it will have had by the time that the next has
 // answered.
 func TestThePacketsOfARoundTripAreCountedAhead(t *testing.T) {
-	l := NewLimits(Learned{After: afterMost, Stops: []Stop{{At: time.Now(), Packets: 300}}, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil)
+	l := NewLimits(Learned{After: 64, Stops: []Stop{{At: time.Now(), Packets: 300}}, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil)
 	h := &Hopper{limits: l, hold: &holding{soonest: 140 * time.Millisecond}}
 	now := time.Now()
 	for _, tc := range []struct {
@@ -419,54 +387,85 @@ func TestThePacketsOfARoundTripAreCountedAhead(t *testing.T) {
 		f.up.Store(tc.packets / 2)
 		f.down.Store(tc.packets - tc.packets/2)
 		if got := h.due(f, now, tryWaits); got != tc.soon {
-			t.Errorf("%d packets in %v: to be left %v, want %v", tc.packets, tc.over, got, tc.soon)
+			t.Errorf("%d packets in %v: to be left soon %v, want %v", tc.packets, tc.over, got, tc.soon)
 		}
-		if got := h.spent(f, now, false); got != (tc.packets >= afterMost) {
-			t.Errorf("%d packets: spent %v", tc.packets, got)
+		if got := h.due(f, now, 0); got != (tc.packets >= 64) {
+			t.Errorf("%d packets: to be left %v", tc.packets, got)
 		}
 	}
 }
 
-// Two ports in a row that were not answered tell that many a flow is dead, and one that was is taken
-// for none once it is late after all; where most are answered a few that were not tell nothing.
-func TestWhatTellsThatManyAFlowIsDead(t *testing.T) {
-	l := NewLimits(Learned{}, nil, nil)
-	one, two := &flow{}, &flow{}
-	l.fared(one, false)
-	l.fared(one, false) // is one still
-	if l.deads() {
-		t.Error("one tells")
+// Of two ports of the far end's reached from one socket each small packet goes to both for as long as
+// the one that is tried has not answered, and there last, as that is from where it answers; and of
+// the large ones the first three.
+func TestSmallPacketsGoToBothPortsOfOneSocket(t *testing.T) {
+	type came struct {
+		port, bytes int
 	}
-	l.fared(two, false)
-	if !l.deads() {
-		t.Error("two in a row tell nothing")
-	}
-	l.fared(two, true)
-	if l.deads() {
-		t.Error("one that was late is taken for dead")
-	}
-	for range 100 {
-		l.fared(&flow{}, false)
-		for range 6 {
-			l.fared(&flow{}, true)
+	var (
+		mu    sync.Mutex
+		all   []came
+		conns []*net.UDPConn
+		ports []uint16
+	)
+	for i := range 2 {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer c.Close()
+		conns, ports = append(conns, c), append(ports, uint16(c.LocalAddr().(*net.UDPAddr).Port))
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, _, err := c.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				all = append(all, came{i, n})
+				mu.Unlock()
+			}
+		}()
 	}
-	if l.deads() {
-		t.Error("one of seven tells")
+	h, err := NewHopper(HopperConfig{Addr: netip.MustParseAddr("127.0.0.1"), Ports: ports, Holds: true, Open: func() (*net.UDPConn, error) { return net.ListenUDP("udp4", nil) }})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for range 100 {
-		l.fared(&flow{}, false)
-		l.fared(&flow{}, true)
-	}
-	for range 10 {
-		l.fared(&flow{}, true)
-	}
-	if !l.deads() {
-		t.Error("it is forgotten soon")
-	}
-	var none *Limits
-	none.fared(one, false)
-	if none.deads() {
-		t.Error("nothing is known, and tells")
+	defer h.Close()
+	h.WriteTo(make([]byte, 50), nil)
+	on := h.on.Load()
+	// It is answered, and the other is tried.
+	h.came(on.sock, netip.AddrPortFrom(h.ip, on.port))
+	h.mu.Lock()
+	h.tryLocked(time.Now())
+	h.mu.Unlock()
+	first := slices.Index(ports, on.port)
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	all = nil
+	mu.Unlock()
+	for i, bytes := range []int{1000, 50, 1000, 50, 1000, trySmall, trySmall + 1} {
+		h.WriteTo(make([]byte, bytes), nil)
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		got := all
+		all = nil
+		mu.Unlock()
+		times := map[int]int{}
+		for _, c := range got {
+			times[c.port]++
+		}
+		want := map[int]int{first: 1, 1 - first: 2}
+		switch {
+		case i < tryCopies:
+		case bytes <= trySmall:
+			want = map[int]int{first: 1, 1 - first: 1}
+		default:
+			want = map[int]int{first: 1}
+		}
+		if !maps.Equal(times, want) {
+			t.Errorf("packet %d, of %d bytes, went to the two ports %v times, want %v", i+1, bytes, times, want)
+		}
 	}
 }

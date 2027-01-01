@@ -81,12 +81,6 @@ const (
 	strayCosts = 4
 	strayMost  = 7
 	strayLasts = time.Hour
-	// And one on which nothing ever came, though something did on another meanwhile, deadCosts, and
-	// one that was answered takes one of that off: from deadMost on many a port is dead there from
-	// its beginning. It counts to deadEnough.
-	deadCosts  = 4
-	deadMost   = 7
-	deadEnough = 24
 )
 
 // calls is what is known, on a network, of ports that begin as a call does.
@@ -115,9 +109,6 @@ type Limits struct {
 	// plain is after how many packets one that did not begin so was stopped,
 	// for which each does now.
 	plain atomic.Int32
-
-	// dead is as deadCosts has it, for as long as the program runs.
-	dead atomic.Int32
 
 	log  *slog.Logger
 	keep func()
@@ -511,26 +502,6 @@ func (l *Limits) leftOneLocked(now time.Time, fast bool) {
 		l.calm, l.ahead = 0, true
 	}
 }
-
-// fared notes of f, a port that was gone on to or tried, that it was answered, or that it was not as
-// yet while another was. Under the mu of its Hopper.
-func (l *Limits) fared(f *flow, answered bool) {
-	costs := int32(deadCosts)
-	switch {
-	case l == nil || f.dead && !answered:
-		return
-	case f.dead:
-		costs = -deadCosts // it was late
-	case answered:
-		costs = -1
-	}
-	f.dead = !answered
-	for was := l.dead.Load(); !l.dead.CompareAndSwap(was, min(max(was+costs, 0), deadEnough)); was = l.dead.Load() {
-	}
-}
-
-// deads reports whether many a port is dead from its beginning there.
-func (l *Limits) deads() bool { return l != nil && l.dead.Load() >= deadMost }
 
 // strayed notes that nothing ever came on a port gone on to before the one before it was
 // stopped: the far end did not follow, or the network did not let it begin.
