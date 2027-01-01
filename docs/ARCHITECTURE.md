@@ -2803,8 +2803,9 @@ answered, and one that failed often goes after the others however well it did si
 way that had the session as the user disconnected is the first when they connect again on
 the same network within ten minutes, whatever else is known of it, if it was up, had no
 answer due for a second and had brought 64 KB or more. It is kept between runs, forgotten
-once any way connects there, and never one over DNS. What the user chose goes before it: a
-way to be tried first, or an order of their own.
+once any way connects there, and never one over DNS, nor one that its server gives no more,
+which goes last all the same. What the user chose goes before it: a way to be tried first,
+or an order of their own.
 
 **Racing** (implemented, `chain.Race`). The first chain is started on its
 own. The next is started beside it when it has been tried for three seconds
