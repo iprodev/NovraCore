@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package engine
+
+import (
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/noise"
+)
+
+// A search as the app's, of the real CDN, for a name of its own: at how many of the addresses it is
+// answered, how long that takes, and how many of these are in each of some ranges, of all and of the
+// eight soonest, which are checked whole. (Put into internal/engine as zzclean_test.go.)
+func TestZZCleanLive(t *testing.T) {
+	_, pub, _ := noise.GenerateKey()
+	user, _, _ := noise.GenerateKey()
+	cdn := steadyChain(t, "cdn", "speed.cloudflare.com:443", map[string]any{"host": "speed.cloudflare.com", "path": "/ws", "fragment": false,
+		"server_key": noise.FormatKey(pub), "user_key": noise.FormatKey(user)})
+	p := config.Profile{ID: "p", Name: "p", Chains: []config.Chain{cdn}}
+	e := New(Config{Registry: builtin.Registry()})
+	sub := e.Subscribe()
+	defer sub.Cancel()
+	for run := range 6 {
+		began := time.Now()
+		if err := e.ScanCDN(p, CDNScanOptions{Chain: -1}); err != nil {
+			t.Fatal(err)
+		}
+		var took time.Duration
+		for end := false; !end; {
+			u := <-sub.C
+			if u.CDNScan == nil {
+				continue
+			}
+			c := *u.CDNScan
+			if c.State == "checking" && took == 0 {
+				took = time.Since(began)
+				count := func(found []FoundAddress) string {
+					var out []string
+					for _, r := range []string{"104.16.0.0/12", "172.64.155.0/24", "104.18.128.0/20"} {
+						n := 0
+						for _, f := range found {
+							if netip.MustParsePrefix(r).Contains(netip.MustParseAddr(f.Address)) {
+								n++
+							}
+						}
+						out = append(out, strings.Repeat("", 0)+r+": "+itoa(n))
+					}
+					return strings.Join(out, ", ")
+				}
+				t.Logf("search %d: %d addresses answered in %.1f s; of them %s; of the eight soonest %s", run+1, len(c.Found), took.Seconds(), count(c.Found), count(c.Found[:min(8, len(c.Found))]))
+				e.CancelCDNScan()
+			}
+			end = c.State != "searching" && c.State != "checking"
+		}
+		for e.CancelCDNScan() {
+			time.Sleep(50 * time.Millisecond)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func itoa(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return itoa(n/10) + string(rune('0'+n%10))
+}

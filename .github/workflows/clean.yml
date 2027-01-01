@@ -5,9 +5,24 @@ on:
 permissions:
   contents: read
 jobs:
-  answers:
+  search:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main, clean-ranges]
     steps:
       - uses: actions/checkout@v7
-      - run: python3 lab/clean/answers.py 300 104.16.0.0/13 104.24.0.0/14 104.28.0.0/14 104.16.0.0/12 172.64.0.0/13 172.64.155.0/24 104.18.128.0/20 162.158.0.0/15 198.41.128.0/17 188.114.96.0/20 141.101.64.0/18 108.162.192.0/18 173.245.48.0/20 190.93.240.0/20 197.234.240.0/22 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 131.0.72.0/22
+        with:
+          ref: ${{ matrix.ref }}
+          path: src
+      - uses: actions/checkout@v7
+        with:
+          path: lab
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - name: six searches
+        run: cp lab/lab/clean/live_test.go.txt src/internal/engine/zzclean_test.go && cd src && go test -count=1 -run TestZZCleanLive -v ./internal/engine 2>&1 | grep -E "search|---|ok|FAIL|panic"
