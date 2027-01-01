@@ -376,11 +376,13 @@ type warpHunt struct {
 	hellos []discover.Hello
 	// tried are the ways a chain was built through, stopped how often a flow that
 	// began so was stopped, bad how often one to an endpoint failed, and silent
-	// those that did not answer, asked nothing before.
+	// those that did not answer, asked nothing before. moved is that the device was brought
+	// back to this tunnel since: none of them could answer it before.
 	tried   map[string]bool
 	stopped map[string]int
 	bad     map[netip.AddrPort]int
 	silent  map[netip.AddrPort]bool
+	moved   atomic.Bool
 	// rec is the search under way, or made, till what it found is taken: one, for
 	// which searched is set; beside are those made for other chains meanwhile.
 	rec      *searched
@@ -565,6 +567,7 @@ func (h *warpHunt) run(ctx context.Context, rec *searched, but netip.AddrPort) {
 				h.e.log.Info("the API could not be asked whether the device is on WireGuard", "chain", h.i, "err", err)
 			} else if moved {
 				h.e.log.Info("the device was on MASQUE and was brought back to WireGuard", "chain", h.i)
+				h.moved.Store(true)
 			}
 		}
 		timeout := warpPatience
@@ -572,6 +575,11 @@ func (h *warpHunt) run(ctx context.Context, rec *searched, but netip.AddrPort) {
 			timeout /= 2
 		}
 		found := h.w.Search(sctx, asks, timeout)
+		if h.w.Kind == places.WireGuard && len(found) > 0 {
+			// The tunnel's handshake comes next, and an endpoint takes no two of a device right
+			// after each other.
+			time.Sleep(warp.ProbeInterval)
+		}
 		if ctx.Err() != nil {
 			h.e.searches.abandon(h.key, rec)
 			return
@@ -656,6 +664,11 @@ func (h *warpHunt) look(ctx context.Context, most time.Duration) {
 			found := h.e.searches.take(h.rec)
 			h.rec = nil
 			h.ways = append(slices.Clone(found), h.ways...)
+			if h.moved.Swap(false) {
+				clear(h.tried)
+				clear(h.silent)
+				clear(h.bad)
+			}
 			if len(found) > 0 {
 				h.tell()
 			}

@@ -279,6 +279,13 @@ more: a CDN of Cloudflare's is known to give up a connection that moves several 
 second. One port goes ahead of the others now and then, to find out whether the network
 lets more through by now; only what goes over that one is at stake.
 
+Two seconds on each port are too long where a port lets few packets through: of 16, as
+in reports from Iran, eight a second would be all there is. So where the first port is
+stopped after fewer than 64 packets, and sooner than that, while the tunnel over HTTP/3
+is still being [filled](#that-a-way-carries), it is left silent, and the engine goes on to
+the next beginning, and then to the next tunnel; WireGuard, whose ports are left as soon
+as need be, carries there.
+
 **An endpoint that does not follow.** Nothing comes on a port gone on to before the one
 before it was stopped, twice: for an hour none is left before it is stopped. Whether
 WARP's own follow a MASQUE tunnel more than once is not known.
@@ -413,7 +420,9 @@ handshake, so that the chains over WARP's other tunnels, which need the same
 device, are tried sooner; those over MASQUE are searched for at the same time.
 A search that came to nothing is not made again for ten minutes. For WireGuard
 the device is brought back to its WireGuard key before the search, if the API
-says it is on MASQUE, and put back where the search finds nothing.
+says it is on MASQUE, and put back where the search finds nothing. What was tried
+before that, which nobody could answer, is tried again after it, so that the newer
+form of WireGuard still goes first.
 
 ### `novra warp scan`
 

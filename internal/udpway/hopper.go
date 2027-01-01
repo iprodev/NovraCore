@@ -639,6 +639,16 @@ func (h *Hopper) SetWriteBuffer(n int) error {
 	return h.on.Load().sock.conn.SetWriteBuffer(n)
 }
 
+// Passed is how many packets passed on the port in use, as far as is known, and for how
+// long something came on it.
+func (h *Hopper) Passed() (packets int, lived time.Duration) {
+	f := h.on.Load()
+	if heard := f.heard.Load(); heard > 0 {
+		return f.passed(), time.Duration(heard - f.began.Load())
+	}
+	return 0, 0
+}
+
 // Ports is how many of the server's and the device's ports packets went between so
 // far.
 func (h *Hopper) Ports() int {

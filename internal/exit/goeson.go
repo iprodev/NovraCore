@@ -139,6 +139,9 @@ const (
 	// portSlower times as long each: the network may be gone. Until portsDoubt of
 	// them were silent too, the tunnel is not known to be stopped (Moving).
 	portsSoon, portsLate, portSlower, portsDoubt = 6, 4, 4, 2
+	// portLittle is how many packets a port lets through at the least for a tunnel that stays
+	// on each for a while (path.least) to be of use where it is stopped sooner than that.
+	portLittle = 64
 	// tookLasts is how long a line is taken to be as slow as a resolver's answer
 	// was.
 	tookLasts = time.Minute
@@ -157,6 +160,8 @@ type goesOn struct {
 	line    func() time.Duration
 	greet   func()
 	greeted func() time.Time
+	// filling, if set, reports whether the tunnel is not known yet to carry.
+	filling func() bool
 	// anew, if set, opens another tunnel in the place of one from which nothing
 	// comes, from whatever port, and reports whether it did.
 	anew func(ctx context.Context) bool
@@ -255,6 +260,9 @@ func (g *goesOn) goOn(ctx context.Context, since time.Time) {
 		g.net.WaitAnew()
 		return
 	}
+	if g.little(h) {
+		return
+	}
 	defer g.moving.Store(false)
 	for tried := 1; tried <= portsSoon+portsLate; tried++ {
 		if ctx.Err() != nil {
@@ -295,6 +303,14 @@ func (g *goesOn) goOn(ctx context.Context, since time.Time) {
 	g.log.Info("nothing comes out of the tunnel any more, from whatever port of the device's", "tried", portsSoon+portsLate, "silent for", seconds(time.Since(since)))
 	g.lost = true
 	g.net.WaitAnew() // until something goes into it again
+}
+
+// little reports whether the port that the tunnel is on was stopped after so few packets that
+// it is of no use to go on from another: the tunnel is to stay on each for longer than that one
+// lasted, and is being filled. Silent as it is, it is not taken then, and others are tried.
+func (g *goesOn) little(h *udpway.Hopper) bool {
+	packets, lived := h.Passed()
+	return g.filling != nil && lived < g.path.least && packets < portLittle && g.filling()
 }
 
 // greets has the tunnel begin anew on the port that it is on, and reports whether

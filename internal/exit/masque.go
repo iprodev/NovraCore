@@ -392,6 +392,7 @@ func newMASQUE(ctx context.Context, env transport.Env, below transport.Stage, ra
 		if way.straight {
 			m.goesOn = newGoesOn(way, stack, m.asker, m.rtt, log)
 			m.anew = m.another
+			m.filling = func() bool { p, ok := m.filler.Proof(); return ok && p.Came < p.Asked }
 		}
 	}
 	var ech []byte

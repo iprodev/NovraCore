@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/exit"
 	"github.com/iprodev/novracore/internal/provision"
 	"github.com/iprodev/novracore/internal/testpeer"
@@ -129,6 +130,45 @@ func TestTheDeviceIsPutBackOnMASQUE(t *testing.T) {
 	// back, once in all.
 	if !slices.Equal(moves[len(moves)-2:], []string{"wireguard", "masque"}) || strings.Count(strings.Join(asked, " "), "wireguard") != 1 {
 		t.Errorf("the API was asked %v", asked)
+	}
+}
+
+// A profile with MASQUE first, over which nothing answers: the chain over WireGuard finds its
+// device on MASQUE, where no handshake is answered. Once it was brought back, what was tried
+// before that is tried again, as it began with what is best: the tunnel goes in WireGuard's newer
+// form, then and the next time.
+func TestADeviceBroughtBackGoesInTheNewerForm(t *testing.T) {
+	ctx := context.Background()
+	api := testpeer.StartWARP(t)
+	p, err := provision.WARP(ctx, provision.WARPOptions{Client: &warp.Client{BaseURL: api.API}, MASQUEFirst: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	p.Chains = slices.DeleteFunc(p.Chains, func(c config.Chain) bool { return c.Exit.Type == exit.WarpMASQUEH2Name })
+	lists := places.Lists{HTTP3: at(silent.LocalAddr().(*net.UDPAddr).AddrPort()), WireGuard: at(netip.MustParseAddrPort(api.WireGuard.Endpoint))}
+	var o map[string]any
+	json.Unmarshal(p.Chains[0].Exit.Options, &o)
+	o["endpoint"] = lists.HTTP3.Addresses[0]
+	p.Chains[0].Exit.Options, _ = json.Marshal(o)
+	b := newWARPBench(t, lists)
+	from := 0
+	for _, time_ := range []string{"the first time", "the second"} {
+		s, took := b.connect(t, p)
+		text := b.logged.String()[from:]
+		if s.State != StateConnected || strings.Count(text, `msg="WARP is reached"`) != 1 || !strings.Contains(text, `msg="WARP is reached" chain=1 over=WireGuard endpoint=`+api.WireGuard.Endpoint+` form=newer how="after a call's`) {
+			t.Fatalf("%s: %s after %v: %s\n%s", time_, s.State, took, s.Error, text)
+		}
+		t.Logf("%s: connected in %v", time_, took.Round(time.Millisecond))
+		if brought := strings.Contains(text, "was brought back to WireGuard"); brought != (time_ == "the first time") {
+			t.Errorf("%s: the device was brought back: %v", time_, brought)
+		}
+		b.disconnect(t)
+		from = len(b.logged.String())
 	}
 }
 

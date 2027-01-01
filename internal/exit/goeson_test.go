@@ -198,6 +198,37 @@ func TestATunnelGoesOnFromAnotherPort(t *testing.T) {
 	}
 }
 
+// A tunnel that is filled as it comes up is so over as many ports as that takes, where each lets
+// enough through. Over HTTP/3, which stays on each for two seconds, one on a network that stops
+// each after few packets would bring next to nothing: it is left silent there, as it is until the
+// engine finds that, and tries another way.
+func TestATunnelIsFilledOverSeveralPorts(t *testing.T) {
+	for _, net := range []struct {
+		name string
+		most int
+	}{{"30 packets", 30}, {"80 packets", 80}} {
+		for _, tc := range tunnels {
+			t.Run(net.name+", "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				env, _, _ := learning(t)
+				fills := filling(testpeer.FillInside)
+				env.Prove, env.WARP = true, fills.WARP
+				st, w, _ := tc.up(t, env, stopsAfter(net.most, time.Hour))
+				var p transport.Proof
+				for began := time.Now(); time.Since(began) < 15*time.Second; time.Sleep(20 * time.Millisecond) {
+					if p, _ = st.(transport.Prover).Proof(); p.Came >= p.Asked || time.Since(p.Heard) > 4*time.Second {
+						break
+					}
+				}
+				t.Logf("%d KB came in %v, over %d ports", p.Came>>10, p.Heard.Sub(p.Made).Round(10*time.Millisecond), w.Flows())
+				if of := tc.name != "MASQUE" || net.most >= portLittle; of != (p.Came >= p.Asked) || !of && w.Flows() != 1 {
+					t.Errorf("it is filled over %d ports: %v, want %v", w.Flows(), p.Came >= p.Asked, of)
+				}
+			})
+		}
+	}
+}
+
 // isHandshake reports whether b begins a tunnel over WireGuard, in either form, and isData
 // whether it is of one that is up.
 func isHandshake(b []byte) bool { return b[0] == 1 || b[0] == 0xC1 }
