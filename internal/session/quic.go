@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/bbr"
@@ -92,9 +93,12 @@ type QUIC struct {
 	tls       *tls.Config
 	obfs      string
 	keys      keys
-	untrusted *error
+	untrusted *atomic.Bool
 	logger    *slog.Logger
 }
+
+// errUntrusted is a server that shows another certificate than its own.
+var errUntrusted = errors.New("session quic: the server's certificate is not the one the link names")
 
 func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw json.RawMessage) (transport.Stage, error) {
 	if _, ok := below.(transport.PacketDialer); !ok || !below.Capabilities().Has(transport.CapDatagram) {
@@ -148,7 +152,7 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 	if err != nil {
 		return nil, err
 	}
-	untrusted := new(error)
+	untrusted := new(atomic.Bool)
 	cfg := &tls.Config{ServerName: name, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13}
 	if len(pins) > 0 {
 		// The server's own certificate: its key is checked, not who
@@ -163,8 +167,8 @@ func newQUIC(ctx context.Context, env transport.Env, below transport.Stage, raw 
 					}
 				}
 			}
-			*untrusted = errors.New("session quic: the server's certificate is not the one the link names")
-			return *untrusted
+			untrusted.Store(true)
+			return errUntrusted
 		}
 	}
 	logger := env.Logger
@@ -218,7 +222,7 @@ func (s *QUIC) socket(ctx context.Context, b beginning) (net.PacketConn, net.Add
 
 // hopper is the client's end of the server's ports.
 func (s *QUIC) hopper(ctx context.Context, b beginning) (*udpway.Hopper, error) {
-	c := udpway.HopperConfig{Ports: s.ports, Meter: wire.Of(ctx)}
+	c := udpway.HopperConfig{Ports: s.ports, Meter: wire.Of(ctx), Holds: true, Two: b.two}
 	goesFirst(&c, s.first, b)
 	if s.limits != nil {
 		c.Limits = s.limits()
@@ -291,16 +295,41 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	if s.first == udpway.FirstOwn {
-		return behindEach(ctx, s.firsts, s.dialBehind)
+	if s.below.Name() != carrier.DirectName {
+		// Over another stage no connection has a flow of its own.
+		if s.first == udpway.FirstOwn {
+			return behindEach(ctx, s.firsts, s.dialBehind)
+		}
+		return s.dialBehind(ctx, beginning{})
 	}
-	return s.dialBehind(ctx, beginning{})
+	begins := []beginning{{}}
+	var firsts transport.Firsts
+	if s.first == udpway.FirstOwn {
+		if s.firsts != nil {
+			firsts = s.firsts()
+		}
+		if len(firsts.List) == 0 {
+			return nil, errNoneWritten
+		}
+		begins = nil
+		for _, r := range firsts.List {
+			begins = append(begins, beginning{name: r.Name, make: r.Make})
+		}
+	}
+	l, by, tried, err := firstMade(ctx, begins, s.dialBehind, func(l *leg) { l.close() })
+	tell(firsts, tried, by, err == nil)
+	if err == nil && s.limits != nil && silentBefore(tried, by) {
+		s.limits().SawDead()
+	}
+	return l, err
 }
 
 // dialBehind makes a connection, b ahead of it where that was written for the network, and
 // opens the session's own on it.
 func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
-	phase.Moves(ctx)
+	if !b.again {
+		phase.Moves(ctx)
+	}
 	pc, peer, err := s.socket(ctx, b)
 	if err != nil {
 		return nil, err
@@ -316,8 +345,8 @@ func (s *QUIC) dialBehind(ctx context.Context, b beginning) (*leg, error) {
 	if err != nil {
 		tr.Close()
 		pc.Close()
-		if *s.untrusted != nil {
-			return nil, *s.untrusted
+		if s.untrusted.Load() {
+			return nil, errUntrusted
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

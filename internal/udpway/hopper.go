@@ -59,6 +59,9 @@ type Hopper struct {
 	silent *silent
 	said   int
 	inARow atomic.Int32
+	// hold, if set, is what it goes by where the port in use is not given up until the next has
+	// answered (HopperConfig.Holds).
+	hold *holding
 	// mutes counts the ports in a row that were lent a call's beginning and
 	// were not answered, where the next, which was not, was.
 	mutes  int
@@ -112,6 +115,11 @@ type HopperConfig struct {
 	Begin func(port int, again bool) [][]byte
 	// Limits is what was learned on the network; nil, nothing.
 	Limits *Limits
+	// Holds has the port in use not be given up until the next has answered, and two be tried at once
+	// after one that is silent (holding): many a flow may be dead from its beginning. Two has the
+	// first packets go to two ports at once, as they do by themselves where that is known. They are
+	// for a way without Begin.
+	Holds, Two bool
 	// UsedUp, if set, is called once for each port on which a packet came that was one too
 	// many for it to be used on: it is left before the next that goes, and until one does,
 	// what comes may be stopped. It does not wait.
@@ -125,6 +133,7 @@ type socket struct {
 	conn      *net.UDPConn
 	connected bool
 	flows     map[uint16]*flow // under Hopper.mu
+	leaves    bool             // nothing goes over it any more (holding.tidyLocked); as flows
 }
 
 // flow is what goes between one of the client's sockets and one of the
@@ -154,6 +163,10 @@ type flow struct {
 	// sent is when a packet last went, by the clock on the wall. Under
 	// Hopper.mu.
 	sent int64
+	// Of a Hopper that holds: copies is how many more of the packets go to it too, while it is tried
+	// (under Hopper.mu), and back, when it was gone back to.
+	copies int
+	back   atomic.Int64
 	// up and down count its packets. passedUp is what up was when the last
 	// packet came, at heard; began, when the first went, and answered, when the
 	// first came.
@@ -193,8 +206,10 @@ func (f *flow) surely() int {
 	return up + int(f.down.Load())
 }
 
-// last is when a packet last came on f, or went first.
-func (f *flow) last() time.Time { return time.Unix(0, max(f.heard.Load(), f.began.Load())) }
+// last is when a packet last came on f, or went first, or first after it was gone back to.
+func (f *flow) last() time.Time {
+	return time.Unix(0, max(f.heard.Load(), f.began.Load(), f.back.Load()))
+}
 
 // slept reports whether the device slept since a packet last came on f: that none comes is for
 // that then, and says nothing of the network.
@@ -229,6 +244,14 @@ func NewHopper(c HopperConfig) (*Hopper, error) {
 	h.only, h.socks = s, []*socket{s}
 	h.shuffle()
 	h.on.Store(h.flowTo(s, h.take()))
+	if c.Holds {
+		h.hold = &holding{deads: h.limits.deadsThere()}
+		if c.Two || h.hold.deads.Known(time.Now()) {
+			if two := h.nextLocked(h.on.Load(), true); two != nil {
+				h.hold.tries = []*flow{two}
+			}
+		}
+	}
 	return h, nil
 }
 
@@ -280,20 +303,40 @@ func (h *Hopper) moveLocked(stopped bool) *flow {
 	}
 	f := h.flowTo(s, h.take())
 	f.planned = !stopped
-	switch {
-	case was.lent && was.heard.Load() == 0 && !was.slept(time.Now()):
-		f.after = leftMute
-	case stopped && !was.call:
-		f.after = leftStopped
-	}
+	f.after = was.leftFor(stopped)
 	h.on.Store(f)
 	h.meter.Moved()
 	return f
 }
 
+// leftFor is why f is left, as far as what goes first on the next hangs on it.
+func (f *flow) leftFor(stopped bool) left {
+	switch {
+	case f.lent && f.unheard() && !f.slept(time.Now()):
+		return leftMute
+	case stopped && !f.call:
+		return leftStopped
+	}
+	return leftOtherwise
+}
+
+// unheard reports whether nothing ever came on f.
+func (f *flow) unheard() bool { return f.heard.Load() == 0 }
+
 // replaceLocked has fresh be read too, and old no more after oldKept. Under
 // h.mu.
 func (h *Hopper) replaceLocked(old, fresh *socket) {
+	h.addLocked(fresh)
+	time.AfterFunc(oldKept, func() {
+		h.mu.Lock()
+		h.socks = slices.DeleteFunc(h.socks, func(s *socket) bool { return s == old })
+		h.mu.Unlock()
+		old.conn.Close()
+	})
+}
+
+// addLocked has fresh be read too. Under h.mu.
+func (h *Hopper) addLocked(fresh *socket) {
 	h.socks = append(h.socks, fresh)
 	for len(h.socks) > socksMost {
 		h.socks[0].conn.Close()
@@ -304,16 +347,11 @@ func (h *Hopper) replaceLocked(old, fresh *socket) {
 		h.only.conn.SetReadDeadline(time.Now())
 	}
 	go h.read(fresh)
-	time.AfterFunc(oldKept, func() {
-		h.mu.Lock()
-		h.socks = slices.DeleteFunc(h.socks, func(s *socket) bool { return s == old })
-		h.mu.Unlock()
-		old.conn.Close()
-	})
 }
 
-// due reports whether f is to be left before the next packet.
-func (h *Hopper) due(f *flow, now time.Time) bool {
+// due reports whether f is to be left before the next packet; or, where it is for how long one
+// is used that it is, within ahead from now.
+func (h *Hopper) due(f *flow, now time.Time, ahead time.Duration) bool {
 	began := f.began.Load()
 	if began == 0 || now.UnixNano()-began < int64(h.least) {
 		return false
@@ -338,7 +376,19 @@ func (h *Hopper) due(f *flow, now time.Time) bool {
 	if within == 0 || every > 0 && every < within {
 		within = every
 	}
-	return within > 0 && now.UnixNano()-began >= int64(within)
+	return within > 0 && now.UnixNano()-began >= int64(max(within-ahead, within/2))
+}
+
+// fastLocked notes that a port is left, and reports whether that makes more than movesASecond of
+// them within the last second. Under h.mu.
+func (h *Hopper) fastLocked(now time.Time) bool {
+	h.moves[h.moved%len(h.moves)] = now
+	h.moved++
+	fast := h.moved >= len(h.moves) && now.Sub(h.moves[h.moved%len(h.moves)]) < time.Second
+	if fast {
+		h.moved = 0
+	}
+	return fast
 }
 
 // firstLocked is what goes ahead of the packet that goes on f now: where it is
@@ -391,19 +441,18 @@ func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
 		return 0, net.ErrClosed // and no other socket opened
 	}
 	f := h.on.Load()
-	if h.due(f, now) {
+	if h.hold != nil {
+		var too *flow
+		if f, too = h.goesLocked(now); too != nil {
+			return h.writeBoth(f, too, p, now)
+		}
+	} else if h.due(f, now, 0) {
 		if was := f; was.ahead > 0 {
 			defer h.limits.aheadLeft(was, false, now)
 			time.AfterFunc(oldKept, func() { h.limits.aheadLeft(was, true, time.Now()) })
 		}
 		f = h.moveLocked(false)
-		h.moves[h.moved%len(h.moves)] = now
-		h.moved++
-		fast := h.moved >= len(h.moves) && now.Sub(h.moves[h.moved%len(h.moves)]) < time.Second
-		if fast {
-			h.moved = 0
-		}
-		h.limits.left(now, fast)
+		h.limits.left(now, h.fastLocked(now))
 	}
 	first := h.firstLocked(f, now)
 	f.up.Add(int64(len(first)) + 1)
@@ -461,6 +510,10 @@ func (h *Hopper) Stopped() {
 		h.silent = &silent{f: f, packets: f.passed(), lived: time.Duration(heard - f.began.Load())}
 	case f.planned && f.began.Load() > 0:
 		h.limits.strayed(now)
+	}
+	if h.hold != nil {
+		h.stoppedLocked(f, now)
+		return
 	}
 	next := h.moveLocked(true)
 	if h.silent != nil {
@@ -521,13 +574,16 @@ func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
 // as a call does are not answered.
 func (h *Hopper) answers(f *flow, first bool, now time.Time) {
 	h.mu.Lock()
+	if first && h.hold != nil {
+		h.heardLocked(f, now)
+	}
 	if f.said == h.said {
 		h.inARow.Store(0)
 	}
 	switch {
 	case f.call:
 		h.mutes = 0
-	case first && f.after == leftMute:
+	case first && f.after == leftMute && (h.hold == nil || f == h.on.Load()):
 		h.mutes++
 	}
 	mute := h.mutes >= callsFail
@@ -535,7 +591,8 @@ func (h *Hopper) answers(f *flow, first bool, now time.Time) {
 		h.mutes = 0
 	}
 	s := h.silent
-	if s != nil && (f == s.f || f == s.next) {
+	next := s != nil && (f == s.next || h.hold != nil && f.number > s.f.number)
+	if s != nil && (f == s.f || next) {
 		h.silent = nil
 	}
 	h.mu.Unlock()
@@ -545,7 +602,7 @@ func (h *Hopper) answers(f *flow, first bool, now time.Time) {
 	if first && f.planned {
 		h.limits.followed()
 	}
-	if s == nil || f != s.next {
+	if !next {
 		return
 	}
 	helps := h.limits.helps()
@@ -650,6 +707,9 @@ func (h *Hopper) SetReadBuffer(n int) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.readBuffer = n
+	for _, s := range h.socks {
+		s.conn.SetReadBuffer(n)
+	}
 	return h.on.Load().sock.conn.SetReadBuffer(n)
 }
 
@@ -657,6 +717,9 @@ func (h *Hopper) SetWriteBuffer(n int) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.writeBuffer = n
+	for _, s := range h.socks {
+		s.conn.SetWriteBuffer(n)
+	}
 	return h.on.Load().sock.conn.SetWriteBuffer(n)
 }
 

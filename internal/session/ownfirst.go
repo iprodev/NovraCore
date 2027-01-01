@@ -33,11 +33,14 @@ var (
 )
 
 // beginning is what goes ahead of a connection's packets, where it was written: what makes
-// it, and what is called once the far end has answered the connection itself.
+// it, and what is called once the far end has answered the connection itself. Of one that is
+// begun beside others (firstMade), two is that its packets go to two ports at once until one
+// answers, and again, that another was begun like it before.
 type beginning struct {
-	name     string
-	make     func() [][]byte
-	answered func()
+	name       string
+	make       func() [][]byte
+	answered   func()
+	two, again bool
 }
 
 // behindEach has dial make a connection behind each of the beginnings there are, in turn,
