@@ -3,7 +3,7 @@ name: flows
 on:
   push:
     branches: [lab]
-    paths: [lab/flows/only.txt]
+    paths: [lab/flows/*, .github/workflows/flows.yml]
 permissions:
   contents: read
 jobs:
