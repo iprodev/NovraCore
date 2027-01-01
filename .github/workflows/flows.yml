@@ -28,7 +28,10 @@ jobs:
           set -eu
           export GOWORK=off L=$PWD/L
           mkdir -p $L/bin $L/out
-          for v in 108 new; do
+          # And one that tells of every packet, for slow.sh.
+          cp -r core-new core-trace
+          if (cd core-trace && git apply ../lab/lab/flows/trace.patch); then vs="108 new trace"; else vs="108 new"; fi
+          for v in $vs; do
             { cat lab/lab/phone/go.mod; echo; echo "replace github.com/iprodev/novracore => $PWD/core-$v"; } > /tmp/phone-$v.mod
             cp core-$v/go.sum /tmp/phone-$v.sum
             (cd lab/lab/phone && GOFLAGS=-mod=mod go build -modfile=/tmp/phone-$v.mod -o $L/bin/phone-$v .)

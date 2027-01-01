@@ -26,12 +26,18 @@ nets = {
     'connectseach': ('connects', '20 2', hard + ' -nat-each'),
     'connectseach2': ('connects', '20 2', hard + ' -nat-each'),
     'connectseach3': ('connects', '20 2', hard + ' -nat-each'),
+    'slow1': ('slow', '40 5', hard + ' -nat-each'),
+    'slow2': ('slow', '40 5', hard + ' -nat-each'),
+    'slow3': ('slow', '40 5', hard + ' -nat-each'),
+    'slow4': ('slow', '40 5', hard),
+    'slow5': ('slow', '40 5', hard),
+    'slow6': ('slow', '40 5', hard),
     'connectswell': ('connects', '12 2', ''),
     'connectsshut': ('connects', '2 2', '-dead 1'),
 }
 only = [x for x in open(sys.argv[1]).read().split() if x] if len(sys.argv) > 1 else []
 versions = [x[2:] for x in only if x.startswith('v:')] or ['108', 'new']
-names = [x for x in only if not x.startswith('v:')] or list(nets)
+names = [x for x in only if not x.startswith('v:')] or [x for x in nets if not x.startswith('slow')]
 out = []
 for n in names:
     script, runs, flags = nets[n]

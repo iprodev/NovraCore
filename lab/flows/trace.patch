@@ -1,0 +1,70 @@
+diff --git a/internal/session/besides.go b/internal/session/besides.go
+index ddb46a0..8071040 100644
+--- a/internal/session/besides.go
++++ b/internal/session/besides.go
+@@ -9,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/iprodev/novracore/internal/transport"
++	"github.com/iprodev/novracore/internal/udpway"
+ )
+ 
+ // On some networks many a flow over UDP is dead from its beginning: a connection whose packets go
+@@ -73,6 +74,7 @@ func firstMade[T any](ctx context.Context, begins []beginning, dial func(context
+ 		b.two, b.again = i > 0, i >= len(begins)
+ 		b.answered = sync.OnceFunc(func() {
+ 			a.answered.Store(true)
++			udpway.Trace("attempt %d is answered", i)
+ 			select {
+ 			case heard <- time.Since(a.began):
+ 			default: // another was just now
+@@ -80,8 +82,10 @@ func firstMade[T any](ctx context.Context, begins []beginning, dial func(context
+ 		})
+ 		tried = append(tried, a)
+ 		running++
++		udpway.Trace("attempt %d begins, two %v", i, b.two)
+ 		go func() {
+ 			made, err := dial(all, b)
++			udpway.Trace("attempt %d: %v, answered %v", i, err, a.answered.Load())
+ 			results <- result{i, made, err}
+ 		}()
+ 	}
+diff --git a/internal/udpway/hopper.go b/internal/udpway/hopper.go
+index 804d9fc..02603a5 100644
+--- a/internal/udpway/hopper.go
++++ b/internal/udpway/hopper.go
+@@ -4,6 +4,7 @@ package udpway
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"math/rand/v2"
+ 	"net"
+ 	"net/netip"
+@@ -470,6 +471,7 @@ func (h *Hopper) WriteTo(p []byte, _ net.Addr) (int, error) {
+ }
+ 
+ func (h *Hopper) send(f *flow, p []byte) (int, error) {
++	Trace("%p sends %d bytes (%x) on %s port %d", h, len(p), p[0], f.sock.conn.LocalAddr(), f.port)
+ 	if f.sock.connected {
+ 		return f.sock.conn.Write(p)
+ 	}
+@@ -547,6 +549,7 @@ func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
+ 	}
+ 	came := f.down.Add(1)
+ 	up := f.up.Load()
++	Trace("%p hears on %s port %d", h, f.sock.conn.LocalAddr(), f.port)
+ 	f.passedUp.Store(up)
+ 	if h.usedUp != nil && !f.usedUp.Load() {
+ 		if after, _ := h.limits.now(); after > 0 && int(came+up) >= after && f == h.on.Load() && h.isUsedUp(f, int(came+up)) && !f.usedUp.Swap(true) {
+@@ -747,3 +750,10 @@ func (h *Hopper) Peer() net.Addr { return h.peer }
+ 
+ // Port returns the port packets are sent to now.
+ func (h *Hopper) Port() uint16 { return h.on.Load().port }
++
++var traced = time.Now()
++
++// Trace writes a line.
++func Trace(format string, args ...any) {
++	fmt.Fprintf(os.Stderr, "TRACE %7.3f "+format+"\n", append([]any{time.Since(traced).Seconds()}, args...)...)
++}

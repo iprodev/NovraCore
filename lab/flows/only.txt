@@ -1,1 +1,1 @@
-connectseach connectseach2 connectseach3
+slow1 slow2 slow3 slow4 slow5 slow6 v:trace
