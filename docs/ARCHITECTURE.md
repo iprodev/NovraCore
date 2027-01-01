@@ -2749,6 +2749,15 @@ any permission): a mobile network gives the phone another address, often in
 another /24, at each connection, and what was found on it would otherwise
 be lost each time.
 
+**The way left off on** (core v0.108.0, `internal/engine/leftoff.go`). What is known of a
+way on a network may say that it fails there: it did so a little ago, before it was
+answered, and one that failed often goes after the others however well it did since. So the
+way that had the session as the user disconnected is the first when they connect again on
+the same network within ten minutes, whatever else is known of it, if it was up, had no
+answer due for a second and had brought 64 KB or more. It is kept between runs, forgotten
+once any way connects there, and never one over DNS. What the user chose goes before it: a
+way to be tried first, or an order of their own.
+
 **Racing** (implemented, `chain.Race`). The first chain is started on its
 own. The next is started beside it when it has been tried for three seconds
 without connecting, or at once when it fails, and so on down the list; the
@@ -2769,6 +2778,9 @@ one session. So the chains of one WARP link are tried one at a time as
 before, and a chain of another kind is started beside them in the place of
 the one that waits. A round starts only when every attempt of the round
 before has ended, those that lost included.
+
+Once a way over DNS has the session (*DNS beside the others*, below), the next of the others
+is begun one second after the one before (core v0.108.0).
 
 While the engine connects, its status names the chains being tried
 (`trying`), which is what an app shows in place of the first chain.
@@ -2839,10 +2851,11 @@ was on, still slow; where not, the measuring stops, and goes on some two minutes
 or once it may, with those that were not measured within the half hour. Nothing is measured while a
 speed test or a look for a faster way to WARP runs. The chains over DNS are
 not measured against the others, since they are built soon and carry
-little; while one is in use, the others are tried at once, one after another (core
-v0.99.0; after two minutes until then), and again two minutes later, then four, then
+little; while one is in use, the others are tried at once (core v0.99.0; after two minutes
+until then), a second apart and three at a time at the most (core v0.108.0; one after
+another until then), and again two minutes later, then four, then
 every eight, and the first that answers takes the session
-over: one of the same server joins it, one of another server (or one that
+over, the rest let be: one of the same server joins it, one of another server (or one that
 cannot join it) takes the place of the chain in use, what is open through
 the tunnel lost as when connecting again.
 
@@ -3155,8 +3168,8 @@ was lost is made again, and when one is kept ready beside the chosen one, has
 changed since (core v0.78.0, "Connections let through and then stopped").
 The chosen way's further connections (`settings.ways.lanes`, still 2 by
 default) open once it has held a minute.
-Off a way over DNS, the other ways are tried one at a time, each with one
-connection: kinds that held here, then those not tried here (whether their
+Off a way over DNS, the other ways are tried three at a time at the most (core v0.108.0;
+one until then), each with one connection: kinds that held here, then those not tried here (whether their
 address rests or not), the kinds that rest last. Nothing is measured for
 speed, nor the other ways checked, within two minutes of a stall. Where the
 check of the connection fails while a way of it answered within 25 s, the
@@ -3240,8 +3253,12 @@ silence.)
   and connected, and the others go on being tried, with all they had begun: the first of them
   that comes up takes it over. Those that did not hold on the network lately come after DNS,
   as before.
-- *On DNS*, the others are tried at once, one after another, and then on the usual schedule;
-  not where they had their turn just before.
+- *On DNS*, the others are tried at once, the next begun a second after the one before, three
+  under way at the most (core v0.108.0; one after another until then), and then on the usual
+  schedule; not where they had their turn just before. One that nobody answers is given up
+  after ten seconds (*A silent network*, above), and as soon as one has the session so are the
+  rest. Where SSH alone is open, its handshake 2.3 s, the session was on it 7.4 s after it had
+  begun on DNS, and 18.5 s before.
 - *A way that is being tried leaves the session to DNS* (`way.proving`,
   `internal/session/durable.go`). A way not over DNS had the session's bytes as soon as it
   joined, and where the network stops each after a few packets one after another took them
@@ -3613,9 +3630,12 @@ way as any other: it is joined to it, pinged, let go for another and lost as any
   One connection comes in the place of the short ones then, at both ends at once: these may
   all be stopped, and the far end hear on none of them that they are done with.
 - *A way that carries on* is looked for at once, beside, as in connecting: the others are
-  begun one after another, three seconds apart or as one fails, each with its whole minute,
-  and one of another family than those under way first. Each is filled with more than twice
-  P, and the first that brings it takes the session; but one of a kind that was stopped
+  begun one after another, a second apart or as one fails, and one of another family than
+  those under way first. Up to ten are under way at once, each for its minute while somebody
+  answers and for ten seconds where nobody does (*A silent network*, above), so that none
+  that is silent keeps another from its turn. (Core v0.108.0; three seconds apart until then,
+  and each for its whole minute.) Each is filled with more than twice
+  P, and the first that brings it takes the session, the rest let be; but one of a kind that was stopped
   within seconds on the network in the last hour only once it has stood for twenty seconds
   (core v0.99.0): one over HTTP/3 may carry far more packets than a short one before it is
   stopped a second later. One that failed is tried again after 30
