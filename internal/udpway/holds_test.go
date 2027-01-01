@@ -135,12 +135,13 @@ func questions(h *Hopper, for_ time.Duration) (a asked) {
 	return a
 }
 
-// deadOnes is a network where flows are known to be dead from their beginning.
-func deadOnes() *Deads { return NewDeads(Dead{At: time.Now()}, nil, nil) }
+// learnedToLeave is a network where ports are left after so long.
+func learnedToLeave(within time.Duration) *Limits {
+	return NewLimits(Learned{Within: within, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil)
+}
 
-// Where many a flow is dead the port in use is held until the next has answered: three packets
-// go to each that is tried, 0.6 s is waited for it, and nothing that is asked meanwhile goes
-// unanswered.
+// The port in use is held until the next has answered: three packets go to each that is tried, 0.6 s
+// is waited for it, and nothing that is asked meanwhile goes unanswered.
 func TestThePortInUseIsHeldUntilTheNextAnswers(t *testing.T) {
 	// The second flow and the third are dead: one gets there, and its answers do not.
 	s := newFlowsTo(t, func(flow, n int) fate {
@@ -152,58 +153,55 @@ func TestThePortInUseIsHeldUntilTheNextAnswers(t *testing.T) {
 		}
 		return passes
 	})
-	m := &wire.Meter{}
-	l := NewLimits(Learned{Within: 200 * time.Millisecond, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil).On(deadOnes())
+	m, l := &wire.Meter{}, learnedToLeave(time.Second)
 	h := s.hopper(t, HopperConfig{Limits: l, Meter: m})
-	// It is known from before that flows are dead: the first packets go to two at once. Here they
-	// both answer, and one is left.
-	s.set(func(int, int) fate { return passes })
-	if err := ask(h, "first"); err != nil {
-		t.Fatal(err)
-	}
-	s.set(func(flow, n int) fate {
-		switch flow {
-		case 3:
-			return lost
-		case 4:
-			return mute
+	// After half a second, as it may take a while, one is tried, and two more each 0.6 s later. The
+	// last answers, and is tried for no more than that; and then it is used for as long as the first.
+	for _, to := range []struct {
+		after time.Duration
+		ports int
+		on    int
+	}{{400 * time.Millisecond, 1, 0}, {600 * time.Millisecond, 2, 0}, {600 * time.Millisecond, 3, 0}, {500 * time.Millisecond, 4, 3}} {
+		a := questions(h, to.after)
+		got := s.packets()
+		if a.answered != a.questions || a.gap > 100*time.Millisecond {
+			t.Errorf("%d of %d answered, none for %v: a port that answered was given up", a.answered, a.questions, a.gap)
 		}
-		return passes
-	})
-	began := time.Now()
-	a := questions(h, 1600*time.Millisecond)
-	got := s.packets()
-	if a.answered != a.questions || a.gap > 200*time.Millisecond {
-		t.Errorf("%d of %d answered, none for %v: a port that answered was given up", a.answered, a.questions, a.gap)
+		if len(got) != to.ports || h.on.Load().number != to.on {
+			t.Fatalf("packets to each port %v, on the %d.; want %d, on the %d.", got, h.on.Load().number+1, to.ports, to.on+1)
+		}
 	}
-	// After 0.1 s, half of what a port is used for, one is tried, and two more each 0.6 s later;
-	// the last answers, and is tried for no more than that.
-	if len(got) < 5 || got[2] != tryCopies || got[3] != tryCopies {
-		t.Fatalf("packets to each port %v, after %v", got, time.Since(began))
+	if got := s.packets(); got[1] != tryCopies || got[2] != tryCopies || got[3] < 20 {
+		t.Errorf("packets to each port %v", got)
 	}
-	if c, _ := m.Count(); c.Ports.Stops != 0 || c.Ports.Moves < 1 || l.After() != 0 {
+	if c, _ := m.Count(); c.Ports.Stops != 0 || c.Ports.Moves != 1 || len(l.Learned().Stops) != 0 {
 		t.Errorf("told %+v, learned %+v", c.Ports, l.Learned())
 	}
+	// What comes late to one that was left is read still.
+	if h.mu.Lock(); len(h.socks) != 4 {
+		t.Errorf("%d sockets are read", len(h.socks))
+	}
+	h.mu.Unlock()
+	time.Sleep(oldKept + 100*time.Millisecond)
+	if h.mu.Lock(); len(h.socks) != 1 {
+		t.Errorf("%d sockets are open yet", len(h.socks))
+	}
+	h.mu.Unlock()
 }
 
 // Four in a row that do not answer: for a minute none is tried, or until nothing comes on the
 // one in use; then two are at once.
 func TestAfterFourDeadOnesItStays(t *testing.T) {
-	s := newFlowsTo(t, func(int, int) fate { return passes })
-	l := NewLimits(Learned{Within: 200 * time.Millisecond, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil).On(deadOnes())
-	h := s.hopper(t, HopperConfig{Limits: l})
-	if err := ask(h, "first"); err != nil {
-		t.Fatal(err)
-	}
-	s.set(func(flow, n int) fate {
-		if flow > 2 {
+	s := newFlowsTo(t, func(flow, n int) fate {
+		if flow > 1 {
 			return lost
 		}
 		return passes
 	})
+	h := s.hopper(t, HopperConfig{Limits: learnedToLeave(200 * time.Millisecond)})
 	a := questions(h, 4*time.Second)
 	got := s.packets()
-	if len(got) != 2+triesMost || a.answered != a.questions {
+	if len(got) != 1+triesMost || a.answered != a.questions {
 		t.Fatalf("packets to each port %v; %d of %d answered", got, a.answered, a.questions)
 	}
 	if h.hold.rests.Before(time.Now().Add(triesRest - 4*time.Second)) {
@@ -211,7 +209,7 @@ func TestAfterFourDeadOnesItStays(t *testing.T) {
 	}
 	// Once that one is silent the minute is over.
 	s.set(func(flow, n int) fate {
-		if flow <= 3+triesMost {
+		if flow <= 2+triesMost {
 			return lost
 		}
 		return passes
@@ -222,50 +220,6 @@ func TestAfterFourDeadOnesItStays(t *testing.T) {
 	}
 	if !h.hold.rests.IsZero() {
 		t.Error("none is tried yet")
-	}
-}
-
-// Where it is not known that any flow is dead the next port is gone on to at once, as ever, and
-// the one before is gone back to where the next does not answer. Once two did not that is known, on
-// the network, and is kept.
-func TestAPortIsGoneBackTo(t *testing.T) {
-	kept := make(chan struct{}, 8)
-	d := NewDeads(Dead{}, nil, func() { kept <- struct{}{} })
-	s := newFlowsTo(t, func(flow, n int) fate {
-		if flow == 2 || flow == 4 {
-			return lost
-		}
-		return passes
-	})
-	l := NewLimits(Learned{Within: 700 * time.Millisecond, Known: 2, Calls: int(callsUseless), Judged: time.Now()}, nil, nil).On(d)
-	h := s.hopper(t, HopperConfig{Limits: l})
-	a := questions(h, 1600*time.Millisecond)
-	// Of those that went on the dead one for 0.6 s none is answered; of the others each is.
-	got := s.packets()
-	if a.gap < tryWaits || a.gap > tryWaits+200*time.Millisecond {
-		t.Errorf("nothing came for %v, packets to each port %v", a.gap, got)
-	}
-	if len(got) < 3 || got[1] < 30 || got[2] < 5 {
-		t.Fatalf("packets to each port %v", got)
-	}
-	if d.Known(time.Now()) {
-		t.Error("one alone may be chance")
-	}
-	questions(h, 1600*time.Millisecond)
-	if !d.Known(time.Now()) {
-		t.Errorf("two were dead: %+v; packets to each port %v", d.Learned(), s.packets())
-	}
-	select {
-	case <-kept:
-	case <-time.After(time.Second):
-		t.Error("it is not kept")
-	}
-	// A way made later on the network goes by it, and so does one of the next run.
-	for _, d := range []*Deads{d, NewDeads(d.Learned(), nil, nil)} {
-		later := s.hopper(t, HopperConfig{Limits: NewLimits(Learned{}, nil, nil).On(d)})
-		if len(later.hold.tries) != 1 {
-			t.Error("a way made later begins over one port")
-		}
 	}
 }
 
@@ -368,40 +322,4 @@ func TestALateAnswerCounts(t *testing.T) {
 	if h.on.Load() != was || a.gap > tryWaits+200*time.Millisecond {
 		t.Errorf("it is on another port; nothing came for %v; packets to each %v", a.gap, s.packets())
 	}
-}
-
-// What one connection knows of dead flows is forgotten once many that were gone on to were
-// answered, one after another, and a day after the last was seen.
-func TestDeadsAreForgotten(t *testing.T) {
-	now := time.Now()
-	d := NewDeads(Dead{}, nil, nil)
-	for i, tc := range []struct {
-		after time.Duration
-		known bool
-	}{{0, false}, {deadsWithin, false}, {deadsWithin + time.Minute, true}} {
-		if d.Saw(now.Add(tc.after)); d.Known(now.Add(tc.after)) != tc.known {
-			t.Errorf("after %d: %v", i+1, !tc.known)
-		}
-	}
-	now = now.Add(deadsWithin + time.Minute)
-	if d.Known(now.Add(deadFor)) {
-		t.Error("known a day later")
-	}
-	for range deadsNone - 1 {
-		d.answered()
-	}
-	if !d.Known(now) {
-		t.Error("forgotten too soon")
-	}
-	if d.answered(); d.Known(now) || d.Learned() != (Dead{}) {
-		t.Errorf("known still: %+v", d.Learned())
-	}
-	if !(Dead{}).Stale(now) || (Dead{At: now}).Stale(now.Add(deadFor-time.Minute)) {
-		t.Error("what is stale is another")
-	}
-	var none *Deads
-	if none.Saw(now); none.Known(now) {
-		t.Error("nothing knows something")
-	}
-	none.answered()
 }

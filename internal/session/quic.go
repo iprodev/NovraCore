@@ -318,9 +318,6 @@ func (s *QUIC) dial(ctx context.Context) (*leg, error) {
 	}
 	l, by, tried, err := firstMade(ctx, begins, s.dialBehind, func(l *leg) { l.close() })
 	tell(firsts, tried, by, err == nil)
-	if err == nil && s.limits != nil && silentBefore(tried, by) {
-		s.limits().SawDead()
-	}
 	return l, err
 }
 

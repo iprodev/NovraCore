@@ -112,12 +112,9 @@ func TestADecoyThatIsAcknowledgedAndNotAnswered(t *testing.T) {
 			s := st.(*CDN)
 			defer s.Close()
 			_, _, err = s.behind(t.Context(), at, nil, "a.example.test", ways)
-			less, want := known.Kept().Roads["127.0.0.0/24"].Less, 3
-			if lately {
-				want = 2
-			}
-			if err == nil || errors.Is(err, errArrived) == lately || less != want || (silent == 1) != lately {
-				t.Errorf("%v; the next goes through %d routers fewer, want %d; told %d times that nothing came behind the name", err, less, want, silent)
+			r, stands := known.Kept().Roads["127.0.0.0/24"] // or it is to be measured anew
+			if err == nil || errors.Is(err, errArrived) == lately || stands != lately || lately && r.Less != 2 || (silent == 1) != lately {
+				t.Errorf("%v; how far it is stands: %v, %+v; told %d times that nothing came behind the name", err, stands, r, silent)
 			}
 		})
 	}

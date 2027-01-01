@@ -85,10 +85,9 @@ func TestAConnectionThatIsNotAnsweredGetsAnotherBesideIt(t *testing.T) {
 		behind  []string
 		dropped []int
 		told    []string
-		dead    bool
 	}{
 		"answered at once":  {begins: plain, fares: []fares{{answered: 100 * ms, over: 300 * ms}}, made: 1, took: 300 * ms, begun: 1},
-		"the first is dead": {begins: plain, fares: []fares{{}, {answered: 100 * ms, over: 300 * ms}}, made: 2, took: besidesAfter + 300*ms, begun: 2, dead: true},
+		"the first is dead": {begins: plain, fares: []fares{{}, {answered: 100 * ms, over: 300 * ms}}, made: 2, took: besidesAfter + 300*ms, begun: 2},
 		"the first answers later than another is begun, and is made first": {begins: plain, fares: []fares{{answered: besidesAfter + 100*ms, over: besidesAfter + 200*ms}, {answered: 300 * ms, over: 600 * ms}},
 			made: 1, took: besidesAfter + 200*ms, begun: 2},
 		"one that is answered late is not given another for a while": {begins: plain, fares: []fares{{answered: 500 * ms, over: 2400 * ms}}, made: 1, took: 2400 * ms, begun: 1},
@@ -97,7 +96,7 @@ func TestAConnectionThatIsNotAnsweredGetsAnotherBesideIt(t *testing.T) {
 		"answered and failed":                                        {begins: two, fares: []fares{{answered: 50 * ms, over: 100 * ms, err: refused}}, err: refused, took: 100 * ms, begun: 1, behind: []string{"a"}, told: []string{"a answered"}},
 		"no answer to any":                                           {begins: plain, fares: []fares{{over: 3 * time.Second, err: gaveUp}}, err: gaveUp, took: 3 * time.Second, begun: 3},
 		"each of two beginnings in turn": {begins: two, fares: []fares{{}, {}, {}, {answered: 100 * ms, over: 200 * ms}}, made: 4, took: 3*besidesAfter + 200*ms, begun: 4,
-			behind: []string{"a", "b", "a", "b"}, told: []string{"a silent", "b made"}, dead: true},
+			behind: []string{"a", "b", "a", "b"}, told: []string{"a silent", "b made"}},
 		"the second of them": {begins: two, fares: []fares{{}, {answered: 100 * ms, over: 200 * ms}}, made: 2, took: besidesAfter + 200*ms, begun: 2, behind: []string{"a", "b"}, told: []string{"a silent", "b made"}},
 		"the first of them fails at once": {begins: two, fares: []fares{{over: 20 * ms, err: refused}, {answered: 100 * ms, over: 200 * ms}}, made: 2, took: 220 * ms, begun: 2,
 			behind: []string{"a", "b"}, told: []string{"a silent", "b made"}},
@@ -129,9 +128,6 @@ func TestAConnectionThatIsNotAnsweredGetsAnotherBesideIt(t *testing.T) {
 			tell(list, tried, by, err == nil)
 			if !slices.Equal(told, tc.told) {
 				t.Errorf("told %q, want %q", told, tc.told)
-			}
-			if err == nil && silentBefore(tried, by) != tc.dead {
-				t.Errorf("one like it was silent before: %v", !tc.dead)
 			}
 			d.ended.Wait()
 			d.mu.Lock()

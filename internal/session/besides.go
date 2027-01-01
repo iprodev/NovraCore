@@ -152,15 +152,3 @@ func tell(firsts transport.Firsts, tried []*attempt, by int, ok bool) {
 		}
 	}
 }
-
-// silentBefore reports whether one of tried was silent that was begun before by, which was made,
-// and behind the same: it is not for what went first then that no answer came.
-func silentBefore(tried []*attempt, by int) bool {
-	now := time.Now()
-	for _, a := range tried[:by] {
-		if a.of == tried[by].of && a.silent(now) {
-			return true
-		}
-	}
-	return false
-}

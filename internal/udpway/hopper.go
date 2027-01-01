@@ -116,9 +116,8 @@ type HopperConfig struct {
 	// Limits is what was learned on the network; nil, nothing.
 	Limits *Limits
 	// Holds has the port in use not be given up until the next has answered, and two be tried at once
-	// after one that is silent (holding): many a flow may be dead from its beginning. Two has the
-	// first packets go to two ports at once, as they do by themselves where that is known. They are
-	// for a way without Begin.
+	// after one that is silent (holding); and Two, as from the beginning. They are for a way without
+	// Begin.
 	Holds, Two bool
 	// UsedUp, if set, is called once for each port on which a packet came that was one too
 	// many for it to be used on: it is left before the next that goes, and until one does,
@@ -163,10 +162,12 @@ type flow struct {
 	// sent is when a packet last went, by the clock on the wall. Under
 	// Hopper.mu.
 	sent int64
-	// Of a Hopper that holds: copies is how many more of the packets go to it too, while it is tried
-	// (under Hopper.mu), and back, when it was gone back to.
-	copies int
-	back   atomic.Int64
+	// Of a Hopper that holds: copies is how many more of the packets go to it too, while it is tried,
+	// and answers, that it was the first to answer of those that were (both are under Hopper.mu); and
+	// back, when it was gone back to.
+	copies  int
+	answers bool
+	back    atomic.Int64
 	// up and down count its packets. passedUp is what up was when the last
 	// packet came, at heard; began, when the first went, and answered, when the
 	// first came.
@@ -245,8 +246,8 @@ func NewHopper(c HopperConfig) (*Hopper, error) {
 	h.shuffle()
 	h.on.Store(h.flowTo(s, h.take()))
 	if c.Holds {
-		h.hold = &holding{deads: h.limits.deadsThere()}
-		if c.Two || h.hold.deads.Known(time.Now()) {
+		h.hold = &holding{}
+		if c.Two {
 			if two := h.nextLocked(h.on.Load(), true); two != nil {
 				h.hold.tries = []*flow{two}
 			}

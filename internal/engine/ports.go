@@ -43,8 +43,6 @@ type learnedLimits struct {
 	// ports are of what goes over QUIC or HTTP/3, and conns of what goes over TCP or HTTP/3.
 	ports learnedBy[*portsThere, keptWays[udpway.Learned]]
 	conns learnedBy[*connsThere, keptWays[limits.Learned]]
-	// deads are of all that goes over UDP on a network: whether flows are dead from their beginning.
-	deads learnedBy[*udpway.Deads, udpway.Dead]
 	// seats count the connections there are over each way of a server (seatsOf).
 	seats map[string]*transport.Seats
 }
@@ -55,7 +53,6 @@ type learnedLimits struct {
 const (
 	portsName = "ports-by-way"
 	connsName = "limits-by-way"
-	deadsName = "dead-flows"
 	oldPorts  = "ports"
 	oldConns  = "limits-"
 )
@@ -228,17 +225,12 @@ func (e *Engine) portsOf(network string, c config.Chain) *udpway.Limits {
 				before: func(name string) udpway.Learned { return keptOf[udpway.Learned](e, name, network) }}
 		}
 	}
-	if p.deads.begin == nil {
-		p.deads.name = deadsName
-		p.deads.begin = func(_ string, kept udpway.Dead, keep func()) *udpway.Deads { return udpway.NewDeads(kept, e.log, keep) }
-	}
 	p.mu.Unlock()
-	deads := p.deads.here(e, network)
 	there := p.ports.here(e, network)
 	there.mu.Lock()
 	defer there.mu.Unlock()
 	way, fresh := there.ofLocked(c.Digest(), func(kept udpway.Learned, keep func()) *udpway.Limits {
-		l := udpway.NewLimits(kept, e.log.With("chain", c.Stages()), keep).On(deads)
+		l := udpway.NewLimits(kept, e.log.With("chain", c.Stages()), keep)
 		if strings.HasPrefix(kind, "h3") {
 			l.ManyTell() // HTTP/3's; QUIC's own ways do as they did
 		}

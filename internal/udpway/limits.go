@@ -110,12 +110,11 @@ type Limits struct {
 	// for which each does now.
 	plain atomic.Int32
 
-	log   *slog.Logger
-	keep  func()
-	many  bool   // ManyTell
-	own   bool   // OwnFirst
-	one   bool   // OneAhead
-	deads *Deads // On
+	log  *slog.Logger
+	keep func()
+	many bool // ManyTell
+	own  bool // OwnFirst
+	one  bool // OneAhead
 
 	mu     sync.Mutex
 	mine   bool // something was learned by the way's own ports
@@ -285,29 +284,6 @@ func (l *Limits) OwnFirst() *Limits {
 func (l *Limits) OneAhead() *Limits {
 	l.one = true
 	return l
-}
-
-// On has l be of a network of whose flows d is what is known. It is for before a way has l; it
-// returns l.
-func (l *Limits) On(d *Deads) *Limits {
-	l.deads = d
-	return l
-}
-
-// deadsThere is what is known of the flows of l's network; nothing yet where l does not have it.
-func (l *Limits) deadsThere() *Deads {
-	if l == nil || l.deads == nil {
-		return NewDeads(Dead{}, nil, nil)
-	}
-	return l.deads
-}
-
-// SawDead notes that a connection was not answered on the network, and another that was begun
-// beside it, no other way, was.
-func (l *Limits) SawDead() {
-	if l != nil {
-		l.deads.Saw(time.Now())
-	}
 }
 
 // Learned returns what l has learned by its own ports.
