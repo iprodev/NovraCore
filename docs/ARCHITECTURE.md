@@ -312,7 +312,9 @@ The exception is the routing rules: a name they send directly is asked
 where a direct connection would have asked, at the network's own resolvers,
 so that a service inside the country gives the answer it gives there and is
 found even while the tunnel is down; and a name they refuse does not exist.
-A name is judged as a connection to it on port 443 would be.
+A name is judged as a connection to it on port 443 would be. What goes directly has
+its IPv6 addresses only while the device's network has IPv6 (§5.3, *A network
+without IPv6*).
 
 The network's own resolvers are asked over UDP, and again every second until
 one answers. Asked once, a name whose packet was lost had no answer for the
@@ -536,6 +538,32 @@ for, as the rules say of that name (it is looked for there whatever the rules
 need); one that says none is refused at once, and so are datagrams, so that the
 name is asked again. A rule of the user's that sends such addresses directly
 stands, and the tunnel's device keeps its own (198.18.110.0/30).
+
+**A network without IPv6** (`internal/engine/six.go`, core v0.109.0). The
+tunnel's device takes IPv6 whatever the network under it has, since the server may
+reach what that network does not. What the rules send directly goes out on that
+network, though, and over IPv6 from one that has none it reaches nothing. With a
+rule about names a connection is taken first and its destination reached once the
+name was read, so that an application which tries IPv6 first had its connection
+taken and then closed, and no reason to try IPv4: of sites that go directly and
+have an IPv6 address no page came in Chrome, in Edge or by curl on Windows, in
+Chrome on Linux, or in the WebView of an Android phone. So, while the network has
+no IPv6:
+
+- Such a name is answered to have no IPv6 address, whether it goes directly by
+  its name, by one of those addresses or by default. What it was found to have is
+  remembered as it is, and given again as soon as the device is on a network with
+  IPv6. A name that goes through the tunnel has its own, and so has one on the
+  local network.
+- An application may have such an address all the same: from the network the
+  device was on before, which the system remembers it from, or from a resolver of
+  its own. The site is reached by the name it is asked for then, at its IPv4
+  addresses one after another, each as the rules say of it.
+
+The system is asked once a second at the most whether the network has IPv6: whether
+a datagram socket beside the tunnel would go out from an address the internet knows.
+Nothing is sent, so a network whose IPv6 is there and leads nowhere is not told from
+one where it works.
 
 What is reached directly does not wait for the tunnel: it works while the
 engine is connecting or reconnecting. A name reached directly is looked up by

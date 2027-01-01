@@ -224,11 +224,14 @@ func (e *Engine) tunRoute(s *session) (*tunRoute, error) {
 			return tundns.Tunnel
 		}
 	}
-	r.dns = tundns.New(cfg)
 	looks := &lookups{}
 	for _, c := range cfg.Tunnel {
 		looks.clients = append(looks.clients, c)
 	}
-	r.dial = tunDialer{routed: &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes, lookup: looks.resolve, falses: &e.falses, network: e.networkNow, keepFalse: e.keepFalse, ways: &e.quicWays}, noIPv6: s.settings.TUN.IPv4Only}
+	to := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes, lookup: looks.resolve, falses: &e.falses, network: e.networkNow, keepFalse: e.keepFalse, ways: &e.quicWays, six: &ownIPv6{}}
+	cfg.InVain = to.inVain
+	r.dns = tundns.New(cfg)
+	to.own = deviceResolver{r.dns}
+	r.dial = tunDialer{routed: to, noIPv6: s.settings.TUN.IPv4Only}
 	return r, nil
 }
