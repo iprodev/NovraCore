@@ -52,6 +52,8 @@ type PingOptions struct {
 	Forms bool
 	// proves is with how much, at the least, a way is filled (short.go).
 	proves uint64
+	// came, if set, is called once a way is up: its server answered.
+	came func()
 }
 
 // DefaultPingURL is a page that answers 204 at once, for the asking.
@@ -366,6 +368,9 @@ func (e *Engine) ping(ctx context.Context, c config.Chain, o PingOptions) (pinge
 	ch, err := chain.Build(bctx, e.cfg.Registry, env, c)
 	if err != nil {
 		return pinged{}, err
+	}
+	if o.came != nil {
+		o.came()
 	}
 	quiet(ch, true)
 	d, err := ch.Dialer()

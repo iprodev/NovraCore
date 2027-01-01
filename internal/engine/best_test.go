@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -67,21 +68,22 @@ func slowWay(t *testing.T, target string, delay time.Duration) string {
 // two ways of a server might be on the same.
 var portsGiven sync.Map
 
+// freePort is one that nothing is on, below those that systems give connections to go from: one
+// of these may have it by the time it is listened on.
 func freePort(t *testing.T) int {
 	t.Helper()
-	for range 20 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
-		ln.Close()
-		if _, given := portsGiven.LoadOrStore(port, true); err == nil && given {
-			pc.Close()
+	for range 200 {
+		port := 12000 + rand.IntN(20000)
+		if _, given := portsGiven.LoadOrStore(port, true); given {
 			continue
 		}
-		if err == nil {
+		at := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, err := net.Listen("tcp", at)
+		if err != nil {
+			continue
+		}
+		ln.Close()
+		if pc, err := net.ListenPacket("udp", at); err == nil {
 			pc.Close()
 			return port
 		}
