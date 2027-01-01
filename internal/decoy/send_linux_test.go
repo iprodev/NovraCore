@@ -21,6 +21,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -401,19 +402,28 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		}
 	}
 	fake := func(most int) ([]byte, error) { return carrier.HelloFor(seenName, most) }
+	inside, err := fake(600)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		form func(c *net.TCPConn) net.Conn
 		sees string
 		fp   carrier.Fingerprint
+		// inside is in the ClientHello.
+		inside []byte
 	}{
-		{"as it is", func(c *net.TCPConn) net.Conn { return c }, real, carrier.FingerprintSafari},
-		{"a decoy", func(c *net.TCPConn) net.Conn { return decoy.Client(c, fake, 11) }, seenName, carrier.FingerprintChrome},
-		{"a decoy, before a short hello", func(c *net.TCPConn) net.Conn { return decoy.Client(c, fake, 11) }, seenName, carrier.FingerprintSafari},
-		{"an urgent byte", func(c *net.TCPConn) net.Conn { return decoy.Urgent(c) }, "", carrier.FingerprintSafari},
+		{"as it is", func(c *net.TCPConn) net.Conn { return c }, real, carrier.FingerprintSafari, nil},
+		{"a decoy", func(c *net.TCPConn) net.Conn { return decoy.Client(c, fake, 11) }, seenName, carrier.FingerprintChrome, nil},
+		{"a decoy, before a short hello", func(c *net.TCPConn) net.Conn { return decoy.Client(c, fake, 11) }, seenName, carrier.FingerprintSafari, nil},
+		{"a decoy inside the message", func(c *net.TCPConn) net.Conn { return decoy.Inside(c, inside, 1) }, seenName, carrier.FingerprintChrome, inside},
+		{"a decoy inside a short message, through four routers", func(c *net.TCPConn) net.Conn { return decoy.Inside(c, inside, 4) }, seenName, carrier.FingerprintSafari, inside},
+		{"a decoy that is not inside", func(c *net.TCPConn) net.Conn { return decoy.Inside(c, inside, 1) }, real, carrier.FingerprintSafari, nil},
+		{"an urgent byte", func(c *net.TCPConn) net.Conn { return decoy.Urgent(c) }, "", carrier.FingerprintSafari, nil},
 		{"a decoy that cannot be made", func(c *net.TCPConn) net.Conn {
 			return decoy.Client(c, func(int) ([]byte, error) { return nil, errors.New("none") }, 11)
-		}, real, carrier.FingerprintSafari},
+		}, real, carrier.FingerprintSafari, nil},
 	} {
 		var mu sync.Mutex
 		read := map[uint16]string{} // in the first packet with something in it, by its port
@@ -425,7 +435,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 			}
 			return true
 		}, func(p packet) {
-			if readName(p.payload) == seenName {
+			if readName(p.payload) == seenName && tc.inside == nil {
 				t.Errorf("%s: the decoy arrived", tc.name)
 			}
 		})
@@ -437,7 +447,7 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		c := tc.form(raw.(*net.TCPConn))
 		began := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, _, err := carrier.Options{Roots: roots, Fingerprint: tc.fp}.HandshakeTLS(ctx, c, real, []string{"http/1.1"})
+		conn, _, err := carrier.Options{Roots: roots, Fingerprint: tc.fp, Inside: tc.inside, NameWithin: decoy.NameWithin}.HandshakeTLS(ctx, c, real, []string{"http/1.1"})
 		cancel()
 		if err != nil {
 			t.Errorf("%s: %v", tc.name, err)
@@ -465,21 +475,27 @@ func TestAFilterReadsAnotherName(t *testing.T) {
 		conn.Close()
 	}
 
-	// One that goes too far arrives, and that is known.
-	r.watch(nil, nil)
+	// One that goes too far arrives, and that is known: also where the connection's first packet
+	// was lost, and sent again.
 	var raw net.Conn
-	r.near.in(t, func() { raw, err = net.Dial("tcp4", farIP+":443") })
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := decoy.Client(raw.(*net.TCPConn), fake, 13)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var c *decoy.Conn
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || !c.Arrived() {
-		t.Errorf("a handshake with a decoy that arrived: %v, known to have: %v", err, c.Arrived())
-	}
-	if name := <-asked; name != seenName {
-		t.Errorf("the server was asked for %q", name)
+	for _, lost := range []bool{false, true} {
+		var gone atomic.Bool
+		gone.Store(!lost)
+		r.watch(func(p packet) bool { return !p.up || p.flags&2 == 0 || gone.Swap(true) }, nil)
+		r.near.in(t, func() { raw, err = net.Dial("tcp4", farIP+":443") })
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = decoy.Client(raw.(*net.TCPConn), fake, 13)
+		if _, _, err := (carrier.Options{Roots: roots}).HandshakeTLS(ctx, c, real, nil); err == nil || !c.Arrived() {
+			t.Errorf("a handshake with a decoy that arrived, the first packet lost: %v: %v, known to have: %v", lost, err, c.Arrived())
+		}
+		if name := <-asked; name != seenName {
+			t.Errorf("the server was asked for %q", name)
+		}
 	}
 
 	// One that is lost did not, though the server refuses what comes in its

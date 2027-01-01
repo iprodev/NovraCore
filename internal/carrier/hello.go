@@ -5,6 +5,7 @@ package carrier
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"slices"
 
@@ -73,6 +74,17 @@ func specOf(f Fingerprint, name string, within int, small bool) (spec utls.Clien
 	first := slices.IndexFunc(spec.Extensions, func(e utls.TLSExtension) bool { _, ok := e.(*utls.UtlsGREASEExtension); return !ok })
 	spec.Extensions[first], spec.Extensions[at] = spec.Extensions[at], spec.Extensions[first]
 	return spec, nil
+}
+
+// putInside has b in the ClientHello that spec is of, in an extension right behind the name's
+// (Options.Inside): of a kind for private use, one of those that nobody was given.
+func putInside(spec *utls.ClientHelloSpec, b []byte) {
+	at := slices.IndexFunc(spec.Extensions, func(e utls.TLSExtension) bool { _, ok := e.(*utls.SNIExtension); return ok })
+	if at < 0 {
+		return
+	}
+	const first, last = 0xff02, 0xfffe // 0xff01 is renegotiation_info
+	spec.Extensions = slices.Insert(spec.Extensions, at+1, utls.TLSExtension(&utls.GenericExtension{Id: first + uint16(rand.IntN(last-first+1)), Data: b}))
 }
 
 // nameEnds is by which byte of its record the name of a ClientHello as spec has it

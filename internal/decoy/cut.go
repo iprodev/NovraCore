@@ -54,7 +54,7 @@ func Disorder(c *net.TCPConn) *Conn {
 		if at == 0 {
 			return fmt.Errorf("%w: no name to hide", errNothingSent)
 		}
-		return outOfOrder(c, b[:recordHeader+at], b[recordHeader+at:])
+		return outOfOrder(c, b[:recordHeader+at], b[recordHeader+at:], 1)
 	}}
 }
 

@@ -91,6 +91,10 @@ type Options struct {
 	// its record: a browser that has its extensions in an order of chance, as Chrome,
 	// is imitated in one of those in which it does.
 	NameWithin int
+	// Inside, if given, goes in the ClientHello right behind its name, as an extension of a
+	// kind that no server knows, and so passes over (decoy.Inside): of a browser's
+	// handshake alone.
+	Inside []byte
 	// Tickets, if set, are what HandshakeTLS goes on with an earlier session by, and
 	// keeps what the server gives for the next: a browser's handshake alone, whose name
 	// is not encrypted.

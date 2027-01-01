@@ -397,7 +397,7 @@ func (p *page) try(ctx context.Context, t *pageTry) (Fetched, error) {
 			return f, err
 		}
 		p.ways.NameFailed(shown)
-		if !p.ways.Known.Left(p.ways.Names) || tries >= len(p.ways.Names) {
+		if !p.ways.Known.Left(p.ways.Names) || tries > len(p.ways.Names) {
 			return Fetched{}, err
 		}
 	}

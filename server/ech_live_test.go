@@ -30,10 +30,12 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/iprodev/novracore/firsts"
+	"github.com/iprodev/novracore/hellos"
 	"github.com/iprodev/novracore/internal/builtin"
 	"github.com/iprodev/novracore/internal/carrier"
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/decoy"
 	quic "github.com/iprodev/novracore/internal/quicgo"
 	"github.com/iprodev/novracore/internal/quicgo/http3"
 	"github.com/iprodev/novracore/internal/transport"
@@ -306,12 +308,15 @@ func TestLiveLink(t *testing.T) {
 				t.Fatal(say("up in %v, 5 MB down in %v, then 1 MB up: %s", made, came, resp.Status))
 			}
 			t.Log(say("up in %v, 5 MB down in %v, 1 MB up in %v", made, came, took()))
-			if form == config.FormDecoy && !wentAhead(saidOf()) {
+			if form == config.FormDecoy && !wentAhead(saidOf(), env.CDN != nil) {
 				t.Error("no decoy went, and what is said of it here has why")
 			}
 		}
 		if !c.BeginsWithOwn() {
 			t.Run(c.Session.Type+" "+form, func(t *testing.T) { carries(t, transport.Env{}) })
+			if form == config.FormDecoy {
+				t.Run(c.Session.Type+" "+form+" inside the message", func(t *testing.T) { carries(t, transport.Env{CDN: insideTheMessage()}) })
+			}
 			continue
 		}
 		// Packets as an owner writes them for a network: those of others' guides, and as many as
@@ -442,7 +447,7 @@ func TestLiveH3OverAnotherPort(t *testing.T) {
 func decoysSaid() (*slog.Logger, func() []string) {
 	var said lockedBuffer
 	log := slog.New(slog.NewTextHandler(&said, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-		if !slices.Contains([]string{slog.MessageKey, "routers", "fewer", "why"}, a.Key) {
+		if !slices.Contains([]string{slog.MessageKey, "routers", "fewer", "inside", "why"}, a.Key) {
 			return slog.Attr{}
 		}
 		return a
@@ -457,10 +462,23 @@ func decoysSaid() (*slog.Logger, func() []string) {
 	}
 }
 
-// wentAhead reports whether lines, as decoysSaid has them, say that a decoy went. Cloudflare is
-// some thirteen routers from GitHub's machines: where none does, the program sends none.
-func wentAhead(lines []string) bool {
-	return slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, "a decoy went ahead") })
+// wentAhead reports whether lines, as decoysSaid has them, say that a decoy went, inside the
+// message or before it. Cloudflare is some thirteen routers from GitHub's machines: where none
+// does, the program sends none.
+func wentAhead(lines []string, inside bool) bool {
+	return slices.ContainsFunc(lines, func(line string) bool {
+		return strings.Contains(line, "a decoy went ahead") && strings.HasSuffix(line, fmt.Sprint("inside=", inside))
+	})
+}
+
+// insideTheMessage is how ways go on a network on which the system was seen to send a decoy
+// itself again, as an old phone's does.
+func insideTheMessage() func() transport.CDNWays {
+	known := decoy.NewKnown(decoy.Kept{Copied: time.Now()}, nil, nil)
+	first := hellos.Initial()
+	return func() transport.CDNWays {
+		return transport.CDNWays{Names: first.Names, Split: first.Split, Record: first.Record, Known: known}
+	}
 }
 
 var quickTunnel = regexp.MustCompile(`https://([a-z0-9-]+\.trycloudflare\.com)`)
@@ -588,8 +606,13 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 	ts.ech.note(host, list, nil)
 	_, by := waysOf(t, ts)
 	dest, body := payloadServer(t, 1<<20)
-	for _, way := range []string{"cdn:whole", "cdn:ech", "cdn:oob", "cdn:decoy", "cdn:split", "cdn:disorder", "cdn:records"} {
+	const inside = "cdn:decoy inside the message"
+	for _, way := range []string{"cdn:whole", "cdn:ech", "cdn:oob", "cdn:decoy", inside, "cdn:split", "cdn:disorder", "cdn:records"} {
 		t.Run(way, func(t *testing.T) {
+			var env transport.Env
+			if way == inside {
+				way, env.CDN = "cdn:decoy", insideTheMessage()
+			}
 			c, ok := by[way]
 			if !ok {
 				t.Fatal("not in the link")
@@ -598,7 +621,8 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 			log, saidOf := decoysSaid()
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
-			ch, err := chain.Build(ctx, builtin.Registry(), transport.Env{Logger: log}, c)
+			env.Logger = log
+			ch, err := chain.Build(ctx, builtin.Registry(), env, c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -612,7 +636,7 @@ func TestLiveWaysThroughCloudflare(t *testing.T) {
 			for _, line := range saidOf() {
 				t.Log(hidden([]string{host})("%s", line))
 			}
-			if way == "cdn:decoy" && !wentAhead(saidOf()) {
+			if way == "cdn:decoy" && !wentAhead(saidOf(), env.CDN != nil) {
 				t.Error("no decoy went, and what is said of it here has why")
 			}
 		})

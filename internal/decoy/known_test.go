@@ -41,7 +41,9 @@ func TestNamesAreTriedInTurn(t *testing.T) {
 	told(k.Worked, "d.test")
 	is("the last worked", "d.test", "c.test", "a.test", "b.test")
 	told(k.Failed, "d.test")
-	is("and failed after all", "c.test", "a.test", "b.test", "d.test")
+	is("and failed once, as one may for the line", "d.test", "c.test", "a.test", "b.test")
+	told(k.Failed, "d.test")
+	is("and twice in a row", "c.test", "a.test", "b.test", "d.test")
 	told(k.Worked, "a.test")
 	is("one that had failed works", "a.test", "c.test", "b.test", "d.test")
 	if !slices.Equal(names, []string{"a.test", "b.test", "c.test", "d.test"}) {
@@ -64,6 +66,72 @@ func TestNamesAreTriedInTurn(t *testing.T) {
 	if !slices.Equal(none.Order(names), names) || none.Stops() || none.Rests() {
 		t.Error("where nothing is learned names are not as they come")
 	}
+}
+
+// What is ahead of a decoy inside the message goes through one router, and where nothing
+// answers that through one more each time, whichever of several connections say so; what was
+// answered stands until nothing answers twice in a row; and where nothing does through any
+// number none goes for a while. It is told apart by network, kept between runs, and the same by
+// every road; a system that may not send a decoy again is not taken to.
+func TestThroughHowManyRoutersWhatIsAheadGoes(t *testing.T) {
+	if was := mayCopy; true {
+		t.Cleanup(func() { mayCopy = was })
+	}
+	synctest.Test(t, func(t *testing.T) {
+		mayCopy = func() bool { return false }
+		k := NewKnown(Kept{}, nil, nil)
+		if k.SentAgain() || k.Inside() {
+			t.Error("a decoy goes inside the message on a system that does not send one again")
+		}
+		mayCopy = func() bool { return true }
+		if !k.SentAgain() || !k.Inside() || !k.Straight().Inside() {
+			t.Fatal("none goes inside the message where the system sent one again")
+		}
+		is := func(when string, want int) {
+			t.Helper()
+			if n, err := k.Ahead(); n != want || (err != nil) != (want == 0) || k.Rests() != (want == 0) {
+				t.Errorf("%s: %d routers, %v; want %d", when, n, err, want)
+			}
+		}
+		is("at first", 1)
+		for range 3 { // three addresses at once
+			k.AheadFared(1, false)
+		}
+		is("nothing answered", 2)
+		k.AheadFared(2, false)
+		is("nor then", 3)
+		k.AheadFared(3, true)
+		k.AheadFared(3, false)
+		is("once, after an answer", 3)
+		raw, _ := json.Marshal(k.Kept())
+		var back Kept
+		if err := json.Unmarshal(raw, &back); err != nil {
+			t.Fatal(err)
+		}
+		k = NewKnown(back, nil, nil)
+		if !k.Inside() {
+			t.Error("forgotten after a restart")
+		}
+		is("after a restart", 3)
+		k.AheadFared(3, false)
+		k.AheadFared(3, false)
+		is("twice in a row", 4)
+		for n := 4; n != 3; n = n%aheadRouters + 1 {
+			is("one after another", n)
+			k.AheadFared(n, false)
+		}
+		is("nothing answers through any number", 0)
+		time.Sleep(restsFor)
+		is("a while later", 1)
+		time.Sleep(copiedFor)
+		if k.Inside() {
+			t.Error("it stands for good")
+		}
+		var none *Known
+		if none.Inside() || none.SentAgain() {
+			t.Error("where nothing is learned a decoy goes inside the message")
+		}
+	})
 }
 
 // How far a server is stands for a while, for its neighbours too; each decoy

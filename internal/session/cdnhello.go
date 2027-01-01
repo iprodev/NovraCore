@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -193,7 +194,7 @@ func begins(raw net.Conn, form string, fragment *tlsfrag.Fragment, ways func() t
 // eachName opens the session's own connection with once, which returns the name a
 // decoy showed on it, if one did, whatever became of it. Behind a decoy it may be
 // answered, and stopped with the few packets after: another name is shown then,
-// while there is one.
+// while there is one, or the same once more that got through lately (decoy.Known's Stands).
 func (s *helloTLS) eachName(ctx context.Context, once func(context.Context) (*leg, string, error)) (*leg, error) {
 	for tries := 1; ; tries++ {
 		l, shown, err := once(ctx)
@@ -202,7 +203,7 @@ func (s *helloTLS) eachName(ctx context.Context, once func(context.Context) (*le
 		}
 		ways := s.ways()
 		ways.NameFailed(shown)
-		if !ways.Known.Left(ways.Names) || tries >= len(ways.Names) {
+		if !ways.Known.Left(ways.Names) || tries > len(ways.Names) {
 			return nil, err
 		}
 	}
@@ -232,30 +233,37 @@ const decoysFurther = 3
 // ClientHello.
 var errArrived = errors.New("the decoy arrived at the server")
 
-// errNotMeant: the server answered, and not what the decoy stood for. A system
-// that copies what a socket is given sends the decoy itself again, as Linux does
-// before 4.17 over a device that takes a packet from one place in memory alone.
-var errNotMeant = errors.New("what the server answered is not what was meant: the system may have sent the decoy again")
+// errNotMeant: the server answered, and not what the decoy stood for. errSentAgain: for the
+// system sent the decoy itself again, as one that copies what a socket is given does, and the
+// next goes inside the message (decoy.Known's SentAgain).
+var (
+	errNotMeant  = errors.New("what the server answered is not what was meant: the system may have sent the decoy again")
+	errSentAgain = errors.New("the system sent the decoy itself again, and the server answered that")
+)
 
 // behindDecoy makes TLS to at behind a decoy, with each name in turn until one gets
 // through: what worked last on the network first, by what is known as each has its
-// turn, as another address may have found which are stopped meanwhile.
+// turn, as another address may have found which are stopped meanwhile. One that got
+// through lately has a second turn ahead of the others.
 func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protocols []string) (net.Conn, string, error) {
 	ways := s.ways()
 	if len(ways.Names) == 0 {
 		return s.tlsAt(ctx, at).DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) { return s.below.DialStream(ctx, at) })
 	}
 	var errs []error
+	tried := ""
 	for left := ways.Names; len(left) > 0; {
 		left = ways.Known.Order(left)
 		name := left[0]
-		left = left[1:]
 		var err error
 		for range decoysFurther {
 			var conn net.Conn
 			var agreed string
 			if conn, agreed, err = s.behind(ctx, at, protocols, name, ways); err == nil {
 				return conn, agreed, nil
+			}
+			if errors.Is(err, errSentAgain) {
+				continue // the next goes another way
 			}
 			if !errors.Is(err, errArrived) {
 				break
@@ -272,6 +280,10 @@ func (s *helloTLS) behindDecoy(ctx context.Context, at transport.Address, protoc
 		if !anotherName(err) || ways.TTL == 0 && ways.Known.Rests() {
 			break
 		}
+		if tried == name || !ways.Known.Stands(name) {
+			left = slices.DeleteFunc(left, func(n string) bool { return n == name })
+		}
+		tried = name
 	}
 	return nil, "", errors.Join(errs...)
 }
@@ -297,7 +309,9 @@ func cut(err error) bool {
 }
 
 // behind makes TLS to at behind a decoy that shows name, and notes what is learned
-// of it: of how far one is to go only where that is measured, and not set.
+// of it: of how far one is to go only where that is measured, and not set. Where the system
+// sends a decoy itself again that goes inside the message (decoy.Inside), and nothing is
+// measured.
 func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols []string, name string, ways transport.CDNWays) (net.Conn, string, error) {
 	var (
 		conn *decoy.Conn // that it went on
@@ -307,6 +321,12 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	)
 	with := s.tlsAt(ctx, at)
 	with.NameWithin = decoy.NameWithin
+	inside := ways.Known.Inside()
+	if inside {
+		if ttl, why = ways.Known.Ahead(); why == nil {
+			with.Inside, why = carrier.HelloFor(name, insideMost)
+		}
+	}
 	made, agreed, err := with.DialTLS(ctx, s.host, protocols, func(ctx context.Context) (net.Conn, error) {
 		raw, err := s.below.DialStream(ctx, at)
 		if err != nil {
@@ -315,6 +335,13 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		tcp, ok := raw.(*net.TCPConn)
 		if !ok {
 			why = errors.New("the way is not straight over the network")
+			return raw, nil
+		}
+		if inside {
+			if why == nil {
+				conn = decoy.Inside(tcp, with.Inside, ttl)
+				return goesAhead(ctx, conn), nil
+			}
 			return raw, nil
 		}
 		there, err := netip.ParseAddrPort(tcp.RemoteAddr().String())
@@ -336,10 +363,7 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		}
 		to = there.Addr()
 		conn = decoy.Client(tcp, func(most int) ([]byte, error) { return carrier.HelloFor(name, most) }, ttl)
-		waits := func() { conn.SetReadDeadline(time.Now().Add(decoy.AnswersWithin)) }
-		waits()
-		conn.Sent = func() { waits(); phase.Mark(ctx, phase.Decoy) }
-		return conn, nil
+		return goesAhead(ctx, conn), nil
 	})
 	if conn != nil && why == nil {
 		why = conn.AsItIs()
@@ -356,10 +380,12 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		return made, agreed, nil
 	case err == nil:
 		conn.SetReadDeadline(time.Time{})
-		if ways.TTL == 0 {
+		if inside {
+			ways.Known.AheadFared(ttl, true)
+		} else if ways.TTL == 0 {
 			ways.Known.Answered(to, true)
 		}
-		s.logger.Log(ctx, s.says(name), "a decoy went ahead to "+s.far()+", and it answered", "name", redact.Shown(name), "routers", ttl)
+		s.logger.Log(ctx, s.says(name), "a decoy went ahead to "+s.far()+", and it answered", "name", redact.Shown(name), "routers", ttl, "inside", inside)
 		return shownConn{made, name}, agreed, nil
 	case conn == nil || ctx.Err() != nil:
 		return nil, "", err // no connection was made, or it is not wanted any more
@@ -373,8 +399,13 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 		// one that arrived.
 		ways.NameFailed(name)
 		return nil, "", err
-	}
-	if ways.TTL == 0 {
+	case inside && !stopped(err):
+		return nil, "", err // the server's own word, of the message as it was meant
+	case inside:
+		ways.Known.AheadFared(ttl, false)
+	case !stopped(err) && ways.Known.SentAgain():
+		return nil, "", errors.Join(errSentAgain, err)
+	case ways.TTL == 0:
 		ways.Known.Answered(to, false)
 	}
 	if !stopped(err) {
@@ -382,4 +413,17 @@ func (s *helloTLS) behind(ctx context.Context, at transport.Address, protocols [
 	}
 	ways.NameSilent(name)
 	return nil, "", err
+}
+
+// insideMost is how long a decoy inside the message may be: as long as the browser's it is
+// like.
+const insideMost = 600
+
+// goesAhead is conn, which a decoy is to go ahead on: what is answered is waited for for so long,
+// from when it went.
+func goesAhead(ctx context.Context, conn *decoy.Conn) net.Conn {
+	waits := func() { conn.SetReadDeadline(time.Now().Add(decoy.AnswersWithin)) }
+	waits()
+	conn.Sent = func() { waits(); phase.Mark(ctx, phase.Decoy) }
+	return conn
 }

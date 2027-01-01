@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -105,7 +106,9 @@ func send(c *net.TCPConn, real, fake []byte, ttl int, over <-chan struct{}) erro
 				failed = errors.Join(failed, net.ErrClosed)
 			}
 		}
-		copy(mem, real[:len(fake)])
+		if asIf != "copies" {
+			copy(mem, real[:len(fake)])
+		}
 	}
 	if cerr := raw.Control(func(fd uintptr) { failed = errors.Join(failed, setTTL(int(fd), v6, -1)) }); err == nil {
 		err = cerr
@@ -168,6 +171,33 @@ func underWay(fd int) (n uint32, ok bool) {
 		return 0, false
 	}
 	return mem[wmemAlloc], true
+}
+
+// mayCopy reports whether this system may send a decoy itself again, and not what is in its
+// place then: Linux does before 4.17, where the device takes a packet from one place in
+// memory alone, as a phone's may, and what a socket was given is copied as it first goes.
+var mayCopy = sync.OnceValue(func() bool {
+	if asIf == "copies" {
+		return true
+	}
+	var u unix.Utsname
+	if unix.Uname(&u) != nil {
+		return false
+	}
+	return olderThan(unix.ByteSliceToString(u.Release[:]), 4, 17)
+})
+
+// asIf is set by the linker for a test's program alone: "copies", for it to be as on a system
+// that did, and sends the decoy itself again.
+var asIf string
+
+// olderThan reports whether release, "4.14.190-perf", is of a version before major.minor.
+func olderThan(release string, major, minor int) bool {
+	var of, sub int
+	if n, _ := fmt.Sscanf(release, "%d.%d", &of, &sub); n < 2 {
+		return false
+	}
+	return of < major || of == major && sub < minor
 }
 
 // again is how many segments of c's were sent more than once, and whether all

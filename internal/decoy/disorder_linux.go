@@ -12,12 +12,12 @@ import (
 
 const disorders = true
 
-// outOfOrder writes first, to go through one router alone, and then second, as
+// outOfOrder writes first, to go through ttl routers alone, and then second, as
 // far as the server. Where first is more than one packet, as where the name is
 // behind a long key, only its first is lost, and the rest goes ahead of second:
 // what is lost Linux sends again a packet for each answer, so that every one
 // more would take another round trip.
-func outOfOrder(c *net.TCPConn, first, second []byte) error {
+func outOfOrder(c *net.TCPConn, first, second []byte, ttl int) error {
 	c.SetNoDelay(true)
 	raw, err := c.SyscallConn()
 	if err != nil {
@@ -28,7 +28,7 @@ func outOfOrder(c *net.TCPConn, first, second []byte) error {
 		cerr := raw.Control(func(fd uintptr) { err = setTTL(int(fd), six, ttl) })
 		return errors.Join(cerr, err)
 	}
-	if err := set(1); err != nil {
+	if err := set(ttl); err != nil {
 		return errors.Join(errNothingSent, err)
 	}
 	var rest []byte

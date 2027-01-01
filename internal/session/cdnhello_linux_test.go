@@ -72,6 +72,50 @@ func TestADecoyThatArrives(t *testing.T) {
 	}
 }
 
+// Where the system was seen to send a decoy itself again the next is inside the message, which
+// the server takes as it is meant; with a smaller first message too, and where an earlier TLS
+// session is gone on with.
+func TestADecoyInsideTheMessage(t *testing.T) {
+	const host = "cdn.novra.test"
+	port, ca := fakeCDN(t, "127.0.0.1", host)
+	at, err := transport.ParseAddress(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := decoy.NewKnown(decoy.Kept{Copied: time.Now()}, nil, nil)
+	ways := transport.CDNWays{Names: []string{"a.example.test", "b.example.test"}, Known: known}
+	var log strings.Builder
+	st, err := newCDN(t.Context(), transport.Env{Logger: slog.New(slog.NewTextHandler(&log, nil)), CDN: func() transport.CDNWays { return ways }}, carrier.Direct{},
+		cdnOpts(t, map[string]any{"host": host, "server": at.String(), "ca": ca, "hello": map[string]any{"as": "decoy"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := st.(*CDN)
+	defer s.Close()
+	for i, small := range []bool{false, false, true} {
+		s.tls.Small = small
+		conn, _, err := s.behindDecoy(t.Context(), at, nil)
+		if err != nil {
+			t.Fatalf("%d: %v", i, err)
+		}
+		if c, ok := conn.(shownConn); !ok || c.name != "a.example.test" {
+			t.Errorf("%d: made behind %q", i, c.name)
+		}
+		if resumed(conn) != (i > 0) {
+			t.Errorf("%d: gone on with an earlier session: %v", i, resumed(conn))
+		}
+		conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		conn.Read(make([]byte, 1)) // its ticket
+		conn.Close()
+	}
+	if kept := known.Kept(); kept.Ahead.Routers != 1 || len(kept.Roads) != 0 {
+		t.Errorf("learned: %+v", kept)
+	}
+	if !strings.Contains(log.String(), "name=a.example.test routers=1 inside=true") {
+		t.Errorf("the log says:\n%s", &log)
+	}
+}
+
 // A filter that answers a name it stops with a page of its own, and not in TLS,
 // says so of the name as one that cuts the connection does: another is shown, each
 // once, and a decoy is not taken to have arrived, though what was sent was
