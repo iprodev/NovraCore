@@ -13,6 +13,10 @@ import (
 // from another address, and from another port of it: as one does that forgot them, or as a
 // phone's address changes. What still comes to the address before is dropped.
 type nat struct {
+	// each: every flow has an outer port of its own, from the beginning, as where a NAT gives
+	// one for each place that a socket sends to.
+	each bool
+	outs map[natFlow]uint16
 	mu   sync.Mutex
 	at   []time.Time // when it changes; the n'th address is .n of natAddrs
 	back map[natFlow]natFlow
@@ -26,6 +30,9 @@ type natFlow struct {
 }
 
 func (n *nat) nth(now time.Time) (k byte) {
+	if n.each {
+		return 1
+	}
 	for _, t := range n.at {
 		if !now.Before(t) {
 			k++
@@ -47,7 +54,17 @@ func (n *nat) out(b []byte, now time.Time) {
 	}
 	h := int(b[0]&15) * 4
 	f := natFlow{netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[12:16])), binary.BigEndian.Uint16(b[h:])), netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[16:20])), binary.BigEndian.Uint16(b[h+2:]))}
-	to := netip.AddrPortFrom(netip.AddrFrom4([4]byte{natAddrs[0], natAddrs[1], natAddrs[2], k}), f.inside.Port()^uint16(k)<<8)
+	port := f.inside.Port() ^ uint16(k)<<8
+	if n.each {
+		if n.outs == nil {
+			n.outs = map[natFlow]uint16{}
+		}
+		if port = n.outs[f]; port == 0 {
+			port = uint16(20011 + 7*len(n.outs)%40000)
+			n.outs[f] = port
+		}
+	}
+	to := netip.AddrPortFrom(netip.AddrFrom4([4]byte{natAddrs[0], natAddrs[1], natAddrs[2], k}), port)
 	n.back[natFlow{to, f.server}] = f
 	copy(b[12:16], to.Addr().AsSlice())
 	binary.BigEndian.PutUint16(b[h:], to.Port())

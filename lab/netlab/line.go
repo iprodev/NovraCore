@@ -390,6 +390,12 @@ type rule struct {
 	// to come to the CDN, or to the server itself, alone.
 	allowed, resets []string
 	own             map[string]string // by the address
+	// dead is how often, of 1, a flow over UDP that is not DNS's is never answered, from its
+	// first packet on, whatever the kind; and deadOnes, how many were not.
+	// deadBack: what goes up on one gets to the server all the same.
+	dead     float64
+	deadBack bool
+	deadOnes int
 	// inOrder: a connection is cut whose first packet with something in it is not the
 	// first of what it has.
 	inOrder bool
@@ -421,7 +427,7 @@ type flowSeen struct {
 	upBytes, downBytes     int
 	most, brings           int
 	till                   time.Duration
-	white, cut             bool
+	white, cut, dead       bool
 	hello                  stream
 	begun                  int  // how many packets of rule.begins it began with
 	began0                 bool // the first packet with something in it was read
@@ -551,13 +557,17 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 		if r.to > 0 {
 			f.till = r.from + time.Duration(rand.Int64N(int64(r.to-r.from)+1))
 		}
+		if proto == 17 && k.server.Port() != 53 && rand.Float64() < r.dead {
+			f.dead = true
+			r.deadOnes++
+		}
 		r.flows[k] = f
 		r.all = append(r.all, f)
 	}
 	if up || r.any {
 		f.last = now
 	}
-	if f.cut && !open {
+	if (f.cut || f.dead && !(r.deadBack && up)) && !open {
 		return nil, nil, false
 	}
 	if r.kind == "begins" && proto == 17 && up && !f.white && f.begun >= 0 {
@@ -757,6 +767,9 @@ func (r *rule) told(since time.Time) (s string, n, stopped, white int) {
 		}
 	}
 	s = fmt.Sprintf("%d connections, %d stopped, %d let through whole, %d requests", n, stopped, white, r.calls)
+	if r.deadOnes > 0 {
+		s += fmt.Sprintf(", %d never answered", r.deadOnes)
+	}
 	again, both := 0, 0
 	for _, f := range r.all {
 		if again += f.again; f.again > 0 && !f.stoppedAt.IsZero() {

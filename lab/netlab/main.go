@@ -96,6 +96,8 @@ type options struct {
 	halfLoss                        float64
 	links                           []string // of the clients there are many of
 	natAt                           string
+	natEach                         bool
+	upLoss                          float64
 	seconds                         bool
 	most                            int
 	learn, firsts                   string
@@ -193,6 +195,10 @@ func main() {
 	flag.IntVar(&o.phones, "phones", 0, "instead of the rest: so many clients, each behind a line of its own, that all download from the one server at once")
 	flag.Float64Var(&o.halfLoss, "half-loss", 1, "with -phones, how many per cent the lines of every other one lose")
 	flag.StringVar(&o.natAt, "nat", "", "`when`, with commas, since the client connected: from then on its flows over UDP go out from another address and another port, as a NAT that forgot them lets them")
+	flag.BoolVar(&o.natEach, "nat-each", false, "each flow over UDP goes out from a port of its own of another address, as where a NAT gives one for each place that a socket sends to")
+	flag.Float64Var(&o.rule.dead, "dead", 0, "how often, of 1, a flow over UDP that is not DNS's is never answered, from its first packet on, whatever the rule")
+	flag.BoolVar(&o.rule.deadBack, "dead-back", false, "with -dead: what goes up on such a flow gets to the server, and only the answers do not come")
+	flag.Float64Var(&o.upLoss, "up-loss", 0, "per cent of the packets lost on the way up, if not as -loss")
 	flag.BoolVar(&o.seconds, "seconds", false, "with -upload or -download, say how many KB came in each second")
 	flag.IntVar(&o.besideDown, "beside-down", 0, "how many plain downloads over TCP, not through the client, there are beside, from as soon as it is connected")
 	flag.StringVar(&o.stands, "stands", "", "`every/for`: how often the line stands still, and how long")
@@ -413,6 +419,12 @@ func run(o *options) error {
 		up:   pipe{out: sv.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.up), loss: o.loss / 100},
 		down: pipe{out: cl.tun, q: make(chan item, 4096), delay: o.rtt / 2, rate: mbit(o.down), loss: o.loss / 100}}
 	l.open.Store(o.ruleAt > 0)
+	if o.upLoss > 0 {
+		l.up.loss = o.upLoss / 100
+	}
+	if o.natEach {
+		l.nat = &nat{each: true, back: map[natFlow]natFlow{}}
+	}
 	if o.stands != "" {
 		l.standsEvery, l.standsFor = span(o.stands, "/")
 	}

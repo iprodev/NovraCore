@@ -1,0 +1,71 @@
+name: flows
+# Flows over UDP that are dead from their beginning: two versions of the phone on the lab's networks (lab/flows).
+on:
+  push:
+    branches: [lab]
+    paths: [lab/flows/only.txt]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs: {plan: "${{ steps.plan.outputs.plan }}"}
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: lab}
+      - uses: actions/checkout@v7
+        with: {ref: v0.108.0, path: core-108}
+      - uses: actions/checkout@v7
+        with: {ref: dead-flows, path: core-new}
+      - uses: actions/checkout@v7
+        with: {repository: iprodev/NovraServer, ref: v0.80.0, path: server}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: core-new/go.mod
+          cache-dependency-path: core-new/go.sum
+      - name: build
+        run: |
+          set -eu
+          export GOWORK=off L=$PWD/L
+          mkdir -p $L/bin $L/out
+          cp -r core-new core-held
+          # The port in use is held until the next has answered, whatever is known of the network.
+          sed -i 's/case !f.unheard() \&\& o.deads.Known(now):/case !f.unheard():/' core-held/internal/udpway/holds.go
+          ! cmp -s core-new/internal/udpway/holds.go core-held/internal/udpway/holds.go
+          for v in 108 new held; do
+            { cat lab/lab/phone/go.mod; echo; echo "replace github.com/iprodev/novracore => $PWD/core-$v"; } > /tmp/phone-$v.mod
+            cp core-$v/go.sum /tmp/phone-$v.sum
+            (cd lab/lab/phone && GOFLAGS=-mod=mod go build -modfile=/tmp/phone-$v.mod -o $L/bin/phone-$v .)
+          done
+          (cd server && go build -o $L/bin/novra-server ./cmd/novra-server)
+          (cd lab/lab/netlab && go build -o $L/bin/netlab .)
+      - name: a phone that was there before
+        run: |
+          sudo modprobe tcp_bbr || true
+          echo "reno bbr cubic" | sudo tee /proc/sys/net/ipv4/tcp_allowed_congestion_control
+          sudo env L=$PWD/L lab/lab/flows/learn.sh 108
+          sudo chown -R "$USER" L
+      - id: plan
+        run: echo "plan=$(python3 lab/lab/flows/plan.py lab/lab/flows/only.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with: {name: L, path: L, include-hidden-files: true, retention-days: 3}
+  run:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.build.outputs.plan) }}
+    name: ${{ matrix.net }} ${{ matrix.v }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: {name: L, path: L}
+      - name: run
+        env: {CMD: "${{ matrix.cmd }}"}
+        run: |
+          sudo modprobe tcp_bbr || true
+          echo "reno bbr cubic" | sudo tee /proc/sys/net/ipv4/tcp_allowed_congestion_control > /dev/null
+          chmod +x L/bin/*
+          set -f
+          sudo env L=$PWD/L lab/flows/$CMD

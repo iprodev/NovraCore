@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""plan.py: what is measured, as GitHub's matrix: each network with each version of the phone"""
+import json, sys
+hard = '-dead 0.5 -rule time -till 1.5s-4s'
+nets = {
+    'hard': ('minute', 4, hard),
+    'each': ('minute', 3, hard + ' -nat-each'),
+    'back': ('minute', 3, hard + ' -dead-back'),
+    'deadcount': ('minute', 3, '-dead 0.5 -rule count -count 67-85'),
+    'dead': ('minute', 3, '-dead 0.5'),
+    'dead3': ('minute', 2, '-dead 0.3'),
+    'time': ('minute', 5, '-rule time -till 1.5s-4s'),
+    'count': ('minute', 5, '-rule count -count 67-85'),
+    'loss': ('minute', 3, '-loss 20'),
+    'uploss': ('minute', 3, '-up-loss 35'),
+    'well': ('minute', 4, ''),
+    'upwell': ('minute', 2, '-upload 4'),
+    'upcount': ('minute', 3, '-upload 1 -rule count -count 67-85'),
+    'uptime': ('minute', 3, '-upload 4 -rule time -till 1.5s-4s'),
+    'downcount': ('minute', 3, '-download 2 -rule count -count 67-85'),
+    'downtime': ('minute', 3, '-download 8 -rule time -till 1.5s-4s'),
+    'connects': ('connects', '20 2', hard),
+    'connectsback': ('connects', '20 2', hard + ' -dead-back'),
+    'connectswell': ('connects', '12 2', ''),
+    'connectsshut': ('connects', '2 2', '-dead 1'),
+}
+only = [x for x in open(sys.argv[1]).read().split() if x] if len(sys.argv) > 1 else []
+versions = [x[2:] for x in only if x.startswith('v:')] or ['108', 'new', 'held']
+names = [x for x in only if not x.startswith('v:')] or list(nets)
+out = []
+for n in names:
+    script, runs, flags = nets[n]
+    for v in versions:
+        out.append({'v': v, 'net': n, 'cmd': '%s.sh %s %s %s %s' % (script, v, n, runs, flags)})
+print(json.dumps({'include': out}))
