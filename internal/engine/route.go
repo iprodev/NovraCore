@@ -53,7 +53,7 @@ type routed struct {
 	ways *router.Ways[quicWay]
 
 	// six, if set, says whether the network the device is on has IPv6, and own asks the resolver of
-	// the tunnel's device: for what applications send directly to an IPv6 address (overIPv4).
+	// the tunnel's device: for what applications send to an IPv6 address (six.go).
 	six *ownIPv6
 	own deviceResolver
 }
@@ -139,6 +139,9 @@ func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, erro
 	out, err := r.tunnelFor(ctx, d)
 	if err != nil {
 		return nil, err
+	}
+	if r.toIPv6(q) {
+		return r.dialSix(ctx, out, q)
 	}
 	return out.DialStream(ctx, q.Dst)
 }

@@ -49,6 +49,8 @@ type outbound struct {
 	dns atomic.Bool
 	// asks are what was asked through the tunnel and waits (asks.go).
 	asks asks
+	// six is what is known of the far end's IPv6 (six.go).
+	six farIPv6
 	// takenNow is how many of the session's bytes the far end had, as the
 	// chain set last said, and takenBefore, how many of those before it, in all
 	// (moved).
@@ -123,8 +125,9 @@ func (o *outbound) ridesOnDNS(dns bool) { o.dns.Store(dns) }
 // overDNS reports whether the chain dialled through rides on DNS.
 func (o *outbound) overDNS() bool { return o.dns.Load() }
 
-// reset starts the counters again.
+// reset starts the counters again, for another profile perhaps.
 func (o *outbound) reset() {
+	o.six.reset()
 	o.opened.Store(0)
 	o.failed.Store(0)
 	o.sent.Store(0)

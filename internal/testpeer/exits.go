@@ -44,6 +44,8 @@ type Exits struct {
 	holding map[string]int // by the exits that are open
 	clashes []string
 	forward map[string]string
+	six     sixAs
+	ignored map[string]bool // where streams get no answer
 
 	forwardPackets map[string]string // the same, for datagrams
 	ports          map[int]string    // the exit a datagram socket of the forward is of, by its port
@@ -91,6 +93,35 @@ func (x *Exits) PacketsFrom(port int) string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.ports[port]
+}
+
+// sixAs is how the exits' machine is with IPv6.
+type sixAs int
+
+// IPv6 as a server may have it: as it should be, none at all, or some that leads nowhere.
+const (
+	WithIPv6 sixAs = iota
+	WithoutIPv6
+	WithSilentIPv6
+)
+
+// IPv6 has the exits' machine have IPv6 or not. Without, the far end says of a stream to an
+// IPv6 address that its network is not reached; where it is silent, nothing for as long as
+// the caller waits.
+func (x *Exits) IPv6(as sixAs) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.six = as
+}
+
+// Ignore has the streams to dst (a host and port) get no answer.
+func (x *Exits) Ignore(dst string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.ignored == nil {
+		x.ignored = map[string]bool{}
+	}
+	x.ignored[dst] = true
 }
 
 // Break makes the exit of a name impossible to build, or mends it.
@@ -287,8 +318,12 @@ func (f *fakeExit) Close() error {
 func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.Conn, error) {
 	f.exits.mu.Lock()
 	f.exits.dials++
-	silent := f.exits.silent[f.name] || f.exits.cuts[f.name] > f.cuts
+	silent := f.exits.silent[f.name] || f.exits.cuts[f.name] > f.cuts || f.exits.ignored[dst.String()]
 	slow := f.exits.slow[f.name]
+	six := WithIPv6
+	if ip, ok := dst.IP(); ok && ip.Is6() && !ip.Is4In6() {
+		six = f.exits.six
+	}
 	f.exits.reached = append(f.exits.reached, dst.String())
 	f.exits.through = append(f.exits.through, f.name+">"+dst.String())
 	forward, forwarded := f.exits.forward[dst.String()]
@@ -301,9 +336,11 @@ func (f *fakeExit) DialStream(ctx context.Context, dst transport.Address) (net.C
 		}
 	}
 	switch {
-	case silent:
+	case silent, six == WithSilentIPv6:
 		<-ctx.Done()
 		return nil, &transport.DialError{Code: transport.DialTimeout, Err: ctx.Err()}
+	case six == WithoutIPv6:
+		return nil, &transport.DialError{Code: transport.DialNetworkUnreachable, Told: true}
 	case dst.Host() == "refused.test":
 		return nil, &transport.DialError{Code: transport.DialConnectionRefused, Err: syscall.ECONNREFUSED}
 	case forwarded:
