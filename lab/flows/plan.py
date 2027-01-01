@@ -43,6 +43,9 @@ nets = {
 }
 turns = {
     'count': '-rule count -count 67-85', 'count26': '-rule count -count 26-36', 'deadcount': '-dead 0.5 -rule count -count 67-85',
+    'hopcount26': '-rule count -count 26-36 -kinds hop-own', 'hopcount': '-rule count -count 67-85 -kinds hop-own',
+    'hophard': hard + ' -kinds hop-own', 'hopwell': '-kinds hop-own', 'hopdeadcount': '-dead 0.5 -rule count -count 67-85 -kinds hop-own',
+    'upwell': '-upload 4', 'uptime': '-upload 4 -rule time -till 1.5s-4s', 'downtime': '-download 8 -rule time -till 1.5s-4s', 'uphard': '-upload 4 ' + hard,
     'hard': hard, 'time': '-rule time -till 1.5s-4s', 'well': '', 'upcount': '-upload 1 -rule count -count 67-85', 'downcount': '-download 2 -rule count -count 67-85',
 }
 only = [x for x in open(sys.argv[1]).read().split() if x] if len(sys.argv) > 1 else []
