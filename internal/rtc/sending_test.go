@@ -36,6 +36,7 @@ type wire struct {
 	free   time.Time // when the line has carried all that this end wrote
 	stands func(time.Time) time.Time
 	drops  func([]byte) bool // what is lost besides
+	uneven time.Duration     // some take so much longer, at the most, and are overtaken
 	coming []datagram
 	news   chan struct{}
 	ends   chan struct{}
@@ -83,13 +84,20 @@ func (w *wire) Write(p []byte) (int, error) {
 	}
 	w.free = w.free.Add(time.Duration(float64(len(p)+28) / w.rate * float64(time.Second)))
 	at, lost := w.free.Add(w.late), w.rng.Float64() < w.loss || w.drops != nil && w.drops(p)
+	if w.uneven > 0 && w.rng.IntN(10) == 0 {
+		at = at.Add(time.Duration(w.rng.Int64N(int64(w.uneven))))
+	}
 	w.mu.Unlock()
 	if lost {
 		return len(p), nil
 	}
 	o := w.other
 	o.mu.Lock()
-	o.coming = append(o.coming, datagram{slices.Clone(p), at})
+	i := len(o.coming)
+	for i > 0 && o.coming[i-1].at.After(at) {
+		i--
+	}
+	o.coming = slices.Insert(o.coming, i, datagram{slices.Clone(p), at})
 	o.mu.Unlock()
 	select {
 	case o.news <- struct{}{}:
@@ -405,6 +413,63 @@ func TestALineThatStandsStill(t *testing.T) {
 			t.Errorf("12 MB took %v", took)
 		}
 	})
+}
+
+// Both ends say much at once, in pieces of any size and with pauses, over a line that loses
+// packets, has some overtake others, and stands still now and then: each hears what the
+// other said.
+func TestBothEndsAtOnce(t *testing.T) {
+	for seed := range uint64(12) {
+		synctest.Test(t, func(t *testing.T) {
+			near, far := newWire(10e6/8, 60*time.Millisecond, .03*float64(seed%4), 200*time.Millisecond, seed)
+			near.uneven, far.uneven = 40*time.Millisecond, 40*time.Millisecond
+			start := time.Now()
+			stands := func(at time.Time) time.Time { // of each 5 s the last
+				if in := at.Sub(start) % (5 * time.Second); in > 4*time.Second {
+					return at.Add(5*time.Second - in)
+				}
+				return at
+			}
+			if seed%3 == 0 {
+				near.stands, far.stands = stands, stands
+			}
+			said := func(who uint64) []byte {
+				b := make([]byte, 1<<20)
+				rand.NewChaCha8([32]byte{byte(seed), byte(who)}).Read(b)
+				return b
+			}
+			talk := func(conn net.Conn, who uint64) error {
+				heard := make(chan error, 1)
+				go func() {
+					got := make([]byte, 1<<20)
+					_, err := io.ReadFull(conn, got)
+					if err == nil && !bytes.Equal(got, said(3-who)) {
+						err = errors.New("what came is not what was said")
+					}
+					heard <- err
+				}()
+				rng := rand.New(rand.NewPCG(seed, who))
+				for b := said(who); len(b) > 0; {
+					n := min(len(b), 1+rng.IntN(1<<rng.IntN(17)))
+					if _, err := conn.Write(b[:n]); err != nil {
+						return err
+					}
+					if b = b[n:]; rng.IntN(200) == 0 {
+						time.Sleep(time.Duration(rng.IntN(700)) * time.Millisecond)
+					}
+				}
+				return <-heard
+			}
+			there := make(chan error, 1)
+			conn := overWire(t, near, far, func(conn net.Conn) { there <- talk(conn, 2) })
+			if err := talk(conn, 1); err != nil {
+				t.Error("the client:", err)
+			}
+			if err := <-there; err != nil {
+				t.Error("the server:", err)
+			}
+		})
+	}
 }
 
 // --- a far end by hand ---
