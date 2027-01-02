@@ -39,7 +39,7 @@ func httpAsked(h config.HTTPSettings) proxyAsked {
 	return proxyAsked{h.Listen, h.Username, h.Password, h.Open}
 }
 
-// proxy is a proxy that listens, if ln is set.
+// proxy is a proxy that listens, if ln is set; one that is asked for and does not could not.
 type proxy struct {
 	asked proxyAsked
 	ln    net.Listener
@@ -56,6 +56,9 @@ func (p *proxy) close() {
 	*p = proxy{}
 }
 
+// waits reports whether it is to listen, and could not.
+func (p *proxy) waits() bool { return p.ln == nil && p.asked.listen != "" }
+
 // addr is where it listens; empty for none.
 func (p *proxy) addr() string {
 	if p.ln == nil {
@@ -67,6 +70,7 @@ func (p *proxy) addr() string {
 // serve opens p as asked for, and has with serve what comes to it until the session, or p,
 // ends.
 func (p *proxy) serve(e *Engine, s *session, asked proxyAsked, what string, with func(context.Context, net.Listener) error) error {
+	p.asked = asked
 	if asked.listen == "" {
 		return nil
 	}
@@ -126,13 +130,78 @@ func (e *Engine) ApplyProxies(ctx context.Context, settings config.Settings) err
 	return e.send(ctx, command{proxies: &settings})
 }
 
+// proxyAgain is how often a proxy that could not listen is tried again.
+var proxyAgain = 2 * time.Second
+
+// serveProxies opens both proxies of a session that begins. Where its applications go through the
+// tunnel device, one that cannot listen does not stop the connection: another program has its port,
+// another VPN most often, which ends as this one takes its place. It is tried again until it does.
+func (e *Engine) serveProxies(s *session) error {
+	s.systemProxy = s.settings.SystemProxy
+	err := e.serveSOCKS5(s, socksAsked(s.settings.SOCKS5))
+	if err == nil || s.settings.TUN.Enabled {
+		err = errors.Join(err, e.serveHTTP(s, httpAsked(s.settings.HTTP)))
+	}
+	if err == nil || !s.settings.TUN.Enabled {
+		return err
+	}
+	e.log.Warn("a proxy does not listen yet; the connection goes on, and it is tried again", "err", err)
+	e.keepServing(s)
+	return nil
+}
+
+// keepServing asks the run loop to open the proxies of s that could not listen, until they do.
+func (e *Engine) keepServing(s *session) {
+	if s.serving.Swap(true) {
+		return
+	}
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		tick := time.NewTicker(proxyAgain)
+		defer tick.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-tick.C:
+			}
+			if e.send(s.ctx, command{proxiesOf: s}) == nil {
+				return
+			}
+		}
+	}()
+}
+
+// errProxyWaits is that one still could not.
+var errProxyWaits = errors.New("a proxy does not listen yet")
+
+// serveWaiting does what keepServing asks for, in the run loop, and reports whether one was opened.
+func (e *Engine) serveWaiting(s *session) (opened bool, err error) {
+	if s.socks.waits() && e.serveSOCKS5(s, s.socks.asked) == nil {
+		opened = true
+	}
+	if s.http.waits() && e.serveHTTP(s, s.http.asked) == nil {
+		opened = true
+	}
+	if opened {
+		e.log.Info("a proxy that could not listen does now", "socks5", s.socks.addr(), "http", s.http.addr())
+		err = e.holdSystemProxy(s)
+	}
+	if s.socks.waits() || s.http.waits() {
+		return opened, errProxyWaits
+	}
+	s.serving.Store(false)
+	return opened, err
+}
+
 // changeProxies does that; it is the run loop's, and reports whether anything changed.
 func (e *Engine) changeProxies(s *session, settings *config.Settings) (bool, error) {
 	socks, http := socksAsked(settings.SOCKS5), httpAsked(settings.HTTP)
-	if s.socks.asked == socks && s.http.asked == http {
+	socksToo, httpToo := s.socks.asked != socks || s.socks.waits(), s.http.asked != http || s.http.waits()
+	if !socksToo && !httpToo {
 		return false, nil
 	}
-	socksToo, httpToo := s.socks.asked != socks, s.http.asked != http
 	// Both are closed before one is opened: the one may be to listen where the other did.
 	if socksToo {
 		s.socks.close()
@@ -152,6 +221,9 @@ func (e *Engine) changeProxies(s *session, settings *config.Settings) (bool, err
 		s.systemProxy = false // neither could listen, which is said already
 	}
 	errs = append(errs, e.holdSystemProxy(s))
+	if s.socks.waits() || s.http.waits() {
+		e.keepServing(s)
+	}
 	return true, errors.Join(errs...)
 }
 

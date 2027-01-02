@@ -294,3 +294,69 @@ func TestWhereAnOpenProxyAnswers(t *testing.T) {
 		}
 	}
 }
+
+// Another app has the port of a proxy, as another VPN does that ends once this one is up: the phone
+// is connected all the same, and the proxy listens as soon as the port is free. Without the tunnel
+// device the proxies are all there is, and connecting fails.
+func TestAProxysPortThatIsTaken(t *testing.T) {
+	proxyAgain = 50 * time.Millisecond
+	apps, err := testpeer.NewApps(netip.MustParseAddr("192.168.1.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer apps.Close()
+	e := running(t, testpeer.NewExits(), func(cfg *Config) {
+		cfg.OpenTUN = func(TUNOptions) (TUNDevice, error) { return named{apps.Device(), "test0"}, nil }
+	})
+	taken, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	settings := openSettings()
+	settings.HTTP.Listen = taken.Addr().String()
+	if err := e.Connect(t.Context(), profileOf("a"), settings, ConnectOptions{}); err == nil || !strings.Contains(err.Error(), "the HTTP proxy cannot listen") {
+		t.Errorf("without a tunnel device: %v", err)
+	}
+	settings.TUN = config.TUNSettings{Enabled: true, DNS: []string{"tcp://198.51.100.99"}}
+	if err := e.Connect(t.Context(), profileOf("a"), settings, ConnectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := await(t, e, StateConnected)
+	if s.HTTP != "" || s.SOCKS5 == "" {
+		t.Errorf("connected: %+v", s)
+	}
+	taken.Close()
+	for until := time.Now().Add(5 * time.Second); e.Status().HTTP == ""; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("the port is free, and the proxy does not listen")
+		}
+	}
+	conn, err := dialFrom(itself, itself, portOf(t, e.Status().HTTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if ok, err := askProxy(conn, "HTTP", "echo.test:80"); !ok || err != nil || !echoes(conn) {
+		t.Errorf("once it listens: %v, %v", ok, err)
+	}
+	// It is turned off while it waits for its port: no more is tried.
+	again, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := settings
+	waits.HTTP.Listen = again.Addr().String()
+	if err := e.ApplyProxies(t.Context(), waits); err == nil {
+		t.Error("a port that is taken was taken")
+	}
+	waits.HTTP = config.HTTPSettings{}
+	if err := e.ApplyProxies(t.Context(), waits); err != nil {
+		t.Error(err)
+	}
+	again.Close()
+	time.Sleep(300 * time.Millisecond)
+	if got := e.Status(); got.HTTP != "" || got.SOCKS5 == "" || got.State != StateConnected {
+		t.Errorf("turned off while it waited: %+v", got)
+	}
+}

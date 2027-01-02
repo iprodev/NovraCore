@@ -380,7 +380,10 @@ type command struct {
 	// proxies has the session's proxies be as these settings have them
 	// (ApplyProxies).
 	proxies *config.Settings
-	reply   chan error
+	// proxiesOf opens those of that session that could not listen
+	// (keepServing).
+	proxiesOf *session
+	reply     chan error
 }
 
 type connectCommand struct {
@@ -677,6 +680,7 @@ type session struct {
 	// pointed at them: the run loop's (proxies.go).
 	socks, http proxy
 	systemProxy bool
+	serving     atomic.Bool // keepServing is at it
 	chain       *chain.Chain
 	// router decides what goes through the tunnel; nil when everything
 	// does.
@@ -878,6 +882,20 @@ func (e *Engine) Run(ctx context.Context) {
 				}
 				changed, err := e.changeProxies(s, c.proxies)
 				if changed {
+					e.mu.Lock()
+					e.status.SOCKS5, e.status.HTTP = s.socks.addr(), s.http.addr()
+					e.mu.Unlock()
+					e.publishStatus()
+				}
+				c.reply <- err
+
+			case c.proxiesOf != nil:
+				if s != c.proxiesOf || s.ctx.Err() != nil {
+					c.reply <- nil
+					continue
+				}
+				opened, err := e.serveWaiting(s)
+				if opened {
 					e.mu.Lock()
 					e.status.SOCKS5, e.status.HTTP = s.socks.addr(), s.http.addr()
 					e.mu.Unlock()
@@ -1111,11 +1129,7 @@ func (e *Engine) listen(s *session, kept *tunnelDevice) error {
 		}
 		return err
 	}
-	s.systemProxy = s.settings.SystemProxy
-	if err := e.serveSOCKS5(s, socksAsked(s.settings.SOCKS5)); err != nil {
-		return fail(err)
-	}
-	if err := e.serveHTTP(s, httpAsked(s.settings.HTTP)); err != nil {
+	if err := e.serveProxies(s); err != nil {
 		return fail(err)
 	}
 	if !s.settings.TUN.Enabled {

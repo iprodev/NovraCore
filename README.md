@@ -39,7 +39,7 @@ last two with the TLS handshake of a browser.
 Queries are spread over a pool of resolvers that are scored by speed and loss,
 and dead ones are set aside on their own; `novra scan` finds resolvers that
 work. The client offers a SOCKS5 proxy for TCP and UDP, which can be shared
-with other devices behind a password.
+with other devices, behind a password or, where that is said, without one.
 
 **Milestone M7, phase 1 — Novra's own protocol.** A Novra server has users,
 each with a key of their own in the handshake, a quota and an end date, and
