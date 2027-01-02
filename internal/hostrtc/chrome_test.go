@@ -334,6 +334,9 @@ func TestThePageInABrowserThatIsDoneWithoutAnAddress(t *testing.T) {
 	host := pageInChrome(t, `
 RTCPeerConnection = class extends RTCPeerConnection {
   constructor() { super({iceTransportPolicy: 'relay'}); }
+  get iceGatheringState() { return 'complete'; }
+  set onicecandidate(f) { setTimeout(() => f({candidate: null}), 10); }
+  set onicegatheringstatechange(f) { setTimeout(f, 10); }
 };`, loopback)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
