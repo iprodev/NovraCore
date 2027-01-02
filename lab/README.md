@@ -236,6 +236,10 @@ two versions behind such a line (`line.go.txt`); `android.yml` is the workflow t
 
 **To know:** Chrome's own SCTP sends its request again after a second where that was lost: at 3 % one download in
 thirty begins so late, whatever the server does. On an emulator of Android 11 `nc` leaves the last kilobytes out
-once it has said all it has to say itself. And the WebView that Android 11 came with (83) opens no data channel at
-all: see the notes.
+once it has said all it has to say itself. And some WebViews can open no data channel, or none through a relay, if
+nobody updated them (Android 7, 8, 9 and 11): `rtc/webview.sh APK SERVER` goes through it on the emulator of one
+Android, and `webview.yml` on those of all from 7.0 to 16, from a branch of the app, in some 25 minutes. Their
+`navigator.onLine` is no help: from Chrome 74 on it stays as it was when the page was loaded, and from Android 12
+on it is always true. A browser of today is as blind without a network: in a network namespace with nothing but
+`lo` Chrome gathers for ever and says nothing.
 

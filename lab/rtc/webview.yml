@@ -1,0 +1,89 @@
+name: try
+on:
+  push:
+    branches: [webview-try]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: flutter
+        run: scripts/install-flutter.sh >> "$GITHUB_PATH"
+      - name: the engine and the app
+        run: scripts/android-release.sh "$(cat VERSION)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: dist/Novra-x86_64.apk
+  webview:
+    needs: app
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: the app and the server as released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.96.0 -p Novra-x86_64.apk -D released
+          gh run download "$GITHUB_RUN_ID" -n app -D now
+          gh release download v0.81.0 -R iprodev/NovraServer -p novra-server-linux-amd64 -D released
+          chmod +x released/novra-server-linux-amd64
+      - name: an emulator
+        run: |
+          set -euo pipefail
+          # The runner's user may use the machine's virtualisation.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image=
+          for kind in default google_apis; do
+            one="system-images;android-${{ matrix.api }};$kind;x86_64"
+            "$tools/sdkmanager" --install emulator platform-tools "$one" 2>&1 | grep -v "^\[" || true
+            if [ -d "$ANDROID_HOME/system-images/android-${{ matrix.api }}/$kind/x86_64" ]; then image="$one"; break; fi
+          done
+          test -n "$image"; echo "image: $image"
+          # One place for the device, said to both tools: left to
+          # themselves they do not agree on where it is.
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$tools/avdmanager" create avd --force -n novra -k "$image"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          log="$RUNNER_TEMP/emulator.log"
+          nohup "$emulator" -avd novra -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$log" 2>&1 &
+          pid=$!
+          "$adb" start-server
+          up=
+          for _ in $(seq 1 200); do
+            if ! kill -0 "$pid" 2>/dev/null; then echo "the emulator ended"; break; fi
+            if [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then up=yes; break; fi
+            sleep 3
+          done
+          if [ -z "$up" ]; then
+            "$adb" devices || true
+            tail -n 60 "$log"
+            exit 1
+          fi
+          echo "Android $("$adb" shell getprop ro.build.version.release | tr -d '\r') is up"
+      - name: what its WebView does
+        env:
+          AGAIN: ${{ contains(fromJSON('[28, 30, 31, 34]'), matrix.api) && '1' || '' }}
+          PHASES: straight relay late
+        run: PATH="$ANDROID_HOME/platform-tools:$PATH" scripts/webview.sh now/Novra-x86_64.apk released/novra-server-linux-amd64
