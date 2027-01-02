@@ -5,108 +5,64 @@ package dnswire
 import (
 	"slices"
 	"sync"
-
-	"github.com/iprodev/novracore/internal/transport"
 )
 
-// packetQueue holds the packets waiting to go: the client's for a query,
-// the server's of one client for an answer. A way over DNS carries as many
-// queries a second as its budget lets, often fewer than the session over
-// it writes packets, and its session takes a packet as sent once it is
-// put here: a segment not acknowledged in time is written again while its
-// first copy still waits, and copies of the same segments would fill the
-// queue ahead of what is new, the acknowledgements most. So, where the
-// session says what its packets are (ClassifyWith):
-//
-//   - a packet that sends again a segment still waiting takes that
-//     copy's place: it goes when the copy would have, with the newer
-//     header. At the server two copies may wait, and the newer one's
-//     place is taken, while the client marks its queries as ones that may
-//     come twice (transport.Twinner), as over a line that loses much:
-//     there the second copy going too brings a download on more than the
-//     answer it takes would; over a good line it would only take one;
-//   - packets of nothing but acknowledgements go before the others where
-//     an answer takes them (takeFit); of the client's queries, while both
-//     wait, every other one is the others' (take): what the user sends is
-//     not held up by what they receive;
-//   - each of the two has its own room, in which, when it is full, the
-//     oldest packet is dropped, not the newest: acknowledgements never put
-//     out data;
-//   - and for a client that asks the server itself, or did a moment ago, the
-//     segments wait by their numbers (order.go).
+// packetQueue holds the packets that a link was given (WriteTo) until they can go: the
+// client's with a query, the server's of one client with an answer. A session over the link
+// has none, but is itself what the link has its packets from, at the moment that one can go
+// (transport.Drawer): then nothing waits here. It is a transport.Source, and what comes for
+// whoever gives it packets goes to come.
 type packetQueue struct {
-	mu     sync.Mutex
-	acks   []queued
-	data   []queued
-	limit  int  // of data; acknowledgements have half as many
-	copies int  // of one segment that may wait (allow)
-	acked  bool // the last packet taken by take was acknowledgements
-	// inOrder, that the segments wait by their numbers; again, that one that went and was
-	// lost goes again; went, those that did (order.go).
-	inOrder, again bool
-	went           []went
-	classify       func([]byte) transport.PacketClass
-	// ready holds a token while a packet may be waiting: a taker that
-	// found none waits on it.
-	ready chan struct{}
-	// put, replaced and dropped count packets: for the bench's state.
-	put, replaced, dropped uint64
+	mu    sync.Mutex
+	data  [][]byte
+	limit int // beyond it the oldest is dropped
+	wake  func()
+	come  func(p []byte)
 }
 
-type queued struct {
-	p     []byte
-	key   uint64
-	keyed bool
+func newPacketQueue(limit int, come func(p []byte)) *packetQueue {
+	return &packetQueue{limit: limit, come: come}
 }
 
-func newPacketQueue(limit int) *packetQueue {
-	return &packetQueue{limit: limit, copies: 1, ready: make(chan struct{}, 1)}
-}
-
-// allow has up to copies of one segment wait from now on.
-func (q *packetQueue) allow(copies int) {
+// WakeWith implements transport.Source.
+func (q *packetQueue) WakeWith(wake func()) {
 	q.mu.Lock()
-	q.copies = copies
+	q.wake = wake
 	q.mu.Unlock()
 }
 
-// classifyWith has the queue know its packets by classify.
-func (q *packetQueue) classifyWith(classify func([]byte) transport.PacketClass) {
-	q.mu.Lock()
-	q.classify = classify
-	q.mu.Unlock()
+// Input implements transport.Source.
+func (q *packetQueue) Input(p []byte) bool {
+	q.come(p)
+	return true
 }
 
 // push puts a copy of p in the queue.
 func (q *packetQueue) push(p []byte) {
-	p = append([]byte(nil), p...)
 	q.mu.Lock()
-	q.put++
-	var c transport.PacketClass
-	if q.classify != nil {
-		c = q.classify(p)
+	q.data = append(q.data, slices.Clone(p))
+	if len(q.data) > q.limit {
+		q.data = q.data[1:]
 	}
-	switch {
-	case c.AckOnly:
-		q.acks = append(q.acks, queued{p: p})
-		if len(q.acks) > max(q.limit/2, 1) {
-			q.dropped++
-			q.acks = q.acks[1:]
-		}
-	case q.inOrder && c.Segments && q.there(c.Key):
-		q.replaced++
-	case q.inOrder:
-		q.insert(queued{p: p, key: c.Key, keyed: c.Segments})
-	case c.Keyed && q.replace(c.Key, p):
-	default:
-		q.data = append(q.data, queued{p: p, key: c.Key, keyed: c.Keyed})
-		if len(q.data) > q.limit {
-			q.dropped++
-			q.data = q.data[1:]
-		}
-	}
+	wake := q.wake
 	q.mu.Unlock()
-	poke(q.ready)
+	if wake != nil {
+		wake()
+	}
+}
+
+// Next implements transport.Source: the oldest packet that room is enough for. What does not
+// fit waits for an answer with more, and holds up nothing behind it.
+func (q *packetQueue) Next(room int, _ bool) []byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, p := range q.data {
+		if len(p) <= room {
+			q.data = slices.Delete(q.data, i, i+1)
+			return p
+		}
+	}
+	return nil
 }
 
 // poke puts a token in c, if it holds none.
@@ -115,114 +71,4 @@ func poke(c chan struct{}) {
 	case c <- struct{}{}:
 	default:
 	}
-}
-
-// replace puts p in the place of the newest waiting copy of the segment
-// key, if as many wait as may; q.mu is held.
-func (q *packetQueue) replace(key uint64, p []byte) bool {
-	newest, waiting := 0, 0
-	for i := range q.data {
-		if q.data[i].keyed && q.data[i].key == key {
-			newest = i
-			waiting++
-		}
-	}
-	if waiting < q.copies {
-		return false
-	}
-	q.data[newest].p = p
-	q.replaced++
-	return true
-}
-
-// take takes the next packet, nil if none waits: acknowledgements and the
-// others in turn while both wait, each the oldest first.
-func (q *packetQueue) take() []byte {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	from := &q.data
-	if len(q.acks) > 0 && (len(q.data) == 0 || !q.acked) {
-		from = &q.acks
-	}
-	if len(*from) == 0 {
-		return nil
-	}
-	q.acked = from == &q.acks
-	return q.takeAt(from, 0)
-}
-
-// takeIf takes the packet next in line, acknowledgements first, if fits says
-// it fits; nil if it does not, or none waits.
-func (q *packetQueue) takeIf(fits func([]byte) bool) []byte {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	from := &q.data
-	if len(q.acks) > 0 {
-		from = &q.acks
-	}
-	if len(*from) == 0 || !fits((*from)[0].p) {
-		return nil
-	}
-	return q.takeAt(from, 0)
-}
-
-// takeFit takes the oldest packet that fits says fits, of acknowledgements
-// first, nil if none does: what does not fit stays where it is, and holds
-// up nothing behind it; but where the segments wait by their numbers, if it is not the
-// first of an answer (order.go).
-func (q *packetQueue) takeFit(fits func([]byte) bool, first bool) []byte {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for _, from := range []*[]queued{&q.acks, &q.data} {
-		for i := range *from {
-			if fits((*from)[i].p) {
-				return q.takeAt(from, i)
-			}
-			if q.inOrder && !first {
-				break
-			}
-		}
-	}
-	return nil
-}
-
-// takeAt takes the packet at i of from, one of the queue's two; q.mu is
-// held.
-func (q *packetQueue) takeAt(from *[]queued, i int) []byte {
-	p := (*from)[i].p
-	if o := (*from)[i]; q.again && o.keyed {
-		q.goes(o)
-	}
-	if i == 0 {
-		(*from)[0] = queued{}
-		*from = (*from)[1:]
-	} else {
-		*from = slices.Delete(*from, i, i+1)
-	}
-	if len(q.acks)+len(q.data) > 0 {
-		poke(q.ready)
-	}
-	return p
-}
-
-// waiting is how many packets wait that are more than acknowledgements.
-func (q *packetQueue) waiting() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.data)
-}
-
-// len is how many packets wait.
-func (q *packetQueue) len() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.acks) + len(q.data)
-}
-
-// counts are the packets put, those that took a waiting copy's place,
-// and those dropped.
-func (q *packetQueue) counts() (put, replaced, dropped uint64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.put, q.replaced, q.dropped
 }

@@ -303,10 +303,6 @@ type ServerConfig struct {
 	// MTUFor, if set, gives the largest packet for one client, when that
 	// differs between clients (KCP only).
 	MTUFor func(client net.Addr) int
-	// Pace, if set, says what one client took of the packets for it since it was last
-	// asked: how many, how few still waited then at the least, and whether it asks the
-	// server itself, with no resolver between (KCP only; follow).
-	Pace   func(client net.Addr) (taken, left int, itself bool)
 	Logger *slog.Logger
 	// Sessions, if set, keeps sessions that can move (noise.Ways), so
 	// that a client whose way is lost takes its session up again over
@@ -410,6 +406,8 @@ type Secured struct {
 	way   Way
 	// sent is wayOptions'.
 	sent func() []any
+	// takes is how much goes on the connection in a moment, if it says so (takesOn).
+	takes func() int
 	// answered is when the client's handshake was; made, how long after that its next word
 	// came, a round trip (wayOptions).
 	answered time.Time
@@ -516,7 +514,7 @@ func handshake(rw io.ReadWriteCloser, cfg ServerConfig, from string) (s *Secured
 		return nil, nil, err
 	}
 	resume := agreed&noise.Ways != 0
-	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, times: resume && agreed&noise.Times != 0, way: way, sent: sentOn(rw), answered: time.Now(), dev: deviceOf(user, name, from)}, more, nil
+	return &Secured{conn: conn, pass: pass, user: user, resume: resume, leaves: resume && agreed&noise.Leave != 0, pads: resume && agreed&noise.Pad != 0, fills: resume && agreed&noise.Fill != 0, shorts: resume && agreed&noise.Short != 0, times: resume && agreed&noise.Times != 0, way: way, sent: sentOn(rw), takes: takesOn(rw), answered: time.Now(), dev: deviceOf(user, name, from)}, more, nil
 }
 
 // Run carries smux over a secured connection and calls handle, in its own

@@ -138,30 +138,36 @@ type PacketSizer interface {
 	MaxPacketSize() int
 }
 
-// PacketClass is what the session over a link says of a packet it writes,
-// for a link that keeps its packets in a queue until they can go (a way
-// over DNS): Keyed, that the packet carries one segment, Key, which a later
-// packet of the same Key sends again; AckOnly, that it carries nothing but
-// acknowledgements; Segments, that it carries one or more segments, perhaps
-// with acknowledgements, of which Key is the last.
-type PacketClass struct {
-	Key      uint64
-	Keyed    bool
-	AckOnly  bool
-	Segments bool
+// Source is the end of a session that a link has its packets from, where it takes one at the
+// moment it can carry it, and is not given any: a way over DNS, where a packet goes with a
+// query, or with the answer to one.
+type Source interface {
+	// Next is the packet to go now, of room bytes at the most, or nil. Anyway is that the
+	// query, or the answer, goes whatever there is to go with it.
+	Next(room int, anyway bool) []byte
+	// Input takes a packet that came, and reports false for one that is not for it.
+	Input(p []byte) bool
+	// WakeWith has wake told, from now on, whenever there may be a packet to go.
+	WakeWith(wake func())
 }
 
-// Classifier is a link whose queue can be told how to know its packets, by
-// the session over it.
-type Classifier interface {
-	ClassifyWith(classify func(p []byte) PacketClass)
+// Drawer is a link that takes its packets from the session over it: DrawFrom has it take them
+// from src from then on, and give src those that come.
+type Drawer interface {
+	DrawFrom(src Source)
 }
 
-// Acknowledged is a link that drops the segments that still wait in its queue once they are
-// known to have arrived: acks says whether p, a packet from the far end, tells that of the
-// one of that Key.
-type Acknowledged interface {
-	AcksWith(acks func(p []byte, key uint64) bool)
+// DrawerFor is a server's Drawer: DrawFor has the packets for the client at addr taken from
+// src, or, with nil, from none any more.
+type DrawerFor interface {
+	DrawFor(addr net.Addr, src Source)
+}
+
+// LateWriter is a link that may hold a message back until there is room for it, and can have
+// it made only then: make returns nil where there is nothing to send after all. WriteLate
+// reports whether it went.
+type LateWriter interface {
+	WriteLate(make func() ([]byte, error)) (went bool, err error)
 }
 
 // PeerAddr is the net.Addr of the fixed peer at the other end of a link.

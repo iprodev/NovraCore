@@ -141,7 +141,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	transport.Join(ctx, conn, upstream)
+	transport.JoinApp(ctx, conn, upstream, dst.Port())
 }
 
 // readRequest runs the greeting and reads the request: its command and

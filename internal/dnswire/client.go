@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
+
 	"github.com/iprodev/novracore/internal/deadline"
 	"github.com/iprodev/novracore/internal/transport"
 )
@@ -58,7 +60,8 @@ type ClientConfig struct {
 
 // ClientConn is a net.PacketConn whose packets travel to the tunnel server
 // inside DNS queries and responses sent over link. The address passed to
-// WriteTo is ignored; ReadFrom reports transport.PeerAddr.
+// WriteTo is ignored; ReadFrom reports transport.PeerAddr. A session over it is
+// what the packets come from instead, as each query is made (transport.Drawer).
 type ClientConn struct {
 	cfg   ClientConfig
 	link  net.PacketConn
@@ -70,9 +73,14 @@ type ClientConn struct {
 	// itself under (transport.Renamer): a query carries as much as fits under each.
 	zones []Zone
 
-	out  *packetQueue
-	in   chan []byte
-	poll chan struct{}
+	// src is where the packets come from, and come to: out, until a session has them come
+	// from itself (DrawFrom). wants has a token while there may be one to go.
+	srcMu sync.Mutex
+	src   transport.Source
+	out   *packetQueue
+	in    chan []byte
+	wants chan struct{}
+	poll  chan struct{}
 
 	// chooser is the link, where it chooses record types; heard is set
 	// once the server has answered with data, so the session exists there
@@ -85,10 +93,6 @@ type ClientConn struct {
 	// outgrown is closed once no resolver in use carries that type any
 	// more (roomLoop).
 	outgrown chan struct{}
-	// packets are those the query being made carries, and twin whether
-	// it is marked as one that may come twice.
-	packets [][]byte
-	twin    bool
 	// twins tells, where the link may send a query twice, whether it does
 	// now (transport.Twinner).
 	twins func() bool
@@ -145,13 +149,20 @@ func NewClientConn(link net.PacketConn, cfg ClientConfig) (*ClientConn, error) {
 		shape:        names,
 		mtu:          mtu,
 		zones:        zones,
-		out:          newPacketQueue(queueSize),
 		in:           make(chan []byte, queueSize),
+		wants:        make(chan struct{}, 1),
 		poll:         make(chan struct{}, pollBurst),
 		readDeadline: deadline.New(),
 		closed:       make(chan struct{}),
 		outgrown:     make(chan struct{}),
 	}
+	c.out = newPacketQueue(queueSize, func(p []byte) {
+		select {
+		case c.in <- append([]byte(nil), p...):
+		default:
+		}
+	})
+	c.DrawFrom(c.out)
 	if rc, ok := link.(transport.RecordChooser); ok {
 		valid := func(resp []byte) bool {
 			_, _, _, _, err := c.parse(resp)
@@ -231,10 +242,19 @@ func (c *ClientConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	return len(p), nil
 }
 
-// ClassifyWith has the queue of packets waiting for a query know them by
-// classify (packetQueue), as the session over the link tells it.
-func (c *ClientConn) ClassifyWith(classify func([]byte) transport.PacketClass) {
-	c.out.classifyWith(classify)
+// DrawFrom implements transport.Drawer.
+func (c *ClientConn) DrawFrom(src transport.Source) {
+	c.srcMu.Lock()
+	c.src = src
+	c.srcMu.Unlock()
+	src.WakeWith(func() { poke(c.wants) })
+	poke(c.wants)
+}
+
+func (c *ClientConn) source() transport.Source {
+	c.srcMu.Lock()
+	defer c.srcMu.Unlock()
+	return c.src
 }
 
 // ReadFrom returns the next packet from the server.
@@ -278,79 +298,109 @@ func (c *ClientConn) SetReadDeadline(t time.Time) error {
 // SetWriteDeadline is a no-op: writes never block.
 func (c *ClientConn) SetWriteDeadline(time.Time) error { return nil }
 
-// sendLoop turns queued packets and polls into queries.
+// sendLoop makes queries: one after another while there are packets to go, and polls, which
+// are owed for the answers that brought something, or due when nothing went for a while.
 func (c *ClientConn) sendLoop() {
 	defer c.wg.Done()
 
-	capacity := c.shape.capacityIn(c.zones)
 	pollDelay := initPollDelay
 	timer := time.NewTimer(pollDelay)
 	defer timer.Stop()
 
 	for {
-		var packets [][]byte
-		timedOut, polled := false, false
-
-		// Real data first; consider polling only when idle.
-		first := c.out.take()
-		for first == nil && !polled && !timedOut {
-			select {
-			case <-c.out.ready:
-				first = c.out.take()
-			case <-c.poll:
-				polled = true
-			case <-timer.C:
-				timedOut = true
-			case <-c.closed:
-				return
-			}
+		polls, idle := false, false
+		select {
+		case <-c.wants:
+		case <-c.poll:
+			polls = true
+		case <-timer.C:
+			polls, idle = true, true
+		case <-c.closed:
+			return
 		}
-
-		if first != nil {
-			packets = append(packets, first)
-			// A data query also serves as one owed poll.
-			select {
-			case <-c.poll:
-			default:
-			}
-			// Pack whatever else is already waiting and fits.
-			fits := func(p []byte) bool { return c.cfg.Profile.UpstreamSize(append(packets, p)) <= capacity }
-			for p := c.out.takeIf(fits); p != nil; p = c.out.takeIf(fits) {
-				packets = append(packets, p)
-			}
-		}
-
-		if timedOut {
-			pollDelay = min(pollDelay*2, maxPollDelay)
-		} else {
-			if !timer.Stop() {
+		went := 0
+		for {
+			ok, err := c.ask(polls)
+			if err != nil {
 				select {
-				case <-timer.C:
+				case <-c.closed:
+					return
 				default:
 				}
+				c.cfg.Logger.Debug("dns query send failed", "err", err)
 			}
+			if !ok || err != nil {
+				break
+			}
+			went++
+			polls = false // from now on only as long as there is something to go
+		}
+		switch {
+		case idle && went < 2:
+			pollDelay = min(pollDelay*2, maxPollDelay)
+		case went > 0:
 			pollDelay = initPollDelay
+		default:
+			continue
 		}
 		timer.Reset(pollDelay)
-
-		if err := c.send(packets); err != nil {
-			select {
-			case <-c.closed:
-				return
-			default:
-			}
-			c.cfg.Logger.Debug("dns query send failed", "err", err)
-		}
 	}
 }
 
-func (c *ClientConn) send(packets [][]byte) error {
-	c.packets = packets
-	c.twin = c.twins != nil && c.twins()
-	payload := c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.twin, packets)
-	name, err := c.shape.encode(payload, c.cfg.Zone)
+// ask sends a query with the packets that are to go now, and reports whether it did: not with
+// none, unless it is a poll; nor where the link has no room for one. It is made once there is
+// room, which may be a while after: what goes in it is what is wanted most by then.
+func (c *ClientConn) ask(poll bool) (went bool, err error) {
+	query := func() ([]byte, error) {
+		packets := c.fill(poll)
+		switch {
+		case len(packets) > 0 && !poll:
+			// A query with data also serves as one owed poll.
+			select {
+			case <-c.poll:
+			default:
+			}
+		case len(packets) == 0 && !poll:
+			return nil, nil
+		}
+		return c.query(packets)
+	}
+	if late, ok := c.link.(transport.LateWriter); ok {
+		return late.WriteLate(query)
+	}
+	msg, err := query()
+	if msg == nil || err != nil {
+		return false, err
+	}
+	_, err = c.link.WriteTo(msg, transport.PeerAddr{})
+	return err == nil, err
+}
+
+// fill is the packets to go in one query; anyway is that it goes with none, too.
+func (c *ClientConn) fill(anyway bool) (packets [][]byte) {
+	src, capacity := c.source(), c.shape.capacityIn(c.zones)
+	for {
+		room := capacity - c.cfg.Profile.UpstreamSize(packets)
+		if room -= uvarintLen(room); room <= 0 {
+			return packets
+		}
+		p := src.Next(min(room, c.mtu), anyway || len(packets) > 0)
+		if p == nil {
+			return packets
+		}
+		packets = append(packets, p)
+	}
+}
+
+// query is the message of a query that carries packets.
+func (c *ClientConn) query(packets [][]byte) ([]byte, error) {
+	twin := c.twins != nil && c.twins()
+	named := func() (dnsmessage.Name, error) {
+		return c.shape.encode(c.cfg.Profile.AppendUpstream(nil, c.ClientID(), twin, packets), c.cfg.Zone)
+	}
+	name, err := named()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	rec := c.cfg.Record
 	if c.chooser != nil {
@@ -374,11 +424,8 @@ func (c *ClientConn) send(packets [][]byte) error {
 				// another client, before anything was heard.
 				c.setID(NewClientID())
 				c.cfg.Logger.Debug("starting again in a less roomy record type", "type", rec.String())
-				if payload, err = c.repack(payload); err != nil {
-					return err
-				}
-				if name, err = c.shape.encode(payload, c.cfg.Zone); err != nil {
-					return err
+				if name, err = named(); err != nil {
+					return nil, err
 				}
 			}
 			c.idMu.Lock()
@@ -386,12 +433,7 @@ func (c *ClientConn) send(packets [][]byte) error {
 			c.idMu.Unlock()
 		}
 	}
-	msg, err := buildQuery(name, rec)
-	if err != nil {
-		return err
-	}
-	_, err = c.link.WriteTo(msg, transport.PeerAddr{})
-	return err
+	return buildQuery(name, rec)
 }
 
 // strayPoll is a poll in records of type rec under a client ID of no
@@ -456,11 +498,6 @@ func (c *ClientConn) roomLoop() {
 	}
 }
 
-// repack is the payload of the query being made, under the ID now.
-func (c *ClientConn) repack([]byte) ([]byte, error) {
-	return c.cfg.Profile.AppendUpstream(nil, c.ClientID(), c.twin, c.packets), nil
-}
-
 // dropOwedPolls forgets the polls owed for answers that carried data.
 func (c *ClientConn) dropOwedPolls() {
 	for {
@@ -517,11 +554,9 @@ func (c *ClientConn) recvLoop() {
 			continue
 		}
 		c.heard.Store(true)
+		src := c.source()
 		for _, p := range packets {
-			select {
-			case c.in <- append([]byte(nil), p...):
-			default:
-			}
+			src.Input(p)
 		}
 		// One more query in flight for an answer the server filled: it
 		// has more waiting than the queries now under way carry.

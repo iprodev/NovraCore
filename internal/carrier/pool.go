@@ -1168,8 +1168,7 @@ func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 
 // WriteTo sends msg as a query to the chosen resolvers. When the services'
 // budgets allow none now, it waits for one, up to paceAtMost, and then
-// drops it: a query that waits is one the wire puts more packets into,
-// where one dropped is a packet the session above has to send again.
+// drops it.
 //
 // Where the tunnel's server itself answers, it goes there instead, once there is room for it
 // (itself.go); and to both while that is not known.
@@ -1180,6 +1179,26 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 	if _, err := parseQuestion(msg); err != nil {
 		return 0, err
 	}
+	_, err := p.WriteLate(func() ([]byte, error) { return msg, nil })
+	return len(msg), err
+}
+
+// WriteLate implements transport.LateWriter: as WriteTo, of a query that is made once the
+// budgets allow it. What goes in one is then what is wanted most at that moment, and not what
+// was when it began to wait; and nothing is lost with one that waited in vain.
+func (p *pool) WriteLate(make func() ([]byte, error)) (went bool, err error) {
+	if p.ctx.Err() != nil {
+		return false, net.ErrClosed
+	}
+	var msg []byte
+	made := func() bool {
+		if msg == nil {
+			if msg, err = make(); err == nil && msg != nil {
+				_, err = parseQuestion(msg)
+			}
+		}
+		return err == nil && msg != nil
+	}
 	deadline := time.Now().Add(paceAtMost)
 	waiting, held := false, false
 	defer func() {
@@ -1188,7 +1207,7 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		}
 	}()
 	tot := p.total()
-	went := false // to the server itself
+	itself := false // it went to the server itself
 	var itsFree chan struct{}
 	if p.its != nil {
 		itsFree = p.its.free
@@ -1196,22 +1215,29 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 	for {
 		now := time.Now()
 		if p.its != nil {
-			enough, full := p.its.ask(msg, now, &went)
+			asks, enough, full := p.its.may(now, itself)
+			if asks {
+				if !made() {
+					return false, err
+				}
+				p.its.ask(msg, now)
+				itself = true
+			}
 			if enough {
 				if p.its.resolversDue(now) {
 					p.copy(msg, now)
 				}
-				return len(msg), nil
+				return true, nil
 			}
 			if full {
 				if !now.Before(deadline) {
-					return len(msg), nil // dropped, as on a full link
+					return false, nil // as on a full link
 				}
 				select {
 				case <-itsFree:
 				case <-time.After(deadline.Sub(now)):
 				case <-p.ctx.Done():
-					return 0, net.ErrClosed
+					return false, net.ErrClosed
 				}
 				continue
 			}
@@ -1225,23 +1251,26 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		if wait == 0 {
 			picked := p.pick(p.fanout, now)
 			if len(picked) > 0 {
+				if !made() {
+					return false, err
+				}
 				if tot != nil {
 					tot.take(now, len(picked))
 				}
 				for _, r := range picked {
 					if err := p.send(r, msg, false); err != nil {
-						return 0, err
+						return false, err
 					}
 				}
 				if p.fanout == 1 && p.twinsOn.Load() {
 					p.sendTwin(picked[0], msg, now)
 				}
-				return len(msg), nil
+				return true, nil
 			}
 			wait, ok = p.untilBudget(now)
 		}
 		if !ok || now.Add(wait).After(deadline) {
-			return len(msg), nil // dropped, as on a full link
+			return itself, nil // as on a full link
 		}
 		if !waiting {
 			waiting = true
@@ -1251,7 +1280,7 @@ func (p *pool) WriteTo(msg []byte, _ net.Addr) (int, error) {
 		case <-time.After(max(wait, time.Millisecond)):
 		case <-itsFree: // it may have begun to answer
 		case <-p.ctx.Done():
-			return 0, net.ErrClosed
+			return false, net.ErrClosed
 		}
 	}
 }

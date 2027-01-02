@@ -3,13 +3,16 @@
 package session
 
 import (
+	"errors"
 	"net"
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/iprodev/novracore/internal/deadline"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // Room for a session's streams on a slow way.
@@ -25,14 +28,31 @@ import (
 // a time, in turn, as the way takes what was written. A turn goes to the stream
 // that was let write least: so one that is new, or writes little, a name's answer,
 // a connection's beginning, a message, goes before those that write on and on.
-// Over DNS they have their turns in the order they came.
+//
+// Over DNS, where one answer may take seconds and a page a minute, the turn is that of the stream with
+// the least to say, all that waits behind what it writes counted (transport.Backed): each thing that
+// is small is over soon, and not all of them late. Of those with much to say, or nobody knows how much, one goes on until it is done, and then the
+// next: two that go by turns are both done when the last would be, and what gives up on an answer
+// after some seconds, as a messenger does, would give up on both, and ask for both again.
 
 const (
-	// dnsAhead is how much may wait in the session for a way over DNS:
-	// what that way takes at once, so that it never waits for more.
-	dnsAhead = 16 << 10
-	// dnsTurn is the most a stream writes before the next has its turn.
-	dnsTurn = 4 << 10
+	// dnsAhead is how much may wait in the session for a way over DNS that does not say how
+	// much goes on it in a moment (way.inAMoment); a turn on it is half of that, between dnsTurnLeast
+	// and dnsTurn.
+	dnsAhead     = 16 << 10
+	dnsTurn      = 4 << 10
+	dnsTurnLeast = 512
+	// A stream with muchLeft to say, or more than is known, is one of those that go one after
+	// another; and who has written a muchGone goes behind the others of them.
+	muchLeft = 48 << 10
+	muchGone = 256 << 10
+	// readAtOnce is so much to write at once that more waits behind it, where nobody can say.
+	readAtOnce = 24 << 10
+	// A stream that wrote nothing for anewAfter begins anew.
+	anewAfter = time.Second
+	// leftFor is for how long what an application had to say goes on after it closed its
+	// connection, where that is of no use to it any more (transport.EndsWhole).
+	leftFor = time.Second
 	// For any other way that has less under way than it might (roomOn), a
 	// session has a part of that ahead, no less than turnLeast and no more than
 	// aheadMost, and that is a turn, which is no more than turnMost.
@@ -63,17 +83,21 @@ type turn struct {
 	// those was that write on and on, but for turnLead (durable.turns): the least goes
 	// first.
 	from  uint64
+	left  int // what it has to say in all, over DNS, as far as is known
 	of    *had
 	ok    chan struct{} // closed once it may
 	kept  bool          // room is kept for it
 	timer *time.Timer
 }
 
-// had is how much a stream was let write (turn.from), and when it last wrote. Under the
+// had is how much a stream was let write (turn.from), and when it last wrote; and, over DNS,
+// since when it has had something to say all the time, and how much it wrote since. Under the
 // durable's mu.
 type had struct {
-	n  uint64
-	at time.Time
+	n     uint64
+	at    time.Time
+	since time.Time
+	wrote int
 }
 
 // ahead is how much may wait in the session for a way, and the most a stream
@@ -84,7 +108,8 @@ func (d *durable) ahead() (n, turn int, ok bool) {
 	case d.closed:
 		return 0, 0, false
 	case p != nil && p.last:
-		return dnsAhead, dnsTurn, true
+		n, turn = p.ahead()
+		return n, turn, true
 	case d.cfg.queued <= 0:
 		return 0, 0, false
 	case p == nil:
@@ -96,6 +121,22 @@ func (d *durable) ahead() (n, turn int, ok bool) {
 	}
 	n = min(max(room/turnPart, turnLeast), aheadMost)
 	return n, min(n, turnMost), true
+}
+
+// ahead is how much may wait for a way over DNS, and what a turn is on it.
+func (w *way) ahead() (n, turn int) {
+	n = dnsAhead
+	if w.inAMoment != nil {
+		n = w.inAMoment()
+	}
+	return n, min(max(n/2, dnsTurnLeast), dnsTurn)
+}
+
+// overDNS reports whether a way over DNS carries the session.
+func (d *durable) overDNS() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.primary != nil && d.primary.last
 }
 
 // waiting is how many bytes wait in the session for a way, and are to: what
@@ -130,19 +171,26 @@ func (d *durable) letOn() {
 	}
 }
 
-// nextTurn is whose turn it is, of those that wait: the first that came, over DNS, or the one
-// that was let write least. Under mu.
+// nextTurn is whose turn it is, of those that wait: the one that has least to say, over DNS, or
+// the one that was let write least. Under mu.
 func (d *durable) nextTurn() int {
 	next := 0
-	if p := d.primary; p != nil && p.last {
-		return next
-	}
+	overDNS := d.primary != nil && d.primary.last
 	for i, t := range d.queue {
-		if t.from < d.queue[next].from {
+		if overDNS && t.before(d.queue[next]) || !overDNS && t.from < d.queue[next].from {
 			next = i
 		}
 	}
 	return next
+}
+
+// before reports whether t goes before o over DNS.
+func (t *turn) before(o *turn) bool {
+	a, b := t.left >= muchLeft, o.left >= muchLeft
+	if a && b {
+		return t.of.since.Before(o.of.since)
+	}
+	return b || !a && t.left < o.left
 }
 
 // stands is where a stream that was let write h stands among the others (turn.from), as a new
@@ -160,6 +208,9 @@ func (d *durable) wrote(t *turn) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	t.of.at = time.Now()
+	if t.of.wrote += t.n; t.of.wrote >= muchGone {
+		t.of.since, t.of.wrote = t.of.at, 0
+	}
 	if t.kept {
 		t.kept = false
 		t.timer.Stop()
@@ -170,17 +221,22 @@ func (d *durable) wrote(t *turn) {
 
 // await waits until a stream that was let write h before may write p, or the
 // first bytes of it, and returns how many, and its turn, given back with wrote
-// once they are written; nil where it need not wait for one. It gives up when
-// over says so, or gone is closed.
-func (d *durable) await(p int, h *had, over, gone <-chan struct{}) (n int, t *turn, err error) {
+// once they are written; nil where it need not wait for one. Behind is how much
+// more it has to say after p. It gives up when over says so, or gone is closed; and
+// returns 0 once look says so, for its stream to see whether it still has all that to say.
+func (d *durable) await(p, behind int, h *had, over, gone <-chan struct{}, look <-chan time.Time) (n int, t *turn, err error) {
 	d.mu.Lock()
 	_, most, slow := d.ahead()
 	if !slow {
 		d.mu.Unlock()
 		return p, nil, nil
 	}
-	t = &turn{n: min(p, most), of: h, ok: make(chan struct{})}
-	t.from = d.stands(h, time.Now())
+	now := time.Now()
+	t = &turn{n: min(p, most), left: p + behind, of: h, ok: make(chan struct{})}
+	if h.since.IsZero() || now.Sub(h.at) > anewAfter {
+		h.since, h.wrote = now, 0
+	}
+	t.from = d.stands(h, now)
 	h.n = t.from + uint64(t.n)
 	d.queue = append(d.queue, t)
 	d.letOn()
@@ -197,6 +253,7 @@ func (d *durable) await(p int, h *had, over, gone <-chan struct{}) (n int, t *tu
 		err = os.ErrDeadlineExceeded
 	case <-gone:
 		err = net.ErrClosed
+	case <-look:
 	}
 	d.mu.Lock()
 	i := slices.Index(d.queue, t)
@@ -220,6 +277,22 @@ type roomy struct {
 	over *deadline.Deadline // for writing
 	gone chan struct{}
 	once sync.Once
+
+	behind atomic.Pointer[backing]
+}
+
+// backing is what waits to be written to a stream behind what it is given (transport.Backed).
+type backing struct {
+	waits   transport.Behind
+	dropped bool
+}
+
+// errUnsaid is that an application closed its connection before all that it said there had gone.
+var errUnsaid = errors.New("session: the application is gone, and what it had left to say with it")
+
+// BackedBy implements transport.Backed.
+func (r *roomy) BackedBy(behind transport.Behind, dropped bool) {
+	r.behind.Store(&backing{behind, dropped})
 }
 
 func newRoomy(s net.Conn, d *durable) *roomy {
@@ -228,10 +301,34 @@ func newRoomy(s net.Conn, d *durable) *roomy {
 
 func (r *roomy) Write(p []byte) (int, error) {
 	written := 0
+	var closed time.Time // when the application was seen to have closed its connection
 	for {
-		n, t, err := r.d.await(len(p)-written, &r.had, r.over.Done(), r.gone)
+		behind, look := 0, (<-chan time.Time)(nil)
+		if b := r.behind.Load(); r.d.overDNS() {
+			over := false
+			if b != nil {
+				behind, over = b.waits()
+			}
+			if behind == 0 && !over && len(p) >= readAtOnce {
+				behind = muchLeft
+			}
+			switch {
+			case b == nil || !b.dropped:
+			case over && closed.IsZero():
+				closed = time.Now()
+				fallthrough
+			case !over || time.Since(closed) < leftFor:
+				look = time.After(leftFor / 2)
+			default:
+				return written, errUnsaid
+			}
+		}
+		n, t, err := r.d.await(len(p)-written, behind, &r.had, r.over.Done(), r.gone, look)
 		if err != nil {
 			return written, err
+		}
+		if n == 0 {
+			continue
 		}
 		m, err := r.Conn.Write(p[written : written+n])
 		if t != nil {

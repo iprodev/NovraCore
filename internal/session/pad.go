@@ -104,6 +104,9 @@ type watched struct {
 	d *durable
 }
 
+// NetConn is what it watches, which writes when the session has room (transport.Backed).
+func (w *watched) NetConn() net.Conn { return w.Conn }
+
 func (w *watched) Write(p []byte) (int, error) {
 	if tlsHello(p) {
 		w.d.padSoon()

@@ -67,6 +67,9 @@ func NewFramedConn(stream net.Conn) *FramedConn {
 	return &FramedConn{stream: stream}
 }
 
+// NetConn is the stream that carries the frames (transport.Backed).
+func (c *FramedConn) NetConn() net.Conn { return c.stream }
+
 // Read reads the far side's bytes.
 func (c *FramedConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()

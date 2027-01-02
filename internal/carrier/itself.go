@@ -327,23 +327,23 @@ func (s *itself) armLocked(at time.Time) {
 	}
 }
 
-// ask asks the server msg, if it is to be asked now and was not (went). It reports whether
-// that is enough, no resolver being needed, and whether it is only that there is no room now:
-// then msg waits for some (free).
-func (s *itself) ask(msg []byte, now time.Time, went *bool) (enough, full bool) {
+// may reports whether the server is to be asked a query now, that was not asked yet (went);
+// whether that is enough, no resolver being needed; and whether it is only that there is no
+// room now: then the query waits for some (free).
+func (s *itself) may(now time.Time, went bool) (asks, enough, full bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.rename == nil {
-		return false, false
+		return false, false, false
 	}
 	switch {
 	case s.state == itsClosed && !s.stats.Asked && !now.Before(s.until):
 		s.beginLocked(now)
 	case s.state == itsClosed:
-		return false, false
+		return false, false, false
 	}
-	if *went {
-		return s.state == itsOpen, false
+	if went {
+		return false, s.state == itsOpen, false
 	}
 	if s.state == itsOpen {
 		if len(s.order) >= s.win.room() {
@@ -352,17 +352,25 @@ func (s *itself) ask(msg []byte, now time.Time, went *bool) (enough, full bool) 
 			// whose answer says so.
 			if at := s.quietLocked(); now.Before(at) {
 				s.armLocked(at)
-				return false, true
+				return false, false, true
 			}
 		}
 	} else if s.outLocked() >= itsCopies {
-		return false, false
+		return false, false, false
+	}
+	return true, s.state == itsOpen, false
+}
+
+// ask asks the server msg, as may said that it may be.
+func (s *itself) ask(msg []byte, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == itsClosed {
+		return
 	}
 	a := &asked{msg: slices.Clone(msg), first: now}
 	s.order = append(s.order, a)
-	*went = true
 	s.postLocked(a, now)
-	return s.state == itsOpen, false
 }
 
 // outLocked is how many queries are out that were asked since its state is what it is.

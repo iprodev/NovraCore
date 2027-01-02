@@ -6,17 +6,18 @@ package session
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/xtaci/kcp-go/v5"
-
+	"github.com/iprodev/novracore/internal/arq"
 	"github.com/iprodev/novracore/internal/noise"
 	"github.com/iprodev/novracore/internal/phase"
 	"github.com/iprodev/novracore/internal/transport"
@@ -37,17 +38,9 @@ var NoiseKCPSpec = transport.Spec{
 const (
 	// handshakeTimeout bounds a handshake when the caller set no deadline.
 	handshakeTimeout = 30 * time.Second
-	// KCP's send window is kcpWindowBytes of data, in packets of the
-	// link's size, within kcpMinWindow and kcpMaxWindow: small packets
-	// (DNS answers in A or AAAA records) still keep as much in flight.
-	// Each end receives up to kcpMaxWindow packets, so that a peer with
-	// small packets is not held back by it.
-	kcpWindowBytes = 64 << 10
-	kcpMinWindow   = 64
-	kcpMaxWindow   = 256
 	// fallbackMTU is used when the link does not report its packet size.
 	fallbackMTU = 1200
-	// kcpMaxMTU is the largest MTU kcp-go accepts.
+	// kcpMaxMTU is the largest MTU an older end, kcp-go's, accepts.
 	kcpMaxMTU = 1500
 	// kcpMinMTU leaves room for KCP's 24-byte header plus some payload.
 	kcpMinMTU = 50
@@ -119,19 +112,25 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 	if ps, ok := link.(transport.PacketSizer); ok {
 		mtu = ps.MaxPacketSize()
 	}
-
-	if c, ok := link.(transport.Classifier); ok {
-		c.ClassifyWith(kcpClass)
-	}
-	conn, err := kcp.NewConn2(transport.PeerAddr{}, nil, 0, 0, link)
-	if err != nil {
+	if mtu = min(mtu, kcpMaxMTU); mtu < kcpMinMTU {
 		link.Close()
-		return nil, err
+		return nil, fmt.Errorf("session: link MTU %d is too small", mtu)
 	}
-	if err := configureKCP(conn, mtu); err != nil {
-		conn.Close()
-		link.Close()
-		return nil, err
+	conn := arq.New(1+rand.Uint32N(1<<32-1), mtu, link.LocalAddr(), transport.PeerAddr{})
+	if d, ok := link.(transport.Drawer); ok {
+		d.DrawFrom(conn)
+	} else {
+		go push(conn, link, transport.PeerAddr{}, mtu)
+		go func() {
+			buf := make([]byte, kcpMaxMTU)
+			for {
+				n, _, err := link.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				conn.Input(buf[:n])
+			}
+		}()
 	}
 
 	deadline, ok := ctx.Deadline()
@@ -150,7 +149,7 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		return nil, handshakeError(ctx, err)
 	}
 	phase.Mark(ctx, phase.Handshake)
-	conv, made := conn.GetConv(), time.Now()
+	conv, made := conn.Conv(), time.Now()
 	s.logger.Debug("handshake made", "conv", conv, "mtu", mtu)
 	var outgrown <-chan struct{}
 	if o, ok := link.(transport.Outgrower); ok {
@@ -176,37 +175,76 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 	if _, err := noise.PublicKey(cfg.PrivateKey); err != nil {
 		return err
 	}
-	if c, ok := pc.(transport.Classifier); ok {
-		c.ClassifyWith(kcpClass)
-	}
-	if a, ok := pc.(transport.Acknowledged); ok {
-		a.AcksWith(kcpAcks)
-	}
-	ln, err := kcp.ServeConn(nil, 0, 0, pc)
-	if err != nil {
-		return err
-	}
-	stop := context.AfterFunc(ctx, func() { ln.Close() })
-	defer stop()
-
-	var wg sync.WaitGroup
+	drawer, _ := pc.(transport.DrawerFor)
+	var (
+		mu    sync.Mutex
+		conns = map[string]*arq.Conn{} // by the client's address
+		wg    sync.WaitGroup
+	)
 	defer wg.Wait()
+	defer func() {
+		mu.Lock()
+		all := slices.Collect(maps.Values(conns))
+		mu.Unlock()
+		for _, c := range all {
+			c.Close()
+		}
+	}()
+	stop := context.AfterFunc(ctx, func() { pc.SetReadDeadline(time.Now()) })
+	defer stop()
+	buf := make([]byte, 64<<10)
 	for {
-		conn, err := ln.AcceptKCP()
+		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			return err
 		}
+		p, from := buf[:n], addr.String()
+		mu.Lock()
+		conn := conns[from]
+		mu.Unlock()
+		if conn != nil && conn.Input(p) {
+			continue
+		}
+		// It is none of a connection there is. One that begins another is a new one, in the
+		// place of what the client had; and anything else of one that is no more, as from a
+		// client that does not know yet that the server began anew.
+		conv, err := arq.Begins(p)
+		if err != nil {
+			continue
+		}
+		if conn != nil {
+			conn.Close()
+		}
 		mtu := cfg.MTU
 		if cfg.MTUFor != nil {
-			mtu = cfg.MTUFor(conn.RemoteAddr())
+			mtu = cfg.MTUFor(addr)
 		}
-		if err := configureKCP(conn, mtu); err != nil {
-			conn.Close()
-			return err
+		if mtu = min(mtu, kcpMaxMTU); mtu < kcpMinMTU {
+			return fmt.Errorf("session: link MTU %d is too small", mtu)
 		}
+		conn = arq.New(conv, mtu, pc.LocalAddr(), addr)
+		mu.Lock()
+		conns[from] = conn
+		mu.Unlock()
+		conn.OverWith(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if conns[from] == conn {
+				delete(conns, from)
+				if drawer != nil {
+					drawer.DrawFor(addr, nil)
+				}
+			}
+		})
+		if drawer != nil {
+			drawer.DrawFor(addr, conn)
+		} else {
+			go push(conn, pc, addr, mtu)
+		}
+		conn.Input(p)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -215,8 +253,32 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 	}
 }
 
-func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handle func(context.Context, net.Conn)) {
-	cfg.Logger = cfg.logger().With("conv", conn.GetConv())
+// push has the packets of conn go as soon as there are any, on a link that takes none from it
+// but those it is given.
+func push(conn *arq.Conn, link net.PacketConn, to net.Addr, mtu int) {
+	wake := make(chan struct{}, 1)
+	conn.WakeWith(func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
+	for {
+		select {
+		case <-wake:
+		case <-conn.Done():
+			return
+		}
+		for p := conn.Next(mtu, false); p != nil; p = conn.Next(mtu, false) {
+			if _, err := link.WriteTo(p, to); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func serveKCP(ctx context.Context, conn *arq.Conn, cfg ServerConfig, handle func(context.Context, net.Conn)) {
+	cfg.Logger = cfg.logger().With("conv", conn.Conv())
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	// The client is behind resolvers: where it is, is not known.
@@ -226,10 +288,9 @@ func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handl
 		cfg.Logger.Debug("handshake failed", "err", err)
 		var refused *noise.RefusedError
 		if errors.As(err, &refused) {
-			// The reason is on its way; KCP drops what it has not sent
-			// when closed, and over DNS it goes only when asked for.
-			// KCP does not say when it has been taken, so it is given
-			// a while.
+			// The reason is on its way; what has not gone is dropped
+			// when the connection is closed, and over DNS it goes only
+			// when asked for. So it is given a while.
 			t := time.NewTimer(refusalLinger)
 			select {
 			case <-t.C:
@@ -239,99 +300,5 @@ func serveKCP(ctx context.Context, conn *kcp.UDPSession, cfg ServerConfig, handl
 		}
 		return
 	}
-	if cfg.Pace != nil {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		mtu := cfg.MTU
-		if cfg.MTUFor != nil {
-			mtu = cfg.MTUFor(conn.RemoteAddr())
-		}
-		go follow(ctx, conn, kcpSendWindow(min(mtu, kcpMaxMTU)), func() (int, int, bool) { return cfg.Pace(conn.RemoteAddr()) })
-	}
 	Run(ctx, secured, cfg, handle)
-}
-
-// configureKCP applies the settings both ends use.
-func configureKCP(conn *kcp.UDPSession, mtu int) error {
-	mtu = min(mtu, kcpMaxMTU)
-	if mtu < kcpMinMTU {
-		return fmt.Errorf("session: link MTU %d is too small", mtu)
-	}
-	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1) // default timers, no congestion window
-	conn.SetWindowSize(kcpSendWindow(mtu), kcpMaxWindow)
-	if !conn.SetMtu(mtu) {
-		return fmt.Errorf("session: KCP rejected MTU %d", mtu)
-	}
-	return nil
-}
-
-// kcpSendWindow is the send window, in packets, for packets of mtu bytes.
-func kcpSendWindow(mtu int) int {
-	return min(kcpMaxWindow, max(kcpMinWindow, kcpWindowBytes/(mtu-24)))
-}
-
-// KCP's commands and the size of a segment's header, as kcp-go writes
-// them (no encryption, no FEC: Noise is over KCP).
-const (
-	kcpPush     = 81
-	kcpAck      = 82
-	kcpOverhead = 24
-)
-
-// kcpClass is what a packet KCP writes is, for the queue of a way over DNS
-// (transport.PacketClass): keyed by its conversation and the segment's
-// number when it carries one segment of data and nothing else, which KCP
-// sends again while a copy of it may still wait; of acknowledgements alone
-// when that is all it carries. A packet KCP did not write, or one of other
-// segments, is neither. One of several segments, or of some with
-// acknowledgements, is known by the last of them.
-func kcpClass(p []byte) transport.PacketClass {
-	var c transport.PacketClass
-	pushes, acks, others := 0, 0, 0
-	for len(p) > 0 {
-		if len(p) < kcpOverhead {
-			return transport.PacketClass{}
-		}
-		n := binary.LittleEndian.Uint32(p[20:24])
-		if uint64(n) > uint64(len(p)-kcpOverhead) {
-			return transport.PacketClass{}
-		}
-		switch p[4] {
-		case kcpPush:
-			pushes++
-			c.Key = uint64(binary.LittleEndian.Uint32(p[0:4]))<<32 | uint64(binary.LittleEndian.Uint32(p[12:16]))
-		case kcpAck:
-			acks++
-		default:
-			others++
-		}
-		p = p[kcpOverhead+int(n):]
-	}
-	c.Keyed = pushes == 1 && acks == 0 && others == 0
-	c.AckOnly = acks > 0 && pushes == 0 && others == 0
-	c.Segments = pushes > 0 && others == 0
-	if !c.Segments {
-		c.Key = 0
-	}
-	return c
-}
-
-// kcpAcks reports whether p, a packet of KCP's from the far end, says that the segment key
-// (kcpClass) arrived: by itself, or as one of all those before another.
-func kcpAcks(p []byte, key uint64) bool {
-	conv, sn := uint32(key>>32), uint32(key)
-	for len(p) >= kcpOverhead {
-		n := binary.LittleEndian.Uint32(p[20:24])
-		if uint64(n) > uint64(len(p)-kcpOverhead) {
-			return false
-		}
-		if binary.LittleEndian.Uint32(p[0:4]) == conv {
-			if int32(binary.LittleEndian.Uint32(p[16:20])-sn) > 0 || p[4] == kcpAck && binary.LittleEndian.Uint32(p[12:16]) == sn {
-				return true
-			}
-		}
-		p = p[kcpOverhead+int(n):]
-	}
-	return false
 }
