@@ -23,7 +23,9 @@ import (
 // the one it is on where it was learned after how much that is, and when it is
 // told that nothing comes on it any more (Stopped): from then on each begins as
 // a call does, and is kept where that helps (Limits). It takes what comes from
-// any of them as from the server. The ports come in an order drawn
+// any of them as from the server. A port that was left while it was answering is gone back to where
+// nothing comes on the one after it: there are networks that from one moment on let no flow
+// begin, and those there are go on. The ports come in an order drawn
 // for the connection, each once; after them all another socket is opened, to
 // a filter connections that were not seen before, and they come again in
 // another order. With one port each move is to another socket.
@@ -48,8 +50,14 @@ type Hopper struct {
 	// on is where packets go now.
 	on atomic.Pointer[flow]
 
-	mu    sync.Mutex
-	order []uint16 // the ports of this round not yet used
+	mu sync.Mutex
+	// before is the port that was left for the one in use, while it was answering, until
+	// something comes on that; nothing goes on it meanwhile. returned is the one that was gone
+	// back to, which is not left till stays, and returns, how often in a row one was.
+	before, returned *flow
+	stays            time.Time
+	returns          int
+	order            []uint16 // the ports of this round not yet used
 	// moves are when the last ports were left, for how fast they are.
 	moves [movesASecond + 1]time.Time
 	moved int
@@ -84,6 +92,16 @@ type Hopper struct {
 const (
 	oldKept   = 3 * time.Second
 	socksMost = 128
+	// beforeKept is how long one is read where the port it has was left while it was
+	// answering: it may be gone back to.
+	beforeKept = 10 * time.Second
+	// A port that was gone back to is kept for returnedKept, and twice as long each time
+	// that the next one is silent too, up to returnedMost.
+	returnedKept = 3 * time.Minute
+	returnedMost = 24 * time.Minute
+	// answeredLately is how long ago something came on a port at the most, as it is left, for
+	// it to be one that was answering: longer than a quiet connection says nothing.
+	answeredLately = 45 * time.Second
 )
 
 // HopperConfig is what a Hopper goes by.
@@ -280,6 +298,10 @@ func (h *Hopper) moveLocked(stopped bool) *flow {
 	}
 	f := h.flowTo(s, h.take())
 	f.planned = !stopped
+	h.before, h.returned = nil, nil
+	if now := time.Now(); !stopped && was.heard.Load() > 0 && now.Sub(was.last()) < answeredLately && !was.slept(now) {
+		h.before = was
+	}
 	switch {
 	case was.lent && was.heard.Load() == 0 && !was.slept(time.Now()):
 		f.after = leftMute
@@ -304,18 +326,29 @@ func (h *Hopper) replaceLocked(old, fresh *socket) {
 		h.only.conn.SetReadDeadline(time.Now())
 	}
 	go h.read(fresh)
-	time.AfterFunc(oldKept, func() {
+	var close func()
+	kept := time.Now().Add(beforeKept)
+	close = func() {
 		h.mu.Lock()
+		if b := h.before; b != nil && b.sock == old && time.Now().Before(kept) || h.on.Load().sock == old && !h.closed {
+			h.mu.Unlock()
+			time.AfterFunc(oldKept, close)
+			return
+		}
+		if b := h.before; b != nil && b.sock == old {
+			h.before = nil
+		}
 		h.socks = slices.DeleteFunc(h.socks, func(s *socket) bool { return s == old })
 		h.mu.Unlock()
 		old.conn.Close()
-	})
+	}
+	time.AfterFunc(oldKept, close)
 }
 
 // due reports whether f is to be left before the next packet.
 func (h *Hopper) due(f *flow, now time.Time) bool {
 	began := f.began.Load()
-	if began == 0 || now.UnixNano()-began < int64(h.least) {
+	if began == 0 || now.UnixNano()-began < int64(h.least) || f == h.returned && now.Before(h.stays) {
 		return false
 	}
 	calls, every := h.own == nil && h.begin == nil && h.limits.calling() == callsGo, h.every
@@ -455,6 +488,17 @@ func (h *Hopper) Stopped() {
 	h.inARow.Add(1)
 	f, now := h.on.Load(), time.Now()
 	h.silent = nil
+	if b := h.before; b != nil && f.heard.Load() == 0 && !f.slept(now) {
+		// The one before it was answering when it was left, and this one never did. Whether
+		// that is the port's doing is not known: nothing is learned of it.
+		h.before, h.returned = nil, b
+		h.stays = now.Add(min(returnedKept<<min(h.returns, 8), returnedMost))
+		h.returns++
+		b.said, b.planned = h.said, false
+		h.on.Store(b)
+		h.meter.Moved()
+		return
+	}
 	switch heard := f.heard.Load(); {
 	case f.slept(now):
 	case heard > 0:
@@ -499,7 +543,7 @@ func (h *Hopper) came(s *socket, from netip.AddrPort) bool {
 			h.usedUp()
 		}
 	}
-	if first := f.heard.Swap(now.UnixNano()) == 0; first || f != h.on.Load() {
+	if first := f.heard.Swap(now.UnixNano()) == 0; first || f != h.on.Load() || h.inARow.Load() > 0 {
 		if first {
 			f.answered.Store(now.UnixNano())
 		}
@@ -523,6 +567,9 @@ func (h *Hopper) answers(f *flow, first bool, now time.Time) {
 	h.mu.Lock()
 	if f.said == h.said {
 		h.inARow.Store(0)
+	}
+	if first && f == h.on.Load() {
+		h.before, h.returns = nil, 0 // it answers: the one before is done with
 	}
 	switch {
 	case f.call:

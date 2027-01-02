@@ -65,6 +65,13 @@ func (q *packetQueue) Next(room int, _ bool) []byte {
 	return nil
 }
 
+// Waits implements transport.Source.
+func (q *packetQueue) Waits() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.data) > 0
+}
+
 // poke puts a token in c, if it holds none.
 func poke(c chan struct{}) {
 	select {

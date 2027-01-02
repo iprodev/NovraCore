@@ -24,9 +24,21 @@ type totalLine struct {
 	count    int
 	// empty: the answers bring none of the tunnel's packets.
 	empty bool
+	// soft: over soft queries a second it loses more of them all, steep of them for each.
+	soft, steep float64
+	sent        []time.Time // in the last second
 }
 
 func (l *totalLine) passes(now time.Time) bool {
+	if l.steep > 0 {
+		l.sent = append(l.sent, now)
+		for now.Sub(l.sent[0]) >= time.Second {
+			l.sent = l.sent[1:]
+		}
+		if l.rng.Float64() < (float64(len(l.sent))-l.soft)*l.steep {
+			return false
+		}
+	}
 	if l.bySecond {
 		if s := now.Truncate(time.Second); !s.Equal(l.second) {
 			l.second, l.count = s, 0
@@ -84,7 +96,7 @@ func runTotal(t *total, line *totalLine, demand float64, start time.Time, d time
 		}
 		if at%time.Second == 0 {
 			t.mu.Lock()
-			limit, trying := t.limit, t.trying
+			limit, trying := t.limit, t.trying || t.lowering
 			t.mu.Unlock()
 			each(at, limit, trying, dropped)
 			dropped = 0
@@ -339,6 +351,24 @@ func TestTotalRisesOnAGoodLine(t *testing.T) {
 		})
 		if at < 0 || at > 80 {
 			t.Errorf("loss %.0f%%: asked at 360 a second from %.0f s, want within 80", loss*100, at)
+		}
+	}
+}
+
+// A line that loses more the more it is asked, a little with each step: the total is not to end
+// where two in five are lost for a few answers more, nor far under where the most come.
+func TestTheTotalIsNoHigherThanItIsGoodFor(t *testing.T) {
+	for seed := range uint64(6) {
+		tot, line := newTotal(nil, time.Time{}), &totalLine{soft: 43, steep: 0.0055, rng: rand.New(rand.NewPCG(seed, 1))}
+		sum, n, most := 0.0, 0, 0.0
+		runTotal(tot, line, 300, time.Unix(1000, 0), 10*time.Minute, func(at time.Duration, limit float64, trying bool, _ int) {
+			if at > 2*time.Minute {
+				sum, n, most = sum+limit, n+1, max(most, limit)
+			}
+		})
+		t.Logf("seed %d: %.0f queries a second on average, %.0f at the most, %.0f in the end", seed, sum/float64(n), most, tot.limit)
+		if mid := sum / float64(n); mid < 50 || mid > 95 {
+			t.Errorf("seed %d: %.0f queries a second", seed, mid)
 		}
 	}
 }

@@ -367,6 +367,15 @@ func (c *Conn) Next(room int, anyway bool) []byte {
 	return p
 }
 
+// Waits reports whether there is a packet that is to go now.
+func (c *Conn) Waits() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	c.judge(now)
+	return c.worth(now)
+}
+
 // header is that of a packet of cmd.
 func (c *Conn) header(cmd, piece byte, sn, n uint32) []byte {
 	b := make([]byte, headerLen, c.mtu)

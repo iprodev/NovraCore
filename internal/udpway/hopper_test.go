@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,10 +27,12 @@ type serverOf struct {
 	ports []uint16
 	mu    sync.Mutex
 	quiet func(n int, call bool) bool
-	got   map[int]int
-	from  map[netip.AddrPort]map[int]int // by the client's socket, then the port
-	call  map[netip.AddrPort]map[int]bool
-	all   [][]byte
+	// silent says it by the client's socket and the port instead.
+	silent func(from netip.AddrPort, port int) bool
+	got    map[int]int
+	from   map[netip.AddrPort]map[int]int // by the client's socket, then the port
+	call   map[netip.AddrPort]map[int]bool
+	all    [][]byte
 }
 
 func newServerOf(t *testing.T, ports int, quiet func(n int, call bool) bool) *serverOf {
@@ -58,7 +61,7 @@ func newServerOf(t *testing.T, ports int, quiet func(n int, call bool) bool) *se
 					s.call[from][i] = stunmsg.Is(buf[:n])
 				}
 				s.all = append(s.all, bytes.Clone(buf[:n]))
-				silent := s.quiet != nil && s.quiet(s.from[from][i], s.call[from][i])
+				silent := s.quiet != nil && s.quiet(s.from[from][i], s.call[from][i]) || s.silent != nil && s.silent(from, i)
 				s.mu.Unlock()
 				if !silent {
 					c.WriteToUDPAddrPort(append([]byte("re:"), buf[:n]...), from)
@@ -731,5 +734,54 @@ func TestSocketsOpenAtOnce(t *testing.T) {
 	}
 	if err := ask(h, "still"); err != nil {
 		t.Error(err)
+	}
+}
+
+// From one moment on the network lets no flow begin, and those there are go on: a port that was
+// answering when it was left is gone back to, nothing having gone on it meanwhile, and not left
+// again for a while.
+func TestAPortThatAnswersIsGoneBackTo(t *testing.T) {
+	var closed atomic.Bool
+	begun := map[netip.AddrPort]map[int]bool{} // the flows that began in time, by who counts
+	s := newServerOf(t, 5, nil)
+	silent := func(from netip.AddrPort, port int) bool {
+		if begun[from] == nil {
+			begun[from] = map[int]bool{}
+		}
+		if !closed.Load() {
+			begun[from][port] = true
+		}
+		return !begun[from][port]
+	}
+	s.mu.Lock()
+	s.silent = silent
+	s.mu.Unlock()
+	h := s.hopper(t, HopperConfig{Every: 150 * time.Millisecond})
+	said := 0
+	talk := func(for_ time.Duration) (answered, asked int) {
+		for end := time.Now().Add(for_); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			asked++
+			if ask(h, "a word") == nil {
+				answered++
+			} else {
+				said++
+				h.Stopped()
+			}
+		}
+		return answered, asked
+	}
+	if answered, asked := talk(time.Second); answered != asked {
+		t.Fatalf("%d of %d answered while every port does", answered, asked)
+	}
+	if h.Ports() < 4 {
+		t.Fatalf("%d ports in a second", h.Ports())
+	}
+	closed.Store(true)
+	ports := h.Ports()
+	if answered, asked := talk(2 * time.Second); asked-answered > 1 || h.Ports() > ports+1 {
+		t.Errorf("%d of %d answered once no flow could begin, over %d more ports: one lost, and one port, at the most", answered, asked, h.Ports()-ports)
+	}
+	if said != 1 || h.InARow() != 0 {
+		t.Errorf("said to be stopped %d times, %d in a row at the end", said, h.InARow())
 	}
 }

@@ -145,6 +145,8 @@ type Source interface {
 	// Next is the packet to go now, of room bytes at the most, or nil. Anyway is that the
 	// query, or the answer, goes whatever there is to go with it.
 	Next(room int, anyway bool) []byte
+	// Waits reports whether there is one that is to go now.
+	Waits() bool
 	// Input takes a packet that came, and reports false for one that is not for it.
 	Input(p []byte) bool
 	// WakeWith has wake told, from now on, whenever there may be a packet to go.

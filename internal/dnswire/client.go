@@ -319,7 +319,7 @@ func (c *ClientConn) sendLoop() {
 			return
 		}
 		went := 0
-		for {
+		for polls || c.source().Waits() {
 			ok, err := c.ask(polls)
 			if err != nil {
 				select {

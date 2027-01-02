@@ -387,6 +387,14 @@ func (r *resolver) score() float64 {
 	return rtt.Seconds() * (1 + 4*r.loss)
 }
 
+// scoreNow is its score for the next query, by how much its service is asked now too.
+func (r *resolver) scoreNow(now time.Time) float64 {
+	r.mu.Lock()
+	score := r.score()
+	r.mu.Unlock()
+	return score * r.svc.load(now)
+}
+
 func (r *resolver) usable(now time.Time) bool {
 	return !r.aside || !now.Before(r.deadUntil)
 }
@@ -1142,13 +1150,7 @@ func (p *pool) pickBut(n int, now time.Time, but *service) []*resolver {
 			if j >= i {
 				j++
 			}
-			cands[i].mu.Lock()
-			si := cands[i].score()
-			cands[i].mu.Unlock()
-			cands[j].mu.Lock()
-			sj := cands[j].score()
-			cands[j].mu.Unlock()
-			if sj < si {
+			if cands[j].scoreNow(now) < cands[i].scoreNow(now) {
 				i = j
 			}
 		}
@@ -1252,6 +1254,9 @@ func (p *pool) WriteLate(make func() ([]byte, error)) (went bool, err error) {
 			picked := p.pick(p.fanout, now)
 			if len(picked) > 0 {
 				if !made() {
+					for _, r := range picked {
+						r.svc.unspent()
+					}
 					return false, err
 				}
 				if tot != nil {
@@ -1484,7 +1489,9 @@ func (p *pool) query(r *resolver, msg, query []byte, t dnsmessage.Type, types []
 	}
 	p.hears(phase.Outside)
 	p.loss.add(now, false)
-	p.said.answered.Add(1)
+	if p.said.answered.Add(1); !brought {
+		p.said.empty.Add(1)
+	}
 	if tot != nil {
 		tot.answeredAt(sent, now, brought)
 	}

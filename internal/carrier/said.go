@@ -17,7 +17,8 @@ const (
 	// answering again are said in the log, as one line.
 	sayResolversEvery = 5 * time.Second
 	// sayWayEvery is how often what the DNS way carried is said in the
-	// log: queries, answers, lost, the budget of all services, twins.
+	// log: queries, answers, how many of those had nothing in them, lost,
+	// the budget of all services, twins.
 	sayWayEvery = 30 * time.Second
 	// sayNames is how many resolvers one line names.
 	sayNames = 6
@@ -25,7 +26,7 @@ const (
 
 // poolSaid is what a pool says of itself in the log once a while.
 type poolSaid struct {
-	sent, answered, lost atomic.Int64
+	sent, answered, empty, lost atomic.Int64
 
 	mu           sync.Mutex
 	asideNames   []string
@@ -34,6 +35,7 @@ type poolSaid struct {
 	wayAt        time.Time
 	sentThen     int64
 	answeredThen int64
+	emptyThen    int64
 	lostThen     int64
 }
 
@@ -75,10 +77,16 @@ func (p *pool) say(now time.Time) {
 		s.asideNames, s.backNames, s.resolversAt = nil, nil, now
 	}
 	way := now.Sub(s.wayAt) >= sayWayEvery
-	var sent, answered, lost int64
+	var sent, answered, empty, lost int64
 	if way {
-		sent, answered, lost = s.sent.Load(), s.answered.Load(), s.lost.Load()
-		sent, answered, lost, s.sentThen, s.answeredThen, s.lostThen = sent-s.sentThen, answered-s.answeredThen, lost-s.lostThen, sent, answered, lost
+		since := func(now *atomic.Int64, then *int64) int64 {
+			n := now.Load()
+			was := *then
+			*then = n
+			return n - was
+		}
+		sent, answered = since(&s.sent, &s.sentThen), since(&s.answered, &s.answeredThen)
+		empty, lost = since(&s.empty, &s.emptyThen), since(&s.lost, &s.lostThen)
 		s.wayAt = now
 	}
 	s.mu.Unlock()
@@ -93,7 +101,7 @@ func (p *pool) say(now time.Time) {
 		p.log.Info("resolvers not answering, set aside, and answering again", attrs...)
 	}
 	if way && sent > 0 {
-		attrs := []any{"queries", sent, "answers", answered, "lost", lost, "twins", p.twinsOn.Load()}
+		attrs := []any{"queries", sent, "answers", answered, "empty", empty, "lost", lost, "twins", p.twinsOn.Load()}
 		if tot := p.total(); tot != nil {
 			st := tot.stats(now)
 			attrs = append(attrs, "rate_all", math.Round(st.Rate*10)/10, "budget_all", math.Round(st.Limit))
