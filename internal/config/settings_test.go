@@ -31,6 +31,7 @@ func TestSettings(t *testing.T) {
 
 	for name, in := range map[string]string{
 		"a proxy for everyone":           `{"socks5": {"listen": "0.0.0.0:1080", "username": "me", "password": "secret"}}`,
+		"proxies that are to be open":    `{"socks5": {"listen": "0.0.0.0:1080", "open": true}, "http": {"listen": "0.0.0.0:1081", "open": true}}`,
 		"no proxy":                       `{"socks5": {"listen": "off"}}`,
 		"a proxy on IPv6":                `{"socks5": {"listen": "[::1]:1080"}}`,
 		"a profile to connect":           `{"connect_on_start": "warp"}`,
@@ -60,6 +61,10 @@ func TestSettings(t *testing.T) {
 		"a log level nobody knows":       `{"log": {"level": "verbose"}}`,
 		"a proxy for everyone, open":     `{"socks5": {"listen": "0.0.0.0:1080"}}`,
 		"a proxy on a LAN address, open": `{"socks5": {"listen": "192.168.1.5:1080"}}`,
+		"an HTTP proxy, open, unsaid":    `{"http": {"listen": "0.0.0.0:1081"}}`,
+		"one open, and not the other":    `{"socks5": {"listen": "0.0.0.0:1080", "open": true}, "http": {"listen": "0.0.0.0:1081"}}`,
+		"open, and with a password":      `{"socks5": {"listen": "0.0.0.0:1080", "username": "me", "password": "secret", "open": true}}`,
+		"and the HTTP proxy so":          `{"http": {"listen": "0.0.0.0:1081", "username": "me", "password": "secret", "open": true}}`,
 		"a username alone":               `{"socks5": {"listen": "127.0.0.1:1080", "username": "me"}}`,
 		"no port":                        `{"socks5": {"listen": "127.0.0.1"}}`,
 		"a port that is none":            `{"socks5": {"listen": "127.0.0.1:99999"}}`,

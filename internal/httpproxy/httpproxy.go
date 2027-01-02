@@ -35,6 +35,9 @@ type Server struct {
 	HeaderTimeout time.Duration
 	// DialTimeout bounds a dial (30 s if 0).
 	DialTimeout time.Duration
+	// ConnContext, if set, gives the context that is dialled with for what comes over conn,
+	// out of Serve's.
+	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// Logger gets a line for each connection that could not be made, but for those that Unmet
 	// takes.
 	Logger *slog.Logger
@@ -91,6 +94,9 @@ func (s *Server) serve(ctx context.Context, c net.Conn) {
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
+	if s.ConnContext != nil {
+		ctx = s.ConnContext(ctx, c)
+	}
 	br := bufio.NewReader(c)
 	for {
 		c.SetReadDeadline(time.Now().Add(s.headerTimeout()))

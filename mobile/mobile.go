@@ -58,6 +58,14 @@ type Host interface {
 	// change from one connection to the next. Empty for the engine to
 	// name it by the address the phone has on it.
 	Network() string
+	// Addresses returns the addresses the phone itself has, on whatever
+	// network, with commas between, and "mobile " before each that is on a
+	// mobile network: where the proxies ask for no password
+	// (settings socks5.open and http.open) they do not answer there, and
+	// other devices do not reach the phone through them. It is asked when
+	// another device comes, and is to know at once. Empty if the phone
+	// cannot tell.
+	Addresses() string
 	// Event is told each event of the engine, as the JSON object the
 	// control API's events.subscribe sends: {"status": ...} for a change
 	// of state, {"log": ...} for a line of the log. It must not block.
@@ -210,6 +218,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 			}
 			return tundev.FromFD(fd, mtu, name)
 		},
+		Own: func() []engine.OwnAddress { return ownAddresses(host.Addresses()) },
 		// No mark: the app keeps itself out of its own device.
 		Resolvers: func() []string {
 			var out []string
@@ -271,6 +280,17 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 		}
 	}()
 	return s, nil
+}
+
+// ownAddresses reads what Host.Addresses says.
+func ownAddresses(said string) (out []engine.OwnAddress) {
+	for _, text := range strings.Split(said, ",") {
+		text, mobile := strings.CutPrefix(strings.TrimSpace(text), "mobile ")
+		if addr, err := netip.ParseAddr(strings.TrimSpace(text)); err == nil {
+			out = append(out, engine.OwnAddress{Addr: addr, Mobile: mobile})
+		}
+	}
+	return out
 }
 
 // callTime is how long a call may take. Connecting returns once the

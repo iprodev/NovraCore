@@ -694,6 +694,11 @@ func (s *Server) call(ctx context.Context, access Access, method string, params 
 			s.Engine.ApplyWays(p.Settings.Ways)
 			// And the log is kept at the level asked for from now on.
 			s.Engine.SetLogLevel(p.Settings.Log.Level)
+			// The proxies of a connection there is open and close now, and it goes on. Where
+			// one cannot listen, the settings are kept all the same, and this says so.
+			if err := s.Engine.ApplyProxies(ctx, p.Settings); err != nil {
+				return nil, err
+			}
 		}
 		return nil, nil
 	}

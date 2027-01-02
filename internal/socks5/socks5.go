@@ -64,6 +64,9 @@ type Server struct {
 
 	HandshakeTimeout time.Duration
 	DialTimeout      time.Duration
+	// ConnContext, if set, gives the context that is dialled with for what comes over conn,
+	// out of Serve's.
+	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// Logger gets a line for each destination that was not reached, but for those that Unmet
 	// takes.
 	Logger *slog.Logger
@@ -108,6 +111,9 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		timeout = defaultHandshakeTimeout
 	}
 	conn.SetDeadline(time.Now().Add(timeout))
+	if s.ConnContext != nil {
+		ctx = s.ConnContext(ctx, conn)
+	}
 
 	command, dst, err := s.readRequest(conn)
 	if err != nil {
