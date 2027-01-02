@@ -7,8 +7,8 @@
 //   app to page: {op: "open", id, answer, servers}, {op: "send", id, seq,
 //                data}, {op: "close", id}
 //   page to app: {op: "opened", id}, {op: "data", id, data}, {op: "sent",
-//                id, seq}, {op: "closed", id, failure, unable}, {op: "note",
-//                id, text}
+//                id, seq}, {op: "closed", id, failure, unable}, {op: "none",
+//                id, text}, {op: "note", id, text}
 //
 // data is base64. "sent" tells that the channel's buffer is low with
 // message seq in it: the app sends no more than a window ahead of that.
@@ -17,7 +17,9 @@
 // known, with why: no relay gave an address, no pair of addresses could
 // be tried, or ICE failed; and with unable where it is the browser that
 // cannot open one, whatever the network: it does not take what it is
-// given, or finds no address of the device.
+// given, or is known to find no address of the device. "none" tells that
+// it has found none for a while, which may be that, or that the device is
+// on no network; the connection goes on.
 
 function novraRTC(port) {
   const conns = new Map();
@@ -83,16 +85,17 @@ function novraRTC(port) {
     if (pairs === 0 && conns.get(id) === c && !c.opened) end(id, why(c, 'no pair of addresses could be tried'));
   };
 
-  // finds is whether the browser finds an address of the device, as far as
-  // was seen. Chrome before 85 finds none in an app on Android 11 or later,
-  // which refuses the question it puts to the system (RTM_GETLINK): its peer
-  // connections gather for ever, and say nothing. One that found none for
-  // LOOKS, whatever the reason, is not waited for again; with each channel
-  // asked for it is looked whether it does now.
+  // Chrome before 85 finds no address of the device in an app on Android 11
+  // or later, which refuses the question it puts to the system
+  // (RTM_GETLINK): its peer connections gather for ever, and say nothing.
+  // That one is known by its name, until it is seen to find one. Any other
+  // that has found none so far is given TIME, and little of it once that was
+  // not enough.
   const [chrome, android] = [/ Chrome\/(\d+)/, / Android (\d+)/].map((r) => +(r.exec(navigator.userAgent) || [])[1]);
-  let finds = chrome < 85 && android >= 11 ? false : undefined;
-  const LOOKS = 2000;
-  const none = 'the browser' + (chrome ? ' (Chrome ' + chrome + ')' : '') + ' finds no address of the device';
+  const blind = chrome < 85 && android >= 11;
+  const browser = 'the browser' + (chrome ? ' (Chrome ' + chrome + ')' : '');
+  let finds = false, late = false;
+  const TIME = 2000;
 
   // read gives an address the browser found, and of which kind it is. They
   // are in the candidate's text, and before Chrome 74 nowhere else. A
@@ -107,7 +110,7 @@ function novraRTC(port) {
   // sends nothing: one that is given relays says nothing before they answer.
   const look = async () => {
     const pc = new RTCPeerConnection();
-    setTimeout(() => pc.close(), LOOKS);
+    setTimeout(() => pc.close(), TIME);
     pc.createDataChannel('data');
     pc.onicecandidate = read;
     await pc.setLocalDescription(await pc.createOffer());
@@ -118,8 +121,8 @@ function novraRTC(port) {
     const c = {pc: null, dc: null, sent: 0, told: 0, opened: false, relays: [], errors: [], server: at ? at[1] : ''};
     conns.set(id, c);
     try {
-      if (finds === false) {
-        end(id, none, true);
+      if (blind && !finds) {
+        end(id, browser + ' finds no address of the device', true);
         await look();
         return;
       }
@@ -136,9 +139,9 @@ function novraRTC(port) {
         if (servers) look().catch(() => {});
         setTimeout(() => {
           if (finds || !conns.has(id)) return;
-          finds = false;
-          end(id, none, true);
-        }, LOOKS);
+          late = true;
+          say({op: 'none', id, text: browser + ' has found no address of the device'});
+        }, late ? TIME / 10 : TIME);
       }
       dc.onopen = () => {
         finds = c.opened = true;

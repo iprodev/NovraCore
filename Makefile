@@ -58,7 +58,7 @@ FUZZTIME ?= 30s
 # browser on a machine without a network.
 # Run as root; without it the tests skip themselves.
 test-root:
-	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers|TestSend|TestAFilterReadsAnotherName|TestAClientHelloInTwoPieces|TestWhatComesBackBehindADecoy|TestTheProgramConnectsWhereOnlyADecoyGetsThrough|TestADeviceIsRegisteredWhereTheNameIsStopped|TestWhatLeaves|TestAnswersFromEachAddress|TestABrowserThatFindsNoAddress' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service ./internal/decoy ./internal/udpfrag ./internal/udpsrc ./internal/hostrtc
+	$(GO) test -count=1 -v -run 'TestMarked|TestOpen|TestSystemTunnel|TestTheSystemsUsers|TestSend|TestAFilterReadsAnotherName|TestAClientHelloInTwoPieces|TestWhatComesBackBehindADecoy|TestTheProgramConnectsWhereOnlyADecoyGetsThrough|TestADeviceIsRegisteredWhereTheNameIsStopped|TestWhatLeaves|TestAnswersFromEachAddress|TestABrowserWithoutANetwork' ./internal/sockmark ./internal/tundev ./internal/e2e ./internal/service ./internal/decoy ./internal/udpfrag ./internal/udpsrc ./internal/hostrtc
 
 # Package mobile is what an Android app is built on: gomobile binds it for
 # Kotlin, which needs the Android NDK (ANDROID_NDK_HOME). The app has a

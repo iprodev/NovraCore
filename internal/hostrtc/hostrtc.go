@@ -29,7 +29,8 @@ type Host interface {
 	// data channel, and answers its offer with answer, its mid set to the
 	// offer's. Servers, if not empty, are RTCIceServers as JSON, and then
 	// only what they relay is used. It must not block: what comes is told
-	// to the Bridge, through Opened, Received, Sent, Closed and Unable.
+	// to the Bridge, through Opened, Received, Sent, None, Closed and
+	// Unable.
 	Open(id int64, answer, servers string) error
 	// Send sends message seq (1, 2, ...) on id's channel. The host tells
 	// Sent once the channel's buffer is low with it in.
@@ -56,7 +57,7 @@ type Bridge struct {
 	mu    sync.Mutex
 	next  int64
 	conns map[int64]*conn
-	over  error // why no more channels are asked of the host (Over)
+	over  string // why no more channels are asked of the host (Over)
 }
 
 // New returns a Bridge for host.
@@ -70,35 +71,94 @@ func (b *Bridge) take(id int64) *conn {
 	return b.conns[id]
 }
 
+// unable is why the host's WebRTC can open no channel, on whatever network.
+type unable string
+
+func (why unable) Error() string { return string(why) }
+
 // Dial opens a data channel with answer and servers (Host.Open), once it
-// is open. It fails with transport.RTCUnable where it is the host's WebRTC
-// that cannot.
-func (b *Bridge) Dial(ctx context.Context, answer, servers string) (net.Conn, error) {
-	c := &conn{b: b, opened: make(chan struct{}), data: make(chan []byte, 64), done: make(chan struct{}),
+// is open, or with own where the host's WebRTC cannot (transport.HostRTC).
+func (b *Bridge) Dial(ctx context.Context, answer, servers string, own transport.OwnRTC) (net.Conn, error) {
+	c := &conn{b: b, opened: make(chan struct{}), none: make(chan string, 1), data: make(chan []byte, 64), done: make(chan struct{}),
 		room: make(chan struct{}), rd: newDeadline(), wd: newDeadline(), heard: sync.OnceFunc(func() { phase.Heard(ctx, phase.Outside) })}
 	b.mu.Lock()
-	if b.over != nil {
-		defer b.mu.Unlock()
-		return nil, fmt.Errorf("hostrtc: %w", b.over)
+	over := b.over
+	if over == "" {
+		b.next++
+		c.id = b.next
+		b.conns[c.id] = c
 	}
-	b.next++
-	c.id = b.next
-	b.conns[c.id] = c
 	b.mu.Unlock()
+	if over != "" {
+		return own(ctx, over)
+	}
 	if err := b.host.Open(c.id, answer, servers); err != nil {
 		c.end(err)
-		return nil, fmt.Errorf("hostrtc: %w", err)
+		return nil, c.failed()
 	}
-	select {
-	case <-c.opened:
-		return c, nil
-	case <-c.done:
-		return nil, fmt.Errorf("hostrtc: %w", c.err)
-	case <-ctx.Done():
-		c.Close()
-		return nil, ctx.Err()
+
+	// The engine's own, in the place of the host's or beside it, once begun.
+	type opened struct {
+		conn net.Conn
+		err  error
+	}
+	var beside chan opened
+	var ownErr error // how it failed
+	octx, leave := context.WithCancel(ctx)
+	defer func() {
+		leave()
+		if beside != nil { // what it opens now is for nobody
+			go func() {
+				if o := <-beside; o.conn != nil {
+					o.conn.Close()
+				}
+			}()
+		}
+	}()
+	begin := func(why string) {
+		if beside != nil || ownErr != nil {
+			return
+		}
+		phase.Moves(ctx)
+		to := make(chan opened, 1)
+		beside = to
+		go func() {
+			conn, err := own(octx, why)
+			to <- opened{conn, err}
+		}()
+	}
+	for done := c.done; ; {
+		select {
+		case <-c.opened:
+			return c, nil
+		case why := <-c.none:
+			begin(why)
+		case <-done:
+			var why unable
+			if !errors.As(c.err, &why) && beside == nil {
+				return nil, c.failed()
+			}
+			begin(string(why))
+			done = nil
+		case o := <-beside:
+			beside = nil
+			if o.err == nil {
+				c.Close()
+				return o.conn, nil
+			}
+			ownErr = o.err
+		case <-ctx.Done():
+			c.Close()
+			return nil, ctx.Err()
+		}
+		if done == nil && ownErr != nil {
+			return nil, ownErr
+		}
 	}
 }
+
+// failed is why c did not open.
+func (c *conn) failed() error { return fmt.Errorf("the device's WebRTC: %w", c.err) }
 
 // Opened tells that id's channel is open.
 func (b *Bridge) Opened(id int64) {
@@ -155,7 +215,19 @@ func (b *Bridge) Closed(id int64, failure string) {
 // cannot open one, whatever the network, and why.
 func (b *Bridge) Unable(id int64, why string) {
 	if c := b.take(id); c != nil {
-		c.end(transport.RTCUnable(why))
+		c.end(unable(why))
+	}
+}
+
+// None tells that id's peer connection, which goes on, has found no address
+// of the device for so long that the host's WebRTC may not be able to, and
+// says so in words.
+func (b *Bridge) None(id int64, why string) {
+	if c := b.take(id); c != nil {
+		select {
+		case c.none <- why:
+		default:
+		}
 	}
 }
 
@@ -195,7 +267,7 @@ func (b *Bridge) Gone(why string) {
 	}
 	b.mu.Unlock()
 	for _, c := range conns {
-		c.end(transport.RTCUnable(why))
+		c.end(unable(why))
 	}
 }
 
@@ -203,7 +275,7 @@ func (b *Bridge) Gone(why string) {
 // more channels are asked of it.
 func (b *Bridge) Over(why string) {
 	b.mu.Lock()
-	b.over = transport.RTCUnable(why)
+	b.over = why
 	b.mu.Unlock()
 	b.Gone(why)
 }
@@ -215,6 +287,7 @@ type conn struct {
 	heard    func() // something came from a relay, or the server
 	opened   chan struct{}
 	openOnce sync.Once
+	none     chan string // no address of the device was found so far (None)
 	data     chan []byte
 	left     []byte
 	done     chan struct{}

@@ -23,7 +23,6 @@ import (
 	"github.com/pion/turn/v4"
 
 	"github.com/iprodev/novracore/internal/rtc"
-	"github.com/iprodev/novracore/internal/transport"
 )
 
 const testPage = `<!doctype html><script>
@@ -134,8 +133,28 @@ func pageInChrome(t *testing.T, before string, flags ...string) *Port {
 // loopback has Chrome's WebRTC use the loopback interface too.
 const loopback = "--allow-loopback-in-peer-connection"
 
-// echoServer is a WebRTC server at an address of this machine that echoes, and its answer.
-func echoServer(t *testing.T, at string) string {
+// asked is the engine's own WebRTC, which opens nothing: when it was asked, and why.
+type asked struct {
+	from time.Time
+	why  string
+	took time.Duration
+}
+
+func (a *asked) own(_ context.Context, why string) (net.Conn, error) {
+	a.why, a.took = why, time.Since(a.from)
+	return nil, errors.New("the engine's own opened nothing")
+}
+
+// dial has host open a channel, and tells of the engine's own.
+func dial(ctx context.Context, host *Port, answer, servers string) (net.Conn, *asked, error) {
+	a := &asked{from: time.Now()}
+	conn, err := host.Bridge.Dial(ctx, answer, servers, a.own)
+	return conn, a, err
+}
+
+// echoServer is a WebRTC server on an address of this machine that echoes, and its answer, for a
+// client that reaches it at at.
+func echoServer(t *testing.T, on, at string) string {
 	t.Helper()
 	cert, err := rtc.NewCertificate(time.Hour)
 	if err != nil {
@@ -143,7 +162,7 @@ func echoServer(t *testing.T, at string) string {
 	}
 	fp, _ := rtc.ParseFingerprint(rtc.Fingerprint(cert.Certificate[0]))
 	creds := rtc.NewCredentials()
-	pc, err := net.ListenPacket("udp4", at+":0")
+	pc, err := net.ListenPacket("udp4", on+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,13 +176,13 @@ func echoServer(t *testing.T, at string) string {
 		io.Copy(c, c)
 	}}
 	go srv.Serve(ctx, pc)
-	return rtc.Answer(creds, fp, netip.MustParseAddrPort(pc.LocalAddr().String()), "")
+	return rtc.Answer(creds, fp, netip.AddrPortFrom(netip.MustParseAddr(at), uint16(pc.LocalAddr().(*net.UDPAddr).Port)), "")
 }
 
 // TestThePageInChrome runs the page the app's WebView loads in Chrome: a
 // stream through it goes to a server and back.
 func TestThePageInChrome(t *testing.T) {
-	answer := echoServer(t, "127.0.0.1")
+	answer := echoServer(t, "127.0.0.1", "127.0.0.1")
 	var host *Port
 	var c net.Conn
 	for first := true; c == nil; first = false {
@@ -172,7 +191,7 @@ func TestThePageInChrome(t *testing.T) {
 		host = pageInChrome(t, "", loopback)
 		dctx, dcancel := context.WithTimeout(context.Background(), 90*time.Second)
 		var err error
-		c, err = host.Bridge.Dial(dctx, answer, "")
+		c, _, err = dial(dctx, host, answer, "")
 		dcancel()
 		switch {
 		case err != nil && first:
@@ -267,11 +286,11 @@ func TestThePageThroughARelay(t *testing.T) {
 		{"another family", net.ParseIP("2001:db8::1"), true, []string{"no pair of addresses could be tried", "IPv6 2001:db8::1", "IPv4 127.0.0.1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			answer := echoServer(t, "127.0.0.1")
+			answer := echoServer(t, "127.0.0.1", "127.0.0.1")
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
 			start := time.Now()
-			conn, err := host.Bridge.Dial(ctx, answer, relayOn(t, c.told, c.right))
+			conn, _, err := dial(ctx, host, answer, relayOn(t, c.told, c.right))
 			took := time.Since(start)
 			if c.failure == nil {
 				if err != nil {
@@ -308,76 +327,74 @@ RTCPeerConnection = class extends RTCPeerConnection {
 };`, loopback)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	conn, err := host.Bridge.Dial(ctx, echoServer(t, "127.0.0.1"), relayOn(t, net.IPv4(127, 0, 0, 1), true))
+	conn, _, err := dial(ctx, host, echoServer(t, "127.0.0.1", "127.0.0.1"), relayOn(t, net.IPv4(127, 0, 0, 1), true))
 	if err != nil {
 		t.Fatal(err)
 	}
 	echoes(t, conn)
 }
 
-// A browser without WebRTC says so at once, as one that can open no channel, whatever the network.
-func TestThePageInABrowserWithoutWebRTC(t *testing.T) {
-	host := pageInChrome(t, "delete window.RTCPeerConnection;")
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancel()
-	_, err := host.Bridge.Dial(ctx, echoServer(t, "127.0.0.1"), "")
-	var why transport.RTCUnable
-	if !errors.As(err, &why) || !strings.Contains(string(why), "RTCPeerConnection is not defined") {
-		t.Errorf("%v", err)
+// Where it is the browser that can open no channel, the engine's own goes in its place: at once
+// where the browser has no WebRTC, or is done with looking for addresses and gave no relay's; and
+// where it has found none of the device's, which may also be for want of a network, beside it: after
+// two seconds, and the next time soon.
+func TestThePageInABrowserThatCannot(t *testing.T) {
+	relay := relayOn(t, net.IPv4(127, 0, 0, 1), true)
+	type try struct {
+		servers, why string
+		after, most  time.Duration // when the engine's own is asked
 	}
-}
-
-// A browser that finds no address of the device and says that it is done, as Chrome 83 does where
-// the network changes, can open no channel either, whether through a relay or not. Straight the page
-// says so after two seconds, and the next time at once.
-func TestThePageInABrowserThatIsDoneWithoutAnAddress(t *testing.T) {
-	host := pageInChrome(t, `
+	for _, c := range []struct {
+		name, before string
+		tries        []try // the first after the browser has begun
+	}{
+		{"without WebRTC", "delete window.RTCPeerConnection;", []try{
+			{"", "RTCPeerConnection is not defined", 0, time.Second}, {relay, "RTCPeerConnection is not defined", 0, time.Second}}},
+		{"done without an address", `
 RTCPeerConnection = class extends RTCPeerConnection {
   constructor() { super({iceTransportPolicy: 'relay'}); }
   get iceGatheringState() { return 'complete'; }
   set onicecandidate(f) { setTimeout(() => f({candidate: null}), 10); }
   set onicegatheringstatechange(f) { setTimeout(f, 10); }
-};`, loopback)
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancel()
-	answer := echoServer(t, "127.0.0.1")
-	for i, c := range []struct {
-		servers, why string
-		most         time.Duration
-	}{
-		{relayOn(t, net.IPv4(127, 0, 0, 1), true), "no relay gave an address", 60 * time.Second}, // Chrome begins meanwhile
-		{"", "finds no address of the device", 10 * time.Second},
-		{"", "finds no address of the device", time.Second},
+};`, []try{
+			{relay, "no relay gave an address", 0, time.Second},
+			{"", "has found no address of the device", 1900 * time.Millisecond, 3 * time.Second},
+			{"", "has found no address of the device", 0, time.Second}}},
 	} {
-		start := time.Now()
-		_, err := host.Bridge.Dial(ctx, answer, c.servers)
-		var why transport.RTCUnable
-		if !errors.As(err, &why) || !strings.Contains(string(why), c.why) {
-			t.Errorf("the %d. time: %v", i+1, err)
-		}
-		if took := time.Since(start); took > c.most {
-			t.Errorf("said after %v, the %d. time", took, i+1)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			host := pageInChrome(t, c.before, loopback)
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			answer := echoServer(t, "127.0.0.1", "127.0.0.1")
+			dial(ctx, host, "", "no JSON") // once the page is there
+			for i, try := range c.tries {
+				conn, own, err := dial(ctx, host, answer, try.servers)
+				if err == nil {
+					conn.Close()
+				}
+				if err == nil || !strings.Contains(own.why, try.why) || own.took < try.after || own.took > try.most {
+					t.Errorf("try %d: %v; the engine's own was asked after %v, for %q", i+1, err, own.took, own.why)
+				}
+			}
+		})
 	}
 }
 
-// A channel that was let go before the browser found an address does not count against it. (The
-// page's clock goes ten times as fast.)
-func TestAChannelLetGoDoesNotCount(t *testing.T) {
-	host := pageInChrome(t, "const later = setTimeout; setTimeout = (f, ms) => later(f, ms / 10);", loopback)
+// Android 11's own WebView, if nobody updated it, is known by its name to find no address of the
+// device: the engine's own goes in its place at once. But one of that name that does find one (as
+// this, which is a Chrome of today) opens the next channel itself.
+func TestThePageInChrome83OnAndroid11(t *testing.T) {
+	host := pageInChrome(t, "", loopback, "--user-agent=Mozilla/5.0 (Linux; Android 11; sdk Build/RSR1; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/83.0.4103.120 Mobile Safari/537.36")
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	var why transport.RTCUnable
-	if _, err := host.Bridge.Dial(ctx, "", "no JSON"); !errors.As(err, &why) { // once the page is there
-		t.Fatal(err)
+	answer := echoServer(t, "127.0.0.1", "127.0.0.1")
+	if _, own, err := dial(ctx, host, answer, ""); err == nil || own.why != "the browser (Chrome 83) finds no address of the device" {
+		t.Errorf("%v; the engine's own was asked for %q", err, own.why)
 	}
-	answer := echoServer(t, "127.0.0.1")
-	host.Open(1000, answer, "")
-	host.Close(1000)
 	time.Sleep(time.Second)
-	conn, err := host.Bridge.Dial(ctx, answer, "")
+	conn, own, err := dial(ctx, host, answer, "")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v; the engine's own was asked for %q", err, own.why)
 	}
 	echoes(t, conn)
 }

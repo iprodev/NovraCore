@@ -121,7 +121,7 @@ type WebRTC struct {
 	peer     rtc.Peer
 	relays   []Relay
 	servers  string // the relays as a browser's RTCIceServers, in JSON
-	host     func(ctx context.Context, answer, servers string) (net.Conn, error)
+	host     transport.HostRTC
 	hostOnce sync.Once
 	ownOnce  sync.Once
 	keys     keys
@@ -211,42 +211,34 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 	return (&leg{conn: secure, raw: conn, close: func() { conn.Close() }}).agreedOn(agreed), nil
 }
 
-// open opens the data channel: with the device's own WebRTC where there is
-// one, and it can; else with the engine's.
+// open opens the data channel: with the device's own WebRTC, where there is
+// one, and with the engine's where that cannot.
 func (s *WebRTC) open(ctx context.Context) (net.Conn, error) {
-	if s.host != nil {
-		s.hostOnce.Do(func() { s.logger.Info("the device's own WebRTC opens the data channels") })
-		conn, err := s.byHost(ctx)
-		var why transport.RTCUnable
-		if !errors.As(err, &why) {
-			return conn, err
-		}
-		s.ownOnce.Do(func() {
-			s.logger.Info("the device's own WebRTC cannot: the engine opens the data channels", "why", string(why))
-		})
-		phase.Moves(ctx)
+	if s.host == nil {
+		return s.own(ctx)
 	}
-	if len(s.relays) > 0 {
-		return s.throughRelays(ctx)
-	}
-	return s.straight(ctx)
-}
-
-// byHost opens the channel with the device's own WebRTC.
-func (s *WebRTC) byHost(ctx context.Context) (net.Conn, error) {
+	s.hostOnce.Do(func() { s.logger.Info("the device's own WebRTC opens the data channels") })
 	ip, err := resolveOne(ctx, s.names, s.server)
 	if err != nil {
 		return nil, err
 	}
 	answer := rtc.Answer(s.peer.Credentials, s.peer.Fingerprint, netip.AddrPortFrom(ip, s.server.Port()), "")
-	conn, err := s.host(ctx, answer, s.servers)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("session webrtc: the device's WebRTC: %w", err)
+	conn, err := s.host(ctx, answer, s.servers, func(ctx context.Context, why string) (net.Conn, error) {
+		s.ownOnce.Do(func() { s.logger.Info("the engine's own WebRTC goes in the place of the device's", "why", why) })
+		return s.own(ctx)
+	})
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return conn, nil
+	return conn, err
+}
+
+// own opens the channel with the engine's own WebRTC.
+func (s *WebRTC) own(ctx context.Context) (net.Conn, error) {
+	if len(s.relays) > 0 {
+		return s.throughRelays(ctx)
+	}
+	return s.straight(ctx)
 }
 
 // straight opens the channel with the server itself.

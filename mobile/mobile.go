@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -184,7 +183,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	s := &Service{}
 	eng := engine.New(engine.Config{
 		Registry: registry, Logger: log, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo"),
-		RTC: func() func(ctx context.Context, answer, servers string) (net.Conn, error) {
+		RTC: func() transport.HostRTC {
 			if p := s.rtc.Load(); p != nil {
 				return p.Bridge.Dial
 			}

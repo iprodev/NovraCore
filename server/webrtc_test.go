@@ -5,7 +5,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -65,7 +64,7 @@ func TestWebRTC(t *testing.T) {
 	// Through the device's WebRTC: the host is given an answer, which here
 	// is read and dialed as Chrome would.
 	answers := 0
-	env := transport.Env{RTC: func(ctx context.Context, answer, servers string) (net.Conn, error) {
+	env := transport.Env{RTC: func(ctx context.Context, answer, servers string, _ transport.OwnRTC) (net.Conn, error) {
 		answers++
 		peer, at, err := rtc.ParseAnswer(answer)
 		if err != nil {
@@ -107,9 +106,8 @@ func TestWebRTC(t *testing.T) {
 	}
 }
 
-// A device's WebRTC that can open no channel, on whatever network, as that of an old WebView, is
-// done without: the engine opens the channel itself, straight and through a relay. One that the
-// network does not let through is not.
+// Where the device's own WebRTC can open no channel, as that of an old WebView, the engine's own
+// does, straight and through a relay.
 func TestWebRTCWhereTheDevicesCannot(t *testing.T) {
 	webrtcPort, turnPort := freePort(t, true), freePort(t, true)
 	ts := startServer(t, func(f *File) {
@@ -135,38 +133,23 @@ func TestWebRTCWhereTheDevicesCannot(t *testing.T) {
 		}
 		ways++
 		t.Run(c.Stages(), func(t *testing.T) {
-			for _, tc := range []struct {
-				err error
-				up  bool
-			}{
-				{fmt.Errorf("hostrtc: %w", transport.RTCUnable("it finds no address of the device")), true},
-				{errors.New("ICE failed"), false},
-			} {
-				asked := 0
-				env := transport.Env{RTC: func(context.Context, string, string) (net.Conn, error) {
-					asked++
-					return nil, tc.err
-				}}
-				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-				defer cancel()
-				ch, err := chain.Build(ctx, builtin.Registry(), env, c)
-				if asked == 0 {
-					t.Errorf("%v: the device's WebRTC was not asked", tc.err)
-				}
-				if !tc.up {
-					if err == nil {
-						ch.Close()
-						t.Errorf("%v: the way came up", tc.err)
-					}
-					continue
-				}
-				if err != nil {
-					t.Fatalf("%v: %v", tc.err, err)
-				}
-				defer ch.Close()
-				if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
-					t.Errorf("%v: fetched %d bytes of %d, %v", tc.err, len(got), len(body), err)
-				}
+			asked := 0
+			env := transport.Env{RTC: func(ctx context.Context, _, _ string, own transport.OwnRTC) (net.Conn, error) {
+				asked++
+				return own(ctx, "it finds no address of the device")
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			ch, err := chain.Build(ctx, builtin.Registry(), env, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ch.Close()
+			if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
+				t.Errorf("fetched %d bytes of %d, %v", len(got), len(body), err)
+			}
+			if asked == 0 {
+				t.Error("the device's WebRTC was not asked")
 			}
 		})
 	}

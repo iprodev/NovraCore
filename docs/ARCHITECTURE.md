@@ -3296,23 +3296,21 @@ engine's own.
 
 **An old WebView** (core v0.110.0). The phone's browser is as old as its
 Android where nobody ever updated it, and some can open no channel, on
-whatever network. The page, or the app, then says that it is the browser
-that cannot, and why (`transport.RTCUnable`), and the engine opens the
-channel itself within the same try, straight or through a relay, and says so
-in the log: «the device's own WebRTC cannot: the engine opens the data
-channels».
+whatever network. The engine's own WebRTC goes in its place, within the same
+try, straight or through a relay (`transport.HostRTC`, `hostrtc.Bridge`),
+and the log says why: «the engine's own WebRTC goes in the place of the
+device's».
 
 - Android 11 came with Chrome 83, which asks the system for its network
   cards in a way that is refused to an app made for Android 11 or later
   (RTM_GETLINK; Chrome 85 asks in another). It finds no address of the
   device: its peer connections gather for ever and say nothing, and each try
-  was given up after 15 s. The page knows that one by its version. Any other
-  that finds none for two seconds is taken for such a one as well, until the
-  page sees that it finds one: with each channel asked for it looks, by a
-  peer connection that is for nothing else and sends nothing. So a browser
-  asked while the phone had no network has its channels again with the next
-  but one.
-- Android 7 came with Chrome 51, which has no `RTCPeerConnection` by that
+  was given up after 15 s. The page knows that one by its version, until it
+  sees it find an address. Any other that has found none for two seconds may
+  be another such one, or on a phone without a network: the engine's own is
+  tried beside it, and of the two the one that is open first is taken. So a
+  channel asked for before there is a network is the browser's as before.
+- Android 7 came with Chrome 52, which has no `RTCPeerConnection` by that
   name and cannot read the page's script: the app asks it for both once the
   page is loaded, and takes its WebRTC back.
 - Before Chrome 74 (Android 8 and 9 as they came) an address the browser
@@ -3323,7 +3321,7 @@ Each Android as it came, on an emulator, over the WebRTC way alone:
 
 | Android | its WebView | straight | through a relay |
 |---|---|---|---|
-| 7.0, 7.1 | Chrome 51 | never → the engine's | never → the engine's |
+| 7.0, 7.1 | Chrome 52 | never → the engine's | never → the engine's |
 | 8.1, 9 | 61, 69 | the browser's | never → the browser's |
 | 10 | 74 | the browser's | the browser's |
 | 11 | 83 | never → the engine's | never → the engine's |

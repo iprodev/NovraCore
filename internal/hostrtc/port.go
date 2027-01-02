@@ -69,6 +69,8 @@ func (p *Port) Told(message string) {
 		} else {
 			p.Bridge.Closed(m.ID, m.Failure)
 		}
+	case "none":
+		p.Bridge.None(m.ID, m.Text)
 	case "note":
 		p.Bridge.Note(m.ID, m.Text)
 	}
