@@ -242,12 +242,19 @@ func TestTotalOnAStall(t *testing.T) {
 		}
 	}
 	at := start.Add(10 * time.Second)
-	for i := 0; i <= 60; i++ {
-		tot.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
+	stalled := func(tot *total, from, to time.Duration) {
+		for d := from; d <= to; d += 500 * time.Millisecond {
+			tot.tick(at.Add(d), true, time.Second)
+		}
 	}
+	stalled(tot, 0, 30*time.Second)
 	if got := tot.stats(at).Limit; got != totalStart/2 {
 		t.Errorf("after a stall the total is %.0f, want %d", got, totalStart/2)
 	}
+	if n, ok := tot.diedNote(); ok {
+		t.Errorf("a stall of 30 s, which the way outlives, is noted as its end: %v", n)
+	}
+	stalled(tot, 30*time.Second, diedAfter)
 	n, ok := tot.diedNote()
 	if !ok || n.Rate < 40 || n.Rate > 50 {
 		t.Fatalf("the rate the way died at is noted as %v, %v; want about 45", n, ok)
@@ -266,9 +273,7 @@ func TestTotalOnAStall(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		idle.sentAt(start.Add(time.Duration(i) * 100 * time.Millisecond))
 	}
-	for i := 0; i <= 60; i++ {
-		idle.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
-	}
+	stalled(idle, 0, diedAfter+5*time.Second)
 	if got := idle.stats(at).Limit; got != totalStart {
 		t.Errorf("a stall at 10 a second, under the budget, took it to %.0f", got)
 	}

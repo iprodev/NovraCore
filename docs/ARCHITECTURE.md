@@ -722,7 +722,12 @@ Implemented:
   the server sends this client) is not a fast resolver. Each query goes to the better of
   two randomly chosen usable resolvers ("power of two choices"), which favours
   good resolvers without putting all load on one; of one service's resolvers,
-  the same way (a lossy UDP loses to the same service's TCP: tested). Scores
+  the same way (a lossy UDP loses to the same service's TCP: tested). A
+  score counts for as much more as its service was asked over about the last
+  second, once over for half its budget (core v0.110.0): of two services one of
+  which is a little quicker, that one had nearly every query until it dropped
+  what was over its limit and that was known, seconds later, and then the
+  other. Scores
   are comparable across transports: only the time to an answer counts. A
   query fanned out goes to as many services, not to one twice. A service
   silent for longer than 10 s is asked only when no other can be, or to
@@ -737,9 +742,10 @@ Implemented:
   it held queries back, and only then, up to 200 a second. On the DNS way the
   queries are the bandwidth: a ban is seen and backed away from (below), not
   kept off by a budget that is always low. A query no service has budget for
-  waits for one, up to a second, rather than being dropped: the wire puts
-  more packets into a query that waited. `"rate_limit": N` fixes each
-  service's budget at N instead.
+  waits for one, up to a second, and is made only then (core v0.110.0,
+  `transport.LateWriter`, §7.2): what goes in it is what is wanted most at that
+  moment, and where there is nothing to say any more none goes, and none of the
+  budget is spent. `"rate_limit": N` fixes each service's budget at N instead.
 - **Budget of all services together** (core v0.72.0). On many networks what
   limits the DNS way is the line, not one resolver: it lets so many of the
   device's queries a second through, to all services together, drops the
@@ -774,12 +780,24 @@ Implemented:
   while the queries went at 0.8 of the budget or more over the last 10 s
   (a line asked well under it says nothing of the rate by stalling): it
   halves the budget, at most once in 10 s, to no less than 10 a second. A stall that
-  lasts 25 s (the client gives its session's way up then) is the DNS way
+  lasts 45 s (the client gives its session's way up then; 25 s, both, until core
+  v0.110.0) is the DNS way
   dying: the rate the queries were sent at just before it, if at least
   half the budget and at least 10 a second, is remembered for the network
   with the bans (key `*`), for 72 hours, and the budget starts at 0.7 of it
   there next time (logged: "starts under the rate the DNS way died at").
   Twins are sent only out of what is left over of it, as of a service's.
+  *A step lower* (core v0.110.0). On a mobile line in Iran in January 2027 54
+  queries were answered of 60 a second, and 70 of 115: each step lost a little
+  more than the one before, none so much that it was told from chance, and the
+  budget stood at 153, where two queries in five were lost. So where more than 15 %
+  are lost over a whole measure, of 15 queries a second or more, a step lower (÷1.25) is tried for
+  6 s. If a larger share is answered there, by more than chance, and at least
+  0.8 as many answers come, it is kept, and the next lower tried at once. If not,
+  the line loses them whatever it is asked, and the budget is as it was; the
+  next such try is 30 s later, and twice as long after each in vain, up to five
+  minutes. On such a line it goes to 40 to 70 now, where 4 to 17 % are lost; and
+  where a third is lost whatever it is asked, it stays what it was.
   Tested in simulated time: under a line that passes 60 a second it
   settles between 0.6 and 1.2 of that and is never a fifth over it for
   20 s; under 30% loss with no limit it never falls from a step it kept.
@@ -840,7 +858,7 @@ Implemented:
   the time is up it gets one probe query. If every resolver is set aside, the one whose time ends first
   is probed, so the tunnel never stalls on its own.
 - **Fan-out.** With `fanout: N` every query goes to N resolvers at once.
-  Duplicates are harmless because KCP drops them; the fastest answer wins.
+  Duplicates are harmless because the session drops them; the fastest answer wins.
 - **Twin queries** (core v0.71.0; `"twins"`: `auto`, the default, `off`,
   `always`). On a line that loses queries, each query also goes to a
   resolver of another service, out of what is left over of that service's
@@ -868,9 +886,10 @@ Implemented:
   the answers to a query and its twin by the query's name, and a packet
   sent again alike, in the answer to another query, is taken again.
 - At most 256 queries are in flight; beyond that, queries are dropped like
-  packets on a full link and KCP retransmits.
+  packets on a full link and the session sends again what was in them.
 - **What it says in the log** (core v0.72.0). Every 30 s, one line of the
-  DNS way: queries sent, answers, queries lost, the rate sent over the last
+  DNS way: queries sent, answers, how many of those had nothing in them (core
+  v0.110.0), queries lost, the rate sent over the last
   10 s, the budget of all services, and whether twins are on. Resolvers set
   aside and answering again are said as one line every 5 s, with how many
   of each and up to six of their names, not one line each. When the KCP
@@ -1104,48 +1123,19 @@ Downstream payload: repeated `{ uvarint length, bytes }`.
   no data in A and AAAA, nothing delivered. Client and server are updated
   together.
 - A query carries as many waiting packets as fit, not just one.
-- The packets waiting for a query, at the client, and for an answer, at
-  the server (per client), are in a queue of 256 that KCP over it is told
-  how to read (core v0.73.0): KCP takes a segment as sent once it is in
-  the queue, and writes it again when no acknowledgement comes in time,
-  while the first copy may still wait for a query the budget has not
-  allowed; copies of the same segments then filled the queue ahead of
-  what was new, the acknowledgements most (traced on a DNS way held to 5
-  queries a second: 109 to 167 packets waiting, the server sending its
-  answer 15 times, the client's round trip from 80 ms to 12 s). So a
-  packet of one segment of data that is waiting already is put in the
-  place of its copy, with the newer header; packets of acknowledgements
-  alone go before the rest in an answer; and a full queue drops its
-  oldest packet, not the newest. A packet KCP did not write, or of other segments, waits in
-  turn. Since core v0.75.0 acknowledgements have a room of their own in
-  the queue, half as large as the data's, so that they never put data out,
-  and while both wait at the client every other query begins with data; an
-  answer is filled with whatever waits and fits what is left of it, past
-  what does not. While the client marks its
-  queries as ones that may come twice (it finds 5 % of them lost), two
-  copies of a segment may wait at the server, and the newer one's place is
-  taken: with one, over a line of 300 ms that lost 30 % each way, 32 KiB
-  took 3.4 s in the median instead of 2.4; with two, over a line that lost
-  nothing and carried 20 queries a second, 200 KB sent beside a download
-  took 97 s instead of 82.
-- For a client that asks the server itself (§6.2), and for half a minute after it
-  last did, the server's queue is another (core v0.88.0, `dnswire/order.go`), as its
-  session has up to 256 packets under way (§8.1):
-  - The segments wait by their numbers, each once. One that waits stays as it is
-    when KCP sends it again: its header says when it was written, by which KCP knows
-    how long the way takes. And none gets past one that does not fit what is left of
-    an answer: KCP takes a windowful for lost where a later segment is acknowledged
-    first and it has nothing new to send. On a line of 1 Mbit/s half of what went
-    was that: 44 KB/s came, and 72 without.
-  - Where the way to the server ends in the middle of a download, that windowful is
-    to go through resolvers at some fifty answers a second. What is acknowledged by
-    then no longer goes, which is most of it: it was the acknowledgements that were
-    lost with the way. And what went through a resolver and is not acknowledged once
-    four packets said of later segments that they arrived goes again at once; KCP
-    would wait for its time, which had doubled with each time that it sent the
-    segment again and that only waited in the queue. The download stood still for 0.8
-    to 0.9 s in 48 runs (140 ms, 0.2 % lost each way), and for 1.1 to 1.6 s in 24 on
-    a line of 250 ms that lost 2 % each way; before that for up to 6.4 s.
+- **A packet is made as its query, or its answer, goes** (core v0.110.0). The link
+  has what goes from the session itself (`transport.Source`, `Drawer` and
+  `DrawerFor`): the client once the resolvers' budgets let the next query go, the
+  server once there is something for the client whose query it has. Nothing waits
+  between the two, so no acknowledgement is old when it goes, what was lost goes
+  ahead of what is new, and whose turn it is among the streams (§8.5) is decided
+  as late as can be. Until then KCP wrote its packets into a queue at either end,
+  which the wire read to tell copies, acknowledgements and order apart
+  (v0.73.0 to v0.109.0): with 2.5 KB a second, up to 47 KB waited at a phone in the
+  blackout of January 2027, and 80 KB at the server, half a minute of each.
+- An answer is filled with whatever is to go now and has room in it. What goes
+  in a query, or an answer, that goes anyway, a poll or one held for its second,
+  may be what need not go yet: acknowledgements, and what may have been lost (§8.1).
 - Labels are 63 characters, or irregular with stealth names (§7.1).
 - With a zone like `t.example.com` a query carries 146 bytes, so the upstream
   packet size is 137. A response carries up to 932 bytes of downstream
@@ -1173,13 +1163,11 @@ server, the largest downstream packet is decided per client.
 An A record carries data the same way in four bytes: a lead byte of 11 plus
 its position (so 11 to 99, all public unicast), and three bytes of data. A
 set of up to 89 records holds a two-byte length and the payload. A packet
-that does not fit the answer the server is building waits in the client's
-queue, in its place, for an answer with room for it, and the smaller ones go
-past it, so that clients whose resolvers ask in different types are served
-by each as far as it can be, and a client none of whose resolvers carries
-the larger type any more still gets its acknowledgements. (Until core
-v0.75.0 up to 64 such packets were set aside per client, and with 64 there
-nothing more was sent, small packets neither.)
+that is to go again, and does not fit the answer the server is building, waits
+for one with room for it, and what does fit goes past it, so that clients whose
+resolvers ask in different types are served by each as far as it can be, and a
+client none of whose resolvers carries the larger type any more still gets its
+acknowledgements. What is new is made to fit (core v0.110.0).
 
 `NULL` and `CNAME` are not planned for now: `NULL` is rarer in real traffic
 than TXT, and `CNAME` answers make resolvers chase the target.
@@ -1212,8 +1200,12 @@ payload size — is answered truncated and otherwise ignored, so that the
 requester repeats it over TCP, where the size it advertised does not matter.
 (A server set up without TCP answers `FORMERR` instead.)
 
-A tunnel query waits up to one second for downstream data, but any newer query
-ends the wait, so answers keep flowing. Each response that carried data lets
+A tunnel query waits up to one second for downstream data, but a newer one of the
+same client ends the wait, after 10 ms at the least, so answers keep flowing and
+each client has one query waiting by which what comes for it goes at once. (Until
+core v0.110.0 any client's query ended every other's wait, with nothing in the
+answer: with many on a server hardly one was there when something came.) Each
+response that carried data lets
 the client send one more query at once, and one that came back at least
 three fifths full two more (up to 64 owed), so the number of queries in
 flight grows with the download rate. A response that comes back empty drops
@@ -1244,18 +1236,39 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
   with `novra/1`. What comes after the handshake is sealed with AES-256-GCM where
   both ends' processors do that themselves (core v0.105.0, "What a phone costs a
   server", §8.5).
-- **KCP** for reliability, tuned for tiny MTUs and long RTTs. Its send
-  window is 64 KB of packets of the link's size (64 to 256 packets: 72 in
-  TXT answers, 151 in AAAA, 256 in A), and each end receives up to 256, so
-  that small packets keep as much in flight; the DNS link's queues hold 256.
-  For a client that asks the server itself (§6.2) the server's window follows the
-  line (core v0.88.0, `session/follow.go`), as 64 KB each round trip would be the
-  limit there: twice as wide where a round trip's worth was taken and a query found
-  nothing left, up to 256 packets; and where more than half of it waited all through
-  four round trips, twice the rest, down to 16. At 140 ms and 12 Mbit/s that is 650
-  to 770 KB/s for 300, and on a line that carries little, messages wait less.
-  Fast retransmission stays off: resolvers with different delays reorder
-  packets, and it then resends what was not lost.
+- **KCP on the wire, for reliability, and its own way of sending** (core v0.110.0,
+  `internal/arq`; the library kcp-go until then). Either end may be an older one.
+  When something goes, and goes again, is decided for a link that takes a packet now and
+  then (§7.2) and loses many:
+  - *Each time that a segment goes has a number of its own*, in the field that KCP
+    has the time in and that its acknowledgement brings back. So it is known which
+    time it was that came, how long that took, and what went later and came before it.
+  - *Lost* is a segment once two that went later came, and it takes longer than
+    nearly all do (95 of 100 of the last 64, and 20 ms more: resolvers bring packets
+    in another order all the time); or else once it has taken longer than any should, which is never more than 3 s. It
+    goes again with the next packet, ahead of what is new. That time does not double: what is sent
+    is bounded by the queries there are. (kcp-go doubled it, to 60 s: of what the
+    line lost again and again, in a silence above all, everything else waited behind one packet.)
+  - *A packet that goes anyway*, in a poll or an answer held for its second, with
+    nothing new to say, has the oldest segment that is not known to have come.
+  - *Acknowledgements* go with data once they waited 50 ms, or alone after 100. Between
+    two ends of today one says what came in a map, a bit for each segment after the
+    next that is wanted; an older end skips that, and has one for each from this.
+  - *What was written and has not gone* is to be gone in a quarter of a second: 512
+    bytes, or two packets, at the least, 64 KB at the most, and the session keeps as
+    much waiting again (§8.5, *Streams take turns over DNS*). Where the link could
+    have taken more it is more.
+  - 1024 segments may be under way, or the 256 that an older end takes.
+
+  In the laboratory (lab branch, `blackout/`; January 2027), a user who chats as
+  Telegram does, with programs that open connections and two downloads, or a photo
+  sent, beside: how many messages were answered in 5 s, how many connections, each
+  over TLS, in 15 s, and the downloads' or the photo's KB a second, four minutes each:
+
+  | only DNS, and | v0.109.0 | v0.110.0 |
+  |---|---|---|
+@@TABLE@@
+
 - **Forward error correction: measured, and not built** (2026-12-11).
   KCP's Reed-Solomon FEC (10 data and 3 parity packets, and 5 and 2), on a
   stand-in link of 300 packets a second each way, 150 to 350 ms, against
@@ -2400,14 +2413,17 @@ Noise channel:
   while another answers, is passed over: what it had under way goes on the
   others, and it carries again when it answers, beside others only once it
   has answered for a while (§9.3). The client gives a way up
-  after 25 s without a word, the server after 70 s; the client sooner, once
+  after 25 s without a word, one over DNS after 45 (core v0.110.0: there are
+  lines on which now and then no resolver answers for ten seconds to thirty, and
+  another way would go over the same ones, and have all to say again that was under
+  way on this), the server after 70 s; the client sooner, once
   a ping has gone unanswered and nothing at all has been heard on the way
   for 8 s (or eight round trips, if longer), as where the network it was on
   is gone and nothing says so, while another way has answered for a second
   (six where the only others that answer are over DNS, core v0.75.0: a line
   that stalled lets their fresh queries through at once, and what TCP sent
   only once the system sends it again). So is a way judged that takes no
-  more, as KCP does when its window is full, while the write to it waits
+  more, as one over DNS does when its window is full, while the write to it waits
   (`watchWrite`, core v0.75.0): its writer, which looks at it otherwise,
   is in that write, and until then such a way kept what it had under way
   until it was given up. A way that is slow and carries goes on, since
@@ -2468,12 +2484,26 @@ Noise channel:
   resolver, TXT), 46 s (with 10 % lost each way), 93 s (40, in A) or not
   within seven minutes (20, in A, 10 % lost), and nothing sent on it went
   before that. Now, while a way over DNS carries the session, what the
-  streams have to say waits in them: a stream writes at most 4 KiB, then the
-  next has its turn, and at most 16 KiB wait in the session for the way
-  (`internal/session/room.go`), which is written to in pieces of 16 KiB, not
-  64, and in frames of 4, not 16, since a frame is read once all of it came. The same connections open in 3, 4, 9 and 19 s; what the way carries in
-  all is the same. What the session had taken in before it came to DNS from
-  another way still goes first.
+  streams have to say waits in them, and each writes a little in its turn
+  (`internal/session/room.go`). The same connections opened in 3, 4, 9 and 19 s;
+  what the way carries in all is the same. What the session had taken in before it
+  came to DNS from another way still goes first.
+
+  Since core v0.110.0, for lines that carry a few kilobytes a second:
+  - *How much waits* goes by what the way carries: about a quarter of a second of it in
+    the session, as in the connection below (§8.1), and a turn is half of that, 512
+    bytes to 4 KiB. It was 16 KiB, and a turn 4, of 80 in all at the server and 47 at a
+    phone, tens of seconds on such a line, and a messenger
+    begins anew after twelve in which nothing came, and asks for everything again.
+  - *Whose turn it is* goes by who has least to say, what waits behind it in the socket
+    counted (`transport.Backed`: `SIOCINQ`, or the phone's own stack): what is small is over soon.
+    Of an application's datagrams nobody knows what is to come: what they said in the last
+    seconds is taken for it. Of those with 48 KiB or more to say one goes on, for 256 KiB
+    or until it is done, and then the next: of two
+    that go by turns both are done when the last would be.
+  - *What an application had left to say* when it closed its connection is dropped after a
+    second, by the client alone, over DNS alone, and only to ports 443, 80 and 5222
+    (`transport.EndsWhole`): what speaks there is done with a connection that it closes.
 - **A way over DNS its answers have outgrown** (core v0.75.0). The server
   sizes the packets of a KCP connection once, by the record type of its
   first queries. Where the network then stops that type, and the resolvers
@@ -3643,6 +3673,14 @@ is said of it below, and what the packets look like are as they were.
   was lost there again, and its answer waits behind that; the second ping it
   acknowledges at once. Without it, one time in three, the port after a stopped
   one was taken for stopped as well.
+- *A port that answered is gone back to* (core v0.110.0). In the blackout of January 2027 no
+  connection could be made from one moment on, and those there were went on; and a way over QUIC
+  left its port by itself, for one on which nothing ever came. So a port that is left by
+  plan, while it was answering (something came on it within 45 s), stays open, and nothing goes on it, until
+  something comes on the next. Where nothing does, the way goes back to it, and stays
+  there for three minutes whatever was learned, twice as long each time in a row, up to 24.
+  With the real programs on a line on which nothing new begins after 40 s, a message each half
+  second for 100 s: 59 of 100 were answered over the way with many ports, and now all.
 - *The server goes on at once* (`internal/quicgo/moved.go`, core v0.109.0). To
   the server each port that the client goes on to is the same connection from
   the same address, where the client's NAT keeps the port that the socket has
@@ -5061,7 +5099,7 @@ In use:
 
 | Module                                  | Use                       | Licence    |
 |-----------------------------------------|---------------------------|------------|
-| `github.com/xtaci/kcp-go/v5` **v5.7.3** | KCP                       | MIT        |
+| `github.com/xtaci/kcp-go/v5` **v5.7.3** | KCP, in tests alone since core v0.110.0: what an older end speaks (§8.1) | MIT |
 | `github.com/xtaci/smux`                 | stream multiplexing       | MIT        |
 | `github.com/flynn/noise`                | Noise protocol            | BSD-3      |
 | `golang.org/x/net` (`dns/dnsmessage`, `http2`) | DNS messages, HTTP/2 | BSD-3    |

@@ -784,4 +784,62 @@ func TestAPortThatAnswersIsGoneBackTo(t *testing.T) {
 	if said != 1 || h.InARow() != 0 {
 		t.Errorf("said to be stopped %d times, %d in a row at the end", said, h.InARow())
 	}
+
+	// Once its time is over the next is tried, and where that is silent too it is gone back to
+	// again, for twice as long; and once one answers all is as it was.
+	stays := func() time.Duration {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		left := time.Until(h.stays)
+		h.stays = time.Now()
+		return left
+	}
+	first, on := stays(), h.Port()
+	if answered, asked := talk(time.Second); asked-answered > 1 || h.Port() != on {
+		t.Errorf("%d of %d answered once it was time for another port, and port %d in use, not %d", answered, asked, h.Port(), on)
+	}
+	if second := stays(); first < returnedKept-5*time.Second || second < 2*returnedKept-5*time.Second {
+		t.Errorf("gone back to for %v, and for %v", first, second)
+	}
+	closed.Store(false)
+	ports = h.Ports()
+	if answered, asked := talk(time.Second); answered != asked || h.Ports() < ports+3 {
+		t.Errorf("%d of %d answered, over %d ports, where every one does again", answered, asked, h.Ports()-ports)
+	}
+	if h.returns != 0 {
+		t.Errorf("%d times in a row gone back, though another answered since", h.returns)
+	}
+}
+
+// A port that had been silent for long when it was left is not gone back to; and one that was
+// left while it answered is read for as long as it may be, over a socket that is left as well.
+func TestWhatAPortIsGoneBackToFor(t *testing.T) {
+	for _, silentFor := range []time.Duration{0, answeredLately} {
+		s := newServerOf(t, 1, nil) // so each move is to another socket
+		s.mu.Lock()
+		s.silent = func(netip.AddrPort, int) bool { return len(s.from) > 1 } // the second's is silent
+		s.mu.Unlock()
+		h := s.hopper(t, HopperConfig{})
+		if err := ask(h, "a word"); err != nil {
+			t.Fatal(err)
+		}
+		was := h.on.Load()
+		was.heard.Add(-int64(silentFor))
+		was.began.Add(-int64(2 * silentFor))
+		h.mu.Lock()
+		h.moveLocked(false)
+		h.mu.Unlock()
+		time.Sleep(oldKept + 500*time.Millisecond)
+		ask(h, "a word")
+		h.Stopped()
+		if back := h.on.Load() == was; back != (silentFor == 0) {
+			t.Errorf("gone back to a port that said nothing for %v when it was left: %v", silentFor, back)
+		}
+		s.mu.Lock()
+		s.silent = nil
+		s.mu.Unlock()
+		if err := ask(h, "a word"); err != nil {
+			t.Errorf("after %v: %v", silentFor, err)
+		}
+	}
 }

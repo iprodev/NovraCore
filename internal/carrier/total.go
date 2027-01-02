@@ -89,11 +89,11 @@ const (
 	// services were before it.
 	totalBucket = 2 * bucket
 	// diedAfter is how long a stall lasts that the DNS way is taken to
-	// have died in (the client's session is given up on after 25 s);
+	// have died in (the client gives the session's way up then);
 	// the rate it was sent at is remembered for the network if it was at
 	// least half the total, and the total starts at diedStart of it on
 	// the network next time.
-	diedAfter = 25 * time.Second
+	diedAfter = 45 * time.Second
 	diedStart = 0.7
 )
 
