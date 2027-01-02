@@ -194,12 +194,7 @@ func TestTheAPIIsReachedInAnotherForm(t *testing.T) {
 	port, roots := localhostServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"config":{"peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="}]}}`)
 	}))
-	dead, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dead.Close()
-	_, nowhere, _ := net.SplitHostPort(dead.Addr().String())
+	const nowhere = "1" // not a port that was just closed: the system gives that to whoever asks for one next
 	for name, cuts := range map[string]bool{"it cuts them": true, "it says nothing": false} {
 		var asked []string
 		var mu sync.Mutex
