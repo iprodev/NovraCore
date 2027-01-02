@@ -54,7 +54,8 @@ const (
 	gapsTold = 20
 	// probeWait is how long an acknowledgement may take on top of the round trip
 	// before the oldest packets are sent once more, without knowing what became of
-	// them; each time in vain it is twice as long, up to probeMost.
+	// them. Twice in vain is what a bad line does to one in a few, and it is waited as
+	// long again; then twice as long each time, up to probeMost.
 	probeWait = 25 * time.Millisecond
 	probeMost = 2 * time.Second
 	// probes is how many packets go then, whatever the window.
@@ -71,9 +72,11 @@ const (
 
 // SCTP's chunks that matter here (RFC 9260; I-DATA, RFC 8260).
 const (
-	chunkData  = 0
-	chunkSACK  = 3
-	chunkIData = 64
+	chunkData       = 0
+	chunkSACK       = 3
+	chunkCookieEcho = 10
+	chunkCookieAck  = 11
+	chunkIData      = 64
 	// flagNow asks the far end to acknowledge at once (RFC 7053).
 	flagNow = 8
 )
@@ -97,6 +100,10 @@ type sending struct {
 	soon    chan struct{} // closed as there may be room for more; nil if nobody waits for it
 	// The ports and the tag of packets to the far end, and of those to this one.
 	there, here [8]byte
+
+	// SCTP sent the far end its cookie, the last word of its handshake but one, and
+	// heard nothing of it yet.
+	cookie bool
 
 	some     bool   // DATA was taken on
 	taken    uint32 // the number of the last that was
@@ -261,6 +268,11 @@ func (s *sending) Write(b []byte) (int, error) {
 			rest = append(rest, c)
 		}
 	}) || len(data) == 0 {
+		if len(rest) > 0 && rest[0][0] == chunkCookieEcho {
+			s.mu.Lock()
+			s.cookie = true
+			s.mu.Unlock()
+		}
 		return s.Conn.Write(b)
 	}
 	if len(rest) > 0 {
@@ -346,12 +358,15 @@ func (s *sending) hear() {
 // it for SCTP, if anything is.
 func (s *sending) heard(b []byte) []byte {
 	var acks, rest [][]byte
+	data := false
 	if !chunksOf(b, func(c []byte) {
 		if c[0] == chunkSACK {
 			acks = append(acks, c)
-		} else {
-			rest = append(rest, c)
+			return
 		}
+		_, ok := isData(c)
+		data = data || ok
+		rest = append(rest, c)
 	}) {
 		return slices.Clone(b)
 	}
@@ -363,8 +378,17 @@ func (s *sending) heard(b []byte) []byte {
 	for _, c := range acks {
 		s.acknowledged(s.now(), c)
 	}
+	// Who sends DATA has taken the cookie, and its word of that was lost. SCTP would let go
+	// of all that comes until it sent the cookie again and heard of it, a second later or
+	// three or seven: so it hears that now.
+	welcome := s.cookie && data
+	if welcome || rest != nil && rest[0][0] == chunkCookieAck {
+		s.cookie = false
+	}
 	s.mu.Unlock()
 	switch {
+	case welcome:
+		rest = slices.Insert(rest, 0, []byte{chunkCookieAck, 0, 0, 4})
 	case len(acks) == 0:
 		return slices.Clone(b)
 	case len(rest) == 0:
@@ -532,7 +556,7 @@ func (s *sending) patience() time.Duration {
 	if s.srtt > 0 {
 		d = s.srtt + max(4*s.rttvar, 10*time.Millisecond) + probeWait
 	}
-	return min(d<<min(s.vain, 8), max(probeMost, d))
+	return min(d<<max(0, min(s.vain, 10)-2), max(probeMost, d))
 }
 
 // run has the packets leave, each in its time.

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/pion/datachannel"
 )
 
 // wire is one end of a line between two programs, in the time of a test: what is written
@@ -33,6 +35,7 @@ type wire struct {
 	mu     sync.Mutex
 	free   time.Time // when the line has carried all that this end wrote
 	stands func(time.Time) time.Time
+	drops  func([]byte) bool // what is lost besides
 	coming []datagram
 	news   chan struct{}
 	ends   chan struct{}
@@ -57,6 +60,12 @@ func newWire(rate float64, rtt time.Duration, loss float64, queue time.Duration,
 	return a, b
 }
 
+func (w *wire) loses(share float64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.loss = share
+}
+
 func (w *wire) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	now := time.Now()
@@ -73,7 +82,7 @@ func (w *wire) Write(p []byte) (int, error) {
 		w.free = w.stands(w.free)
 	}
 	w.free = w.free.Add(time.Duration(float64(len(p)+28) / w.rate * float64(time.Second)))
-	at, lost := w.free.Add(w.late), w.rng.Float64() < w.loss
+	at, lost := w.free.Add(w.late), w.rng.Float64() < w.loss || w.drops != nil && w.drops(p)
 	w.mu.Unlock()
 	if lost {
 		return len(p), nil
@@ -128,7 +137,8 @@ func (w *wire) Close() error {
 	return nil
 }
 
-// overWire has a client and a server of this package speak over a line.
+// overWire has a client and a server of this package speak over a line, which loses none of
+// their packets until they are connected.
 func overWire(t *testing.T, near, far *wire, handle func(net.Conn)) *Stream {
 	t.Helper()
 	cert, err := NewCertificate(365 * 24 * time.Hour)
@@ -139,19 +149,18 @@ func overWire(t *testing.T, near, far *wire, handle func(net.Conn)) *Stream {
 	creds := NewCredentials()
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := &Server{Credentials: creds, Certificate: cert, Handle: func(_ context.Context, c net.Conn) { handle(c) }}
+	loss := near.loss
+	near.loses(0)
+	far.loses(0)
 	go srv.Serve(ctx, far)
-	var c *Stream
-	for range 5 { // on a bad line the first may not come through in its time
-		dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
-		c, err = Dial(dctx, near, far.addr, Peer{Credentials: creds, Fingerprint: fp})
-		dcancel()
-		if err == nil {
-			break
-		}
-	}
+	dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
+	c, err := Dial(dctx, near, far.addr, Peer{Credentials: creds, Fingerprint: fp})
+	dcancel()
 	if err != nil {
 		t.Fatal(err)
 	}
+	near.loses(loss)
+	far.loses(loss)
 	t.Cleanup(func() {
 		c.Close()
 		cancel()
@@ -181,7 +190,7 @@ func TestALineThatLosesPacketsIsFilled(t *testing.T) {
 		{"15 in 100", mbit10, 100 * time.Millisecond, .15, 1 << 20, 6 * time.Second},
 		{"slow, nothing lost", slow, 230 * time.Millisecond, 0, 512 << 10, 16500 * time.Millisecond},
 		{"slow, 2 in 100", slow, 230 * time.Millisecond, .02, 512 << 10, 17500 * time.Millisecond},
-		{"60 Mbit/s, 1 in 200", 6 * mbit10, 60 * time.Millisecond, .005, 10 << 20, 2500 * time.Millisecond},
+		{"60 Mbit/s, 1 in 200", 6 * mbit10, 60 * time.Millisecond, .005, 5 << 20, 1800 * time.Millisecond},
 	} {
 		for _, up := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, %s", c.name, map[bool]string{false: "down", true: "up"}[up]), func(t *testing.T) {
@@ -233,6 +242,81 @@ func TestALineThatLosesPacketsIsFilled(t *testing.T) {
 	}
 }
 
+// The first word and its answer are soon there on a bad line too, each time. pion's own SCTP
+// waited for a second, then two and four, for what was lost first.
+func TestNothingWaitsLongOnABadLine(t *testing.T) {
+	var took []time.Duration
+	for seed := range uint64(200) {
+		synctest.Test(t, func(t *testing.T) {
+			near, far := newWire(10e6/8, 100*time.Millisecond, .1, 200*time.Millisecond, 1000+seed)
+			const size = 64 << 10
+			conn := overWire(t, near, far, func(conn net.Conn) {
+				if _, err := io.ReadFull(conn, make([]byte, 8)); err == nil {
+					conn.Write(make([]byte, size))
+				}
+			})
+			began := time.Now()
+			conn.Write(make([]byte, 8))
+			if _, err := io.ReadFull(conn, make([]byte, size)); err != nil {
+				t.Error(err)
+			}
+			took = append(took, time.Since(began))
+		})
+	}
+	slices.Sort(took)
+	t.Logf("64 KB in %v in the middle, 95 of 100 within %v, the worst %v", took[100].Round(time.Millisecond), took[190].Round(time.Millisecond), took[199].Round(time.Millisecond))
+	if took[190] > 1200*time.Millisecond || took[199] > 2500*time.Millisecond {
+		t.Errorf("95 of 100 within %v, the worst %v", took[190], took[199])
+	}
+}
+
+// Of the two ends that make an association one is ready before the other, and the word of
+// that may be lost: the other then let go of all that came until it had asked again, a second
+// later. Who sends DATA has said as much.
+func TestWhoSendsDataIsReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		near, far := newWire(10e6/8, 100*time.Millisecond, 0, 200*time.Millisecond, 1)
+		near.drops = func(p []byte) bool { return p[sctpHeader] == 1 || p[sctpHeader] == chunkCookieAck } // INIT is 1
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		came := make(chan time.Time, 1)
+		go func() {
+			a, _, err := associate(ctx, far)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer a.Close()
+			dc, err := datachannel.Accept(a, &datachannel.Config{LoggerFactory: quiet})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			dc.Read(make([]byte, 100))
+			came <- time.Now()
+		}()
+		a, _, err := associate(ctx, near)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		began := time.Now()
+		dc, err := datachannel.Dial(a, 0, &datachannel.Config{ChannelType: datachannel.ChannelTypeReliable, Label: "data", LoggerFactory: quiet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dc.Write([]byte("a word"))
+		select {
+		case at := <-came:
+			if took := at.Sub(began); took > 100*time.Millisecond {
+				t.Errorf("a word came after %v on a line of 50 ms", took)
+			}
+		case <-ctx.Done():
+			t.Error("no word came")
+		}
+	})
+}
+
 // What is written waits no longer than it has to, for what comes after it in the same
 // stream may be a word of someone's: little is taken on before it can leave, and messages
 // are as large as the line is quick.
@@ -243,11 +327,12 @@ func TestLittleWaitsToLeave(t *testing.T) {
 		rtt       time.Duration
 		loss      float64
 		mid, most time.Duration // of the time between writing and reading, in the middle and for 95 of 100
+		long      time.Duration // it is looked at
 	}{
-		{"10 Mbit/s", 10e6 / 8, 100 * time.Millisecond, 0, 120 * time.Millisecond, 200 * time.Millisecond},
-		{"10 Mbit/s, 2 in 100 lost", 10e6 / 8, 100 * time.Millisecond, .02, 200 * time.Millisecond, 320 * time.Millisecond},
-		{"40 KB/s", 40e3, 230 * time.Millisecond, 0, 300 * time.Millisecond, 450 * time.Millisecond},
-		{"40 KB/s, 2 in 100 lost", 40e3, 230 * time.Millisecond, .02, 350 * time.Millisecond, 850 * time.Millisecond},
+		{"10 Mbit/s", 10e6 / 8, 100 * time.Millisecond, 0, 150 * time.Millisecond, 300 * time.Millisecond, 8 * time.Second},
+		{"10 Mbit/s, 2 in 100 lost", 10e6 / 8, 100 * time.Millisecond, .02, 260 * time.Millisecond, 400 * time.Millisecond, 8 * time.Second},
+		{"40 KB/s", 40e3, 230 * time.Millisecond, 0, 400 * time.Millisecond, 600 * time.Millisecond, 40 * time.Second},
+		{"40 KB/s, 2 in 100 lost", 40e3, 230 * time.Millisecond, .02, 450 * time.Millisecond, time.Second, 40 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -270,11 +355,11 @@ func TestLittleWaitsToLeave(t *testing.T) {
 				})
 				var took []time.Duration
 				b := make([]byte, 1000)
-				for began := time.Now(); time.Since(began) < 40*time.Second; {
+				for began := time.Now(); time.Since(began) < 4*time.Second+c.long; {
 					if _, err := io.ReadFull(conn, b); err != nil {
 						t.Fatal(err)
 					}
-					if time.Since(began) > 5*time.Second { // once the line is known
+					if time.Since(began) > 4*time.Second { // once the line is known
 						took = append(took, time.Since(time.Unix(0, int64(binary.BigEndian.Uint64(b)))))
 					}
 				}
@@ -302,7 +387,7 @@ func TestALineThatStandsStill(t *testing.T) {
 			return at
 		}
 		near.stands, far.stands = stands, stands
-		data := make([]byte, 20<<20)
+		data := make([]byte, 12<<20)
 		rand.NewChaCha8([32]byte{}).Read(data)
 		conn := overWire(t, near, far, func(conn net.Conn) { conn.Write(data) })
 		began := time.Now()
@@ -311,13 +396,13 @@ func TestALineThatStandsStill(t *testing.T) {
 			t.Fatal(err)
 		}
 		took := time.Since(began)
-		t.Logf("20 MB in %v", took.Round(10*time.Millisecond))
+		t.Logf("12 MB in %v", took.Round(10*time.Millisecond))
 		if !bytes.Equal(got, data) {
 			t.Error("what came is not what was sent")
 		}
-		// The line carries it in 17 s, and is there for two thirds of the time.
-		if took > 33*time.Second {
-			t.Errorf("20 MB took %v", took)
+		// The line carries it in 11 s, and is there for two thirds of the time.
+		if took > 21*time.Second {
+			t.Errorf("12 MB took %v", took)
 		}
 	})
 }

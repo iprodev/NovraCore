@@ -2629,6 +2629,13 @@ Noise channel:
     it is the end that sends that matters.
   - *A browser tells of twenty gaps at the most* in what came. What is after the last one
     it tells of is not taken for lost: it may be there.
+  - *Nothing waits for a clock of seconds.* What is not acknowledged goes again after a round
+    trip and a little, three times, before it is waited for longer. And of the two ends that
+    make an association one is ready before the other: where the word of that was lost, the
+    other let go of what came until it had asked again a second later, or three, or seven. Who
+    sends DATA is ready, and SCTP is told so. Of a thousand connections that lose ten packets
+    in a hundred each way the last to have its first 64 KB had them after 1.2 s; at fifteen,
+    after 1.9.
   - The processor does no more than before for it, at either end.
 - **What a phone costs a server** (core v0.105.0). Much of a server's work for a phone over the
   scrambled ways was to hide what was random already, and to hand the system one packet after
