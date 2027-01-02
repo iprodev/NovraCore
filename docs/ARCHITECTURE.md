@@ -1260,14 +1260,31 @@ packets across resolvers itself (§6.2), under the `noise-kcp` session.
     have taken more it is more.
   - 1024 segments may be under way, or the 256 that an older end takes.
 
-  In the laboratory (lab branch, `blackout/`; January 2027), a user who chats as
+  In the laboratory (branch `lab`, `lab/blackout`; January 2027), a user who chats as
   Telegram does, with programs that open connections and two downloads, or a photo
   sent, beside: how many messages were answered in 5 s, how many connections, each
-  over TLS, in 15 s, and the downloads' or the photo's KB a second, four minutes each:
+  over TLS, in 15 s, and the downloads' or the photo's KB a second; three runs of four
+  minutes each:
 
   | only DNS, and | v0.109.0 | v0.110.0 |
   |---|---|---|
-@@TABLE@@
+  | addresses (A) are all that is answered, 35 a second by each of two resolvers; downloads | 3 %, 0 %, 3.5 | 100 %, 100 %, 4.0 |
+  | A alone, 65 a second over the line; downloads | 3 %, 0 %, 6.2 | 100 %, 100 %, 6.2 |
+  | A alone, half lost of what is over 43 a second; downloads | 6 %, 0 %, 5.6 | 100 %, 100 %, 5.9 |
+  | the same with TXT; downloads | 14 %, 3 %, 22.5 | 100 %, 100 %, 45.9 |
+  | the same with A; a photo | 3 %, 0 %, 4.0 | 94 %, 100 %, 5.3 |
+  | 20 to 100 a second, another number every 6 s; downloads | 17 %, 6 %, 18.3 | 100 %, 100 %, 34.3 |
+  | 30 % lost each way; downloads | 6 %, 0 %, 11.6 | 100 %, 100 %, 34.8 |
+  | nobody answers for 16, 30 and 15 s, 10 % lost; a photo | 8 %, 0 %, 1.9 | 78 %, 82 %, 2.6 |
+  | 25 a second by each of two resolvers; a photo | 3 %, 0 %, 2.3 | 100 %, 98 %, 2.7 |
+  | nothing for 10 s after more than 20 a second; a photo | 0 %, 0 %, 0.6 | 58 %, 72 %, 0.8 |
+  | nothing in the way; a photo | 57 %, 52 %, 15.9 | 97 %, 100 %, 18.4 |
+  | nothing in the way; downloads | 97 %, 97 %, 94.7 | 100 %, 100 %, 158 |
+
+  A phone of before with a server of v0.110.0 has 100 % and 100 % on the second of
+  these, 75 and 76 on the third, 67 and 74 where the line moves, 8 and 29 on the first, and
+  sends files no better than it did, as they wait in the phone. Asked itself (§6.2), at 140 ms and 12 Mbit/s, the server
+  brings 1,120 KB a second for 750, and at 250 ms with 2 % lost 750 for 360.
 
 - **Forward error correction: measured, and not built** (2026-12-11).
   KCP's Reed-Solomon FEC (10 data and 3 parity packets, and 5 and 2), on a
