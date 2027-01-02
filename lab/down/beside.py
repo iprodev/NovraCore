@@ -9,7 +9,7 @@ BUILD,TIMES=sys.argv[1],int(sys.argv[2]); ONLY=re.compile(sys.argv[3] if len(sys
 CL,_,SV=BUILD.partition(':')[0].partition('+'); SV=SV or CL
 LINE='-rtt 230ms -down 0.32 -up 0.32 -loss 2'; SECS=100
 C={}
-for w in ('ssh','scrambled','quic','cdn'):
+for w in os.environ.get('WAYS','ssh,scrambled,quic,cdn').split(','): # webrtc and webrtc-relay, too
     for n in (1,3,8):
         base=f'{LINE} -kinds {w} -tun -names-every 1s -tls-every 5s -download 1000 -streams {n}'
         C[f'{w}-{n}']=(base+' -lanes 1',SECS,0); C[f'{w}-{n}-up']=(base+' -lanes 1 -upload 1000',SECS,0)

@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// The WebRTC way over a line made up between the client and the server (or its relay): real Chrome, or the core's own client,
+// takes so many bytes through a data channel (-mode raw), or through the whole way, with messages beside (-mode way). Put into
+// a tree of the core as internal/e2e/zzrtc/main.go and built there (build.sh), so that two versions of it can be compared.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime/pprof"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pion/turn/v4"
+
+	"github.com/iprodev/novracore/internal/builtin"
+	"github.com/iprodev/novracore/internal/chain"
+	"github.com/iprodev/novracore/internal/config"
+	"github.com/iprodev/novracore/internal/hostrtc"
+	"github.com/iprodev/novracore/internal/rtc"
+	"github.com/iprodev/novracore/internal/transport"
+	"github.com/iprodev/novracore/internal/turnc"
+	"github.com/iprodev/novracore/server"
+)
+
+var (
+	client = flag.String("client", "core", "core or chrome")
+	mode   = flag.String("mode", "raw", "raw: a data channel alone; way: the whole way, with messages beside; kept: the same over one connection, a page every so often")
+	relay  = flag.Bool("relay", false, "through a TURN relay; the line is between the client and it")
+	rate   = flag.Float64("rate", 1250, "what the line carries each way, KB (1000) a second")
+	upRate = flag.Float64("up", 0, "the same towards the server alone, if not as much")
+	rtt    = flag.Duration("rtt", 100*time.Millisecond, "there and back")
+	loss   = flag.Float64("loss", 2, "per cent of the packets lost each way")
+	queue  = flag.Duration("queue", 200*time.Millisecond, "how long a packet waits in the line's queue at the most")
+	size   = flag.Int("size", 1<<20, "bytes of a download")
+	up     = flag.Bool("upload", false, "the client sends them")
+	runs   = flag.Int("runs", 3, "how often")
+	words  = flag.Duration("words", 30*time.Second, "way: for how long messages are sent beside downloads, after the first alone; 0, not at all")
+	bare   = flag.Bool("bare", false, "way: the messages alone, with no downloads beside")
+	stands = flag.String("stands", "", "12s/2s: of every 12 s the line stands still for 2")
+	trace  = flag.Bool("trace", false, "raw: say what came in each quarter of a second")
+	cpu    = flag.String("cpu", "", "write a profile here")
+	label  = flag.String("label", "", "what the results are called")
+	out    = flag.String("out", "", "add a line of JSON for each run to this file")
+	quiet  = flag.Bool("q", false, "say less")
+	pings  = flag.Duration("every", 500*time.Millisecond, "how often a message is sent")
+)
+
+// pipe is one direction of the line.
+type pipe struct {
+	rate  float64
+	delay time.Duration
+	mu    sync.Mutex
+	free  time.Time
+	items chan item
+	rng   *rand.Rand
+
+	sent, full, lost int
+}
+
+type item struct {
+	at time.Time
+	b  []byte
+	to func([]byte)
+}
+
+var began = time.Now()
+var standsEvery, standsFor time.Duration
+
+func stood(at time.Time) time.Time {
+	if standsEvery == 0 {
+		return at
+	}
+	in := at.Sub(began) % standsEvery
+	if at.Sub(began) > standsEvery && in < standsFor {
+		return at.Add(standsFor - in)
+	}
+	return at
+}
+
+func newPipe(rate float64, seed uint64) *pipe {
+	p := &pipe{rate: rate * 1000, delay: *rtt / 2, items: make(chan item, 1<<16), rng: rand.New(rand.NewPCG(seed, 7))}
+	go func() {
+		for it := range p.items {
+			if d := time.Until(it.at); d > 0 {
+				time.Sleep(d)
+			}
+			it.to(it.b)
+		}
+	}()
+	return p
+}
+
+func (p *pipe) send(b []byte, to func([]byte)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	p.sent++
+	wait := max(0, p.free.Sub(now))
+	if wait > *queue {
+		p.full++
+		return
+	}
+	start := stood(now.Add(wait))
+	p.free = start.Add(time.Duration(float64(len(b)+28) / p.rate * float64(time.Second)))
+	if p.rng.Float64()*100 < *loss {
+		p.lost++
+		return
+	}
+	p.items <- item{p.free.Add(p.delay), slices.Clone(b), to}
+}
+
+// line stands in front of a UDP port.
+type line struct {
+	front    *net.UDPConn
+	up, down *pipe
+}
+
+func newLine(to net.Addr, seed uint64) *line {
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	check(err)
+	front.SetReadBuffer(4 << 20)
+	u := *upRate
+	if u == 0 {
+		u = *rate
+	}
+	l := &line{front: front, up: newPipe(u, seed), down: newPipe(*rate, seed+1)}
+	go func() {
+		flows := map[string]*net.UDPConn{}
+		buf := make([]byte, 64<<10)
+		for {
+			n, from, err := front.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			far := flows[from.String()]
+			if far == nil {
+				far, err = net.DialUDP("udp4", nil, to.(*net.UDPAddr))
+				check(err)
+				far.SetReadBuffer(4 << 20)
+				flows[from.String()] = far
+				go func() {
+					buf := make([]byte, 64<<10)
+					for {
+						n, err := far.Read(buf)
+						if err != nil {
+							return
+						}
+						l.down.send(buf[:n], func(b []byte) { front.WriteToUDP(b, from) })
+					}
+				}()
+			}
+			l.up.send(buf[:n], func(b []byte) { far.Write(b) })
+		}
+	}()
+	return l
+}
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rtclab:", err)
+		os.Exit(1)
+	}
+}
+
+// turnFor is a relay, and what a browser is told of it.
+func turnFor() (net.Addr, string, string) {
+	raw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	check(err)
+	_, err = turn.NewServer(turn.ServerConfig{Realm: "novra", AuthHandler: turn.LongTermTURNRESTAuthHandler("a-shared-secret", nil),
+		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: raw,
+			RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1"},
+			PermissionHandler:     func(net.Addr, net.IP) bool { return true }}}})
+	check(err)
+	user, pass, err := turn.GenerateLongTermTURNRESTCredentials("a-shared-secret", "novra", 24*time.Hour)
+	check(err)
+	return raw.LocalAddr(), user, pass
+}
+
+func servers(at net.Addr, user, pass string) string {
+	b, _ := json.Marshal([]map[string]any{{"urls": []string{fmt.Sprintf("turn:%s?transport=udp", at)}, "username": user, "credential": pass}})
+	return string(b)
+}
+
+// rawPage takes or sends what it is told to, again and again.
+const rawPage = `<!doctype html><script>
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  for (;;) {
+    const r = await fetch('/next');
+    const job = await r.json();
+    if (job.over) return;
+    const said = await new Promise(async (done) => {
+      const began = performance.now();
+      const pc = new RTCPeerConnection(job.config);
+      const dc = pc.createDataChannel('data');
+      dc.binaryType = 'arraybuffer';
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const a = await fetch('/answer', {method: 'POST', body: offer.sdp});
+      let got = 0, asked = 0; const at = [];
+      dc.onopen = () => {
+        asked = performance.now();
+        const h = new DataView(new ArrayBuffer(8)); h.setUint32(0, job.size); h.setUint32(4, job.up ? 1 : 0); dc.send(h.buffer);
+        if (job.up) { const b = new Uint8Array(16384); for (let i = 0; i < job.size; i += 16384) dc.send(b); }
+      };
+      const over = (s) => { const now = performance.now(); pc.close(); done({said: s, connected: (asked - began) / 1000, took: (now - asked) / 1000, got, at}); };
+      dc.onmessage = (e) => { got += e.data.byteLength; const q = Math.floor((performance.now() - asked) / 250); while (at.length <= q) at.push(0); at[q] += e.data.byteLength;
+        if (job.up || got >= job.size) over('ok'); };
+      setTimeout(() => over('timeout ' + pc.iceConnectionState + ' ' + dc.readyState), job.most);
+      await pc.setRemoteDescription({type: 'answer', sdp: await a.text()});
+    });
+    await fetch('/result', {method: 'POST', body: JSON.stringify(said)});
+  }
+})();
+</script>`
+
+const wayPage = `<!doctype html><script>
+%s
+const events = new EventSource('/events');
+const queue = []; let busy = false;
+const flush = async () => { if (busy) return; busy = true;
+  while (queue.length) { const batch = queue.splice(0, queue.length); await fetch('/told', {method: 'POST', body: JSON.stringify(batch)}); }
+  busy = false; };
+const port = {postMessage: (s) => { queue.push(s); flush(); }};
+events.onmessage = (e) => port.onmessage({data: e.data});
+novraRTC(port);
+</script>`
+
+// chrome shows a page to Chrome until the returned function is called.
+func chrome(mux *http.ServeMux) func() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	check(err)
+	go http.Serve(ln, mux)
+	dir, err := os.MkdirTemp("", "chrome")
+	check(err)
+	name := os.Getenv("NOVRA_CHROME")
+	if name == "" {
+		name = "google-chrome"
+	}
+	cmd := exec.Command(name, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--allow-loopback-in-peer-connection",
+		"--user-data-dir="+dir, fmt.Sprintf("http://%s/", ln.Addr()))
+	cmd.Env = append(os.Environ(), "NO_PROXY=*", "no_proxy=*")
+	check(cmd.Start())
+	return func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+		ln.Close()
+		os.RemoveAll(dir)
+	}
+}
+
+type result struct {
+	Said      string    `json:"said"`
+	Connected float64   `json:"connected"`
+	Took      float64   `json:"took"`
+	Got       int       `json:"got"`
+	At        []float64 `json:"at,omitempty"`
+}
+
+// most is how long a download may take.
+const most = 180 * time.Second
+
+func serveRaw(_ context.Context, c net.Conn) {
+	defer c.Close()
+	var h [8]byte
+	if _, err := io.ReadFull(c, h[:]); err != nil {
+		return
+	}
+	n := int(binary.BigEndian.Uint32(h[:]))
+	if binary.BigEndian.Uint32(h[4:]) == 1 {
+		io.CopyN(io.Discard, c, int64(n))
+		c.Write([]byte("took it"))
+		io.Copy(io.Discard, c)
+		return
+	}
+	b := make([]byte, 32<<10)
+	for n > 0 {
+		m, err := c.Write(b[:min(n, len(b))])
+		if err != nil {
+			return
+		}
+		n -= m
+	}
+	io.Copy(io.Discard, c)
+}
+
+func raw() []result {
+	cert, err := rtc.NewCertificate(24 * time.Hour)
+	check(err)
+	fp, _ := rtc.ParseFingerprint(rtc.Fingerprint(cert.Certificate[0]))
+	creds := rtc.NewCredentials()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	check(err)
+	srv := &rtc.Server{Credentials: creds, Certificate: cert, Handle: serveRaw}
+	go srv.Serve(context.Background(), pc)
+	at := pc.LocalAddr()
+	var l *line
+	var user, pass string
+	if *relay {
+		var t net.Addr
+		t, user, pass = turnFor()
+		l = newLine(t, rand.Uint64())
+	} else {
+		l = newLine(at, rand.Uint64())
+		at = l.front.LocalAddr()
+	}
+	var all []result
+	if *client == "chrome" {
+		results, left, done := make(chan result, 1), *runs, make(chan bool)
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, rawPage) })
+		mux.HandleFunc("/next", func(w http.ResponseWriter, r *http.Request) {
+			if left--; left < 0 {
+				io.WriteString(w, `{"over":true}`)
+				close(done)
+				return
+			}
+			cfg := "{}"
+			if *relay {
+				cfg = fmt.Sprintf(`{"iceServers":%s,"iceTransportPolicy":"relay"}`, servers(l.front.LocalAddr(), user, pass))
+			}
+			fmt.Fprintf(w, `{"config":%s,"size":%d,"up":%v,"most":%d}`, cfg, *size, *up, most.Milliseconds())
+		})
+		mux.HandleFunc("/answer", func(w http.ResponseWriter, r *http.Request) {
+			offer, _ := io.ReadAll(r.Body)
+			io.WriteString(w, rtc.Answer(creds, fp, netip.MustParseAddrPort(at.String()), rtc.OfferMid(string(offer))))
+		})
+		mux.HandleFunc("/result", func(w http.ResponseWriter, r *http.Request) {
+			var x result
+			json.NewDecoder(r.Body).Decode(&x)
+			results <- x
+		})
+		stop := chrome(mux)
+		defer stop()
+		for range *runs {
+			select {
+			case x := <-results:
+				all = append(all, x)
+				show(x)
+			case <-time.After(most + 30*time.Second):
+				fmt.Println("the browser said nothing")
+				return all
+			}
+		}
+		<-done
+		return all
+	}
+	for range *runs {
+		x := result{Said: "ok"}
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		check(err)
+		var c *rtc.Stream
+		if *relay {
+			rel, err := turnc.Dial(ctx, turnc.OverUDP(sock, l.front.LocalAddr()), turnc.Credentials{Username: user, Password: pass}, pc.LocalAddr().(*net.UDPAddr))
+			if err == nil {
+				c, err = rtc.Dial(ctx, rel, pc.LocalAddr(), rtc.Peer{Credentials: creds, Fingerprint: fp})
+			}
+			if err != nil {
+				x.Said = err.Error()
+			}
+		} else if c, err = rtc.Dial(ctx, sock, at, rtc.Peer{Credentials: creds, Fingerprint: fp}); err != nil {
+			x.Said = err.Error()
+		}
+		cancel()
+		if c != nil {
+			x.Connected = time.Since(start).Seconds()
+			c.SetReadDeadline(time.Now().Add(most))
+			asked := time.Now()
+			var h [8]byte
+			binary.BigEndian.PutUint32(h[:], uint32(*size))
+			want := *size
+			if *up {
+				binary.BigEndian.PutUint32(h[4:], 1)
+				want = 1
+			}
+			c.Write(h[:])
+			if *up {
+				go func() {
+					b := make([]byte, 32<<10)
+					for n := *size; n > 0; {
+						m, err := c.Write(b[:min(n, len(b))])
+						if err != nil {
+							return
+						}
+						n -= m
+					}
+				}()
+			}
+			buf := make([]byte, 64<<10)
+			for x.Got < want {
+				n, err := c.Read(buf)
+				if err != nil {
+					x.Said = err.Error()
+					break
+				}
+				x.Got += n
+				q := int(time.Since(asked) / (250 * time.Millisecond))
+				for len(x.At) <= q {
+					x.At = append(x.At, 0)
+				}
+				x.At[q] += float64(n)
+			}
+			x.Took = time.Since(asked).Seconds()
+			c.Close()
+		}
+		all = append(all, x)
+		show(x)
+	}
+	return all
+}
+
+func show(x result) {
+	if *quiet {
+		return
+	}
+	fmt.Printf("   %-9s connected after %.2f s, %d bytes in %.2f s\n", x.Said, x.Connected, x.Got, x.Took)
+	if *trace {
+		for i, b := range x.At {
+			fmt.Printf(" %.0f", b/1000)
+			if i%20 == 19 {
+				fmt.Println()
+			}
+		}
+		fmt.Println()
+	}
+}
+
+// --- the whole way ---
+
+type told struct {
+	Downloads []float64 `json:"downloads,omitempty"` // seconds of each
+	Waits     []float64 `json:"waits,omitempty"`     // of the messages beside downloads
+	Alone     []float64 `json:"alone,omitempty"`     // of those with nothing beside
+	Connected float64   `json:"connected"`
+	KBs       float64   `json:"kbs,omitempty"` // of the downloads beside messages
+	Said      string    `json:"said,omitempty"`
+}
+
+func way() told {
+	dir, err := os.MkdirTemp("", "rtclab")
+	check(err)
+	defer os.RemoveAll(dir)
+	secret, _, err := server.GenerateKey()
+	check(err)
+	check(os.WriteFile(filepath.Join(dir, "server.key"), []byte(server.FormatKey(secret)+"\n"), 0o600))
+	sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	check(err)
+	port := sock.LocalAddr().(*net.UDPAddr).Port
+	sock.Close()
+	one, err := server.NewUser("one")
+	check(err)
+	// The way alone: the routing's own rules keep what is private closed, which is where all is here.
+	file := &server.File{Address: "127.0.0.1", Exit: server.Exit{AllowPrivate: true}, Users: []server.User{one}, State: "state.json",
+		Inbounds: []server.Inbound{{Type: server.InboundWebRTC, Listen: fmt.Sprintf("127.0.0.1:%d", port), Address: "127.0.0.1", User: "abcd", Secret: "aLongEnoughIcePassword24"}}}
+	conf := filepath.Join(dir, "server.json")
+	check(file.WriteFile(conf))
+	level := slog.LevelError
+	if os.Getenv("LAB_LOG") != "" {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	s, err := server.Open(conf, logger.With("end", "server"))
+	check(err)
+	go s.Run(context.Background())
+	link, err := s.UserLink("one")
+	check(err)
+	p, err := config.DecodeLink(link)
+	check(err)
+	last := p.Chains[len(p.Chains)-1]
+	at := net.Addr(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	var l *line
+	var o map[string]any
+	check(json.Unmarshal(last.Session.Options, &o))
+	if *relay {
+		t, user, pass := turnFor()
+		l = newLine(t, rand.Uint64())
+		var rs any
+		json.Unmarshal([]byte(servers(l.front.LocalAddr(), user, pass)), &rs)
+		o["relays"] = rs
+	} else {
+		l = newLine(at, rand.Uint64())
+		o["server"] = l.front.LocalAddr().String()
+	}
+	rawOptions, _ := json.Marshal(o)
+	st := *last.Session
+	st.Options = rawOptions
+	last.Session = &st
+
+	env := transport.Env{Logger: logger.With("end", "client")}
+	if *client == "chrome" {
+		msgs := make(chan string, 1024)
+		host := hostrtc.NewPort(func(m string) error { msgs <- m; return nil })
+		var mu sync.Mutex
+		ready := make(chan struct{})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, wayPage, hostrtc.Script()) })
+		mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			f := w.(http.Flusher)
+			f.Flush()
+			close(ready)
+			for {
+				select {
+				case m := <-msgs:
+					fmt.Fprintf(w, "data: %s\n\n", m)
+					f.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		})
+		mux.HandleFunc("/told", func(w http.ResponseWriter, r *http.Request) {
+			var batch []string
+			json.NewDecoder(r.Body).Decode(&batch)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, m := range batch {
+				host.Told(m)
+			}
+		})
+		stop := chrome(mux)
+		defer stop()
+		select {
+		case <-ready:
+		case <-time.After(60 * time.Second):
+			return told{Said: "the browser did not come"}
+		}
+		env.RTC = func(ctx context.Context, answer, servers string) (net.Conn, error) { return host.Bridge.Dial(ctx, answer, servers) }
+	}
+
+	// What the user reaches through the way: one that gives as many bytes as it is asked for, one that says again what it is told.
+	gives, err := net.Listen("tcp", "127.0.0.1:0")
+	check(err)
+	go func() {
+		for {
+			c, err := gives.Accept()
+			if err != nil {
+				return
+			}
+			go serveRaw(context.Background(), c)
+		}
+	}()
+	again, err := net.Listen("tcp", "127.0.0.1:0")
+	check(err)
+	go func() {
+		for {
+			c, err := again.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); io.Copy(c, c) }()
+		}
+	}()
+
+	var t told
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ch, err := chain.Build(ctx, builtin.Registry(), env, last)
+	cancel()
+	if err != nil {
+		t.Said = err.Error()
+		return t
+	}
+	defer ch.Close()
+	d, err := ch.Dialer()
+	check(err)
+	dial := func(to net.Addr) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		a, err := transport.ParseAddress(to.String())
+		check(err)
+		return d.DialStream(ctx, a)
+	}
+	take := func(n int, until <-chan struct{}) (float64, int, error) {
+		c, err := dial(gives.Addr())
+		if err != nil {
+			return 0, 0, err
+		}
+		defer c.Close()
+		began := time.Now()
+		var h [8]byte
+		binary.BigEndian.PutUint32(h[:], uint32(n))
+		c.Write(h[:])
+		got := 0
+		if until != nil {
+			go func() { <-until; c.Close() }()
+		} else {
+			c.SetReadDeadline(time.Now().Add(most))
+		}
+		buf := make([]byte, 64<<10)
+		for got < n {
+			m, err := c.Read(buf)
+			got += m
+			if err != nil {
+				if until != nil {
+					break
+				}
+				return 0, got, err
+			}
+		}
+		return time.Since(began).Seconds(), got, nil
+	}
+	talk := func(long time.Duration) []float64 {
+		c, err := dial(again.Addr())
+		if err != nil {
+			t.Said = err.Error()
+			return nil
+		}
+		defer c.Close()
+		n := int(long / *pings)
+		at := make([]time.Time, n)
+		waits := make([]float64, n)
+		for i := range waits {
+			waits[i] = -1
+		}
+		var mu sync.Mutex
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b := make([]byte, 100)
+			for i := range n {
+				if _, err := io.ReadFull(c, b); err != nil {
+					return
+				}
+				mu.Lock()
+				waits[i] = time.Since(at[i]).Seconds()
+				mu.Unlock()
+			}
+		}()
+		for i := range n {
+			mu.Lock()
+			at[i] = time.Now()
+			mu.Unlock()
+			c.Write(bytes.Repeat([]byte{byte(i)}, 100))
+			time.Sleep(*pings)
+		}
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(waits)
+	}
+	// One word, to have the session there.
+	if c, err := dial(again.Addr()); err == nil {
+		c.Write([]byte("x"))
+		io.ReadFull(c, make([]byte, 1))
+		c.Close()
+	}
+	t.Connected = time.Since(start).Seconds()
+	if *mode == "kept" {
+		for range *runs {
+			s, _, err := take(*size, nil)
+			if err != nil {
+				t.Said = err.Error()
+				break
+			}
+			t.Downloads = append(t.Downloads, s)
+			time.Sleep(2 * time.Second)
+		}
+		return t
+	}
+	if *bare {
+		t.Alone = talk(*words)
+		return t
+	}
+	s0, _, err := take(*size, nil)
+	if err != nil {
+		t.Said = err.Error()
+	}
+	t.Downloads = append(t.Downloads, s0)
+	if *words > 0 {
+		stop, over := make(chan struct{}), make(chan int, 1)
+		began := time.Now()
+		go func() {
+			_, got, _ := take(1<<31-1, stop)
+			over <- got
+		}()
+		time.Sleep(3 * time.Second)
+		t.Waits = talk(*words)
+		close(stop)
+		t.KBs = float64(<-over) / 1000 / time.Since(began).Seconds()
+	}
+	return t
+}
+
+func q(v []float64, share float64) float64 {
+	if len(v) == 0 {
+		return 0
+	}
+	v = slices.Clone(v)
+	for i := range v {
+		if v[i] < 0 {
+			v[i] = 999
+		}
+	}
+	slices.Sort(v)
+	return v[min(len(v)-1, int(share*float64(len(v))))]
+}
+
+func main() {
+	flag.Parse()
+	if *stands != "" {
+		a, b, _ := strings.Cut(*stands, "/")
+		standsEvery, _ = time.ParseDuration(a)
+		standsFor, _ = time.ParseDuration(b)
+	}
+	if *cpu != "" {
+		f, err := os.Create(*cpu)
+		check(err)
+		pprof.StartCPUProfile(f)
+		defer pprof.StopCPUProfile()
+	}
+	write := func(v any) {
+		if *out == "" {
+			return
+		}
+		b, _ := json.Marshal(map[string]any{"label": *label, "client": *client, "mode": *mode, "relay": *relay, "rate": *rate, "rtt": rtt.String(), "loss": *loss,
+			"queue": queue.String(), "size": *size, "upload": *up, "stands": *stands, "got": v})
+		f, err := os.OpenFile(*out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		check(err)
+		f.Write(append(b, '\n'))
+		f.Close()
+	}
+	name := fmt.Sprintf("%-8s %-6s %-4s %s %g KB/s %v %g %%", *label, *client, *mode, map[bool]string{true: "relay ", false: "direct"}[*relay], *rate, *rtt, *loss)
+	if *mode == "raw" {
+		all := raw()
+		var took []string
+		for _, x := range all {
+			if s := fmt.Sprintf("%.2f", x.Took); x.Said == "ok" {
+				took = append(took, s)
+			} else {
+				took = append(took, x.Said)
+			}
+			write(x)
+		}
+		fmt.Printf("%s: %d KB in %s s\n", name, *size/1024, strings.Join(took, ", "))
+		return
+	}
+	t := way()
+	write(t)
+	var took []string
+	for _, x := range t.Downloads {
+		took = append(took, fmt.Sprintf("%.2f", x))
+	}
+	fmt.Printf("%s: connected after %.2f s; %d KB in %s s", name, t.Connected, *size/1024, strings.Join(took, ", "))
+	if len(t.Waits) > 0 {
+		fmt.Printf("; %.0f KB/s, and beside that %d messages, mid %.2f, 90 %% %.2f, 95 %% %.2f, worst %.2f s", t.KBs, len(t.Waits), q(t.Waits, .5), q(t.Waits, .9), q(t.Waits, .95), q(t.Waits, 1))
+	}
+	if len(t.Alone) > 0 {
+		fmt.Printf("; %d messages alone, mid %.2f, 95 %% %.2f, worst %.2f s", len(t.Alone), q(t.Alone, .5), q(t.Alone, .95), q(t.Alone, 1))
+	}
+	fmt.Println(t.Said)
+}

@@ -221,3 +221,21 @@ proxy.
 Whose resolver the system asks while the device is up is counted on the physical adapter:
 `move/windows/names.py FOLDER now names` with `pktmon`, by .NET, `Resolve-DnsName`, curl and Edge, and
 `move/mac/names.py` with tcpdump. `move/windows/names.yml` says how to run both on GitHub's machines.
+
+For core v0.110.0, `six/linux.py` has the server in a network of its own (`SERVER6=has|none|docker|dead`: with
+IPv6, without, as in a container, or with some that leads nowhere), the first pages after connecting (`FRESH`),
+HTTP pages one after another whose site ends first (`REUSE`), and very many destinations of datagrams at once
+(`FLOOD`); `six.yml` runs all that on GitHub's machines beside the version before, and `six/android.sh` a phone's
+WebView, from a branch of the app. `rtc/` is the WebRTC way over a line that loses packets: `build.sh NAME CORE`
+makes `bin/rtclab-NAME`, which has real Chrome or the core's own client take so many bytes over a line made up in
+it (`-client chrome|core -rate 1250 -rtt 100ms -loss 5 -relay`), through a data channel alone, or with `-mode way`
+through the whole way with words beside; `lines.sh` goes through many lines with two builds by turns, `used.py`
+says what the processor did. `rtc/android.sh` is the app on an emulator, its WebView's own WebRTC, with servers of
+two versions behind such a line (`line.go.txt`); `android.yml` is the workflow that ran it on a branch of the app.
+`WAYS=webrtc,webrtc-relay down/beside.py` has the thin line with messages, names and TLS beside downloads.
+
+**To know:** Chrome's own SCTP sends its request again after a second where that was lost: at 3 % one download in
+thirty begins so late, whatever the server does. On an emulator of Android 11 `nc` leaves the last kilobytes out
+once it has said all it has to say itself. And the WebView that Android 11 came with (83) opens no data channel at
+all: see the notes.
+

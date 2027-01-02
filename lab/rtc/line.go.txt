@@ -1,0 +1,104 @@
+// A line in front of a UDP port: so many KB a second each way, so long there and back, and of each
+// hundred packets as many lost as a file says, which is read again and again.
+//
+//	line -listen 0.0.0.0:7890 -to 127.0.0.1:7882 -rate 1250 -rtt 100ms -loss FILE
+package main
+
+import (
+	"flag"
+	"log"
+	"math/rand/v2"
+	"net"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type pipe struct {
+	mu   sync.Mutex
+	free time.Time
+	to   chan item
+}
+
+type item struct {
+	at time.Time
+	b  []byte
+	do func([]byte)
+}
+
+func main() {
+	listen, to := flag.String("listen", "", ""), flag.String("to", "", "")
+	rate := flag.Float64("rate", 1250, "KB a second")
+	rtt, queue := flag.Duration("rtt", 100*time.Millisecond, ""), flag.Duration("queue", 200*time.Millisecond, "")
+	file := flag.String("loss", "", "the file that says how many of a hundred are lost")
+	flag.Parse()
+	var loss atomic.Uint64
+	go func() {
+		for ; ; time.Sleep(200 * time.Millisecond) {
+			b, _ := os.ReadFile(*file)
+			if v, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64); err == nil {
+				loss.Store(uint64(v * 1000))
+			}
+		}
+	}()
+	pipes := func() *pipe {
+		p := &pipe{to: make(chan item, 1<<16)}
+		go func() {
+			for it := range p.to {
+				time.Sleep(time.Until(it.at))
+				it.do(it.b)
+			}
+		}()
+		return p
+	}
+	send := func(p *pipe, b []byte, do func([]byte)) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		now := time.Now()
+		if p.free.Before(now) {
+			p.free = now
+		}
+		if p.free.Sub(now) > *queue {
+			return
+		}
+		p.free = p.free.Add(time.Duration(float64(len(b)+28) / (*rate * 1000) * float64(time.Second)))
+		if rand.Uint64N(100000) >= loss.Load() {
+			p.to <- item{p.free.Add(*rtt / 2), slices.Clone(b), do}
+		}
+	}
+	front, err := net.ListenPacket("udp4", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	up, down := pipes(), pipes()
+	flows := map[string]net.Conn{}
+	b := make([]byte, 64<<10)
+	for {
+		n, from, err := front.ReadFrom(b)
+		if err != nil {
+			log.Fatal(err)
+		}
+		far := flows[from.String()]
+		if far == nil {
+			if far, err = net.Dial("udp4", *to); err != nil {
+				log.Fatal(err)
+			}
+			flows[from.String()] = far
+			go func() {
+				b := make([]byte, 64<<10)
+				for {
+					n, err := far.Read(b)
+					if err != nil {
+						continue // nobody there yet
+					}
+					send(down, b[:n], func(b []byte) { front.WriteTo(b, from) })
+				}
+			}()
+		}
+		send(up, b[:n], func(b []byte) { far.Write(b) })
+	}
+}

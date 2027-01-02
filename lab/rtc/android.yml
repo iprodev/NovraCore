@@ -1,0 +1,74 @@
+name: try
+on:
+  push:
+    branches: [core-three-try]
+permissions:
+  contents: read
+jobs:
+  rtc:
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30]
+        settings: ["", "ways.browser off"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: the app and the server as released, and the server on the new core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.96.0 -p Novra-x86_64.apk -D released
+          gh release view v0.81.0 -R iprodev/NovraServer --json assets --jq '.assets[].name'
+          gh release download v0.81.0 -R iprodev/NovraServer -p novra-server-linux-amd64 -D released
+          cd released && for f in *.tar.gz; do if [ -f "$f" ]; then tar xzf "$f"; fi; done; cd ..
+          old=$(find released -type f -name 'novra-server*' ! -name '*.gz' ! -name '*.sha256' | head -n 1)
+          chmod +x "$old" && mv "$old" released/server-109
+          go build -o released/server-now github.com/iprodev/novraserver/cmd/novra-server
+          released/server-109 version; released/server-now version
+      - name: an emulator
+        run: |
+          set -euo pipefail
+          # The runner's user may use the machine's virtualisation.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-${{ matrix.api }};default;x86_64"
+          "$tools/sdkmanager" --install emulator platform-tools "$image" | grep -v "^\[" || true
+          test -d "$ANDROID_HOME/system-images/android-${{ matrix.api }}/default/x86_64"
+          # One place for the device, said to both tools: left to
+          # themselves they do not agree on where it is.
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$tools/avdmanager" create avd --force -n novra -k "$image"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          log="$RUNNER_TEMP/emulator.log"
+          ls -l /dev/kvm
+          "$emulator" -accel-check || true
+          nohup "$emulator" -avd novra -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$log" 2>&1 &
+          pid=$!
+          "$adb" start-server
+          up=
+          for _ in $(seq 1 200); do
+            if ! kill -0 "$pid" 2>/dev/null; then echo "the emulator ended"; break; fi
+            if [ "$("$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then up=yes; break; fi
+            sleep 3
+          done
+          if [ -z "$up" ]; then
+            "$adb" devices || true
+            tail -n 60 "$log"
+            exit 1
+          fi
+          echo "Android $("$adb" shell getprop ro.build.version.release | tr -d '\r') is up"
+      - name: a megabyte over a line that loses packets
+        env:
+          SETTINGS: ${{ matrix.settings }}
+          ROUNDS: 1
+        run: PATH="$ANDROID_HOME/platform-tools:$PATH" scripts/rtc/android.sh released/Novra-x86_64.apk 109=released/server-109 now=released/server-now
