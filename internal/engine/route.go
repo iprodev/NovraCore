@@ -104,6 +104,9 @@ func (r *routed) tunnelFor(ctx context.Context, d router.Decision) (*outbound, e
 }
 
 func (r *routed) dialStream(ctx context.Context, q router.Query) (net.Conn, error) {
+	if err := notForGuests(ctx, q.Dst); err != nil {
+		return nil, err
+	}
 	if madeUp(q.Dst) {
 		named, ok := byName(q)
 		switch {
@@ -177,6 +180,9 @@ var errWhichWay = errors.New("a QUIC connection goes on, and which way it went i
 // would begin it anew, without the whole name perhaps, and that would go by its
 // address.
 func (r *routed) dialPacket(ctx context.Context, q router.Query, goesOn bool) (net.PacketConn, error) {
+	if err := notForGuests(ctx, q.Dst); err != nil {
+		return nil, err
+	}
 	if r.falsePacket(q.Dst) {
 		return nil, errFalseAddress
 	}

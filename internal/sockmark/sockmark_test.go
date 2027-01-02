@@ -4,6 +4,7 @@ package sockmark
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strconv"
@@ -98,4 +99,39 @@ func TestEachFromAPortOfItsOwn(t *testing.T) {
 	if from(context.Background()) == 0 {
 		t.Error("from no port")
 	}
+}
+
+// To an address that is shunned nothing is connected, whether it is named or what a name leads
+// to, over TCP and UDP; to another it is.
+func TestShunning(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	ctx := Shunning(t.Context(), func(a netip.Addr) bool {
+		return a == netip.MustParseAddr("127.0.0.1") || a == netip.MustParseAddr("::1")
+	})
+	for _, network := range []string{"tcp", "udp"} {
+		for _, host := range []string{"127.0.0.1", "localhost", "::ffff:127.0.0.1"} {
+			if conn, err := Dialer().DialContext(ctx, network, net.JoinHostPort(host, port)); err == nil {
+				conn.Close()
+				t.Errorf("%s to %s: connected", network, host)
+			} else if !errors.Is(err, ErrShunned) && host != "localhost" {
+				t.Errorf("%s to %s: %v", network, host, err)
+			}
+		}
+	}
+	all, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer all.Close()
+	_, port, _ = net.SplitHostPort(all.Addr().String())
+	conn, err := Dialer().DialContext(ctx, "tcp4", "127.0.0.2:"+port)
+	if err != nil {
+		t.Skip("this system has one loopback address alone")
+	}
+	conn.Close()
 }

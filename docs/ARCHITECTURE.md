@@ -302,15 +302,35 @@ stages up, validates the chain, builds it bottom-up and warms it.
   browser started for it, 9 to 15 were slow or did not come, and now none or one; and
   where an application sent to 1,290 destinations within two seconds, as one for torrents
   does, no page came after it, and now all do.
-- **SOCKS5** with `CONNECT` and `UDP ASSOCIATE` (implemented), and
-  **HTTP CONNECT** (planned), for per-app use and for sharing over the LAN.
+- **SOCKS5** with `CONNECT` and `UDP ASSOCIATE`, and an **HTTP** proxy beside
+  it, off unless asked for, for per-app use and for sharing over the LAN.
   With `UDP ASSOCIATE` every destination a client sends to gets a flow of its
   own through the tunnel, up to 64 at a time and closed after a minute of
   silence; answers come only from where datagrams were sent. Fragments are
   not supported.
 - **LAN sharing** binds the proxy to a chosen address. It is off by default
   and requires a username and password (RFC 1929):
-  `novra connect -listen 0.0.0.0:1080 -auth USER:PASSWORD`.
+  `novra connect -listen 0.0.0.0:1080 -auth USER:PASSWORD`. Or `open` is said
+  (`"socks5": {"listen": "0.0.0.0:10808", "open": true}`, and the same for
+  `http`; core v0.111.0), for devices whose Wi-Fi settings have no place for a
+  password, as Android's: leaving the password out opens nothing. An open proxy
+  (`internal/engine/proxies.go`)
+  - answers what comes to the device's addresses on private networks, and not
+    what comes to one on a mobile network, whose other subscribers may reach it
+    there, nor to one of the internet's. Which are a mobile network's, the phone
+    says (`Host.Addresses`); what counts is the device's own address that the
+    connection came to, not where it came from.
+  - takes another device everywhere but to this one: loopback, `localhost` and
+    the device's own addresses are refused, named as they are or found for a
+    name that the rules send directly (`sockmark.Shunning`). Its own programs
+    are no other device.
+
+  Both proxies open, change and close with `settings.put`, without the
+  connection being made anew; what went over one that changes ends, and nothing
+  else. Where applications go through the tunnel device, one whose port another
+  program has does not stop the connection, and is tried again every two
+  seconds: most often it is another VPN's, which ends as this one takes its
+  place.
 
 ### 5.2 DNS inside the tunnel
 
@@ -611,8 +631,9 @@ Novra's own server (a SOCKS5 proxy, WARP) is looked at by itself.
 What is reached directly does not wait for the tunnel: it works while the
 engine is connecting or reconnecting. A name reached directly is looked up by
 the system's resolver, as any direct connection is. Putting `private` in
-`direct` on a proxy other devices can use lets them reach this device's own
-services and its local network through it.
+`direct` on a proxy other devices can use lets them reach its local network
+through it, and, where the proxy asks for a password, this device's own
+services; an open one never takes them there (§5.1).
 
 On Android the router will also match on the app (planned).
 

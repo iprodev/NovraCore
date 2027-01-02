@@ -5,11 +5,14 @@
 package mobile
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,12 +34,13 @@ type phone struct {
 	t    *testing.T
 	apps *testpeer.Apps
 
-	mu       sync.Mutex
-	asked    []string
-	events   []string
-	refuse   error
-	resolver string
-	network  string
+	mu        sync.Mutex
+	asked     []string
+	events    []string
+	refuse    error
+	resolver  string
+	addresses string
+	network   string
 }
 
 func (p *phone) OpenTun(name string, mtu int, address4, address6, dns string) (int, error) {
@@ -86,6 +90,12 @@ func (p *phone) Network() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.network
+}
+
+func (p *phone) Addresses() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.addresses
 }
 
 func (p *phone) Event(event string) {
@@ -355,5 +365,118 @@ func TestTheLogOfTheAppHasWhatTheControlAPITells(t *testing.T) {
 		if strings.Contains(e, "a-secret-token") {
 			t.Errorf("the log gives the subscription away: %s", e)
 		}
+	}
+}
+
+// Sharing without a password is turned on and off while the phone is connected: at once, and an
+// application's download goes on through both. What comes to the phone's address on the mobile
+// network is not answered.
+func TestSharingAtOnce(t *testing.T) {
+	apps, err := testpeer.NewApps(netip.MustParseAddr("198.18.110.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer apps.Close()
+	exits := testpeer.NewExits()
+	registry := transport.NewRegistry()
+	for _, spec := range []transport.Spec{carrier.DirectSpec, exits.Spec()} {
+		if err := registry.Register(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := &phone{t: t, apps: apps, network: "mobile 432-11", addresses: "127.0.0.1, 127.0.0.5,mobile 127.0.0.9,mobile fe80::1%rmnet0, nonsense"}
+	s, err := start(t.TempDir(), host, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	put := func(settings config.Settings) error {
+		raw, _ := json.Marshal(map[string]any{"settings": settings})
+		_, err := s.Call("settings.put", string(raw))
+		return err
+	}
+	var settings config.Settings
+	out, _ := s.Call("settings.get", "")
+	if err := json.Unmarshal([]byte(out), &settings); err != nil {
+		t.Fatal(err)
+	}
+	settings.Health.Targets = []string{"health.test:443"}
+	settings.TUN.DNS = []string{"tcp://198.51.100.99"}
+	if err := put(settings); err != nil {
+		t.Fatal(err)
+	}
+	link, _ := config.EncodeLink(testpeer.ExitsProfile("home", "a"))
+	for method, params := range map[string]string{"profiles.import": `{"link":` + strconv.Quote(link) + `}`} {
+		if _, err := s.Call(method, params); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Call("engine.connect", `{"profile":"home"}`); err != nil {
+		t.Fatal(err)
+	}
+	host.await("connected")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	own, err := apps.DialContext(ctx, "tcp", "echo.test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+	own.SetDeadline(time.Now().Add(30 * time.Second))
+	goesOn := func(when string) {
+		t.Helper()
+		got := make([]byte, 5)
+		own.Write([]byte("novra"))
+		if _, err := io.ReadFull(own, got); err != nil || string(got) != "novra" {
+			t.Fatalf("the phone's own connection %s: %q, %v", when, got, err)
+		}
+	}
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := free.Addr().(*net.TCPAddr).Port
+	free.Close()
+	shares := settings
+	shares.HTTP = config.HTTPSettings{Listen: "0.0.0.0:" + strconv.Itoa(port), Open: true}
+	asks := func(at string) (string, error) {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(at, strconv.Itoa(port)), time.Second)
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		io.WriteString(conn, "CONNECT echo.test:80 HTTP/1.1\r\nHost: echo.test:80\r\n\r\n")
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		return line, err
+	}
+	for range 2 {
+		begun := time.Now()
+		if err := put(shares); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := asks("127.0.0.5"); err != nil || !strings.Contains(line, " 200 ") || time.Since(begun) > time.Second {
+			t.Fatalf("turned on: %q, %v, after %v", line, err, time.Since(begun))
+		}
+		if line, err := asks("127.0.0.9"); err == nil {
+			t.Fatalf("at the mobile network's address: %q", line)
+		}
+		goesOn("once it was turned on")
+		if err := put(settings); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := asks("127.0.0.5"); err == nil {
+			t.Fatalf("turned off: %q", line)
+		}
+		goesOn("once it was turned off")
+	}
+	// A password left out opens nothing.
+	shares.HTTP.Open = false
+	if err := put(shares); err == nil || !strings.Contains(err.Error(), "needs a username and a password") {
+		t.Errorf("neither a password nor the word for none: %v", err)
+	}
+	if line, err := asks("127.0.0.5"); err == nil {
+		t.Errorf("and it is open: %q", line)
 	}
 }

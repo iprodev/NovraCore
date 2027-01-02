@@ -5,6 +5,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 )
 
 // ErrNoSystemProxy is why a session whose settings ask for the system's
@@ -32,13 +33,8 @@ type heldProxy struct {
 // called from the run loop alone.
 func (e *Engine) holdSystemProxy(s *session) error {
 	var want ProxyAddrs
-	if s != nil && s.settings.SystemProxy {
-		if s.httpListener != nil {
-			want.HTTP = s.httpListener.Addr().String()
-		}
-		if s.listener != nil {
-			want.SOCKS = s.listener.Addr().String()
-		}
+	if s != nil && s.systemProxy {
+		want = ProxyAddrs{HTTP: here(s.http.addr()), SOCKS: here(s.socks.addr())}
 		if want == (ProxyAddrs{}) {
 			return errors.New("the system's proxy: the session has no proxy to point it at")
 		}
@@ -65,15 +61,20 @@ func (e *Engine) holdSystemProxy(s *session) error {
 	return nil
 }
 
+// here is how the system's own programs reach a proxy that listens at addr: one that is on
+// every address of the device, they reach on the loopback.
+func here(addr string) string {
+	if at, err := netip.ParseAddrPort(addr); err == nil && at.Addr().IsUnspecified() {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), at.Port()).String()
+	}
+	return addr
+}
+
 // closeListeners closes the session's proxies at once, so that the next
 // session finds their addresses free.
 func (s *session) closeListeners() {
-	if s.listener != nil {
-		s.listener.Close()
-	}
-	if s.httpListener != nil {
-		s.httpListener.Close()
-	}
+	s.socks.close()
+	s.http.close()
 	if s.tun != nil {
 		s.tun.close()
 	}

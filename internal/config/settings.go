@@ -358,10 +358,13 @@ type TUNSettings struct {
 type SOCKS5Settings struct {
 	// Listen is the address the proxy listens on, 127.0.0.1:1080 unless
 	// said otherwise; "off" for no proxy. An address other devices can
-	// reach needs a username and password.
+	// reach needs a username and password, or Open.
 	Listen   string `json:"listen"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
+	// Open says that other devices use the proxy without a username and a
+	// password. It has to be said: leaving those out opens nothing.
+	Open bool `json:"open,omitempty"`
 }
 
 // HTTPSettings configure the HTTP proxy the engine offers beside SOCKS5,
@@ -369,10 +372,12 @@ type SOCKS5Settings struct {
 type HTTPSettings struct {
 	// Listen is the address it listens on; "" or "off" for none (the
 	// default). An address other devices can reach needs a username and
-	// password.
+	// password, or Open.
 	Listen   string `json:"listen,omitempty"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
+	// Open is as SOCKS5Settings'.
+	Open bool `json:"open,omitempty"`
 }
 
 // On reports whether there is an HTTP proxy.
@@ -477,8 +482,11 @@ func (s *Settings) Validate() error {
 		if len(s.SOCKS5.Username) > 255 || len(s.SOCKS5.Password) > 255 {
 			return bad("socks5: a username and a password have at most 255 bytes")
 		}
-		if s.SOCKS5.Username == "" && !loopback(host) {
-			return bad("socks5.listen %s: an address other devices can reach needs a username and a password", s.SOCKS5.Listen)
+		if s.SOCKS5.Username != "" && s.SOCKS5.Open {
+			return bad("socks5: open to every device, and asking for a password: one of the two")
+		}
+		if s.SOCKS5.Username == "" && !s.SOCKS5.Open && !loopback(host) {
+			return bad("socks5.listen %s: an address other devices can reach needs a username and a password, or \"open\"", s.SOCKS5.Listen)
 		}
 	}
 	if s.Log.Level != "" && !slices.Contains(LogLevels, s.Log.Level) {
@@ -498,8 +506,11 @@ func (s *Settings) Validate() error {
 		if len(s.HTTP.Username) > 255 || len(s.HTTP.Password) > 255 || strings.Contains(s.HTTP.Username, ":") {
 			return bad("http: a username has no colon, and both have at most 255 bytes")
 		}
-		if s.HTTP.Username == "" && !loopback(host) {
-			return bad("http.listen %s: an address other devices can reach needs a username and a password", s.HTTP.Listen)
+		if s.HTTP.Username != "" && s.HTTP.Open {
+			return bad("http: open to every device, and asking for a password: one of the two")
+		}
+		if s.HTTP.Username == "" && !s.HTTP.Open && !loopback(host) {
+			return bad("http.listen %s: an address other devices can reach needs a username and a password, or \"open\"", s.HTTP.Listen)
 		}
 	}
 	if s.ConnectOnStart != "" && !idPattern.MatchString(s.ConnectOnStart) {

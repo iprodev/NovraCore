@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -18,7 +18,6 @@ import (
 	"github.com/iprodev/novracore/internal/chain"
 	"github.com/iprodev/novracore/internal/config"
 	"github.com/iprodev/novracore/internal/discover"
-	"github.com/iprodev/novracore/internal/httpproxy"
 	"github.com/iprodev/novracore/internal/logsum"
 	"github.com/iprodev/novracore/internal/names"
 	"github.com/iprodev/novracore/internal/noise"
@@ -26,7 +25,6 @@ import (
 	"github.com/iprodev/novracore/internal/redact"
 	"github.com/iprodev/novracore/internal/relay"
 	"github.com/iprodev/novracore/internal/router"
-	"github.com/iprodev/novracore/internal/socks5"
 	"github.com/iprodev/novracore/internal/transport"
 )
 
@@ -103,6 +101,11 @@ type Config struct {
 	// device is up, so that the routing into the device can leave them
 	// alone; zero where the device needs none.
 	Mark uint32
+	// Own, if set, returns the device's own addresses, for the proxies that
+	// ask for no password (proxies.go). Without it, or where it returns
+	// none, the system is asked, which does not tell which are a mobile
+	// network's.
+	Own func() []OwnAddress
 	// Resolvers, if set, returns the resolvers of the network the device
 	// is on, as host:port, for the names the routing rules send directly.
 	// Nil means what the system's files say.
@@ -312,6 +315,8 @@ type Engine struct {
 	// logGate to be logged anywhere (SetLogLevel).
 	logLevel, logGate slog.LevelVar
 
+	// self are the device's own addresses (proxies.go).
+	self     selfAddresses
 	commands chan command
 	events   chan event
 	// stopped is closed when Run returns.
@@ -369,10 +374,16 @@ type command struct {
 	// look asks what is connected; swap puts a chain in the place of
 	// the one that is (Faster); take gives the session the ways its
 	// profile has now (given.go).
-	look  chan<- lookReply
-	swap  *swapCommand
-	take  *takeCommand
-	reply chan error
+	look chan<- lookReply
+	swap *swapCommand
+	take *takeCommand
+	// proxies has the session's proxies be as these settings have them
+	// (ApplyProxies).
+	proxies *config.Settings
+	// proxiesOf opens those of that session that could not listen
+	// (keepServing).
+	proxiesOf *session
+	reply     chan error
 }
 
 type connectCommand struct {
@@ -429,6 +440,7 @@ func New(cfg Config) *Engine {
 		warpSearchTimeout: warpSearchTimeout,
 		searchEvery:       searchEvery,
 	}
+	e.self.ask, e.self.loop = cfg.Own, netip.Addr.IsLoopback
 	// What the engine logs, wherever it goes, names no address, and is
 	// as much as the settings ask (SetLogLevel).
 	e.logLevel.Set(slog.LevelInfo)
@@ -664,10 +676,12 @@ type session struct {
 	// left are the connections left for answering nothing (dead.go).
 	left left
 
-	listener net.Listener
-	// httpListener is the HTTP proxy's, if there is one.
-	httpListener net.Listener
-	chain        *chain.Chain
+	// socks and http are the proxies, and systemProxy whether the system's programs are
+	// pointed at them: the run loop's (proxies.go).
+	socks, http proxy
+	systemProxy bool
+	serving     atomic.Bool // keepServing is at it
+	chain       *chain.Chain
 	// router decides what goes through the tunnel; nil when everything
 	// does.
 	router *router.Router
@@ -836,12 +850,7 @@ func (e *Engine) Run(ctx context.Context) {
 					continue
 				}
 				e.mu.Lock()
-				if s.listener != nil {
-					e.status.SOCKS5 = s.listener.Addr().String()
-				}
-				if s.httpListener != nil {
-					e.status.HTTP = s.httpListener.Addr().String()
-				}
+				e.status.SOCKS5, e.status.HTTP = s.socks.addr(), s.http.addr()
 				if s.tun != nil {
 					e.status.TUN = s.tun.name
 				}
@@ -865,6 +874,34 @@ func (e *Engine) Run(ctx context.Context) {
 				s.take(c.take.profile)
 				e.noteHellos(s.held().ID, s.held().now())
 				c.reply <- nil
+
+			case c.proxies != nil:
+				if s == nil || state != StateConnecting && state != StateConnected && state != StateReconnecting {
+					c.reply <- nil
+					continue
+				}
+				changed, err := e.changeProxies(s, c.proxies)
+				if changed {
+					e.mu.Lock()
+					e.status.SOCKS5, e.status.HTTP = s.socks.addr(), s.http.addr()
+					e.mu.Unlock()
+					e.publishStatus()
+				}
+				c.reply <- err
+
+			case c.proxiesOf != nil:
+				if s != c.proxiesOf || s.ctx.Err() != nil {
+					c.reply <- nil
+					continue
+				}
+				opened, err := e.serveWaiting(s)
+				if opened {
+					e.mu.Lock()
+					e.status.SOCKS5, e.status.HTTP = s.socks.addr(), s.http.addr()
+					e.mu.Unlock()
+					e.publishStatus()
+				}
+				c.reply <- err
 
 			case c.swap != nil:
 				sw := c.swap
@@ -1085,21 +1122,14 @@ func (e *Engine) listen(s *session, kept *tunnelDevice) error {
 	s.others = e.othersFor(s)
 	e.keepGeoFresh(s)
 	fail := func(err error) error {
-		if s.listener != nil {
-			s.listener.Close()
-		}
-		if s.httpListener != nil {
-			s.httpListener.Close()
-		}
+		s.socks.close()
+		s.http.close()
 		if kept != nil {
 			kept.close()
 		}
 		return err
 	}
-	if err := e.serveSOCKS5(s); err != nil {
-		return fail(err)
-	}
-	if err := e.serveHTTP(s); err != nil {
+	if err := e.serveProxies(s); err != nil {
 		return fail(err)
 	}
 	if !s.settings.TUN.Enabled {
@@ -1145,66 +1175,12 @@ func (e *Engine) handOver(old *session, settings config.Settings) *tunnelDevice 
 		kept = old.tun
 		old.handedOver.Store(true)
 	}
-	if old.listener != nil {
-		old.listener.Close()
-	}
-	if old.httpListener != nil {
-		old.httpListener.Close()
-	}
+	old.socks.close()
+	old.http.close()
 	if old.tun != nil && kept == nil {
 		old.tun.close()
 	}
 	return kept
-}
-
-// serveHTTP opens the session's HTTP proxy, if the settings ask for one.
-func (e *Engine) serveHTTP(s *session) error {
-	settings := s.settings.HTTP
-	if !settings.On() {
-		return nil
-	}
-	ln, err := net.Listen("tcp", settings.Listen)
-	if err != nil {
-		return fmt.Errorf("the HTTP proxy cannot listen: %w", err)
-	}
-	s.httpListener = ln
-	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes}
-	proxy := &httpproxy.Server{Dialer: dial, Username: settings.Username, Password: settings.Password, Logger: e.log.With("component", "http"), Unmet: e.unmet}
-	s.work.Add(1)
-	go func() {
-		defer s.work.Done()
-		if err := proxy.Serve(s.ctx, ln); err != nil {
-			e.log.Error("the HTTP proxy stopped", "err", err)
-		}
-	}()
-	return nil
-}
-
-// serveSOCKS5 opens the session's proxy, if the settings ask for one.
-func (e *Engine) serveSOCKS5(s *session) error {
-	settings := s.settings.SOCKS5
-	if settings.Listen == config.SOCKS5Off {
-		return nil
-	}
-	ln, err := net.Listen("tcp", settings.Listen)
-	if err != nil {
-		return fmt.Errorf("the SOCKS5 proxy cannot listen: %w", err)
-	}
-	s.listener = ln
-	dial := &routed{router: s.routes, tunnel: e.out, others: s.others, connected: s.held().ID, log: e.log.With("component", "router"), c: &e.routes}
-	proxy := &socks5.Server{
-		Dialer: dial, PacketDialer: dial, Datagrams: e.out.carriesDatagrams,
-		Username: settings.Username, Password: settings.Password,
-		Logger: e.log.With("component", "socks5"), Unmet: e.unmet,
-	}
-	s.work.Add(1)
-	go func() {
-		defer s.work.Done()
-		if err := proxy.Serve(s.ctx, ln); err != nil {
-			e.log.Error("the SOCKS5 proxy stopped", "err", err)
-		}
-	}()
-	return nil
 }
 
 // What is waited for as it ends: closeMost, a chain that holds what only one

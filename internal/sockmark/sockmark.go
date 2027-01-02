@@ -23,6 +23,7 @@ package sockmark
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
@@ -74,6 +75,9 @@ func boundTo(address string) int {
 // that.
 func Dialer() *net.Dialer {
 	return &net.Dialer{Control: control, ControlContext: func(ctx context.Context, network, address string, c syscall.RawConn) error {
+		if err := shunned(ctx, address); err != nil {
+			return err
+		}
 		if err := control(network, address, c); err != nil || !strings.HasPrefix(network, "tcp") {
 			return err
 		}
@@ -83,6 +87,28 @@ func Dialer() *net.Dialer {
 		}
 		return nil
 	}}
+}
+
+type shunning struct{}
+
+// ErrShunned is a connection that Shunning's function forbids.
+var ErrShunned = errors.New("no connection is made to this address for who asks")
+
+// Shunning is ctx for connections that are not to be made to an address of which off is true,
+// be it named as it is or found for a name.
+func Shunning(ctx context.Context, off func(netip.Addr) bool) context.Context {
+	return context.WithValue(ctx, shunning{}, off)
+}
+
+func shunned(ctx context.Context, address string) error {
+	off, _ := ctx.Value(shunning{}).(func(netip.Addr) bool)
+	if off == nil {
+		return nil
+	}
+	if to, err := netip.ParseAddrPort(address); err != nil || off(to.Addr().Unmap().WithZone("")) {
+		return ErrShunned
+	}
+	return nil
 }
 
 type sparing struct{}
