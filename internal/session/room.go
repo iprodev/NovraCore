@@ -4,6 +4,7 @@ package session
 
 import (
 	"errors"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -31,9 +32,11 @@ import (
 //
 // Over DNS, where one answer may take seconds and a page a minute, the turn is that of the stream with
 // the least to say, all that waits behind what it writes counted (transport.Backed): each thing that
-// is small is over soon, and not all of them late. Of those with much to say, or nobody knows how much, one goes on until it is done, and then the
-// next: two that go by turns are both done when the last would be, and what gives up on an answer
-// after some seconds, as a messenger does, would give up on both, and ask for both again.
+// is small is over soon, and not all of them late. Of one that cannot tell, an application's
+// datagrams, what it said lately is what it is taken to have left. Of those with much to say one
+// goes on until it is done, and then the next: two that go by turns are both done when the last
+// would be, and what gives up on an answer after some seconds, as a messenger does, would give up
+// on both, and ask for both again.
 
 const (
 	// dnsAhead is how much may wait in the session for a way over DNS that does not say how
@@ -48,8 +51,10 @@ const (
 	muchGone = 256 << 10
 	// readAtOnce is so much to write at once that more waits behind it, where nobody can say.
 	readAtOnce = 24 << 10
-	// A stream that wrote nothing for anewAfter begins anew.
+	// A stream that wrote nothing for anewAfter begins anew; and what it said lately (had.lately)
+	// is forgotten by and by, over latelyFor: a call goes before a download over QUIC.
 	anewAfter = time.Second
+	latelyFor = 4 * time.Second
 	// leftFor is for how long what an application had to say goes on after it closed its
 	// connection, where that is of no use to it any more (transport.EndsWhole).
 	leftFor = time.Second
@@ -91,13 +96,19 @@ type turn struct {
 }
 
 // had is how much a stream was let write (turn.from), and when it last wrote; and, over DNS,
-// since when it has had something to say all the time, and how much it wrote since. Under the
-// durable's mu.
+// since when it has had something to say all the time, how much it wrote since, and how much
+// lately. Under the durable's mu.
 type had struct {
-	n     uint64
-	at    time.Time
-	since time.Time
-	wrote int
+	n      uint64
+	at     time.Time
+	since  time.Time
+	wrote  int
+	lately float64
+}
+
+// saidLately is how much a stream wrote lately, by now.
+func (h *had) saidLately(now time.Time) float64 {
+	return h.lately * math.Exp(-now.Sub(h.at).Seconds()/latelyFor.Seconds())
 }
 
 // ahead is how much may wait in the session for a way, and the most a stream
@@ -207,7 +218,8 @@ func (d *durable) stands(h *had, now time.Time) uint64 {
 func (d *durable) wrote(t *turn) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	t.of.at = time.Now()
+	now := time.Now()
+	t.of.lately, t.of.at = t.of.saidLately(now)+float64(t.n), now
 	if t.of.wrote += t.n; t.of.wrote >= muchGone {
 		t.of.since, t.of.wrote = t.of.at, 0
 	}
@@ -222,7 +234,7 @@ func (d *durable) wrote(t *turn) {
 // await waits until a stream that was let write h before may write p, or the
 // first bytes of it, and returns how many, and its turn, given back with wrote
 // once they are written; nil where it need not wait for one. Behind is how much
-// more it has to say after p. It gives up when over says so, or gone is closed; and
+// more it has to say after p, or less than 0 where it cannot tell. It gives up when over says so, or gone is closed; and
 // returns 0 once look says so, for its stream to see whether it still has all that to say.
 func (d *durable) await(p, behind int, h *had, over, gone <-chan struct{}, look <-chan time.Time) (n int, t *turn, err error) {
 	d.mu.Lock()
@@ -232,6 +244,9 @@ func (d *durable) await(p, behind int, h *had, over, gone <-chan struct{}, look 
 		return p, nil, nil
 	}
 	now := time.Now()
+	if behind < 0 {
+		behind = int(h.saidLately(now))
+	}
 	t = &turn{n: min(p, most), left: p + behind, of: h, ok: make(chan struct{})}
 	if h.since.IsZero() || now.Sub(h.at) > anewAfter {
 		h.since, h.wrote = now, 0
@@ -303,17 +318,14 @@ func (r *roomy) Write(p []byte) (int, error) {
 	written := 0
 	var closed time.Time // when the application was seen to have closed its connection
 	for {
-		behind, look := 0, (<-chan time.Time)(nil)
-		if b := r.behind.Load(); r.d.overDNS() {
-			over := false
-			if b != nil {
-				behind, over = b.waits()
-			}
-			if behind == 0 && !over && len(p) >= readAtOnce {
+		behind, look := -1, (<-chan time.Time)(nil)
+		if b := r.behind.Load(); b != nil && r.d.overDNS() {
+			n, over := b.waits()
+			if behind = n; n <= 0 && !over && len(p) >= readAtOnce {
 				behind = muchLeft
 			}
 			switch {
-			case b == nil || !b.dropped:
+			case !b.dropped:
 			case over && closed.IsZero():
 				closed = time.Now()
 				fallthrough

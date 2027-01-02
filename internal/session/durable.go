@@ -211,7 +211,13 @@ var (
 // where a packet came after the ping: the far end may have much to send again
 // before its answer, and be waiting to, as after a port was stopped, and
 // acknowledges the second at once where the port is open.
+//
+// dnsDead is deadAfter at the least over DNS. There are lines on which now and then no resolver
+// answers for ten seconds to thirty, and then all do as before (Iran, January 2027); and another
+// way over DNS, which would go over the same resolvers, would have all to say again that the one
+// before had not heard of.
 const (
+	dnsDead       = 45 * time.Second
 	portSilent    = 700 * time.Millisecond
 	portsInARow   = 3
 	portsWithin   = 5 * time.Second
@@ -1399,8 +1405,11 @@ func (d *durable) blocked(w *way, began, now time.Time) (why error) {
 
 // deadAfter is how long nothing is heard on w before it is given up.
 func (d *durable) deadAfter(w *way) time.Duration {
-	if w.short {
+	switch {
+	case w.short:
 		return max(shortDead, 2*d.cfg.deadAfter)
+	case w.last:
+		return max(dnsDead, d.cfg.deadAfter)
 	}
 	return d.cfg.deadAfter
 }

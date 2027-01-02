@@ -4,8 +4,8 @@ package transport
 
 import "net"
 
-// Behind says of a connection how much came on it that was not read yet, and whether it is over
-// with that: its far end has closed it.
+// Behind says of a connection how much came on it that was not read yet, less than 0 where the
+// system does not tell, and whether it is over with that: its far end has closed it.
 type Behind func() (n int, over bool)
 
 // Backed is a connection through a tunnel in which what is written may wait for its turn among

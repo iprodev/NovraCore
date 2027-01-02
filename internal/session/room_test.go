@@ -328,9 +328,8 @@ func TestTheLeastToSayGoesFirst(t *testing.T) {
 	}
 }
 
-// Two downloads at once over DNS: one is whole when the other has hardly begun, and what is small
-// waits for neither. What nobody knows the end of, here as it is written from a program, is of
-// those with much to say; of the others what waits behind them is asked.
+// Two downloads at once over DNS, and datagrams on and on beside them: one is whole when the other
+// has hardly begun, and what is small waits for none of them.
 func TestDownloadsOverDNSOneAfterAnother(t *testing.T) {
 	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
 	const pace = 40 * time.Millisecond // 100 KiB a second
@@ -341,17 +340,30 @@ func TestDownloadsOverDNSOneAfterAnother(t *testing.T) {
 		if _, err := io.ReadFull(s, ask); err != nil {
 			return
 		}
-		if ask[0] == 's' { // small, and it says that no more is behind it
-			s.(*watched).NetConn().(transport.Backed).BackedBy(func() (int, bool) { return 0, false }, false)
-			s.Write(make([]byte, 2000))
-			return
+		left := size
+		behind := func() (int, bool) { return max(left-32<<10, 0), false }
+		switch ask[0] {
+		case 'd': // what is behind what it writes is known
+			s.(*watched).NetConn().(transport.Backed).BackedBy(behind, false)
+		case 'u': // and here it is not
+			for {
+				if _, err := s.Write(make([]byte, 1300)); err != nil {
+					return
+				}
+			}
+		case 's':
+			left = 2000
+			s.(*watched).NetConn().(transport.Backed).BackedBy(behind, false)
 		}
-		for left := size; left > 0; left -= 32 << 10 {
+		for ; left > 0; left -= 32 << 10 {
 			if _, err := s.Write(make([]byte, min(left, 32<<10))); err != nil {
 				return
 			}
 		}
 	})
+	flow := open()
+	flow.Write([]byte("u"))
+	go io.Copy(io.Discard, flow)
 	began := time.Now()
 	done := make(chan time.Duration, 2)
 	for range 2 {
@@ -375,7 +387,7 @@ func TestDownloadsOverDNSOneAfterAnother(t *testing.T) {
 			t.Fatal(err)
 		}
 		if took := time.Since(asked); took > time.Second {
-			t.Errorf("2000 bytes took %v beside two downloads", took)
+			t.Errorf("2000 bytes took %v beside two downloads and datagrams", took)
 		}
 		s.Close()
 	}
