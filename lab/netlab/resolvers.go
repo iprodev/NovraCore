@@ -31,6 +31,8 @@ const (
 type resolverRules struct {
 	delay time.Duration // on the way to the server and back, together
 	limit int           // queries a second; 0, any number
+	// only is the one type of record it answers for the tunnel's names, if set.
+	only string
 }
 
 // resolver counts what one was asked.
@@ -160,6 +162,9 @@ func (r *resolver) answer(q []byte) []byte {
 		a, _ := m.Pack()
 		return a
 	}
+	if t := strings.ToLower(strings.TrimPrefix(question.Type.String(), "Type")); r.rules.only != "" && t != r.rules.only {
+		return nil
+	}
 	time.Sleep(r.rules.delay / 2)
 	c := <-r.ways
 	defer func() { r.ways <- c }()
@@ -197,7 +202,8 @@ func (r *resolver) told() string {
 
 // port53 is what the network does with port 53.
 type port53 struct {
-	operator bool // takes every query to its own resolver
+	line     dnsLine // what it does with the queries to resolvers, all together
+	operator bool    // takes every query to its own resolver
 	letters  letters
 
 	mu sync.Mutex
@@ -257,7 +263,7 @@ func (p *port53) passes(b []byte, up bool) bool {
 		return true
 	}
 	if at.String() != serverAddr {
-		return !p.shut["resolvers"] && !(b[9] == 6 && p.shut["resolvers-tcp"])
+		return !p.shut["resolvers"] && !(b[9] == 6 && p.shut["resolvers-tcp"]) && (b[9] == 6 || p.line.passes(up))
 	}
 	switch what := map[byte]string{6: "itself-tcp", 17: "itself-udp"}[b[9]]; {
 	case p.shut[what]:
@@ -313,6 +319,9 @@ func (p *port53) told(rs []*resolver) string {
 	}
 	if p.letters.by != "" {
 		out = append(out, p.letters.told())
+	}
+	if p.line.asked.Load() > 0 {
+		out = append(out, p.line.told())
 	}
 	return fmt.Sprintf("port 53: the server itself had %d packets over UDP, %d over TCP, and sent %d; %s", p.udp.Load(), p.tcp.Load(), p.back.Load(), strings.Join(out, "; "))
 }

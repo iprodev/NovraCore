@@ -111,6 +111,9 @@ type options struct {
 	alone, iran, others, net, net2  string
 	silence                         *silence
 	aloneThen                       string
+	chat, dnsLine, dnsSilences      string
+	dnsLoss                         float64
+	noNewAt                         time.Duration
 }
 
 func main() {
@@ -152,6 +155,11 @@ func main() {
 	flag.StringVar(&o.capture, "capture", "", "a `file` to keep what comes to the filter in, for tcpdump -r")
 	flag.DurationVar(&o.resolverRules.delay, "resolver-delay", 30*time.Millisecond, "with a way of kind true-dns: how long a resolver is from the server, there and back")
 	flag.IntVar(&o.resolverRules.limit, "resolver-limit", 0, "how many queries a second one lets through; 0, any number")
+	flag.StringVar(&o.resolverRules.only, "resolver-only", "", "the one type of record a resolver answers for the tunnel's names: txt, aaaa or a; all, if not given")
+	flag.StringVar(&o.dnsLine, "dns-line", "", "how many queries a second get to all resolvers together: `65`; 20-100/6s, its place between them another each 6 s; 20,10s, and nothing gets through for 10 s once more were asked; soft:43,0.55, of more than 43 a second 0.55 per cent more is lost for each")
+	flag.StringVar(&o.dnsSilences, "dns-silences", "", "`at/for`, when after the user is there nothing gets to a resolver, or from one; several with commas")
+	flag.Float64Var(&o.dnsLoss, "dns-loss", 0, "per cent of the queries lost, and of the answers, beside -loss")
+	flag.StringVar(&o.chat, "chat", "", "in place of the messages and the page: a user who chats as the app Telegram does, with other programs that connect, beside `downloads`, photo, or nothing (alone)")
 	flag.BoolVar(&o.port53.operator, "operator", false, "the operator takes every query to port 53 to a resolver of its own")
 	flag.StringVar(&o.shut53, "shut", "", "what of port 53 is closed, with + between: resolvers, resolvers-tcp, itself-udp, itself-tcp")
 	flag.StringVar(&o.port53.letters.by, "letters", "", "a filter that goes by the letters of the names asked for over UDP, and stops what asks for more than 16 that look like base32 of its last 32: socket, each socket of the client's; phone, all of them together")
@@ -199,6 +207,7 @@ func main() {
 	flag.Float64Var(&o.halfLoss, "half-loss", 1, "with -phones, how many per cent the lines of every other one lose")
 	flag.StringVar(&o.natAt, "nat", "", "`when`, with commas, since the client connected: from then on its flows over UDP go out from another address and another port, as a NAT that forgot them lets them")
 	flag.BoolVar(&o.natEach, "nat-each", false, "each flow over UDP goes out from a port of its own of another address, as where a NAT gives one for each place that a socket sends to")
+	flag.DurationVar(&o.noNewAt, "no-new", 0, "from when, after the user is there, nothing gets through of a connection, or a flow over UDP, that was not there before, but for port 53")
 	flag.Float64Var(&o.rule.dead, "dead", 0, "how often, of 1, a flow over UDP that is not DNS's is never answered, from its first packet on, whatever the rule")
 	flag.BoolVar(&o.rule.deadBack, "dead-back", false, "with -dead: what goes up on such a flow gets to the server, and only the answers do not come")
 	flag.Float64Var(&o.rule.large, "large", 0, "how often, of 1, a flow over UDP that is not DNS's loses what the client sends on it in large packets (-large-over)")
@@ -404,7 +413,7 @@ func run(o *options) error {
 	for _, a := range cdns[1:] {
 		more = append(more, a+"/32")
 	}
-	sv, err := newSpace("203.0.113.254", append(more, serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32", operatorAddr+"/32")...)
+	sv, err := newSpace("203.0.113.254", append(more, serverAddr+"/24", siteAddr+"/24", webAddr+"/24", cdnAddr+"/24", pageAddr+"/24", dnsAddr+"/24", probed[0]+"/32", probed[1]+"/32", operatorAddr+"/32", chatAddr+"/24", otherAddr+"/24")...)
 	if err != nil {
 		return fmt.Errorf("the server's network: %w", err)
 	}
@@ -429,6 +438,10 @@ func run(o *options) error {
 	o.rule.flows = map[flowKey]*flowSeen{}
 	if o.shut53 != "" {
 		o.port53.set(o.shut53, true)
+	}
+	o.port53.line.loss = o.dnsLoss / 100
+	if err := o.port53.line.set(o.dnsLine, o.dnsSilences); err != nil {
+		return fmt.Errorf("-dns-line, -dns-silences: %w", err)
 	}
 	if o.resolvers, err = startResolvers(o, sv); err != nil {
 		return fmt.Errorf("the resolvers: %w", err)
@@ -470,6 +483,9 @@ func run(o *options) error {
 
 	if err := sv.in(func() error { return site(!o.tun) }); err != nil {
 		return fmt.Errorf("the site: %w", err)
+	}
+	if err := sv.in(chatSites); err != nil {
+		return fmt.Errorf("the chat: %w", err)
 	}
 	var cdn front
 	var ca string
@@ -600,6 +616,9 @@ func run(o *options) error {
 	if o.darkFor > 0 {
 		o.rule.darkTill = since.Add(o.darkFor)
 	}
+	if o.noNewAt > 0 {
+		o.rule.noNew = since.Add(o.noNewAt)
+	}
 	for _, s := range split(o.darkAt) {
 		what, when, _ := strings.Cut(s, "@")
 		at, err := time.ParseDuration(when)
@@ -623,6 +642,9 @@ func run(o *options) error {
 			l.open.Store(false)
 		})
 	}
+	o.port53.line.mu.Lock()
+	o.port53.line.began = since
+	o.port53.line.mu.Unlock()
 	u := &user{cl: cl, began: since, took: map[int]time.Duration{}, woken: make(chan struct{}, 1), quietFrom: o.quietFrom}
 	ctx, cancel := context.WithTimeout(context.Background(), o.lasts)
 	defer cancel()
@@ -693,7 +715,9 @@ func run(o *options) error {
 		})
 	}
 	last := u.asks(ctx, o)
-	if o.askEvery > 0 {
+	if o.chat != "" {
+		u.chats(ctx, o)
+	} else if o.askEvery > 0 {
 		u.asksNowAndThen(ctx, o.askEvery)
 	} else {
 		u.live(ctx, o.idle, o.upload > 0 || o.download > 0)
@@ -719,6 +743,7 @@ func run(o *options) error {
 	if len(o.resolvers) > 0 {
 		fmt.Printf("%-34s %s\n", "", o.port53.told(o.resolvers))
 	}
+	o.chatTold(u)
 	if o.events {
 		events(o, u, b, began)
 	}
@@ -1147,6 +1172,7 @@ type user struct {
 	// big is what is downloaded, or uploaded; upBeside, what is uploaded beside a download.
 	big, upBeside  move
 	names, overTLS asked
+	chatted        *chatting
 	// asleep: the phone is, and the user does nothing on it; woken is told once it woke.
 	// quietFrom is from when, till then, the user does nothing either; awake, that it woke.
 	asleep, awake atomic.Bool

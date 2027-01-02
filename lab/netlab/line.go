@@ -415,6 +415,8 @@ type rule struct {
 	// deadBack: what goes up on one gets to the server all the same.
 	dead     float64
 	deadBack bool
+	// noNew is from when on no connection, nor flow, begins but DNS's: those there are go on.
+	noNew    time.Time
 	deadOnes int
 	// large is how often, of 1, a flow over UDP that is not DNS's loses what the client sends on it in
 	// packets of more than largeOver bytes, as they are on the line; largeEach: each such packet by
@@ -586,6 +588,10 @@ func (r *rule) passes(b []byte, up bool, now time.Time, open bool) (back [][]byt
 			f.till = r.from + time.Duration(rand.Int64N(int64(r.to-r.from)+1))
 		}
 		if proto == 17 && k.server.Port() != 53 && rand.Float64() < r.dead {
+			f.dead = true
+			r.deadOnes++
+		}
+		if !r.noNew.IsZero() && !now.Before(r.noNew) && k.server.Port() != 53 {
 			f.dead = true
 			r.deadOnes++
 		}
