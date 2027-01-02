@@ -342,7 +342,7 @@ func (t *tunnel) nameOf(l *leg) string {
 // first way is filled by the server where that is asked for (Env.Prove), with
 // as much as is asked for where the server knows how.
 func (t *tunnel) optionsOf(ln *lane, cs *clientSession, l *leg) wayOptions {
-	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw), begun: l.begun}
+	o := wayOptions{onLost: t.lost(ln, cs, addrOf(l), l.shown), last: t.last, leaves: l.leaves, pads: l.pads, fills: l.fills, times: l.times, meter: l.meter, news: l.news, ports: l.ports, ownPorts: l.ownPorts, shown: l.shown, limits: t.learned(), name: t.nameOf(l), sent: sentOn(l.raw), takes: takesOn(l.raw), begun: l.begun}
 	if !t.last {
 		o.made = tookOf(l)
 		o.onChoke = func(w *way) { t.choked(ln, cs, w, false) }

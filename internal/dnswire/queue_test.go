@@ -3,223 +3,292 @@
 package dnswire
 
 import (
-	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"sync"
 	"testing"
-
-	"github.com/iprodev/novracore/internal/transport"
+	"time"
 )
 
-// byFirstByte classifies a test packet by its first byte: 'a' for one of
-// acknowledgements alone, a digit for a segment of that number, anything
-// else for neither.
-func byFirstByte(p []byte) transport.PacketClass {
-	switch {
-	case p[0] == 'a':
-		return transport.PacketClass{AckOnly: true}
-	case p[0] >= '0' && p[0] <= '9':
-		return transport.PacketClass{Keyed: true, Segments: true, Key: uint64(p[0])}
+// What a link is given goes in the order it came, past what there is no room for; the oldest
+// is dropped where there is more than it holds.
+func TestTheQueue(t *testing.T) {
+	woken, came := 0, []string{}
+	q := newPacketQueue(3, func(p []byte) { came = append(came, string(p)) })
+	q.WakeWith(func() { woken++ })
+	if q.Waits() || q.Next(100, true) != nil {
+		t.Error("something goes of nothing")
 	}
-	return transport.PacketClass{}
-}
-
-func drain(q *packetQueue) []string {
-	var out []string
-	for p := q.take(); p != nil; p = q.take() {
-		out = append(out, string(p))
-	}
-	return out
-}
-
-func same(t *testing.T, got []string, want ...string) {
-	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			t.Fatalf("got %q, want %q", got, want)
-		}
-	}
-}
-
-// Without being told what its packets are, the queue lets them go in the
-// order they came, and when full drops the oldest.
-func TestTheQueueDropsTheOldest(t *testing.T) {
-	q := newPacketQueue(3)
-	for _, p := range []string{"w", "x", "y", "z"} {
-		q.push([]byte(p))
-	}
-	same(t, drain(q), "x", "y", "z")
-	if _, _, dropped := q.counts(); dropped != 1 {
-		t.Errorf("%d dropped, want 1", dropped)
-	}
-}
-
-// A segment sent again while its copy waits takes the copy's place, with
-// the newer bytes; acknowledgements go in turn with the rest; a full queue
-// drops its oldest, of each its own.
-func TestTheQueueKnowsItsPackets(t *testing.T) {
-	q := newPacketQueue(8)
-	q.classifyWith(byFirstByte)
-	for _, p := range []string{"1 old", "2 old", "x", "a1", "1 new", "3", "a2", "2 new"} {
-		q.push([]byte(p))
-	}
-	same(t, drain(q), "a1", "1 new", "a2", "2 new", "x", "3")
-	if put, replaced, _ := q.counts(); put != 8 || replaced != 2 {
-		t.Errorf("%d put, %d took a copy's place; want 8 and 2", put, replaced)
-	}
-
-	q = newPacketQueue(3)
-	q.classifyWith(byFirstByte)
-	for _, p := range []string{"x", "a1", "y", "a2", "z", "v"} {
-		q.push([]byte(p))
-	}
-	same(t, drain(q), "a2", "y", "z", "v")
-
-	// Once a copy went, the segment sent again waits as any packet.
-	q.push([]byte("4 first"))
-	same(t, drain(q), "4 first")
-	q.push([]byte("x"))
-	q.push([]byte("4 again"))
-	same(t, drain(q), "x", "4 again")
-}
-
-// Where two copies of a segment may wait, the third takes the second's
-// place.
-func TestTheQueueHoldsTwoCopies(t *testing.T) {
-	q := newPacketQueue(8)
-	q.allow(2)
-	q.classifyWith(byFirstByte)
-	for _, p := range []string{"1 first", "2 first", "1 second", "3", "1 third"} {
-		q.push([]byte(p))
-	}
-	q.allow(1)
-	q.push([]byte("1 fourth"))
-	same(t, drain(q), "1 first", "2 first", "1 fourth", "3")
-}
-
-// takeFit takes the oldest packet that fits, acknowledgements first, past
-// those that do not, which stay in their order.
-func TestTheQueueLetsWhatFitsPast(t *testing.T) {
-	q := newPacketQueue(8)
-	q.classifyWith(byFirstByte)
-	for _, p := range []string{"1 long packet", "s", "a long acks", "2 long packet", "r", "a1"} {
+	for _, p := range []string{"dropped", "a long one", "x", "y"} {
 		q.push([]byte(p))
 	}
 	var got []string
-	for p := q.takeFit(func(p []byte) bool { return len(p) < 4 }, false); p != nil; p = q.takeFit(func(p []byte) bool { return len(p) < 4 }, false) {
-		got = append(got, string(p))
+	for _, room := range []int{5, 5, 5, 100} {
+		got = append(got, string(q.Next(room, false)))
 	}
-	same(t, got, "a1", "s", "r")
-	same(t, drain(q), "a long acks", "1 long packet", "2 long packet")
-}
-
-// Where segments wait by their numbers, one sent again goes before those after it; its copy
-// that waits stays, also where two may; a small one does not get past one that does not fit
-// what is left of an answer, but past one that fits none; and what arrived is dropped.
-func TestTheQueueInOrder(t *testing.T) {
-	q := newPacketQueue(8)
-	q.classifyWith(byFirstByte)
-	q.order(true, false)
-	q.allow(2)
-	for _, p := range []string{"4 new", "5", "x", "7", "3 again", "2 again", "8", "4 again", "6 late"} {
-		q.push([]byte(p))
+	if want := []string{"x", "y", "", "a long one"}; !slices.Equal(got, want) || q.Waits() {
+		t.Errorf("went %q, want %q", got, want)
 	}
-	if n := q.waiting(); n != 8 {
-		t.Errorf("%d wait", n)
+	if woken != 4 {
+		t.Errorf("told of %d packets, not 4", woken)
 	}
-	short := func(p []byte) bool { return len(p) < 3 }
-	if p := q.takeFit(short, false); p != nil {
-		t.Errorf("%q got past the first", p)
-	}
-	if p := q.takeFit(short, true); string(p) != "5" {
-		t.Errorf("past those that fit no answer went %q", p)
-	}
-	same(t, drain(q), "2 again", "3 again", "4 new", "x", "6 late", "7", "8")
-	q.push([]byte("a1"))
-	q.push([]byte("9 long one"))
-	if p := q.takeFit(short, false); string(p) != "a1" {
-		t.Errorf("acknowledgements first, not %q", p)
-	}
-	drain(q)
-	acks := func(p []byte, key uint64) bool { return bytes.IndexByte(p, byte(key)) >= 0 }
-	for _, p := range []string{"1", "2", "3", "x"} {
-		q.push([]byte(p))
-	}
-	q.arrived([]byte("2x"), acks)
-	same(t, drain(q), "1", "3", "x")
-	q.order(false, false)
-	q.push([]byte("1"))
-	q.arrived([]byte("1"), acks)
-	same(t, drain(q), "1")
-	// A windowful fills it, and the first of that is not dropped for what comes besides.
-	q.order(true, false)
-	for i := range 8 {
-		q.push([]byte{byte('0' + i)})
-	}
-	for range 8 {
-		q.push([]byte("x"))
-	}
-	if got := drain(q); len(got) != 16 || got[0] != "0" {
-		t.Errorf("%q", got)
+	if !q.Input([]byte("in")) || len(came) != 1 {
+		t.Errorf("came %q", came)
 	}
 }
 
-// Where what is lost goes again, one that went does so once enough packets said of later
-// ones that they arrived, ahead of those that wait; not what the session sends again a moment
-// after it went, but that a while after.
-func TestTheQueueSendsAgainWhatIsLost(t *testing.T) {
-	q := newPacketQueue(8)
-	q.classifyWith(byFirstByte)
-	q.order(true, true)
-	acks := func(p []byte, key uint64) bool { return bytes.IndexByte(p, byte(key)) >= 0 }
-	for _, p := range []string{"0", "1", "2", "3", "4", "5", "6"} {
-		q.push([]byte(p))
+// source is a session's end of the test's: it has what say gives it, made as it is asked for.
+type source struct {
+	mu   sync.Mutex
+	say  func(room int, anyway bool) []byte
+	due  bool // there is something to go
+	last time.Time
+	wake func()
+	came []string
+	// foreign is a packet that is for another than this one.
+	foreign string
+}
+
+func (s *source) Next(room int, anyway bool) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.due && !anyway || time.Since(s.last) < 20*time.Millisecond {
+		return nil // one packet at a time
 	}
-	for range 6 {
-		q.take() // 0 to 5
+	p := s.say(room, anyway)
+	s.due, s.last = false, time.Now()
+	return p
+}
+
+func (s *source) Waits() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.due
+}
+
+func (s *source) Input(p []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if string(p) == s.foreign {
+		return false
 	}
-	q.arrived([]byte("0"), acks)
-	q.push([]byte("1")) // the session's, too soon
-	for _, p := range []string{"2", "3", "5"} {
-		q.arrived([]byte(p), acks)
-		if n := q.len(); n != 1 {
-			t.Fatalf("after %s arrived %d wait", p, n)
+	s.came = append(s.came, string(p))
+	return true
+}
+
+func (s *source) WakeWith(wake func()) {
+	s.mu.Lock()
+	s.wake = wake
+	s.mu.Unlock()
+}
+
+func (s *source) tell() {
+	s.mu.Lock()
+	s.due = true
+	wake := s.wake
+	s.mu.Unlock()
+	wake()
+}
+
+// The server has an answer's packets from the client's session at the moment the answer goes:
+// once the session says there is one, or once the query is not held any longer, when what need
+// not go yet does; and the session has what the client sends, but for what is not its own.
+func TestAnAnswerIsMadeAsItGoes(t *testing.T) {
+	srv, addr, got := startTwinServer(t, 400*time.Millisecond, 0)
+	id := clientID()
+	s := &source{foreign: "another's"}
+	s.say = func(room int, anyway bool) []byte { return fmt.Appendf(nil, "anyway %v", anyway) }
+	to := srv.Sessions()
+	to.DrawFor(ClientAddr(id), s) // before the client is known
+
+	link := dialLink(t, addr)
+	defer link.Close()
+	begun := time.Now()
+	link.WriteTo(queryOf(t, id, false, []byte("its own"), []byte("another's")), nil)
+	select {
+	case p := <-got:
+		if string(p) != "another's" {
+			t.Errorf("%q was not taken by the session", p)
+		}
+	case <-time.After(time.Second):
+		t.Error("what was not the session's went nowhere")
+	}
+	time.Sleep(100 * time.Millisecond)
+	s.tell()
+	ps, at := answerOn(t, link, time.Second)
+	if len(ps) != 1 || string(ps[0]) != "anyway false" || at.Sub(begun) > 300*time.Millisecond {
+		t.Errorf("after %v came %q", at.Sub(begun), ps)
+	}
+	begun = time.Now()
+	link.WriteTo(queryOf(t, id, false), nil)
+	ps, at = answerOn(t, link, time.Second)
+	if d := at.Sub(begun); len(ps) != 1 || string(ps[0]) != "anyway true" || d < 350*time.Millisecond {
+		t.Errorf("after %v, with nothing that had to go, came %q", d, ps)
+	}
+	if !slices.Equal(s.came, []string{"its own"}) {
+		t.Errorf("the session had %q", s.came)
+	}
+	// Once it is over, packets are given for the client again.
+	to.DrawFor(ClientAddr(id), nil)
+	link.WriteTo(queryOf(t, id, false), nil)
+	srv.Sessions().WriteTo([]byte("given"), ClientAddr(id))
+	if ps, _ = answerOn(t, link, time.Second); len(ps) != 1 || string(ps[0]) != "given" {
+		t.Errorf("without a session came %q", ps)
+	}
+}
+
+// A client's query waits for what comes for that client, and not until another's comes; the next
+// of its own ends the wait, but that a session has time to write.
+func TestAQueryIsHeldForItsOwnClient(t *testing.T) {
+	srv, addr, _ := startTwinServer(t, 500*time.Millisecond, 0)
+	a, b := clientID(), clientID()
+	la, lb := dialLink(t, addr), dialLink(t, addr)
+	defer la.Close()
+	defer lb.Close()
+	begun := time.Now()
+	la.WriteTo(queryOf(t, a, false), nil)
+	for range 5 {
+		time.Sleep(20 * time.Millisecond)
+		lb.WriteTo(queryOf(t, b, false), nil)
+	}
+	if ps, at := answerOn(t, la, 2*time.Second); len(ps) != 0 || at.Sub(begun) < 450*time.Millisecond {
+		t.Errorf("answered with %q after %v, while another client asked", ps, at.Sub(begun))
+	}
+	for range 5 {
+		answerOn(t, lb, 2*time.Second)
+	}
+
+	begun = time.Now()
+	la.WriteTo(queryOf(t, a, false), nil)
+	time.Sleep(100 * time.Millisecond)
+	la.WriteTo(queryOf(t, a, false), nil)
+	if _, at := answerOn(t, la, 2*time.Second); at.Sub(begun) > 300*time.Millisecond {
+		t.Errorf("answered after %v, the next having come after 100 ms", at.Sub(begun))
+	}
+	if _, at := answerOn(t, la, 2*time.Second); at.Sub(begun) < 500*time.Millisecond {
+		t.Errorf("the last was answered with nothing after %v", at.Sub(begun))
+	}
+
+	// Two at once, and what is written a moment after they came goes with the first.
+	la.WriteTo(queryOf(t, a, false), nil)
+	la.WriteTo(queryOf(t, a, false), nil)
+	time.Sleep(holdLeast / 2)
+	srv.Sessions().WriteTo([]byte("one"), ClientAddr(a))
+	srv.Sessions().WriteTo([]byte("two"), ClientAddr(a))
+	got := 0
+	for range 2 {
+		ps, _ := answerOn(t, la, 2*time.Second)
+		got += len(ps)
+	}
+	if got != 2 {
+		t.Errorf("%d of 2 packets came with the two queries that were there", got)
+	}
+
+	// No more than so many wait, of a client that asks and asks.
+	for range holdMost + 10 {
+		la.WriteTo(queryOf(t, a, false), nil)
+	}
+	time.Sleep(holdLeast * 3)
+	q := srv.sessions.queue(a)
+	q.mu.Lock()
+	held := len(q.held)
+	q.mu.Unlock()
+	if held > 1 {
+		t.Errorf("%d queries of one client are held", held)
+	}
+}
+
+// lateLink is a link that lets a message go only when the test says so, and has it made then.
+type lateLink struct {
+	*scriptLink
+	room chan struct{}
+}
+
+func (l *lateLink) WriteLate(make func() ([]byte, error)) (bool, error) {
+	select {
+	case <-l.room:
+	case <-l.closed:
+		return false, net.ErrClosed
+	}
+	p, err := make()
+	if p == nil || err != nil {
+		return false, err
+	}
+	_, err = l.WriteTo(p, nil)
+	return err == nil, err
+}
+
+// A query is made once the link has room for it, of what there is to say then; and where there
+// is nothing by then, none goes.
+func TestAQueryIsMadeAsItGoes(t *testing.T) {
+	link := &lateLink{newScriptLink(), make(chan struct{})}
+	z := mustZone(t, "t.example.com")
+	c, err := NewClientConn(link, ClientConfig{Zone: z, Profile: Native})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	asks := func() (packets []string, went bool) {
+		t.Helper()
+		link.room <- struct{}{}
+		select {
+		case q := <-link.queries:
+			p, err := parseQuery(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix, _ := splitName(p.question.Name.String(), z)
+			payload, err := decodePrefix(prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, ps, err := Native.ParseUpstream(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range ps {
+				packets = append(packets, string(p))
+			}
+			return packets, true
+		case <-time.After(100 * time.Millisecond):
+			return nil, false
 		}
 	}
-	q.arrived([]byte("5"), acks) // said twice: that is known
-	if n := q.len(); n != 1 {
-		t.Fatalf("%d wait", n)
+	what, said := "the first", 0
+	var mu sync.Mutex
+	s := &source{}
+	s.say = func(room int, anyway bool) []byte {
+		mu.Lock()
+		defer mu.Unlock()
+		if said++; what == "" {
+			return nil
+		}
+		p := []byte(what)
+		what = ""
+		return p
 	}
-	same(t, []string{string(q.take())}, "6")
-	q.arrived([]byte("6"), acks)
-	same(t, drain(q), "1")
-	if len(q.went) != 2 {
-		t.Errorf("%d went and are not known to have arrived", len(q.went)) // 1 again, and 4
+	c.DrawFrom(s)
+	s.tell()
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	if said > 0 {
+		t.Error("made before there was room for it")
 	}
-	for i := range q.went {
-		q.went[i].at = q.went[i].at.Add(-orderWaits)
+	what = "the later"
+	mu.Unlock()
+	if ps, _ := asks(); !slices.Equal(ps, []string{"the later"}) {
+		t.Errorf("went %q", ps)
 	}
-	q.push([]byte("4"))
-	same(t, drain(q), "4")
-	if q.order(true, false); len(q.went) > 0 {
-		t.Error("what went is still remembered once the client asks the server itself")
+	s.tell() // and there is nothing after all
+	if ps, went := asks(); went {
+		t.Errorf("a query went, with %q", ps)
 	}
-}
-
-// While data and acknowledgements both wait, every other query is the
-// data's; and however many acknowledgements come, none puts out data.
-func TestAcknowledgementsLeaveRoomForData(t *testing.T) {
-	q := newPacketQueue(4)
-	q.classifyWith(byFirstByte)
-	for _, p := range []string{"1", "2", "3", "4"} {
-		q.push([]byte(p))
+	if _, err := c.WriteTo([]byte("given"), nil); err != nil {
+		t.Error(err)
 	}
-	for i := 0; i < 20; i++ {
-		q.push([]byte{'a', byte('a' + i)})
-	}
-	same(t, drain(q), "as", "1", "at", "2", "3", "4")
-	if _, _, dropped := q.counts(); dropped != 18 {
-		t.Errorf("%d dropped, want the 18 oldest acknowledgements", dropped)
+	if link.Close(); !errors.Is(func() error { _, err := link.WriteLate(nil); return err }(), net.ErrClosed) {
+		t.Error("the link is not closed")
 	}
 }

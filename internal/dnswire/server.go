@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,16 +32,11 @@ const (
 	// incomingQueueSize bounds upstream packets waiting for the session
 	// layer, across all clients.
 	incomingQueueSize = 1024
-	// pendingQueueSize bounds queries waiting for an answer.
-	pendingQueueSize = 256
-
-	// itselfLasts is for how long after its last query to the server itself a client is
-	// taken to ask it, longer than it waits between two when idle; and itselfOthers, until
-	// how many came since then through resolvers.
-	itselfLasts  = 1500 * time.Millisecond
-	itselfOthers = 3
-	// itselfOrders is for how long after it its packets still go in order (order.go).
-	itselfOrders = 30 * time.Second
+	// A query with nothing to answer it with waits for that, until the next
+	// of its client's comes; but for holdLeast at the least, in which a session that
+	// is writing has written more; and no more than holdMost of one client's wait.
+	holdLeast = 10 * time.Millisecond
+	holdMost  = 64
 
 	// maxStreams is the most TCP connections served at once; further ones
 	// are closed as they arrive.
@@ -91,13 +87,18 @@ func (a ClientAddr) String() string  { return ClientID(a).String() }
 
 // Server answers DNS queries for one zone and carries tunnel data in them.
 // Sessions exposes the tunnelled datagrams of every client.
+//
+// A query is answered at once with what there is for its client, as much as
+// fits. With nothing, it is held until there is something, or the client's next
+// query comes, or ResponseDelay has passed: a client has one query here at most
+// times, by which what comes for it goes at once. Another client's queries make
+// no difference to that.
 type Server struct {
 	cfg ServerConfig
 	dns net.PacketConn
 	// mtu is the largest downstream packet for each record type.
 	mtu      map[Record]int
 	sessions *sessionConn
-	pending  chan pendingResponse
 	twins    *twins
 }
 
@@ -108,6 +109,9 @@ type pendingResponse struct {
 	q     query
 	reply func([]byte)
 	id    ClientID
+	// at is when it came, and room what its answer can carry.
+	at   time.Time
+	room int
 	// key is what the query and its copies are known by; twin, whether
 	// its client marked it as one that may have a twin (twins.go).
 	key  uint64
@@ -137,19 +141,21 @@ func NewServer(dns net.PacketConn, cfg ServerConfig) (*Server, error) {
 		}
 		mtu[rec] = n
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		dns:      dns,
 		mtu:      mtu,
-		sessions: newSessionConn(),
-		pending:  make(chan pendingResponse, pendingQueueSize),
+		sessions: newSessionConn(mtu[RecordTXT]),
 		twins:    newTwins(cfg.TwinKeep, cfg.TwinMemory, cfg.TwinMemoryPerClient),
-	}, nil
+	}
+	s.sessions.serve = s.serveHeld
+	return s, nil
 }
 
-// Sessions is a net.PacketConn carrying the tunnelled datagrams of all
-// clients. ReadFrom returns a ClientAddr; WriteTo takes one.
-func (s *Server) Sessions() net.PacketConn { return s.sessions }
+// Sessions carries the tunnelled datagrams of all clients. ReadFrom returns a ClientAddr;
+// WriteTo takes one. A session with a client has those for it taken from itself as each answer
+// is made instead (DrawFor).
+func (s *Server) Sessions() transport.DrawerFor { return s.sessions }
 
 // MaxPacketSize is the largest downstream packet that fits in a response
 // of the roomiest record type.
@@ -162,18 +168,6 @@ func (s *Server) MaxPacketSizeFor(addr net.Addr) int {
 		return s.mtu[s.sessions.record(ClientID(id))]
 	}
 	return s.mtu[RecordTXT]
-}
-
-// Pace says what the client at addr took of the packets for it since this was last asked:
-// how many, and how few still waited, at the least, once a query of its was answered; and
-// whether it asks the server itself, where it is only the line that says how much it takes,
-// and not a resolver's patience.
-func (s *Server) Pace(addr net.Addr) (taken, left int, itself bool) {
-	id, ok := addr.(ClientAddr)
-	if !ok {
-		return 0, 0, false
-	}
-	return s.sessions.pace(ClientID(id), time.Now())
 }
 
 // Serve answers queries until ctx is cancelled or the DNS connection fails.
@@ -191,8 +185,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	defer stop()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); s.respondLoop(ctx) }()
+	wg.Add(1)
 	go func() { defer wg.Done(); s.expireLoop(ctx) }()
 	if s.cfg.Listener != nil {
 		wg.Add(1)
@@ -320,8 +313,8 @@ func (s *Server) serveStream(ctx context.Context, conn net.Conn) {
 }
 
 // handleQuery answers anything that is not tunnel data at once, like an
-// ordinary authoritative server would, and hands tunnel queries to the
-// responder. stream tells that the query came over TCP, where the size of
+// ordinary authoritative server would, and tunnel queries once there is
+// something for their client. stream tells that the query came over TCP, where the size of
 // the answer is not limited by what the requester advertises.
 func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 	q, err := parseQuery(msg)
@@ -343,9 +336,8 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		return
 	}
 	prefix, inZone := splitName(q.question.Name.String(), s.cfg.Zone)
-	itself := !inZone // by the client, with no resolver between
-	if itself {
-		// Under a name of others' only the tunnel's own queries are answered.
+	if !inZone {
+		// The client asks the server itself, with no resolver between. Under a name of others' only the tunnel's own queries are answered.
 		if prefix = s.underOther(q); prefix == "" {
 			answer(dnsmessage.RCodeRefused, false)
 			return
@@ -397,25 +389,26 @@ func (s *Server) handleQuery(msg []byte, reply func([]byte), stream bool) {
 		return
 	}
 
-	s.sessions.touch(id, rec, itself)
-	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(prefix)}
-	switch verdict, kept := s.twins.arrive(pr, time.Now()); verdict {
+	c := s.sessions.touch(id, rec)
+	pr := pendingResponse{q: q, reply: reply, id: id, twin: twin, key: s.twins.key(prefix), at: time.Now()}
+	if pr.room, err = responseRoom(q); err != nil {
+		return
+	}
+	switch verdict, kept := s.twins.arrive(pr, pr.at); verdict {
 	case twinJoined:
 		return // answered with its pair, which waits
 	case twinKept:
 		s.answerTwin(pr, kept)
 		return
 	}
+	// What it brought comes first: what answers it can say so.
+	src := c.source()
 	for _, p := range packets {
-		s.sessions.deliver(p, ClientAddr(id))
+		if !src.Input(p) {
+			s.sessions.deliver(p, ClientAddr(id))
+		}
 	}
-
-	select {
-	case s.pending <- pr:
-	default:
-		// Too many queries waiting: answer this one empty right away.
-		s.answer(pr, []byte{})
-	}
+	s.hold(c, pr)
 }
 
 // underOther is what the name q asks about has before a name of others' that the server is
@@ -458,17 +451,13 @@ func (s *Server) answerTwin(p pendingResponse, payload []byte) {
 		s.answerWith(p, fitting)
 		return
 	}
-	select {
-	case s.pending <- p:
-	default:
-		s.answerWith(p, []byte{})
-	}
+	s.hold(s.sessions.queue(p.id), p)
 }
 
 // fitting is what of payload, packets in frames, fits an answer to q: all
 // of it (whole), or the packets that fit, in order.
 func (s *Server) fitting(q query, payload []byte) (fit []byte, whole bool) {
-	room, _, err := responseRoom(q)
+	room, err := responseRoom(q)
 	if err != nil {
 		return []byte{}, false
 	}
@@ -498,81 +487,77 @@ func (s *Server) answerWith(p pendingResponse, payload []byte) {
 	p.reply(resp)
 }
 
-// respondLoop answers tunnel queries, one at a time, filling each answer
-// with as many downstream packets for that client as fit. A query waits up
-// to ResponseDelay for its first packet, but a newer query cuts the wait
-// short, so the server always keeps answering.
-func (s *Server) respondLoop(ctx context.Context) {
-	var next *pendingResponse
-	for {
-		rec := next
-		next = nil
-		if rec == nil {
-			select {
-			case r := <-s.pending:
-				rec = &r
-			case <-ctx.Done():
-				return
-			}
-		}
+// hold answers p, a query of c's, once there is something to answer it with.
+func (s *Server) hold(c *clientQueue, p pendingResponse) {
+	c.mu.Lock()
+	c.held = append(c.held, p)
+	c.mu.Unlock()
+	s.serveHeld(c)
+}
 
-		payload, newer := s.collect(ctx, *rec)
-		next = newer
-		s.answer(*rec, payload)
+// serveHeld answers those of c's queries that it has something for, the oldest first, and with
+// nothing those that are not to wait any longer: that were held for ResponseDelay, or
+// for holdLeast if another came since.
+func (s *Server) serveHeld(c *clientQueue) {
+	type answered struct {
+		p       pendingResponse
+		payload []byte
+	}
+	var out []answered
+	c.mu.Lock()
+	now, src := time.Now(), c.src
+	until := func(i int) time.Time {
+		if i < len(c.held)-1 {
+			return c.held[i].at.Add(min(holdLeast, s.cfg.ResponseDelay))
+		}
+		return c.held[i].at.Add(s.cfg.ResponseDelay)
+	}
+	for i := 0; i < len(c.held); {
+		over := !now.Before(until(i)) || len(c.held) > holdMost
+		payload := s.collect(src, c.held[i].room, over)
+		if len(payload) == 0 && !over {
+			i++
+			continue
+		}
+		out = append(out, answered{c.held[i], payload})
+		c.held = slices.Delete(c.held, i, i+1)
+	}
+	if len(c.held) == 0 {
+		c.held = nil
+		c.timer.Stop()
+	} else {
+		next := until(0)
+		if last := until(len(c.held) - 1); last.Before(next) {
+			next = last
+		}
+		c.timer.Reset(max(next.Sub(now), 0))
+	}
+	c.mu.Unlock()
+	for _, a := range out {
+		s.answer(a.p, a.payload)
 	}
 }
 
-// collect gathers downstream data for rec. It returns the payload and,
-// if one arrived while waiting, the next query to answer.
+// collect is what src has to go now in an answer with room for so much, in frames: nothing, if
+// nothing need; unless anyway, as the answer goes whatever there is.
 //
 // A client may ask in records of several types (each resolver in the type
-// it lets through), so a packet that does not fit this answer waits for a
-// roomier one, and those that fit go before it: a client whose answers
-// have no room any more for the packets its session was made with still
-// gets the acknowledgements, and all else that is small, until it has made
-// another (transport.Outgrower). Only a packet that would not fit even in
-// TXT is dropped.
-func (s *Server) collect(ctx context.Context, rec pendingResponse) ([]byte, *pendingResponse) {
-	room, roomiest, err := responseRoom(rec.q)
-	if err != nil {
-		return []byte{}, nil
-	}
-	cq := s.sessions.queue(rec.id)
-	taken := 0
-	defer func() { s.sessions.took(cq, taken) }()
-	if rec.twin {
-		cq.out.allow(2)
-	} else {
-		cq.out.allow(1)
-	}
+// it lets through), so what does not fit this answer waits for a roomier one, and what does
+// goes before it: a client whose answers have no room any more for the packets its session was
+// made with still gets the acknowledgements, and all else that is small, until it has made
+// another (transport.Outgrower).
+func (s *Server) collect(src transport.Source, room int, anyway bool) []byte {
 	payload := []byte{}
-	size := func(p []byte) int { return s.cfg.Profile.FrameSize(len(p)) }
-	// One that can never fit is taken, to be dropped.
-	fits := func(p []byte) bool { n := size(p); return len(payload)+n <= room || n > roomiest }
-	timer := time.NewTimer(s.cfg.ResponseDelay)
-	defer timer.Stop()
-
 	for {
-		p := cq.out.takeFit(fits, len(payload) == 0)
-		for p == nil {
-			if len(payload) > 0 {
-				return payload, nil // only the first packet is waited for
-			}
-			select {
-			case <-cq.out.ready:
-				p = cq.out.takeFit(fits, true)
-			case <-timer.C:
-				return payload, nil
-			case r := <-s.pending:
-				return payload, &r
-			case <-ctx.Done():
-				return payload, nil
-			}
+		left := room - len(payload)
+		if left -= uvarintLen(left); left <= 0 {
+			return payload
 		}
-		if size(p) <= roomiest {
-			payload = s.cfg.Profile.AppendFrame(payload, p)
-			taken++
+		p := src.Next(left, anyway || len(payload) > 0)
+		if p == nil {
+			return payload
 		}
+		payload = s.cfg.Profile.AppendFrame(payload, p)
 	}
 }
 
@@ -591,14 +576,13 @@ func (s *Server) expireLoop(ctx context.Context) {
 }
 
 // responseRoom is the payload capacity of a response to q, in records of
-// the type q asks for, and in TXT, the roomiest.
-func responseRoom(q query) (room, roomiest int, err error) {
+// the type q asks for.
+func responseRoom(q query) (room int, err error) {
 	empty, err := buildResponse(q, dnsmessage.RCodeSuccess, true, nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	left := ednsPayloadSize - len(empty)
-	return Record(q.question.Type).capacity(left), RecordTXT.capacity(left), nil
+	return Record(q.question.Type).capacity(ednsPayloadSize - len(empty)), nil
 }
 
 // downstreamMTU is the largest packet that fits in a response, in records
@@ -609,7 +593,7 @@ func downstreamMTU(p Profile, rec Record) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	room, _, err := responseRoom(query{
+	room, err := responseRoom(query{
 		question: dnsmessage.Question{Name: name, Type: dnsmessage.Type(rec), Class: dnsmessage.ClassINET},
 		optCount: 1,
 		ednsSize: ednsPayloadSize,
@@ -625,14 +609,16 @@ func downstreamMTU(p Profile, rec Record) (int, error) {
 // sessionConn is the server's net.PacketConn towards the session layer.
 type sessionConn struct {
 	in chan inbound
+	// most is the largest packet that fits any answer; serve answers what queries a client
+	// has held, if it can.
+	most  int
+	serve func(*clientQueue)
 
 	mu      sync.Mutex
 	clients map[ClientID]*clientQueue
-	// classify is how the session over the link knows its packets, for
-	// each client's queue (packetQueue).
-	classify func([]byte) transport.PacketClass
-	// acks is what it says of the packets that come.
-	acks func(p []byte, key uint64) bool
+	// sources are the sessions that have packets for a client, known for longer than the
+	// client is: one that asks nothing for a while may again.
+	sources map[ClientID]transport.Source
 
 	readDeadline *deadline.Deadline
 	closed       chan struct{}
@@ -644,29 +630,31 @@ type inbound struct {
 	from ClientAddr
 }
 
-// clientQueue holds downstream packets for one client.
+// clientQueue is one client: what has packets for it, and its queries that wait for some.
 type clientQueue struct {
-	out      *packetQueue
+	// lastSeen is when its latest query came, and record the type of that; under
+	// sessionConn.mu.
 	lastSeen time.Time
-	// record is the type of the client's latest query.
-	record Record
-	// itself is when the client last asked the server itself, and others how many queries
-	// came through resolvers since; taken and left are what Pace says: left is -1 with no
-	// query answered since.
-	itself      time.Time
-	others      int
-	taken, left int
+	record   Record
+
+	mu    sync.Mutex
+	src   transport.Source
+	held  []pendingResponse
+	timer *time.Timer
 }
 
-// asksItself reports whether the client asks the server itself now.
-func (q *clientQueue) asksItself(now time.Time) bool {
-	return !q.itself.IsZero() && now.Sub(q.itself) < itselfLasts && q.others < itselfOthers
+func (q *clientQueue) source() transport.Source {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.src
 }
 
-func newSessionConn() *sessionConn {
+func newSessionConn(most int) *sessionConn {
 	return &sessionConn{
 		in:           make(chan inbound, incomingQueueSize),
+		most:         most,
 		clients:      make(map[ClientID]*clientQueue),
+		sources:      make(map[ClientID]transport.Source),
 		readDeadline: deadline.New(),
 		closed:       make(chan struct{}),
 	}
@@ -674,53 +662,60 @@ func newSessionConn() *sessionConn {
 
 func (c *sessionConn) queue(id ClientID) *clientQueue {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	q, ok := c.clients[id]
-	if !ok {
-		q = &clientQueue{out: newPacketQueue(queueSize), lastSeen: time.Now(), left: -1}
-		q.out.classifyWith(c.classify)
-		c.clients[id] = q
+	if ok {
+		c.mu.Unlock()
+		return q
 	}
+	q = &clientQueue{lastSeen: time.Now()}
+	q.timer = time.AfterFunc(time.Hour, func() { c.serve(q) })
+	q.timer.Stop()
+	if q.src = c.sources[id]; q.src == nil {
+		q.src = newPacketQueue(queueSize, func(p []byte) { c.deliver(p, ClientAddr(id)) })
+	}
+	src := q.src
+	c.clients[id] = q
+	c.mu.Unlock()
+	src.WakeWith(func() { c.serve(q) })
 	return q
 }
 
-// touch notes that the client just sent a query asking for rec records, and whether it
-// asked the server itself.
-func (c *sessionConn) touch(id ClientID, rec Record, itself bool) {
+// touch notes that the client just sent a query asking for rec records.
+func (c *sessionConn) touch(id ClientID, rec Record) *clientQueue {
 	q := c.queue(id)
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	q.lastSeen = time.Now()
 	q.record = rec
-	if q.others++; itself {
-		q.itself, q.others = q.lastSeen, 0
-	}
-	inOrder, now := q.lastSeen.Sub(q.itself) < itselfOrders, q.asksItself(q.lastSeen)
-	c.mu.Unlock()
-	q.out.order(inOrder, inOrder && !now)
+	return q
 }
 
-// took notes that an answer to the client of q took so many of its packets.
-func (c *sessionConn) took(q *clientQueue, taken int) {
-	left := q.out.waiting()
-	c.mu.Lock()
-	q.taken += taken
-	if q.left < 0 || left < q.left {
-		q.left = left
-	}
-	c.mu.Unlock()
-}
-
-// pace is what Server.Pace says.
-func (c *sessionConn) pace(id ClientID, now time.Time) (taken, left int, itself bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	q, ok := c.clients[id]
+// DrawFor implements transport.DrawerFor.
+func (c *sessionConn) DrawFor(addr net.Addr, src transport.Source) {
+	to, ok := addr.(ClientAddr)
 	if !ok {
-		return 0, 0, false
+		return
 	}
-	taken, left = q.taken, max(q.left, 0)
-	q.taken, q.left = 0, -1
-	return taken, left, q.asksItself(now)
+	id := ClientID(to)
+	c.mu.Lock()
+	if src == nil {
+		delete(c.sources, id)
+	} else {
+		c.sources[id] = src
+	}
+	q := c.clients[id]
+	c.mu.Unlock()
+	if q == nil {
+		return
+	}
+	if src == nil {
+		src = newPacketQueue(queueSize, func(p []byte) { c.deliver(p, to) })
+	}
+	q.mu.Lock()
+	q.src = src
+	q.mu.Unlock()
+	src.WakeWith(func() { c.serve(q) })
+	c.serve(q)
 }
 
 // record is the record type the client last asked for; TXT if it is not
@@ -744,13 +739,8 @@ func (c *sessionConn) expire(before time.Time) {
 	}
 }
 
+// deliver gives whoever reads p, a packet of from's.
 func (c *sessionConn) deliver(p []byte, from ClientAddr) {
-	c.mu.Lock()
-	acks, q := c.acks, c.clients[ClientID(from)]
-	c.mu.Unlock()
-	if q != nil {
-		q.out.arrived(p, acks)
-	}
 	select {
 	case c.in <- inbound{p: append([]byte(nil), p...), from: from}:
 	default:
@@ -778,27 +768,10 @@ func (c *sessionConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, net.ErrClosed
 	default:
 	}
-	c.queue(ClientID(to)).out.push(p)
-	return len(p), nil
-}
-
-// ClassifyWith has each client's queue of packets waiting for an answer
-// know them by classify (packetQueue), as the session over the link tells
-// it.
-func (c *sessionConn) ClassifyWith(classify func([]byte) transport.PacketClass) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.classify = classify
-	for _, q := range c.clients {
-		q.out.classifyWith(classify)
+	if q, ok := c.queue(ClientID(to)).source().(*packetQueue); ok && len(p) <= c.most {
+		q.push(p)
 	}
-}
-
-// AcksWith has each client's queue drop the segments that a packet of its says arrived.
-func (c *sessionConn) AcksWith(acks func(p []byte, key uint64) bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.acks = acks
+	return len(p), nil
 }
 
 func (c *sessionConn) Close() error {

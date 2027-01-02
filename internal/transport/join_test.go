@@ -75,7 +75,7 @@ func TestJoinKeepsTheAnswerWhenTheAskingSideFinishesFirst(t *testing.T) {
 	serverSide, serverApp := tcpPair(t)
 
 	done := make(chan error, 1)
-	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute, 0, nil) }()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, time.Minute, 0, nil, false) }()
 
 	if _, err := clientApp.Write([]byte("request")); err != nil {
 		t.Fatal(err)
@@ -112,7 +112,7 @@ func TestJoinGivesUpOnAnAnswerThatWentSilent(t *testing.T) {
 	const quiet = 300 * time.Millisecond
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet, 0, nil) }()
+	go func() { done <- join(context.Background(), clientSide, stream{serverSide}, quiet, 0, nil, false) }()
 
 	clientApp.Write([]byte("request"))
 	clientApp.(*net.TCPConn).CloseWrite()
@@ -149,7 +149,7 @@ func TestJoinEndsAStreamWhenItsAnswerIsComplete(t *testing.T) {
 	serverSide, serverApp := tcpPair(t)
 
 	done := make(chan error, 1)
-	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute, 0, nil) }()
+	go func() { done <- join(context.Background(), stream{clientSide}, serverSide, time.Minute, 0, nil, false) }()
 
 	serverApp.Write([]byte("response"))
 	serverApp.(*net.TCPConn).CloseWrite()

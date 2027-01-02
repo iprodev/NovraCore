@@ -271,6 +271,17 @@ func (c resettable) Abort() error {
 	return c.TCPConn.Close()
 }
 
+// Waits is how much the application sent that was not read yet, and whether it closed the
+// connection after that (transport.Backed).
+func (c resettable) Waits() (n int, over bool) {
+	n, _ = c.endpoint.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+	switch tcp.EndpointState(c.endpoint.State()) {
+	case tcp.StateCloseWait, tcp.StateLastAck, tcp.StateClose, tcp.StateError:
+		over = true
+	}
+	return n, over
+}
+
 // readBuffers are WriteTo's buffers.
 var readBuffers = sync.Pool{New: func() any {
 	b := make([]byte, 32<<10)

@@ -5,6 +5,7 @@ package carrier
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -134,6 +135,13 @@ const (
 	// is remembered: it may have changed its limits since.
 	BanStale = 72 * time.Hour
 
+	// A service's round trip counts for as much more, where the one to ask is chosen, as
+	// it was asked over the last second or so (loadOver), once over for loadPart of its budget. All
+	// queries would otherwise go to the one that is a little quicker, until it drops what
+	// is over its limit and that is known, seconds later; and then to another.
+	loadOver = time.Second
+	loadPart = 0.5
+
 	// rateWindow is the window the rate a service is asked at is counted
 	// in; the rate is that of the last three.
 	rateWindow = 10 * time.Second
@@ -173,6 +181,8 @@ type service struct {
 	windowAt time.Time
 	first    time.Time
 	lastSent time.Time
+	// lately is how many were sent over about loadOver until lastSent.
+	lately float64
 
 	// srtt is its smoothed round trip, over all its resolvers.
 	srtt time.Duration
@@ -356,6 +366,17 @@ func (s *service) allow(now time.Time, fixed int) bool {
 	return true
 }
 
+// unspent gives back one that allow took and that was not sent.
+func (s *service) unspent() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.testing {
+		s.testing = false
+	} else {
+		s.tokens++
+	}
+}
+
 // spare takes one query out of the service's budget only if at least half
 // its bucket is left after it: for a twin, which is sent only out of what
 // is left over, and is no query held back when it is not sent.
@@ -430,6 +451,7 @@ func (s *service) sent(now time.Time) {
 	defer s.mu.Unlock()
 	s.roll(now)
 	s.windows[0]++
+	s.lately = s.latelyLocked(now) + 1
 	if s.first.IsZero() {
 		s.first = now
 	}
@@ -437,6 +459,18 @@ func (s *service) sent(now time.Time) {
 	if s.quietFrom.IsZero() {
 		s.quietFrom = now
 	}
+}
+
+// latelyLocked is how many queries were sent over about the last loadOver; s.mu is held.
+func (s *service) latelyLocked(now time.Time) float64 {
+	return s.lately * math.Exp(-now.Sub(s.lastSent).Seconds()/loadOver.Seconds())
+}
+
+// load is how many times as long its round trip counts for what it is asked now.
+func (s *service) load(now time.Time) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return 1 + s.latelyLocked(now)/(loadPart*s.limit)
 }
 
 // roll moves the rate's windows on to now; s.mu is held.

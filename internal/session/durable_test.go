@@ -1038,3 +1038,17 @@ func TestAWayThatIsTriedLeavesTheSessionToDNS(t *testing.T) {
 		t.Error("one that is taken for one that carries does not have the session")
 	}
 }
+
+// A way is given up after as long a silence as its kind may have and be well after it.
+func TestHowLongAWayMayBeSilent(t *testing.T) {
+	client, server := newDurable(clientDurable, nil), newDurable(serverDurable, nil)
+	dns := &way{last: true} // where no resolver may answer for half a minute
+	for w, want := range map[*way]time.Duration{{}: 25 * time.Second, dns: 45 * time.Second, {short: true}: 90 * time.Second} {
+		if got := client.deadAfter(w); got != want {
+			t.Errorf("over DNS %v, of short connections %v: %v, not %v", w.last, w.short, got, want)
+		}
+	}
+	if server.deadAfter(dns) <= client.deadAfter(dns) {
+		t.Error("the server gives a way over DNS up no later than the client")
+	}
+}

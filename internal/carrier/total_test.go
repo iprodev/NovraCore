@@ -24,9 +24,21 @@ type totalLine struct {
 	count    int
 	// empty: the answers bring none of the tunnel's packets.
 	empty bool
+	// soft: over soft queries a second it loses more of them all, steep of them for each.
+	soft, steep float64
+	sent        []time.Time // in the last second
 }
 
 func (l *totalLine) passes(now time.Time) bool {
+	if l.steep > 0 {
+		l.sent = append(l.sent, now)
+		for now.Sub(l.sent[0]) >= time.Second {
+			l.sent = l.sent[1:]
+		}
+		if l.rng.Float64() < (float64(len(l.sent))-l.soft)*l.steep {
+			return false
+		}
+	}
 	if l.bySecond {
 		if s := now.Truncate(time.Second); !s.Equal(l.second) {
 			l.second, l.count = s, 0
@@ -84,7 +96,7 @@ func runTotal(t *total, line *totalLine, demand float64, start time.Time, d time
 		}
 		if at%time.Second == 0 {
 			t.mu.Lock()
-			limit, trying := t.limit, t.trying
+			limit, trying := t.limit, t.trying || t.lowering
 			t.mu.Unlock()
 			each(at, limit, trying, dropped)
 			dropped = 0
@@ -230,12 +242,19 @@ func TestTotalOnAStall(t *testing.T) {
 		}
 	}
 	at := start.Add(10 * time.Second)
-	for i := 0; i <= 60; i++ {
-		tot.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
+	stalled := func(tot *total, from, to time.Duration) {
+		for d := from; d <= to; d += 500 * time.Millisecond {
+			tot.tick(at.Add(d), true, time.Second)
+		}
 	}
+	stalled(tot, 0, 30*time.Second)
 	if got := tot.stats(at).Limit; got != totalStart/2 {
 		t.Errorf("after a stall the total is %.0f, want %d", got, totalStart/2)
 	}
+	if n, ok := tot.diedNote(); ok {
+		t.Errorf("a stall of 30 s, which the way outlives, is noted as its end: %v", n)
+	}
+	stalled(tot, 30*time.Second, diedAfter)
 	n, ok := tot.diedNote()
 	if !ok || n.Rate < 40 || n.Rate > 50 {
 		t.Fatalf("the rate the way died at is noted as %v, %v; want about 45", n, ok)
@@ -254,9 +273,7 @@ func TestTotalOnAStall(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		idle.sentAt(start.Add(time.Duration(i) * 100 * time.Millisecond))
 	}
-	for i := 0; i <= 60; i++ {
-		idle.tick(at.Add(time.Duration(i)*500*time.Millisecond), true, time.Second)
-	}
+	stalled(idle, 0, diedAfter+5*time.Second)
 	if got := idle.stats(at).Limit; got != totalStart {
 		t.Errorf("a stall at 10 a second, under the budget, took it to %.0f", got)
 	}
@@ -339,6 +356,24 @@ func TestTotalRisesOnAGoodLine(t *testing.T) {
 		})
 		if at < 0 || at > 80 {
 			t.Errorf("loss %.0f%%: asked at 360 a second from %.0f s, want within 80", loss*100, at)
+		}
+	}
+}
+
+// A line that loses more the more it is asked, a little with each step: the total is not to end
+// where two in five are lost for a few answers more, nor far under where the most come.
+func TestTheTotalIsNoHigherThanItIsGoodFor(t *testing.T) {
+	for seed := range uint64(6) {
+		tot, line := newTotal(nil, time.Time{}), &totalLine{soft: 43, steep: 0.0055, rng: rand.New(rand.NewPCG(seed, 1))}
+		sum, n, most := 0.0, 0, 0.0
+		runTotal(tot, line, 300, time.Unix(1000, 0), 10*time.Minute, func(at time.Duration, limit float64, trying bool, _ int) {
+			if at > 2*time.Minute {
+				sum, n, most = sum+limit, n+1, max(most, limit)
+			}
+		})
+		t.Logf("seed %d: %.0f queries a second on average, %.0f at the most, %.0f in the end", seed, sum/float64(n), most, tot.limit)
+		if mid := sum / float64(n); mid < 50 || mid > 95 {
+			t.Errorf("seed %d: %.0f queries a second", seed, mid)
 		}
 	}
 }

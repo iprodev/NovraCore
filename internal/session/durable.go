@@ -134,8 +134,12 @@ type durableConfig struct {
 	// times its round trip if longer, is passed over while another way
 	// answers.
 	stallMin time.Duration
-	// deadAfter gives a way up after that long without a word.
-	deadAfter time.Duration
+	// deadAfter gives a way up after that long without a word; and dnsDead one over DNS, if
+	// that is longer. There are lines on which now and then no resolver answers for ten seconds
+	// to thirty, and then all do as before (Iran, January 2027); and another way over DNS, which
+	// would go over the same resolvers, would have all to say again that the one before had not
+	// heard of.
+	deadAfter, dnsDead time.Duration
 	// quietDead gives a way up sooner: once a ping of it has gone
 	// unanswered and nothing at all has been heard on it for this long,
 	// or eight round trips if longer, while another way of the session
@@ -190,7 +194,7 @@ type durableConfig struct {
 var (
 	clientDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, queued: 900 * time.Millisecond, waits: 150 * time.Millisecond, yields: true, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
-		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
+		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, dnsDead: 45 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
 		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second, pingJitter: 0.4,
 		soonPing: 800 * time.Millisecond, chokeAfter: 2500 * time.Millisecond, sleeps: true,
 	}
@@ -269,6 +273,14 @@ type WayLoss struct {
 // sends is a connection that can say, for the log at its way's end, what this end sent on
 // it: over QUIC, whose packets are ours to send, and whose losses the system does not know.
 type sends interface{ sent() []any }
+
+// takesOn is how much goes on rw in a moment, if it says so (arq.Conn).
+func takesOn(rw any) func() int {
+	if c, ok := rw.(interface{ Ahead() int }); ok {
+		return c.Ahead
+	}
+	return nil
+}
 
 // sentOn is what rw says so of itself, as the way's option; nil where it says nothing.
 func sentOn(rw any) func() []any {
@@ -514,10 +526,11 @@ type way struct {
 	times    bool
 	pingedAt time.Time
 	// name and from say which way it is in the log (wayOptions).
-	name  string
-	from  string
-	sent  func() []any
-	began time.Time
+	name      string
+	from      string
+	sent      func() []any
+	inAMoment func() int // how much goes on it in that, if it is known (wayOptions.takes)
+	began     time.Time
 	// begun is wayOptions'; began, where that is not known.
 	begun time.Time
 	// carried counts the bytes of the frames read and written on it;
@@ -1077,6 +1090,8 @@ type wayOptions struct {
 	// sent, if not nil, is what the log says at the way's end of what this end sent on
 	// it (sends).
 	sent func() []any
+	// takes, if not nil, is how much goes on it in a moment: as much is to wait for it (room.go).
+	takes func() int
 }
 
 // attach is attachWay with the options of a way that cannot be let go.
@@ -1107,7 +1122,7 @@ func (d *durable) attachWay(rw io.ReadWriteCloser, peerHas uint64, o wayOptions)
 	if d.cfg.sleeps {
 		awake.Since(now) // a look at the clocks, for a later sleep to be told by
 	}
-	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, short: o.short, bundle: o.bundle, rtt: o.rtt, made: min(o.made, madeMost), begun: o.begun, began: now, heard: now, progress: now}
+	w := &way{rw: rw, wake: make(chan struct{}, 1), done: make(chan struct{}), read: make(chan struct{}), closed: make(chan struct{}), reached: make(chan struct{}, 1), onLost: onLost, onChoke: o.onChoke, last: last, leaves: o.leaves, times: o.times && !o.short, pads: o.pads, fills: o.fills, meter: o.meter, news: o.news, ports: o.ports, ownPorts: o.ownPorts, shown: o.shown, onMost: o.onMost, name: o.name, from: o.from, sent: o.sent, inAMoment: o.takes, short: o.short, bundle: o.bundle, rtt: o.rtt, made: min(o.made, madeMost), begun: o.begun, began: now, heard: now, progress: now}
 	if w.begun.IsZero() {
 		w.begun = now
 	}
@@ -1388,8 +1403,11 @@ func (d *durable) blocked(w *way, began, now time.Time) (why error) {
 
 // deadAfter is how long nothing is heard on w before it is given up.
 func (d *durable) deadAfter(w *way) time.Duration {
-	if w.short {
+	switch {
+	case w.short:
 		return max(shortDead, 2*d.cfg.deadAfter)
+	case w.last:
+		return max(d.cfg.dnsDead, d.cfg.deadAfter)
 	}
 	return d.cfg.deadAfter
 }
@@ -2676,9 +2694,6 @@ func (d *durable) writeLoop(w *way) {
 	// however soon something smaller comes after it (room.go). And so are
 	// the frames, whose bytes are read once the whole frame has come.
 	most, chunk := writeBatch, uint64(dataChunk)
-	if w.last {
-		most, chunk = dataChunk, dnsTurn
-	}
 	var batch []byte // borrowed, from when the way wakes until it waits again
 	flush := func() bool {
 		if len(batch) == 0 {
@@ -2728,6 +2743,10 @@ func (d *durable) writeLoop(w *way) {
 				return
 			}
 			now := time.Now()
+			if w.last {
+				_, turn := w.ahead()
+				most, chunk = turn, uint64(turn)
+			}
 			if w.finish {
 				// The far end has said all it will on the way: the last
 				// ack, so that it knows what arrived, then the way is

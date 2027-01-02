@@ -36,7 +36,7 @@ func TestSaidOnceAWhile(t *testing.T) {
 	}
 	p.say(start.Add(sayWayEvery))
 	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[1], "queries=120 answers=80 lost=30 twins=false") || !strings.Contains(lines[1], "budget_all=50") {
+	if len(lines) != 2 || !strings.Contains(lines[1], "queries=120 answers=80 empty=0 lost=30 twins=false") || !strings.Contains(lines[1], "budget_all=50") {
 		t.Fatalf("lines:\n%s", buf.String())
 	}
 	p.say(start.Add(2 * sayWayEvery))

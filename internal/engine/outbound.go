@@ -239,6 +239,9 @@ type countedConn struct {
 	c *counters
 }
 
+// NetConn is the stream below (transport.Backed).
+func (c *countedConn) NetConn() net.Conn { return c.Conn }
+
 func (c *countedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.c.received.Add(uint64(n))

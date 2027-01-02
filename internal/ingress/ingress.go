@@ -318,7 +318,7 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 			return
 		}
 		cancel()
-		transport.Join(in.ctx, conn, upstream)
+		transport.JoinApp(in.ctx, conn, upstream, dst.Port())
 		return
 	}
 
@@ -344,7 +344,7 @@ func (in *Ingress) Stream(flow netstack.Flow, accept func() (net.Conn, error), r
 		}
 	}
 	cancel()
-	transport.Join(in.ctx, conn, upstream)
+	transport.JoinApp(in.ctx, conn, upstream, dst.Port())
 }
 
 // notReached has the log say that dst was not reached, over UDP or TCP, by the name the

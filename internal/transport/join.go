@@ -65,14 +65,23 @@ func broken(err error) bool {
 // When a side fails rather than finishes (a read or a write comes back
 // with an error), both are ended as failed (abort), so that neither takes
 // what it got for all there was.
-func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet, 0, nil) }
+//
+// What either has to say may wait for its turn in a tunnel, which is told how much more there is
+// behind it (Backed).
+func Join(ctx context.Context, a, b net.Conn) error { return join(ctx, a, b, Quiet, 0, nil, false) }
+
+// JoinApp is Join for an application's connection to port: on some, what it had not said yet
+// when it closed it may be dropped (EndsWhole).
+func JoinApp(ctx context.Context, a, b net.Conn, port uint16) error {
+	return join(ctx, a, b, Quiet, 0, nil, EndsWhole(port))
+}
 
 // JoinIdle is Join that also ends the connection when nothing has gone
 // either way for idle: an application's connection left open and unused,
 // which a server with many users would otherwise keep, a socket on each
 // side, for as long as the application cares to. 0 is Join.
 func JoinIdle(ctx context.Context, a, b net.Conn, idle time.Duration) error {
-	return join(ctx, a, b, Quiet, idle, nil)
+	return join(ctx, a, b, Quiet, idle, nil, false)
 }
 
 // JoinLooking is JoinIdle that shows look what a sends first, a piece at a time
@@ -80,10 +89,12 @@ func JoinIdle(ctx context.Context, a, b net.Conn, idle time.Duration) error {
 // error of look's ends both as failed, and the piece it was shown does not go to
 // b. Nil has nothing shown.
 func JoinLooking(ctx context.Context, a, b net.Conn, idle time.Duration, look func(p []byte) (more bool, err error)) error {
-	return join(ctx, a, b, Quiet, idle, look)
+	return join(ctx, a, b, Quiet, idle, look, false)
 }
 
-func join(ctx context.Context, a, b net.Conn, quiet, idle time.Duration, look func(p []byte) (more bool, err error)) error {
+func join(ctx context.Context, a, b net.Conn, quiet, idle time.Duration, look func(p []byte) (more bool, err error), dropped bool) error {
+	back(b, a, dropped)
+	back(a, b, false)
 	var (
 		wg   sync.WaitGroup
 		once sync.Once

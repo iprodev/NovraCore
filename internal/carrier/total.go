@@ -31,6 +31,15 @@ import (
 // (pool.stalled), most services silent together, while it was asked at
 // the total, halves it.
 //
+// A line may lose more of the queries with each step, and of none so much more than of the one
+// before that it is told from chance: step by step the total came to where two in five were lost,
+// for a few answers more (a mobile line in January 2027: 54 answers to 60 queries a second, 70 to
+// 115). So where more than totalLoses are lost in a whole measure, it is tried a step lower, for totalLower: if the
+// share answered is better there by more than chance, and about as many
+// answers come (totalSame), that is kept, and the next lower tried. If not, the line loses them whatever it
+// is asked, and the total is as it was; and a step lower is tried again only after totalRetry,
+// and twice as long after each that was in vain, up to totalLowMost.
+//
 // An answer with nothing in it tells that the line let its query through,
 // not that the way carries: a measure whose answers brought fewer packets
 // than totalBrought a second is no reason to try a step, nor to keep one,
@@ -58,6 +67,14 @@ const (
 	// little over and kept by chance, eight.
 	totalTrial = 4 * time.Second
 	totalRetry = 30 * time.Second
+	// How much is lost where a step lower is tried, for how long that is asked at, what share
+	// of the answers is to come there, and how long it is at the most until the next.
+	totalLoses   = 0.15
+	totalLower   = 6 * time.Second
+	totalSame    = 0.8
+	totalLowMost = 5 * time.Minute
+	// totalLowAt is the fewest queries a second of which that is looked at.
+	totalLowAt = 15
 	// totalLate is how long after a measure its answers are waited for:
 	// two round trips, within these bounds.
 	totalLateMin = time.Second
@@ -72,11 +89,11 @@ const (
 	// services were before it.
 	totalBucket = 2 * bucket
 	// diedAfter is how long a stall lasts that the DNS way is taken to
-	// have died in (the client's session is given up on after 25 s);
+	// have died in (the client gives the session's way up then);
 	// the rate it was sent at is remembered for the network if it was at
 	// least half the total, and the total starts at diedStart of it on
 	// the network next time.
-	diedAfter = 25 * time.Second
+	diedAfter = 45 * time.Second
 	diedStart = 0.7
 )
 
@@ -107,6 +124,11 @@ type total struct {
 	dur      time.Duration
 	tryLimit float64
 	backed   bool
+	// lowering is that a step lower is measured; nextLow, when one may be, and lowWait, how
+	// long after the last in vain that is.
+	lowering bool
+	nextLow  time.Time
+	lowWait  time.Duration
 	// safe is the last measure the total was asked at for a whole
 	// measure, and held queries back in: what each step higher is held
 	// to, and the level asked at while a step's answers come.
@@ -261,7 +283,7 @@ func (t *total) rateLocked(now time.Time) float64 {
 
 // startLocked begins a measure at now at the total's limit; t.mu is held.
 func (t *total) startLocked(now time.Time, trying bool) {
-	t.from, t.sent, t.answered, t.brought, t.held, t.spoiled, t.trying, t.backed = now, 0, 0, 0, 0, false, trying, false
+	t.from, t.sent, t.answered, t.brought, t.held, t.spoiled, t.trying, t.backed, t.lowering = now, 0, 0, 0, 0, false, trying, false, false
 	t.dur = totalMeasure
 	if trying {
 		t.dur = totalTrial
@@ -273,6 +295,15 @@ func (t *total) tryLocked(now time.Time, limit float64, why string) {
 	t.setLocked(limit, why)
 	t.tryLimit = t.limit
 	t.startLocked(now, true)
+}
+
+// lowerLocked tries a step lower than what m was asked at, from now; t.mu is held.
+func (t *total) lowerLocked(now time.Time, m totalMeasured) {
+	t.base, t.hasBase, t.safe = m, true, m
+	t.setLocked(min(t.limit, m.sent)/totalStep, "many are lost: trying a step lower")
+	t.tryLimit = t.limit
+	t.startLocked(now, false)
+	t.dur, t.lowering = totalLower, true
 }
 
 // heldToLocked is what a step higher's share answered is held to: the
@@ -350,6 +381,8 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 	if t.spoiled || !t.stallFrom.IsZero() {
 		if t.trying {
 			t.setLocked(t.backLocked(), "")
+		} else if t.lowering {
+			t.setLocked(t.base.limit, "")
 		}
 		t.startLocked(now, false)
 		return t.lastChanged, was, t.limit
@@ -360,7 +393,25 @@ func (t *total) tick(now time.Time, stalled bool, srtt time.Duration) (why strin
 	if t.trying {
 		m.limit = t.tryLimit
 	}
+	many := carries && m.sent >= totalLowAt && m.answered < (1-totalLoses)*m.sent
 	switch {
+	case t.lowering:
+		if m.sent < totalNoTry*t.tryLimit || !carries || m.answered < totalSame*t.base.answered || !shareFell(m, t.base) {
+			t.lowWait = min(max(2*t.lowWait, totalRetry), totalLowMost)
+			t.nextLow = now.Add(t.lowWait)
+			t.setLocked(t.base.limit, "as many are lost a step lower")
+			break
+		}
+		t.lowWait, t.nextLow, t.nextTry = 0, now, now.Add(totalRetry)
+		t.lastChanged = "fewer are lost a step lower"
+		if many {
+			t.lowerLocked(now, m)
+			return t.lastChanged, was, t.limit
+		}
+		t.base, t.hasBase, t.safe = m, true, m
+	case !t.trying && many && !now.Before(t.nextLow):
+		t.lowerLocked(now, m)
+		return t.lastChanged, was, t.limit
 	case t.trying && t.hasBase && t.base.sent > 0 && t.base.answered > 0:
 		grewSent := m.sent/t.base.sent - 1
 		switch {
