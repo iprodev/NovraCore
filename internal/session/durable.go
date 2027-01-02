@@ -2690,9 +2690,10 @@ func (d *durable) writeLoop(w *way) {
 	// writeBatch bytes: a way below that speaks TLS sends it in records
 	// of its own size, as a web server's answer goes, and not a small
 	// record for each frame.
-	// Over DNS writes are small: what is in one is sent in its order,
-	// however soon something smaller comes after it (room.go). And so are
-	// the frames, whose bytes are read once the whole frame has come.
+	// Over DNS writes are small, as much as goes at a turn (room.go): what is
+	// in one is sent in its order, however soon something smaller comes after
+	// it. And so are the frames, whose bytes are read once the whole frame
+	// has come.
 	most, chunk := writeBatch, uint64(dataChunk)
 	var batch []byte // borrowed, from when the way wakes until it waits again
 	flush := func() bool {
