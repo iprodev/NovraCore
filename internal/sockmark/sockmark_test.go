@@ -110,7 +110,9 @@ func TestShunning(t *testing.T) {
 	}
 	defer ln.Close()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	ctx := Shunning(t.Context(), func(a netip.Addr) bool { return a == netip.MustParseAddr("127.0.0.1") || a == netip.MustParseAddr("::1") })
+	ctx := Shunning(t.Context(), func(a netip.Addr) bool {
+		return a == netip.MustParseAddr("127.0.0.1") || a == netip.MustParseAddr("::1")
+	})
 	for _, network := range []string{"tcp", "udp"} {
 		for _, host := range []string{"127.0.0.1", "localhost", "::ffff:127.0.0.1"} {
 			if conn, err := Dialer().DialContext(ctx, network, net.JoinHostPort(host, port)); err == nil {

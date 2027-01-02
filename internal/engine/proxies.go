@@ -283,17 +283,15 @@ func (o *selfAddresses) now() map[netip.Addr]bool {
 	return found
 }
 
-// shared is the block that operators put many subscribers behind one address with (RFC 6598).
-var shared = netip.MustParsePrefix("100.64.0.0/10")
-
 // answers reports whether a proxy that asks for no password answers what comes to the address
 // at of this device. Not on a mobile network, whose other subscribers may reach it there, nor at
-// an address of the internet's, where anyone may: what is left are the devices around.
+// an address that is not of a private network, where others may too (the internet's, and those
+// that operators share among their subscribers, RFC 6598): what is left are the devices around.
 func (o *selfAddresses) answers(at netip.Addr) bool {
 	if o.now()[at] {
 		return false
 	}
-	return at.IsLoopback() || at.IsPrivate() && !shared.Contains(at) || at.IsLinkLocalUnicast()
+	return at.IsLoopback() || at.IsPrivate() || at.IsLinkLocalUnicast()
 }
 
 // openTo is the listener of a proxy that asks for no password.
