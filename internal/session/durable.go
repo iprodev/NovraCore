@@ -134,8 +134,12 @@ type durableConfig struct {
 	// times its round trip if longer, is passed over while another way
 	// answers.
 	stallMin time.Duration
-	// deadAfter gives a way up after that long without a word.
-	deadAfter time.Duration
+	// deadAfter gives a way up after that long without a word; and dnsDead one over DNS, if
+	// that is longer. There are lines on which now and then no resolver answers for ten seconds
+	// to thirty, and then all do as before (Iran, January 2027); and another way over DNS, which
+	// would go over the same resolvers, would have all to say again that the one before had not
+	// heard of.
+	deadAfter, dnsDead time.Duration
 	// quietDead gives a way up sooner: once a ping of it has gone
 	// unanswered and nothing at all has been heard on it for this long,
 	// or eight round trips if longer, while another way of the session
@@ -190,7 +194,7 @@ type durableConfig struct {
 var (
 	clientDurable = durableConfig{
 		window: 16 << 20, wayWindow: 4 << 20, queued: 900 * time.Millisecond, waits: 150 * time.Millisecond, yields: true, ackStep: 64 << 10, ackDelay: 20 * time.Millisecond,
-		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
+		pingEvery: 10 * time.Second, stallMin: 1500 * time.Millisecond, deadAfter: 25 * time.Second, dnsDead: 45 * time.Second, quietDead: 8 * time.Second, linger: 2 * time.Minute,
 		youngFor: YoungFor, youngPing: 2 * time.Second, youngQuiet: 3 * time.Second, pingJitter: 0.4,
 		soonPing: 800 * time.Millisecond, chokeAfter: 2500 * time.Millisecond, sleeps: true,
 	}
@@ -211,13 +215,7 @@ var (
 // where a packet came after the ping: the far end may have much to send again
 // before its answer, and be waiting to, as after a port was stopped, and
 // acknowledges the second at once where the port is open.
-//
-// dnsDead is deadAfter at the least over DNS. There are lines on which now and then no resolver
-// answers for ten seconds to thirty, and then all do as before (Iran, January 2027); and another
-// way over DNS, which would go over the same resolvers, would have all to say again that the one
-// before had not heard of.
 const (
-	dnsDead       = 45 * time.Second
 	portSilent    = 700 * time.Millisecond
 	portsInARow   = 3
 	portsWithin   = 5 * time.Second
@@ -1409,7 +1407,7 @@ func (d *durable) deadAfter(w *way) time.Duration {
 	case w.short:
 		return max(shortDead, 2*d.cfg.deadAfter)
 	case w.last:
-		return max(dnsDead, d.cfg.deadAfter)
+		return max(d.cfg.dnsDead, d.cfg.deadAfter)
 	}
 	return d.cfg.deadAfter
 }

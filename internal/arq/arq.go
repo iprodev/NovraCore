@@ -337,7 +337,7 @@ func (c *Conn) Next(room int, anyway bool) []byte {
 	now := time.Now()
 	c.judge(now)
 	again := c.again(room)
-	fresh := again == nil && c.mayMake() && (room-headerLen >= leastData || room-headerLen >= len(c.unsent))
+	fresh := again == nil && c.mayMake() && room-headerLen >= min(leastData, len(c.unsent), c.mtu-headerLen)
 	var p []byte
 	switch waits := now.Sub(c.ackAt); {
 	case len(c.acks) > 0 && (again != nil || fresh) && waits >= ackBeside,
@@ -355,8 +355,13 @@ func (c *Conn) Next(room int, anyway bool) []byte {
 		c.askAt = now.Add(askEvery)
 		p = c.header(cmdAsk, 0, 0, 0)
 	case anyway && c.retell > 0:
-		c.retell--
-		p = c.ack(room, false)
+		if c.retell--; c.maps {
+			p = c.ack(room, false)
+		} else {
+			// An older end takes the time since what it is acknowledged for how long a
+			// packet takes, each time that it is, and waits for that before it sends one again.
+			p = c.header(cmdTell, 0, 0, 0)
+		}
 	case anyway:
 		if s := c.oldest(room, now); s != nil {
 			c.stats.Spare++

@@ -489,8 +489,10 @@ func (h *Hopper) Stopped() {
 	f, now := h.on.Load(), time.Now()
 	h.silent = nil
 	if b := h.before; b != nil && f.heard.Load() == 0 && !f.slept(now) {
-		// The one before it was answering when it was left, and this one never did. Whether
-		// that is the port's doing is not known: nothing is learned of it.
+		// The one before it was answering when it was left, and this one never did.
+		if f.began.Load() > 0 {
+			h.limits.strayed(now)
+		}
 		h.before, h.returned = nil, b
 		h.stays = now.Add(min(returnedKept<<min(h.returns, 8), returnedMost))
 		h.returns++

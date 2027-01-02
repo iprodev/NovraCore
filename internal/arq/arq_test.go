@@ -88,6 +88,10 @@ func (w *way) run(done <-chan struct{}) {
 	}
 }
 
+// kcpLeast is the smallest packet that a session is made of: in names that are to look like
+// others' little has room.
+const kcpLeast = 50
+
 func pair(mtuUp, mtuDown int) (client, server *Conn) {
 	return New(7, mtuUp, nil, nil), New(7, mtuDown, nil, nil)
 }
@@ -110,11 +114,14 @@ func sends(t *testing.T, from, to *Conn, size int) time.Duration {
 }
 
 func TestBothWaysOverAWayThatLoses(t *testing.T) {
-	for _, loss := range []float64{0, 0.1, 0.4} {
-		t.Run(fmt.Sprint(loss), func(t *testing.T) {
+	for _, tc := range []struct {
+		loss     float64
+		up, down int
+	}{{0, 121, 930}, {0.1, 121, 930}, {0.4, 121, 930}, {0.1, kcpLeast, 173}} {
+		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c, s := pair(121, 930)
-				w := &way{client: c, server: s, each: 20 * time.Millisecond, up: 121, down: 930, lossUp: loss, lossDown: loss,
+				c, s := pair(tc.up, tc.down)
+				w := &way{client: c, server: s, each: 20 * time.Millisecond, up: tc.up, down: tc.down, lossUp: tc.loss, lossDown: tc.loss,
 					trips: []time.Duration{150 * time.Millisecond, 400 * time.Millisecond}}
 				done := make(chan struct{})
 				go w.run(done)
@@ -162,32 +169,32 @@ func TestWhatIsLostGoesAgainOnce(t *testing.T) {
 	})
 }
 
-// older is an end as Novra had it until core v0.109.0, kcp-go's, over a link of its own.
-type older struct {
+// before is an end as Novra had it until core v0.109.0, kcp-go's, over a link of its own.
+type before struct {
 	in   chan []byte
 	out  chan []byte
 	over chan struct{}
 }
 
-type olderAddr struct{}
+type beforeAddr struct{}
 
-func (olderAddr) Network() string { return "older" }
-func (olderAddr) String() string  { return "older" }
+func (beforeAddr) Network() string { return "before" }
+func (beforeAddr) String() string  { return "before" }
 
-func newOlder() *older {
-	return &older{in: make(chan []byte, 1024), out: make(chan []byte, 1024), over: make(chan struct{})}
+func newBefore() *before {
+	return &before{in: make(chan []byte, 1024), out: make(chan []byte, 1024), over: make(chan struct{})}
 }
 
-func (o *older) ReadFrom(p []byte) (int, net.Addr, error) {
+func (o *before) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case b := <-o.in:
-		return copy(p, b), olderAddr{}, nil
+		return copy(p, b), beforeAddr{}, nil
 	case <-o.over:
 		return 0, nil, net.ErrClosed
 	}
 }
 
-func (o *older) WriteTo(p []byte, _ net.Addr) (int, error) {
+func (o *before) WriteTo(p []byte, _ net.Addr) (int, error) {
 	select {
 	case o.out <- bytes.Clone(p):
 	default:
@@ -195,13 +202,13 @@ func (o *older) WriteTo(p []byte, _ net.Addr) (int, error) {
 	return len(p), nil
 }
 
-func (o *older) Close() error                     { close(o.over); return nil }
-func (o *older) LocalAddr() net.Addr              { return olderAddr{} }
-func (o *older) SetDeadline(time.Time) error      { return nil }
-func (o *older) SetReadDeadline(time.Time) error  { return nil }
-func (o *older) SetWriteDeadline(time.Time) error { return nil }
+func (o *before) Close() error                     { close(o.over); return nil }
+func (o *before) LocalAddr() net.Addr              { return beforeAddr{} }
+func (o *before) SetDeadline(time.Time) error      { return nil }
+func (o *before) SetReadDeadline(time.Time) error  { return nil }
+func (o *before) SetWriteDeadline(time.Time) error { return nil }
 
-func setOlder(t *testing.T, k *kcp.UDPSession, mtu int) {
+func setBefore(t *testing.T, k *kcp.UDPSession, mtu int) {
 	t.Helper()
 	k.SetStreamMode(true)
 	k.SetNoDelay(0, 0, 0, 1)
@@ -220,17 +227,17 @@ func TestWithAnEndOfBefore(t *testing.T) {
 	for _, oldClient := range []bool{true, false} {
 		t.Run(fmt.Sprintf("the client is the older %v", oldClient), func(t *testing.T) {
 			t.Parallel()
-			link := newOlder()
+			link := newBefore()
 			defer link.Close()
 			var c *Conn
 			var k net.Conn
 			mtu := 200
 			if oldClient {
-				s, err := kcp.NewConn2(olderAddr{}, nil, 0, 0, link)
+				s, err := kcp.NewConn2(beforeAddr{}, nil, 0, 0, link)
 				if err != nil {
 					t.Fatal(err)
 				}
-				setOlder(t, s, mtu)
+				setBefore(t, s, mtu)
 				k, c = s, New(s.GetConv(), 600, nil, nil)
 			} else {
 				ln, err := kcp.ServeConn(nil, 0, 0, link)
@@ -244,7 +251,7 @@ func TestWithAnEndOfBefore(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				setOlder(t, s, 600)
+				setBefore(t, s, 600)
 				if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
 					t.Fatal(err)
 				}
@@ -305,6 +312,43 @@ func TestWithAnEndOfBefore(t *testing.T) {
 				t.Error("the one of before is taken for one that reads a map of what came")
 			}
 		})
+	}
+}
+
+// What is said again of what came does not have an older end take a packet for longer under way
+// than it was: by that it waits before it sends one again.
+func TestAnOlderEndKnowsHowLongAPacketTakes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes seconds")
+	}
+	link := newBefore()
+	defer link.Close()
+	k, err := kcp.NewConn2(beforeAddr{}, nil, 0, 0, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	setBefore(t, k, 200)
+	c := New(k.GetConv(), 600, nil, nil)
+	defer c.Close()
+	go io.Copy(io.Discard, c)
+	for i := range 400 { // 4 seconds
+		if i%60 == 0 {
+			k.Write([]byte("a word"))
+		}
+		select {
+		case p := <-link.out:
+			c.Input(p)
+		default:
+		}
+		// An answer goes as there is something, or else with nothing that need go, a while after.
+		if p := c.Next(600, i%25 == 0); p != nil {
+			link.in <- p
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if took := k.GetSRTT(); took <= 0 || took > 200 {
+		t.Errorf("a packet is taken to need %d ms, there and back, where it takes some 100", took)
 	}
 }
 
