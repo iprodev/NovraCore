@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -100,10 +99,12 @@ type Service struct {
 }
 
 // SetWebRTC gives the engine the app's WebRTC, for the ways built from
-// now on; nil takes it away.
+// now on; nil takes it away, from those that have it too.
 func (s *Service) SetWebRTC(rtc WebRTC) {
 	if rtc == nil {
-		s.rtc.Store(nil)
+		if p := s.rtc.Swap(nil); p != nil {
+			p.Bridge.Over("the app took its WebRTC back")
+		}
 		return
 	}
 	p := hostrtc.NewPort(rtc.Post)
@@ -182,7 +183,7 @@ func start(dir string, host Host, registry *transport.Registry) (*Service, error
 	s := &Service{}
 	eng := engine.New(engine.Config{
 		Registry: registry, Logger: log, Memory: st, GeoDir: filepath.Join(st.Dir(), "geo"),
-		RTC: func() func(ctx context.Context, answer, servers string) (net.Conn, error) {
+		RTC: func() transport.HostRTC {
 			if p := s.rtc.Load(); p != nil {
 				return p.Bridge.Dial
 			}

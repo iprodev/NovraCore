@@ -31,8 +31,8 @@ const WebRTCName = "webrtc"
 // WebRTCSpec registers the session over WebRTC: a data channel to a
 // server that answers as a media server does, over UDP, the session in
 // the channel. On a phone the channel is the browser's own (the host's
-// WebRTC, Env.RTC), every packet its; elsewhere it is set up as Chrome
-// sets it up.
+// WebRTC, Env.RTC), every packet its; elsewhere, and where the browser
+// cannot open one, it is set up as Chrome sets it up.
 var WebRTCSpec = transport.Spec{
 	Kind:     transport.KindSession,
 	Name:     WebRTCName,
@@ -121,8 +121,9 @@ type WebRTC struct {
 	peer     rtc.Peer
 	relays   []Relay
 	servers  string // the relays as a browser's RTCIceServers, in JSON
-	host     func(ctx context.Context, answer, servers string) (net.Conn, error)
+	host     transport.HostRTC
 	hostOnce sync.Once
+	ownOnce  sync.Once
 	keys     keys
 	logger   *slog.Logger
 }
@@ -192,44 +193,9 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 		ctx, cancel = context.WithTimeout(ctx, handshakeTimeout)
 		defer cancel()
 	}
-	var conn net.Conn
-	if s.host != nil {
-		s.hostOnce.Do(func() { s.logger.Info("the device's own WebRTC opens the data channels") })
-		ip, err := resolveOne(ctx, s.names, s.server)
-		if err != nil {
-			return nil, err
-		}
-		answer := rtc.Answer(s.peer.Credentials, s.peer.Fingerprint, netip.AddrPortFrom(ip, s.server.Port()), "")
-		if conn, err = s.host(ctx, answer, s.servers); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("session webrtc: the device's WebRTC: %w", err)
-		}
-	} else if len(s.relays) > 0 {
-		st, err := s.throughRelays(ctx)
-		if err != nil {
-			return nil, err
-		}
-		conn = st
-	} else {
-		pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
-		if err != nil {
-			return nil, err
-		}
-		// The socket has the one peer; DTLS needs an address for it.
-		peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
-		st, err := rtc.Dial(ctx, peerFixed{wire.Datagrams(ctx, pc), peer}, peer, s.peer)
-		if err != nil {
-			if errors.Is(err, rtc.ErrNotTheServer) {
-				return nil, fmt.Errorf("session webrtc: %w", err)
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, fmt.Errorf("session webrtc: %w", err)
-		}
-		conn = st
+	conn, err := s.open(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(dl)
@@ -243,6 +209,57 @@ func (s *WebRTC) dial(ctx context.Context) (*leg, error) {
 		return nil, handshakeError(ctx, err)
 	}
 	return (&leg{conn: secure, raw: conn, close: func() { conn.Close() }}).agreedOn(agreed), nil
+}
+
+// open opens the data channel: with the device's own WebRTC, where there is
+// one, and with the engine's where that cannot.
+func (s *WebRTC) open(ctx context.Context) (net.Conn, error) {
+	if s.host == nil {
+		return s.own(ctx)
+	}
+	s.hostOnce.Do(func() { s.logger.Info("the device's own WebRTC opens the data channels") })
+	ip, err := resolveOne(ctx, s.names, s.server)
+	if err != nil {
+		return nil, err
+	}
+	answer := rtc.Answer(s.peer.Credentials, s.peer.Fingerprint, netip.AddrPortFrom(ip, s.server.Port()), "")
+	conn, err := s.host(ctx, answer, s.servers, func(ctx context.Context, why string) (net.Conn, error) {
+		s.ownOnce.Do(func() { s.logger.Info("the engine's own WebRTC goes in the place of the device's", "why", why) })
+		return s.own(ctx)
+	})
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return conn, err
+}
+
+// own opens the channel with the engine's own WebRTC.
+func (s *WebRTC) own(ctx context.Context) (net.Conn, error) {
+	if len(s.relays) > 0 {
+		return s.throughRelays(ctx)
+	}
+	return s.straight(ctx)
+}
+
+// straight opens the channel with the server itself.
+func (s *WebRTC) straight(ctx context.Context) (net.Conn, error) {
+	pc, err := s.below.(transport.PacketDialer).DialPacket(ctx, s.server)
+	if err != nil {
+		return nil, err
+	}
+	// The socket has the one peer; DTLS needs an address for it.
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: int(s.server.Port())}
+	st, err := rtc.Dial(ctx, peerFixed{wire.Datagrams(ctx, pc), peer}, peer, s.peer)
+	if err != nil {
+		if errors.Is(err, rtc.ErrNotTheServer) {
+			return nil, fmt.Errorf("session webrtc: %w", err)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("session webrtc: %w", err)
+	}
+	return st, nil
 }
 
 // resolveOne is an address's IP: itself, or the first IPv4 its name

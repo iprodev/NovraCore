@@ -114,7 +114,7 @@ type Config struct {
 	// RTC, if set, returns the device's own WebRTC while the app has one
 	// (transport.Env.RTC), nil while not; the ways.browser setting can
 	// leave it unused.
-	RTC func() func(ctx context.Context, answer, servers string) (net.Conn, error)
+	RTC func() transport.HostRTC
 
 	// look, if set, is what a test's device is on, and inside the resolvers inside the
 	// country it asks.
@@ -124,7 +124,7 @@ type Config struct {
 
 // rtc is the device's WebRTC the chains are given, while the settings
 // last given let the browser be used (ApplyBrowser).
-func (e *Engine) rtc() func(ctx context.Context, answer, servers string) (net.Conn, error) {
+func (e *Engine) rtc() transport.HostRTC {
 	if e.cfg.RTC == nil || e.browserOff.Load() {
 		return nil
 	}

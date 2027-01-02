@@ -3284,7 +3284,8 @@ channel is the browser's own: the app's WebView runs a page
 (`mobile.WebRTCPage`, `internal/hostrtc`) that opens a peer connection,
 answers its offer with an answer the engine writes (ice-lite, passive,
 one host candidate) and passes data over a port; every packet is
-Chrome's. Elsewhere the engine sets the channel up itself as Chrome 158
+Chrome's. Elsewhere, and where that browser can open no channel ("An old
+WebView", below), the engine sets the channel up itself as Chrome 158
 does: its checks (their attributes and their pace, GOOG-NETWORK-INFO,
 nomination at once, a check every 2.6 s after), and its DTLS hello (its
 suites, its extensions in an order of each connection's own, a key share
@@ -3292,6 +3293,39 @@ of X25519MLKEM768 and one of X25519, records marked DTLS 1.0, 1200-byte
 datagrams), though the handshake that follows is DTLS 1.2, as with any
 server that has no 1.3. `ways.browser: "off"` keeps the WebRTC ways on the
 engine's own.
+
+**An old WebView** (core v0.110.0). The phone's browser is as old as its
+Android where nobody ever updated it, and some can open no channel, on
+whatever network. The engine's own WebRTC goes in its place, within the same
+try, straight or through a relay (`transport.HostRTC`, `hostrtc.Bridge`),
+and the log says why: «the engine's own WebRTC goes in the place of the
+device's».
+
+- Android 11 came with Chrome 83, which asks the system for its network
+  cards in a way that is refused to an app made for Android 11 or later
+  (RTM_GETLINK; Chrome 85 asks in another). It finds no address of the
+  device: its peer connections gather for ever and say nothing, and each try
+  was given up after 15 s. The page knows that one by its version, until it
+  sees it find an address. Any other that has found none for two seconds may
+  be another such one, or on a phone without a network: the engine's own is
+  tried beside it, and of the two the one that is open first is taken. So a
+  channel asked for before there is a network is the browser's as before.
+- Android 7 came with Chrome 52, which has no `RTCPeerConnection` by that
+  name and cannot read the page's script: the app asks it for both once the
+  page is loaded, and takes its WebRTC back.
+- Before Chrome 74 (Android 8 and 9 as they came) an address the browser
+  found is in the candidate's text, and nowhere else. The page looked
+  elsewhere, and said of every relay that it gave none; it reads the text.
+
+Each Android as it came, on an emulator, over the WebRTC way alone:
+
+| Android | its WebView | straight | through a relay |
+|---|---|---|---|
+| 7.0, 7.1 | Chrome 52 | never → the engine's | never → the engine's |
+| 8.1, 9 | 61, 69 | the browser's | never → the browser's |
+| 10 | 74 | the browser's | the browser's |
+| 11 | 83 | never → the engine's | never → the engine's |
+| 12 to 16 | 91 to 133 | the browser's | the browser's |
 
 **TURN relays** (implemented, core v0.55.0). A WebRTC way can be reached
 through TURN relays (`relays`), each a way of its own in the links beside

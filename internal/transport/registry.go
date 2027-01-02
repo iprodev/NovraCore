@@ -106,14 +106,23 @@ type Env struct {
 	// those at private addresses, as one service, the network's own.
 	System func() []string
 	// RTC, if set, is the host's own WebRTC, a browser's (the Android
-	// app's WebView): it opens a data channel with a peer connection of
-	// its own, whose offer it answers with answer (an SDP answer; the
-	// host sets its mid to its offer's), through the relays servers
-	// names, if not empty (RTCIceServers as JSON, used alone). The stages
-	// that reach their server straight over WebRTC use it, so that every
-	// packet is the browser's.
-	RTC func(ctx context.Context, answer, servers string) (net.Conn, error)
+	// app's WebView). The stages that reach their server straight over
+	// WebRTC use it, so that every packet is the browser's.
+	RTC HostRTC
 }
+
+// HostRTC opens a data channel with the host's own WebRTC: with a peer
+// connection of its own, whose offer it answers with answer (an SDP
+// answer; the host sets its mid to its offer's), through the relays servers
+// names, if not empty (RTCIceServers as JSON, used alone). Own opens it
+// with the engine's: where the host's can open none, whatever the network,
+// and beside it where it has found no address of the device to open one
+// from, which may be that, or that there is no network. Of two the one that
+// is open first is returned.
+type HostRTC func(ctx context.Context, answer, servers string, own OwnRTC) (net.Conn, error)
+
+// OwnRTC opens the same channel with the engine's own WebRTC, and why.
+type OwnRTC func(ctx context.Context, why string) (net.Conn, error)
 
 // Firsts are the beginnings written for a network, in the order they are to be tried, and
 // who is told of each how it fared.
