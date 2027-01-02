@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -148,6 +149,11 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	// A backup that was taken (Restore) is put in place before anything is read.
+	waited, err := finishRestore(path)
+	if err != nil {
+		return nil, err
+	}
 	f, err := ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -167,6 +173,15 @@ func Open(path string, logger *slog.Logger) (*Server, error) {
 	}
 	if err := s.book.load(f.statePath(s.dir)); err != nil {
 		return nil, fmt.Errorf("state: %w", err)
+	}
+	if waited != nil {
+		s.book.took(waited)
+		if err := s.book.save(f.statePath(s.dir)); err != nil {
+			s.log.Warn("what users had used in a backup could not be written; it is taken from it again at the next start", "err", err)
+		} else {
+			os.RemoveAll(filepath.Join(s.dir, restoreDir))
+			s.log.Info("a backup was put in place", "users", len(f.Users), "ways", len(f.Inbounds))
+		}
 	}
 	s.certs = map[string]*certificate{}
 	s.udp = &udpfrag.Sockets{}

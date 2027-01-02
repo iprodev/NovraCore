@@ -2373,6 +2373,30 @@ for none), a date their access ends (none for never), and can be turned off.
   installer sets up (a systemd path unit, and `updater` beside the file to
   say so) runs the installer for that version and writes
   `update-result.json`, which `GET /api/update` gives back.
+- A server is taken whole, to be put back on this machine or on another
+  (`server/backup.go`, core v0.111.0). `GET /api/backup` gives its
+  configuration with its users, its key, certificates and host keys (those of a
+  way that are elsewhere on the machine too, and a list of the routing's that
+  someone put there by hand), what each user has used and when they were last
+  connected, which rules its routing was given (`state.json`'s), and how many
+  tunnels LightWarp has where the server had it installed. What is the machine's
+  own is not in it: the API's address, token and certificate, how LightWarp is
+  reached, where the state is kept, the log, the history, the reports.
+  `POST /api/restore` takes the same, up to 32 MB, whole or not at all: each
+  key and certificate is read, and the routing with the lists it will have
+  (those with an address are downloaded), before anything is written. Then all
+  of it is written into `restore.new` beside the file, which one rename makes
+  `restore`; the server starts again by itself, and puts what waits there in
+  place, by renames, before it reads anything. However it ends meanwhile it is
+  after the next start all as it was or all as the backup has it. What users
+  have used is taken into the book then, each user's larger count, so that what
+  the server wrote as it ended is not lost and nobody's is less. With `to`, the
+  address of another machine, the addresses of the one before are this one's in
+  the ways, their hosts, relays and peers, and a way that listened on an address
+  this machine does not have listens on its own; names stay. A certificate that
+  an authority signed for the address before gives way to the server's own, and
+  one that another program kept up elsewhere is copied beside the file. The
+  answer says each of these (`moved`).
 - The public package `check` tries each way of a link from where it runs
   (built alone, timed, then a stream out through it) and says in a word why
   one did not connect (timeout, refused, reset, closed, tls, name, user,

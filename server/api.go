@@ -55,6 +55,8 @@ import (
 //	POST   /api/lightwarp/slots/{n}/{action}  check, rotate or replace a tunnel
 //	GET    /api/reality             how each reality way's target fares (RealityWatchView)
 //	POST   /api/reality/scan        which sites could be targets (RealityScan → RealityCheck…)
+//	GET    /api/backup              all that makes this server the one it is (Backup)
+//	POST   /api/restore             put a backup in its place, whole or not at all, and start again (RestoreRequest → RestoreResult)
 //	POST   /api/reload              read the configuration file again
 //
 // A failure is {"error": "…"} with a status that says what kind.
@@ -581,6 +583,8 @@ func (s *Server) api(token string) http.Handler {
 		}
 		reply(w, s.Routing(), nil)
 	})
+	mux.HandleFunc("GET /api/backup", s.apiBackup)
+	mux.HandleFunc("POST /api/restore", s.apiRestore)
 	mux.HandleFunc("POST /api/reload", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.Reload(); err != nil {
 			reply(w, nil, badRequest("%v", err))
@@ -596,10 +600,13 @@ func (s *Server) api(token string) http.Handler {
 			return
 		}
 		// A batch of changes, or what users have used on a panel's other
-		// servers, holds a line for each of thousands of users.
+		// servers, holds a line for each of thousands of users; a backup, all.
 		limit := int64(64 << 10)
-		if r.URL.Path == "/api/users/batch" || r.URL.Path == "/api/shared" {
+		switch r.URL.Path {
+		case "/api/users/batch", "/api/shared":
 			limit = 32 << 20
+		case "/api/restore":
+			limit = MaxBackup
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		serveCompressed(w, r, mux)
