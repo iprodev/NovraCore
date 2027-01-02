@@ -281,6 +281,27 @@ stages up, validates the chain, builds it bottom-up and warms it.
   second within a machine and keeps an upload from looking finished long before
   it is; and neither a connection nor a flow of datagrams has a buffer of its own
   while nothing comes on it.
+
+  *A port is free once its connection is over* (core v0.110.0). Where the far side
+  ended a connection first, the stack kept its two addresses and ports for a minute
+  after (TIME-WAIT), as a server does that may yet hear of it from across a network.
+  An application that came from the same port to the same site again within that
+  minute, as a system does that counts its ports up, was not answered at all: one
+  page in three or four hundred waited for up to a minute, or for good. There is no
+  network between an application and the device, so nothing is kept now. Of 4,000
+  connections to one site, one after another, 37 had no answer within 3 s before, and
+  none since, 422 of them from a port used within the last minute.
+
+  *Flows of datagrams* (`internal/ingress`). As many are carried at once as leaves a
+  quarter of the streams a server lets a session have for connections (768 of 1,024,
+  core v0.110.0), and one more ends the one that was quiet for longest: until then it
+  was 2,048, more than there are streams, and one over that was not answered, so that
+  a browser that opened page after page found names unanswered for as long as those
+  before it were quiet (a minute). One that asks for a name has room of its own, and
+  is over a second after its last answer. Of 240 pages in two minutes, each in a
+  browser started for it, 9 to 15 were slow or did not come, and now none or one; and
+  where an application sent to 1,290 destinations within two seconds, as one for torrents
+  does, no page came after it, and now all do.
 - **SOCKS5** with `CONNECT` and `UDP ASSOCIATE` (implemented), and
   **HTTP CONNECT** (planned), for per-app use and for sharing over the LAN.
   With `UDP ASSOCIATE` every destination a client sends to gets a flow of its
@@ -564,6 +585,28 @@ The system is asked once a second at the most whether the network has IPv6: whet
 a datagram socket beside the tunnel would go out from an address the internet knows.
 Nothing is sent, so a network whose IPv6 is there and leads nowhere is not told from
 one where it works.
+
+**A server without IPv6** (`internal/engine/six.go`, core v0.110.0). What goes through
+the tunnel is reached from the server, and not every server has IPv6, or one that
+leads anywhere. The names an application asks for through the tunnel have their IPv6
+addresses all the same, and with a rule about names its connection to one is taken
+before anybody tried to reach it: then it was closed, and nothing told the
+application to try IPv4. So:
+
+- Where an IPv6 address is not reached through the tunnel, or not within 2 s, the site's
+  IPv4 addresses are tried beside it, found by the name that was read, and whichever is
+  there first is taken.
+- The first time that is so, the engine looks through the tunnel whether the server
+  reaches either of two public resolvers over IPv6. Where it reaches neither, but one of
+  them over IPv4, names that go through the tunnel are answered to have no IPv6 address, as
+  those that go directly are on a network without it; and an address an application kept is
+  not tried any more, only the site's IPv4 ones. So it stays for ten minutes, or until there
+  is a new session: then it is found out anew.
+
+A page took 0.5 s from the first one on through a server without IPv6, where none came
+before, in Chrome and Edge on Windows, in Chrome on Linux and by curl; through one whose
+IPv6 leads nowhere 2.5 s for the first ones, and 0.5 from then on. Another exit than
+Novra's own server (a SOCKS5 proxy, WARP) is looked at by itself.
 
 What is reached directly does not wait for the tunnel: it works while the
 engine is connecting or reconnecting. A name reached directly is looked up by
@@ -2554,6 +2597,48 @@ Noise channel:
 
   A page takes 9.2 s in place of 12 straight to a server that is stopped so, and
   16.9 in place of 19.1 through a CDN. WARP goes by quic-go's own, as before.
+- **Data channels send so too** (`internal/rtc/sending.go`, core v0.110.0): over the
+  WebRTC ways, straight or through a relay, a server sends by the same BBR, and so does
+  the engine's own client; what a phone uploads its WebView sends, by its own control.
+  pion's SCTP halved what it had under way for each lost packet, and began again from a
+  single one where nothing was acknowledged for a second. Nor does it let its control be
+  changed from outside. So what it sends is taken over between it and DTLS: SCTP is told at once
+  that its DATA arrived, and when each packet leaves, which were lost and that they go again
+  is settled there, by the far end's acknowledgements (SACK), as QUIC does it
+  (RFC 9002): lost is what left three packets, or an eighth of a round trip, before one
+  that arrived. On the wire it is SCTP as before, and a browser at the far end sees
+  nothing new. Seconds for a megabyte that real Chrome takes, three runs each, straight
+  from the server; through a relay it is the same:
+
+  | 10 Mbit/s, 100 ms there and back | by pion's control | by BBR |
+  |---|---|---|
+  | nothing lost | 1.5 | 1.2 |
+  | 2 % lost each way | 8.4 to 10.2 | 1.2 to 1.3 |
+  | 5 % | 16.9 to 27.1 | 1.3 to 1.4 |
+  | 10 % | 34 to 40 | 1.5 to 1.7 |
+  | 40 KB/s, 230 ms, 2 % lost: half a megabyte | 18.9 to 19.2 | 15.9 |
+  | 60 Mbit/s, 60 ms, 0.5 % lost: 20 MB | 64 to 65 | 3.4 |
+
+  Through the app on an Android emulator, the channel opened by its WebView, a megabyte with
+  5 % lost took 17 to 24 s, and takes 1.2 to 1.7 in Chrome 113 and 2.1 to 2.6 in Chrome 91,
+  whose SCTP was another one.
+
+  - *Little is taken on before it can leave*: what goes in some ten milliseconds, where
+    it was a megabyte whatever the line. And a message, which the far end reads once all
+    of it is there, is what goes in 20 ms, from one packet up to 16 KB. On the line of 40
+    KB/s a word said beside a download is answered after 0.8 s in the middle, and 95 of
+    100 within 1.6, where it was 1.3 and 2.2; that is so with a client from before too, as
+    it is the end that sends that matters.
+  - *A browser tells of twenty gaps at the most* in what came. What is after the last one
+    it tells of is not taken for lost: it may be there.
+  - *Nothing waits for a clock of seconds.* What is not acknowledged goes again after a round
+    trip and a little, three times, before it is waited for longer. And of the two ends that
+    make an association one is ready before the other: where the word of that was lost, the
+    other let go of what came until it had asked again a second later, or three, or seven. Who
+    sends DATA is ready, and SCTP is told so. Of a thousand connections that lose ten packets
+    in a hundred each way the last to have its first 64 KB had them after 1.2 s; at fifteen,
+    after 1.9.
+  - The processor does no more than before for it, at either end.
 - **What a phone costs a server** (core v0.105.0). Much of a server's work for a phone over the
   scrambled ways was to hide what was random already, and to hand the system one packet after
   another; and each connection held its buffers for as long as it was there, quiet or not.
@@ -3193,7 +3278,8 @@ certificate (`dtls`; `webrtc.pem` beside the configuration, made once).
 The server answers only checks signed with its password, from addresses
 it has not heard from too: a check without it, or DTLS from an address
 that has not passed one, gets nothing back. Each data channel carries a
-session, checked inside as on every way (`internal/rtc`). On a phone the
+session, checked inside as on every way (`internal/rtc`), and is sent by
+BBR ("Data channels send so too"). On a phone the
 channel is the browser's own: the app's WebView runs a page
 (`mobile.WebRTCPage`, `internal/hostrtc`) that opens a peer connection,
 answers its offer with an answer the engine writes (ice-lite, passive,

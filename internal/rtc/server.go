@@ -15,7 +15,6 @@ import (
 	"github.com/pion/datachannel"
 	"github.com/pion/dtls/v3"
 	"github.com/pion/logging"
-	"github.com/pion/sctp"
 
 	"github.com/iprodev/novracore/internal/udpsrc"
 )
@@ -177,8 +176,7 @@ func (s *Server) run(serving context.Context, pr *peer, local net.Addr, logger *
 		logger.Debug("no DTLS", "error", err)
 		return
 	}
-	assoc, err := sctp.ClientContext(hctx, sctp.WithNetConn(conn), sctp.WithLoggerFactory(quiet),
-		sctp.WithMaxReceiveBufferSize(receiveBuffer))
+	assoc, out, err := associate(hctx, conn)
 	if err != nil {
 		logger.Debug("no SCTP", "error", err)
 		return
@@ -192,7 +190,7 @@ func (s *Server) run(serving context.Context, pr *peer, local net.Addr, logger *
 		}
 		// Under what the server runs under, not the peer: a session that began
 		// here may go on over another.
-		go s.Handle(serving, NewStream(dc, local, pr.addr, nil))
+		go s.Handle(serving, newStream(dc, out, local, pr.addr, nil))
 	}
 }
 

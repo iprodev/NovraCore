@@ -12,19 +12,11 @@ import (
 	"github.com/pion/datachannel"
 )
 
-const (
-	// chunk is the most a message carries: what every browser takes.
-	chunk = 16 << 10
-	// buffered is how much may wait to go before a write waits;
-	// lowWater is where it goes on again.
-	buffered = 1 << 20
-	lowWater = 256 << 10
-)
-
 // Stream is a data channel as a stream: what is written goes in messages
-// of at most 16 KiB, and a write waits while much is waiting to go.
+// of at most 16 KB, each once little of what was written before waits to go.
 type Stream struct {
 	dc            *datachannel.DataChannel
+	out           *sending
 	local, remote net.Addr
 	end           func()
 	rest          []byte
@@ -37,12 +29,12 @@ type Stream struct {
 	done chan struct{}
 }
 
-// NewStream makes a stream of a data channel; end is called once when it
-// is closed.
-func NewStream(dc *datachannel.DataChannel, local, remote net.Addr, end func()) *Stream {
-	s := &Stream{dc: dc, local: local, remote: remote, end: end, buf: make([]byte, 64<<10),
+// newStream makes a stream of a data channel, whose packets out has leave; end is
+// called once when it is closed.
+func newStream(dc *datachannel.DataChannel, out *sending, local, remote net.Addr, end func()) *Stream {
+	s := &Stream{dc: dc, out: out, local: local, remote: remote, end: end, buf: make([]byte, 64<<10),
 		wake: make(chan struct{}), done: make(chan struct{})}
-	dc.SetBufferedAmountLowThreshold(lowWater)
+	dc.SetBufferedAmountLowThreshold(0)
 	dc.OnBufferedAmountLow(s.poke)
 	return s
 }
@@ -78,10 +70,11 @@ func (s *Stream) Read(p []byte) (int, error) {
 func (s *Stream) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
-		if err := s.room(); err != nil {
+		n, err := s.room()
+		if err != nil {
 			return written, err
 		}
-		n := min(len(p), chunk)
+		n = min(n, len(p))
 		if _, err := s.dc.WriteDataChannel(p[:n], false); err != nil {
 			return written, err
 		}
@@ -91,22 +84,23 @@ func (s *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-// room waits until little waits to go, the deadline passes or the stream
-// is closed.
-func (s *Stream) room() error {
+// room waits until little waits to go, and returns how much may be written then;
+// or until the deadline passes or the stream is closed.
+func (s *Stream) room() (int, error) {
 	for {
 		s.mu.Lock()
 		wake, wd := s.wake, s.wd
 		s.mu.Unlock()
-		if s.dc.BufferedAmount() < buffered {
-			return nil
+		n, soon := s.out.room(int(s.dc.BufferedAmount()))
+		if n > 0 {
+			return n, nil
 		}
 		var timeout <-chan time.Time
 		var t *time.Timer
 		if !wd.IsZero() {
 			d := time.Until(wd)
 			if d <= 0 {
-				return os.ErrDeadlineExceeded
+				return 0, os.ErrDeadlineExceeded
 			}
 			t = time.NewTimer(d)
 			timeout = t.C
@@ -114,16 +108,19 @@ func (s *Stream) room() error {
 		var err error
 		select {
 		case <-wake:
+		case <-soon:
 		case <-timeout:
 			err = os.ErrDeadlineExceeded
 		case <-s.done:
 			err = net.ErrClosed
+		case <-s.out.closed:
+			err = net.ErrClosed // the peer is gone
 		}
 		if t != nil {
 			t.Stop()
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 }

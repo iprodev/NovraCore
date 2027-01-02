@@ -119,6 +119,19 @@ func (e *Engine) othersFor(s *session) *others {
 // errNoOther is what is dialled through a profile that is not there.
 var errNoOther = errors.New("no such profile")
 
+// up returns the outbound of a profile's chain if that is up, and nil otherwise.
+func (o *others) up(id string) *outbound {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if sd := o.sides[id]; sd != nil && sd.out.carriesStreams() {
+		return sd.out
+	}
+	return nil
+}
+
 // get returns the outbound of a profile's chain, building the chain if it
 // is not up, and waiting at most otherWait for it.
 func (o *others) get(ctx context.Context, id string) (*outbound, error) {

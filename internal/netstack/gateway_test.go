@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 // recorder is a handler that echoes what it is sent, except to the
@@ -187,6 +189,50 @@ func (e *ends) Stream(_ Flow, accept func() (net.Conn, error), _ func()) {
 func (e *ends) Refuses(Flow) bool { return false }
 
 func (e *ends) Datagrams(Flow, *Datagrams) {}
+
+// A system gives an application a port for a connection that it may have had for another to the same
+// destination a moment ago, where the far side ended that one first. The new one is answered at once.
+func TestAPortIsFreeOnceItsConnectionIsOver(t *testing.T) {
+	host, _ := behindGateway(t, greets{})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for from, to := range map[string]string{"10.9.0.2:40000": "198.51.100.7:443", "[fd00:9::2]:40000": "[2001:db8::7]:443"} {
+		local, _ := full(netip.MustParseAddrPort(from))
+		remote, protocol := full(netip.MustParseAddrPort(to))
+		for i := range 20 {
+			within, cancel := context.WithTimeout(ctx, 2*time.Second)
+			conn, err := gonet.DialTCPWithBind(within, host.stack, local, remote, protocol)
+			cancel()
+			if err != nil {
+				t.Fatalf("connection %d from %s to %s: %v", i+1, from, to, err)
+			}
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if got, err := io.ReadAll(conn); string(got) != "hello" || err != nil {
+				t.Fatalf("connection %d from %s to %s: %q, %v", i+1, from, to, got, err)
+			}
+			conn.Close()
+			time.Sleep(5 * time.Millisecond) // the end is on its way
+		}
+	}
+}
+
+// greets is a handler that says hello and ends the connection, before the application does.
+type greets struct{}
+
+func (greets) Stream(_ Flow, accept func() (net.Conn, error), _ func()) {
+	conn, err := accept()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.Write([]byte("hello"))
+	conn.(interface{ CloseWrite() error }).CloseWrite()
+	io.Copy(io.Discard, conn)
+}
+
+func (greets) Refuses(Flow) bool { return false }
+
+func (greets) Datagrams(Flow, *Datagrams) {}
 
 // Datagrams the handler refuses are answered as a host where nobody listens
 // answers, with ICMP's port unreachable from the address they were sent to:
