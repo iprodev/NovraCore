@@ -4,7 +4,8 @@
 // own, a browser's: the WebView's RTCPeerConnection in the Android app.
 // What goes on the wire is then the browser's in every packet, its ICE,
 // its DTLS and its SCTP, not an imitation of them. The host opens each
-// peer connection and tells what comes; a Bridge turns that into streams.
+// peer connection and tells what comes; a Bridge turns that into streams,
+// and has the engine's own go in the place of a browser that cannot.
 package hostrtc
 
 import (
