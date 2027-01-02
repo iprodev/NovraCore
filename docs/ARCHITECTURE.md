@@ -299,7 +299,9 @@ stages up, validates the chain, builds it bottom-up and warms it.
   a browser that opened page after page found names unanswered for as long as those
   before it were quiet (a minute). One that asks for a name has room of its own, and
   is over a second after its last answer. Of 240 pages in two minutes, each in a
-  browser started for it, 9 to 15 were slow or did not come, and now none or one.
+  browser started for it, 9 to 15 were slow or did not come, and now none or one; and
+  where an application sent to 1,290 destinations within two seconds, as one for torrents
+  does, no page came after it, and now all do.
 - **SOCKS5** with `CONNECT` and `UDP ASSOCIATE` (implemented), and
   **HTTP CONNECT** (planned), for per-app use and for sharing over the LAN.
   With `UDP ASSOCIATE` every destination a client sends to gets a flow of its
