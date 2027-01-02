@@ -94,21 +94,23 @@ function novraRTC(port) {
   const LOOKS = 2000;
   const none = 'the browser' + (chrome ? ' (Chrome ' + chrome + ')' : '') + ' finds no address of the device';
 
+  // read gives an address the browser found, and of which kind it is. They
+  // are in the candidate's text, and before Chrome 74 nowhere else. A
+  // browser that found none may say that it is done, with no candidate.
+  const read = (e) => {
+    const m = /^candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\S+)/.exec(e.candidate && e.candidate.candidate);
+    if (m) finds = true;
+    return m ? {address: m[1], type: m[2]} : {};
+  };
+
   // look looks for one with a peer connection that is for nothing else, and
   // sends nothing: one that is given relays says nothing before they answer.
   const look = async () => {
     const pc = new RTCPeerConnection();
     setTimeout(() => pc.close(), LOOKS);
     pc.createDataChannel('data');
-    pc.onicecandidate = () => { finds = true; };
+    pc.onicecandidate = read;
     await pc.setLocalDescription(await pc.createOffer());
-  };
-
-  // read gives a candidate's kind and address, which it has in its text
-  // alone before Chrome 74.
-  const read = (k) => {
-    const m = /^candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\S+)/.exec(k.candidate);
-    return m ? {address: m[1], type: m[2]} : {};
   };
 
   const open = async (id, answer, servers) => {
@@ -146,8 +148,7 @@ function novraRTC(port) {
       dc.onclose = () => end(id, '');
       dc.onbufferedamountlow = () => tell(id);
       pc.onicecandidate = (e) => {
-        finds = true;
-        const k = e.candidate ? read(e.candidate) : {};
+        const k = read(e);
         if (k.type === 'relay' && !c.relays.includes(k.address)) {
           c.relays.push(k.address);
           say({op: 'note', id, text: 'a relay gave ' + family(k.address)});
@@ -164,7 +165,7 @@ function novraRTC(port) {
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState !== 'complete' || c.opened) return;
         if (servers && !c.relays.length) {
-          end(id, why(c, 'no relay gave an address'));
+          end(id, why(c, 'no relay gave an address'), !finds);
           return;
         }
         setTimeout(() => check(id), 3000);

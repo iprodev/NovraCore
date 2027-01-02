@@ -327,6 +327,37 @@ func TestThePageInABrowserWithoutWebRTC(t *testing.T) {
 	}
 }
 
+// A browser that finds no address of the device and says that it is done, as Chrome 83 does where
+// the network changes, can open no channel either, whether through a relay or not. Straight the page
+// says so after two seconds, and the next time at once.
+func TestThePageInABrowserThatIsDoneWithoutAnAddress(t *testing.T) {
+	host := pageInChrome(t, `
+RTCPeerConnection = class extends RTCPeerConnection {
+  constructor() { super({iceTransportPolicy: 'relay'}); }
+};`, loopback)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	answer := echoServer(t, "127.0.0.1")
+	for i, c := range []struct {
+		servers, why string
+		most         time.Duration
+	}{
+		{relayOn(t, net.IPv4(127, 0, 0, 1), true), "no relay gave an address", 60 * time.Second}, // Chrome begins meanwhile
+		{"", "finds no address of the device", 10 * time.Second},
+		{"", "finds no address of the device", time.Second},
+	} {
+		start := time.Now()
+		_, err := host.Bridge.Dial(ctx, answer, c.servers)
+		var why transport.RTCUnable
+		if !errors.As(err, &why) || !strings.Contains(string(why), c.why) {
+			t.Errorf("the %d. time: %v", i+1, err)
+		}
+		if took := time.Since(start); took > c.most {
+			t.Errorf("said after %v, the %d. time", took, i+1)
+		}
+	}
+}
+
 // A channel that was let go before the browser found an address does not count against it. (The
 // page's clock goes ten times as fast.)
 func TestAChannelLetGoDoesNotCount(t *testing.T) {
