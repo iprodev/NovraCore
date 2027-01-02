@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,9 +23,11 @@ import (
 	"github.com/pion/turn/v4"
 
 	"github.com/iprodev/novracore/internal/rtc"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 const testPage = `<!doctype html><script>
+%s
 %s
 const events = new EventSource('/events');
 const queue = [];
@@ -59,7 +62,8 @@ func chromePath(t *testing.T) string {
 // pageInChrome runs the page the app's WebView loads in Chrome, as in the
 // app: what the app would post to its port goes as server-sent events,
 // and what the page posts comes back as POSTs. It returns the app's side.
-func pageInChrome(t *testing.T) *Port {
+// Before is a script that runs before the page's, and flags are Chrome's.
+func pageInChrome(t *testing.T, before string, flags ...string) *Port {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("starts Chrome")
@@ -72,7 +76,7 @@ func pageInChrome(t *testing.T) *Port {
 	})
 	var mu sync.Mutex
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, testPage, Script()) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, testPage, before, Script()) })
 	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		f := w.(http.Flusher)
@@ -108,8 +112,8 @@ func pageInChrome(t *testing.T) *Port {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
-		"--allow-loopback-in-peer-connection", "--user-data-dir="+dir, fmt.Sprintf("http://%s/", ln.Addr()))
+	cmd := exec.Command(chrome, append(flags, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run",
+		"--user-data-dir="+dir, fmt.Sprintf("http://%s/", ln.Addr()))...)
 	cmd.Env = append(os.Environ(), "NO_PROXY=*", "no_proxy=*")
 	var said bytes.Buffer
 	cmd.Stderr = &said
@@ -127,8 +131,11 @@ func pageInChrome(t *testing.T) *Port {
 	return host
 }
 
-// echoServer is a WebRTC server on 127.0.0.1 that echoes, and its answer.
-func echoServer(t *testing.T) string {
+// loopback has Chrome's WebRTC use the loopback interface too.
+const loopback = "--allow-loopback-in-peer-connection"
+
+// echoServer is a WebRTC server at an address of this machine that echoes, and its answer.
+func echoServer(t *testing.T, at string) string {
 	t.Helper()
 	cert, err := rtc.NewCertificate(time.Hour)
 	if err != nil {
@@ -136,7 +143,7 @@ func echoServer(t *testing.T) string {
 	}
 	fp, _ := rtc.ParseFingerprint(rtc.Fingerprint(cert.Certificate[0]))
 	creds := rtc.NewCredentials()
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	pc, err := net.ListenPacket("udp4", at+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,13 +163,13 @@ func echoServer(t *testing.T) string {
 // TestThePageInChrome runs the page the app's WebView loads in Chrome: a
 // stream through it goes to a server and back.
 func TestThePageInChrome(t *testing.T) {
-	answer := echoServer(t)
+	answer := echoServer(t, "127.0.0.1")
 	var host *Port
 	var c net.Conn
 	for first := true; c == nil; first = false {
 		// Chrome takes its time to begin where much else goes on; and now and then its own part for
 		// the network ends as it does, and the page is never read.
-		host = pageInChrome(t)
+		host = pageInChrome(t, "", loopback)
 		dctx, dcancel := context.WithTimeout(context.Background(), 90*time.Second)
 		var err error
 		c, err = host.Bridge.Dial(dctx, answer, "")
@@ -193,6 +200,20 @@ func TestThePageInChrome(t *testing.T) {
 	host.Bridge.Gone("gone")
 	if _, err := c.Read(make([]byte, 1)); err == nil {
 		t.Error("a channel was read from after the page was gone")
+	}
+}
+
+// echoes has a few bytes go to an echoServer over conn and back, and closes it.
+func echoes(t *testing.T, conn net.Conn) {
+	t.Helper()
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Write([]byte("there and back")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 14)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "there and back" {
+		t.Fatalf("%q, %v", got, err)
 	}
 }
 
@@ -234,7 +255,7 @@ func relayOn(t *testing.T, told net.IP, right bool) string {
 // pair of addresses could be tried (the relay told an IPv6 address, the
 // server is at an IPv4 one: ICE would wait for ever).
 func TestThePageThroughARelay(t *testing.T) {
-	host := pageInChrome(t)
+	host := pageInChrome(t, "", loopback)
 	for _, c := range []struct {
 		name    string
 		told    net.IP
@@ -246,7 +267,7 @@ func TestThePageThroughARelay(t *testing.T) {
 		{"another family", net.ParseIP("2001:db8::1"), true, []string{"no pair of addresses could be tried", "IPv6 2001:db8::1", "IPv4 127.0.0.1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			answer := echoServer(t)
+			answer := echoServer(t, "127.0.0.1")
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
 			start := time.Now()
@@ -256,15 +277,7 @@ func TestThePageThroughARelay(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(10 * time.Second))
-				if _, err := conn.Write([]byte("through the relay")); err != nil {
-					t.Fatal(err)
-				}
-				got := make([]byte, 17)
-				if _, err := io.ReadFull(conn, got); err != nil || string(got) != "through the relay" {
-					t.Fatalf("%q, %v", got, err)
-				}
+				echoes(t, conn)
 				return
 			}
 			if err == nil {
@@ -281,5 +294,36 @@ func TestThePageThroughARelay(t *testing.T) {
 				t.Errorf("said after %v", took)
 			}
 		})
+	}
+}
+
+// A browser of before Chrome 74 gives a candidate's text, and not what is in it by name: the page
+// reads a relay's address there.
+func TestThePageInAnOldBrowser(t *testing.T) {
+	host := pageInChrome(t, `
+RTCPeerConnection = class extends RTCPeerConnection {
+  set onicecandidate(f) {
+    this.addEventListener('icecandidate', (e) => f({candidate: e.candidate && {candidate: e.candidate.candidate}}));
+  }
+};`, loopback)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	conn, err := host.Bridge.Dial(ctx, echoServer(t, "127.0.0.1"), relayOn(t, net.IPv4(127, 0, 0, 1), true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoes(t, conn)
+}
+
+// A browser whose WebRTC does not take what the page asks, or that has none, says so at once, as
+// one that can open no channel, whatever the network.
+func TestThePageInABrowserWithoutWebRTC(t *testing.T) {
+	host := pageInChrome(t, "delete window.RTCPeerConnection;")
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	_, err := host.Bridge.Dial(ctx, echoServer(t, "127.0.0.1"), "")
+	var why transport.RTCUnable
+	if !errors.As(err, &why) || !strings.Contains(string(why), "RTCPeerConnection is not defined") {
+		t.Errorf("%v", err)
 	}
 }

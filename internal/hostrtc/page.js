@@ -7,15 +7,17 @@
 //   app to page: {op: "open", id, answer, servers}, {op: "send", id, seq,
 //                data}, {op: "close", id}
 //   page to app: {op: "opened", id}, {op: "data", id, data}, {op: "sent",
-//                id, seq}, {op: "closed", id, failure}, {op: "note", id,
-//                text}
+//                id, seq}, {op: "closed", id, failure, unable}, {op: "note",
+//                id, text}
 //
 // data is base64. "sent" tells that the channel's buffer is low with
 // message seq in it: the app sends no more than a window ahead of that.
 // "note" tells how the connection goes (ICE's states, a relay's errors),
 // for the log. A connection that cannot open is ended as soon as that is
 // known, with why: no relay gave an address, no pair of addresses could
-// be tried, or ICE failed.
+// be tried, or ICE failed; and with unable where it is the browser that
+// cannot open one, whatever the network: it does not take what it is
+// given, or finds no address of the device.
 
 function novraRTC(port) {
   const conns = new Map();
@@ -36,12 +38,12 @@ function novraRTC(port) {
     return b;
   };
 
-  const end = (id, failure) => {
+  const end = (id, failure, unable) => {
     const c = conns.get(id);
     if (!c) return;
     conns.delete(id);
     try { c.pc.close(); } catch (e) {}
-    say({op: 'closed', id, failure});
+    say({op: 'closed', id, failure, unable: !!unable});
   };
   const tell = (id) => {
     const c = conns.get(id);
@@ -81,30 +83,72 @@ function novraRTC(port) {
     if (pairs === 0 && conns.get(id) === c && !c.opened) end(id, why(c, 'no pair of addresses could be tried'));
   };
 
+  // finds is whether the browser finds an address of the device, as far as
+  // was seen. Chrome before 85 finds none in an app on Android 11 or later,
+  // which refuses the question it puts to the system (RTM_GETLINK): its peer
+  // connections gather for ever, and say nothing. One that found none for
+  // LOOKS, whatever the reason, is not waited for again; with each channel
+  // asked for it is looked whether it does now.
+  const [chrome, android] = [/ Chrome\/(\d+)/, / Android (\d+)/].map((r) => +(r.exec(navigator.userAgent) || [])[1]);
+  let finds = chrome < 85 && android >= 11 ? false : undefined;
+  const LOOKS = 2000;
+  const none = 'the browser' + (chrome ? ' (Chrome ' + chrome + ')' : '') + ' finds no address of the device';
+
+  // look looks for one with a peer connection that is for nothing else, and
+  // sends nothing: one that is given relays says nothing before they answer.
+  const look = async () => {
+    const pc = new RTCPeerConnection();
+    setTimeout(() => pc.close(), LOOKS);
+    pc.createDataChannel('data');
+    pc.onicecandidate = () => { finds = true; };
+    await pc.setLocalDescription(await pc.createOffer());
+  };
+
+  // read gives a candidate's kind and address, which it has in its text
+  // alone before Chrome 74.
+  const read = (k) => {
+    const m = /^candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\S+)/.exec(k.candidate);
+    return m ? {address: m[1], type: m[2]} : {};
+  };
+
   const open = async (id, answer, servers) => {
+    const at = answer.match(/^a=candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ/m);
+    const c = {pc: null, dc: null, sent: 0, told: 0, opened: false, relays: [], errors: [], server: at ? at[1] : ''};
+    conns.set(id, c);
     try {
+      if (finds === false) {
+        end(id, none, true);
+        await look();
+        return;
+      }
       const config = {};
       if (servers) {
         config.iceServers = JSON.parse(servers);
         config.iceTransportPolicy = 'relay';
       }
-      const pc = new RTCPeerConnection(config);
-      const dc = pc.createDataChannel('data');
+      const pc = c.pc = new RTCPeerConnection(config);
+      const dc = c.dc = pc.createDataChannel('data');
       dc.binaryType = 'arraybuffer';
       dc.bufferedAmountLowThreshold = 256 * 1024;
-      const at = answer.match(/^a=candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ/m);
-      const c = {pc, dc, sent: 0, told: 0, opened: false, relays: [], errors: [], server: at ? at[1] : ''};
-      conns.set(id, c);
+      if (!finds) {
+        if (servers) look().catch(() => {});
+        setTimeout(() => {
+          if (finds) return;
+          finds = false;
+          end(id, none, true);
+        }, LOOKS);
+      }
       dc.onopen = () => {
-        c.opened = true;
+        finds = c.opened = true;
         say({op: 'opened', id});
       };
       dc.onmessage = (e) => say({op: 'data', id, data: enc(e.data)});
       dc.onclose = () => end(id, '');
       dc.onbufferedamountlow = () => tell(id);
       pc.onicecandidate = (e) => {
-        const k = e.candidate;
-        if (k && k.type === 'relay' && k.address && !c.relays.includes(k.address)) {
+        finds = true;
+        const k = e.candidate ? read(e.candidate) : {};
+        if (k.type === 'relay' && !c.relays.includes(k.address)) {
           c.relays.push(k.address);
           say({op: 'note', id, text: 'a relay gave ' + family(k.address)});
         }
@@ -138,7 +182,7 @@ function novraRTC(port) {
       const sdp = answer.replace(/^a=mid:\S+/m, 'a=mid:' + mid).replace(/^a=group:BUNDLE \S+/m, 'a=group:BUNDLE ' + mid);
       await pc.setRemoteDescription({type: 'answer', sdp});
     } catch (e) {
-      end(id, String(e));
+      end(id, String(e), true);
     }
   };
 

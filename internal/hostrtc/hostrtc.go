@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/iprodev/novracore/internal/phase"
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // Host is the host's WebRTC.
@@ -28,7 +29,7 @@ type Host interface {
 	// data channel, and answers its offer with answer, its mid set to the
 	// offer's. Servers, if not empty, are RTCIceServers as JSON, and then
 	// only what they relay is used. It must not block: what comes is told
-	// to the Bridge, through Opened, Received, Sent and Closed.
+	// to the Bridge, through Opened, Received, Sent, Closed and Unable.
 	Open(id int64, answer, servers string) error
 	// Send sends message seq (1, 2, ...) on id's channel. The host tells
 	// Sent once the channel's buffer is low with it in.
@@ -55,6 +56,7 @@ type Bridge struct {
 	mu    sync.Mutex
 	next  int64
 	conns map[int64]*conn
+	over  error // why no more channels are asked of the host (Over)
 }
 
 // New returns a Bridge for host.
@@ -69,11 +71,16 @@ func (b *Bridge) take(id int64) *conn {
 }
 
 // Dial opens a data channel with answer and servers (Host.Open), once it
-// is open.
+// is open. It fails with transport.RTCUnable where it is the host's WebRTC
+// that cannot.
 func (b *Bridge) Dial(ctx context.Context, answer, servers string) (net.Conn, error) {
 	c := &conn{b: b, opened: make(chan struct{}), data: make(chan []byte, 64), done: make(chan struct{}),
 		room: make(chan struct{}), rd: newDeadline(), wd: newDeadline(), heard: sync.OnceFunc(func() { phase.Heard(ctx, phase.Outside) })}
 	b.mu.Lock()
+	if b.over != nil {
+		defer b.mu.Unlock()
+		return nil, fmt.Errorf("hostrtc: %w", b.over)
+	}
 	b.next++
 	c.id = b.next
 	b.conns[c.id] = c
@@ -144,6 +151,14 @@ func (b *Bridge) Closed(id int64, failure string) {
 	c.end(err)
 }
 
+// Unable tells that id's peer connection ended since the host's WebRTC
+// cannot open one, whatever the network, and why.
+func (b *Bridge) Unable(id int64, why string) {
+	if c := b.take(id); c != nil {
+		c.end(transport.RTCUnable(why))
+	}
+}
+
 // Note tells how id's connection goes, for the log.
 func (b *Bridge) Note(id int64, text string) {
 	if b.Logger != nil && text != "" {
@@ -171,7 +186,7 @@ func answered(text string) bool {
 }
 
 // Gone tells that the host's WebRTC is gone, and every channel with it:
-// they end.
+// they end, and those not open yet as with Unable.
 func (b *Bridge) Gone(why string) {
 	b.mu.Lock()
 	conns := make([]*conn, 0, len(b.conns))
@@ -180,8 +195,17 @@ func (b *Bridge) Gone(why string) {
 	}
 	b.mu.Unlock()
 	for _, c := range conns {
-		c.end(errors.New(why))
+		c.end(transport.RTCUnable(why))
 	}
+}
+
+// Over tells that the host's WebRTC is gone and does not come back: no
+// more channels are asked of it.
+func (b *Bridge) Over(why string) {
+	b.mu.Lock()
+	b.over = transport.RTCUnable(why)
+	b.mu.Unlock()
+	b.Gone(why)
 }
 
 // conn is one data channel.

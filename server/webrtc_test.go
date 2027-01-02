@@ -5,6 +5,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -103,5 +104,73 @@ func TestWebRTC(t *testing.T) {
 	pc.SetReadDeadline(time.Now().Add(time.Second))
 	if n, _, err := pc.ReadFrom(make([]byte, 1500)); err == nil {
 		t.Errorf("a check without the password got %d bytes", n)
+	}
+}
+
+// A device's WebRTC that can open no channel, on whatever network, as that of an old WebView, is
+// done without: the engine opens the channel itself, straight and through a relay. One that the
+// network does not let through is not.
+func TestWebRTCWhereTheDevicesCannot(t *testing.T) {
+	webrtcPort, turnPort := freePort(t, true), freePort(t, true)
+	ts := startServer(t, func(f *File) {
+		f.Inbounds = append(f.Inbounds,
+			Inbound{Type: InboundWebRTC, Listen: fmt.Sprintf("127.0.0.1:%d", webrtcPort), Address: "127.0.0.1",
+				User: "abcd", Secret: "aLongEnoughIcePassword24", Relays: []Relay{{Own: true}}},
+			Inbound{Type: InboundTURN, Listen: fmt.Sprintf("127.0.0.1:%d", turnPort), Address: "127.0.0.1",
+				Secret: "the-relays-shared-secret", Peers: []string{"127.0.0.1"}})
+	})
+	link, err := ts.UserLink("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := config.DecodeLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, body := payloadServer(t, 256<<10)
+	ways := 0
+	for _, c := range p.Chains {
+		if !strings.Contains(c.Stages(), "webrtc") {
+			continue
+		}
+		ways++
+		t.Run(c.Stages(), func(t *testing.T) {
+			for _, tc := range []struct {
+				err error
+				up  bool
+			}{
+				{fmt.Errorf("hostrtc: %w", transport.RTCUnable("it finds no address of the device")), true},
+				{errors.New("ICE failed"), false},
+			} {
+				asked := 0
+				env := transport.Env{RTC: func(context.Context, string, string) (net.Conn, error) {
+					asked++
+					return nil, tc.err
+				}}
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				ch, err := chain.Build(ctx, builtin.Registry(), env, c)
+				if asked == 0 {
+					t.Errorf("%v: the device's WebRTC was not asked", tc.err)
+				}
+				if !tc.up {
+					if err == nil {
+						ch.Close()
+						t.Errorf("%v: the way came up", tc.err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%v: %v", tc.err, err)
+				}
+				defer ch.Close()
+				if got, err := fetch(t, ch, dest.URL); err != nil || !bytes.Equal(got, body) {
+					t.Errorf("%v: fetched %d bytes of %d, %v", tc.err, len(got), len(body), err)
+				}
+			}
+		})
+	}
+	if ways != 2 {
+		t.Errorf("%d WebRTC ways, not 2", ways)
 	}
 }

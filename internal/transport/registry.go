@@ -111,9 +111,17 @@ type Env struct {
 	// host sets its mid to its offer's), through the relays servers
 	// names, if not empty (RTCIceServers as JSON, used alone). The stages
 	// that reach their server straight over WebRTC use it, so that every
-	// packet is the browser's.
+	// packet is the browser's. It fails with RTCUnable where it is the
+	// host's WebRTC that cannot, whatever the network: they then open the
+	// channel with the engine's own.
 	RTC func(ctx context.Context, answer, servers string) (net.Conn, error)
 }
+
+// RTCUnable is why the host's own WebRTC (Env.RTC) can open no channel, on
+// whatever network.
+type RTCUnable string
+
+func (why RTCUnable) Error() string { return "it can open no channel: " + string(why) }
 
 // Firsts are the beginnings written for a network, in the order they are to be tried, and
 // who is told of each how it fared.
