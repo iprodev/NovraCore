@@ -133,7 +133,7 @@ function novraRTC(port) {
       if (!finds) {
         if (servers) look().catch(() => {});
         setTimeout(() => {
-          if (finds) return;
+          if (finds || !conns.has(id)) return;
           finds = false;
           end(id, none, true);
         }, LOOKS);

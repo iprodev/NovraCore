@@ -3284,7 +3284,8 @@ channel is the browser's own: the app's WebView runs a page
 (`mobile.WebRTCPage`, `internal/hostrtc`) that opens a peer connection,
 answers its offer with an answer the engine writes (ice-lite, passive,
 one host candidate) and passes data over a port; every packet is
-Chrome's. Elsewhere the engine sets the channel up itself as Chrome 158
+Chrome's. Elsewhere, and where that browser can open no channel ("An old
+WebView", below), the engine sets the channel up itself as Chrome 158
 does: its checks (their attributes and their pace, GOOG-NETWORK-INFO,
 nomination at once, a check every 2.6 s after), and its DTLS hello (its
 suites, its extensions in an order of each connection's own, a key share

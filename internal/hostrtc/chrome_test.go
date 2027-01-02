@@ -315,8 +315,7 @@ RTCPeerConnection = class extends RTCPeerConnection {
 	echoes(t, conn)
 }
 
-// A browser whose WebRTC does not take what the page asks, or that has none, says so at once, as
-// one that can open no channel, whatever the network.
+// A browser without WebRTC says so at once, as one that can open no channel, whatever the network.
 func TestThePageInABrowserWithoutWebRTC(t *testing.T) {
 	host := pageInChrome(t, "delete window.RTCPeerConnection;")
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
@@ -326,4 +325,25 @@ func TestThePageInABrowserWithoutWebRTC(t *testing.T) {
 	if !errors.As(err, &why) || !strings.Contains(string(why), "RTCPeerConnection is not defined") {
 		t.Errorf("%v", err)
 	}
+}
+
+// A channel that was let go before the browser found an address does not count against it. (The
+// page's clock goes ten times as fast.)
+func TestAChannelLetGoDoesNotCount(t *testing.T) {
+	host := pageInChrome(t, "const later = setTimeout; setTimeout = (f, ms) => later(f, ms / 10);", loopback)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	var why transport.RTCUnable
+	if _, err := host.Bridge.Dial(ctx, "", "no JSON"); !errors.As(err, &why) { // once the page is there
+		t.Fatal(err)
+	}
+	answer := echoServer(t, "127.0.0.1")
+	host.Open(1000, answer, "")
+	host.Close(1000)
+	time.Sleep(time.Second)
+	conn, err := host.Bridge.Dial(ctx, answer, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoes(t, conn)
 }
