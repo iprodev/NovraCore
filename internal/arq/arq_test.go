@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/xtaci/kcp-go/v5"
 )
 
 // way is a way over DNS as a session has it: so many queries a second go from one end, each
@@ -158,6 +160,298 @@ func TestWhatIsLostGoesAgainOnce(t *testing.T) {
 		c.Close()
 		s.Close()
 	})
+}
+
+// older is an end as Novra had it until core v0.109.0, kcp-go's, over a link of its own.
+type older struct {
+	in   chan []byte
+	out  chan []byte
+	over chan struct{}
+}
+
+type olderAddr struct{}
+
+func (olderAddr) Network() string { return "older" }
+func (olderAddr) String() string  { return "older" }
+
+func newOlder() *older {
+	return &older{in: make(chan []byte, 1024), out: make(chan []byte, 1024), over: make(chan struct{})}
+}
+
+func (o *older) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case b := <-o.in:
+		return copy(p, b), olderAddr{}, nil
+	case <-o.over:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (o *older) WriteTo(p []byte, _ net.Addr) (int, error) {
+	select {
+	case o.out <- bytes.Clone(p):
+	default:
+	}
+	return len(p), nil
+}
+
+func (o *older) Close() error                     { close(o.over); return nil }
+func (o *older) LocalAddr() net.Addr              { return olderAddr{} }
+func (o *older) SetDeadline(time.Time) error      { return nil }
+func (o *older) SetReadDeadline(time.Time) error  { return nil }
+func (o *older) SetWriteDeadline(time.Time) error { return nil }
+
+func setOlder(t *testing.T, k *kcp.UDPSession, mtu int) {
+	t.Helper()
+	k.SetStreamMode(true)
+	k.SetNoDelay(0, 0, 0, 1)
+	k.SetWindowSize(128, 256)
+	if !k.SetMtu(mtu) {
+		t.Fatal("no such MTU")
+	}
+}
+
+// An end of before, a client or a server, and one of now understand each other, both ways, where
+// some is lost and comes in another order; and the one of before is sent no more than it takes.
+func TestWithAnEndOfBefore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes seconds")
+	}
+	for _, oldClient := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the client is the older %v", oldClient), func(t *testing.T) {
+			t.Parallel()
+			link := newOlder()
+			defer link.Close()
+			var c *Conn
+			var k net.Conn
+			mtu := 200
+			if oldClient {
+				s, err := kcp.NewConn2(olderAddr{}, nil, 0, 0, link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				setOlder(t, s, mtu)
+				k, c = s, New(s.GetConv(), 600, nil, nil)
+			} else {
+				ln, err := kcp.ServeConn(nil, 0, 0, link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c = New(77, mtu, nil, nil)
+				c.Write([]byte("?"))
+				link.in <- c.Next(mtu, true)
+				s, err := ln.AcceptKCP()
+				if err != nil {
+					t.Fatal(err)
+				}
+				setOlder(t, s, 600)
+				if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+				k = s
+			}
+			defer c.Close()
+			defer k.Close()
+			done := make(chan struct{})
+			defer close(done)
+			lost := func() bool { return mrand.Float64() < 0.1 }
+			go func() { // what the one of now sends, every 2 ms
+				for {
+					select {
+					case <-done:
+						return
+					case <-time.After(2 * time.Millisecond):
+					}
+					if p := c.Next(1500, false); p != nil && !lost() {
+						time.AfterFunc(time.Duration(10+mrand.IntN(30))*time.Millisecond, func() {
+							select {
+							case link.in <- p:
+							case <-done:
+							}
+						})
+					}
+				}
+			}()
+			go func() {
+				for {
+					select {
+					case p := <-link.out:
+						if !lost() {
+							time.AfterFunc(time.Duration(10+mrand.IntN(30))*time.Millisecond, func() { c.Input(p) })
+						}
+					case <-done:
+						return
+					}
+				}
+			}()
+			var wg sync.WaitGroup
+			for _, way := range [][2]net.Conn{{c, k}, {k, c}} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					want, got := make([]byte, 150<<10), make([]byte, 150<<10)
+					rand.Read(want)
+					go way[0].Write(want)
+					way[1].SetReadDeadline(time.Now().Add(20 * time.Second))
+					if n, err := io.ReadFull(way[1], got); err != nil || !bytes.Equal(got, want) {
+						t.Errorf("%T to %T: %d bytes came, %v", way[0], way[1], n, err)
+					}
+				}()
+			}
+			wg.Wait()
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.maps {
+				t.Error("the one of before is taken for one that reads a map of what came")
+			}
+		})
+	}
+}
+
+// What nobody reads at the far end stops the writer, after as much as that takes; and once it is
+// read all goes on.
+func TestTheFarEndThatReadsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, s := pair(121, 530)
+		w := &way{client: c, server: s, each: 5 * time.Millisecond, up: 121, down: 530, trips: []time.Duration{100 * time.Millisecond}}
+		done := make(chan struct{})
+		go w.run(done)
+		const size = 2 << 20
+		wrote := make(chan time.Time, 1)
+		go func() {
+			s.Write(make([]byte, size))
+			wrote <- time.Now()
+		}()
+		time.Sleep(time.Minute)
+		s.mu.Lock()
+		made, under := s.next, s.next-s.una
+		s.mu.Unlock()
+		if made < Window || under > 1 {
+			t.Errorf("%d segments were made, %d of them not known to have come", made, under)
+		}
+		read := time.Now()
+		if n, err := io.ReadFull(c, make([]byte, size)); err != nil {
+			t.Errorf("%d bytes came: %v", n, err)
+		}
+		// Of 506 bytes each, 200 a second.
+		if d := time.Since(read); d > 20*time.Second {
+			t.Errorf("the rest took %v", d)
+		}
+		<-wrote
+		close(done)
+		c.Close()
+		s.Close()
+	})
+}
+
+// After a silence, in which nothing goes either way, what was lost in it goes at once, and no
+// later than it takes to see that it was.
+func TestASilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, s := pair(121, 530)
+		const from, to = 5 * time.Second, 35 * time.Second
+		w := &way{client: c, server: s, each: 20 * time.Millisecond, up: 121, down: 530, trips: []time.Duration{150 * time.Millisecond},
+			silent: func(at time.Duration) bool { return at >= from && at < to }}
+		done := make(chan struct{})
+		go w.run(done)
+		began := time.Now()
+		sends(t, s, c, 1000)
+		time.Sleep(from + time.Second - time.Since(began))
+		sends(t, s, c, 1000)
+		if d := time.Since(began) - to; d < 0 || d > time.Second {
+			t.Errorf("what was said in the silence came %v after it", d)
+		}
+		if again := s.Stats().Again; again > 30*2 {
+			t.Errorf("two packets went again %d times in the silence", again)
+		}
+		close(done)
+		c.Close()
+		s.Close()
+	})
+}
+
+// How much may wait goes by how much goes in a moment: no more than that, and more than what
+// goes until whoever writes has more.
+func TestHowMuchWaits(t *testing.T) {
+	for _, tc := range []struct {
+		each, pause time.Duration // between two queries, and two writes
+		least, most int
+	}{
+		{5 * time.Millisecond, 0, leastAhead, 25 << 10},
+		{5 * time.Millisecond, 100 * time.Millisecond, 10 << 10, 40 << 10},
+		{100 * time.Millisecond, 0, leastAhead, 4 << 10},
+		{time.Second, 0, leastAhead, 1100},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			c, s := pair(121, 530)
+			w := &way{client: c, server: s, each: tc.each, up: 121, down: 530, trips: []time.Duration{150 * time.Millisecond}}
+			done := make(chan struct{})
+			go w.run(done)
+			go io.Copy(io.Discard, c)
+			var writes sync.WaitGroup
+			writes.Add(1)
+			go func() {
+				defer writes.Done()
+				for b := make([]byte, 32<<10); ; time.Sleep(tc.pause) {
+					if _, err := s.Write(b[:max(s.Ahead(), 1)]); err != nil {
+						return
+					}
+				}
+			}()
+			time.Sleep(30 * time.Second)
+			if n := s.Ahead(); n < tc.least || n > tc.most {
+				t.Errorf("with a query each %v, and a write %v after another, %d bytes wait, not %d to %d", tc.each, tc.pause, n, tc.least, tc.most)
+			}
+			close(done)
+			c.Close()
+			s.Close()
+			writes.Wait()
+		})
+	}
+}
+
+// Whatever comes is taken without a word, and ends nothing.
+func TestWhatIsNoPacket(t *testing.T) {
+	c, s := pair(200, 200)
+	defer c.Close()
+	defer s.Close()
+	for range 200 {
+		c.Write(make([]byte, 100))
+		p := c.Next(200, true)
+		s.Input(p)
+		if a := s.Next(200, true); a != nil {
+			c.Input(a)
+		}
+		for range 50 {
+			bad := bytes.Clone(p)
+			for range 1 + mrand.IntN(4) {
+				bad[4+mrand.IntN(len(bad)-4)] = byte(mrand.Int())
+			}
+			bad = bad[:mrand.IntN(len(bad)+1)]
+			if ok := s.Input(bad); ok != (len(bad) >= headerLen) {
+				t.Fatalf("%d bytes of the connection taken: %v", len(bad), ok)
+			}
+			c.Input(bad)
+		}
+	}
+	for _, p := range [][]byte{nil, make([]byte, headerLen-1), {5, 0, 0, 0, cmdPush}} {
+		if s.Input(p) {
+			t.Errorf("% x taken", p)
+		}
+		if _, err := Begins(p); err == nil {
+			t.Errorf("% x begins a connection", p)
+		}
+	}
+	n, _ := pair(200, 200)
+	n.Write([]byte("hello"))
+	p := n.Next(200, true)
+	if conv, err := Begins(p); err != nil || conv != 7 {
+		t.Errorf("the first packet begins %d, %v", conv, err)
+	}
+	p[12] = beginsWithin
+	if _, err := Begins(p); err == nil {
+		t.Error("one of a connection that was before begins one")
+	}
 }
 
 var _ net.Conn = (*Conn)(nil)

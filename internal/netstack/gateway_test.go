@@ -190,6 +190,65 @@ func (e *ends) Refuses(Flow) bool { return false }
 
 func (e *ends) Datagrams(Flow, *Datagrams) {}
 
+// A connection of the gateway says how much the application sent that was not read yet, and that
+// the application closed it: with nothing that it did not read, or with a reset.
+func TestWhatAnApplicationLeft(t *testing.T) {
+	taken := make(takes, 1)
+	host, _ := behindGateway(t, taken)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, reset := range []bool{false, true} {
+		app, err := host.DialContext(ctx, "tcp", "198.51.100.7:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := <-taken
+		waits := func(want int, closed bool) {
+			t.Helper()
+			n, over := conn.Waits()
+			wrong := func() bool { return over != closed || n != want && !reset }
+			for deadline := time.Now().Add(5 * time.Second); wrong() && time.Now().Before(deadline); n, over = conn.Waits() {
+				time.Sleep(time.Millisecond)
+			}
+			if wrong() {
+				t.Errorf("%d bytes wait, over %v; want %d, %v (with a reset: %v)", n, over, want, closed, reset)
+			}
+		}
+		waits(0, false)
+		app.Write(make([]byte, 3000))
+		waits(3000, false)
+		io.ReadFull(conn, make([]byte, 1000))
+		waits(2000, false)
+		if reset {
+			conn.Write([]byte("what it does not read"))
+			time.Sleep(50 * time.Millisecond)
+		}
+		app.Close()
+		waits(2000, true)
+		conn.Close()
+	}
+}
+
+// takes is a handler that takes the connections, and leaves what is done with them to who has
+// them from it.
+type takes chan interface {
+	net.Conn
+	Waits() (n int, over bool)
+}
+
+func (c takes) Stream(_ Flow, accept func() (net.Conn, error), _ func()) {
+	if conn, err := accept(); err == nil {
+		c <- conn.(interface {
+			net.Conn
+			Waits() (n int, over bool)
+		})
+	}
+}
+
+func (takes) Refuses(Flow) bool { return false }
+
+func (takes) Datagrams(Flow, *Datagrams) {}
+
 // A system gives an application a port for a connection that it may have had for another to the same
 // destination a moment ago, where the far side ended that one first. The new one is answered at once.
 func TestAPortIsFreeOnceItsConnectionIsOver(t *testing.T) {

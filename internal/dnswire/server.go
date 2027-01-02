@@ -152,11 +152,10 @@ func NewServer(dns net.PacketConn, cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
-// Sessions is a net.PacketConn carrying the tunnelled datagrams of all
-// clients. ReadFrom returns a ClientAddr; WriteTo takes one. The packets for a
-// client can come from a session of its instead, as each answer is made
-// (transport.DrawerFor).
-func (s *Server) Sessions() net.PacketConn { return s.sessions }
+// Sessions carries the tunnelled datagrams of all clients. ReadFrom returns a ClientAddr;
+// WriteTo takes one. A session with a client has those for it taken from itself as each answer
+// is made instead (DrawFor).
+func (s *Server) Sessions() transport.DrawerFor { return s.sessions }
 
 // MaxPacketSize is the largest downstream packet that fits in a response
 // of the roomiest record type.

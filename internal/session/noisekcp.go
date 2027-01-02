@@ -116,22 +116,13 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 		link.Close()
 		return nil, fmt.Errorf("session: link MTU %d is too small", mtu)
 	}
-	conn := arq.New(1+rand.Uint32N(1<<32-1), mtu, link.LocalAddr(), transport.PeerAddr{})
-	if d, ok := link.(transport.Drawer); ok {
-		d.DrawFrom(conn)
-	} else {
-		go push(conn, link, transport.PeerAddr{}, mtu)
-		go func() {
-			buf := make([]byte, kcpMaxMTU)
-			for {
-				n, _, err := link.ReadFrom(buf)
-				if err != nil {
-					return
-				}
-				conn.Input(buf[:n])
-			}
-		}()
+	drawer, ok := link.(transport.Drawer)
+	if !ok {
+		link.Close()
+		return nil, fmt.Errorf("session: a link (%T) that has no packets from a session", link)
 	}
+	conn := arq.New(1+rand.Uint32N(1<<32-1), mtu, link.LocalAddr(), transport.PeerAddr{})
+	drawer.DrawFrom(conn)
 
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -171,11 +162,10 @@ func (s *NoiseKCP) dial(ctx context.Context) (*leg, error) {
 // Serve accepts sessions arriving over KCP on pc and calls handle, in its
 // own goroutine, for every stream a client opens. It returns after ctx is
 // cancelled and every session and handler has finished.
-func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func(context.Context, net.Conn)) error {
+func Serve(ctx context.Context, pc transport.DrawerFor, cfg ServerConfig, handle func(context.Context, net.Conn)) error {
 	if _, err := noise.PublicKey(cfg.PrivateKey); err != nil {
 		return err
 	}
-	drawer, _ := pc.(transport.DrawerFor)
 	var (
 		mu    sync.Mutex
 		conns = map[string]*arq.Conn{} // by the client's address
@@ -234,46 +224,16 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig, handle func
 			defer mu.Unlock()
 			if conns[from] == conn {
 				delete(conns, from)
-				if drawer != nil {
-					drawer.DrawFor(addr, nil)
-				}
+				pc.DrawFor(addr, nil)
 			}
 		})
-		if drawer != nil {
-			drawer.DrawFor(addr, conn)
-		} else {
-			go push(conn, pc, addr, mtu)
-		}
+		pc.DrawFor(addr, conn)
 		conn.Input(p)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			serveKCP(ctx, conn, cfg, handle)
 		}()
-	}
-}
-
-// push has the packets of conn go as soon as there are any, on a link that takes none from it
-// but those it is given.
-func push(conn *arq.Conn, link net.PacketConn, to net.Addr, mtu int) {
-	wake := make(chan struct{}, 1)
-	conn.WakeWith(func() {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
-	})
-	for {
-		select {
-		case <-wake:
-		case <-conn.Done():
-			return
-		}
-		for p := conn.Next(mtu, false); p != nil; p = conn.Next(mtu, false) {
-			if _, err := link.WriteTo(p, to); err != nil {
-				return
-			}
-		}
 	}
 }
 

@@ -10,8 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/iprodev/novracore/internal/transport"
 )
 
 // What a link is given goes in the order it came, past what there is no room for; the oldest
@@ -102,7 +100,7 @@ func TestAnAnswerIsMadeAsItGoes(t *testing.T) {
 	id := clientID()
 	s := &source{foreign: "another's"}
 	s.say = func(room int, anyway bool) []byte { return fmt.Appendf(nil, "anyway %v", anyway) }
-	to := srv.Sessions().(transport.DrawerFor)
+	to := srv.Sessions()
 	to.DrawFor(ClientAddr(id), s) // before the client is known
 
 	link := dialLink(t, addr)

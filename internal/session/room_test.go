@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/xtaci/smux"
+
+	"github.com/iprodev/novracore/internal/transport"
 )
 
 // streamsOver are two ends of a session with streams: open opens one from
@@ -269,7 +271,8 @@ func TestStreamsNotReadStopNoOthers(t *testing.T) {
 
 // Of the streams that wait to write, the one that was let write least goes first: one that
 // is new, or says little, before those that write on and on, but no more than a little
-// ahead of them; over short connections too. Over DNS they go in the order they came.
+// ahead of them; over short connections too. Over DNS that makes no difference
+// (TestTheLeastToSayGoesFirst).
 func TestTheStreamThatWroteLeastGoesFirst(t *testing.T) {
 	const much = 1 << 20
 	for _, c := range []struct {
@@ -302,6 +305,131 @@ func TestTheStreamThatWroteLeastGoesFirst(t *testing.T) {
 		}
 		if from := d.stands(&had{n: much, at: now.Add(-quietFor)}, now); from != much-turnLead {
 			t.Errorf("a stream that had nothing to write for a while stands at %d, the others at %d", from, much)
+		}
+	}
+}
+
+// Over DNS the stream with the least to say goes first. Of those with much to say one goes on,
+// the one that has for longest, and then the next.
+func TestTheLeastToSayGoesFirst(t *testing.T) {
+	d := newDurable(serverDurable, nil)
+	d.primary = &way{last: true}
+	began := time.Now()
+	for _, s := range []struct{ left, since int }{{1 << 20, 0}, {100, 3}, {60 << 10, 2}, {3000, 1}, {1 << 30, 1}, {100, 2}} {
+		d.queue = append(d.queue, &turn{left: s.left, of: &had{since: began.Add(time.Duration(s.since) * time.Second)}})
+	}
+	var went []int
+	for len(d.queue) > 0 {
+		i := d.nextTurn()
+		went, d.queue = append(went, d.queue[i].left), slices.Delete(d.queue, i, i+1)
+	}
+	if want := []int{100, 100, 3000, 1 << 20, 1 << 30, 60 << 10}; !slices.Equal(went, want) {
+		t.Errorf("those with so much to say went in the order %v, not %v", went, want)
+	}
+}
+
+// Two downloads at once over DNS: one is whole when the other has hardly begun, and what is small
+// waits for neither. What nobody knows the end of, here as it is written from a program, is of
+// those with much to say; of the others what waits behind them is asked.
+func TestDownloadsOverDNSOneAfterAnother(t *testing.T) {
+	a, b := newDurable(quick(), nil), newDurable(quick(), nil)
+	const pace = 40 * time.Millisecond // 100 KiB a second
+	joinWay(t, a, b, pace, true)
+	const size = 200 << 10
+	open := streamsOver(t, a, b, func(s net.Conn) {
+		ask := make([]byte, 1)
+		if _, err := io.ReadFull(s, ask); err != nil {
+			return
+		}
+		if ask[0] == 's' { // small, and it says that no more is behind it
+			s.(*watched).NetConn().(transport.Backed).BackedBy(func() (int, bool) { return 0, false }, false)
+			s.Write(make([]byte, 2000))
+			return
+		}
+		for left := size; left > 0; left -= 32 << 10 {
+			if _, err := s.Write(make([]byte, min(left, 32<<10))); err != nil {
+				return
+			}
+		}
+	})
+	began := time.Now()
+	done := make(chan time.Duration, 2)
+	for range 2 {
+		s := open()
+		go func() {
+			s.Write([]byte("d"))
+			s.SetReadDeadline(time.Now().Add(20 * time.Second))
+			if _, err := io.ReadFull(s, make([]byte, size)); err != nil {
+				t.Error(err)
+			}
+			done <- time.Since(began)
+		}()
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	for range 3 {
+		s, asked := open(), time.Now()
+		s.Write([]byte("s"))
+		s.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.ReadFull(s, make([]byte, 2000)); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(asked); took > time.Second {
+			t.Errorf("2000 bytes took %v beside two downloads", took)
+		}
+		s.Close()
+	}
+	first, second := <-done, <-done
+	if first > second*2/3 {
+		t.Errorf("the one was whole after %v, the other after %v: they went by turns", first, second)
+	}
+}
+
+// What an application had left to say as it closed its connection is dropped a moment later, over
+// DNS, and where it is of no use to anyone; it goes on over every other way, and to other ports.
+func TestWhatIsLeftOfAnApplicationThatIsGone(t *testing.T) {
+	for _, tc := range []struct{ dns, dropped, gone, goes bool }{
+		{dns: true, dropped: true, gone: true},
+		{dns: true, dropped: true, goes: true},
+		{dns: true, gone: true, goes: true},
+		{dropped: true, gone: true, goes: true},
+	} {
+		d := newDurable(quick(), nil)
+		defer d.Close()
+		d.mu.Lock()
+		d.cfg.queued = 1
+		d.primary, d.letting = &way{last: tc.dns}, 1<<30 // there is no room
+		d.mu.Unlock()
+		near, far := net.Pipe()
+		defer far.Close()
+		go io.Copy(io.Discard, far)
+		r := newRoomy(near, d)
+		defer r.Close()
+		r.BackedBy(func() (int, bool) { return 5000, tc.gone }, tc.dropped)
+		ended := make(chan error, 1)
+		began := time.Now()
+		go func() {
+			_, err := r.Write(make([]byte, 300))
+			ended <- err
+		}()
+		select {
+		case err := <-ended:
+			if took := time.Since(began); tc.goes || !errors.Is(err, errUnsaid) || took < leftFor {
+				t.Errorf("%+v: ended after %v with %v", tc, took, err)
+			}
+			continue
+		case <-time.After(3 * leftFor):
+		}
+		if !tc.goes {
+			t.Errorf("%+v: still waits to go", tc)
+			continue
+		}
+		d.mu.Lock()
+		d.letting = 0
+		d.letOn()
+		d.mu.Unlock()
+		if err := <-ended; err != nil {
+			t.Errorf("%+v: once there was room: %v", tc, err)
 		}
 	}
 }

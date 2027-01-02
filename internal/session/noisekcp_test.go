@@ -34,20 +34,28 @@ func startServer(t *testing.T, gate session.Gate) (addr string, public []byte) {
 
 // muted is a server's packets, all lost while mute is on.
 type muted struct {
-	net.PacketConn
+	transport.DrawerFor
 	mute *atomic.Bool
 }
 
-func (m muted) WriteTo(p []byte, to net.Addr) (int, error) {
-	if m.mute.Load() {
-		return len(p), nil
+func (m muted) DrawFor(to net.Addr, src transport.Source) {
+	if src != nil {
+		src = mutedSource{src, m.mute}
 	}
-	return m.PacketConn.WriteTo(p, to)
+	m.DrawerFor.DrawFor(to, src)
 }
 
-// MaxPacketSizeFor has the session's packets sized as without it.
-func (m muted) MaxPacketSizeFor(to net.Addr) int {
-	return m.PacketConn.(interface{ MaxPacketSizeFor(net.Addr) int }).MaxPacketSizeFor(to)
+type mutedSource struct {
+	transport.Source
+	mute *atomic.Bool
+}
+
+func (m mutedSource) Next(room int, anyway bool) []byte {
+	p := m.Source.Next(room, anyway)
+	if m.mute.Load() {
+		return nil
+	}
+	return p
 }
 
 // startServerWith is startServer whose sessions may move, where they are

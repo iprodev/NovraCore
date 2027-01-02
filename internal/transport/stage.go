@@ -159,9 +159,10 @@ type Drawer interface {
 	DrawFrom(src Source)
 }
 
-// DrawerFor is a server's Drawer: DrawFor has the packets for the client at addr taken from
-// src, or, with nil, from none any more.
+// DrawerFor is a server's Drawer, to all its clients: DrawFor has the packets for the one at addr
+// taken from src, and those from it given to src; with nil no more, and what comes is read.
 type DrawerFor interface {
+	net.PacketConn
 	DrawFor(addr net.Addr, src Source)
 }
 

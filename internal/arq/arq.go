@@ -810,9 +810,6 @@ func (c *Conn) Close() error {
 	return nil
 }
 
-// Done is closed once the connection is.
-func (c *Conn) Done() <-chan struct{} { return c.done }
-
 // LocalAddr and RemoteAddr are those that New was given.
 func (c *Conn) LocalAddr() net.Addr  { return c.local }
 func (c *Conn) RemoteAddr() net.Addr { return c.remote }
