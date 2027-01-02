@@ -234,6 +234,22 @@ says what the processor did. `rtc/android.sh` is the app on an emulator, its Web
 two versions behind such a line (`line.go.txt`); `android.yml` is the workflow that ran it on a branch of the app.
 `WAYS=webrtc,webrtc-relay down/beside.py` has the thin line with messages, names and TLS beside downloads.
 
+`blackout/` is a network on which resolvers alone are reached, as Iran's was from 2 January 2027 on, and a user
+who chats there as Telegram's application does: a message every 20 seconds, a file of 20 KB, four programs that
+connect over TLS every 15, and beside them two downloads without an end, or a photo in parts of 128 KB (`netlab
+-chat downloads|photo|alone`). A connection in which nothing came for 12 seconds, 8 on the next port, or 25 where a
+file goes, is closed and everything on it begun again; only what comes counts for that, as in Telegram's own
+source. `-dns-line` is what the line lets through to all of port 53 together: `65` a second, `20-100/6s`, another
+number in every six seconds, `20,10s`, nothing at all for ten seconds once it was more than 20, or
+`soft:43,0.55`, of what is over 43 a second about half, so that each step asks for more and loses more;
+`-resolver-limit` what one resolver answers in a second, `-resolver-only a` the only type of record they answer,
+`-dns-silences 30s/16s,90s/30s` when none of them says anything and for how long, and `-dns-loss` what is lost by
+chance. `runs.sh OUT TIMES "NETS" CLIENT:SERVER…` goes through such networks many at once (`P`, 12 on two
+processors; `FOR` a run), an older client or server at either end if you like, and `itself.sh` the same where the
+server itself is asked; `table.py OUT.jsonl` says what came of it. With `-tun` the user goes through the client's
+tunnel device, as on a phone. `-no-new 40s` lets nothing begin from then on, connection or flow, and what there is
+go on: for the ways over QUIC that change their ports.
+
 **To know:** Chrome's own SCTP sends its request again after a second where that was lost: at 3 % one download in
 thirty begins so late, whatever the server does. On an emulator of Android 11 `nc` leaves the last kilobytes out
 once it has said all it has to say itself. And some WebViews can open no data channel, or none through a relay, if

@@ -431,9 +431,24 @@ func (w *chatWire) over(ctx context.Context, port uint16, quiet time.Duration) (
 	}
 }
 
-// dialTo connects to a place through the client's SOCKS5.
+// throughTun is that the user connects as an application does, through the client's tunnel device
+// (-tun), and not through its SOCKS5.
+var throughTun bool
+
+// dialTo connects to a place through the client.
 func dialTo(cl *space, addr string, port uint16, within time.Duration) (net.Conn, error) {
 	var c net.Conn
+	if throughTun {
+		till := time.Now().Add(within)
+		err := cl.in(func() (err error) {
+			c, err = net.DialTimeout("tcp4", netip.AddrPortFrom(netip.MustParseAddr(addr), port).String(), within)
+			return err
+		})
+		if err == nil {
+			c.SetDeadline(till)
+		}
+		return c, err
+	}
 	err := cl.in(func() (err error) {
 		c, err = net.DialTimeout("tcp4", "127.0.0.1:1080", time.Second)
 		return err
@@ -482,6 +497,7 @@ type chatting struct {
 // chats has the user chat for the time there is, beside what is named: downloads, photo, or
 // nothing.
 func (u *user) chats(ctx context.Context, o *options) {
+	throughTun = o.tun
 	began := time.Now()
 	u.cl.in(func() error { return nil })
 	words, files := &chatWire{cl: u.cl, kick: make(chan struct{}, 1)}, &chatWire{cl: u.cl, files: true, kick: make(chan struct{}, 1)}

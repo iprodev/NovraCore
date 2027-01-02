@@ -1,7 +1,7 @@
 #!/bin/bash
 # runs.sh OUT TIMES "NETS" CLIENT:SERVER...: a user who chats over DNS alone, on networks of a blackout.
 out=$1 times=$2 nets=$3; shift 3
-cd "${LAB:-/home/claude/dns}"
+cd "${LAB:-.}"
 declare -A N=(
  [a35]="-resolver-only a -resolver-limit 35 -chat downloads"
  [a65]="-resolver-only a -dns-line 65 -chat downloads"
